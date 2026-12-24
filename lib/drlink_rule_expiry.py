@@ -113,6 +113,15 @@ def row_expires_at(row) -> Optional[str]:
         return None
 
 
+def expires_epoch(row) -> Optional[int]:
+    """First whole second at which the Rule no longer counts; None when it is permanent."""
+    text = row_expires_at(row)
+    if text is None:
+        return None
+    moment = _stored_moment(text)
+    return 0 if moment is None else int(moment.timestamp())
+
+
 def rule_in_effect(row, *, now: Optional[datetime] = None, ignore_expiry: bool = False) -> bool:
     """enabled AND not expired. Used at every new authorization (no cleanup timer).
 

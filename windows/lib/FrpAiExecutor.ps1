@@ -701,6 +701,7 @@ function Invoke-FrpLifecycleWorkerCycle {
                 if ($managedRequests.Count -gt 0) { Invoke-FrpV24ManagedRemoteServiceRequests -Requests $managedRequests }
                 else { Invoke-FrpV24LifecycleSync -ForceReconcile:$forceReconcile }
             }
+            Invoke-FrpWebHeartbeat -Heartbeat $heartbeat
             $result.Lifecycle = if ($rc -eq 0) { 'SYNC_OK' } else { 'SYNC_FAILED' }
         } catch {
             $result.Lifecycle = Get-FrpWorkerFailureClass $_

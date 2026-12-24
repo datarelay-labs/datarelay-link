@@ -234,7 +234,7 @@ MOCKBIN="$WORKDIR/mockbin"
 mkdir -p "$MOCKBIN"
 cat >"$MOCKBIN/curl" <<'SH'
 #!/usr/bin/env bash
-printf 'proxy=%s\n' "${HTTPS_PROXY:-}" >>"$IG_ARTIFACT_CALLS"
+printf 'proxy=%s\n' "${https_proxy:-${HTTPS_PROXY:-}}" >>"$IG_ARTIFACT_CALLS"
 printf 'arg=<%s>\n' "$@" >>"$IG_ARTIFACT_CALLS"
 SH
 chmod 0755 "$MOCKBIN/curl"
@@ -261,9 +261,9 @@ frp_allocator_ca_path() { printf '%s\n' "$STUBLIB/server-ca.crt"; }
 DRLINK_CUSTOMER_PROXY="http://zt-proxy.example.test:8080" \
 NO_PROXY="server.example.test" no_proxy="server.example.test" \
   frp_allocator_curl https://server.example.test/enroll || fail "explicit Zero-Touch curl failed"
-grep -qx 'arg=<--proxy>' "$IG_ARTIFACT_CALLS" || fail "allocator curl omitted the explicit customer proxy"
-grep -qx 'arg=<http://zt-proxy.example.test:8080>' "$IG_ARTIFACT_CALLS" \
+grep -qx 'proxy=http://zt-proxy.example.test:8080' "$IG_ARTIFACT_CALLS" \
   || fail "allocator curl selected the wrong customer proxy"
+if grep -q 'arg=<.*zt-proxy' "$IG_ARTIFACT_CALLS"; then fail "the proxy address, which may hold a password, was an argument"; fi
 grep -qx 'arg=<--noproxy>' "$IG_ARTIFACT_CALLS" || fail "allocator curl did not override no_proxy"
 grep -qx 'arg=<>' "$IG_ARTIFACT_CALLS" || fail "allocator curl did not clear no_proxy"
 pass "Zero-Touch management curl honors explicit proxy without no_proxy bypass"

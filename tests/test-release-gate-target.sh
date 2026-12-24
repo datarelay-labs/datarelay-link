@@ -329,13 +329,14 @@ def assert_comment_disables(source, expression):
     line = match.group(0)
     assert not command_line(source.replace(line, "#" + line, 1), expression), line
 
-upgrade_block = qual[qual.index("A019_EVIDENCE="):qual.index("CHATGPT_OWNER_EVIDENCE=")]
+# The retired v2.3.0 lane was replaced by the native Agent cohort evidence gate.
+upgrade_block = qual[qual.index("NATIVE_UPGRADE_EVIDENCE="):qual.index("CHATGPT_OWNER_EVIDENCE=")]
 owner_block = qual[qual.index("CHATGPT_OWNER_EVIDENCE="):qual.index('pq_note "==== REAL E2E MATRIX ====')]
 final_gate_block = qual[qual.index('FAIL_COUNT='):]
-assert command_line(upgrade_block, r"^\s*pq_gate UPGRADE_V230_TO_V240 BLOCKED$")
+assert command_line(upgrade_block, r"^\s*pq_gate UPGRADE_NATIVE_AGENT_COHORT BLOCKED$")
 assert command_line(owner_block, r"^\s*pq_gate CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED$")
 assert command_line(final_gate_block, r"^\s*pq_failed_gates \| tee \"\$OUT/failures\.txt\"$")
-assert_comment_disables(upgrade_block, r"^\s*pq_gate UPGRADE_V230_TO_V240 BLOCKED$")
+assert_comment_disables(upgrade_block, r"^\s*pq_gate UPGRADE_NATIVE_AGENT_COHORT BLOCKED$")
 assert_comment_disables(owner_block, r"^\s*pq_gate CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED$")
 assert_comment_disables(final_gate_block, r"^\s*pq_failed_gates \| tee \"\$OUT/failures\.txt\"$")
 assert "pq_precheck_hosts()" in qual_common

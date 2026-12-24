@@ -39,6 +39,7 @@ class AgentStaleAckTests(unittest.TestCase):
             "enabled INTEGER, updated_at TEXT, "
             "enrollment_seed INTEGER NOT NULL DEFAULT 0)"
         )
+        self.db.execute("CREATE TABLE system_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.db.execute(
             "INSERT INTO agent_remote_services VALUES ("
             "'owned-service','DEGRADED','Runtime activation pending.',0,1,NULL,0,1,'before',0)"

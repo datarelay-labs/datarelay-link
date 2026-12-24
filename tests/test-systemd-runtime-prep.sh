@@ -77,6 +77,20 @@ if [[ ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null 2>&1; the
   echo "SKIP live systemd runtime prep (systemd is not PID 1)"
   exit 0
 fi
+# The live proof creates and deletes a real OS account and installs a temporary system
+# unit, so it must never run on a shared host or on a host with Link installed. It runs on
+# a dedicated CI runner (GITHUB_ACTIONS=true) or a dedicated test VM that is explicitly
+# marked with DRLINK_DEDICATED_TEST_HOST=1. Elsewhere it is reported as SKIP, never PASS.
+if [[ "${GITHUB_ACTIONS:-}" != "true" && "${DRLINK_DEDICATED_TEST_HOST:-}" != "1" ]]; then
+  echo "SKIP live systemd runtime prep (not a dedicated CI runner or test VM; set DRLINK_DEDICATED_TEST_HOST=1 on a dedicated VM)"
+  exit 0
+fi
+for marker in /etc/drlink/config.json /usr/local/lib/drlink/frp_frontend.py; do
+  if [[ -e "$marker" ]]; then
+    echo "SKIP live systemd runtime prep (Link is installed on this host: $marker)"
+    exit 0
+  fi
+done
 if [[ "$(id -u)" -ne 0 ]] && ! sudo -n true >/dev/null 2>&1; then
   fail "systemd is available but passwordless root is required for the live prep proof"
 fi
@@ -92,6 +106,14 @@ LIVE_STARTED=1
 # directory modes in a synthetic root, and a synthetic root is not a complete installed
 # Server role, so the guard correctly refuses it ("detected uninstalled"/"unknown").
 # The guard itself is covered by tests/test-single-role-preflight.sh.
+#
+# The drlink-frontend ExecStartPre that runs the installed frp_frontend.py
+# (--recover-installed-web-before-start) is removed for the same reason: it executes
+# /usr/local/lib/drlink/frp_frontend.py from a real Link installation and acts on that
+# installation's state. This proof must be hermetic, so a host without Link installed
+# (a CI runner) must pass and a host with Link installed must not have its installed
+# copy executed. The product unit file is unchanged and is still checked by
+# static_unit(); only the rendered temporary unit drops this one line.
 live_unit() {
   local src="$1" base rendered
   base="$(basename "$src" .service)"
@@ -112,8 +134,14 @@ live_unit() {
     -e "s#^ExecStart=.*#ExecStart=/bin/sh ${PROOF}/check.sh#" \
     -e "s#/usr/local/lib/drlink/frp_doctor.py#${ROOT}/lib/frp_doctor.py#g" \
     -e '/^ExecStartPre=.*frp_doctor\.py --require-role/d' \
+    -e '/^ExecStartPre=.*frp_frontend\.py --recover-installed-web-before-start/d' \
     -e "s#^ExecStartPre=/bin/sh -c '#ExecStartPre=/bin/sh -c 'set -eu; #" \
     "$src" >"$rendered"
+
+  # Hermeticity: no rendered ExecStartPre may execute a file from a real installation.
+  if grep -E '^(ExecStartPre|ExecStart)=.*/usr/local/lib/drlink/' "$rendered" >/dev/null; then
+    fail "$base rendered unit still executes an installed /usr/local/lib/drlink file"
+  fi
 
   sudo chown -R "$(id -u):$(id -g)" "$SERVICE_ROOT"
   mkdir -p \

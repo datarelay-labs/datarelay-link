@@ -1042,6 +1042,9 @@ def print_entry_command(authority, locator, platform, ttl, ticket_id,
     print('The initial HTTPS fetch does not authenticate the TLS peer.')
     print('This command grants one automatic registration to the first valid Agent claim. Share it privately.')
     print('No additional customer command or Enrollment Code is required.')
+    if proxy:
+        for line in zt.entry_proxy_login_help(platform):
+            print(line)
     prefix = '' if os.environ.get('FRP_CTL_REPL') == '1' else 'sudo drlink '
     print('  %sshow enrollment %s' % (prefix, ticket_id))
     if management_only:

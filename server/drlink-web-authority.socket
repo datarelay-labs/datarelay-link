@@ -1,0 +1,10 @@
+[Unit]
+Description=Data Relay Link web authorization socket
+
+[Socket]
+ListenStream=/run/drlink-web-authority/apply.sock
+SocketMode=0600
+DirectoryMode=0711
+
+[Install]
+WantedBy=sockets.target

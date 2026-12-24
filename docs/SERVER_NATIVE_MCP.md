@@ -3,11 +3,16 @@
 > **Status:** approved target redesign, not installed-runtime qualification.
 > Canonical user workflow and authorization semantics: [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract).
 
-Native MCP controls `server:self` without an Agent on the Server; Managed Hosts use the authenticated Agent path. Only native Server execution supports account selection; Managed Hosts retain existing Agent execution, with central AI Access and no additional local configuration. Existing Server and Managed Host tools remain compatible. No new gateway, sandbox, or OAuth model is required.
+Native MCP controls `server:self` without an Agent on the Server; Managed Hosts use the authenticated Agent path. Historically only native Server execution supports account selection. UEI (2026-12-16 target, not qualified) extends the same account/Grant contract to Managed Hosts using one approved host default and optional alternatives. Existing Server and Managed Host tools remain compatible. No new gateway, sandbox, or OAuth model is required.
 
 General command execution grants the chosen OS account's actual authority. Native execution defaults off unless locally enabled. An explicit local root approval and a matching AI Access rule for root are both mandatory. A privileged Bridge does not implicitly grant root. Child execution preserves the selected account's UID/GID, groups, HOME, Git and file ownership context without inheriting Bridge credentials. Existing OS escalation privileges are real authority, not a DRLink sandbox.
 
-Every invocation rechecks current AI Access, target-local account eligibility and applicable paths. Job ownership binds identity, target, selected account/UID and cwd; subsequent input/poll/stop never changes account. Deny unauthorized/revoked access and terminate tracked jobs on loss of grant. Detached processes remain outside managed lifecycle.
+Every invocation rechecks current AI Access, target-local account eligibility and applicable paths. Job ownership binds identity, target, selected account/UID and cwd; subsequent input/poll/stop never changes account. Deny unauthorized/revoked access and terminate tracked jobs on loss of grant. Existing process-group execution does not guarantee detached-process containment; UEI must qualify native descendant containment and durable recovery.
+
+
+## Native transport integration follow-up (NRA-2; expanded 2026-12-14)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) retains existing #331/#332 Rust Native MCP front end, and the `c1414072` development candidate has bounded native control lanes/owned exchanges with a bounded Python authority pool. Do not create another public MCP transport. The independent signed Management API and Agent communication paths (NRA-2A/2B) and per-invocation File/Process Worker (NRA-4A) still need native runtime integration. Python retains current identity, account selection, path/policy authorization, durable job/nonce/attempt and audit authority. Keep the existing public tools, signature/response MAC, TLS, reconnect, cancellation/revocation, no mutation replay, exact error taxonomy and rollback. Native File/Process Worker must execute under the existing selected OS account, not the privileged transport identity. Existing POSIX native I/O and Windows Job Object are reused. Complete implementation and one package freeze before the combined four-client, actual-host, security and performance qualification in NRA-6. No standalone full E2E cycle or deployment/release authority.
 
 ## Connection renewal
 
@@ -38,17 +43,52 @@ The public rule wizard is the account configuration entry point. Review the loca
 |---|---|
 | `get_server`, `get_host`, `list_hosts` | Discover identity-filtered effective execution context and capabilities; Server-self remains distinct from Managed Host inventory |
 | `server_run`, `server_exec`, `server_git` | Optional `run_as` and optional cwd; default account/cwd from authorized context |
-| Existing file read/write/delete/upload/download aliases | Optional `run_as` for server:self only; identical rule/local path checks and OS ownership |
+| Existing file read/write/delete/upload/download aliases | Optional `run_as` on eligible execution targets after UEI qualification; identical rule/local path checks and OS ownership |
 | `list_processes` | Read-only capability or approved account context, according to effective rule |
 | `server_job_poll/input/stop` | Bound original job account and identity, no account override |
 
-Keep existing tool names/argument compatibility, retain existing Managed Host transport and execution semantics. Expose only supported capabilities. New optional parameters are genuinely optional in public JSON schemas. Existing clients omitting them use their explicitly authorized default. Tool descriptions explain account selection; do not classify command strings to choose root. All errors identify the failing boundary, with authorized context only. Command, writable Git, stdin and mutation tools retain accurate destructive/open-world annotations. The canonical path/default, overlapping-rule, root, migration and diagnostic semantics are in AI_ACCESS_MCP.md.
+Keep existing tool names/argument compatibility, retain existing Managed Host transport; replace inherited service identity with qualified UEI account execution. Expose only supported capabilities. New optional parameters are genuinely optional in public JSON schemas. Existing clients omitting them use their explicitly authorized default. Tool descriptions explain account selection; do not classify command strings to choose root. All errors identify the failing boundary, with authorized context only. Command, writable Git, stdin and mutation tools retain accurate destructive/open-world annotations. The canonical path/default, overlapping-rule, root, migration and diagnostic semantics are in AI_ACCESS_MCP.md.
 
 ### Existing singleton profile migration
 
-Use the existing profile menu to add accounts while preserving existing scopes, or explicitly review replacement of accounts, paths and reader. A replacement shows previous and proposed settings and can change effective grants; removing an account denies its operations, and changing former singleton authority invalidates the inherited grant. The same activation/rollback procedure applies. Managed Hosts never require this local Server profile.
+Use the existing profile menu to add accounts while preserving existing scopes, or explicitly review replacement of accounts, paths and reader. A replacement shows previous and proposed settings and can change effective grants; removing an account denies its operations, and changing former singleton authority invalidates the inherited grant. The same activation/rollback procedure applies. Managed Hosts use their own host-local account eligibility under the shared UEI contract, not a copy of the Server profile.
 
-The combined setup reviews the active managed profile against its exact local file and live Bridge settings. A reviewed additive migration pins the previous account's UID, default cwd and roots; additional accounts receive separately reviewed local roots. It retains only unchanged, previously effective Server-self legacy grants via a bounded fingerprint snapshot of rule identity, destination, permission capabilities and paths. Disabled or unverified legacy rules, edited rules and new management rules require explicit account binding. New accounts never inherit the previous grant. Existing local account scopes are not expanded by migration. Unrecognized external overrides or incompatible changes are refused without overwriting the previous profile. An activation failure restores the exact prior profile and verifies the running service. The legacy singleton environment value is cleared in a multi-account profile so an older native executor cannot silently substitute the previous default.
+The combined setup validates the managed drop-in against the live Bridge by comparing allowlisted Environment settings, including strict JSON object semantics. Historical generated ordering, permitted whitespace and comments do not require manual edits. Duplicate keys, unknown directives, unsupported expansions and actual account/UID/path/default/legacy grant mismatches are refused. Exact bytes and hashes are still required for the reviewed write snapshot, immutable installed code, rollback receipts and backup integrity. A reviewed additive migration pins the previous account's UID, default cwd and roots; additional accounts receive separately reviewed local roots. It retains only unchanged, previously effective Server-self legacy grants via a bounded fingerprint snapshot of rule identity, destination, permission capabilities and paths. Disabled or unverified legacy rules, edited rules and new management rules require explicit account binding. New accounts never inherit the previous grant. Existing local account scopes are not expanded by migration. Unrecognized external overrides or incompatible changes are refused without overwriting the previous profile. An activation failure restores the exact prior profile and verifies the running service. The legacy singleton environment value is cleared in a multi-account profile so an older native executor cannot silently substitute the previous default.
+
+`system diagnostics mcp` reports the managed profile's consistency (MATCH, MISMATCH, INVALID, UNVERIFIED, NOT_CONFIGURED). MISMATCH and INVALID fail the Doctor's overall result; configured but unverifiable state is not a plain PASS. This remains read-only and does not prove a live AI operation. Explicit administrator and UID 0 approval is unchanged. Account choices, reader readiness, and execution Grant Test use the same stored/running consistency check: an inconsistent or unverifiable managed profile offers no verified execution accounts and returns NOT TESTED for execution grants. Repair hints remain separate; an unreadable existing profile is never treated as an empty installation with a default filesystem-wide root.
+
+## Worked example: from the install account to a real job
+
+Two independent approvals decide which OS account an AI may use. Neither one
+replaces the other, and neither is inherited from how the software was
+installed.
+
+| Step | Who | What they do | What it does **not** do |
+| --- | --- | --- | --- |
+| 1. Install | The account that installed the Agent or Server (here `installer`) | Installs and enrolls the host. | It grants no execution permission. `installer` and the service account are never copied into the approved accounts. |
+| 2. Host-local execution approval | The host's local administrator, as root on that host | Records which existing OS accounts may run AI work: `deploy` (ordinary, the default) and `root` (administrative, approved explicitly). Every approval, replacement and withdrawal gets a fresh approval generation; a withdrawal is itself recorded and stays in force. | The server cannot write or widen this record, and an ordinary config write cannot change it. |
+| 3. Server AI Access | The Link server owner | For one AI identity, creates one complete rule: the default account is `deploy`, and `root` is listed as a selectable account for command execution. | The rule alone cannot use an account the host did not approve. |
+| 4. Real work | The AI, within one request | Job 1 (no `run_as`) runs as `deploy`. The one step that needs administrator rights is a separate job with `run_as=root`. The next job (no `run_as`) runs as `deploy` again. | Root is never the default and is never chosen after a failure. |
+
+If either approval is missing for `root` (the host did not approve it, or the AI
+Access rule does not list it), the `run_as=root` job is rejected. Nothing
+escalates automatically and nothing is retried as root. Check the effective
+accounts with `get_server` and the real user with `id -u` in each job.
+
+Restore and rollback keep the host-local approval record:
+
+- A normal software rollback or `system restore` from a snapshot or backup taken
+  at the same approval generation is not blocked.
+- A snapshot or backup cannot bring back an approval that was withdrawn or
+  replaced, cannot create an approval the host never granted, and cannot erase a
+  retained record. These are refused before any file changes.
+- Once a record exists, software below `UEI_SECURITY_FLOOR` cannot be restored
+  over it.
+
+This change ships the approval record, its protected read and write, and the
+restore and rollback checks. The operator command that records the host-local
+approval and the host-side dispatch of explicit-account jobs are separate
+changes.
 
 ## Process and output contract
 
@@ -73,6 +113,9 @@ The combined setup reviews the active managed profile against its exact local fi
   use the OS service manager for persistent services. Inherited output pipes
   are closed with bounded reader cleanup and `output_complete=false` if
   a detached process keeps them open.
+- The Bridge unit runs under a 15-second systemd watchdog. The service reports itself alive only
+  while the sweep that ends jobs after a withdrawal keeps completing. If that sweep hangs, systemd
+  replaces the service, and the commands it was running end with it.
 - A Bridge restart ends its in-memory Server-local job registry and managed running jobs.
   Old transient job IDs are not portable across restarts. Preserve durable Managed Host job records and audit; drain or cancel affected transient jobs before upgrade, and never automatically replay an interrupted command.
 
@@ -80,7 +123,7 @@ The combined setup reviews the active managed profile against its exact local fi
 
 The [Rust Native Universal MCP Server](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) candidate (draft PR #332) replaces the Python public Bridge, not native execution policy or Agent/FRP. Keep the existing authority and executor contract, with one authorized internal dispatch path. The superseded Python public-listener entry points and their tests are retired in the candidate; `tests/test-umcp-rust-server.py` and the adapter boundary tests replace them. Production cutover still requires actual four-client parity.
 
-For maintenance, implement in the Rust server, the Control Plane adapter, native executor, Agent execution path, shared authorization and public CLI/configuration code. UMCP replaced only the public Bridge transport and associated obsolete paths; the same executor and policy contract is reused. Package the actual changed modules and Agent payload through the existing manifest and immutable build process. Migrate legacy singleton Server settings (including the old execution user, allowed roots, default cwd and administrator opt-in) and existing Agent behavior without widening effective grants. Historical rollout helpers are not a public configuration path. Retire superseded helpers from the final UMCP candidate and use immutable previous artifacts for qualified rollback; retain only migration or shared helpers with verified current callers.
+For maintenance, implement in the Rust server, the Control Plane adapter, native executor, Agent execution path, shared authorization and public CLI/configuration code. UMCP replaced only the public Bridge transport and associated obsolete paths; the same executor and policy contract is reused. Package the actual changed modules and Agent payload through the existing manifest and immutable build process. Migrate legacy singleton Server settings without widening effective grants. UEI must deny unconfigured or incompatible Managed Host AI execution and never silently approve legacy root/SYSTEM. Historical rollout helpers are not a public configuration path. Retire superseded helpers from the final UMCP candidate and use immutable previous artifacts for qualified rollback; retain only migration or shared helpers with verified current callers.
 
 Use exact-HEAD, reviewed development qualification before rollout. Preserve TLS/OAuth, DB, audit, FRP, unrelated services and existing operator permissions. Back up changed configuration and runtime, verify artifact hashes, apply atomically or restore the previous effective state on failure; report incomplete rollback. No production deployment or permission change is authorized by this document. A current tool/platform denial is binding. Reconnection is required only for actual credential or host tool-discovery changes, not ordinary policy edits.
 
@@ -143,3 +186,16 @@ preview unit:
   item `NOT_RUN` until the owner completes it) and `--teardown [--purge-state]`.
 
 The owner-run authentication of the three clients is not performed by this tool.
+
+## UEI target tool contract (not advertised by the existing executable)
+
+| Existing tool family | UEI target input/behavior |
+|---|---|
+| get_server / get_host / list_hosts | Identity-filtered effective approved account names, default and readiness; no grant internals. |
+| exec / server_exec / server_run / server_git | Existing required command or argv, optional run_as and cwd. Omitted account uses complete-rule-approved default, no root retry. |
+| read_file / write_file / delete_file / upload_file / download_file and server aliases | Existing required path/content, optional run_as where authorized. I/O as approved account, not management owner. |
+| list_processes | Existing target and optional run_as only when permitted; read-only has no arbitrary account switch. |
+| job_start | Existing endpoint/command/execution_timeout, optional run_as and cwd; identity frozen at admission. |
+| job_poll / job_input / job_stop and server aliases | Original job identity and existing bounded cursor/input/stop fields, no run_as or cwd override. |
+
+Preserve existing public names, compatibility and actual metadata annotations; deny unknown or forged internal fields. A global tool schema must not imply every target supports the operation: discovery and execution readiness must distinguish qualified from incompatible targets. Keep actual current-version signature examples until the implemented schema is verified.

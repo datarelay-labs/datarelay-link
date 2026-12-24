@@ -106,6 +106,25 @@ MCP_TLS_TREE = StatePathSpec(
     support_bundle_policy="exclude",
     sensitivity="secret",
 )
+REMOTE_SERVICE_TLS_TREE = StatePathSpec(
+    path="var/lib/drlink/tls/remote-service",
+    type="tree",
+    mode=0o700,
+    backup_policy="tree",
+    restore_policy="tree",
+    support_bundle_policy="exclude",
+    sensitivity="secret",
+)
+# The DNS provider's API token, and the list of DNS records to remove again.
+DNS01_TREE = StatePathSpec(
+    path="var/lib/drlink/tls/dns01",
+    type="tree",
+    mode=0o700,
+    backup_policy="tree",
+    restore_policy="tree",
+    support_bundle_policy="exclude",
+    sensitivity="secret",
+)
 CONFIG_JSON = StatePathSpec(
     path="etc/drlink/config.json",
     type="config",
@@ -171,6 +190,8 @@ STATE_PATHS: tuple[StatePathSpec, ...] = (
     ENROLLMENTS_TREE,
     BOOTSTRAP_TREE,
     MCP_TLS_TREE,
+    REMOTE_SERVICE_TLS_TREE,
+    DNS01_TREE,
     CONFIG_JSON,
     AUDIT_LOG,
     ACCESS_CONN_LOG,

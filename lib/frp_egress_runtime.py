@@ -46,6 +46,62 @@ AUDIT_HOSTNAME_REDACTED = "<invalid-or-redacted>"
 _NATIVE_RELAY = None
 _NATIVE_RELAY_CHECKED = False
 _NATIVE_RELAY_LOCK = threading.Lock()
+# Fixed-cardinality, per-process counters. No session IDs, addresses or payloads.
+_RELAY_METRICS_LOCK = threading.Lock()
+_RELAY_METRICS = dict.fromkeys((
+    "rust_started", "rust_finished", "rust_failed",
+    "python_explicit_started", "python_auto_fallback_started",
+    "rust_required_unavailable",
+), 0)
+
+
+class NativeAcceptServerMixin:
+    """Socketserver adapter; Rust owns accept, Python retains admission/setup."""
+    _native_ingress = None
+
+    def enable_native_accept(self, worker):
+        if self._native_ingress is not None:
+            raise RuntimeError("native listener already registered")
+        self._native_ingress = worker.register_listener(self.socket)
+
+    def fileno(self):
+        if self._native_ingress is not None:
+            return self._native_ingress.fileno()
+        return super().fileno()
+
+    def get_request(self):
+        if self._native_ingress is not None:
+            return self._native_ingress.take()
+        return super().get_request()
+
+    def server_close(self):
+        try:
+            if self._native_ingress is not None:
+                self._native_ingress.close()
+        finally:
+            super().server_close()
+
+
+def relay_runtime_snapshot() -> dict[str, int]:
+    """Return a detached cumulative snapshot; reset only at process restart.
+
+    rust_finished includes rust_failed; Python counters count dispatches.
+    An explicit native load failure is never counted as Python fallback.
+    """
+    with _RELAY_METRICS_LOCK:
+        return dict(_RELAY_METRICS)
+
+
+def _relay_metric(key: str) -> None:
+    with _RELAY_METRICS_LOCK:
+        _RELAY_METRICS[key] += 1
+
+
+def _relay_native_finished(code: int) -> None:
+    with _RELAY_METRICS_LOCK:
+        _RELAY_METRICS["rust_finished"] += 1
+        if code == 4:
+            _RELAY_METRICS["rust_failed"] += 1
 
 
 def _native_relay():
@@ -293,12 +349,30 @@ class DnsResolver:
         while self._queue and self._workers_busy < self.worker_limit:
             host = self._queue.popleft()
             self._workers_busy += 1
-            threading.Thread(
-                target=self._run_job,
-                args=(host,),
-                name=f"drlink-dns-{host[:48]}",
-                daemon=True,
-            ).start()
+            try:
+                threading.Thread(
+                    target=self._run_job,
+                    args=(host,),
+                    name=f"drlink-dns-{host[:48]}",
+                    daemon=True,
+                ).start()
+            except (RuntimeError, OSError):
+                # Thread creation can fail under OS resource pressure.
+                # Release the reservation and wake every coalesced waiter
+                # with a bounded negative result; never leave a dead slot.
+                self._workers_busy -= 1
+                self._pending -= 1
+                self._cache_negative_unlocked(host, "DNS worker unavailable")
+                self._inflight_result.pop(host, None)
+                event = self._inflight.pop(host, None)
+                if event is not None:
+                    event.set()
+
+    def _cache_negative_unlocked(self, host, reason):
+        self._neg[host] = (time.monotonic() + self.negative_ttl, reason)
+        if len(self._neg) > 256:
+            for k, _ in sorted(self._neg.items(), key=lambda kv: kv[1][0])[:64]:
+                self._neg.pop(k, None)
 
     def _run_job(self, host: str) -> None:
         err: Optional[BaseException] = None
@@ -313,10 +387,7 @@ class DnsResolver:
             self._pending = max(0, self._pending - 1)
             ev = self._inflight.pop(host, None)
             if err is not None:
-                self._neg[host] = (time.monotonic() + self.negative_ttl, str(err))
-                if len(self._neg) > 256:
-                    for k, _ in sorted(self._neg.items(), key=lambda kv: kv[1][0])[:64]:
-                        self._neg.pop(k, None)
+                self._cache_negative_unlocked(host, str(err))
             else:
                 ips = list(validated or [])
                 self._pos[host] = (time.monotonic() + self.positive_ttl, ips)
@@ -339,11 +410,18 @@ def happy_eyeballs_connect(
     stagger: float = HAPPY_EYEBALLS_DELAY,
     max_candidates: int = MAX_CONNECT_CANDIDATES,
     connect_sem: Optional[threading.BoundedSemaphore] = None,
+    native_io=None, cancelled=lambda: False,
 ) -> socket.socket:
     """Race validated IPv6/IPv4 candidates only. First success wins; losers closed."""
     if not validated_ips:
         raise OSError("no validated addresses")
     sem = connect_sem if connect_sem is not None else _OUTBOUND_CONNECT_SEM
+    if native_io is not None and connect_fn is default_connect:
+        return native_io.connect(validated_ips, port, timeout=total_timeout,
+            stagger=stagger, max_candidates=max_candidates, semaphore=sem,
+            cancelled=cancelled)
+    # Explicit internal fixture connectors are not replaced with real network
+    # dials. Installed native mode always uses the canonical default connector.
     v6 = [ip for ip in validated_ips if ":" in ip]
     v4 = [ip for ip in validated_ips if ":" not in ip]
     ordered = []
@@ -450,7 +528,7 @@ class PolicyCache:
         self._RP = RP
         if RP is not None:
             try:
-                self._cp = RP.ControlPlaneCache(config_path)
+                self._cp = RP.ControlPlaneCache(config_path, access_plane="internet")
             except Exception as exc:
                 self.load_error = "control plane unavailable: %s" % exc
         else:
@@ -679,7 +757,8 @@ def relay_bidirectional(
     Returns an audit outcome token.
     """
     native = _native_relay()
-    native_requested = os.environ.get("DRLINK_EGRESS_RUNTIME", "auto").strip().lower() == "rust"
+    mode = os.environ.get("DRLINK_EGRESS_RUNTIME", "auto").strip().lower()
+    native_requested = mode == "rust"
     if native is not None or native_requested:
         if native is None:
             # An explicitly selected native runtime must never silently become
@@ -689,6 +768,7 @@ def relay_bidirectional(
                     sock.close()
                 except OSError:
                     pass
+            _relay_metric("rust_required_unavailable")
             _emit_native_relay_failure(session, cfg)
             return EG.AUDIT_RELAY_FAILURE
         client.setblocking(False)
@@ -713,6 +793,8 @@ def relay_bidirectional(
         callback = callback_type(still_authorized)
         up_bytes = ctypes.c_uint64(0)
         down_bytes = ctypes.c_uint64(0)
+        _relay_metric("rust_started")
+        code = 4
         try:
             code = native(
                 client.fileno(), upstream.fileno(),
@@ -723,6 +805,7 @@ def relay_bidirectional(
         except Exception:
             code = 4
         finally:
+            _relay_native_finished(code)
             for sock in (client, upstream):
                 try:
                     sock.close()
@@ -764,6 +847,8 @@ def relay_bidirectional(
 
     client.setblocking(False)
     upstream.setblocking(False)
+    _relay_metric("python_explicit_started" if mode == "python"
+                  else "python_auto_fallback_started")
     c2u = bytearray()
     u2c = bytearray()
     client_open_r = True
@@ -948,6 +1033,32 @@ def relay_bidirectional(
                 client_open_w = False
     finally:
         _close_all()
+
+
+def native_relay_outcome(receipt, *, cache, session, cfg):
+    """Map an authenticated terminal receipt to the existing audit contract."""
+    if receipt is None or receipt.get("outcome") == 4:
+        _emit_native_relay_failure(session, cfg)
+        return EG.AUDIT_RELAY_FAILURE
+    code = receipt.get("outcome")
+    if code not in (0, 1, 2, 3):
+        _emit_native_relay_failure(session, cfg)
+        return EG.AUDIT_RELAY_FAILURE
+    session["policy_generation"] = int(receipt["revision"])
+    if code == 3:
+        snap = cache.engine.snapshot()
+        EG.emit_conn_log({
+            "timestamp": EG.utc_now_iso(),
+            **{key: session.get(key) for key in (
+                "connection_id", "session_id", "source_ip", "hostname",
+                "port", "protocol", "method", "profile_id", "relay_id")},
+            "decision": EG.DECISION_DENY,
+            "reason": EG.REASON_POLICY_REVOKED,
+            "outcome": EG.AUDIT_POLICY_REVOKED,
+            "policy_generation": int(snap.generation) if snap is not None else -1,
+        }, cfg=cfg)
+        return EG.AUDIT_POLICY_REVOKED
+    return (EG.AUDIT_CLIENT_CLOSED, EG.AUDIT_UPSTREAM_CLOSED, EG.AUDIT_IDLE_TIMEOUT)[code]
 
 
 def _emit_native_relay_failure(session, cfg):

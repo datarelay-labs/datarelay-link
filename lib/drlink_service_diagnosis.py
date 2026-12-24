@@ -215,6 +215,12 @@ def ai_access_stages(
                             "executor profile could not be read"))
     elif executor_readiness == "Configured":
         stages.append(Stage("Executor readiness", OK, CONFIGURED))
+    elif str(executor_readiness).strip().lower() == "unknown":
+        # A stored approval that nothing here exercised is untested, not a failure.
+        stages.append(Stage("Executor readiness", NOT_TESTED, CONFIGURED,
+                            "executor profile is Unknown (not verified; nothing here says it "
+                            "cannot run commands). Query it read-only first",
+                            "system diagnostics mcp"))
     else:
         stages.append(Stage("Executor readiness", FAILED, CONFIGURED,
                             "executor profile is %s" % executor_readiness,

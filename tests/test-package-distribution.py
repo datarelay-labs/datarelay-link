@@ -135,6 +135,22 @@ class PackageDistributionTests(unittest.TestCase):
             identity(dict(self.manifest, namespace="test/pr-339/" + "a" * 40 + "/0"),
                      source_sha="a" * 40, run_id="0")
 
+    def test_r2_manifest_includes_every_online_bootstrap_download(self):
+        # Compare independent generated download records against the exact
+        # package manifest command, not a list copied from its input.
+        import re
+        workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()
+        command = workflow.split("python3 tools/package-manifest.py create", 1)[1].split(
+            'digest="$(sha256sum', 1)[0]
+        online = (ROOT / "dist/bootstrap-server-online.sh").read_text()
+        rows = re.findall(r'^\s*"([^"|]+)\|[0-9a-f]{64}\|[0-9]+"\s*$', online, re.M)
+        self.assertEqual(len(rows), 12)
+        expected = ["dist/bootstrap-server-core.tar", *rows]
+        for rel in expected:
+            with self.subTest(path=rel):
+                self.assertIn(rel, command.split())
+                self.assertTrue((ROOT / rel).is_file())
+
     def test_r2_workflow_scans_before_upload_and_after_upload_log(self):
         workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()
         before = workflow.index("Check package and manifest for credential leaks before upload")

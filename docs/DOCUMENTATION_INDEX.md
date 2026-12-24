@@ -3,6 +3,12 @@
 > **Purpose:** Identify the authoritative specification for each product area and prevent historical/internal documents from being mistaken for the current public contract.
 > **Target:** v2.4.0 development; AI Access and MCP Bridge are included in v2.4.0 product scope, even when excluded from an explicitly narrowed CLI-only test.
 
+## Native Runtime improvement roadmap and execution authority
+
+The [Data Relay Link Roadmap](DATA_RELAY_ROADMAP.md), NRA-0–6 and [Issue #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672280146), is the canonical future architecture and integrated-development plan. Product Master remains the product authority; Control Plane Architecture, Controlled Egress, Server Native MCP, AI Access MCP, Security, Windows Client Design and platform/lifecycle guides define domain boundaries. AGENTS.md governs the one-batch implementation and focused-test scheduling; E2E Execution Procedure, E2E Test Method Policy, Release Validation and Release Checklist preserve final mandatory qualification. Historical LPERF and AUD-21 evidence does not establish current installed behavior or new full-path performance.
+
+The expanded 2026-12-14 inventory is in the same NRA-0–6 section and [active packet](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672563312): NRA-1A/2A/2B/4A/3A are outstanding implementation items, NRA-5A/4B conditional. First-batch `c1414072` is historical exact-candidate evidence, not a completed expanded roadmap. [Implementation ledger](../native/drlink-egress/NRA_IMPLEMENTATION.md) records source integration and remaining work. Preserve all historical audit receipts and public CLI specifications.
+
 ## Authority order
 
 Separate intended contract from observed implementation. For intended product behavior, use the domain authority below; for what is installed or implemented, use exact candidate source, runtime and evidence. A mismatch is a tracked defect or explicitly marked pending design, not permission to revive an old behavior.
@@ -156,3 +162,7 @@ CLI-only exhaustive requests execute `CLI_EXHAUSTIVE_AUDIT.md`. Retained AI/MCP 
 ## Pending owner-approved IE/AP design (2026-12-11)
 
 [Product Master](PRODUCT_MASTER.md) and [Roadmap](DATA_RELAY_ROADMAP.md) own the approved scope; [Controlled Egress](CONTROLLED_EGRESS.md), [Deployment Modes](DEPLOYMENT_MODES.md), [Security](SECURITY.md) and [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) define boundaries; CLI/installation/OS/upgrade docs describe planned UX. These sections are future behavior, not current installed capability. Existing CLI catalog and E2E IDs remain authoritative for the current candidate until implementing source and derived artifacts are reconciled. No separate design document or new proxy subsystem.
+
+## UEI document authority (P0)
+
+The [Product Master](PRODUCT_MASTER.md) and [AI Access contract](AI_ACCESS_MCP.md) define the owner-approved target; [Control Plane Architecture](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target) carries the design candidate; [Roadmap](DATA_RELAY_ROADMAP.md) and [file inventory](UEI_DOCUMENT_RECONCILIATION.md) track the mandatory all-document reconciliation before design freeze and at final qualification. Historical 2026-11-28 Server-self-only statements are not current UEI policy; installed capability claims still require exact evidence.

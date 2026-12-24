@@ -60,6 +60,13 @@ for required_fast_case in \
   fi
 done
 
+# A registered shell test need not have the executable bit. The macOS
+# glob must use Bash, as do the explicit platform CI runners.
+if ! grep -qFx '  bash "$macos_test"' <<<"$run_all_text"; then
+  echo "FAIL: run-all macOS shell tests must use bash, not direct execution" >&2
+  exit 1
+fi
+
 covered_by_glob() {
   local f="$1"
   # run-all uses: for macos_test in ./tests/test-macos-*.sh; do

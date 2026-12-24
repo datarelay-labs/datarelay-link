@@ -502,17 +502,22 @@
     "roles": "server",
     "category": "Server",
     "summary": "Change server settings",
-    "detail": "Set or clear public and Bootstrap hostnames. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "detail": "Set or clear public and Bootstrap hostnames, or the publication domain (the suffix of automatic hostnames). Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic. Use web-publishing enabled to serve Remote Services by hostname on TCP/443, and on TCP/80 when no other program holds it; append review to check the change without applying it.",
     "examples": [
       "set server public-hostname frp.example.com",
-      "set server bootstrap-hostname bootstrap.example.com"
+      "set server bootstrap-hostname bootstrap.example.com",
+      "set server publication-domain web.example.com",
+      "set server web-publishing enabled review",
+      "set server web-publishing enabled"
     ],
     "args": [
       {
-        "name": "public-hostname|bootstrap-hostname",
+        "name": "public-hostname|bootstrap-hostname|publication-domain|web-publishing",
         "complete": [
           "public-hostname",
-          "bootstrap-hostname"
+          "bootstrap-hostname",
+          "publication-domain",
+          "web-publishing"
         ],
         "required": true
       },
@@ -603,23 +608,25 @@
     ],
     "roles": "server",
     "category": "Server",
-    "summary": "Clear optional server hostname settings",
-    "detail": "Set or clear public and Bootstrap hostnames. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "summary": "Clear optional server settings",
+    "detail": "Set or clear public and Bootstrap hostnames, or the publication domain (the suffix of automatic hostnames). Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
     "examples": [
       "unset server public-hostname",
-      "unset server bootstrap-hostname"
+      "unset server bootstrap-hostname",
+      "unset server publication-domain"
     ],
     "args": [
       {
-        "name": "public-hostname|bootstrap-hostname",
+        "name": "public-hostname|bootstrap-hostname|publication-domain",
         "complete": [
           "public-hostname",
-          "bootstrap-hostname"
+          "bootstrap-hostname",
+          "publication-domain"
         ],
         "required": true
       }
     ],
-    "tail": null,
+    "tail": "any",
     "internal": null,
     "aliases": [],
     "destructive": false,
@@ -774,15 +781,23 @@
     "roles": "server",
     "category": "System",
     "summary": "Restore from a backup archive",
-    "detail": "Same-version restore only unless a migration exists. Shows a product-owned preflight and requires interactive y/N confirmation before mutation; non-interactive restore fails closed. Creates a pre-restore snapshot, replaces server state, and restarts services with automatic rollback on failure. First run system backup validate <PATH> (read-only). After restore inspect show status and system diagnostics. If restore or rollback fails, preserve the archive and error evidence before further recovery.",
+    "detail": "Same-version restore only unless a migration exists. Shows a product-owned preflight and requires interactive y/N confirmation before mutation; non-interactive restore fails closed. Creates a pre-restore snapshot and restarts services with automatic rollback on failure. UEI authority requires explicit withdraw-execution and quiescent current execution history; local approval is withdrawn, restored AI identities and Rules disabled, and AI credentials revoked on restore and rollback. First run system backup validate <PATH> (read-only). After restore inspect show status and system diagnostics. If restore or rollback fails, preserve the archive and error evidence before further recovery.",
     "examples": [
-      "system restore /var/lib/drlink/backups/b.tar.gz"
+      "system restore /var/lib/drlink/backups/b.tar.gz",
+      "system restore /var/lib/drlink/backups/b.tar.gz withdraw-execution"
     ],
     "args": [
       {
         "name": "<path>",
         "complete": "path",
         "required": true
+      },
+      {
+        "name": "[withdraw-execution]",
+        "complete": [
+          "withdraw-execution"
+        ],
+        "required": false
       }
     ],
     "tail": null,
@@ -876,6 +891,61 @@
     "hidden": false,
     "risk": "none",
     "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "update",
+      "check-rollback"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Check whether the previous software release can be restored",
+    "detail": "Read-only. Shows the running release, the previous release this host can return to, the snapshot taken by the last successful product update, the services that would be restarted, and the configuration and state scope. Nothing is stopped or changed. Run it before system update rollback.",
+    "examples": [
+      "system update check-rollback"
+    ],
+    "args": [],
+    "tail": "flags",
+    "internal": [
+      "update",
+      "check-rollback"
+    ],
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "update",
+      "rollback"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Return to the software release from before the last product update",
+    "detail": "Returns this host to the previous software release, using only the snapshot made by the last successful product update on this host. It shows the same pre-check as system update check-rollback and asks y/N before anything is stopped. The check refuses when the snapshot, host, security floor, configuration identity or approval generation cannot be confirmed, and then nothing is changed. Approvals, withdrawals, enrollments and other runtime state are never restored, so a withdrawn permission stays withdrawn. If the return fails, the running release is recovered and the result is reported as a failure. This is not a restore from a backup file: use system restore for that.",
+    "examples": [
+      "system update check-rollback",
+      "system update rollback"
+    ],
+    "args": [],
+    "tail": "flags",
+    "internal": [
+      "update",
+      "rollback"
+    ],
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "outage",
+    "confirmation": "y_n",
     "surface": "",
     "flags": []
   },
@@ -1381,8 +1451,7 @@
     "detail": "List AI Access rules",
     "examples": [
       "show ai-access",
-      "show ai-access readonly-support",
-      "show ai-access readonly-support impact"
+      "show ai-access readonly-support"
     ],
     "args": [
       {
@@ -1413,7 +1482,7 @@
     "examples": [
       "set remote-access <RULE>",
       "set remote-access block-partner mode blacklist source partner-office destination ubuntu-prod service ssh enabled",
-      "set remote-access block-partner mode blacklist source partner-office destination ubuntu-prod service ssh enabled expires 24h",
+      "set remote-access allow-partner mode whitelist source partner-office destination ubuntu-prod service ssh enabled expires 24h",
       "set remote-access enabled",
       "set remote-access disabled"
     ],
@@ -1592,7 +1661,7 @@
     "roles": "server",
     "category": "AI Access",
     "summary": "Create or edit an AI Access rule",
-    "detail": "Bare set ai-access opens the guided Rule name prompt; a new name creates a Rule and an existing name edits it. set ai-access enabled/disabled controls global enforcement for the entire policy; the Rule-local set ai-access <RULE> enabled/disabled form changes only that Rule. The global tokens enabled and disabled are reserved and cannot be Rule names. A named Rule edits or creates one rule; selecting a new destination replaces the old one. For This Server (server:self) only, supply accounts and default-account together; local Server approval is still required. Managed Hosts retain existing Agent execution and central AI Access. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
+    "detail": "Bare set ai-access opens the guided Rule name prompt; a new name creates a Rule and an existing name edits it. set ai-access enabled/disabled controls global enforcement for the entire policy; the Rule-local set ai-access <RULE> enabled/disabled form changes only that Rule. The global tokens enabled and disabled are reserved and cannot be Rule names. A named Rule edits or creates one rule; selecting a new destination replaces the old one. Use execution host-default for an explicitly reviewed nonadministrative target-local default, or accounts and default-account together for This Server or one negotiated Managed Host. Stored intent does not establish local execution eligibility; unqualified hosts deny the new binding. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
     "examples": [
       "set ai-access",
       "set ai-access <RULE>",
@@ -1625,6 +1694,9 @@
       "paths": null,
       "accounts": null,
       "default-account": null,
+      "execution": [
+        "host-default"
+      ],
       "expires": null,
       "enabled": false,
       "disabled": false
@@ -2207,13 +2279,28 @@
       "certificate"
     ],
     "category": "System",
-    "summary": "MCP public certificate operations",
+    "summary": "MCP and scoped Remote Service certificate operations",
     "examples": [
       "system certificate issue",
       "system certificate import /path/fullchain.pem /path/privkey.pem",
       "system certificate renew",
       "system certificate status",
-      "system certificate preflight"
+      "system certificate preflight",
+      "system certificate remote-service status",
+      "system certificate remote-service wildcard set cloudflare",
+      "system certificate remote-service wildcard set cloudflare staging",
+      "system certificate remote-service wildcard status",
+      "system certificate remote-service wildcard check",
+      "system certificate remote-service wildcard renew",
+      "system certificate remote-service wildcard remove",
+      "system certificate remote-service issue <FQDN>",
+      "system certificate remote-service issue <FQDN> auto-renew",
+      "system certificate remote-service renew <FQDN> <REVISION>",
+      "system certificate remote-service renew <FQDN> <REVISION> auto-renew",
+      "system certificate remote-service import /path/fullchain.pem /path/privkey.pem",
+      "system certificate remote-service import-origin-trust <NAME> <CA>",
+      "system certificate remote-service rollback <SCOPE> <REVISION>",
+      "system certificate remote-service revoke <SCOPE> <REVISION>"
     ],
     "args": [
       {
@@ -2223,7 +2310,8 @@
           "import",
           "renew",
           "status",
-          "preflight"
+          "preflight",
+          "remote-service"
         ],
         "required": true
       }
@@ -2264,7 +2352,7 @@
     "summary": "Import and activate an MCP certificate",
     "detail": "Import matching certificate/key material and activate it after validation. The explicit command authorizes certificate activation and required service changes; no additional confirmation is used. Activation may interrupt MCP connections. Afterwards inspect system certificate status and system diagnostics.",
     "examples": [
-      "system certificate import <CERT> <KEY> [CHAIN]"
+      "system certificate import /path/fullchain.pem /path/privkey.pem"
     ],
     "args": [
       {
@@ -2362,6 +2450,409 @@
     "hidden": false,
     "risk": "none",
     "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "status"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Show the certificates of published names",
+    "detail": "Read-only: names, validity, issuer, renewal and which certificates are in use, and the state of the automatic wildcard certificate.",
+    "examples": [
+      "system certificate remote-service status"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "import"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Import a certificate for published names",
+    "detail": "Validate a certificate and its private key and serve them. A certificate for exactly one name is preferred over a wildcard. Existing connections stay; no MCP change.",
+    "examples": [
+      "system certificate remote-service import /path/fullchain.pem /path/privkey.pem"
+    ],
+    "args": [
+      {
+        "name": "<CERT>",
+        "complete": "path",
+        "required": true
+      },
+      {
+        "name": "<KEY>",
+        "complete": "path",
+        "required": true
+      },
+      {
+        "name": "CHAIN",
+        "complete": "path",
+        "required": false
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "issue"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Issue an exact Remote Service certificate",
+    "detail": "Obtain a certificate for one published name; the authority connects to TCP/80 of this Server. Existing connections stay. auto-renew renews it automatically.",
+    "examples": [
+      "system certificate remote-service issue <FQDN>",
+      "system certificate remote-service issue <FQDN> auto-renew"
+    ],
+    "args": [
+      {
+        "name": "<FQDN>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "auto-renew",
+        "complete": [
+          "auto-renew"
+        ],
+        "required": false
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "outage",
+    "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "renew"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Renew the certificate of one published name",
+    "detail": "Renew one certificate now, by the revision that status shows. Existing connections stay. auto-renew renews it automatically from then on.",
+    "examples": [
+      "system certificate remote-service renew <FQDN> <REVISION>",
+      "system certificate remote-service renew <FQDN> <REVISION> auto-renew"
+    ],
+    "args": [
+      {
+        "name": "<FQDN>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<REVISION>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "auto-renew",
+        "complete": [
+          "auto-renew"
+        ],
+        "required": false
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "outage",
+    "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "rollback"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Serve the previous certificate of a scope again",
+    "detail": "Return to the previous valid certificate of one scope, by the revision that status shows. Existing connections stay.",
+    "examples": [
+      "system certificate remote-service rollback <SCOPE> <REVISION>"
+    ],
+    "args": [
+      {
+        "name": "<SCOPE>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<REVISION>",
+        "complete": null,
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "outage",
+    "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "revoke"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Withdraw a certificate of published names",
+    "detail": "Stop serving a certificate and remove its private key here. A wildcard does not stand in for a withdrawn certificate of one name. Not a revocation at the CA.",
+    "examples": [
+      "system certificate remote-service revoke <SCOPE> <REVISION>"
+    ],
+    "args": [
+      {
+        "name": "<SCOPE>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<REVISION>",
+        "complete": null,
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "irreversible",
+    "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "import-origin-trust"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Store the CA of an HTTPS target",
+    "detail": "Validate and store a CA bundle under a name; origin-trust <NAME> uses it to verify an HTTPS target. No MCP change.",
+    "examples": [
+      "system certificate remote-service import-origin-trust <NAME> <CA>"
+    ],
+    "args": [
+      {
+        "name": "<NAME>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<CA>",
+        "complete": "path",
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "wildcard",
+      "set"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Automatic wildcard certificate through a DNS provider",
+    "detail": "One certificate for all names below the publication domain, proven by a DNS record that this Server makes and removes through the provider's API, and renewed automatically. The API token is asked for without echo, or read from standard input; it is never an argument. It needs Zone Read and DNS Edit for this one zone. No other DNS record is changed. staging uses the test authority, which browsers do not trust.",
+    "examples": [
+      "system certificate remote-service wildcard set cloudflare",
+      "system certificate remote-service wildcard set cloudflare staging"
+    ],
+    "args": [
+      {
+        "name": "<PROVIDER>",
+        "complete": [
+          "cloudflare"
+        ],
+        "required": true
+      },
+      {
+        "name": "staging",
+        "complete": [
+          "staging"
+        ],
+        "required": false
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "wildcard",
+      "status"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "State of the automatic wildcard certificate",
+    "detail": "Read-only: provider, zone, validity, and the last failure with the time of the next attempt. The API token is never shown.",
+    "examples": [
+      "system certificate remote-service wildcard status"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "wildcard",
+      "check"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Test the DNS provider's API token now",
+    "detail": "Make and remove one test record at _acme-challenge to prove that the token, the zone and its permissions work. No certificate is requested.",
+    "examples": [
+      "system certificate remote-service wildcard check"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "wildcard",
+      "renew"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Obtain the wildcard certificate again now",
+    "detail": "Request a new certificate at once instead of waiting for the automatic renewal. Existing connections stay, and a failure keeps the present certificate.",
+    "examples": [
+      "system certificate remote-service wildcard renew"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "wildcard",
+      "remove"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Remove the DNS provider and its API token",
+    "detail": "The present certificate stays in use until it expires, but it is not renewed any more. Delete the API token at the provider as well.",
+    "examples": [
+      "system certificate remote-service wildcard remove"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "y_n",
     "surface": "",
     "flags": []
   },
@@ -2741,7 +3232,9 @@
     "detail": "Create or edit a Service Object. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation.",
     "examples": [
       "set service-object <NAME>",
-      "set service-object postgres type tcp port 5432"
+      "set service-object postgres type tcp port 5432",
+      "set service-object portal application https",
+      "set service-object web8080 application http port 8080"
     ],
     "args": [
       {
@@ -2764,7 +3257,12 @@
         "udp",
         "fixed-tcp"
       ],
-      "port": null
+      "port": null,
+      "application": [
+        "tcp",
+        "http",
+        "https"
+      ]
     }
   },
   {
@@ -3085,11 +3583,14 @@
     "roles": "server",
     "category": "Managed Hosts",
     "summary": "Manage a Managed Host's Group membership or Remote Services",
-    "detail": "Add one existing Managed Host to a Managed Host Group. This changes inventory membership only; it does not create a Network Group, alter policy selectors, remove identity, change Remote Services, or reallocate public ports. The remote-service form queues a typed request for the owning Agent; it does not grant Remote Access policy permissions. Inspect application status with show managed-host <HOST> remote-services.",
+    "detail": "Add one existing Managed Host to a Managed Host Group. This changes inventory membership only; it does not create a Network Group, alter policy selectors, remove identity, change Remote Services, or reallocate public ports. The remote-service form queues a typed request for the owning Agent; it does not grant Remote Access policy permissions. Inspect application status with show managed-host <HOST> remote-services. The move form publishes a Port service by hostname as well, and releases the Port when you finish.",
     "examples": [
       "set managed-host ubuntu-prod group edge",
       "set managed-host ubuntu-prod remote-service https",
-      "set managed-host ubuntu-prod remote-service https destination this-host service https enabled"
+      "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled",
+      "set managed-host <HOST> remote-service <NAME> move start hostname auto",
+      "set managed-host <HOST> remote-service <NAME> move finish",
+      "set managed-host <HOST> remote-service <NAME> move cancel"
     ],
     "args": [
       {
@@ -3179,6 +3680,7 @@
     "examples": [
       "show managed-host <HOST>",
       "show managed-host <HOST> remote-services",
+      "show managed-host <HOST> remote-services moves",
       "show managed-host <HOST> agent",
       "show managed-host <HOST> addresses"
     ],
@@ -3595,9 +4097,9 @@
     "detail": "Create or edit a Remote Service. A new name creates a service; an existing name opens its reviewed edit wizard. SERVICE selects a Server-defined TCP or Fixed TCP Service Object; the Server allocates/reserves the public endpoint, so the Agent does not choose a public port. Use destination this-host for the Agent itself or a supported destination object. Use enabled or disabled in the complete form to change activation. Editing or disabling can interrupt access to the service. The explicit complete command authorizes that change without an additional confirmation prompt; the wizard reviews the change before apply.",
     "examples": [
       "set remote-service <NAME>",
-      "set remote-service ssh-access destination this-host service ssh enabled",
+      "set remote-service ssh-access service ssh enabled",
       "set remote-service vendor-api destination this-host service vendor-fixed-tcp enabled",
-      "show remote-service <NAME>"
+      "set remote-service portal service https publication fqdn enabled"
     ],
     "args": [
       {
@@ -3618,6 +4120,26 @@
     "tail_fields": {
       "destination": null,
       "service": null,
+      "hostname": null,
+      "publication": [
+        "fqdn",
+        "port"
+      ],
+      "application": [
+        "http",
+        "https"
+      ],
+      "public-scheme": [
+        "http",
+        "https"
+      ],
+      "tls": [
+        "server",
+        "passthrough"
+      ],
+      "origin-host": null,
+      "origin-tls-name": null,
+      "origin-trust": null,
       "enabled": false,
       "disabled": false
     }
@@ -3648,6 +4170,42 @@
     "hidden": false,
     "risk": "irreversible",
     "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "execution"
+    ],
+    "roles": "any",
+    "category": "System",
+    "summary": "Review local execution account approval",
+    "detail": "Configure existing OS accounts on this host or explicitly withdraw approval. The installer account (which only installs) is separate from the host-approved accounts chosen here and from the accounts an AI Access Rule allows per AI; a job needs an account in both, and root only when the host approval and the Rule both name it, in a separate job. The local administrator reviews default account, approved alternatives, administrative opt-in and directories. Status reports stored approval, not a live execution test. Linux native provider only.",
+    "examples": [
+      "system execution",
+      "system execution status",
+      "system execution configure",
+      "system execution withdraw"
+    ],
+    "args": [
+      {
+        "name": "<ACTION>",
+        "complete": [
+          "status",
+          "configure",
+          "withdraw"
+        ],
+        "required": false
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "security_change",
+    "confirmation": "conditional_y_n",
     "surface": "",
     "flags": []
   },

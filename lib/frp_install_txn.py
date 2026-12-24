@@ -9,12 +9,15 @@ Managed project-file lists come from server-project-files.manifest.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from frp_project_files import protected_exact, protected_prefixes, snapshot_rels
@@ -31,6 +34,13 @@ UNIT_NAMES = (
     'drlink-tcp-egress.service',
     'drlink-frontend.service',
     'drlink-mcp-bridge.service',
+    'drlink-mcp-tls-renew.timer',
+    'drlink-web-manager.socket',
+    'drlink-web-manager.service',
+    'drlink-web-authority.socket',
+    'drlink-web-authority.service',
+    'drlink-relay.socket',
+    'drlink-relay.service',
 )
 
 # Prior-stable names retired by frp_migrate_legacy_systemd_units. They are not
@@ -200,6 +210,9 @@ def _unit_state(unit):
         enabled = _run_systemctl_query(['is-enabled', unit])
         if enabled is not None and (enabled.stdout or '').strip():
             state['enabled'] = (enabled.stdout or '').strip() or None
+        elif enabled is not None and enabled.returncode and state['load_state'] == 'not-found':
+            # systemd before 253 names an absent unit only on standard error.
+            state['enabled'] = 'not-found'
         else:
             state['query_errors'].append('enabled')
     except (OSError, subprocess.SubprocessError):
@@ -263,7 +276,8 @@ def snapshot(root, dest, extra=None):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(str(src), str(target))
             os.chmod(target, _mode(src))
-            present.append({'path': rel, 'mode': _mode(src)})
+            owner = src.stat()
+            present.append({'path': rel, 'mode': _mode(src), 'uid': owner.st_uid, 'gid': owner.st_gid})
         else:
             absent.append(rel)
     meta = {
@@ -279,6 +293,68 @@ def snapshot(root, dest, extra=None):
     return meta
 
 
+def assert_restore_authority(root, dest, meta):
+    """Fail-closed execution-floor and approval-generation checks for a restore.
+
+    Shared by the ordinary restore and the read-only rollback pre-check so the
+    pre-check can never accept a snapshot that the restore would refuse.
+    """
+    root = Path(root)
+    dest = Path(dest)
+    files_dir = dest / 'files'
+    from frp_server_config import (assert_server_execution_payload_compatible,
+        load_server_execution_record,server_execution_migration_required,ConfigError,
+        snapshot_owns_execution_migration)
+    # Only the exact approval this snapshot's own upgrade migrated from the
+    # prior operator profile may be undone with it; any other generation
+    # (reapproval, withdrawal, foreign) keeps the floor.
+    owned=snapshot_owns_execution_migration(root,dest)
+    if not owned:
+        assert_server_execution_payload_compatible(root,files_dir)
+    # Software rollback is not execution-approval rollback. An ordinary
+    # transaction's snapshot is taken under the existing lifecycle lock;
+    # a different generation means it is not a valid authority snapshot.
+    config_rel="etc/drlink/config.json"
+    config_items=[item for item in meta.get("present") or [] if item.get("path")==config_rel]
+    snapshot_config=files_dir/config_rel
+    live_marker=server_execution_migration_required(root)
+    if live_marker or (config_items and snapshot_config.is_file()):
+        archived=None
+        if config_items and snapshot_config.is_file():
+            if snapshot_config.is_symlink():
+                raise ConfigError("Unsafe software rollback config")
+            archived=json.loads(snapshot_config.read_text(encoding="utf-8"))
+        if owned and (len(config_items)!=1 or not isinstance(archived,dict)
+                or "server_execution_identity" in archived or config_rel in (meta.get("absent") or [])):
+            raise ConfigError("UEI_SECURITY_FLOOR: migrated approval snapshot is not a pre-migration configuration")
+        if not owned and (live_marker or (isinstance(archived,dict) and "server_execution_identity" in archived)):
+            live=load_server_execution_record(root) if live_marker else None
+            if (len(config_items)!=1 or not isinstance(archived,dict)
+                    or archived.get("server_execution_identity")!=live
+                    or config_rel in (meta.get("absent") or [])):
+                raise ConfigError("UEI_SECURITY_FLOOR: software rollback cannot replace local execution approval generation")
+    return owned
+
+
+def _restore_owner(tmp, item, target):
+    """Give a restored file its recorded owner; service accounts read some files by group.
+
+    A snapshot from a release that did not record ownership keeps the owner of
+    the file it replaces.
+    """
+    uid, gid = item.get('uid'), item.get('gid')
+    if uid is None or gid is None:
+        if not target.is_file():
+            return
+        live = target.stat()
+        uid, gid = live.st_uid, live.st_gid
+    try:
+        os.chown(tmp, int(uid), int(gid))
+    except PermissionError:
+        if os.geteuid() == 0:
+            raise
+
+
 def restore(root, dest):
     root = Path(root)
     dest = Path(dest)
@@ -286,6 +362,13 @@ def restore(root, dest):
     if not meta_path.is_file():
         return None
     meta = json.loads(meta_path.read_text(encoding='utf-8'))
+    # The files replaced below include the modules this program runs from: load all it needs afterwards now.
+    import sqlite3
+    import drlink_control_db  # noqa: F401
+    import frp_control_locks  # noqa: F401
+    from frp_frontend import return_external_intent
+    from frp_server_config import undo_unused_execution_cutover
+    assert_restore_authority(root, dest, meta)
     files_dir = dest / 'files'
     for item in meta.get('present') or []:
         rel = str(item.get('path') or '')
@@ -299,6 +382,7 @@ def restore(root, dest):
         tmp = target.with_name(target.name + '.restore.tmp')
         shutil.copy2(str(src), str(tmp))
         mode = int(item.get('mode') or _mode(src))
+        _restore_owner(tmp, item, target)
         os.chmod(tmp, mode)
         tmp.replace(target)
     for rel in meta.get('absent') or []:
@@ -308,6 +392,16 @@ def restore(root, dest):
         target = root / rel
         if target.is_file() or target.is_symlink():
             target.unlink()
+    try:
+        return_external_intent(root, files_dir)
+    except (OSError, ValueError) as exc:
+        print('WARNING: %s could not be returned to the older format (%s)'
+              % ('/etc/drlink/frontend-external-vhosts.json', exc), file=sys.stderr)
+    try:
+        undo_unused_execution_cutover(root, files_dir)
+    except sqlite3.Error as exc:
+        # The older release ignores these marks; only a later upgrade would miss hosts enrolled until then.
+        print('WARNING: the execution cutover could not be undone (%s)' % type(exc).__name__, file=sys.stderr)
     return meta
 
 
@@ -338,6 +432,84 @@ def _restore_enabled(unit, enabled):
     return True
 
 
+CONTROL_SOCKET_UNIT = 'drlink-mcp-bridge.service'
+CONTROL_SOCKET_DIRS = ('/run/drlink', '/run/drlink-mcp-control')
+# Longer than RestartSec, so a service that dies right after its start is seen.
+SETTLE_SECONDS = 3
+# Older releases give the MCP authority 5 s to open the control DB and create its socket, and give up otherwise.
+BRIDGE_START_SECONDS = 8
+BRIDGE_ATTEMPTS = 5
+
+
+def _control_socket(unit):
+    shown = _run_systemctl_query(['show', '-p', 'Environment', '--value', unit])
+    if shown is None:
+        return None
+    path = Path('/run/drlink/mcp-control.sock')
+    for word in (shown.stdout or '').split():
+        if word.startswith('DRLINK_MCP_CONTROL_SOCKET='):
+            path = Path(word.split('=', 1)[1])
+    return path
+
+
+def _clear_stale_control_socket(unit):
+    """Remove the control socket that a killed process left; True when the path is free.
+
+    Releases without RuntimeDirectory= refuse to start while the path exists.
+    Call only after the unit stopped. A socket that still answers, another file
+    type and any other directory are left alone, and the restore fails instead.
+    """
+    path = _control_socket(unit)
+    if path is None:
+        return False
+    if not os.path.lexists(path):
+        return True
+    if str(path.parent) not in CONTROL_SOCKET_DIRS or not stat.S_ISSOCK(os.lstat(path).st_mode):
+        return False
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(3)
+        if probe.connect_ex(str(path)) != errno.ECONNREFUSED:
+            return False
+    path.unlink()
+    return True
+
+
+def _invocations(units):
+    """Which start of each unit is running; a crash and restart changes it."""
+    found = {}
+    for unit in units:
+        shown = _run_systemctl_query(['show', '-p', 'InvocationID', '--value', unit])
+        found[unit] = None if shown is None else (shown.stdout or '').strip()
+    return found
+
+
+def _bridge_stays_up(unit):
+    """True once its authority answers, or when it outlived the time in which older releases give up."""
+    first, end = _invocations([unit])[unit], time.monotonic() + BRIDGE_START_SECONDS
+    while True:
+        if first is None or _unit_state(unit).get('active') != 'active' or _invocations([unit])[unit] != first:
+            return False
+        path = _control_socket(unit)
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(3)
+            if path is not None and probe.connect_ex(str(path)) == 0:
+                return True
+        if time.monotonic() >= end:
+            return True
+        time.sleep(0.5)
+
+
+def _start_bridge(unit):
+    """An older release loses its start against the other services opening a large control DB: try again."""
+    for attempt in range(BRIDGE_ATTEMPTS):
+        time.sleep(attempt * SETTLE_SECONDS)
+        if not _systemctl(['stop', unit], timeout=60) or not _clear_stale_control_socket(unit):
+            return False
+        if _systemctl(['start', unit], timeout=60) and _bridge_stays_up(unit):
+            return True
+    return False
+
+
 def _restore_active(unit, item):
     existed = _unit_existed(item)
     active = item.get('active')
@@ -348,8 +520,8 @@ def _restore_active(unit, item):
         current = _unit_state(unit)
         if current.get('query_errors'):
             return False
-        if current.get('active') != 'active':
-            return True
+        if current.get('active') in ('inactive', 'failed', 'unknown'):
+            return True         # anything else runs, or is about to be started again
         if not _systemctl(['stop', unit], timeout=60):
             current = _unit_state(unit)
             if current.get('query_errors'):
@@ -360,7 +532,9 @@ def _restore_active(unit, item):
             return False
         return current.get('active') != 'active'
     if active == 'active':
-        return _systemctl(['restart', unit], timeout=60)
+        if unit != CONTROL_SOCKET_UNIT:
+            return _systemctl(['restart', unit], timeout=60)
+        return _start_bridge(unit)
     if active in ('inactive', 'failed'):
         if not _systemctl(['stop', unit], timeout=60):
             return False
@@ -371,7 +545,16 @@ def _restore_active(unit, item):
     return True
 
 
-def apply_service_states(meta, skip=False):
+def _remove_enablement(root, unit):
+    """An absent unit leaves no link that starts it at boot."""
+    units = Path(root) / 'etc/systemd/system'
+    for directory in [*units.glob('*.wants'), *units.glob('*.requires')]:
+        link = directory / unit  # a pattern would not match a link to a missing file
+        if link.is_symlink():
+            link.unlink()
+
+
+def apply_service_states(meta, skip=False, root=None):
     """Restore enabled/active semantics for project units after file restore."""
     if skip or not meta:
         return True
@@ -382,9 +565,27 @@ def apply_service_states(meta, skip=False):
         return True
     # Do not mutate services when their current state cannot be observed.
     # Later verification must not confuse a query failure with an absent unit.
+    answer = _run_systemctl_query(['show', '-p', 'Version', '--value'])
+    if answer is None or answer.returncode or not (answer.stdout or '').strip():
+        return False
     items = list(services.get('units') or [])
     if services.get('nginx'):
         items.append(services['nginx'])
+    try:
+        for item in items:
+            if root is not None and item.get('unit') and not _unit_existed(item):
+                _remove_enablement(root, str(item['unit']))
+    except OSError:
+        return False
+    # The reload changes how the running bridge has to report to its watchdog, which would kill it and leave its
+    # control socket behind. It stops first and comes back last, when the other services have opened the control DB.
+    items.sort(key=lambda item: item.get('unit') == CONTROL_SOCKET_UNIT)
+    if items and items[-1].get('unit') == CONTROL_SOCKET_UNIT:
+        _systemctl(['stop', CONTROL_SOCKET_UNIT], timeout=60)
+    # Units are observed as the restored files describe them. Until this reload
+    # SELinux may refuse to say anything about a running unit whose file is gone.
+    if not _systemctl(['daemon-reload'], timeout=30):
+        return False
     for item in items:
         unit = str(item.get('unit') or '')
         if not unit:
@@ -392,11 +593,9 @@ def apply_service_states(meta, skip=False):
         current = _unit_state(unit)
         if current.get('query_errors'):
             return False
-    if not _systemctl(['daemon-reload'], timeout=30):
-        return False
-    for item in services.get('units') or []:
+    for item in items:
         unit = str(item.get('unit') or '')
-        if not unit:
+        if not unit or item is services.get('nginx'):
             continue
         if _unit_existed(item):
             if not _restore_enabled(unit, item.get('enabled')):
@@ -421,6 +620,11 @@ def verify_service_states(meta, skip=False):
         return True
     if not _systemctl_executable():
         return True
+    running = [str(item['unit']) for item in services.get('units') or []
+               if item.get('unit') and _unit_existed(item) and item.get('active') == 'active']
+    before = _invocations(running)
+    if running:
+        time.sleep(SETTLE_SECONDS)
     for item in services.get('units') or []:
         unit = str(item.get('unit') or '')
         if not unit:
@@ -441,6 +645,8 @@ def verify_service_states(meta, skip=False):
             return False
         if expected_active in ('inactive', 'failed') and current.get('active') == 'active':
             return False
+    if None in before.values() or _invocations(running) != before:
+        return False
     nginx = services.get('nginx') or {}
     if nginx:
         current = _unit_state('nginx.service')
@@ -475,7 +681,7 @@ def main(argv=None):
         'FRP_INSTALL_TXN_HOOK_SYSTEMCTL'
     )
     if args.apply_services:
-        if not apply_service_states(meta, skip=skip):
+        if not apply_service_states(meta, skip=skip, root=args.root):
             sys.stderr.write('ERROR: service-state restoration failed\n')
             return 1
         if not verify_service_states(meta, skip=skip):

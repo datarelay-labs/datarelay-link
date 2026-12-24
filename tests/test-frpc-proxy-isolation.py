@@ -83,4 +83,87 @@ class Isolation(unittest.TestCase):
         c.process.terminate();c.process.wait(timeout=3)
         self.assertIsNone(live_status(self.config,'a'*32))
 
+    def test_atomic_config_event_and_unchanged_generation_not_reparsed(self):
+        self.apply(HEADER+proxy('a',6000))
+        if self.s._watch.fd is None:
+            self.skipTest("inotify unavailable")
+        self.s._tick()
+        # Drain the initial config write / child log before measuring idle.
+        self.s._wait()
+        self.s._tick()
+        with patch.object(self.s, 'reconcile', wraps=self.s.reconcile) as reconcile:
+            for _ in range(5):
+                self.s._tick()
+            self.assertEqual(reconcile.call_count,0)
+            tmp=self.config.with_suffix('.new')
+            tmp.write_text(HEADER+proxy('a',6000)+proxy('b',6001))
+            os.replace(tmp,self.config)
+            deadline=time.monotonic()+2
+            while 'b' not in self.s.children and time.monotonic()<deadline:
+                self.s._wait()
+                self.s._tick()
+            self.assertIn('b',self.s.children)
+            self.assertGreaterEqual(reconcile.call_count,1)
+
+    def test_heartbeat_reduces_status_writes_and_keeps_readiness_fresh(self):
+        self.apply(HEADER+proxy('a',6000))
+        c=self.s.children['a']
+        c.connected=c.ready=True
+        with patch.dict(os.environ,{'INVOCATION_ID':'a'*32}):
+            with patch('drlink_frpc_supervisor.private_write',wraps=private_write) as write:
+                self.s._publish()
+                for _ in range(20):
+                    self.s._publish()
+                self.assertEqual(write.call_count,1)
+                c.ready=False
+                self.s._publish()
+                self.assertEqual(write.call_count,2)
+                self.s._next_status=0
+                self.s._publish()
+                self.assertEqual(write.call_count,3)
+
+    def test_lost_watch_fallback_and_invalid_config_fail_closed(self):
+        self.apply(HEADER+proxy('a',6000))
+        original=self.s.children['a'].process.pid
+        if self.s._watch.fd is not None:
+            self.s._unregister(self.s._watch.fd)
+            self.s._watch.close()
+        self.config.write_text(HEADER+proxy('a',6000)+proxy('a',6001))
+        self.s._next_check=0
+        snap=self.s._tick()
+        self.assertEqual(snap['config_hash'],'')
+        self.assertEqual(self.s.children['a'].process.pid,original)
+        self.config.write_text(HEADER+proxy('a',6000)+proxy('b',6001))
+        self.s._next_check=0
+        self.s._tick()
+        self.assertIn('b',self.s.children)
+        self.assertEqual(self.s.children['a'].process.pid,original)
+
+    def test_a_configuration_that_cannot_be_applied_is_reported_once(self):
+        import contextlib,io
+        self.config.write_text(HEADER+proxy('a',6000));out=io.StringIO()
+        with contextlib.redirect_stdout(out),patch('drlink_frpc_supervisor.Child',side_effect=ValueError('system account is missing')):
+            for _ in range(3):
+                self.s._next_check=0;self.s._reconcile_needed=True;self.s._tick()
+        self.assertEqual(out.getvalue().count('system account is missing'),1)
+        self.assertEqual(self.s.config_hash,'')
+        self.s._reconcile_needed=True;self.s._tick()
+        self.assertIsNone(self.s._problem)
+    def test_dead_child_restarts_only_after_backoff(self):
+        self.apply(HEADER+proxy('a',6000)+proxy('b',6001))
+        a=self.s.children['a'].process.pid
+        b=self.s.children['b'].process.pid
+        self.s.children['b'].process.terminate()
+        self.s.children['b'].process.wait(timeout=3)
+        self.s._next_check=0
+        self.s._tick()
+        self.assertNotIn('b',self.s.children)
+        self.assertEqual(self.s.config_hash,'')
+        self.s._tick()
+        self.assertNotIn('b',self.s.children)
+        self.s.retry_after['b']=time.monotonic()-1
+        self.s._tick()
+        self.assertNotEqual(self.s.children['b'].process.pid,b)
+        self.assertEqual(self.s.children['a'].process.pid,a)
+
 if __name__=='__main__':unittest.main()

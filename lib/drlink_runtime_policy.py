@@ -33,7 +33,7 @@ from drlink_control_db import (
     runtime_dir,
     utc_now_iso,
 )
-from drlink_control_plane import ControlPlane, coherent_read
+from drlink_control_plane import ControlPlane, RequestSpoolMaintenance, canonical_ip, coherent_read
 import drlink_transitions as _transitions
 
 DECISION_ALLOW = "ALLOW"
@@ -107,8 +107,12 @@ def root_from_cfg(cfg: Optional[dict] = None) -> Optional[str]:
     return None
 
 
-def open_plane(cfg: Optional[dict] = None, root: Optional[str] = None) -> ControlPlane:
-    return ControlPlane(root or root_from_cfg(cfg))
+def open_plane(cfg: Optional[dict] = None, root: Optional[str] = None, *,
+               spool_maintenance: Optional[RequestSpoolMaintenance] = None) -> ControlPlane:
+    resolved = root or root_from_cfg(cfg)
+    if spool_maintenance is None:
+        return ControlPlane(resolved)
+    return ControlPlane(resolved, spool_maintenance=spool_maintenance)
 
 
 @coherent_read
@@ -116,32 +120,28 @@ def generation_status(
     plane: ControlPlane, plane_name: str, *, validated_revision: Optional[int] = None
 ) -> dict:
     if validated_revision is None:
-        # Direct CLI and standalone callers retain the complete integrity and
-        # foreign-key scan. Only an already-validated runtime cache may opt out.
-        st = plane.status()
+        # Direct CLI and standalone callers verify everything this decision can
+        # read. Only an already-validated runtime cache may opt out.
+        st = plane.decision_status()
     else:
-        # PolicyCache/ControlPlaneCache validated the exact DB fingerprint
-        # (including a full integrity check on first load and every change).
-        # Check revision and ALL active plane generations on the request's own
-        # SQLite connection; any racing update is a fail-closed mismatch.
+        # PolicyCache/ControlPlaneCache validated the exact DB fingerprint on
+        # first load and on every change. Check the revision and this plane's
+        # generation on the request's own SQLite connection; any racing update
+        # is a fail-closed mismatch.
         rev = plane.current_revision()
-        gens = {
-            row["plane"]: dict(row)
-            for row in plane.conn.execute("SELECT * FROM runtime_generations")
-        }
-        valid = rev == int(validated_revision)
         st = {
             "revision": rev,
-            "generations": gens,
-            "db_healthy": valid,
-            "mismatch": not valid or any(
-                row.get("status") == "mismatch"
-                or (row.get("status") == "active" and row.get("generation") != rev)
-                for row in gens.values()
-            ),
+            "generations": {
+                row["plane"]: dict(row)
+                for row in plane.conn.execute("SELECT * FROM runtime_generations")
+            },
+            "db_healthy": rev == int(validated_revision),
         }
+    # Each Access Plane is judged on its own generation. A shared change moves
+    # the one revision every plane is compared with, and a failed activation
+    # marks every plane, so nothing another plane reports can add to this.
     gen = (st.get("generations") or {}).get(plane_name) or {}
-    mismatch = bool(st.get("mismatch"))
+    mismatch = not st.get("db_healthy") if validated_revision is not None else False
     if gen.get("status") == "mismatch":
         mismatch = True
     if gen.get("status") == "active" and gen.get("generation") != st.get("revision"):
@@ -168,9 +168,9 @@ def cached_generation_status(plane: ControlPlane, plane_name: str, validated_rev
 
 
 def _expiry_relay_for(root: Optional[str]) -> Optional[str]:
-    """Relay socket for an enforcement process that cannot write the Control DB (the egress account).
+    """Relay socket for an enforcement process that cannot write the Control DB.
 
-    Root services (drlink-access, the MCP Bridge) can write the DB and record the observation themselves.
+    A root service (the MCP control authority) can write the DB and records the observation itself.
     """
     try:
         if os.access(db_path(root), os.W_OK):
@@ -199,11 +199,11 @@ def parse_remote_addr(remote_addr: str) -> str:
         end = text.find("]")
         if end > 1:
             host = text[1:end]
-            return str(ipaddress.ip_address(host))
+            return str(canonical_ip(host))
     if ":" in text and text.count(":") == 1:
         host = text.rsplit(":", 1)[0]
-        return str(ipaddress.ip_address(host))
-    return str(ipaddress.ip_address(text))
+        return str(canonical_ip(host))
+    return str(canonical_ip(text))
 
 
 def build_proxy_map(plane: ControlPlane) -> dict[str, dict]:
@@ -243,7 +243,11 @@ def build_proxy_map(plane: ControlPlane) -> dict[str, dict]:
             "public_port": svc["public_port"],
             "client_label": label,
             "hostname": hostname,
-            "enabled": bool(svc["enabled"]),
+            # The legacy/public TCP policy lane must never grant FQDN intent.
+            # A future qualified internal lane needs an explicit admission
+            # contract; a generic enabled bit is not that contract.
+            "enabled": bool(svc["enabled"]) and not (
+                "publication_mode" in svc.keys() and svc["publication_mode"] == "fqdn"),
             "target_mode": svc["target_mode"],
             "target_host": svc["target_host"],
             "target_port": int(svc["target_port"] or 0),
@@ -425,6 +429,42 @@ def authorize_remote(
     return result
 
 
+def authorize_remote_together(plane: ControlPlane, requests: list, validated_revision: Optional[int] = None) -> list:
+    """One verdict, or the exception that prevented it, for each ``(proxy_name, source_ip)``.
+
+    All are decided on one read snapshot. It is verified as completely as for a single decision, by the first of
+    them; the others are bound to the revision that verification covered.
+    """
+    if len(requests) != 1:
+        return _authorize_remote_on_snapshot(plane, requests, validated_revision)
+    extra = {} if validated_revision is None else {"validated_revision": validated_revision}
+    try:
+        return [authorize_remote(plane, proxy_name=requests[0][0], source_ip=requests[0][1], **extra)]
+    except Exception as exc:
+        return [exc]
+
+
+@coherent_read
+def _authorize_remote_on_snapshot(plane: ControlPlane, requests: list, validated_revision: Optional[int]) -> list:
+    verdicts, unusable = [], None
+    for proxy_name, source_ip in requests:
+        if unusable is not None:
+            verdicts.append(dict(unusable, proxy_name=proxy_name, source_ip=source_ip))
+            continue
+        try:
+            verdict = authorize_remote(
+                plane, proxy_name=proxy_name, source_ip=source_ip, validated_revision=validated_revision)
+        except Exception as exc:
+            verdicts.append(exc)
+            continue
+        verdicts.append(verdict)
+        if verdict.get("reason") in (REASON_DB_UNAVAILABLE, REASON_GENERATION_MISMATCH):
+            unusable = verdict  # the snapshot itself; do not read it again for every visitor
+        elif verdict.get("reason") != REASON_AUTHORIZATION_ERROR:
+            validated_revision = verdict.get("db_revision")
+    return verdicts
+
+
 @coherent_read
 def authorize_internet(
     plane: ControlPlane,
@@ -545,6 +585,7 @@ def authorize_fixed_tcp(
     source_ip: str,
     validated_revision: Optional[int] = None,
     admitted: bool = False,
+    candidate_ips: Optional[list[str]] = None,
 ) -> dict:
     gen = generation_status(plane, "internet", validated_revision=validated_revision)
     result = {
@@ -557,6 +598,7 @@ def authorize_fixed_tcp(
         "hostname": None,
         "port": None,
         "relay_name": None,
+        "authorized_candidates": [],
     }
     if not gen["healthy"]:
         result["reason"] = REASON_GENERATION_MISMATCH if gen["mismatch"] else REASON_DB_UNAVAILABLE
@@ -613,9 +655,11 @@ def authorize_fixed_tcp(
         hostname=result["hostname"],
         port=result["port"],
         protocol="tcp",
+        candidate_ips=candidate_ips,
         validated_revision=validated_revision,
         admitted=admitted,
     )
+    result["authorized_candidates"] = list(policy.get("authorized_candidates") or [])
     result["decision"] = policy["decision"]
     result["reason"] = policy["reason"]
     result["policy_generation"] = policy.get("policy_generation")
@@ -881,8 +925,10 @@ def sync_enrolled_client(
 class ControlPlaneCache:
     """Thread-safe ControlPlane handle with revision/generation fingerprinting."""
 
-    def __init__(self, config_path: Path):
+    def __init__(self, config_path: Path, access_plane: Optional[str] = None):
+        """``access_plane`` names the one plane this process enforces; None judges all of them."""
         self.config_path = Path(config_path)
+        self.access_plane = access_plane
         self.lock = threading.RLock()
         self.cfg: dict = {}
         self.plane: Optional[ControlPlane] = None
@@ -904,22 +950,29 @@ class ControlPlaneCache:
         self.db_identity = None
 
     def _fingerprint(self, plane: ControlPlane) -> tuple:
-        return self._coherent_fingerprint(plane)
+        return self._coherent_fingerprint(plane, self.access_plane)
+
+    def _verified_state(self, plane: ControlPlane) -> dict:
+        if self.access_plane is None:
+            return plane.status()
+        return generation_status(plane, self.access_plane)
 
     @staticmethod
     @coherent_read
-    def _coherent_fingerprint(plane: ControlPlane) -> tuple:
+    def _coherent_fingerprint(plane: ControlPlane, access_plane: Optional[str] = None) -> tuple:
         # This is only a change detector.  Calling status() here performs a
         # full SQLite integrity/foreign-key scan even when the database is
         # unchanged; NewUserConn authorization immediately performs its own
         # fail-closed status() on the request-private connection.  Keep this
-        # path lightweight, while reload() still runs the full check whenever
-        # the fingerprint changes (and for every forced reload).
+        # path lightweight, while reload() still verifies all that a decision
+        # reads whenever the fingerprint changes (and for every forced reload).
         revision = plane.current_revision()
         mismatch = False
         for row in plane.conn.execute(
-            "SELECT generation, status FROM runtime_generations"
+            "SELECT plane, generation, status FROM runtime_generations"
         ):
+            if access_plane is not None and row["plane"] != access_plane:
+                continue
             if row["status"] == "mismatch" or (
                 row["status"] == "active" and row["generation"] != revision
             ):
@@ -934,7 +987,7 @@ class ControlPlaneCache:
         # SQLite WAL commits can change authoritative policy rows without
         # changing the main drlink.db inode/size/mtime or config revision.
         # A long-lived read-only connection observes commits via data_version,
-        # forcing an integrity check even for same-revision external writes.
+        # forcing verification even for same-revision external writes.
         db_data_version = int(plane.conn.execute("PRAGMA data_version").fetchone()[0])
         return (revision, mismatch, db_fp, str(db), db_data_version)
 
@@ -968,7 +1021,7 @@ class ControlPlaneCache:
                 fp = self._fingerprint(self.plane)
                 if not force and fp == self.fingerprint and self.load_error is None:
                     return
-                st = self.plane.status()
+                st = self._verified_state(self.plane)
                 if not st.get("db_healthy"):
                     self.load_error = "control DB unhealthy"
                     self.fingerprint = fp
@@ -1017,7 +1070,7 @@ class ControlPlaneCache:
             conn.execute("BEGIN")
             revision = plane.current_revision()
             if self.fingerprint is None or revision != int(self.fingerprint[0]):
-                status = plane.status()
+                status = self._verified_state(plane)
                 if not status.get("db_healthy") or status.get("mismatch"):
                     raise ControlPlaneError("control DB unhealthy or runtime generation mismatch")
             plane._validated_revision = revision

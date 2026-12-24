@@ -326,14 +326,30 @@ class ServeLifecycle(unittest.TestCase):
             seen["sync"].append(state)
             state._servers.update(servers)
 
+        stop = threading.Event()
+
         def fake_effective(state):
             seen["effective"].append(state)
+            stop.set()      # ask serve() to shut down once startup has published its state
 
-        with mock.patch.object(TCP.RT, "PolicyCache", return_value=mock.MagicMock()), \
-                mock.patch.object(TCP, "sync_listeners", side_effect=fake_sync), \
-                mock.patch.object(TCP, "_write_effective", side_effect=fake_effective), \
-                mock.patch.object(TCP.time, "sleep", side_effect=KeyboardInterrupt):
-            TCP.serve(Path("/nonexistent/config.json"))
+        outcome = {}
+
+        def run():
+            try:
+                with mock.patch.object(TCP.RT, "PolicyCache", return_value=mock.MagicMock()), \
+                        mock.patch.object(TCP, "sync_listeners", side_effect=fake_sync), \
+                        mock.patch.object(TCP, "_write_effective", side_effect=fake_effective):
+                    TCP.serve(Path("/nonexistent/config.json"), stop_event=stop)
+            except BaseException as exc:      # noqa: BLE001 - reported below
+                outcome["error"] = exc
+
+        # serve() waits on its stop Event (not time.sleep); bound the wait so a regression
+        # in the shutdown path fails the test instead of hanging the whole suite.
+        runner = threading.Thread(target=run, name="serve-under-test", daemon=True)
+        runner.start()
+        runner.join(30)
+        self.assertFalse(runner.is_alive(), "serve() did not return after its stop event was set")
+        self.assertNotIn("error", outcome, outcome.get("error"))
         self.assertTrue(seen["sync"], "serve must synchronise listeners at startup")
         self.assertTrue(seen["effective"], "serve must publish effective state at startup")
         state = seen["sync"][0]

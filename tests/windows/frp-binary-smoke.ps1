@@ -12,12 +12,9 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Set-Location -LiteralPath $RepoRoot
 
-. .\windows\lib\FrpPaths.ps1
-. .\windows\lib\FrpCrypto.ps1
-. .\windows\lib\FrpState.ps1
-. .\windows\lib\FrpTls.ps1
-. .\windows\lib\FrpBootstrap.ps1
-. .\windows\lib\FrpAiExecutor.ps1
+# The same complete module set the product loads; a hand-picked subset here would
+# drift from the product the next time one module calls another.
+. (Join-Path $PSScriptRoot '_import.ps1')
 
 function Get-FrpSmokePython {
     foreach ($cand in @('python', 'python3')) {
@@ -35,8 +32,7 @@ if (-not (Test-Path -LiteralPath $zipPath)) {
 $artifactPath = "/artifacts/frp/$ver/frp_${ver}_windows_amd64.zip"
 
 $tempRoot = [System.IO.Path]::GetTempPath().TrimEnd('\', '/')
-$clientRoot = Join-Path $tempRoot ('frp-frpc-smoke-' + [guid]::NewGuid().ToString('N'))
-$env:FRP_WINDOWS_ROOT = $clientRoot
+$clientRoot = $env:FRP_WINDOWS_ROOT
 try {
     Initialize-FrpDirectories | Out-Null
     $env:FRP_ALLOCATOR_URL = 'https://127.0.0.1:65535/enroll'

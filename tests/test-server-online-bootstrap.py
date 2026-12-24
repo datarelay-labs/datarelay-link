@@ -8,6 +8,7 @@ import subprocess
 import select
 import time
 import tempfile
+import tarfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -143,7 +144,7 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
         self.assertEqual(len(assets), 4)
         mcp_assets = [ROOT / f'lib/native/{t}/{n}'
                       for t in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
-                      for n in ('drlink-mcp-server', 'mcp-server-build.json')]
+                      for n in ('drlink-mcp-server', 'mcp-server-build.json', 'drlink-egress-worker', 'drlink-relay')]
         self.assertLess(ONLINE.stat().st_size+core.stat().st_size+
                         sum(x.stat().st_size for x in assets + mcp_assets),
                         OFFLINE.stat().st_size*0.8)
@@ -151,35 +152,56 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
         self.assertEqual(sorted(p.name for p in (ROOT / 'dist').glob('bootstrap-server-core*')),
                          ['bootstrap-server-core.tar'])
         core = ROOT / 'dist/bootstrap-server-core.tar'
-        # The installer body minus every downloadable binary is shared by both
-        # CPUs; it must not carry either target's MCP binary or any FRP archive.
-        data = core.read_bytes()
-        lines = OFFLINE.read_bytes().split(b'\n')
-        for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'):
-            start = ('base64 -d >"$TMP/lib/native/%s/drlink-mcp-server" <<\'B64\'' % target).encode()
-            first_data_line = lines[lines.index(start) + 1]
-            self.assertGreater(len(first_data_line), 60)
-            self.assertIn(start, data)               # part boundary is kept
-            self.assertNotIn(first_data_line, data)  # payload is downloaded, not embedded
+        # Validate the exact byte boundaries, not the presence of a single
+        # base64 line: two unrelated JSON records or ELF headers can share
+        # a prefix even when the excluded payload is absent.
+        rows = re.findall(r'^\s*"([^"|]+)\|[0-9a-f]{64}\|[0-9]+"\s*$',
+                          ONLINE.read_text(), re.M)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(len(rows), len(set(rows)))
+        offline = OFFLINE.read_bytes()
+        offset = 0
+        with tarfile.open(core, 'r:') as archive:
+            self.assertEqual(archive.getnames(), [f'part-{i}' for i in range(len(rows)+1)])
+            for i, rel in enumerate(rows):
+                header = (f"base64 -d >\"$TMP/{rel}\" <<'B64'\n").encode()
+                start = offline.index(header, offset)
+                payload = start + len(header)
+                end = offline.index(b'\nB64\n', payload) + 1
+                segment = archive.extractfile(f'part-{i}').read()
+                expected = offline[offset:payload]
+                self.assertEqual(len(segment), len(expected), rel)
+                self.assertEqual(hashlib.sha256(segment).digest(),
+                                 hashlib.sha256(expected).digest(), rel)
+                self.assertGreater(end, payload, rel)
+                offset = end
+            tail = archive.extractfile(f'part-{len(rows)}').read()
+            self.assertEqual(len(tail), len(offline)-offset)
+            self.assertEqual(hashlib.sha256(tail).digest(),
+                             hashlib.sha256(offline[offset:]).digest())
         self.assertLess(core.stat().st_size, OFFLINE.stat().st_size * 0.25)
-    def assert_success(self, arch, native):
-        result = self.run_installer(arch=arch)
-        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        self.assertIn('EXACT_OFFLINE_BUNDLE_EXECUTION=PASS',result.stdout)
-        requests=self.log.read_text().splitlines()
-        self.assertEqual(len(requests),9)
+    def assert_downloads(self, arch, native):
+        requests = self.log.read_text().splitlines()
         target = 'x86_64-unknown-linux-gnu' if arch == 'x86_64' else 'aarch64-unknown-linux-gnu'
         other = 'aarch64-unknown-linux-gnu' if target.startswith('x86_64') else 'x86_64-unknown-linux-gnu'
-        self.assertEqual(requests[0],'dist/bootstrap-server-core.tar')
-        self.assertTrue(requests[1].endswith(native),requests)
-        # Host MCP artifacts first; the other target's pair is still needed to
-        # rebuild the exact offline bundle whose SHA256 is verified afterwards.
-        self.assertEqual(requests[2:4], [f'lib/native/{target}/drlink-mcp-server',
-                                         f'lib/native/{target}/mcp-server-build.json'])
-        self.assertEqual(requests[4:6], [f'lib/native/{other}/drlink-mcp-server',
-                                         f'lib/native/{other}/mcp-server-build.json'])
-        self.assertEqual(len(set(requests)),9)
-        self.assertEqual(self.marker.read_text().splitlines(),['--upgrade','--check'])
+        frp_assets = sorted(str(p.relative_to(ROOT)) for p in (ROOT/'third_party/frp').glob('*/binaries/*'))
+        self.assertEqual(len(frp_assets), 4)
+        host_frp = [rel for rel in frp_assets if rel.endswith(native)]
+        self.assertEqual(len(host_frp), 1)
+        # Host architecture first; the other architecture is needed to rebuild
+        # the exact offline installer. Every expected artifact must occur once.
+        names = ('drlink-egress-worker', 'drlink-relay', 'drlink-mcp-server', 'mcp-server-build.json')
+        expected = ['dist/bootstrap-server-core.tar'] + host_frp
+        expected += [f'lib/native/{t}/{name}' for t in (target, other) for name in names]
+        expected += [rel for rel in frp_assets if rel not in host_frp]
+        self.assertEqual(requests, expected)
+        self.assertEqual(len(requests), len(set(requests)))
+    def assert_success(self, arch, native):
+        result = self.run_installer(arch=arch)
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertIn('EXACT_OFFLINE_BUNDLE_EXECUTION=PASS', result.stdout)
+        self.assert_downloads(arch, native)
+        self.assertEqual(self.marker.read_text().splitlines(), ['--upgrade','--check'])
     def test_amd64(self):
         self.assert_success('x86_64','linux_amd64.tar.gz')
     def test_arm64(self):
@@ -189,7 +211,7 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
         result=self.run_installer(FRP_SERVER_PACKAGE_BASE_URL=base,TEST_BASE_URL=base)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('EXACT_OFFLINE_BUNDLE_EXECUTION=PASS',result.stdout)
-        self.assertEqual(len(self.log.read_text().splitlines()),9)
+        self.assert_downloads('x86_64', 'linux_amd64.tar.gz')
     def test_invalid_package_base_fails_before_any_download(self):
         for base in ('http://download.datarelay.run/test/x',
                      'https://user@download.datarelay.run/test/x',
@@ -206,6 +228,18 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
         self.assertIn('SHA256 mismatch',result.stderr)
         self.assertFalse(self.marker.exists())
         self.assertEqual(len(self.log.read_text().splitlines()),1)
+    def test_corrupted_native_worker_never_executes(self):
+        for arch, target in (('x86_64', 'x86_64-unknown-linux-gnu'),
+                             ('aarch64', 'aarch64-unknown-linux-gnu')):
+            with self.subTest(arch=arch):
+                rel = f'lib/native/{target}/drlink-egress-worker'
+                if self.log.exists():
+                    self.log.unlink()
+                result = self.run_installer(arch=arch, TEST_CORRUPT=rel)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('SHA256 mismatch: ' + rel, result.stderr)
+                self.assertFalse(self.marker.exists())
+                self.assertEqual(self.log.read_text().splitlines()[-1], rel)
     def test_timeout_never_executes(self):
         result=self.run_installer(TEST_FAIL='dist/bootstrap-server-core.tar')
         self.assertNotEqual(result.returncode,0)

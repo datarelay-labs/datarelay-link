@@ -5,13 +5,28 @@ Wants=drlink-server.service
 
 [Service]
 ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=6s
+TimeoutStartSec=30s
+TimeoutStopSec=5s
+RuntimeDirectory=drlink-mcp-control
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
 ExecStart=/usr/local/lib/drlink/drlink-mcp-server
 Environment=DRLINK_MCP_LISTEN=127.0.0.1
 Environment=DRLINK_MCP_PORT=6103
-Environment=DRLINK_MCP_CONTROL_SOCKET=/run/drlink/mcp-control.sock
+Environment=DRLINK_MCP_CONTROL_SOCKET=/run/drlink-mcp-control/mcp-control.sock
+# The local control authority runs with the interpreter that the installer chose.
+Environment=DRLINK_PYTHON=/usr/bin/python3
+Environment=DRLINK_MCP_NATIVE_OWNER_UNIT=drlink-mcp-bridge.service
+# The process that talks to the network gives up root once the local control
+# authority runs. That authority starts commands as the approved accounts.
+Environment=DRLINK_MCP_RUN_AS=drlink-mcp-net
 Restart=on-failure
 RestartSec=2
+# 78: invalid configuration. Restarting cannot fix it; the journal has the fix.
+RestartPreventExitStatus=78
 User=root
 Group=root
 NoNewPrivileges=true

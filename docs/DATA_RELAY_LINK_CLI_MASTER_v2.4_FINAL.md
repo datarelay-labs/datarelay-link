@@ -8,6 +8,9 @@
 
 ---
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) changes internal runtime ownership only. No new command, public tool, policy model, endpoint or role is introduced by NRA-1A/2A/2B/4A/3A. Existing CLI and security contracts below remain normative; implementation and qualification are tracked separately.
+
 ## 0. Purpose and authority
 
 This document is the single authoritative specification for Data Relay Link (DRLink)'s public CLI behavior.
@@ -147,9 +150,9 @@ When AI is asked to generate a command without further context, it should defaul
 
 ---
 
-## 2.4 Planned Agent-local customer proxy (owner decision 2026-12-11)
+## 2.4 Agent-local customer proxy (owner decision 2026-12-11)
 
-Future contract, not currently implemented: existing Server Enrollment wizard (Zero-Touch/manual) adds optional customer HTTP CONNECT proxy URL, default none. Initial native downloader uses the selected proxy; preserve the eight-character short entry and default command, only add the explicit downloader proxy option for selected hosts. Authentication is entered locally, not embedded in command/URL. Per-Agent local setting applies to Bootstrap, install/update, management, FRP control and survives restart/synchronize. No Server/OS-wide settings, no other application or local target traffic changes. Add only Agent `set proxy <URL>`, `show proxy`, `unset proxy`; extend status/diagnostics without credentials; existing remote-service and update grammar unchanged. No separate AI/MCP mutation surface in this scope. Reuse existing Controlled Egress engine for installer requests with authenticated expiring install/update grant; OS package manager resolves dependencies. No new proxy engine or package management. See [CLI Reference](CLI_REFERENCE.md), [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) and roadmap IE/AP.
+The Server Enrollment wizard asks for an optional customer HTTP CONNECT proxy URL, default none. Initial native downloader uses the selected proxy; preserve the eight-character short entry and default command, only add the explicit downloader proxy option for selected hosts. Authentication is entered locally, not embedded in command/URL. Per-Agent local setting applies to Bootstrap, install/update, management, FRP control and survives restart/synchronize. No Server/OS-wide settings, no other application or local target traffic changes. Add only Agent `set proxy <URL>`, `show proxy`, `unset proxy`; extend status/diagnostics without credentials; existing remote-service and update grammar unchanged. No separate AI/MCP mutation surface in this scope. Reuse existing Controlled Egress engine for installer requests with authenticated expiring install/update grant; OS package manager resolves dependencies. No new proxy engine or package management. See [CLI Reference](CLI_REFERENCE.md), [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) and roadmap IE/AP.
 
 # 3. Common command verbs
 
@@ -267,6 +270,8 @@ show managed-host ubuntu-prod agent
 show managed-host ubuntu-prod addresses
 show managed-host ubuntu-prod remote-services
 ```
+
+Managed Services and Remote Service inspection displays a client-ready public connection: SSH command with `<username>`, HTTP/HTTPS URL with the allocated public port or configured public-scheme FQDN, RDP command, or generic host:port. A URL shown as proposed is not confirmed from outside yet: with `UNVERIFIED` the Server already serves the hostname, with `PENDING_INGRESS` it does not. Statuses remain authoritative. Standard origin-port hints are display-only for legacy unclassified TCP; they must not classify Service Objects or change publication behavior.
 
 Agent lifecycle is local to the Agent Host.
 
@@ -773,7 +778,7 @@ Review each referencing Rule with `set ai-access <RULE>` to select a replacement
 
 ### MCP Server Settings and AI Access workflow
 
-The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; only This Server Rules include allowed execution accounts and a default. Managed Hosts keep existing Agent execution with centrally managed AI Access and no additional Agent configuration. System owns shared infrastructure and the local Server execution safety ceiling, not a second independent user-facing account wizard. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. These are target requirements pending exact-candidate implementation and E2E.
+The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; UEI extends execution-account selection to qualified Managed Hosts: configure one existing host default locally, reuse AI Access for authorization, and optionally select another explicitly allowed account. The Linux development source implements this local and Rule account interface; installed and exact-candidate qualification remain pending. System owns shared infrastructure and the host-local execution ceiling; reuse existing guided setup, not a separate policy system. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. Exact-candidate qualification and user E2E remain pending.
 
 
 AI Access uses an authenticated AI Identity as its source.
@@ -1616,6 +1621,153 @@ set remote-service ssh-access destination this-host service ssh enabled
 The Agent Host accepts `this-host` or a registered Network Object / supported Managed Host name as the destination. A literal IP or FQDN must first be registered as a Network Object on the Server, then synchronized to the Agent; the Agent never creates Server-owned objects. A new Remote Service name creates a service; an existing name opens its edit Wizard and Review shows Before / After.
 
 ---
+
+## 32.1 HTTP/HTTPS publication by hostname
+
+### Server, once
+
+```text
+set server publication-domain remote.example.com
+set server web-publishing enabled review
+set server web-publishing enabled
+system certificate remote-service wildcard set cloudflare
+```
+
+`set server publication-domain` prints the one DNS record that all names need and what DNS answers now:
+
+```text
+*.remote.example.com.  A  203.0.113.10
+```
+
+The administrator makes that record once. The product never changes an address record. `system diagnostics` checks
+the record, the certificate and every published name again at any time.
+
+Enabling needs the `single443` deployment, the nginx stream module with `ssl_preread` and systemd 239 or newer.
+TCP/443 is shared with the existing services. TCP/80 is used for plain HTTP names, redirects and HTTP-01 when no
+other program holds it; otherwise names are served by HTTPS only and the command says so. Existing Port services keep
+their endpoints. `set server web-publishing disabled` ends the connections of published names and keeps their settings.
+
+### Publish
+
+```text
+set service-object web8080 type tcp port 8080 application http
+set remote-service portal service web8080 enabled
+set remote-service portal hostname shop
+set remote-service portal hostname app.example.org
+set remote-service portal hostname auto
+set managed-host branch remote-service portal service web8080 enabled
+show managed-host branch remote-services
+```
+
+A **new** Remote Service whose Service Object says `application http` or `https` is published by hostname. This is the
+same on Linux, macOS and Windows Agents, on the Server, in the Wizard and in a ConfigurationBundle.
+`publication port` asks for a Port instead. Services that exist, Service Objects without an application, and other TCP
+services keep their Port. A `hostname` on a new web service never turns it into a Port service. When the Server does
+not answer, a new web service is refused instead of being given a Port that nobody asked for.
+
+`public-scheme http|https`, `tls server|passthrough`, `origin-host`, `origin-tls-name` and `origin-trust` are optional.
+An HTTPS target needs a CA stored with `system certificate remote-service import-origin-trust <NAME> <CA>`; its
+certificate is verified against exactly that CA and name.
+
+### The name
+
+| `hostname` | Result |
+|---|---|
+| left out, or `auto` | `<Managed Host name>-<Remote Service name>.<publication-domain>` |
+| `shop` (one label) | `shop.<publication-domain>` |
+| `app.example.org` | exactly this name |
+
+- Automatic names are lower case; other characters become a hyphen; a label has at most 63 characters. `linux114` and
+  `web` give `linux114-web.remote.example.com`. A name in use gets `-2`, `-3` and so on.
+- In use means: another Remote Service, a name that is being replaced, a name or service of this Server, an operator's
+  own nginx virtual host, or a DNS record of its own that points to another server. A record for `www` elsewhere is
+  never taken over automatically. An operator may still choose such a name and is told what to correct.
+- The Server alone gives names, inside the transaction that stores them. Two requests at the same time get two names.
+- A name that was given stays. Renaming the Managed Host or the Remote Service, or another service that ends, changes
+  no existing URL.
+- The Wizard shows the name before anything is applied, and `Edit` changes it. The service ID, the Rules, the Agent
+  connection and the target do not depend on the name.
+
+### What the status means
+
+| Status | Meaning |
+|---|---|
+| `INGRESS_READY` | a check from outside, by the public name, has reached the service |
+| `UNVERIFIED` | the Server admits visitors and the Agent is connected, but the name was not confirmed from outside |
+| `PENDING_INGRESS` | the Server does not serve the name yet; it shows why |
+| `DISABLED` | the owner has switched the service off |
+
+The line `From outside` tells the result of that check. It follows DNS, connects, compares the certificate and asks for an
+answer:
+
+| From outside | Meaning |
+|---|---|
+| verified from DNS to the service | visitors can use it; only now the address is shown as `Endpoint` |
+| DNS is not set / DNS points elsewhere / DNS does not answer | the DNS record is missing, wrong or cannot be read |
+| not reachable | the public port does not lead to this Server |
+| TLS fails | the certificate that visitors get is not the one for this name |
+| not confirmed | the Rules do not allow this Server itself; one visit from an allowed address confirms the name |
+| the service does not answer | the way is right; the target is not |
+
+A name whose DNS is wrong affects no other name, Agent or Port.
+
+### Change the name
+
+`set remote-service <NAME> hostname <NAME|FQDN|auto>` keeps the old hostname in service, with all its connections, until
+the new one is verified from outside. Then the old one is withdrawn. Setting the old name again takes the change back.
+Until then the old name stays reserved. Nothing else is restarted.
+
+### Move a Port service to a hostname
+
+```text
+set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]
+show managed-host <HOST> remote-services moves
+set managed-host <HOST> remote-service <NAME> move finish
+set managed-host <HOST> remote-service <NAME> move cancel
+```
+
+After `start` both the Port and the hostname work. `finish` is refused until the hostname is verified from outside; it
+then releases the Port once the Agent has removed it, and the hostname keeps its connections. `cancel` withdraws the
+hostname and leaves the Port as it was, also after a `finish` that the Agent has not received yet.
+
+### Certificates
+
+One wildcard certificate for all names, obtained and renewed automatically:
+
+```text
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+```
+
+`set` asks for a Cloudflare API token without echo, or reads one line from standard input. The token is never an
+argument. It needs **Zone > Zone > Read** and **Zone > DNS > Edit**, for this one zone. The token is tried with one
+temporary record before it is stored. The Server proves the domain with a TXT record at `_acme-challenge`, which it
+removes again; it touches no other record. `staging` uses the test authority, whose certificates browsers do not trust.
+The certificate is renewed 30 days before it ends. A failure keeps the present certificate, is shown by `status` with
+its cause, and is tried again after 5 minutes, 15 minutes, 1 hour, 4 hours and then daily, or when the provider's limit
+ends. `remove` forgets the token; the certificate stays in use until it ends.
+
+Certificates for single names, and other certificate authorities:
+
+```text
+system certificate remote-service status
+system certificate remote-service issue <FQDN> [auto-renew]
+system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service rollback <SCOPE> <REVISION>
+system certificate remote-service revoke <SCOPE> <REVISION>
+```
+
+- A certificate for exactly one name comes before a wildcard. When it is expired, withdrawn or damaged, the name is
+  refused; a wildcard does not stand in for it.
+- A wildcard covers one label: `*.remote.example.com` covers `a.remote.example.com`, not `a.b.remote.example.com`.
+- A name that nobody published, a name of another Agent, and a Host that differs from the TLS name are refused.
+- Import, renewal and rollback take effect at once and keep existing connections. `revoke` stops using a certificate
+  here and removes its key; it does not revoke it at the CA.
+- `issue` uses HTTP-01, so TCP/80 must reach this Server.
 
 # 33. Relay Host Remote Service
 
@@ -2676,9 +2828,17 @@ system certificate preflight
 system update product
 system update engine
 system update check-engine
+system update check-rollback
+system update rollback
+system execution
 system support-bundle
 system uninstall
 ```
+
+`system update check-rollback` shows whether the last product update can be undone,
+and `system update rollback` undoes it after y/N confirmation. `system execution
+[status|configure|withdraw]` reviews, approves or withdraws the local OS accounts
+that AI commands may use; it is available on Server and Agent.
 
 `system history` displays only the current interactive CLI session's non-secret
 command history; `system clear` clears the terminal screen. These navigation
@@ -2728,7 +2888,7 @@ Data Relay Link — DRLink Server
 │   │   ├── Permission Objects
 │   │   └── Permission Groups
 │   ├── Enable Enforcement
-│   ├── Disable Enforcement
+│   ├── Disable Enforcement (DENY ALL)
 │   ├── Access Log
 │   └── Test / Explain
 │

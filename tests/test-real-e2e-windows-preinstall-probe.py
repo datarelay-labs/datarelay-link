@@ -142,7 +142,10 @@ class HarnessWiringTests(unittest.TestCase):
             if "drlink unset " not in line or "run_client_confirm_yes" in line:
                 continue
             total = line.count("drlink unset ")
-            answered = line.count("printf 'y\\n' | sudo /usr/local/bin/drlink unset ")
+            # The answer is written `y\n` in plain shell and `y\\n` inside a double-quoted run_server
+            # command (the quoting layer turns it back into `y\n`); both supply the confirmation.
+            answered = (line.count("printf 'y\\n' | sudo /usr/local/bin/drlink unset ")
+                        + line.count("printf 'y\\\\n' | sudo /usr/local/bin/drlink unset "))
             self.assertEqual(answered, total, "unanswered unset prompt: " + line.strip()[:110])
 
     def test_identity_check_ignores_transport_cr(self):

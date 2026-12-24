@@ -3,6 +3,7 @@
 
 Lock order (mandatory whenever an operation takes multiple locks):
 
+  0. mcp-tls-issuance.lock (TLS issuance and maintenance only)
   1. server-lifecycle.lock
   2. control-state.lock
   3. registry.lock
@@ -30,9 +31,9 @@ durable files that are only meaningful together, so it takes the full
 lifecycle → control-state → registry set via acquire_state_dir_control_locks
 and runs retention cleanup with already_locked=True.
 
-Backup and restore take lifecycle then control-state then registry, with a
-timeout, so they cannot block network operations indefinitely if a lifecycle
-holder is stuck.
+Backup and restore exclude TLS issuance first, then take lifecycle,
+control-state and registry. The issuance lock is never waited on while holding
+these locks, and the issuer releases lifecycle during external ACME I/O.
 
 durable_replace() lives here for the same reason: authoritative writers need
 one agreed answer for how a state file becomes visible, both against other
@@ -43,11 +44,13 @@ from __future__ import annotations
 
 import fcntl
 import os
+import stat
 import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
+TLS_ISSUANCE_LOCK_REL = "var/lib/drlink/mcp-tls-issuance.lock"
 LIFECYCLE_LOCK_REL = "var/lib/drlink/server-lifecycle.lock"
 CONTROL_STATE_LOCK_REL = "var/lib/drlink/control-state.lock"
 DEFAULT_TIMEOUT_SEC = 30
@@ -146,6 +149,38 @@ def _control_state_key(root):
     return str(control_state_lock_path(root).resolve())
 
 
+def _held_lifecycle():
+    held = getattr(_TLS, "lifecycle", None)
+    if held is None:
+        held = {}
+        _TLS.lifecycle = held
+    return held
+
+
+@contextmanager
+def _acquire_lifecycle_lock_path(path, timeout=DEFAULT_TIMEOUT_SEC):
+    """Reuse only this thread's actual held lifecycle lock, never a flag."""
+    key = str(Path(path).resolve())
+    held = _held_lifecycle()
+    if key in held:
+        yield held[key]
+        return
+    if _held_control_state():
+        raise LockTimeout("lifecycle lock must precede control-state lock")
+    with ExclusiveFileLock(path, timeout=timeout) as lock:
+        held[key] = lock
+        try:
+            yield lock
+        finally:
+            held.pop(key, None)
+
+
+@contextmanager
+def acquire_lifecycle_lock(root, timeout=DEFAULT_TIMEOUT_SEC):
+    with _acquire_lifecycle_lock_path(lifecycle_lock_path(root), timeout=timeout) as lock:
+        yield lock
+
+
 @contextmanager
 def acquire_control_state_lock(root, timeout=DEFAULT_TIMEOUT_SEC):
     """Acquire the coarse control-state lock for cross-authority mutations.
@@ -196,9 +231,33 @@ def mutation_lock(root=None, timeout=None, state_path=None):
 
 
 @contextmanager
+def acquire_tls_issuance_lock(root):
+    """Exclude the external TLS issuer before any lifecycle/DB writer lock."""
+    if _held_lifecycle() or _held_control_state():
+        raise LockTimeout("TLS issuance lock must precede lifecycle/control-state locks")
+    try:
+        lock = ExclusiveFileLock(Path(root) / TLS_ISSUANCE_LOCK_REL, timeout=0)
+        lock.__enter__()
+    except LockTimeout as exc:
+        raise LockTimeout("TLS issuance or maintenance in progress; retry later") from exc
+    try:
+        yield lock
+    finally:
+        lock.__exit__(None, None, None)
+
+
+@contextmanager
+def acquire_maintenance_locks(root, timeout=DEFAULT_TIMEOUT_SEC):
+    """A consistent TLS filesystem + DB snapshot or replacement, not an issuer wait."""
+    with acquire_tls_issuance_lock(root) as issuance:
+        with acquire_control_locks(root, timeout=timeout) as locks:
+            yield (issuance, *locks)
+
+
+@contextmanager
 def acquire_control_locks(root, timeout=DEFAULT_TIMEOUT_SEC, registry_rel="var/lib/drlink/runtime/client-inventory.json"):
     """Acquire lifecycle, control-state, then registry. Same order as documented."""
-    with ExclusiveFileLock(lifecycle_lock_path(root), timeout=timeout) as life:
+    with acquire_lifecycle_lock(root, timeout=timeout) as life:
         with acquire_control_state_lock(root, timeout=timeout) as ctrl:
             with ExclusiveFileLock(registry_lock_path(root, registry_rel), timeout=timeout) as reg:
                 yield (life, ctrl, reg)
@@ -213,7 +272,7 @@ def acquire_state_dir_control_locks(state_dir, timeout=DEFAULT_TIMEOUT_SEC):
     with a backup or restore of that directory.
     """
     life_path, _ctrl_path, reg_path = state_dir_lock_paths(state_dir)
-    with ExclusiveFileLock(life_path, timeout=timeout) as life:
+    with _acquire_lifecycle_lock_path(life_path, timeout=timeout) as life:
         with _acquire_control_state_lock_path(_ctrl_path, timeout=timeout) as ctrl:
             with ExclusiveFileLock(reg_path, timeout=timeout) as reg:
                 yield (life, ctrl, reg)
@@ -246,6 +305,24 @@ def fsync_dir(path):
             pass
 
 
+def keep_shared_group(fd, path) -> None:
+    """Give a file's replacement the group that may read the current one.
+
+    A service without root reads some root-owned files through their group. When
+    the group is set only after the rename, that service meets a file it cannot
+    read and refuses what arrives in that moment.
+    """
+    if os.geteuid() != 0:
+        return
+    try:
+        current = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(current.st_mode) and current.st_uid == 0 and current.st_gid != 0 and current.st_mode & 0o777 == 0o640:
+        os.fchown(fd, 0, current.st_gid)
+        os.fchmod(fd, 0o640)
+
+
 def durable_replace(tmp, path):
     """os.replace() that also survives a power failure (F16).
 
@@ -264,3 +341,19 @@ def durable_replace(tmp, path):
     path = Path(path)
     os.replace(str(tmp), str(path))
     return fsync_dir(path.parent)
+
+
+def lstat_if_present(path):
+    """Observe an exact path without following symlinks; only ENOENT is absence."""
+    try:
+        return Path(path).lstat()
+    except FileNotFoundError:
+        return None
+
+
+def readlink_if_present(path):
+    """Observe a link that may disappear during a kernel descriptor scan."""
+    try:
+        return os.readlink(path)
+    except FileNotFoundError:
+        return None

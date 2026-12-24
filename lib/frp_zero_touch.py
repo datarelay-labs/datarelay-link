@@ -118,6 +118,76 @@ def entry_proxy(value):
     return cfg.endpoint
 
 
+def entry_proxy_login_help(platform):
+    """What to tell the operator when the selected proxy asks for a login.
+
+    The command itself stays credential-free: the user's own curl asks for the
+    password, and Bootstrap asks once more on the Agent Host.
+    """
+    lines = ['If the customer proxy asks for a user name and password (error 407):']
+    if platform != 'windows':
+        lines.append('  run "sudo -v" first, so that only one password is asked for at a time;')
+    lines += ['  add  -U <user name>  after the proxy address in the command above.',
+              '  Type the password when asked, here and once more during the installation.',
+              '  Never put the password in the command.']
+    return lines
+
+
+def _entry_posix_proxy(endpoint, allocator):
+    """Use the selected proxy for this installation; ask for its login when it wants one."""
+    return r"""# Owner-selected customer proxy for installer-owned downloads only.
+# No direct fallback: a selected proxy that cannot carry a request fails.
+DRLINK_CUSTOMER_PROXY=%s
+entry_proxy_export() {
+  export DRLINK_CUSTOMER_PROXY
+  export http_proxy="$DRLINK_CUSTOMER_PROXY" https_proxy="$DRLINK_CUSTOMER_PROXY"
+  export HTTP_PROXY="$DRLINK_CUSTOMER_PROXY" HTTPS_PROXY="$DRLINK_CUSTOMER_PROXY"
+}
+entry_proxy_quote() { printf '%%s' "$1" | od -An -v -tx1 | tr -d ' 
+' | sed 's/../%%&/g'; }
+entry_proxy_login() {
+  local address="${DRLINK_CUSTOMER_PROXY#http://}" status user password tries=0
+  while :; do
+    # curl reads the proxy from the environment: a password never is an argument.
+    status="$(curl -ks --noproxy "" --max-time 20 -o /dev/null -w '%%{http_connect}' %s || true)"
+    [[ "$status" == 407 ]] || return 0
+    if [[ "$tries" -ge 3 ]]; then
+      echo "ERROR: the customer proxy refused the user name or password (407)." >&2; return 1
+    fi
+    if ! { : < /dev/tty; } 2>/dev/null; then
+      echo "ERROR: the customer proxy asks for a user name and password (407), and there is no terminal to ask on." >&2; return 1
+    fi
+    [[ "$tries" -gt 0 ]] || echo "The customer proxy asks for a user name and password. They are stored on this host only." > /dev/tty
+    tries=$((tries + 1))
+    IFS= read -r -p "Proxy user name: " user < /dev/tty || return 1
+    IFS= read -r -s -p "Proxy password: " password < /dev/tty || return 1
+    echo > /dev/tty
+    DRLINK_CUSTOMER_PROXY="http://$(entry_proxy_quote "$user"):$(entry_proxy_quote "$password")@$address"
+    entry_proxy_export
+  done
+}
+entry_proxy_export
+entry_proxy_login""" % (shell_quote(endpoint), shell_quote(allocator))
+
+
+def _entry_windows_proxy(endpoint, allocator):
+    """The PowerShell counterpart. Everything it sets is put back when Bootstrap ends."""
+    return r"""  # Owner-selected customer proxy for installer-owned downloads only; never a direct fallback.
+  $proxyEndpoint = %s
+  $env:DRLINK_CUSTOMER_PROXY = $env:HTTP_PROXY = $env:HTTPS_PROXY = $proxyEndpoint
+  Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue
+  [Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($proxyEndpoint, $false)
+  for ($try = 0; ; $try++) {
+    # curl.exe reads the proxy from the environment: a password never is an argument.
+    if ([string](& curl.exe -k -s --max-time 20 -o NUL -w '%%{http_connect}' %s) -ne '407') { break }
+    if ($try -ge 3) { throw 'the customer proxy refused the user name or password (407)' }
+    if ($try -eq 0) { Write-Host 'The customer proxy asks for a user name and password. They are stored on this computer only.' }
+    $proxyLogin = New-Object Net.NetworkCredential([string](Read-Host 'Proxy user name'), (Read-Host 'Proxy password' -AsSecureString))
+    $env:DRLINK_CUSTOMER_PROXY = $env:HTTP_PROXY = $env:HTTPS_PROXY = 'http://{0}:{1}@{2}' -f [uri]::EscapeDataString($proxyLogin.UserName), [uri]::EscapeDataString($proxyLogin.Password), $proxyEndpoint.Substring(7)
+    [Net.WebRequest]::DefaultWebProxy.Credentials = $proxyLogin
+  }""" % (powershell_quote(endpoint), powershell_quote(allocator))
+
+
 def render_entry_command(authority, locator, platform, proxy=None):
     """Render the owner-approved entry fields only; no enrollment credential.
 
@@ -678,14 +748,7 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
         'cleanup() { rm -rf "$WORKDIR"; }',
         'trap cleanup EXIT',
         'umask 077',
-        *([
-            '# Owner-selected customer proxy for installer-owned downloads only.',
-            '# No direct fallback: a selected proxy that cannot carry a request fails.',
-            'DRLINK_CUSTOMER_PROXY=%s' % shell_quote(proxy_endpoint),
-            'export DRLINK_CUSTOMER_PROXY',
-            'export http_proxy="$DRLINK_CUSTOMER_PROXY" https_proxy="$DRLINK_CUSTOMER_PROXY"',
-            'export HTTP_PROXY="$DRLINK_CUSTOMER_PROXY" HTTPS_PROXY="$DRLINK_CUSTOMER_PROXY"',
-        ] if proxy_endpoint else []),
+        *([_entry_posix_proxy(proxy_endpoint, allocator)] if proxy_endpoint else []),
         *([
             _entry_posix_runtime_setup(),
             'entry_ensure_openssl',
@@ -907,11 +970,9 @@ def render_short_url_windows_bootstrap_script(
         "$ErrorActionPreference = 'Stop'",
         "$ProgressPreference = 'SilentlyContinue'",
         *([
-            '# Owner-selected customer proxy for installer-owned downloads only.',
-            "$env:DRLINK_CUSTOMER_PROXY = %s" % powershell_quote(proxy_endpoint),
-            '$env:HTTP_PROXY = $env:DRLINK_CUSTOMER_PROXY',
-            '$env:HTTPS_PROXY = $env:DRLINK_CUSTOMER_PROXY',
-            '[Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($env:DRLINK_CUSTOMER_PROXY, $true)',
+            '$savedWebProxy = [Net.WebRequest]::DefaultWebProxy',
+            "$savedProxyEnv = @{}",
+            "foreach ($name in @('DRLINK_CUSTOMER_PROXY','HTTP_PROXY','HTTPS_PROXY','NO_PROXY')) { $savedProxyEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }",
         ] if proxy_endpoint else []),
         *([
             "$savedBootstrapEnv = @{}",
@@ -922,6 +983,7 @@ def render_short_url_windows_bootstrap_script(
         'New-Item -ItemType Directory -Force -Path $dir | Out-Null',
         'try {',
         "  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
+        *([_entry_windows_proxy(proxy_endpoint, allocator)] if proxy_endpoint else []),
         "  $sums = Join-Path $dir 'SHA256SUMS'",
         "  $installer = Join-Path $dir 'bootstrap-client.ps1'",
     ]
@@ -1004,6 +1066,11 @@ def render_short_url_windows_bootstrap_script(
             '  [Net.ServicePointManager]::ServerCertificateValidationCallback = $oldCertCallback'
         )
     lines.extend([
+        *([
+            "  foreach ($name in $savedProxyEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedProxyEnv[$name], 'Process') }",
+            '  [Net.WebRequest]::DefaultWebProxy = $savedWebProxy',
+            '  $proxyLogin = $null',
+        ] if proxy_endpoint else []),
         *([
             "  foreach ($name in $savedBootstrapEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedBootstrapEnv[$name], 'Process') }",
             "  [Net.ServicePointManager]::SecurityProtocol = $savedSecurityProtocol",

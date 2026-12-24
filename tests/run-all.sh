@@ -81,6 +81,16 @@ python3 tests/test-agent-online-catalog-edit-sync.py
 python3 tests/test-agent-orphan-restore-no-churn.py
 python3 tests/test-remote-service-upsert-no-churn.py
 python3 tests/test-hsi-service-hostnames.py
+python3 tests/test-hsi-application-intent.py
+python3 tests/test-hsi-publication-domain.py
+python3 tests/test-hsi-certificate-scope.py
+python3 tests/test-web-authority.py
+python3 tests/test-web-source-compilation.py
+python3 tests/test-web-manager.py
+python3 tests/test-web-move.py
+python3 tests/test-web-names.py
+python3 tests/test-wildcard-certificate.py
+python3 tests/test-web-relay-dataplane.py
 python3 tests/test-zero-touch-doc-contract.py
 python3 tests/test-zero-touch-guided-preflight.py
 python3 tests/test-operator-input-validation.py
@@ -155,7 +165,7 @@ python3 tests/test-zero-touch-customer-proxy.py
 ./tests/test-client-platform.sh
 ./tests/test-install-enrolled-proxy-verification.sh
 for macos_test in ./tests/test-macos-*.sh; do
-  "$macos_test"
+  bash "$macos_test"
 done
 ./tests/test-portability.sh
 ./tests/test-systemd-runtime-prep.sh
@@ -208,6 +218,17 @@ python3 tests/test-chatgpt-owner-acceptance.py
 python3 tests/test-mcp-server-self.py
 python3 tests/test-mcp-bridge-internal-error-logging.py
 python3 tests/test-mcp-bridge-intent-audit.py
+python3 tests/test-ai-activity-empty-revisions.py
+python3 tests/test-oauth-approval-failure-guidance.py
+python3 tests/test-readonly-query-no-mutation.py
+python3 tests/test-policy-enforcement-wording.py
+python3 tests/test-mcp-verification-layers.py
+python3 tests/test-config-bundle-review-flow.py
+python3 tests/test-help-structure.py
+python3 tests/test-synchronize-preview.py
+python3 tests/test-help-roles-and-terms.py
+python3 tests/test-permission-and-executor-guidance.py
+python3 tests/test-mcp-server-wizard-steps.py
 python3 tests/test-mcp-managed-host-jobs.py
 python3 tests/test-mcp-bridge-job-metrics.py
 python3 tests/test-mcp-bridge-call-budget.py
@@ -216,18 +237,36 @@ python3 tests/test-db-change-watcher.py
 python3 tests/test-db-topic-wake.py
 python3 tests/test-held-claim-wake.py
 python3 tests/test-agent-held-claim.py
+python3 tests/test-cli-examples-and-names.py
+python3 tests/test-update-keeps-service-access.py
 python3 tests/test-mcp-bridge-held-claim.py
 python3 tests/test-mcp-bridge-workers.py
 python3 tests/test-lperf-egress-benchmark.py
 python3 tests/test-ai-access-eval-equivalence.py
 python3 tests/test-ai-jobs-schema-once.py
+python3 tests/test-ai-job-history-cost.py
 python3 tests/test-mcp-server-local-executor.py
 python3 tests/test-umcp-python-baseline.py
 python3 tests/test-umcp-python-server-retired.py
 python3 tests/test-umcp-oauth-adapter.py
+python3 tests/test-umcp-agent-completion.py
+# Exercise the packaged Rust executable, not an unbuilt Cargo target.
+mcp_target="$(rustc +1.75.0 -vV | sed -n 's/^host: //p')"
+case "$mcp_target" in
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+  *) echo "ERROR: unsupported native Server qualification target: $mcp_target" >&2; exit 1 ;;
+esac
+python3 scripts/verify-native-mcp-server-assets.py --target "$mcp_target"
+python3 scripts/verify-native-runtime-assets.py --target "$mcp_target"
+python3 scripts/check-native-linux-abi.py --target "$mcp_target"
+DRLINK_MCP_SERVER_BINARY="$ROOT/lib/native/$mcp_target/drlink-mcp-server" \
+DRLINK_MCP_NATIVE_LIBRARY="$ROOT/lib/native/$mcp_target/libdrlink_mcp_runtime.so" \
 python3 tests/test-umcp-rust-server.py
+python3 tests/test-native-linux-abi.py
 python3 tests/test-mcp-server-full-control.py
+python3 tests/test-approval-account-drift.py
 python3 tests/test-mcp-full-control-rollout.py
+python3 tests/test-execution-approval-migration.py
 python3 tests/test-mcp-native-domain.py
 python3 tests/test-mcp-native-letsencrypt-preflight.py
 python3 tests/test-mcp-native-direct-upgrade.py
@@ -280,8 +319,17 @@ python3 tests/test-v24-cli-slice-a.py
 python3 tests/test-zero-touch-windows-pin.py
 python3 tests/test-fresh-client-trust-bootstrap.py
 ./tests/test-product-upgrade-policy.sh
-./tests/test-frpctl-doctor.sh
+# The doctor fixtures exercise the real root-owned Server execution
+# configuration authority (every parent directory must be uid 0), so this test
+# needs real root, like the entry approval test above. Product privilege checks
+# are not mocked for unprivileged runners.
+if [[ "$(id -u)" == 0 ]]; then
+  PYTHONDONTWRITEBYTECODE=1 ./tests/test-frpctl-doctor.sh
+else
+  sudo -n env PYTHONDONTWRITEBYTECODE=1 ./tests/test-frpctl-doctor.sh
+fi
 ./tests/test-port-architecture.sh
+python3 tests/test-port-web-owner-writes.py
 ./tests/test-egress-port-architecture.sh
 ./tests/test-perf-baseline-evidence-contract.sh
 python3 tests/test-perf-baseline-resource-measurement.py
@@ -301,6 +349,7 @@ python3 tests/test-v24-ai-identity-unset-credential-cleanup.py
 python3 tests/test-v24-stale-apply-no-confirmation-prompt.py
 python3 tests/test-v24-usage-error-newline.py
 python3 tests/test-access-plugin-newuserconn-burst.py
+python3 tests/test-access-plugin-fairness.py
 python3 tests/test-egress-conn-log-traverse-only.py
 python3 tests/test-egress-conn-log-rotation.py
 python3 tests/test-egress-conn-log-rotation-concurrency.py
@@ -308,6 +357,7 @@ python3 tests/test-egress-shared-parent-permissions.py
 python3 tests/test-egress-concurrency-isolation.py
 python3 tests/test-p013-policy-hotpath.py
 python3 tests/test-access-plugin-integrity-hotpath.py
+python3 tests/test-access-decision-verification.py
 python3 tests/test-access-plugin-hotpath-efficiency.py
 python3 tests/test-access-plugin-connection-reuse.py
 python3 tests/test-revision-snapshot-retention.py
@@ -380,6 +430,12 @@ python3 tests/test-agent-status-policy-generation.py
 python3 tests/test-enrollment-retention-recovery-guidance.py
 python3 tests/test-public-help-required-operands.py
 python3 tests/test-native-restore-confirmation.py
+python3 tests/test-execution-approval-record.py
+python3 tests/test-uei-account-roles.py
+python3 tests/test-mcp-tls-renewal-schedule.py
+python3 tests/test-software-rollback.py
+python3 tests/test-software-rollback-cli.py
+./tests/test-software-rollback-wrapper.sh
 python3 tests/test-native-public-consent.py
 python3 tests/test-enrollment-public-guidance.py
 python3 tests/test-release-attest-binding.py
@@ -389,6 +445,8 @@ python3 tests/test-release-manifest-schema.py
 ./scripts/check-release-governance.sh
 ./tests/test-install-txn-rollback.sh
 python3 tests/test-install-txn-state-query.py
+python3 tests/test-rollback-stale-control-socket.py
+python3 tests/test-port-reservation-identity.py
 ./tests/test-fresh-install-sandbox-rollback.sh
 ./tests/test-install-egress-db-readable.sh
 python3 tests/test-audit-log.py
@@ -408,6 +466,20 @@ python3 tests/test-v24-managed-remote-service-wizard.py
 python3 tests/test-v24-wizard-supported-service-choices.py
 python3 tests/test-v24-wizard-group-and-noop.py
 python3 tests/test-egress-session-peer-reauth.py
+# Native Linux IPC requires the real packaged worker and freshly built probe.
+# This is a regression gate, not a replacement for installed User E2E.
+if [[ "$(uname -s)" == Linux ]]; then
+  nra_target="$(rustc +1.75.0 -vV | sed -n 's/^host: //p')"
+  case "$nra_target" in
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+    *) echo "ERROR: unsupported native Egress qualification target: $nra_target" >&2; exit 1 ;;
+  esac
+  cargo +1.75.0 build --locked --target "$nra_target" --manifest-path native/drlink-egress/Cargo.toml --example ipc_probe
+  nra_probe="$ROOT/native/drlink-egress/target/$nra_target/debug/examples/ipc_probe"
+  nra_worker="$ROOT/lib/native/$nra_target/drlink-egress-worker"
+  test -x "$nra_probe" && test -x "$nra_worker"
+  DRLINK_NRA_IPC_PROBE="$nra_probe" DRLINK_NRA_WORKER="$nra_worker" python3 tests/test-nra-egress-handoff.py
+fi
 python3 tests/test-mcp-universal-client-compat.py
 python3 tests/test-session-expiry-admission-only.py
 python3 tests/test-v24-ai-claim-revalidation.py
@@ -433,6 +505,7 @@ python3 tests/test-remote-service-activation-exit.py
 python3 tests/test-doctor-agent-runtime-projection.py
 python3 tests/test-agent-idle-runtime-health.py
 python3 tests/test-v24-mgmt-api-auth.py
+python3 tests/test-nra-allocator-tls-fixture.py
 python3 tests/test-v24-cli-product-scenarios.py
 python3 tests/test-v24-cli-product-closure.py
 python3 tests/test-v24-false-pass-hardening.py
@@ -466,6 +539,8 @@ python3 tests/test-v24-managed-host-retirement.py
 python3 tests/test-v24-user-lifecycle-ux.py
 python3 tests/test-v24-ai-auth-convergence.py
 python3 tests/test-v24-ai-job-safety.py
+python3 tests/test-mcp-job-timeout-race.py
+python3 tests/test-mcp-startup-config.py
 python3 tests/test-v24-managed-host-liveness.py
 python3 tests/test-v24-ai-jobs-json1-independence.py
 python3 tests/test-v24-authoritative-connectivity-convergence.py

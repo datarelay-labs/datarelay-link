@@ -133,6 +133,35 @@ print("ok")
 PY
 pass "explicit egress env override honored"
 
+# Explicit Web settings are not silently removed by reinstall.
+python3 - "$CFG" <<'PYFIX'
+import json,sys
+from pathlib import Path
+p=Path(sys.argv[1]); cfg=json.loads(p.read_text())
+cfg.update(publication_domain="web.example.com",remote_service_sni_enabled=True,
+           remote_service_idle_timeout_seconds=900,web_publishing=True)
+p.write_text(json.dumps(cfg))
+PYFIX
+write_server_config || fail "reinstall Web settings"
+python3 - "$CFG" <<'PYFIX' || fail "Web intent lost"
+import json,sys
+cfg=json.load(open(sys.argv[1]))
+assert cfg["publication_domain"]=="web.example.com"
+assert cfg["remote_service_sni_enabled"] is True
+assert cfg["remote_service_idle_timeout_seconds"]==900
+assert cfg["web_publishing"] is True
+PYFIX
+before="$(sha256sum "$CFG")"
+python3 - "$CFG" <<'PYFIX'
+import json,sys
+from pathlib import Path
+p=Path(sys.argv[1]); cfg=json.loads(p.read_text()); cfg["web_publishing"]="yes"; p.write_text(json.dumps(cfg))
+PYFIX
+broken="$(sha256sum "$CFG")"
+write_server_config >"$WORKDIR/web.out" 2>"$WORKDIR/web.err" && fail "invalid Web setting accepted"
+[[ "$(sha256sum "$CFG")" == "$broken" ]] || fail "invalid reinstall replaced config"
+pass "reinstall preserves Web intent and rejects an invalid setting"
+
 # --- Finding C: IPv6 URL authority brackets ---
 ipv4_url="$(frp_format_https_url '203.0.113.10' 6099 /enroll)"
 [[ "$ipv4_url" == "https://203.0.113.10:6099/enroll" ]] || fail "ipv4 url=$ipv4_url"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Optional
 
 from drlink_control_db import SCHEMA_VERSION, ControlPlaneError, SchemaTooNewError, DatabaseCorruptError
@@ -15,6 +16,7 @@ from drlink_control_plane import (
     ControlPlane,
     MCP_AUTH_MODEL,
 )
+from drlink_control_plane import OAuthRequestError, oauth_request_failure_error
 from drlink_configuration_bundle import (
     BundleError,
     read_bundle_from_path_or_stdin,
@@ -70,7 +72,7 @@ def _configuration_export(plane: ControlPlane, rest):
         )
     from drlink_v24_bundle import export_configuration_v24
 
-    text = export_configuration_v24(plane)
+    text = export_configuration_v24(plane, live_pending=True)
     Path = __import__("pathlib").Path
     Path(out_path).write_text(text, encoding="utf-8")
     sys.stdout.write("Configuration exported (redacted): %s\n" % out_path)
@@ -300,11 +302,15 @@ def _public_command_is_read_only(tokens) -> bool:
     if verb != "system" or len(tokens) < 2:
         return False
     op = str(tokens[1])
+    if tokens==["system","execution","status"]:
+        return True
     if op in ("diagnostics", "revisions", "revision", "diff", "audit"):
         return True
     if op == "export" and len(tokens) >= 3 and tokens[2] == "configuration":
         return True
     if op == "certificate" and len(tokens) >= 3 and tokens[2] in ("status", "preflight"):
+        return True
+    if tokens[:3] == ["system", "certificate", "remote-service"] and tokens[3:] in (["status"], ["preflight"]):
         return True
     return False
 
@@ -329,7 +335,26 @@ def dispatch(tokens, *, root=None, plane: Optional[ControlPlane] = None, client_
         return 0
     except (ControlPlaneError, ConcurrencyError, SchemaTooNewError, DatabaseCorruptError) as exc:
         sys.stderr.write("%s\n" % exc)
+        _note_reported_failure(exc)
         return 1
+
+
+def _note_reported_failure(exc) -> bool:
+    """Tell the interactive CLI that this failure already printed its own next-step guidance.
+
+    The return code is unchanged; only the generic "Command failed with exit code N." block is skipped.
+    Returns True when the note was written; False when there was nothing to note or it could not be
+    written (the interactive CLI then simply prints its generic line as before).
+    """
+    path = os.environ.get("FRP_CTL_REPL_FAILURE_NOTE")
+    if not path or not getattr(exc, "failure_reported", False):
+        return False
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("1")
+    except OSError:
+        return False
+    return True
 
 
 def _dispatch(plane: ControlPlane, verb: str, tokens, client_sel):
@@ -988,6 +1013,20 @@ def _set(plane: ControlPlane, rest, client_sel):
     raise SystemExit("Unknown set resource.")
 
 
+_MCP_WIZARD_STEP1 = (
+    "Step 1 of 2 - Endpoint and TLS (this wizard).\n"
+    "It sets the public hostname and certificate only; it does not set up command execution.\n\n"
+)
+
+_MCP_WIZARD_STEP2 = (
+    "\nStep 2 of 2 - Local command execution (not configured or verified by this wizard).\n"
+    "A valid certificate does not mean commands can run. Check each layer separately (read-only):\n"
+    "  system execution status    stored approval only; it does not run anything\n"
+    "  system diagnostics mcp     endpoint, OAuth, AI Access, approval and execution, layer by layer\n"
+    "  test ai-access             policy decision for a command request\n"
+)
+
+
 def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
     """Review and configure shared MCP server settings; never change mode silently."""
     ask = io.ask if io is not None else input
@@ -998,10 +1037,12 @@ def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
         mcp_tls.require_public_frontend(plane.root)
         view = mcp_tls.status_view(plane, plane.root)
         state = mcp_tls.load_state(plane)
+        emit(_MCP_WIZARD_STEP1)
         emit(mcp_tls.format_status(view))
         if (view.get("frontend_available") and view.get("certificate") in (mcp_tls.STATUS_VALID, mcp_tls.STATUS_RENEWAL_DUE)
                 and view.get("url", "").startswith("https://")):
             emit("Existing certificate retained. Check actual connectivity with system diagnostics mcp.\n")
+            emit(_MCP_WIZARD_STEP2)
             return 0
         host = ask("MCP public hostname [%s]: " % (state.get("hostname") or "required")).strip()
         host = host or state.get("hostname") or ""
@@ -1041,6 +1082,7 @@ def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
             sys.stderr.write("MCP intent saved, activation failed: %s\n" % exc)
             return 1
         emit(mcp_tls.format_status(mcp_tls.status_view(plane, plane.root)))
+        emit(_MCP_WIZARD_STEP2)
         return 0
     except McpTlsError as exc:
         raise SystemExit(str(exc)) from exc
@@ -1360,15 +1402,16 @@ def _system_revision_rollback(plane: ControlPlane, value: str) -> int:
     target_text = plane.revision_configuration(revision)
     from drlink_v24_bundle import (
         apply_v24_plan,
-        build_v24_rollback_bundle,
         format_v24_plan,
-        prepare_v24_plan,
+        prepare_v24_rollback,
     )
 
-    rollback_text = build_v24_rollback_bundle(plane, target_text)
-    plan = prepare_v24_plan(
-        plane, rollback_text, allow_legacy_hostname_restore=True
-    )
+    plan = prepare_v24_rollback(plane,target_text)
+    if plan.base_revision != plane.current_revision():
+        raise ConcurrencyError(
+            "REVISION_CONFLICT: configuration changed during rollback review. "
+            "No changes were applied; review the rollback again."
+        )
     sys.stdout.write("Rollback target: revision %s\n" % revision)
     sys.stdout.write(format_v24_plan(plan).replace("No changes were applied.\n", ""))
     from drlink_v24 import pending_managed_remote_service_request_lines
@@ -1412,6 +1455,11 @@ def _system(plane: ControlPlane, rest):
         return _configuration_diff(plane, rest[2:])
     if rest[0] == "apply" and len(rest) >= 2 and rest[1] == "configuration":
         return _configuration_apply(plane, rest[2:])
+    if rest[0]=="execution":
+        from drlink_v24_wizard import run_local_execution_setup
+        if len(rest)>2:
+            raise ControlPlaneError("Usage: system execution [status|configure|withdraw]")
+        return run_local_execution_setup(plane,rest[1] if len(rest)==2 else "configure")
     if rest[0] == "synchronize":
         import drlink_v24 as v24
 
@@ -1419,6 +1467,9 @@ def _system(plane: ControlPlane, rest):
             raise SystemExit(
                 "ERROR:\nsystem synchronize is an Agent Host operation.\n\nNo changes were applied."
             )
+        # Preview goes to stderr: stdout keeps its one-line result contract.
+        sys.stderr.write(v24.format_synchronize_preview(v24.agent_synchronize_preview(plane)))
+        sys.stderr.flush()
         result = v24.synchronize_agent_remote_services(plane, root=plane.root)
         sys.stdout.write(v24.format_synchronize_result(result))
         status = str(result.get("status") or "").upper()
@@ -1491,7 +1542,8 @@ def _system(plane: ControlPlane, rest):
             kwargs["principal"] = rest[2]
         rows = plane.list_audit(**kwargs)
         for row in rows:
-            sys.stdout.write("%s rev=%s %s %s %s %s\n" % (row["timestamp"], row["revision"], row["action"], row["entity_type"], row["entity_id"], row["result"]))
+            revision = row["revision"] if row["revision"] is not None else "-"
+            sys.stdout.write("%s rev=%s %s %s %s %s\n" % (row["timestamp"], revision, row["action"], row["entity_type"], row["entity_id"], row["result"]))
         return 0
     if rest[0] == "revoke" and len(rest) >= 3 and rest[1] == "client":
         _run(plane.remove_client, rest[2], revoke_only=True)
@@ -1508,11 +1560,19 @@ def _ai_identity_action(plane: ControlPlane, name: str, args: list[str]) -> int:
         raise SystemExit(error)
     action = args[0]
     if action == "approve":
-        _run(plane.approve_oauth_pending, args[1], name)
+        try:
+            _run(plane.approve_oauth_pending, args[1], name)
+        except OAuthRequestError as exc:
+            raise oauth_request_failure_error(
+                exc.reason, args[1], name, action="approve", bound_identity=exc.bound_identity) from exc
         sys.stdout.write("Authorization approved. The browser continues via /oauth/continue to the registered redirect.\n")
         sys.stdout.write("The authorization code is delivered only through the one-time browser continuation redirect.\n")
     elif action == "deny":
-        _run(plane.deny_oauth_pending, args[1], principal_name=name)
+        try:
+            _run(plane.deny_oauth_pending, args[1], principal_name=name)
+        except OAuthRequestError as exc:
+            raise oauth_request_failure_error(
+                exc.reason, args[1], name, action="deny", bound_identity=exc.bound_identity) from exc
         sys.stdout.write("Authorization denied. The browser continues via /oauth/continue with access_denied.\n")
     elif action == "rotate":
         result = _run(plane.rotate_ai_credential, name)
@@ -1535,6 +1595,197 @@ def _ai_identity_action(plane: ControlPlane, name: str, args: list[str]) -> int:
     return 0
 
 
+def _certificates_in_use(plane, records):
+    """Show ACTIVE for the certificate that published HTTPS services present now."""
+    from drlink_web_publication import servable, publications
+    in_use = set()
+    for entry in publications(plane):
+        if not servable(entry) or entry["tls_mode"] != "server":
+            continue
+        try:
+            selected = mcp_tls._select_remote_service_certificate_from_records(entry["hostname"], records)
+        except mcp_tls.McpTlsError:
+            selected = None     # status of the name says why it has none
+        if selected is not None:
+            in_use.add(selected["scope_id"])
+    return [dict(record, activation="ACTIVE") if record["scope_id"] in in_use else record for record in records]
+
+
+def _serve_certificates(plane):
+    from drlink_v24_cli import _sync_web
+    sys.stdout.write("Stored. Published names use it from now on; existing connections stay.\n")
+    _sync_web(plane)
+
+
+def _read_secret(label):
+    """A secret from the terminal without echo, or from a pipe. Never from the command line."""
+    if sys.stdin.isatty():
+        import getpass
+        return getpass.getpass(label).strip()
+    return sys.stdin.readline().strip()
+
+
+def _print_wildcard(plane):
+    view = mcp_tls.wildcard_status(plane.root)
+    provider, certificate = view.get("provider") or {}, view.get("certificate") or {}
+    for label, value in (("Certificate for", view["name"] or "-"), ("State", view["state"]), ("Detail", view["detail"]),
+                         ("DNS provider", "%s (zone %s)" % (provider["provider"], provider.get("zone") or "-") if provider else "not set"),
+                         ("Valid until", certificate.get("not_after")), ("Issuer", certificate.get("issuer"))):
+        if value:
+            sys.stdout.write("%-16s: %s\n" % (label, value))
+    return view
+
+
+def _wildcard_certificate(plane, rest):
+    """One certificate for all published names, obtained and renewed through the DNS provider."""
+    import drlink_dns01 as dns01
+    from frp_server_config import load_config, publication_domain
+    usage = "Usage: system certificate remote-service wildcard set cloudflare [staging] | status | check | renew | remove"
+    op = rest[0] if rest else "status"
+    if op == "set":
+        if rest[1:] not in (["cloudflare"], ["cloudflare", "staging"]):
+            raise SystemExit(usage)
+    elif len(rest) > 1 or op not in ("status", "check", "renew", "remove"):
+        raise SystemExit(usage)
+    if op == "status":
+        _print_wildcard(plane)
+        return 0
+    if op == "remove":
+        if not _confirm_from_stdin("Remove the DNS provider and its API token from this Server? The present certificate stays in use, "
+                                   "but it is not renewed any more. [y/N]"):
+            sys.stdout.write("Cancelled. No changes applied.\n")
+            return 1
+        done = mcp_tls.stop_wildcard_renewal(plane.root)
+        mcp_tls._audit(plane, "remote_service_dns_provider_removed", hostname="", purpose="remote-service")
+        sys.stdout.write("DNS provider removed. Delete the API token at the provider as well.\n")
+        if done["left"]:
+            sys.stdout.write("Attention: a check record may remain in DNS (%s*): %s\n" % (dns01.CHALLENGE, done["left"]))
+        _print_wildcard(plane)
+        return 0
+    domain = publication_domain(load_config(Path(plane.root or "/") / "etc/drlink/config.json"))
+    if not domain:
+        raise SystemExit("Set the domain of the published names first: set server publication-domain <DOMAIN>")
+    try:
+        previous = dns01.load_settings(plane.root)
+    except dns01.Dns01Error:
+        if op != "set":
+            raise
+        previous = None
+    if op == "set":
+        sys.stdout.write("The token needs %s.\n" % dns01.Cloudflare.permissions)
+        settings = {"schema": 1, "provider": rest[1], "token": _read_secret("Cloudflare API token: "),
+                    "directory": mcp_tls.LE_STAGING_DIRECTORY if len(rest) == 3 else mcp_tls.LE_PRODUCTION_DIRECTORY,
+                    "contact_email": mcp_tls.load_state(plane).get("contact_email") or ""}
+    elif previous is None:
+        raise SystemExit("No DNS provider is set. Run: system certificate remote-service wildcard set cloudflare")
+    else:
+        settings = previous
+    if op in ("set", "check"):
+        try:
+            with mcp_tls.acquire_tls_issuance_lock(mcp_tls._root(plane.root)):
+                found = dns01.check(plane.root, settings, domain)
+        except dns01.Dns01Error as exc:
+            raise SystemExit("%s (%s)%s" % (exc, exc.code, "\nNothing was changed." if op == "set" else "")) from exc
+        except mcp_tls.LockTimeout as exc:
+            raise SystemExit("Another certificate operation is running; try again.") from exc
+        sys.stdout.write("Token accepted: zone %s, records at %s can be made and removed.\n" % (found["zone"], found["challenge"]))
+        if found["zones_visible"] > 1:
+            sys.stdout.write("Attention: this token can see %d zones. A token for %s alone is safer.\n" % (
+                found["zones_visible"], found["zone"]))
+        if op == "check":
+            _print_wildcard(plane)
+            return 0
+        dns01.save_settings(plane.root, {**settings, "zone": found["zone"]})
+        mcp_tls._audit(plane, "remote_service_dns_provider_set", hostname="*." + domain, extra={"provider": rest[1]},
+                       purpose="remote-service")
+        current = mcp_tls.wildcard_certificate(plane.root, domain)
+        if current and current["state"] == "STAGED" and int(current["days_remaining"]) > mcp_tls.RENEWAL_DAYS_BEFORE_EXPIRY and (
+                current["renewal_mode"] != "AUTO_ACME" or previous and previous["directory"] == settings["directory"]):
+            sys.stdout.write("The present certificate stays. To replace it now: system certificate remote-service wildcard renew\n")
+            _print_wildcard(plane)
+            return 0
+    sys.stdout.write("Requesting a certificate for *.%s. This takes up to three minutes...\n" % domain)
+    sys.stdout.flush()
+    try:
+        mcp_tls.obtain_wildcard(plane)
+    except (OSError, ValueError, McpTlsError) as exc:
+        sys.stdout.write("The certificate was not obtained: %s\n" % exc)
+        _print_wildcard(plane)
+        return 1
+    _serve_certificates(plane)
+    _print_wildcard(plane)
+    return 0
+
+
+def _remote_service_certificate(plane: ControlPlane, rest):
+    """Separate staged web material from legacy MCP activation."""
+    import drlink_v24 as v24
+
+    if v24.detect_cli_role(plane.root) != "server":
+        raise SystemExit("Remote Service certificate management requires a DRLink Server.")
+    try:
+        if rest == ["status"]:
+            sys.stdout.write(json.dumps({"purpose": "remote-service", "certificates":
+                _certificates_in_use(plane, mcp_tls.remote_service_certificate_status(plane.root)),
+                "wildcard":mcp_tls.wildcard_status(plane.root),
+                "origin_trust":mcp_tls.remote_service_origin_trust_status(plane.root)}, indent=2) + "\n")
+            return 0
+        if rest and rest[0] == "wildcard":
+            return _wildcard_certificate(plane, rest[1:])
+        if rest and rest[0] in ("issue","renew"):
+            required=2 if rest[0]=="issue" else 3
+            auto_renew=len(rest)==required+1 and rest[-1]=="auto-renew"
+            if len(rest)!=required and not auto_renew:
+                raise SystemExit("Usage: system certificate remote-service issue <FQDN> [auto-renew] | renew <FQDN> <REVISION> [auto-renew]")
+            revision=rest[2] if rest[0]=="renew" else None
+            review=mcp_tls.review_remote_service_acme(plane,rest[1],expected_revision=revision,auto_renew=auto_renew)
+            if not _confirm_from_stdin("Request ACME certificate for %s (%s)? The certificate authority connects to this Server on TCP/80. [y/N]" %
+                    (review["hostname"],"automatic renewal enabled" if auto_renew else "manual renewal only")):
+                sys.stdout.write("Cancelled. No changes applied.\n")
+                return 1
+            view=mcp_tls.issue_reviewed_remote_service_acme(plane,review)
+            _serve_certificates(plane)
+            sys.stdout.write(json.dumps(view,indent=2)+"\n")
+            return 0
+        if len(rest) == 3 and rest[0] in ("rollback", "revoke"):
+            operation, scope, revision = rest
+            if not _confirm_from_stdin(
+                    "Confirm certificate %s for scope %s revision %s? %s No MCP change. [y/N]"
+                    % (operation, scope, revision, "The previous certificate is served again; connections stay." if operation=="rollback"
+                       else "Its names stop being served by HTTPS and its keys are removed here. This is not CA revocation.")):
+                sys.stdout.write("Cancelled. No changes applied.\n")
+                return 1
+            view = mcp_tls.change_remote_service_certificate(
+                plane.root, scope=scope, revision=revision, operation=operation)
+            mcp_tls._audit(plane, "remote_service_certificate_" + operation,
+                           hostname=view["scope_id"], extra={"revision": view["revision"],
+                           "fingerprint": view["fingerprint_sha256"]}, purpose="remote-service")
+            _serve_certificates(plane)
+            sys.stdout.write(json.dumps(view, indent=2) + "\n")
+            return 0
+        if len(rest) == 3 and rest[0] == "import-origin-trust" and not any(arg.startswith("-") for arg in rest[1:]):
+            view=mcp_tls.stage_remote_service_origin_trust(plane.root,reference=rest[1],ca_path=rest[2])
+            mcp_tls._audit(plane,"remote_service_origin_trust_staged",hostname=view["reference"],
+                           extra={"sha256":view["sha256"]},purpose="remote-service")
+            _serve_certificates(plane)
+            sys.stdout.write(json.dumps(view,indent=2)+"\n")
+            return 0
+        if len(rest) in (3, 4) and rest[0] == "import" and not any(arg.startswith("-") for arg in rest[1:]):
+            view = mcp_tls.stage_remote_service_certificate(
+                plane.root, cert_path=rest[1], key_path=rest[2],
+                chain_path=rest[3] if len(rest) == 4 else None)
+            mcp_tls._audit(plane, "remote_service_certificate_staged",
+                           hostname=view["scope_id"], mode=mcp_tls.MODE_USER_CERTIFICATE,
+                           extra={"fingerprint": view["fingerprint_sha256"]},
+                           purpose="remote-service")
+            _serve_certificates(plane)
+            sys.stdout.write(json.dumps(view, indent=2) + "\n")
+            return 0
+        raise SystemExit("Usage: system certificate remote-service status | issue <FQDN> [auto-renew] | renew <FQDN> <REVISION> [auto-renew] | import <CERT> <KEY> [CHAIN] | rollback <SCOPE> <REVISION> | revoke <SCOPE> <REVISION> | import-origin-trust <NAME> <CA> | wildcard set cloudflare [staging] | wildcard status|check|renew|remove")
+    except McpTlsError as exc:
+        raise SystemExit("%s (%s)" % (exc, exc.failure_class)) from exc
+
+
 def _system_certificate(plane: ControlPlane, rest):
     if not rest:
         raise SystemExit(
@@ -1545,9 +1796,20 @@ def _system_certificate(plane: ControlPlane, rest):
             "  system certificate renew [--force]\n"
             "  system certificate status\n"
             "  system certificate preflight\n"
+            "  system certificate remote-service status\n"
+            "  system certificate remote-service issue <FQDN> [auto-renew]\n"
+            "  system certificate remote-service renew <FQDN> <REVISION> [auto-renew]\n"
+            "  system certificate remote-service import <CERT> <KEY> [CHAIN]\n"
+            "  system certificate remote-service import-origin-trust <NAME> <CA>\n"
+            "  system certificate remote-service rollback <SCOPE> <REVISION>\n"
+            "  system certificate remote-service revoke <SCOPE> <REVISION>\n"
+            "  system certificate remote-service wildcard set cloudflare [staging]\n"
+            "  system certificate remote-service wildcard status|check|renew|remove\n"
         )
     op = rest[0]
     root = plane.root
+    if op == "remote-service":
+        return _remote_service_certificate(plane, rest[1:])
     try:
         if op != "status":
             mcp_tls.require_public_frontend(root)

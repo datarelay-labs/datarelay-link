@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import locale
 import os
 import signal
 import stat
@@ -20,11 +21,11 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 from drlink_control_plane import ControlPlaneError, path_allowed, validate_safe_path
-from drlink_agent_jobs import JOB_OPERATIONS, JobError, default_supervisor
-from drlink_mcp_runtime import capture_process
+from drlink_agent_jobs import JOB_OPERATIONS, JobError, SystemdOwnerWatchdog, default_supervisor
+from drlink_mcp_runtime import capture_process, open_native_file_ops
 
 
 def _deadline_passed(deadline_at: Optional[str]) -> bool:
@@ -46,6 +47,8 @@ def _deadline_passed(deadline_at: Optional[str]) -> bool:
 MAX_STDOUT_BYTES = 64 * 1024
 MAX_STDERR_BYTES = 16 * 1024
 MAX_FILE_BYTES = 1024 * 1024
+MAX_PROCESS_LIST_BYTES = 2 * MAX_FILE_BYTES
+MAX_PROCESS_LIST_LINES = 200
 DEFAULT_EXEC_TIMEOUT = 30
 
 
@@ -103,7 +106,53 @@ def _open_regular_single_link(path: Path) -> int:
         raise
 
 
+def prepare_native_file_path(action, path, patterns):
+    """Retain canonical Python policy; Rust receives only an authorized path."""
+    if action in ("write_file", "upload_file"):
+        raw = Path(path)
+        if not path_allowed(str(raw), patterns):
+            raise ControlPlaneError("path is outside allowed scope")
+        dest_dir = Path(os.path.realpath(str(raw.parent)))
+        target = dest_dir / raw.name
+        # Recheck the actual lexical target, not a differently decoded alias.
+        if not path_allowed(str(target), patterns):
+            raise ControlPlaneError("path is outside allowed scope")
+        if validate_safe_path(str(target), patterns) != target:
+            raise ControlPlaneError("ambiguous write operand denied")
+        return target
+    resolved = validate_safe_path(path, patterns)
+    if resolved.is_symlink() or Path(path).is_symlink():
+        raise ControlPlaneError("symlink escape denied")
+    return resolved
+
+
+def native_file_result(action, path, payload, status, data, truncated):
+    if status == -2 and action in ("read_file","download_file","delete_file"):
+        raise LocalFileNotFound("File does not exist")
+    if status:
+        reason = {-3:"file too large",-4:"not a regular file",
+                  -5:"file or directory changed while validating operation",
+                  -6:"hard-linked file denied",-7:"unsafe overwrite denied"}.get(
+                      status,"file cannot be opened safely")
+        raise ControlPlaneError(reason)
+    if action in ("read_file","download_file"):
+        return {"path":str(path),"bytes":len(data),"truncated":truncated,"content_b64":_b64(data)}
+    if action in ("write_file","upload_file"):
+        return {"path":str(path),"bytes":len(payload)}
+    return {"path":str(path),"deleted":True}
+
+
+def native_file_action(native, action, path, patterns, data=b""):
+    target = prepare_native_file_path(action,path,patterns)
+    op = 1 if action in ("read_file","download_file") else 2 if action in ("write_file","upload_file") else 3
+    status, output, truncated = native.operate(op,target,data)
+    return native_file_result(action,target,data,status,output,truncated)
+
+
 def read_file(path: str, patterns: list[str]) -> dict:
+    native = open_native_file_ops()
+    if native is not None:
+        return native_file_action(native, "read_file", path, patterns)
     resolved = validate_safe_path(path, patterns)
     if resolved.is_symlink() or Path(path).is_symlink():
         raise ControlPlaneError("symlink escape denied")
@@ -129,6 +178,9 @@ def write_file(path: str, content: bytes, patterns: list[str]) -> dict:
         raise ControlPlaneError("content must be bytes")
     if len(content) > MAX_FILE_BYTES:
         raise ControlPlaneError("payload too large")
+    native = open_native_file_ops()
+    if native is not None:
+        return native_file_action(native, "write_file", path, patterns, bytes(content))
     raw = Path(path)
     # Authorize the exact target, then the target as seen through its real
     # parent, before the filesystem is touched in any way. A directory scope
@@ -192,6 +244,9 @@ def write_file(path: str, content: bytes, patterns: list[str]) -> dict:
 
 
 def delete_file(path: str, patterns: list[str]) -> dict:
+    native = open_native_file_ops()
+    if native is not None:
+        return native_file_action(native, "delete_file", path, patterns)
     resolved = validate_safe_path(path, patterns)
     raw = Path(path)
     if raw.is_symlink() or resolved.is_symlink():
@@ -261,13 +316,47 @@ def _fingerprint(command: str) -> str:
     return hashlib.sha256(command.encode("utf-8")).hexdigest()[:16]
 
 
+def process_list_result(raw, truncated, *, encoding=None):
+    """Keep the public 200-line prefix, never publish a partial row."""
+    if truncated:
+        # ps emits newline-delimited rows. A byte cap can cut a multibyte
+        # character or a row; discard the incomplete tail before decoding.
+        raw = raw[:raw.rfind(b"\n") + 1]
+    lines = raw.decode(encoding or locale.getpreferredencoding(False)).splitlines()
+    if truncated and len(lines) < MAX_PROCESS_LIST_LINES:
+        raise ControlPlaneError("process list response too large")
+    lines = lines[:MAX_PROCESS_LIST_LINES]
+    return {"lines": lines, "count": len(lines)}
+
+
 def list_processes() -> dict:
     try:
-        out = subprocess.check_output(["ps", "-eo", "pid,user,comm"], text=True, timeout=5)
+        proc = subprocess.Popen(["ps", "-eo", "pid,user,comm"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        native = capture_process(proc, input_data=None, timeout_seconds=5,
+                                 stdout_limit=MAX_PROCESS_LIST_BYTES,
+                                 stderr_limit=0)
+        if native is not None:
+            if native["timed_out"] or native["exit_status"] != 0:
+                raise ControlPlaneError("process list failed or timed out")
+            return process_list_result(native["stdout"], native["stdout_truncated"])
+        # Existing explicit rollback/unsupported platform path. The native
+        # helper returns None only before taking ownership of child I/O.
+        try:
+            raw, _ = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # The fixed ps command is not a shell or process supervisor.
+            # Preserve subprocess.check_output's kill-and-reap semantics.
+            proc.kill()
+            proc.communicate()
+            raise
+        if proc.returncode:
+            raise ControlPlaneError("process list failed")
+        raw, truncated = _bound(raw, MAX_PROCESS_LIST_BYTES)
+        return process_list_result(raw, truncated)
     except Exception as exc:
         raise ControlPlaneError("process list failed: %s" % exc) from exc
-    lines = out.splitlines()[:200]
-    return {"lines": lines, "count": len(lines)}
 
 
 def get_system_info() -> dict:
@@ -287,6 +376,22 @@ def _dispatch_job(op: str, arguments: dict) -> dict:
         raise ControlPlaneError("%s rejected: %s" % (op, exc.code)) from exc
 
 
+def decode_file_content(arguments):
+    content = arguments.get("content")
+    if isinstance(content, (bytes, bytearray)):
+        payload = bytes(content)
+    elif isinstance(content, str) and arguments.get("encoding") == "base64":
+        try:
+            payload = base64.b64decode(content, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ControlPlaneError("content is not valid base64") from exc
+    elif isinstance(content, str):
+        payload = content.encode("utf-8")
+    else:
+        raise ControlPlaneError("content must be text or bytes")
+    return payload
+
+
 def execute_local(capability: str, arguments: dict, *, patterns: list[str], timeout: Optional[int]) -> dict:
     cap = capability
     if cap == "get_system_info":
@@ -296,18 +401,7 @@ def execute_local(capability: str, arguments: dict, *, patterns: list[str], time
     if cap == "read_file":
         return read_file(arguments.get("path") or arguments.get("operand") or "", patterns)
     if cap in ("write_file", "upload_file"):
-        content = arguments.get("content")
-        if isinstance(content, (bytes, bytearray)):
-            payload = bytes(content)
-        elif isinstance(content, str) and arguments.get("encoding") == "base64":
-            try:
-                payload = base64.b64decode(content, validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise ControlPlaneError("content is not valid base64") from exc
-        elif isinstance(content, str):
-            payload = content.encode("utf-8")
-        else:
-            raise ControlPlaneError("content must be text or bytes")
+        payload = decode_file_content(arguments)
         return write_file(arguments.get("path") or "", payload, patterns)
     if cap == "delete_file":
         return delete_file(arguments.get("path") or arguments.get("operand") or "", patterns)
@@ -361,6 +455,11 @@ AI_AGENT_BUSY_POLL_SECONDS = 0.05
 # empty claim for this long and answer the moment a job is queued. Idle load
 # becomes about fleet_size / 25 requests per second instead of fleet_size / 2.
 AI_AGENT_CLAIM_WAIT_MS = 25000
+#: Hold of an account-bound claim: 100 idle Agents stay within 10 requests per second.
+UEI_CLAIM_WAIT_MS = 10000
+#: An Agent without an execution approval has nothing to claim, and that is what the Server
+#: assumes of a silent one. It reads its approval every idle poll but repeats "none" this rarely.
+UEI_UNAPPROVED_REPORT_SECONDS = 60.0
 # The library default stays 0 (a plain poll) so existing callers and tests are
 # unchanged; the production entry point below opts in.
 DEFAULT_CLAIM_WAIT_MS = 0
@@ -371,6 +470,79 @@ AI_AGENT_CLAIM_TIMEOUT_MARGIN_SECONDS = 10.0
 # honoured by the Server; a much faster empty answer means the Server did not
 # hold (older Server, parked-claim cap), so fall back to the idle poll.
 AI_AGENT_HOLD_HONOURED_FRACTION = 0.5
+
+
+#: Longest wait of a follow-up for a launch that is still in progress.
+LAUNCH_SETTLE_SECONDS = 5.0
+
+
+def _renewable_worker_name(job_id):
+    return 'drlink-renewable-attempt:%s' % job_id
+
+
+class _RunningExecutionLease:
+    """Process-local lease; no persisted monotonic timestamp survives restart.
+
+    The supervisor's completed-check callback observes this state without
+    network I/O. A late/ambiguous renewal never resurrects expired authority.
+    """
+    def __init__(self, root, job, grant, profile):
+        from drlink_mcp_full_control import identity_digest
+        self.root=root
+        self.request={'job_id':job['id'],'attempt_id':job['attempt_id'],'claim_token':job['claim_token'],
+                      'grant_digest':identity_digest(grant),'profile':profile,'sequence':0}
+        self.boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        self.lock=threading.Lock()
+        self.deadline=0.0
+        self.next_check=0.0
+        self.revoked=False
+        self.inflight=False
+
+    def valid(self):
+        with self.lock:
+            return not self.revoked and time.monotonic()<self.deadline
+
+    def input_deadline(self):
+        with self.lock:
+            return 0.0 if self.revoked else self.deadline
+
+    def due(self):
+        with self.lock:
+            return not self.revoked and not self.inflight and time.monotonic()>=self.next_check
+
+    def revoke(self):
+        with self.lock:self.revoked=True
+
+    def renew(self):
+        import drlink_mgmt_sync as mgmt
+        with self.lock:
+            started=time.monotonic()
+            previous=self.deadline
+            if self.revoked or self.inflight or (self.request['sequence'] and started>=previous):
+                self.revoked=True
+                raise ControlPlaneError('Execution renewal expired')
+            self.inflight=True
+            request=dict(self.request,sequence=self.request['sequence']+1)
+        try:
+            if Path('/proc/sys/kernel/random/boot_id').read_text().strip()!=self.boot:
+                raise ControlPlaneError('Execution renewal boot changed')
+            receipt=mgmt.renew_uei_running_job_on_server(root=self.root,request=request)
+            with self.lock:
+                # Subtract the entire request/response transit time, not just
+                # processing time; a stale response cannot add authority.
+                now=time.monotonic();end=started+receipt['ttl_ms']/1000
+                if (self.revoked or receipt['state']!='active' or now>=end
+                        or (previous and now>=previous)):
+                    self.revoked=True
+                    raise ControlPlaneError('Execution renewal revoked or expired')
+                self.request=request
+                self.deadline=end
+                self.next_check=min(started+2,now+(end-now)/2)
+        except BaseException:
+            self.revoke()
+            raise
+        finally:
+            with self.lock:self.inflight=False
 
 
 class AgentLoop:
@@ -389,24 +561,93 @@ class AgentLoop:
         *,
         agent_root: Optional[str] = None,
         wait_ms: Optional[int] = None,
+        job_supervisor=None,
+        require_account_bound=False,
     ):
+        self._job_supervisor = job_supervisor
+        # Only bounded transport-task handles; durable job identity, process
+        # ownership, quotas and receipts remain in the existing supervisor.
+        self._renewable_workers = set()
         self.base_url = (base_url or "").rstrip("/")
         self.token = token or ""
         self.agent_root = agent_root
+        self._account_bound_execution = bool(require_account_bound)
         self.stop_event = stop_event or threading.Event()
         if not self.token and not self.agent_root:
             raise ValueError("AgentLoop requires bearer token or agent_root")
         chosen = DEFAULT_CLAIM_WAIT_MS if wait_ms is None else wait_ms
         self.wait_ms = max(0, min(int(chosen or 0), AI_AGENT_CLAIM_WAIT_MS))
+        self._claim_hold_ms = None  # hold of the last account-bound claim
+        self._unapproved_reported = None  # when the Server last accepted "no approval"
 
     def _claim(self) -> list:
         if self.agent_root:
             import drlink_mgmt_sync as mgmt
 
+            import drlink_v24_runtime as runtime
+            # An Agent updated from a release without approvals keeps its
+            # historical contract until its owner approves accounts here.
+            # Presence of the explicit approval field (even null) selects UEI
+            # irreversibly for this process; it cannot fall back on a failed
+            # negotiation.
+            state = runtime.load_client_state(self.agent_root, strict=True)
+            if 'execution_identity' in state:
+                self._account_bound_execution = True
+            if not self._account_bound_execution:
+                try:
+                    payload = mgmt.claim_ai_jobs_on_server(root=self.agent_root,limit=4,wait_ms=self.wait_ms)
+                except ControlPlaneError as exc:
+                    if 'account-bound execution is required' in str(exc):
+                        self._account_bound_execution = True  # the Server ended it for this host
+                    raise
+                return list(payload.get('jobs') or [])
+            try:
+                profile = runtime.load_approved_agent_execution(self.agent_root)
+                if profile is not None:
+                    import drlink_mcp_full_control as full
+                    for name in profile['accounts']:
+                        full.approved_execution_account(profile,name)
+            except (ControlPlaneError, OSError, ValueError, RuntimeError):
+                profile = None
+            except Exception:
+                # No OS/provider, payload or account-resolution failure may
+                # cause legacy service-account execution.
+                profile = None
+            worker='file-v1'
+            if profile is not None:
+                try:
+                    if self._job_supervisor is None and Path(self.agent_root).resolve()==Path('/') and os.geteuid()==0:
+                        self._job_supervisor=default_supervisor()
+                    if (self._job_supervisor is not None and self._job_supervisor.native_short_ready()
+                            and (Path(self.agent_root).resolve()!=Path('/') or self._job_supervisor.owner_watchdog_ready())):
+                        worker=('native-job-v1' if self._job_supervisor.owner_watchdog_ready()
+                                else 'native-short-v1')
+                except (OSError,JobError,RuntimeError):
+                    # Explicitly advertise only the approved file worker
+                    # when the native command owner cannot be verified.
+                    worker='file-v1'
+            # A change of the local approval reaches the Server with the next
+            # claim, so this hold is short, and without an approval there is none.
+            self._claim_hold_ms = 0 if profile is None else min(self.wait_ms, UEI_CLAIM_WAIT_MS)
+            reported, self._unapproved_reported = self._unapproved_reported, None
+            if (profile is None and reported is not None
+                    and time.monotonic() - reported < UEI_UNAPPROVED_REPORT_SECONDS):
+                self._unapproved_reported = reported
+                return []
             payload = mgmt.claim_ai_jobs_on_server(
-                root=self.agent_root, limit=4, wait_ms=self.wait_ms
+                root=self.agent_root, limit=1, wait_ms=self._claim_hold_ms,
+                execution={'version':1,'profile':profile,'worker':worker},
             )
-            return list(payload.get("jobs") or [])
+            states={'file-v1':'file_ready','native-short-v1':'native_short_ready',
+                    'native-job-v1':'native_job_ready'}
+            expected=states[worker] if profile is not None else 'not_ready'
+            if (payload.get('execution') != {'version':1,'state':expected}
+                    or not isinstance(payload.get('jobs'),list) or len(payload['jobs'])>1
+                    or (profile is None and payload['jobs'])):
+                raise ControlPlaneError('Account-bound execution is not ready')
+            if profile is None:
+                self._unapproved_reported = time.monotonic()
+            return payload['jobs']
         body = {"limit": 4}
         timeout = 10
         if self.wait_ms:
@@ -499,40 +740,283 @@ class AgentLoop:
                 if self.stop_event.wait(0.2 * (attempt + 1)):
                     return
 
+    def _execute_account_bound_operation(self,job):
+        """The authenticated claim is the only input to the selected-account worker."""
+        import hashlib
+        import drlink_v24_runtime as runtime
+        import drlink_mcp_full_control as full
+        import drlink_mgmt_sync as mgmt
+        from drlink_control_plane import posix_execution_path_allowed
+        from frp_control_locks import ExclusiveFileLock
+        grant=job.get('execution')
+        keys={'version','principal','endpoint','client','enrollment','epoch','account','identity',
+              'rule','references','capability','operand','patterns','arguments_digest','rule_expiry',
+              'job_id','attempt_id','claim_token','deadline_at','issued_at'}
+        renewable=isinstance(grant,dict) and 'execution_timeout' in grant
+        continuation=isinstance(grant,dict) and 'continuation' in grant
+        if renewable:keys.add('execution_timeout')
+        if continuation:keys.add('continuation')
+        if (not isinstance(grant,dict) or set(grant)!=keys or type(grant['version']) is not int
+                or grant['version']!=1 or type(grant['epoch']) is not int or grant['epoch']<1
+                or any(not isinstance(grant[k],str) or not grant[k] for k in ('principal','endpoint','client','enrollment'))
+                or job.get('capability') not in full.FILE_ACTIONS | {'exec'}):
+            raise ControlPlaneError('Missing or unsupported account-bound grant')
+        if any(not isinstance(job.get(k),str) or not job[k] or grant.get(g)!=job[k]
+               for k,g in (('id','job_id'),('attempt_id','attempt_id'),('claim_token','claim_token'),('deadline_at','deadline_at'),('capability','capability'))):
+            raise ControlPlaneError('Execution attempt binding changed')
+        args=job.get('arguments');patterns=job.get('patterns')
+        if (not isinstance(args,dict) or not isinstance(patterns,list) or grant.get('patterns')!=patterns
+                or grant.get('arguments_digest')!=hashlib.sha256(json.dumps(args,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest()):
+            raise ControlPlaneError('Execution argument binding changed')
+        command=job['capability']=='exec'
+        if continuation:
+            if renewable or not command:
+                raise ControlPlaneError('Invalid native job continuation')
+            return self._execute_native_continuation(job,grant,args)
+        if 'job_action' in args:
+            raise ControlPlaneError('Missing native job continuation')
+        duration=grant.get('execution_timeout',30)
+        if (renewable and (not command or type(duration) is not int or not 1<=duration<=86400
+                           or args.get('execution_timeout')!=duration or job.get('timeout')!=duration
+                           or self._job_supervisor is None or duration>self._job_supervisor.max_execution_seconds
+                           or not self._job_supervisor.owner_watchdog_ready())
+                or (not renewable and 'execution_timeout' in args)):
+            raise ControlPlaneError('Account-bound renewable execution not ready or duration changed')
+        if job['capability']!='list_processes' and grant.get('operand')!=args.get('cwd' if command else 'path'):
+            raise ControlPlaneError('Execution path binding changed')
+        lease=None
+        if command:
+            # No transport I/O while the local setup transaction is held.
+            initial_profile=runtime.load_approved_agent_execution(self.agent_root)
+            if initial_profile is None:
+                raise ControlPlaneError('Execution target or approval changed')
+            lease=_RunningExecutionLease(self.agent_root,job,grant,initial_profile)
+            lease.renew()
+        path,_,_=runtime._read_protected_execution_state(self.agent_root)
+        # Serialize setup changes through the existing owner lock while the
+        # bounded one-shot operation executes; never hold across transport I/O.
+        with ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
+            _,state,machine=runtime._read_protected_execution_state(self.agent_root)
+            profile=runtime._approved_profile_from_state(state,machine)
+            if profile is None or grant.get('client')!=machine:
+                raise ControlPlaneError('Execution target or approval changed')
+            public=mgmt.MGMT.canonicalize_pubkey_from_private(mgmt._identity_key_path(self.agent_root))
+            if grant.get('enrollment')!=hashlib.sha256(public.encode('utf-8')).hexdigest():
+                raise ControlPlaneError('Execution enrollment changed')
+            name=grant.get('account')
+            if not isinstance(name,str) or name not in profile['accounts'] or (args.get('run_as') is not None and args['run_as']!=name):
+                raise ControlPlaneError('Execution account not approved')
+            if grant.get('identity')!={'generation':profile['generation'],'account_digest':full.identity_digest(profile['accounts'][name])}:
+                raise ControlPlaneError('Execution approval changed')
+            account=full.approved_execution_account(profile,name)
+            if job['capability'] not in ('list_processes','exec') and not posix_execution_path_allowed(args.get('path'),[root.rstrip('/')+'/**' for root in account.roots]):
+                raise ControlPlaneError('Execution path outside approved account roots')
+            # The original immutable hard deadline is distinct from the
+            # renewable short authority lease. Neither can extend the other.
+            now=datetime.now(timezone.utc)
+            def moment(value):
+                if not isinstance(value,str):raise ControlPlaneError('Invalid execution deadline')
+                parsed=datetime.fromisoformat(value.replace('Z','+00:00'))
+                if parsed.tzinfo is None:raise ControlPlaneError('Invalid execution deadline')
+                return parsed
+            issued=moment(grant.get('issued_at'))
+            end=min(moment(job['deadline_at']),issued+timedelta(seconds=duration))
+            if grant.get('rule_expiry') is not None:end=min(end,moment(grant['rule_expiry']))
+            remaining=(end-now).total_seconds()
+            if issued>now or remaining<=0:
+                raise ControlPlaneError('Execution authority expired')
+            deadline=time.monotonic()+min(duration,remaining)
+            if not command:
+                return full.execute_account_file_action(account,job['capability'],args,patterns,timeout=min(30,remaining),
+                    authority_deadline=deadline)
+            supervisor=self._job_supervisor
+            if (supervisor is None or not supervisor.native_short_ready()
+                    or (Path(self.agent_root).resolve()==Path('/') and not supervisor.owner_watchdog_ready())):
+                raise ControlPlaneError('Account-bound native command not ready')
+            cwd=full.allowed_cwd(args.get('cwd',account.default_directory),patterns,account)
+            if profile!=initial_profile or not lease.valid():
+                raise ControlPlaneError('Execution renewal expired or approval changed before launch')
+            def current():
+                if not lease.valid():return False
+                _,current_state,current_machine=runtime._read_protected_execution_state(self.agent_root)
+                current_profile=runtime._approved_profile_from_state(current_state,current_machine)
+                if self.stop_event.is_set() or current_machine!=machine or current_profile!=profile:
+                    return False
+                return full.approved_execution_account(current_profile,name)==account
+            # Same durable JobSupervisor as Async Job, with owner-held
+            # receipts and no inherited shell. Release the configuration lock
+            # immediately after admission so local withdrawal can stop work.
+            receipt=supervisor.start(job['id'],args.get('command'),owner=grant['principal'],host_id=machine,
+                execution_timeout=duration,account=account,cwd=cwd,patterns=patterns,
+                authority={'job_id':job['id'],'attempt_id':job['attempt_id'],'grant_digest':full.identity_digest(grant)},
+                authority_deadline=deadline,authority_check=current,launch_deadline=min(deadline,lease.deadline),
+                renewable=renewable,lease_deadline=lease.input_deadline)
+        # Only the bounded synchronous command closes stdin immediately.
+        # A renewable Job preserves the existing interactive input contract.
+        if not renewable and receipt['state'] in ('STARTING','RUNNING'):
+            try:supervisor.input(job['id'],grant['principal'],eof=True)
+            except JobError as exc:
+                if exc.code!='closed':raise
+        output={'stdout':bytearray(),'stderr':bytearray()};cursors={'stdout':0,'stderr':0}
+        try:
+            while True:
+                if self.stop_event.is_set():lease.revoke()
+                if receipt['state'] in ('STARTING','RUNNING') and lease.due():
+                    try:lease.renew()
+                    except Exception:lease.revoke()
+                receipt=supervisor.poll(job['id'],grant['principal'],stdout_cursor=cursors['stdout'],stderr_cursor=cursors['stderr'],wait_ms=100)
+                for stream in output:
+                    page=receipt[stream];output[stream].extend(base64.b64decode(page['data_b64'],validate=True));cursors[stream]=page['next_cursor']
+                if receipt['state'] not in ('STARTING','RUNNING') and all(not receipt[s]['data_b64'] for s in output):break
+                if time.monotonic()>deadline+6:
+                    raise ControlPlaneError('Native command terminal receipt unconfirmed')
+        finally:
+            lease.revoke()
+        out,out_truncated=_bound(bytes(output['stdout']),MAX_STDOUT_BYTES)
+        err,err_truncated=_bound(bytes(output['stderr']),MAX_STDERR_BYTES)
+        state=receipt['state'];code=receipt['exit_status']
+        if code is None and receipt.get('signal') is not None:code=-receipt['signal']
+        return {'result':'ALLOW' if state=='DONE' else 'TIMEOUT' if state=='TIMEOUT' else 'DENY' if state=='STOPPED' else 'ERROR',
+            'exit_status':code,'stdout':out.decode('utf-8','replace'),'stderr':err.decode('utf-8','replace'),
+            'stdout_truncated':out_truncated or state=='OUTPUT_LIMIT','stderr_truncated':err_truncated or state=='OUTPUT_LIMIT',
+            'duration_ms':int((receipt['finished_at']-receipt['started_at'])*1000),'fingerprint':_fingerprint(args['command'])}
+
+    def _execute_native_continuation(self,job,grant,args):
+        import drlink_v24_runtime as runtime
+        import drlink_mcp_full_control as full
+        import drlink_mgmt_sync as mgmt
+        import hashlib
+        from frp_control_locks import ExclusiveFileLock
+        binding=grant['continuation']
+        if (not isinstance(binding,dict) or set(binding)!={'job_id','attempt_id','grant_digest'}
+                or binding['job_id']!=args.get('parent_job_id') or not self._job_supervisor
+                or not self._job_supervisor.owner_watchdog_ready()):
+            raise ControlPlaneError('Native continuation unavailable')
+        path,_,_=runtime._read_protected_execution_state(self.agent_root)
+        with ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
+            _,state,machine=runtime._read_protected_execution_state(self.agent_root)
+            profile=runtime._approved_profile_from_state(state,machine)
+            public=mgmt.MGMT.canonicalize_pubkey_from_private(mgmt._identity_key_path(self.agent_root))
+            name=grant['account']
+            if (not profile or machine!=grant['client']
+                    or hashlib.sha256(public.encode('utf-8')).hexdigest()!=grant['enrollment']
+                    or name not in profile['accounts']
+                    or grant['identity']!={'generation':profile['generation'],'account_digest':full.identity_digest(profile['accounts'][name])}):
+                raise ControlPlaneError('Native continuation approval changed')
+            account=full.approved_execution_account(profile,name)
+        # The original live authority predicate is checked by the supervisor
+        # on every refresh. No new lease or command is launched here.
+        now=datetime.now(timezone.utc)
+        def moment(value):
+            if not isinstance(value,str):raise ControlPlaneError('Invalid continuation deadline')
+            parsed=datetime.fromisoformat(value.replace('Z','+00:00'))
+            if parsed.tzinfo is None:raise ControlPlaneError('Invalid continuation deadline')
+            return parsed
+        issued=moment(grant['issued_at'])
+        end=min(moment(job['deadline_at']),issued+timedelta(seconds=30))
+        if grant['rule_expiry'] is not None:end=min(end,moment(grant['rule_expiry']))
+        if not issued<=now<end:
+            raise ControlPlaneError('Native continuation authority expired')
+        deadline=time.monotonic()+(end-now).total_seconds()
+        self._await_renewable_launch(binding['job_id'],args.get('job_action'),deadline)
+        result=self._job_supervisor.continue_native(binding,grant['principal'],machine,name,
+            account.approved_identity,args,deadline=deadline)
+        return dict(result,result='ALLOW')
+
+    def _await_renewable_launch(self,job_id,action,deadline):
+        """A follow-up can overtake the start it refers to: both are claimed separately.
+
+        Answering at once would report a job that is about to run as not found, or
+        refuse its input and stop. Wait only while this Agent is still launching it.
+        """
+        deadline=min(deadline-1,time.monotonic()+LAUNCH_SETTLE_SECONDS)
+        pending=(None,) if action=='job_poll' else (None,'STARTING')
+        while (time.monotonic()<deadline and not self.stop_event.is_set()
+               and any(worker.name==_renewable_worker_name(job_id) and worker.is_alive()
+                       for worker in self._renewable_workers)
+               and self._job_supervisor.launch_state(job_id) in pending):
+            time.sleep(.05)
+
+    def _run_renewable_attempt(self,job):
+        # A distinct bounded transport task keeps signed renewals flowing
+        # while the existing claim loop services other requests. It has no
+        # authority to start another attempt or persist a second job record.
+        from drlink_mgmt_sync import agent_management_transport
+        try:
+            with agent_management_transport():
+                self._execute_claim(job)
+        except Exception:
+            self._complete_with_retry(job['id'],{'result':'ERROR','error':'Renewable attempt transport unavailable'},
+                claim_token=job.get('claim_token'),attempt_id=job.get('attempt_id'),deadline_at=job.get('deadline_at'))
+
     def run_once(self) -> int:
-        jobs = self._claim()
+        self._renewable_workers={worker for worker in self._renewable_workers if worker.is_alive()}
+        jobs=self._claim()
         for job in jobs:
-            job_id = job.get("id")
-            claim_token = job.get("claim_token")
-            attempt_id = job.get("attempt_id")
-            if _deadline_passed(job.get("deadline_at")):
-                result = {
-                    "result": "DENY",
-                    "error": "job deadline expired before execution",
-                }
-                self._complete_with_retry(
-                    job_id, result, claim_token=claim_token,
-                    attempt_id=attempt_id, deadline_at=job.get("deadline_at"),
-                )
-                continue
-            try:
-                result = execute_local(
-                    job.get("capability") or "",
-                    job.get("arguments") or {},
-                    patterns=job.get("patterns") or [],
-                    timeout=job.get("timeout"),
-                )
-            except ControlPlaneError as exc:
-                result = {"result": "DENY", "error": str(exc)}
-            except Exception as exc:
-                result = {"result": "ERROR", "error": str(exc)}
+            grant=job.get('execution')
+            if self._account_bound_execution and isinstance(grant,dict) and 'execution_timeout' in grant:
+                supervisor=self._job_supervisor
+                if (supervisor is None or not supervisor.owner_watchdog_ready()
+                        or len(self._renewable_workers)>=supervisor.max_concurrent):
+                    self._complete_with_retry(job['id'],{'result':'DENY','error':'Renewable executor capacity unavailable'},
+                        claim_token=job.get('claim_token'),attempt_id=job.get('attempt_id'),deadline_at=job.get('deadline_at'))
+                    continue
+                worker=threading.Thread(target=self._run_renewable_attempt,args=(job,),
+                                        name=_renewable_worker_name(job['id']),daemon=True)
+                worker.start()
+                self._renewable_workers.add(worker)
+            else:
+                self._execute_claim(job)
+        return len(jobs)
+
+    def _execute_claim(self,job):
+        job_id = job.get("id")
+        claim_token = job.get("claim_token")
+        attempt_id = job.get("attempt_id")
+        if _deadline_passed(job.get("deadline_at")):
+            result = {
+                "result": "DENY",
+                "error": "job deadline expired before execution",
+            }
             self._complete_with_retry(
                 job_id, result, claim_token=claim_token,
                 attempt_id=attempt_id, deadline_at=job.get("deadline_at"),
             )
-        return len(jobs)
+            return
+        try:
+            if self._account_bound_execution:
+                result = self._execute_account_bound_operation(job)
+            elif 'execution' in job:
+                raise ControlPlaneError('Account-bound grant cannot use legacy executor')
+            else:
+                result = execute_local(
+                    job.get("capability") or "",job.get("arguments") or {},
+                    patterns=job.get("patterns") or [],timeout=job.get("timeout"))
+        except ControlPlaneError as exc:
+            result = {"result": "DENY", "error": str(exc)}
+        except Exception as exc:
+            result = {"result": "ERROR", "error": str(exc)}
+        self._complete_with_retry(
+            job_id, result, claim_token=claim_token,
+            attempt_id=attempt_id, deadline_at=job.get("deadline_at"),
+        )
 
     def run(self) -> None:
+        try:
+            if self.agent_root:
+                from drlink_mgmt_sync import agent_management_transport
+                with agent_management_transport():
+                    self._run_loop()
+            else:
+                self._run_loop()
+        finally:
+            self.stop_event.set()
+            deadline=time.monotonic()+18
+            for worker in self._renewable_workers:
+                worker.join(timeout=max(0,deadline-time.monotonic()))
+
+    def _run_loop(self) -> None:
+        from drlink_mcp_runtime import publish_runtime_metrics
         while not self.stop_event.is_set():
             found = 0
             failed = False
@@ -542,6 +1026,7 @@ class AgentLoop:
             except Exception:
                 found = 0
                 failed = True
+            publish_runtime_metrics()
             delay = self._next_delay(found, failed, time.monotonic() - started)
             if delay > 0:
                 self.stop_event.wait(delay)
@@ -553,14 +1038,18 @@ class AgentLoop:
             # queued and otherwise waits for work, so no pause is needed between
             # batches (it only delays queued jobs).
             return 0.0 if self.wait_ms else AI_AGENT_BUSY_POLL_SECONDS
+        hold_ms = self.wait_ms if self._claim_hold_ms is None else self._claim_hold_ms
         if (
-            self.wait_ms
+            hold_ms
             and not failed
-            and claim_seconds >= (self.wait_ms / 1000.0) * AI_AGENT_HOLD_HONOURED_FRACTION
+            and claim_seconds >= (hold_ms / 1000.0) * AI_AGENT_HOLD_HONOURED_FRACTION
         ):
             # The Server held the claim for (about) the whole wait: ask again at once.
             return 0.0
         return AI_AGENT_IDLE_POLL_SECONDS
+
+
+UEI_SECURITY_FLOOR = 2
 
 
 def main(argv=None):
@@ -590,7 +1079,16 @@ def main(argv=None):
     if not token:
         if agent_root is None:
             agent_root = "/"
-        AgentLoop(agent_root=agent_root, wait_ms=AI_AGENT_CLAIM_WAIT_MS).run()
+        supervisor=None
+        if os.environ.get("NOTIFY_SOCKET") or os.environ.get("WATCHDOG_USEC"):
+            # The installed Linux unit must recover the existing owner before
+            # READY. Older/manual unbound instances cannot advertise UEI Command.
+            if Path(agent_root).resolve()!=Path('/'):
+                raise SystemExit("ERROR: installed watchdog requires the native Agent root")
+            supervisor=default_supervisor(owner_watchdog=SystemdOwnerWatchdog())
+        from drlink_v24_runtime import runs_inherited_execution
+        AgentLoop(agent_root=agent_root, wait_ms=AI_AGENT_CLAIM_WAIT_MS,job_supervisor=supervisor,
+                  require_account_bound=not runs_inherited_execution(agent_root)).run()
         return
     if not args.url:
         raise SystemExit("ERROR: bearer-token mode requires --url / DRLINK_MCP_URL")

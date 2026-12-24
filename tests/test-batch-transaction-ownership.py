@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -44,6 +45,79 @@ class BatchTransactionOwnership(unittest.TestCase):
     def _create(self, name):
         v24.set_service_object(self.plane, name, type="tcp", port=2200, oneshot=True)
 
+    def test_concurrent_request_does_not_inherit_another_batch(self):
+        import concurrent.futures
+        import threading
+
+        outer_ready = threading.Event()
+        other_done = threading.Event()
+
+        def outer():
+            with self.plane.request_scope(), self.plane.batch(transactional=False) as results:
+                outer_ready.set()
+                self.assertTrue(other_done.wait(5), "other request did not finish")
+                self.assertTrue(self.plane._batch_mode)
+                self.assertIs(self.plane._batch_results, results)
+                self.assertEqual(results, [])
+
+        def other():
+            self.assertTrue(outer_ready.wait(5))
+            try:
+                with self.plane.request_scope():
+                    self.assertFalse(self.plane._batch_mode,
+                                     "a different connection inherited batch state")
+                    with self.assertRaises(Boom):
+                        with self.plane.batch():
+                            self.assertTrue(self.plane.conn.in_transaction)
+                            self.plane.conn.execute(
+                                "INSERT INTO system_meta(key,value) VALUES ('concurrent-rollback','bad')")
+                            raise Boom()
+                    self.assertFalse(self.plane.conn.in_transaction)
+                    self.assertIsNone(self.plane.conn.execute(
+                        "SELECT value FROM system_meta WHERE key='concurrent-rollback'").fetchone())
+            finally:
+                other_done.set()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(outer)
+            b = pool.submit(other)
+            b.result(timeout=10)
+            a.result(timeout=10)
+        self.assertFalse(self.plane._batch_mode)
+
+    def test_pending_refresh_is_request_local_and_rollback_discards_it(self):
+        from unittest import mock
+        import concurrent.futures
+
+        with mock.patch.object(self.plane, "_refresh_service_sni_routes") as refresh:
+            with self.assertRaises(Boom):
+                with self.plane.request_scope(), self.plane.batch():
+                    self.plane._service_sni_refresh_pending = True
+                    def other():
+                        with self.plane.request_scope():
+                            self.assertFalse(self.plane._service_sni_refresh_pending)
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        pool.submit(other).result(timeout=5)
+                    raise Boom()
+            with self.plane.request_scope():
+                self.plane.commit_if_autonomous()
+                self.assertFalse(self.plane._service_sni_refresh_pending)
+            refresh.assert_not_called()
+
+    def test_committed_refresh_failure_is_retried_in_next_request(self):
+        from unittest import mock
+
+        with mock.patch.object(self.plane, "_refresh_service_sni_routes",
+                               side_effect=[Boom(), None]) as refresh:
+            with self.assertRaises(Boom):
+                with self.plane.request_scope(), self.plane.batch():
+                    self.plane._service_sni_refresh_pending = True
+            self.assertTrue(self.plane._sni_refresh_retry.is_set())
+            with self.plane.request_scope():
+                self.plane.commit_if_autonomous()
+            self.assertFalse(self.plane._sni_refresh_retry.is_set())
+            self.assertEqual(refresh.call_count, 2)
+
     def test_failure_inside_batch_leaves_nothing_behind(self):
         revisions = self._revision_count()
         with self.assertRaises(Boom):
@@ -53,6 +127,33 @@ class BatchTransactionOwnership(unittest.TestCase):
         self.assertNotIn("orphan", self._service_names())
         self.assertEqual(self._revision_count(), revisions)
         self.assertFalse(self.plane.conn.in_transaction)
+
+    def test_overlapping_requests_each_own_their_transaction(self):
+        """Two Agent commands timing out together: neither may join, or end, the other's batch."""
+        inside, second_started, seen = threading.Event(), threading.Event(), []
+
+        def first():
+            with self.plane.request_scope(), self.plane.batch():
+                inside.set()
+                second_started.wait(10)
+                threading.Event().wait(0.3)
+
+        def second():
+            inside.wait(10)
+            with self.plane.request_scope():
+                second_started.set()
+                with self.plane.batch():
+                    seen.append(self.plane.conn.in_transaction)
+
+        for _ in range(2):  # a flag left behind by the first round breaks the second one
+            inside.clear(), second_started.clear()
+            threads = [threading.Thread(target=f) for f in (first, second)]
+            [t.start() for t in threads]
+            [t.join(30) for t in threads]
+        self.assertEqual(seen, [True, True])
+        self.assertFalse(self.plane._batch_mode)
+        with self.plane.batch():
+            self.assertTrue(self.plane.conn.in_transaction)
 
     def test_failure_after_a_nested_batch_rolls_back_the_nested_writes_too(self):
         with self.assertRaises(Boom):

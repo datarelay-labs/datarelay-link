@@ -64,6 +64,75 @@ class FullControlRuntimeTests(unittest.TestCase):
         self.assertEqual(result["state"], "completed", result)
         return result
 
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'UEI protected native Agent state requires local root fixture')
+    def test_uei_protected_agent_approval_persistence(self):
+        import copy
+        import drlink_v24_runtime as runtime
+        from drlink_control_db import ControlPlaneError
+        path=self.root/'etc/frp/client-state.json'
+        path.parent.mkdir(parents=True)
+        initial={'machine_id':'fixture-machine','services':{'existing':{'value':1}},'schema_version':1}
+        path.write_text(json.dumps(initial));path.chmod(0o600)
+        self.assertIsNone(runtime.load_approved_agent_execution(str(self.root)))
+        spec={'administrative':True,'roots':[str(self.root)],'cwd':str(self.root)}
+        profile=full.approve_execution_profile(self.account.pw_name,{self.account.pw_name:spec})
+        runtime.persist_approved_agent_execution(str(self.root),profile,expected_generation=None)
+        self.assertEqual(runtime.load_approved_agent_execution(str(self.root)),profile)
+        self.assertEqual(json.loads(path.read_text())['services'],initial['services'])
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        with self.assertRaisesRegex(ControlPlaneError,'changed'):
+            runtime.persist_approved_agent_execution(str(self.root),None,expected_generation=None)
+        changed=copy.deepcopy(profile);changed['accounts'][self.account.pw_name]['roots']=['/']
+        with self.assertRaisesRegex(ControlPlaneError,'new generation'):
+            runtime.persist_approved_agent_execution(str(self.root),changed,expected_generation=profile['generation'])
+        state=json.loads(path.read_text());state['machine_id']='different';path.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ControlPlaneError,'different Agent'):
+            runtime.load_approved_agent_execution(str(self.root))
+        state['machine_id']='fixture-machine';path.write_text(json.dumps(state));path.chmod(0o644)
+        with self.assertRaisesRegex(ControlPlaneError,'ownership or mode'):
+            runtime.load_approved_agent_execution(str(self.root))
+        path.chmod(0o600)
+        runtime.persist_approved_agent_execution(str(self.root),None,expected_generation=profile['generation'])
+        self.assertIsNone(runtime.load_approved_agent_execution(str(self.root)))
+        self.assertIn('execution_identity',json.loads(path.read_text()))
+        withdrawn=runtime.load_agent_execution_record(str(self.root))
+        self.assertIsNone(withdrawn['profile'])
+        self.assertNotEqual(withdrawn['generation'],profile['generation'])
+        with self.assertRaisesRegex(ControlPlaneError,'changed'):
+            runtime.persist_approved_agent_execution(str(self.root),profile,expected_generation=None)
+        self.assertEqual(json.loads(path.read_text())['services'],initial['services'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'UEI local Linux identity evidence')
+    def test_uei_approved_identity_reuses_file_worker_and_fences_drift(self):
+        import copy
+        name=self.account.pw_name
+        spec={'administrative':self.account.pw_uid==0,'roots':[str(self.root)],'cwd':str(self.root)}
+        profile=full.approve_execution_profile(name,{name:spec})
+        account=full.approved_execution_account(profile)
+        self.assertEqual(account.uid,self.account.pw_uid)
+        self.assertEqual(account.gid,self.account.pw_gid)
+        self.assertEqual(account.home,self.account.pw_dir)
+        result=full.execute_account_file_action(account,'write_file',
+            {'path':str(self.root/'uei-fixture'),'content':'UEI fixture'},self.patterns)
+        self.assertEqual((self.root/'uei-fixture').read_text(),'UEI fixture')
+        self.assertEqual((self.root/'uei-fixture').stat().st_uid,account.uid)
+        self.assertEqual(result['bytes'],len('UEI fixture'))
+        changed=copy.deepcopy(profile)
+        changed['accounts'][name]['identity']['source']='f'*64
+        with self.assertRaisesRegex(full.FullControlDenied,'identity changed'):
+            full.approved_execution_account(changed)
+        actual=full._local_account_identity(name)
+        actual['groups']=sorted(set(actual['groups'])|{1234567})
+        with patch.object(full,'_local_account_identity',return_value=actual):
+            with self.assertRaisesRegex(full.FullControlDenied,'identity changed'):
+                account.launch_options()
+        with self.assertRaises(full.FullControlDenied):
+            full.approved_execution_account(profile,'not-approved')
+        if self.account.pw_uid==0:
+            with self.assertRaisesRegex(full.FullControlDenied,'Administrative'):
+                full.approve_execution_profile(name,{name:dict(spec,administrative=False)})
+
     def test_profile_diagnostics_distinguishes_gates_from_authorization(self):
         unknown = full.execution_profile_status(None)
         self.assertEqual(unknown["readiness"], "Unknown")
@@ -192,6 +261,30 @@ class FullControlRuntimeTests(unittest.TestCase):
         with self.assertRaises(full.FullControlDenied):
             full.execute_file_action("read_file", {"path": "/etc/passwd"}, self.patterns)
 
+    def test_native_file_worker_and_process_read_skip_python_interpreter(self):
+        binary=full._native_file_worker()
+        if binary is None:
+            self.skipTest("native file worker unavailable")
+        from drlink_mcp_runtime import runtime_metrics_snapshot
+        before = runtime_metrics_snapshot()
+        target=self.root/"native-file"
+        with patch.object(full.subprocess,"Popen",wraps=subprocess.Popen) as launch:
+            full.execute_file_action("write_file",{"path":str(target),"content":"abc"},self.patterns)
+            result=full.execute_file_action("download_file",{"path":str(target)},self.patterns)
+            self.assertEqual(base64.b64decode(result["content_b64"]),b"abc")
+            self.assertEqual(target.stat().st_uid,self.account.pw_uid)
+            full.execute_file_action("delete_file",{"path":str(target)},self.patterns)
+            with self.assertRaises(full.FullControlFileNotFound):
+                full.execute_file_action("read_file",{"path":str(target)},self.patterns)
+            ps=full.execute_file_action("list_processes",{},self.patterns)
+            self.assertGreater(ps["count"],0)
+            self.assertLessEqual(ps["count"],200)
+        self.assertEqual([c.args[0] for c in launch.call_args_list],
+                         [[str(binary),"--file-worker-v1"]]*4+[["ps","-eo","pid,user,comm"]])
+        after = runtime_metrics_snapshot()
+        self.assertEqual(after["file_worker_native_binary"] - before["file_worker_native_binary"], 4)
+        self.assertEqual(after["file_worker_direct_ps"] - before["file_worker_direct_ps"], 1)
+
     def test_completed_history_does_not_block_subsequent_commands(self):
         with patch.object(full, "MAX_JOBS", 2):
             first = self.completed(self.run_command([sys.executable, "-c", "print('one')"]))
@@ -306,13 +399,20 @@ class FullControlRuntimeTests(unittest.TestCase):
             ]))
             child_pid = int(result["stdout"]["text"].strip())
             state = Path("/proc") / str(child_pid) / "stat"
-            try:
-                text = state.read_text()
-            except (FileNotFoundError, ProcessLookupError):
-                # procfs can return ENOENT at open or ESRCH at read when init
-                # reaps the terminated child concurrently. Both mean the
-                # process is gone; any readable live process still fails.
-                text = None
+            # A killed process is briefly still "R" while the kernel ends it.
+            settled = time.monotonic() + 2
+            while True:
+                try:
+                    text = state.read_text()
+                except (FileNotFoundError, ProcessLookupError):
+                    # procfs can return ENOENT at open or ESRCH at read when init
+                    # reaps the terminated child concurrently. Both mean the
+                    # process is gone; any readable live process still fails.
+                    text = None
+                if (text is None or text.split(") ", 1)[1][0] in ("Z", "X", "x")
+                        or time.monotonic() > settled):
+                    break
+                time.sleep(0.02)
             if text is not None:
                 self.assertIn(text.split(") ", 1)[1][0], ("Z", "X", "x"),
                               "child still runs after its job completed")
@@ -352,7 +452,7 @@ class FullControlRuntimeTests(unittest.TestCase):
         ], wait_ms=0)
         import fcntl
         fcntl.fcntl(self.runtime.jobs[result["job_id"]].process.stdin.fileno(),
-                    fcntl.F_SETPIPE_SZ, 4096)
+                    getattr(fcntl, "F_SETPIPE_SZ", 1031), 4096)
         remaining = data
         try:
             first = self.runtime.send(self.owner, result["job_id"], remaining.decode(), eof=True)
@@ -526,6 +626,475 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
             result = self.bridge.call_tool(self.principal, name, arguments)
             self.assertTrue(result.get("isError"), (name, result))
             self.assertIn("AI Access", result["content"][0]["text"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "native Server owner fixture requires Linux root")
+    def test_uei_common_native_server_bridge(self):
+        import uuid
+        from drlink_agent_jobs import JobSupervisor,SystemdOwnerWatchdog
+        from drlink_mcp_bridge import MCPBridge
+        if not Path("/run/systemd/system").is_dir():
+            self.skipTest("native systemd unavailable")
+        unit=os.environ.get("DRLINK_UEI_SERVER_FIXTURE_UNIT")
+        if not unit:
+            unit="drlink-uei-server-fixture-"+uuid.uuid4().hex+".service"
+            # A file, not --pipe: SELinux on Enterprise Linux 9 refuses descriptors over D-Bus.
+            handle,log=tempfile.mkstemp(prefix="drlink-uei-server-fixture-")
+            os.close(handle)
+            self.addCleanup(os.unlink,log)
+            try:
+                result=subprocess.run(["/usr/bin/systemd-run","--quiet","--wait","--collect",
+                    "--unit="+unit,"--property=StandardOutput=file:"+log,"--property=StandardError=file:"+log,"--property=Type=notify","--property=NotifyAccess=main",
+                    "--property=WatchdogSec=6s","--property=TimeoutStartSec=30s",
+                    "--property=TimeoutStopSec=2s","--property=LimitCORE=0","--property=Restart=no",
+                    "--setenv=DRLINK_UEI_SERVER_FIXTURE_UNIT="+unit,sys.executable,"-B",__file__,
+                    "FullControlBridgeAuthorizationTests.test_uei_common_native_server_bridge"],
+                    capture_output=True,text=True,timeout=60)
+                output=Path(log).read_text(encoding="utf-8",errors="replace")
+                self.assertEqual(result.returncode,0,output+result.stderr)
+                print(output+result.stderr,flush=True)
+            finally:
+                subprocess.run(["/usr/bin/systemctl","stop",unit],capture_output=True,timeout=5)
+            return
+        candidates=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not candidates:self.skipTest("existing non-root account unavailable")
+        user=next((u for u in candidates if u.pw_name=="aella"),candidates[0])
+        work=tempfile.TemporaryDirectory(prefix="uei-server-workspace-")
+        self.addCleanup(work.cleanup)
+        workspace=Path(work.name)
+        os.chown(workspace,user.pw_uid,user.pw_gid)
+        profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{"administrative":False,
+            "roots":[str(workspace)],"cwd":str(workspace)}})
+        sup=JobSupervisor(str(self.root/"native-server-jobs"))
+        sup.recover()
+        sup.attach_owner_watchdog(SystemdOwnerWatchdog(unit))
+        self.bridge.close()
+        self.bridge=MCPBridge(root=str(self.root),plane=self.plane,
+            native_server_runtime=full.NativeServerRuntime(supervisor=sup,profile_reader=lambda:profile,
+                policy_root=str(self.root)))
+        self.cli("set","permission-object","fixture-all","permissions",
+            "host-info,process-read,file-read,file-write,file-upload,file-download,command-exec")
+        self.cli("set","ai-access","fixture-server","source",self.principal["name"],"destination",
+            "server:self","permission","fixture-all","paths",str(workspace)+"/**","enabled")
+        def call(name,args):
+            result=self.bridge.call_tool(self.principal,name,args)
+            self.assertFalse(result.get("isError"),result)
+            return result["structuredContent"]
+        def finish(job):
+            end=time.monotonic()+8
+            output=bytearray()
+            cursor=0
+            while True:
+                result=call("server_job_poll",{"job_id":job,"stdout_cursor":cursor,"wait_ms":200})
+                output.extend(base64.b64decode(result["stdout"]["data_b64"]))
+                cursor=result["stdout"]["next_cursor"]
+                if result["state"]=="completed":return result,bytes(output)
+                self.assertLess(time.monotonic(),end,result)
+        # No legacy singleton fallback after explicit native selection.
+        args={"cwd":str(workspace),"argv":["/usr/bin/printf","%s","literal $HOME ; *"],"wait_ms":0}
+        self.assertTrue(self.bridge.call_tool(self.principal,"server_run",args).get("isError"))
+        self.plane.conn.execute("UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE name=?",
+            (json.dumps({"mode":"host-default"}),"fixture-server"))
+        self.plane.conn.commit()
+        ctx=call("get_server",{})["execution_context"]
+        self.assertEqual(ctx["default_account"],user.pw_name)
+        started=call("server_run",args)
+        job=started["job_id"]
+        result,out=finish(job)
+        self.assertEqual((result["exit_status"],out,result["execution_user"]),(0,b"literal $HOME ; *",user.pw_name))
+        self.assertTrue(result["output_complete"])
+        meta=json.loads((sup.root/job/"meta.json").read_text())
+        self.assertEqual(meta["native"]["authority"]["kind"],"server-self")
+        self.assertEqual(meta["native"]["owner_binding"]["unit"],unit)
+        self.assertEqual(meta["native"]["identity"],full.approved_execution_account(profile).approved_identity)
+        path=str(workspace/"owned.txt")
+        call("server_write_file",{"path":path,"content":"native shared file"})
+        self.assertEqual(Path(path).stat().st_uid,user.pw_uid)
+        self.assertEqual(base64.b64decode(call("server_read_file",{"path":path})["content_b64"]),b"native shared file")
+        call("server_delete_file",{"path":path})
+        self.assertFalse(Path(path).exists())
+        active=call("server_run",{"cwd":str(workspace),"argv":["/usr/bin/cat"],"wait_ms":0,
+                                  "timeout_seconds":20})["job_id"]
+        deadline=time.monotonic()+4
+        while sup._load(active)["state"]=="STARTING" and time.monotonic()<deadline:time.sleep(.05)
+        self.assertEqual(sup._load(active)["state"],"RUNNING")
+        sent=call("server_job_input",{"job_id":active,"data":"hello \u03b1","eof":True})
+        self.assertEqual(sent["accepted_bytes"],len("hello \u03b1".encode("utf-8")))
+        self.assertTrue(sent["input_closed"])
+        result,out=finish(active)
+        self.assertEqual((result["exit_status"],out),(0,"hello \u03b1".encode("utf-8")))
+        stopped=call("server_exec",{"cwd":str(workspace),"command":"sleep 20","wait_ms":0,
+                                  "timeout_seconds":30})["job_id"]
+        deadline=time.monotonic()+4
+        while sup._load(stopped)["state"]=="STARTING" and time.monotonic()<deadline:time.sleep(.05)
+        self.assertEqual(sup._load(stopped)["state"],"RUNNING")
+        self.assertEqual(call("server_job_stop",{"job_id":stopped})["state"],"completed")
+        self.assertEqual(sup._load(stopped)["state"],"STOPPED")
+        with self.assertRaises(full.FullControlDenied):
+            self.bridge._native_full.grant_context("other-identity",job)
+        # Reopen the same durable root; a terminal receipt retains its owner
+        # and original grant. A changed profile is not a legacy fallback.
+        self.bridge.close()
+        sup=JobSupervisor(str(self.root/"native-server-jobs"))
+        sup.recover()
+        sup.attach_owner_watchdog(SystemdOwnerWatchdog(unit))
+        self.bridge=MCPBridge(root=str(self.root),plane=self.plane,
+            native_server_runtime=full.NativeServerRuntime(supervisor=sup,profile_reader=lambda:profile,
+                policy_root=str(self.root)))
+        result,out=finish(job)
+        self.assertEqual((result["exit_status"],out),(0,b"literal $HOME ; *"))
+        longjob=call("server_exec",{"cwd":str(workspace),"command":"sleep 20","wait_ms":0,
+                                  "timeout_seconds":30})["job_id"]
+        self.plane.conn.execute("UPDATE ai_policy_rules SET row_version=row_version+1 WHERE name=?",("fixture-server",))
+        self.plane.conn.commit()
+        self.assertTrue(self.bridge.call_tool(self.principal,"server_job_poll",{"job_id":longjob}).get("isError"))
+        deadline=time.monotonic()+5
+        while sup._load(longjob)["state"] in ("STARTING","RUNNING") and time.monotonic()<deadline:time.sleep(.05)
+        self.assertNotIn(sup._load(longjob)["state"],("STARTING","RUNNING"))
+        self.bridge._native_full.profile_reader=lambda:None
+        self.assertTrue(self.bridge.call_tool(self.principal,"server_run",args).get("isError"))
+        print("UEI Server-self: public Bridge, selected UID, literal argv, file operations, durable reopen, stdin/EOF, stop, owner/rule/profile denial PASS",flush=True)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "protected Server approval fixture requires Linux root")
+    def test_uei_server_approval_transaction_and_legacy_fence(self):
+        from frp_server_config import (persist_server_execution_approval,load_server_execution_record,
+            server_execution_migration_required,ConfigError)
+        from drlink_mcp_control import _reject_legacy_server_after_approval,ControlError
+        candidates=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not candidates:self.skipTest("nonroot account unavailable")
+        user=next((u for u in candidates if u.pw_name=="aella"),candidates[0])
+        config=self.root/"etc/drlink/config.json";config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"public_ip":"192.0.2.1","unrelated":{"preserve":True}}))
+        config.chmod(0o600)
+        work=tempfile.TemporaryDirectory(prefix="uei-approval-")
+        self.addCleanup(work.cleanup)
+        workspace=Path(work.name);os.chown(workspace,user.pw_uid,user.pw_gid)
+        settings={user.pw_name:{"administrative":False,"roots":[str(workspace)],"cwd":str(workspace)}}
+        self.assertIsNone(load_server_execution_record(self.root))
+        self.assertFalse(server_execution_migration_required(self.root))
+        _reject_legacy_server_after_approval(self.root)
+        self.authorize()
+        started=self.bridge.call_tool(self.principal,"server_run",{"cwd":str(self.root),
+            "argv":["/bin/sleep","20"],"wait_ms":0})
+        self.assertFalse(started.get("isError"),started)
+        identifier=started["structuredContent"]["job_id"]
+        job=self.bridge._native_full.jobs[identifier]
+        first=persist_server_execution_approval(self.root,expected_generation=None,
+            default=user.pw_name,accounts=settings)
+        self.assertEqual(load_server_execution_record(self.root),first)
+        self.assertEqual(first["profile"]["generation"],first["generation"])
+        self.assertTrue(server_execution_migration_required(self.root))
+        self.assertEqual(json.loads(config.read_text())["unrelated"],{"preserve":True})
+        from frp_server_config import atomic_write_config
+        with self.assertRaises(ConfigError):
+            atomic_write_config(config,{"public_ip":"192.0.2.1"})
+        self.assertEqual(load_server_execution_record(self.root),first)
+        with self.assertRaises(ControlError):_reject_legacy_server_after_approval(self.root)
+        self.assertTrue(self.bridge.call_tool(self.principal,"server_run",{"cwd":str(self.root),
+            "argv":["/bin/true"]}).get("isError"))
+        self.assertTrue(job.done.wait(5),"legacy running job not revoked")
+        self.assertTrue(job.revoked)
+        with self.assertRaises(ConfigError):
+            persist_server_execution_approval(self.root,expected_generation=None)
+        self.assertEqual(load_server_execution_record(self.root),first)
+        withdrawn=persist_server_execution_approval(self.root,expected_generation=first["generation"])
+        self.assertIsNone(withdrawn["profile"])
+        self.assertNotEqual(withdrawn["generation"],first["generation"])
+        self.assertTrue(server_execution_migration_required(self.root))
+        with self.assertRaises(ControlError):_reject_legacy_server_after_approval(self.root)
+        with self.assertRaises(ConfigError):
+            persist_server_execution_approval(self.root,expected_generation=first["generation"],
+                default=user.pw_name,accounts=settings)
+        second=persist_server_execution_approval(self.root,expected_generation=withdrawn["generation"],
+            default=user.pw_name,accounts=settings)
+        self.assertNotIn(second["generation"],(first["generation"],withdrawn["generation"]))
+        self.assertEqual(load_server_execution_record(self.root),second)
+        # Reject a foreign approval, mismatched generation and unsafe inode.
+        original=json.loads(config.read_text())
+        for field,value in (("machine_id","0"*32),("generation","0"*64)):
+            tampered=json.loads(json.dumps(original))
+            tampered["server_execution_identity"][field]=value
+            config.write_text(json.dumps(tampered))
+            with self.assertRaises(ConfigError):load_server_execution_record(self.root)
+        config.write_text(json.dumps(original));config.chmod(0o666)
+        try:
+            with self.assertRaises(ConfigError):load_server_execution_record(self.root)
+        finally:config.chmod(0o600)
+        self.assertEqual(load_server_execution_record(self.root),second)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "protected approval wizard fixture requires Linux root")
+    def test_uei_shared_local_operator_workflow(self):
+        from drlink_v24_wizard import ScriptedIO,_local_execution_review,WizardCancelled,run_local_execution_setup
+        from frp_server_config import load_server_execution_record
+        from drlink_control_db import ControlPlaneError
+        from frp_ctl_grammar import match
+        candidates=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not candidates:self.skipTest("nonroot account unavailable")
+        user=next((u for u in candidates if u.pw_name=="aella"),candidates[0])
+        config=self.root/"etc/drlink/config.json";config.parent.mkdir(parents=True)
+        config.write_text("{}");config.chmod(0o600)
+        work=tempfile.TemporaryDirectory(prefix="uei-operator-")
+        self.addCleanup(work.cleanup)
+        workspace=Path(work.name);os.chown(workspace,user.pw_uid,user.pw_gid)
+        answers=[user.pw_name,user.pw_name,"n",str(workspace),str(workspace)]
+        with self.assertRaises(WizardCancelled):
+            _local_execution_review(self.plane,ScriptedIO([*answers,"n"]),"configure")
+        self.assertIsNone(load_server_execution_record(self.root))
+        with self.assertRaises(ControlPlaneError):
+            run_local_execution_setup(self.plane,"configure",ScriptedIO([*answers,"y"]))
+        self.assertIsNone(load_server_execution_record(self.root))
+        self.assertEqual(_local_execution_review(self.plane,ScriptedIO([*answers,"y"]),"configure"),0)
+        approved=load_server_execution_record(self.root)
+        self.assertEqual(approved["profile"]["default"],user.pw_name)
+        self.assertEqual(self.plane.native_mcp_local_accounts(),[user.pw_name])
+        self.assertEqual(self.plane.native_mcp_runtime_status()["readiness"],"Unknown")
+        status=ScriptedIO([])
+        self.assertEqual(run_local_execution_setup(self.plane,"status",status),0)
+        self.assertIn("NOT TESTED","".join(status.out))
+        self.assertEqual(_local_execution_review(self.plane,ScriptedIO(["y"]),"withdraw"),0)
+        self.assertIsNone(load_server_execution_record(self.root)["profile"])
+        self.assertEqual(self.plane.native_mcp_local_accounts(),[])
+        for role in ("server","client"):
+            parsed=match(["system","execution","status"],role)
+            self.assertEqual(parsed["status"],"ok",parsed)
+            self.assertEqual(parsed["action"],"control_plane",parsed)
+        # Agent uses the identical reviewed workflow and protected writer.
+        import drlink_v24_runtime as runtime
+        from drlink_control_plane import ControlPlane
+        with tempfile.TemporaryDirectory(prefix="uei-agent-operator-") as agent:
+            path=Path(agent)/"etc/frp/client-state.json";path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"machine_id":"fixture-local-agent","services":{}}));path.chmod(0o600)
+            plane=ControlPlane(agent)
+            try:
+                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"y"]),"configure"),0)
+                first=runtime.load_agent_execution_record(agent)
+                self.assertEqual(first["profile"]["default"],user.pw_name)
+                self.assertEqual(_local_execution_review(plane,ScriptedIO(["y"]),"withdraw"),0)
+                withdrawn=runtime.load_agent_execution_record(agent)
+                self.assertIsNone(withdrawn["profile"])
+                self.assertNotEqual(first["generation"],withdrawn["generation"])
+                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"y"]),"configure"),0)
+                self.assertNotEqual(runtime.load_agent_execution_record(agent)["generation"],first["generation"])
+            finally:plane.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "protected lifecycle floor fixture requires local root")
+    def test_uei_software_and_restore_floor(self):
+        import shutil,importlib.util
+        from importlib.machinery import SourceFileLoader
+        from frp_server_config import (ConfigError,persist_server_execution_approval,
+            server_execution_floor_required,assert_server_execution_payload_compatible)
+        from drlink_control_db import has_uei_execution_state,retain_uei_security_floor,ControlPlaneError
+        from drlink_v24_runtime import assert_agent_execution_payload_compatible
+        from frp_install_txn import restore as restore_software
+        from drlink_control_plane import ControlPlane
+        repo=Path(__file__).resolve().parents[1]
+        config=self.root/"etc/drlink/config.json";config.parent.mkdir(parents=True)
+        config.write_text("{}");config.chmod(0o600)
+        self.assertFalse(server_execution_floor_required(self.root))
+        with tempfile.TemporaryDirectory(prefix="uei-lifecycle-floor-") as d:
+            scratch=Path(d)
+            old=scratch/"old";old.mkdir()
+            new=scratch/"new";new.mkdir()
+            lib=new/"usr/local/lib/drlink";lib.mkdir(parents=True)
+            for name in ("drlink_control_db.py","drlink_mcp_control.py","drlink_v24_runtime.py","drlink_ai_agent.py"):
+                shutil.copy2(repo/"lib"/name,lib/name)
+            unit=new/"etc/systemd/system/drlink-mcp-bridge.service"
+            unit.parent.mkdir(parents=True)
+            shutil.copy2(repo/"server/drlink-mcp-bridge.service",unit)
+            assert_server_execution_payload_compatible(self.root,old)
+            # Floor survives withdrawal and cannot be removed through a
+            # compatible-looking old software rollback.
+            record=persist_server_execution_approval(self.root,expected_generation=None)
+            self.assertIsNone(record["profile"])
+            self.assertTrue(server_execution_floor_required(self.root))
+            with self.assertRaisesRegex(ConfigError,"UEI_SECURITY_FLOOR"):
+                assert_server_execution_payload_compatible(self.root,old)
+            assert_server_execution_payload_compatible(self.root,new)
+            text=unit.read_text();unit.write_text(text.replace("NotifyAccess=main","NotifyAccess=all"))
+            with self.assertRaisesRegex(ConfigError,"UEI_SECURITY_FLOOR"):
+                assert_server_execution_payload_compatible(self.root,new)
+            unit.write_text(text)
+            snapshot=scratch/"snapshot";(snapshot/"files").mkdir(parents=True)
+            (snapshot/"metadata.json").write_text(json.dumps({"present":[],"absent":[]}))
+            before=config.read_bytes()
+            with self.assertRaisesRegex(ConfigError,"UEI_SECURITY_FLOOR"):
+                restore_software(self.root,snapshot)
+            self.assertEqual(config.read_bytes(),before)
+            # A compatible binary snapshot still cannot resurrect an older
+            # local account generation. The check precedes all file changes.
+            shutil.copytree(new,snapshot/"files",dirs_exist_ok=True)
+            saved=snapshot/"files/etc/drlink/config.json";saved.parent.mkdir(parents=True,exist_ok=True)
+            stale=json.loads(before);stale["server_execution_identity"]["generation"]="a"*64
+            saved.write_text(json.dumps(stale))
+            (snapshot/"metadata.json").write_text(json.dumps({"present":[
+                {"path":"etc/drlink/config.json","mode":384}],"absent":[]}))
+            with self.assertRaisesRegex(ConfigError,"cannot replace local execution approval"):
+                restore_software(self.root,snapshot)
+            self.assertEqual(config.read_bytes(),before)
+            saved.write_bytes(before)
+            self.assertIsNotNone(restore_software(self.root,snapshot))
+            self.assertEqual(config.read_bytes(),before)
+            agent=scratch/"agent-state.json";agent.write_text(json.dumps({"machine_id":"fixture"}))
+            assert_agent_execution_payload_compatible(agent,old)
+            agent.write_text(json.dumps({"machine_id":"fixture","execution_identity":None}))
+            with self.assertRaisesRegex(ControlPlaneError,"UEI_SECURITY_FLOOR"):
+                assert_agent_execution_payload_compatible(agent,old)
+            assert_agent_execution_payload_compatible(agent,new)
+            # Existing DB-only restore must refuse before replacing authority.
+            archive=scratch/"control-backup.tar"
+            self.plane.backup(str(archive))
+            with self.assertRaisesRegex(ControlPlaneError,"UEI_SECURITY_FLOOR"):
+                self.plane.restore(str(archive))
+            self.assertEqual(config.read_bytes(),before)
+            # Full DR preflight checks both live and incoming floor, even if
+            # no currently active job or approval exists.
+            candidate=scratch/"extracted"
+            payload=candidate/"payload"
+            (payload/"etc/drlink").mkdir(parents=True)
+            (payload/"etc/drlink/config.json").write_text("{}")
+            (payload/"var/lib/drlink").mkdir(parents=True)
+            candidate_plane=ControlPlane(str(payload))
+            try:
+                self.assertFalse(has_uei_execution_state(candidate_plane.conn))
+                loader=SourceFileLoader("uei_restore_floor_fixture",str(repo/"tools/frp-restore"))
+                spec=importlib.util.spec_from_loader(loader.name,loader)
+                restore=importlib.util.module_from_spec(spec)
+                sys.modules[spec.name]=restore
+                loader.exec_module(restore)
+                with self.assertRaisesRegex(restore.RestoreError,"UEI_SECURITY_FLOOR"):
+                    restore.assert_execution_restore_floor(self.root,candidate)
+                # A negotiated floor remains even after the last host/Rule
+                # disappears. A backup is not a source of fresh local approval.
+                with candidate_plane.batch():retain_uei_security_floor(candidate_plane.conn)
+                self.assertTrue(has_uei_execution_state(candidate_plane.conn))
+                self.assertTrue(server_execution_floor_required(payload))
+                with self.assertRaisesRegex(restore.RestoreError,"backup contains negotiated"):
+                    restore.assert_execution_restore_floor(self.root,candidate)
+                journal=self.root/"var/lib/drlink/server-update-pending.json"
+                journal.write_text(json.dumps({"operation":"restore","phase":"commit",
+                    "execution_recovery_epoch":"b"*64}))
+                evidence=journal.read_bytes()
+                with self.assertRaisesRegex(restore.RestoreError,"interrupted UEI restore"):
+                    restore.assert_execution_restore_floor(self.root,candidate,withdraw=True)
+                result=subprocess.run(["bash",str(repo/"tools/frp-project-update"),
+                    "--source",str(repo),"--check"],env=dict(os.environ,
+                    FRP_SERVER_TEST_ROOT=str(self.root),FRP_RELEASE_CHANNEL="development"),
+                    capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn("RECOVERY_REQUIRED",result.stderr)
+                self.assertEqual(journal.read_bytes(),evidence)
+                journal.unlink()
+                # Completely missing or corrupt installed execution history
+                # must not be interpreted as a fresh pre-UEI installation.
+                lost=scratch/"lost";installed=lost/"usr/local/lib/drlink"
+                installed.mkdir(parents=True)
+                shutil.copy2(repo/"lib/drlink_control_db.py",installed)
+                with self.assertRaisesRegex(restore.RestoreError,"current UEI execution history is missing"):
+                    restore.assert_execution_restore_floor(lost,candidate,withdraw=True)
+                broken=lost/"var/lib/drlink/drlink.db";broken.parent.mkdir(parents=True)
+                broken.write_bytes(b"not sqlite")
+                with self.assertRaisesRegex(restore.RestoreError,"execution recovery preflight unavailable"):
+                    restore.assert_execution_restore_floor(lost,candidate,withdraw=True)
+                with self.assertRaisesRegex(restore.RestoreError,"RECOVERY_REQUIRED"):
+                    restore._assert_execution_quiescent(lost)
+                self.assertEqual(broken.read_bytes(),b"not sqlite")
+            finally:candidate_plane.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "protected cutover fixture requires local root")
+    def test_uei_bootstrap_prelaunch_and_global_cutover(self):
+        import base64,shutil
+        from drlink_control_db import (activate_uei_global_cutover,uei_legacy_disabled,
+            ControlPlaneError,assert_execution_candidate_contract)
+        from frp_server_config import (assert_server_execution_candidate_compatible,
+            server_legacy_execution_disabled,server_execution_floor_required)
+        from drlink_v24_runtime import assert_agent_execution_candidate_compatible
+        from drlink_control_plane import ControlPlane
+        repo=Path(__file__).resolve().parents[1]
+        self.authorize()
+        self.plane.upsert_client("c"*32,label="old-agent",hostname="old-agent")
+        with self.plane.batch():
+            job=self.plane.enqueue_ai_job(principal_id=self.principal["id"],endpoint_object_id="fixture",
+                client_id="c"*32,capability="exec",arguments={"command":"true"},patterns=[],timeout=30)
+            # A job without account whose host is not enrolled any more belongs to nobody.
+            self.plane.conn.execute("UPDATE ai_jobs SET client_id=? WHERE id=?",("d"*32,job))
+        with self.assertRaisesRegex(ControlPlaneError,"quiescent"):
+            with self.plane.batch():activate_uei_global_cutover(self.plane.conn)
+        self.assertFalse(uei_legacy_disabled(self.plane.conn))
+        with self.plane.batch():
+            self.plane.conn.execute("UPDATE ai_jobs SET client_id=? WHERE id=?",("c"*32,job))
+            activate_uei_global_cutover(self.plane.conn)
+        self.assertEqual(self.plane.conn.execute("SELECT status FROM ai_jobs WHERE id=?",(job,)).fetchone()[0],"queued")
+        self.plane.assert_legacy_ai_claim_allowed("c"*32)  # enrolled before: goes on as before
+        self.assertEqual(self.plane.hosts_with_inherited_execution(),["old-agent"])
+        self.plane.upsert_client("e"*32,label="new-agent",hostname="new-agent")
+        self.assertTrue(uei_legacy_disabled(self.plane.conn))
+        self.assertTrue(server_legacy_execution_disabled(self.root))
+        self.assertTrue(server_execution_floor_required(self.root))
+        self.assertIsNotNone(self.plane.get_client("c"*32))
+        with self.assertRaisesRegex(ControlPlaneError,"Compatible account-bound"):
+            self.plane.assert_legacy_ai_claim_allowed("e"*32)
+        with self.assertRaisesRegex(ControlPlaneError,"Compatible account-bound"):
+            self.plane.enqueue_ai_job(principal_id=self.principal["id"],endpoint_object_id="fixture",
+                client_id="e"*32,capability="exec",arguments={"command":"true"},patterns=[],timeout=30)
+        self.assertTrue(self.bridge.call_tool(self.principal,"server_run",{"cwd":str(self.root),
+            "argv":["/bin/true"]}).get("isError"))
+        reopened=ControlPlane(str(self.root))
+        try:self.assertTrue(uei_legacy_disabled(reopened.conn))
+        finally:reopened.close()
+        with tempfile.TemporaryDirectory(prefix="uei-bootstrap-") as d:
+            scratch=Path(d);old=scratch/"old";old.mkdir()
+            sentinel=scratch/"executed"
+            script=old/"install-server.sh"
+            script.write_text("#!/bin/bash\ntouch "+str(sentinel)+"\n")
+            with self.assertRaisesRegex(ControlPlaneError,"before bootstrap"):
+                assert_server_execution_candidate_compatible(self.root,old)
+            assert_server_execution_candidate_compatible(self.root,repo)
+            # Real supported source updater, isolated root, never invokes
+            # the incompatible candidate even for a check-only operation.
+            env=dict(os.environ,FRP_SERVER_TEST_ROOT=str(self.root),FRP_RELEASE_CHANNEL="development")
+            for extra in ([],["--check"]):
+                result=subprocess.run(["bash",str(repo/"tools/frp-project-update"),"--source",str(old),*extra],
+                    env=env,capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn("UEI_SECURITY_FLOOR",result.stderr)
+                self.assertFalse(sentinel.exists())
+            agent=scratch/"state.json";agent.write_text(json.dumps({"execution_identity":None}))
+            with self.assertRaisesRegex(ControlPlaneError,"before bootstrap"):
+                assert_agent_execution_candidate_compatible(agent,old)
+            assert_agent_execution_candidate_compatible(agent,repo)
+            for role,names,prefix in (
+                ("server",("lib/drlink_control_db.py","lib/drlink_mcp_control.py",
+                    "server/drlink-mcp-bridge.service"),"base64 -d"),
+                ("agent",("lib/drlink_v24_runtime.py","lib/drlink_ai_agent.py"),"_frp_b64d")):
+                bundle=scratch/(role+".sh")
+                parts=["#!/bin/bash","touch "+str(sentinel)]
+                for name in names:
+                    content=base64.b64encode((repo/name).read_bytes()).decode()
+                    parts.extend([prefix+' >"$TMP/'+name+'" <<'+chr(39)+"B64"+chr(39),
+                        *[content[i:i+76] for i in range(0,len(content),76)],"B64"])
+                bundle.write_text("\n".join(parts)+"\n")
+                check=(lambda:assert_server_execution_candidate_compatible(self.root,bundle,bundle=True)) if role=="server" else (
+                    lambda:assert_agent_execution_candidate_compatible(agent,bundle,bundle=True))
+                check()
+                self.assertFalse(sentinel.exists(),"inspection executed candidate")
+                older=[]
+                for name in names:
+                    content=base64.b64encode((repo/name).read_bytes().replace(
+                        b"UEI_SECURITY_FLOOR = 2",b"UEI_SECURITY_FLOOR = 1")).decode()
+                    older.extend([prefix+' >"$TMP/'+name+'" <<'+chr(39)+"B64"+chr(39),
+                        *[content[i:i+76] for i in range(0,len(content),76)],"B64"])
+                bundle.write_text("\n".join(parts[:2]+older)+"\n")
+                with self.assertRaisesRegex(ControlPlaneError,"before bootstrap"):check()
+                bundle.write_text("\n".join(parts[:2])+"\n")
+                with self.assertRaisesRegex(ControlPlaneError,"before bootstrap"):check()
+                self.assertFalse(sentinel.exists())
+        # Idempotent startup does not recreate authority.
+        with self.plane.batch():activate_uei_global_cutover(self.plane.conn)
+        self.assertTrue(uei_legacy_disabled(self.plane.conn))
 
     def test_disabling_identity_denies_new_commands(self):
         self.authorize()

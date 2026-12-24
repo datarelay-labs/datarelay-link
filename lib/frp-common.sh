@@ -925,7 +925,7 @@ frp_legacy_server_unit_is_product_owned() {
       ExecStart=*) exec_line="${line#ExecStart=}" ;;
     esac
   done <"$unit_file"
-  # Canonical product ExecStart from server/frps.service (historical + current).
+  # Canonical product ExecStart from the former frps.service and of drlink-server.service.
   case "$exec_line" in
     */usr/local/bin/frps\ -c\ /etc/frp/frps.toml|*/usr/local/bin/frps\ -c\ /etc/frp/frps.toml\ *) ;;
     /usr/local/bin/frps\ -c\ /etc/frp/frps.toml|/usr/local/bin/frps\ -c\ /etc/frp/frps.toml\ *) ;;
@@ -1752,14 +1752,16 @@ frp_write_compatible_systemd_unit() {
   if frp_systemd_supports_service_hardening; then
     cp "$src" "$tmp"
   else
-    grep -vE '^(NoNewPrivileges|ProtectSystem|ReadWritePaths|ReadOnlyPaths)=' "$src" >"$tmp"
+    # Without AmbientCapabilities the capability is given to the program file.
+    grep -vE '^(NoNewPrivileges|ProtectSystem|ReadWritePaths|ReadOnlyPaths|CapabilityBoundingSet)=' "$src" |
+      sed 's#^AmbientCapabilities=CAP_NET_BIND_SERVICE$#ExecStartPre=/usr/sbin/setcap cap_net_bind_service=+ep /usr/local/bin/frps#' >"$tmp"
   fi
   if [[ -n "${_FRP_COMPAT_PYTHON_BIN:-}" ]]; then
     python3 - "$tmp" "$_FRP_COMPAT_PYTHON_BIN" <<'PY' || { rm -f "$tmp"; return 1; }
 import re, sys
 from pathlib import Path
 path = Path(sys.argv[1])
-text = re.sub(r'(?m)^(ExecStart(?:Pre)?=-?)/usr/bin/python3(?=\s)',
+text = re.sub(r'(?m)^(ExecStart(?:Pre)?=-?|Environment=DRLINK_PYTHON=)/usr/bin/python3(?=\s)',
               lambda match: match.group(1) + sys.argv[2], path.read_text())
 path.write_text(text)
 PY
@@ -1995,6 +1997,11 @@ frp_server_python_package_for_module() {
       printf 'python3-acme'
       ;;
     cryptography)
+      if frp_el8_family; then
+        # Like PyYAML, the platform package belongs to Python 3.6.
+        frp_el8_cryptography_package "$(frp_target_python_mm)"
+        return
+      fi
       printf 'python3-cryptography'
       ;;
     *)
@@ -2045,6 +2052,19 @@ frp_el8_pyyaml_package() {
     *)
       echo "ERROR: no EL8 PyYAML package for Python ${mm:-unknown}." >&2
       echo "Refusing python3-pyyaml because it does not match the interpreter Data Relay Link will run." >&2
+      return 1
+      ;;
+  esac
+}
+
+frp_el8_cryptography_package() {
+  case "$1" in
+    3.8) printf 'python38-cryptography' ;;
+    3.9) printf 'python39-cryptography' ;;
+    3.11) printf 'python3.11-cryptography' ;;
+    3.12) printf 'python3.12-cryptography' ;;
+    *)
+      echo "ERROR: no EL8 cryptography package for Python ${1:-unknown}." >&2
       return 1
       ;;
   esac
@@ -2122,7 +2142,7 @@ frp_collect_missing_python_packages() {
 
 frp_is_optional_acme_python_package() {
   case "$1" in
-    python3-acme|python3-cryptography) return 0 ;;
+    python3-acme|python3*-cryptography) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -2949,8 +2969,10 @@ frp_txn_write() {
   frp_txn_adopt_legacy_marker "$role" || return 1
   marker="$(frp_txn_marker_path "$role")" || return 1
   dir="$(dirname "$marker")"
-  mkdir -p "$dir" || return 1
-  chmod 700 "$dir" 2>/dev/null || return 1
+  # The state directory of an installed Server is open to the group of the
+  # services without root. Closing it here refused every new connection until
+  # the update came to its permission step.
+  [[ -d "$dir" ]] || { mkdir -p "$dir" && chmod 700 "$dir"; } || return 1
   tmp="$(mktemp "${dir}/.update-pending.XXXXXX")" || return 1
   python3 - "$tmp" "$operation" "$phase" "$previous" "$candidate" \
     "${FRP_TXN_RELEASE_CHANNEL:-}" "${FRP_TXN_SOURCE_REF:-}" \
@@ -3145,6 +3167,56 @@ frp_close_linux_lock_fd() {
   local fd="${1:-}"
   [[ "$fd" =~ ^[0-9]+$ ]] || return 0
   eval "exec ${fd}>&-"
+}
+
+# Cross-language maintenance guard: same stable inode as
+# frp_control_locks.TLS_ISSUANCE_LOCK_REL. Server-only; never wait while
+# holding a lifecycle/DB lock. Fresh installs without a state directory
+# cannot have an active TLS issuer, and must retain legacy migration order.
+frp_acquire_tls_maintenance_lock() {
+  local lock="$1" old_umask
+  local parent="${lock%/*}"
+  if [[ ! -e "$parent" && ! -L "$parent" ]]; then
+    return 0
+  fi
+  frp_require_safe_write_path "$lock" || return 1
+  if [[ ! -d "$parent" || -L "$parent" || ( -e "$lock" && ! -f "$lock" ) ]]; then
+    echo "ERROR: unsafe TLS maintenance lock path." >&2
+    return 1
+  fi
+  old_umask="$(umask)"
+  umask 077
+  if ! frp_open_linux_lock_fd "$lock"; then
+    umask "$old_umask"
+    echo "ERROR: cannot open TLS maintenance lock." >&2
+    return 1
+  fi
+  umask "$old_umask"
+  FRP_TLS_MAINTENANCE_LOCK_FD="$FRP_LINUX_LOCK_FD"
+  if ! python3 - "$FRP_TLS_MAINTENANCE_LOCK_FD" <<'PYTLSLOCK'
+import fcntl, sys
+try:
+    fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    raise SystemExit(1)
+PYTLSLOCK
+  then
+    frp_close_linux_lock_fd "$FRP_TLS_MAINTENANCE_LOCK_FD"
+    unset FRP_TLS_MAINTENANCE_LOCK_FD
+    echo "ERROR: TLS issuance or maintenance in progress; retry later." >&2
+    return 1
+  fi
+}
+
+frp_release_tls_maintenance_lock() {
+  if [[ -n "${FRP_TLS_MAINTENANCE_LOCK_FD:-}" ]]; then
+    python3 - "$FRP_TLS_MAINTENANCE_LOCK_FD" <<'PYTLSUNLOCK' 2>/dev/null || true
+import fcntl, sys
+fcntl.flock(int(sys.argv[1]), fcntl.LOCK_UN)
+PYTLSUNLOCK
+    frp_close_linux_lock_fd "$FRP_TLS_MAINTENANCE_LOCK_FD"
+    unset FRP_TLS_MAINTENANCE_LOCK_FD
+  fi
 }
 
 frp_acquire_host_role_directory_lock() {

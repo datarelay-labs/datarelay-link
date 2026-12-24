@@ -3,9 +3,11 @@ Description=Data Relay Link MCP TLS certificate renewal timer
 Documentation=file:///usr/local/lib/drlink/drlink_mcp_tls.py
 
 [Timer]
-OnBootSec=5min
-OnUnitActiveSec=12h
-AccuracySec=1h
+# A calendar time always has a next run. A timer that only counted from the last
+# run had none when it was started or restarted before the first run after boot.
+OnCalendar=*-*-* 00/12:00:00
+RandomizedDelaySec=1h
+AccuracySec=1min
 Persistent=true
 Unit=drlink-mcp-tls-renew.service
 

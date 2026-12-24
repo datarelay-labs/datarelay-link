@@ -124,7 +124,8 @@ def read_only_completion_inventory(role, root=""):
                 "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]
         if client:
             result["local_services"] = [str(row["name"]) for row in conn.execute(
-                "SELECT name FROM agent_remote_services WHERE delete_pending = 0 ORDER BY name")]
+                "SELECT name FROM agent_remote_services WHERE delete_pending = 0 "
+                "UNION SELECT name FROM agent_object_catalog WHERE kind='pending-web-publication' ORDER BY name")]
         result["names"] = sorted(set(result["names"]))
         return result
     finally:
@@ -923,6 +924,16 @@ def help_text(tokens, role):
     return "\n".join(lines) + "\n"
 
 
+def _current_role_label(need):
+    """Name of the role that is running when a command needs the other role."""
+    need_s = str(need or "").strip().lower()
+    if need_s == "server":
+        return "Agent Host"
+    if need_s in ("client", "agent"):
+        return "Server"
+    return "host"
+
+
 def _catalog_help_topic(tokens, role):
     """Catalog-driven 'help <topic>' for canonical resources and commands."""
     if not tokens:
@@ -937,7 +948,8 @@ def _catalog_help_topic(tokens, role):
     cmd = CATALOG.find(probe)
     if cmd is not None and len(cmd["path"]) == len(probe):
         if not CATALOG.role_allows(cmd["roles"], role):
-            return "Unknown help topic: %s\n\n%s\n" % (" ".join(probe), _ownership_error_message(probe, cmd["roles"]))
+            return "Not available on this %s: %s\n\n%s\n" % (
+                _current_role_label(cmd["roles"]), " ".join(probe), _ownership_error_message(probe, cmd["roles"]))
         return _role_command_help(cmd, role)
     # Help may name a documented positional enum (for example
     # `help set enrollment zero-touch`). Resolve the longest command prefix
@@ -959,7 +971,8 @@ def _catalog_help_topic(tokens, role):
         if valid:
             return _role_command_help(parent, role)
         if tuple(parent["path"]) == ("system", "diagnostics") and trailing[0] in ("mcp", "control-plane") and not _role_parts(role)[1]:
-            return "Unknown help topic: %s\n\n%s\n" % (" ".join(probe), _ownership_error_message(probe, "server"))
+            return "Not available on this %s: %s\n\n%s\n" % (
+                _current_role_label("server"), " ".join(probe), _ownership_error_message(probe, "server"))
     if len(probe) == 1 and CATALOG.canonical_actions(root):
         text = CATALOG.resource_help(root, role)
         if text is not None:
@@ -1120,6 +1133,8 @@ def _update_help(role):
     ]
     if server:
         lines.append("  system update check-engine")
+        lines.append("  system update check-rollback")
+        lines.append("  system update rollback")
     lines.extend(
         [
             "",
@@ -1130,6 +1145,12 @@ def _update_help(role):
     if server:
         lines.append(
             "system update check-engine checks upstream Relay Engine releases (read-only)."
+        )
+        lines.append(
+            "system update check-rollback shows whether the previous release can be restored (read-only)."
+        )
+        lines.append(
+            "system update rollback returns to the release from before the last product update, after a pre-check and y/N."
         )
     lines.extend(
         [
@@ -1216,6 +1237,9 @@ def _verb_help(verb, role):
     return mapping.get(verb, "Usage:\n  %s\n" % verb)
 
 
+
+
+NO_MANAGED_HOSTS = "(no Managed Hosts)\n"
 
 
 def _fmt_available(rows):
@@ -1306,6 +1330,7 @@ def _catalog_context_help(tokens, role, names=None, clients=None):
         ("system", "diff"),
         ("system", "backup"),
         ("system", "diagnostics"),
+        ("system", "execution"),
         ("set", "managed-host-group"),
         ("set", "remote-access"),
         ("set", "internet-access"),
@@ -1354,15 +1379,19 @@ def _catalog_context_help(tokens, role, names=None, clients=None):
             for item in available:
                 if item not in merged:
                     merged.append(item)
-            return _fmt_available([(tok, "") for tok in merged])
+            return _fmt_available([(tok, CATALOG.choice_summary(cmd["path"], tok)) for tok in merged])
     index = len(probe) - len(cmd["path"])
     if index < len(cmd["args"]):
         arg = cmd["args"][index]
         complete = _role_argument_completion(cmd, arg, role)
         if complete == CATALOG.C_CLIENT:
-            return _context_client_list(names, clients)
+            # Without a host there is nothing to choose: say what the command does.
+            inventory = _context_client_list(names, clients)
+            if inventory == NO_MANAGED_HOSTS:
+                return CATALOG.command_help(cmd).rstrip() + "\n\n" + inventory
+            return inventory
         if isinstance(complete, (list, tuple)):
-            return _fmt_available([(item, "") for item in complete])
+            return _fmt_available([(item, CATALOG.choice_summary(cmd["path"], str(item))) for item in complete])
     return CATALOG.command_help(cmd)
 
 
@@ -1677,8 +1706,20 @@ def context_help(tokens, role, names=None, clients=None):
                     [
                         ("public-hostname", "Optional public DNS hostname for published services"),
                         ("bootstrap-hostname", "Optional Zero-Touch HTTPS entry hostname (inherits public-hostname)"),
+                        ("publication-domain", "DNS suffix for new web publication intent"),
+                        ("web-publishing", "Publish web services by FQDN on TCP/80 and TCP/443"),
                     ]
                 )
+            if tokens[2] == "web-publishing":
+                return ("Usage:\n  set server web-publishing <enabled|disabled> [review]\n"
+                        "Enabling needs the single443 deployment and the nginx stream module.\n"
+                        "TCP/443 is shared with the existing services. TCP/80 is used when no other program holds it.\n"
+                        "Existing Port services keep their endpoints and connections.\n"
+                        "Disabling ends the connections of names published by hostname; their settings are kept.\n")
+            if tokens[2] == "publication-domain":
+                return ("Usage:\n  set server publication-domain <fqdn>\n"
+                        "  unset server publication-domain\n"
+                        "Separate DNS suffix; does not activate shared ingress or change existing endpoints.\n")
             if tokens[2] == "bootstrap-hostname":
                 return (
                     "Usage:\n"
@@ -1717,6 +1758,7 @@ def context_help(tokens, role, names=None, clients=None):
                 "Usage:\n"
                 "  unset server public-hostname\n"
                 "  unset server bootstrap-hostname\n"
+                "  unset server publication-domain\n"
             )
         if tokens[1] == "client":
             if len(tokens) == 2:
@@ -1842,7 +1884,7 @@ def _context_client_list(names, clients):
         for name in _safe_names(names):
             rows.append((name, "-", "-"))
     if not rows:
-        return "(no Managed Hosts)\n"
+        return NO_MANAGED_HOSTS
     parts = ["%-10s %-10s %s" % ("HOST ID", "LABEL", "HOSTNAME")]
     for cid, label, host in rows:
         parts.append("%-10s %-10s %s" % (cid, label, host))
@@ -1991,13 +2033,81 @@ def _machine_allowed_flags(tokens):
     return allowed
 
 
+_HELP_FLAGS = ("-h", "--help")
+
+
+def _catalog_command_for(tokens):
+    """Most specific catalog command for the non-option tokens (and those tokens)."""
+    toks = [str(t) for t in tokens if not str(t).startswith("-")]
+    for size in range(len(toks), 0, -1):
+        cmd = CATALOG.find(toks[:size], include_aliases=True)
+        if cmd is not None:
+            return cmd, toks[:size]
+    return None, toks
+
+
+def _changes_state(cmd):
+    """True when running the command can change configuration, security or service state."""
+    if cmd is None:
+        return False
+    return (
+        str(cmd.get("risk") or "none") != "none"
+        or bool(cmd.get("destructive"))
+        or str(cmd.get("confirmation") or "none") != "none"
+    )
+
+
+def _help_flag_focus(tokens):
+    """Command words for ``<command> --help`` / ``-h`` (help only, never the command itself).
+
+    Returns None when the line is not a plain help request: another option is
+    present (normal option rejection applies) or the command owns its own help
+    flag (``system uninstall``).
+    """
+    toks = [str(t) for t in tokens]
+    if not any(t in _HELP_FLAGS for t in toks):
+        return None
+    rest = [t for t in toks if t not in _HELP_FLAGS]
+    asked_for_help_itself = bool(rest) and rest[0] == "help"
+    if rest and rest[0] == "help":
+        rest = rest[1:]
+    if rest and rest[-1] == "?":
+        rest = rest[:-1]
+    if not rest and asked_for_help_itself:
+        # "help --help" / "help -h": the top-level help page, same as "help ?".
+        return []
+    if not rest or any(t.startswith("-") for t in rest):
+        return None
+    if tuple(rest[:2]) == ("system", "uninstall"):
+        return None
+    cmd, matched = _catalog_command_for(rest)
+    return matched if cmd is not None else rest
+
+
 def _option_rejection_message(tok, focus):
     parts = str(focus).split()
-    if parts[:2] == ['system', 'update'] and len(parts) >= 3 and parts[2] in ('product', 'engine', 'check-engine'):
+    if parts[:2] == ['system', 'update'] and len(parts) >= 3 and parts[2] in ('product', 'engine', 'check-engine', 'rollback', 'check-rollback'):
         # An unsupported option's value is not a positional update argument.
         # Teach the valid public command rather than forwarding a local source
         # path (or other option value) to the updater as an unexpected argument.
         focus = ' '.join(parts[:3])
+    cmd, _matched = _catalog_command_for(str(focus).split())
+    if _changes_state(cmd):
+        # A wrong option on a command that changes state must never advise running
+        # that command.  Point to its help, which is read-only.
+        command = " ".join(str(p) for p in cmd.get("path") or ())
+        return {
+            "status": "error",
+            "exit_code": 2,
+            "message": (
+                "Unknown input: %s\n\n"
+                "Data Relay Link commands do not use --options.\n"
+                "Nothing was changed.\n\n"
+                "To see what this command does and how to run it:\n"
+                "  help %s"
+            )
+            % (tok, command),
+        }
     return {
         "status": "error",
         "exit_code": 2,
@@ -2037,7 +2147,54 @@ def _public_input_option_error(tokens):
     return None
 
 
+# What to run on the CURRENT role instead of a command that only exists on the other role.
+# Keys are command paths; the value is keyed by the role that is running right now.
+_ROLE_ALTERNATIVES = {
+    ("system", "synchronize"): {
+        "server": "On this Server: show managed-services (Remote Services of all Managed Hosts) "
+                  "or show managed-host <HOST> remote-services.",
+    },
+    ("system", "info"): {
+        "server": "On this Server: system status (detailed Server status) or show status.",
+    },
+    ("show", "remote-services"): {
+        "server": "On this Server the Remote Services of all Managed Hosts are called Managed Services: "
+                  "show managed-services.",
+    },
+    ("show", "remote-service"): {
+        "server": "On this Server: show managed-host <HOST> remote-services.",
+    },
+    ("show", "managed-services"): {
+        "client": "On this Agent Host, the Remote Services of this host only: show remote-services.",
+    },
+    ("show", "managed-hosts"): {
+        "client": "On this Agent Host: show status (this host) or show remote-services.",
+    },
+    ("show", "managed-host"): {
+        "client": "On this Agent Host: show status (this host).",
+    },
+}
+
+
+def _role_alternative(path, need):
+    """Alternative command line for the role that is running, or ''."""
+    need_s = str(need or "").strip().lower()
+    current = "server" if need_s in ("client", "agent") else ("client" if need_s == "server" else "")
+    if not current:
+        return ""
+    return _ROLE_ALTERNATIVES.get(tuple(path), {}).get(current, "")
+
+
 def _ownership_error_message(path, need):
+    """Wrong-role error plus the current role's alternative (when one is known)."""
+    message = _ownership_error_message_base(path, need)
+    alternative = _role_alternative(path, need)
+    if alternative and alternative not in message:
+        message = message.rstrip("\n") + "\n\n" + alternative
+    return message
+
+
+def _ownership_error_message_base(path, need):
     """Actionable wrong-role error using the canonical CLI helpers when available."""
     resource = path[1] if len(path) > 1 else (path[0] if path else "that command")
     need_s = str(need or "").strip().lower()
@@ -2190,6 +2347,12 @@ def match(tokens, role, names=None, clients=None):
     # Binary shell meta-flags (not REPL command options).
     if list(tokens) in (["--help"], ["-h"]):
         return {"status": "unknown", "command": tokens[0]}
+    # ``<command> --help`` is a read-only help request, the same as ``<command> ?``.
+    # It is answered here and never reaches a command handler.
+    help_words = _help_flag_focus(tokens)
+    if help_words is not None:
+        # An empty focus is "help --help": answer exactly like "help ?".
+        return match((help_words or ["help"]) + ["?"], role, names=names, clients=clients)
     if tokens[-1] == "?":
         raw_focus = [str(t) for t in tokens[:-1]]
         rejected = reject_obsolete_surface(raw_focus, role)
@@ -2634,6 +2797,10 @@ def _match_system(tokens, role, names=None):
     if op == "apply" and len(tokens) >= 3 and tokens[2] == "configuration":
         return _control_plane_ok(tokens)
     if op == "diff" and len(tokens) >= 3 and tokens[2] == "configuration":
+        return _control_plane_ok(tokens)
+    if op=="execution":
+        if len(tokens)>3 or (len(tokens)==3 and tokens[2] not in ("status","configure","withdraw")):
+            return incomplete("Unknown execution setup operation.",["system execution","system execution status","system execution withdraw"])
         return _control_plane_ok(tokens)
     if op in CONTROL_PLANE_SYSTEM:
         return _control_plane_ok(tokens)
@@ -3205,10 +3372,12 @@ def _match_set(tokens, role, names=None):
     if resource == "server":
         if not server:
             return {"status": "role", "need": "server", "command": "set server"}
-        # Canonical: public-hostname / bootstrap-hostname.
+        # Publication suffix is independent of the infrastructure hostnames.
         server_settings = [
             "public-hostname",
             "bootstrap-hostname",
+            "publication-domain",
+            "web-publishing",
         ]
         if len(tokens) < 3:
             return incomplete(
@@ -3216,20 +3385,32 @@ def _match_set(tokens, role, names=None):
                 [
                     "set server public-hostname <fqdn>",
                     "set server bootstrap-hostname <fqdn>",
+                    "set server publication-domain <fqdn>",
+                    "set server web-publishing <enabled|disabled>",
                 ],
                 server_settings,
                 tip="drlink help set",
             )
         setting = tokens[2]
-        if setting not in ("public-hostname", "bootstrap-hostname"):
+        if setting not in server_settings:
             return incomplete(
                 "Unknown server setting.",
                 [
                     "set server public-hostname <fqdn>",
                     "set server bootstrap-hostname <fqdn>",
+                    "set server publication-domain <fqdn>",
+                    "set server web-publishing <enabled|disabled>",
                 ],
                 server_settings,
             )
+        if setting == "web-publishing":
+            if (len(tokens) not in (4,5) or tokens[3] not in ("enabled","disabled")
+                    or tokens[4:] not in ([],["review"])):
+                return incomplete("Expected enabled or disabled.",
+                                  ["set server web-publishing <enabled|disabled> [review]"],
+                                  ["enabled","disabled"])
+            return {"status":"ok","value":tokens[3],
+                    "action":"review_server_web_publishing" if tokens[4:] else "set_server_web_publishing"}
         if len(tokens) < 4:
             return incomplete(
                 "Missing hostname.",
@@ -3247,6 +3428,9 @@ def _match_set(tokens, role, names=None):
                 "action": "set_server_hostname",
                 "value": tokens[3],
             }
+        if setting == "publication-domain":
+            return {"status": "ok", "action": "set_server_publication_domain",
+                    "value": tokens[3]}
         return {
             "status": "ok",
             "action": "set_server_bootstrap_hostname",
@@ -3293,6 +3477,7 @@ def _match_unset(tokens, role, names=None):
         settings = [
             "public-hostname",
             "bootstrap-hostname",
+            "publication-domain",
         ]
         if len(tokens) < 3:
             return incomplete(
@@ -3300,6 +3485,7 @@ def _match_unset(tokens, role, names=None):
                 [
                     "unset server public-hostname",
                     "unset server bootstrap-hostname",
+                    "unset server publication-domain",
                 ],
                 settings,
                 tip="drlink help unset",
@@ -3311,6 +3497,7 @@ def _match_unset(tokens, role, names=None):
                 [
                     "unset server public-hostname",
                     "unset server bootstrap-hostname",
+                    "unset server publication-domain",
                 ],
                 settings,
             )
@@ -3320,6 +3507,8 @@ def _match_unset(tokens, role, names=None):
             return {"status": "ok", "action": "unset_server_hostname"}
         if setting == "bootstrap-hostname":
             return {"status": "ok", "action": "unset_server_bootstrap_hostname"}
+        if setting == "publication-domain":
+            return {"status": "ok", "action": "unset_server_publication_domain"}
     if resource == "enrollment":
         if len(tokens) < 3:
             return incomplete(
@@ -3642,6 +3831,19 @@ def _match_update(tokens, role, names=None):
             tip="drlink help update",
         )
     resource = tokens[1]
+    if resource in ("rollback", "check-rollback"):
+        # Software rollback is a Server command and takes no words or options:
+        # the previous release is fixed by the last successful product update.
+        if not server:
+            return {"status": "role", "need": "server", "command": "system update " + resource}
+        if len(tokens) > 2:
+            return incomplete("Unexpected arguments.", ["system update " + resource])
+        return {
+            "status": "ok",
+            "action": "update_rollback",
+            "passthrough": [],
+            "rollback_check": "1" if resource == "check-rollback" else "",
+        }
     if resource in ("product", "project", "frp", "engine") or resource.startswith("-"):
         if resource.startswith("-"):
             return public_option_rejection(tokens) or {
@@ -3670,13 +3872,14 @@ def _match_restore(tokens, role, names=None):
         if len(tokens) == 1:
             return incomplete("Missing resource.", ["restore backup <path>"], ["backup"])
         return incomplete("Missing backup path.", ["restore backup <path>"])
-    if tokens[1] == "backup":
-        if len(tokens) != 3:
-            return incomplete("Unexpected arguments.", ["restore backup <path>"])
-        return {"status": "ok", "action": "restore_backup", "path": tokens[2], "passthrough": []}
-    if len(tokens) != 2:
-        return incomplete("Unexpected arguments.", ["system restore <PATH>"])
-    return {"status": "ok", "action": "restore_backup", "path": tokens[1], "passthrough": []}
+    rest=tokens[2:] if tokens[1]=="backup" else tokens[1:]
+    if len(rest)==2 and rest[1]=="withdraw-execution":
+        return {"status":"ok","action":"restore_backup","path":rest[0],
+                "withdraw_execution":"1","passthrough":[]}
+    if len(rest)!=1:
+        return incomplete("Unexpected arguments.",["system restore <PATH> [withdraw-execution]"])
+    return {"status":"ok","action":"restore_backup","path":rest[0],"passthrough":[]}
+
 
 
 def _match_add(tokens, role, names=None):
@@ -4242,6 +4445,11 @@ def completion_candidates(
     if verb not in canonical_verbs(role):
         return []
     filled = tokens if trailing else tokens[:-1]
+    if filled[:3] == ["set", "server", "web-publishing"] and _role_parts(role)[1]:
+        # The catalog has one free value for every Server setting.
+        choices = {3: ["enabled", "disabled"], 4: ["review"]}.get(len(filled), [])
+        prefix = _current_prefix(tokens, trailing)
+        return [item for item in choices if item.startswith(prefix)]
     hit = _catalog_candidates(
         filled,
         _current_prefix(tokens, trailing),
@@ -4378,6 +4586,8 @@ def _tab_desc_map(line, role, names=None, clients=None):
             return {
                 "public-hostname": "Optional public DNS hostname for published services",
                 "bootstrap-hostname": "Optional Zero-Touch HTTPS entry hostname (inherits public-hostname)",
+                "publication-domain": "DNS suffix for new web publication intent",
+                "web-publishing": "Publish web services by FQDN on TCP/80 and TCP/443",
             }, "named"
     if verb == "set" and len(filled) >= 2 and filled[1] == "client":
         if len(filled) == 2:
@@ -4398,6 +4608,7 @@ def _tab_desc_map(line, role, names=None, clients=None):
             return {
                 "public-hostname": "Remove public DNS hostname",
                 "bootstrap-hostname": "Remove Zero-Touch bootstrap hostname",
+                "publication-domain": "Remove publication suffix",
             }, "named"
     if verb == "unset" and len(filled) >= 2 and filled[1] == "client":
         if len(filled) == 2:
@@ -4911,14 +5122,19 @@ def _canonical_completion(
                 return _filter(["name", "description"], prefix)
         if filled[1] == "server" and server:
             if len(filled) == 2:
-                return _filter(["public-hostname", "bootstrap-hostname"], prefix)
+                return _filter(["public-hostname", "bootstrap-hostname", "publication-domain",
+                                "web-publishing"], prefix)
+            if filled[:3]==["set","server","web-publishing"] and len(filled)==3:
+                return _filter(["enabled", "disabled"],prefix)
+            if filled[:3]==["set","server","web-publishing"] and len(filled)==4:
+                return _filter(["review"],prefix)
         return []
     if verb == "unset":
         if len(filled) == 1:
             return _filter(_unset_resources(role), prefix)
         if filled[1] == "server" and server:
             if len(filled) == 2:
-                return _filter(["public-hostname", "bootstrap-hostname"], prefix)
+                return _filter(["public-hostname", "bootstrap-hostname", "publication-domain"], prefix)
         return []
     if verb == "create":
         if len(filled) == 1:

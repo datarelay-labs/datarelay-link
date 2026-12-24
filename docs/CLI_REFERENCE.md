@@ -6,6 +6,9 @@
 
 This document is a compact public command reference. The Master defines exact semantics when an example here is abbreviated.
 
+
+> **Native Runtime scope update (2026-12-14):** Internal native runtime implementation is tracked by the [expanded NRA roadmap](DATA_RELAY_ROADMAP.md); no public CLI grammar, defaults, role permissions or tool semantics change as a result of that roadmap update.
+
 ## 1. Command model
 
 Inside the REPL:
@@ -166,6 +169,8 @@ set mcp-server acme-directory <URL>
 ```
 
 **ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, fingerprint, artifact hash, or installer body in the customer command. All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
+
+Names that differ only in letter case are the same name. `set` with an existing name in another letter case changes nothing and shows the stored name.
 
 Bare named `set` enters Guided Create/Edit. A complete one-shot form skips the Wizard. Bootstrap hostname inherits public hostname and retains the allocator HTTPS port unless explicitly configured; if both are unset, use the allocator HTTPS authority. Linux/macOS and Windows installer sources are automatic qualified Server-local artifacts; previous installer URL overrides are ignored. Server settings remain action-first under `set server ...` / `unset server ...`; the guided menu places the same settings under System → Server Settings.
 
@@ -433,13 +438,48 @@ system certificate renew
 system certificate status
 system certificate preflight
 
+system certificate remote-service status
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service issue <FQDN> [auto-renew]
+system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
+system certificate remote-service rollback <SCOPE> <REVISION>
+system certificate remote-service revoke <SCOPE> <REVISION>
+system certificate remote-service import-origin-trust <NAME> <CA>
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+
 
 system update product
 system update engine
 system update check-engine
+system update check-rollback
+system update rollback
 system support-bundle
 system uninstall
 ```
+
+`system history` shows the commands typed in the current interactive session,
+without secrets, and `system clear` clears the screen. Both exist on Server and
+Agent and change nothing.
+
+Software rollback (Server only) returns a host to the release it ran before its
+last successful `system update product`. `system update check-rollback` is read-only
+and prints the running release, the return release, the snapshot, the services that
+would restart, and the configuration and state scope. `system update rollback`
+prints the same pre-check, then asks `y/N`; anything other than `y`, including EOF,
+changes nothing. Before any service is stopped it confirms the snapshot integrity,
+host identity, the execution security floor, configuration and state compatibility,
+and the live approval generation; if any of them cannot be confirmed it refuses and
+changes nothing. Approvals, withdrawals, enrollments and other runtime state are
+never restored, so an older snapshot cannot revive a withdrawn permission. If the
+return fails the running release is recovered and the command reports FAIL (exit 3);
+if recovery also fails it reports the actual state and exits 4. The rollback point is
+single-use and covers only the immediately preceding successful update: it is not an
+arbitrary-version or archive recovery, it does not change `system restore`, and it is
+different from `system rollback <REVISION>`, which rolls back configuration.
 
 Restore validates the archive before offering live replacement confirmation.
 Backups contain private identity and PKI material; restrict access and store them
@@ -561,11 +601,19 @@ set remote-service internal-db-postgres destination internal-db service postgres
 
 The current Agent Host is the Relay Host.
 
-### Planned Agent customer proxy extension (owner 2026-12-11)
+### Customer proxy
 
-The existing Server `set enrollment zero-touch` / manual enrollment workflow gains one optional customer proxy choice (default none, explicit URL). No new Server command. The no-proxy fixed command remains unchanged; proxy-selected entry adds only native curl/curl.exe proxy option as specified in [Zero-Touch contract](ZERO_TOUCH_REGRESSION_CONTROL.md). Use actual configured authority/port; no password in generated command. The same setting is retained locally across install/update and applied to management and FRP control.
+The Server wizard `set enrollment zero-touch` asks for an optional customer proxy (default: none). An
+address it cannot use is refused at once and asked for again. The printed command then differs only by
+the downloader's own proxy option, and never holds a login.
 
-Planned Agent-only commands (not installed until implementation/qualification):
+When the proxy asks for a user name and password (error 407), the person at the Agent Host:
+
+1. runs `sudo -v` first (Linux and macOS), so that only one password is asked for at a time;
+2. adds `-U <user name>` after the proxy address in the command; curl asks for the password;
+3. types the user name and password once more when the installation asks.
+
+The login is stored on that host only. After installation, on Linux, macOS and Windows alike:
 
 ```text
 set proxy <URL>
@@ -573,7 +621,10 @@ show proxy
 unset proxy
 ```
 
-`set proxy` supports guided safe local authentication input when necessary; validate the route and apply to that Agent only, preserving identity/ports and recovering prior configuration on failed activation. `show proxy` and `show status` mask credentials; Agent status and reachability checks use the saved proxy when configured and fail closed if that setting is unreadable. Diagnostics report proxy failure without secrets. `unset proxy` explicitly restores direct connection. Existing restart, synchronize, update product/engine and remote-service commands retain their grammar. No OS-wide proxy or general Internet Access rule changes. Installation downloads use existing Egress engine with a short-lived enrollment/update grant automatically. See roadmap IE/AP.
+The setting covers the management connection, updates and FRP of this Agent, and nothing else on the
+host. Identity and public ports stay the same. An unreadable setting stops requests; it never becomes a
+direct connection. Installation downloads use the Server's Internet Access engine with a short-lived
+grant.
 
 ## 11. Remote Service contract
 
@@ -616,6 +667,40 @@ Endpoint : Pending allocation
 
 After reconnect, DRLink synchronizes, allocates/activates, and transitions to `HEALTHY` only when the current runtime generation is verified. If stored state says `HEALTHY` but the active Agent generation cannot be verified, `show remote-service <NAME>` remains `DEGRADED` and explains that verification is unavailable. The operator can follow `system diagnostics`, `system synchronize`, then `show remote-service <NAME>`; a `DEGRADED` projection alone does not establish that real target traffic is down.
 
+### Implemented HSI preparation fields (development candidate)
+
+`set service-object <NAME> application <tcp|http|https>` classifies ordinary TCP Service Objects without changing their transport or publishing a new endpoint. Verified new HTTP/HTTPS presets carry explicit intent; legacy objects are not classified by name or port. Omission preserves existing ordinary TCP intent. The same optional `application` field is supported for Server Service Objects in ConfigurationBundle.
+
+`set server publication-domain <FQDN>` and `unset server publication-domain` set the domain below which published web services are named. The command prints the one DNS record that all names need, what DNS answers now, and the state of the certificate. It changes no DNS record and no existing service.
+
+`set server web-publishing enabled|disabled [review]` serves Remote Services by hostname on TCP/443, and on TCP/80 when no other program holds it. Existing Port services keep their endpoints. Disabling ends the connections of published names and keeps their settings.
+
+`system certificate remote-service wildcard set cloudflare [staging]` asks once for a Cloudflare API token and from then on obtains and renews one certificate for all names. `wildcard status|check|renew|remove` show it, test the token, renew now and forget the token. The token is typed without echo or read from standard input, never given as an argument.
+
+`system certificate remote-service import <CERT> <KEY> [CHAIN]` validates one DNS SAN set and serves it. An exact name is preferred over a wildcard; an expired, withdrawn or damaged exact match is an error and does not fall back. `status` lists public certificate metadata, `rollback <SCOPE> <REVISION>` serves the previous certificate again, and `revoke <SCOPE> <REVISION>` stops using one here. Existing connections stay in all three cases. `import-origin-trust <NAME> <CA>` stores the CA that verifies an HTTPS target.
+
+`set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]` publishes a Port service by hostname as well; `move finish` releases the Port once the hostname is verified from outside, and `move cancel` withdraws the hostname. `show managed-host <HOST> remote-services moves` lists unfinished moves.
+
+The complete contract of names, verification and certificates is [CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md).
+
+### Copy-ready public connection endpoints
+
+`show managed-services`, `show managed-host <HOST> remote-services` and Python Agent Remote Service views display the public connection in its client-ready form: `ssh -p 6000 <username>@remote.isoc.ooo`, `http://remote.isoc.ooo:6001`, `https://remote.isoc.ooo:6002`, `https://xyz.remote.isoc.ooo` or `mstsc /v:remote.isoc.ooo:6004`. Replace the SSH username placeholder before running the command. Unknown or explicitly generic TCP remains host:port; unclassified legacy standard origin ports provide display-only hints, never application detection or publication defaults. A published hostname uses its public scheme, not the origin scheme, and is shown as Endpoint only when it was verified from outside. No configuration, policy, allocation or reachability status changes are made by the view. Windows Agent views use the same formats and the same states.
+
+### Web services by hostname
+
+```text
+set service-object web8080 application http port 8080
+set remote-service portal service web8080 enabled
+set remote-service portal hostname auto|shop|app.example.org
+set remote-service portal disabled
+unset remote-service portal
+```
+
+A new Remote Service whose Service Object has `application http` or `https` is published by hostname, on Linux, macOS and Windows Agents alike; `publication port` asks for a Port instead, and `publication fqdn` states the hostname explicitly. Nothing is concluded from a port number or a name. For new services the destination defaults to this-host. Without `hostname` the Server names the service `<Managed Host>-<Remote Service>.<publication-domain>`; one label such as `shop` is completed with the publication domain; a full name is taken as it is. Optional fields are `application http|https`, `public-scheme http|https`, `tls server|passthrough`, `origin-host <HOST[:PORT]|none>`, `origin-tls-name <DNS|none>` and `origin-trust <SERVER-REFERENCE|none>`. Omission preserves what is set; `none` clears; `tls passthrough` excludes the origin fields.
+
+Every change is made by the Server against the state that was reviewed. When that state has changed since, or the Server does not answer, the command stops and nothing is applied: a hostname is never queued offline and never replaced by a Port. The Wizard shows the name, what DNS says about it and what remains to be done before Apply. After a rename the old hostname keeps working until the new one is verified from outside.
+
 ## 12. Fixed TCP
 
 Fixed TCP is a Service Object subtype.
@@ -633,6 +718,10 @@ An existing Remote Service cannot change in place across standard TCP and Fixed 
 The canonical setup command is `set mcp-server` (MCP Server Settings): Configure MCP Server connectivity and execution. Authentication is managed by `set ai-identity`; authorization is managed by `set ai-access`.
 
 ### MCP Server Settings and AI Access workflow
+
+Local execution approval (Linux): `system execution [status|configure|withdraw]` uses the same local reviewed approval workflow on Server and Agent; `set mcp-server` reuses it. Status is stored approval, not a live execution test. Configure/withdraw require the installed host's interactive local administrator. On the Server the stored approval takes effect immediately for `server:self`: once one is recorded it is the only source of execution accounts, a withdrawal denies new requests and ends running jobs, and `DRLINK_MCP_SERVER_*` service settings apply only while no approval was ever recorded. For Rule intent use `set ai-access <RULE> execution host-default` or `accounts <NAME>[,NAME...] default-account <NAME>`; the forms are mutually exclusive. Explicit names require one negotiated Managed Host or server:self. A dynamic trusted group may reference its reviewed nonadministrative host defaults. Rule storage does not approve OS identity, and unqualified targets cannot use the new binding. No automatic migration of legacy Rules or accounts.
+
+**Three different accounts (never conflate them):** (1) the *installer account* is the OS account that ran the Agent installer; it only installs and never decides what an AI may use. (2) the *host-approved account* is chosen on the host itself with `system execution configure` and is the complete set of accounts that host will ever launch for a remote job. (3) the *AI-Access-allowed account* is what a Rule's `accounts`/`default-account` (or `execution host-default`) permits for one AI Identity on one target. A job runs only when the account is in both (2) and (3). The default is a normal nonadministrative account. `root` is used only when both the host approval and the AI Access Rule explicitly list it, and only in its own separate job. Missing approval or a missing Rule choice is a denial: no automatic escalation, and no retry as another account.
 
 The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; only This Server Rules include allowed execution accounts and a default. Managed Hosts keep existing Agent execution with centrally managed AI Access and no additional Agent configuration. System owns shared infrastructure and the local Server execution safety ceiling, not a second independent user-facing account wizard. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. These are target requirements pending exact-candidate implementation and E2E.
 
@@ -730,3 +819,32 @@ implicit default-DENY-only policy model
 ```
 
 Use the Network/Service/Permission Object model, AI Identity, Remote Service, and plane-specific policy semantics defined by the Master: Remote Access supports BLACKLIST/WHITELIST; Internet Access and AI Access are WHITELIST-only and deny-by-default.
+
+### UEI disaster recovery — development source
+
+Validate an archive with `system backup validate <PATH>`. A UEI archive
+is forensic evidence, not renewed authority. When the live or archived
+state has UEI history, use `system restore <PATH> withdraw-execution`
+and review the interactive confirmation. The internal restore backend
+uses `--withdraw-execution`. Restore requires readable, quiescent
+current execution history; outstanding attempts or reservations deny.
+The existing transaction preserves the original archive and native
+receipt directory, restores network/enrollment configuration, but
+withdraws local execution approval, disables restored AI identities and
+Rules and revokes AI credentials. Automatic rollback likewise does
+not revive execution authority. Reapprove local execution and review
+central AI Access and credentials before enabling execution again.
+Database-only restore of UEI authority, recovery with missing/corrupt
+live execution history, and installed candidate qualification are not
+yet supported. No change to the public TTY confirmation requirement.
+
+**RECOVERY_REQUIRED boundary:** if current execution history is missing,
+corrupt or cannot establish quiescence, or an interrupted UEI restore
+journal is present, stop the ordinary restore/update workflow. Retain
+the pending journal, pre-restore snapshot, original archive and native
+receipts; collect current service/host execution evidence and obtain
+reviewed operator recovery. Do not delete the journal, edit the DB, or
+install an older binary to bypass the floor. Reconcile all remote
+execution attempts before enabling fresh AI Access. Automatic recovery
+of lost execution history is not qualified. Use a separately reviewed
+new-host recovery/re-enrollment plan when the old authority is unrecoverable.

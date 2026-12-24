@@ -27,16 +27,28 @@ def main() -> int:
     mcp_tls, ControlPlane = _load()
     root = os.environ.get("DRLINK_TEST_ROOT") or None
     plane = ControlPlane(root)
-    result = mcp_tls.renew_if_due(plane, root, reload=True)
-    if result.get("renewed"):
-        sys.stdout.write("MCP TLS renewal: renewed\n")
-        return 0
-    reason = result.get("reason") or "skipped"
-    sys.stdout.write("MCP TLS renewal: %s\n" % reason)
-    if reason == "failed":
-        # Non-zero so journal records failure, but certificate remains valid.
-        return 1
-    return 0
+    try:
+        result = mcp_tls.renew_if_due(plane, root, reload=True)
+        reason = "renewed" if result.get("renewed") else result.get("reason") or "skipped"
+        sys.stdout.write("MCP TLS renewal: %s\n" % reason)
+        web=mcp_tls.renew_remote_service_acme_if_due(plane)
+        sys.stdout.write("Remote Service ACME renewal: renewed=%d failed=%d deferred=%d\n" %
+                         (web["renewed"],web["failed"],web["deferred"]))
+        try:
+            mcp_tls.clear_left_dns_records(root)
+            if mcp_tls.wildcard_missing(root):
+                mcp_tls.obtain_wildcard(plane)
+                web["renewed"]+=1
+                sys.stdout.write("Wildcard certificate obtained.\n")
+        except (OSError,ValueError,mcp_tls.McpTlsError) as exc:
+            web["failed"]+=getattr(exc,"failure_class","")!="TLS_LOCK_TIMEOUT"
+            sys.stdout.write("Wildcard certificate: %s\n" % exc)
+        if web["renewed"]:
+            import drlink_web_manager
+            drlink_web_manager.sync(root)
+        return 1 if reason=="failed" or web["failed"] else 0
+    finally:
+        plane.close()
 
 
 if __name__ == "__main__":

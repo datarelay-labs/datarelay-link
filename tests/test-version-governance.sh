@@ -79,6 +79,15 @@ for rel in (
     if rel in (".github/workflows/lint.yml", ".github/workflows/macos-client.yml"):
         # Both workflows retain their explicit manual qualification trigger.
         expected += "  workflow_dispatch:\n"
+    if rel == ".github/workflows/macos-client.yml":
+        # Artifact preparation is an explicit manual-only opt-in; it must
+        # never alter the normal PR, main, or tag qualification paths.
+        expected += """    inputs:
+      native_assets_only:
+        description: 'Build and test native target assets only (not release qualification)'
+        type: boolean
+        default: false
+"""
     if actual.strip() != expected.strip():
         raise SystemExit(f"{rel}: unexpected trigger block:\n{actual}")
 
@@ -156,8 +165,26 @@ for workflow in Path(".github/workflows").glob("*.y*ml"):
 v24_job = "  full-functional-v24:\n    if: github.event_name == 'pull_request' && (github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/')))\n"
 if v24_job not in lint or "run: bash tests/run-all.sh" not in lint:
     raise SystemExit("lint.yml missing scoped full functional v2.4 PR gate")
+for job_text in (lint.split(v24_job, 1)[0], lint.split(v24_job, 1)[1]):
+    suite = "run: bash tests/run-all.sh" if job_text.startswith("    name: v2.4") else "run: ./tests/run-all.sh"
+    toolchain = "run: rustup toolchain install 1.75.0 --profile minimal --no-self-update"
+    if toolchain not in job_text or suite not in job_text or job_text.index(toolchain) > job_text.index(suite):
+        raise SystemExit("full regression requires pinned Rust toolchain before execution")
+full_script = Path("tests/run-all.sh").read_text(encoding="utf-8")
+for command in ('verify-native-mcp-server-assets.py --target "$mcp_target"',
+                'verify-native-runtime-assets.py --target "$mcp_target"',
+                'DRLINK_MCP_SERVER_BINARY="$ROOT/lib/native/$mcp_target/drlink-mcp-server"',
+                'DRLINK_MCP_NATIVE_LIBRARY="$ROOT/lib/native/$mcp_target/libdrlink_mcp_runtime.so"'):
+    if command not in full_script:
+        raise SystemExit("full regression must exercise verified native MCP package: " + command)
 
 macos = Path(".github/workflows/macos-client.yml").read_text(encoding="utf-8")
+asset_gate = "if: github.event_name != 'workflow_dispatch' || !inputs.native_assets_only"
+for marker in ("  portable:\n", "      - name: Verify client port\n", "      - name: Verify pinned FRP binary\n"):
+    if marker not in macos or macos.split(marker, 1)[1].splitlines()[0].strip() != asset_gate:
+        raise SystemExit("native asset-only skip must be limited to explicit manual dispatch: " + marker.strip())
+if macos.count("inputs.native_assets_only") != 3:
+    raise SystemExit("unexpected native asset-only skip scope")
 if "  apple-silicon:\n    if: github.event_name != 'pull_request' || github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/'))\n" not in macos:
     raise SystemExit("macOS Apple Silicon qualification must be gated off ordinary PRs")
 windows = Path(".github/workflows/windows-client.yml").read_text(encoding="utf-8")

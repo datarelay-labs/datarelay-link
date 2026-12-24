@@ -13,8 +13,10 @@ echo "=== Python compile ==="
 git ls-files '*.py' -z | xargs -0 -r python3 -m py_compile
 python3 tests/test-umcp-python-baseline.py
 python3 tests/test-umcp-python-server-retired.py
+python3 tests/test-mcp-startup-config.py
 python3 tests/test-e2e-isolated-env.py
 python3 tests/test-umcp-oauth-adapter.py
+python3 tests/test-umcp-agent-completion.py
 # Rust endpoint tests replace the retired Python public HTTP/OAuth suite.
 
 echo "=== structural ratchet and retro-detection manifest ==="
@@ -39,10 +41,16 @@ cargo +1.75.0 build --release --locked --manifest-path native/drlink-egress/Carg
 cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
 python3 scripts/verify-native-runtime-assets.py
+python3 scripts/verify-native-mcp-server-assets.py
+python3 scripts/check-native-linux-abi.py
 cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-server/Cargo.toml
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-server/Cargo.toml
 python3 tests/test-umcp-rust-server.py
+python3 tests/test-mcp-owner-watchdog.py
+python3 tests/test-agent-native-launch.py
 python3 tests/test-native-runtime-package-selection.py
+python3 tests/test-nra-allocator-tls-fixture.py
+python3 tests/test-native-linux-abi.py
 DRLINK_EGRESS_RUNTIME=rust \
 DRLINK_EGRESS_NATIVE_LIBRARY="$ROOT/native/drlink-egress/target/release/libdrlink_egress.so" \
 python3 tests/test-egress-rust-relay.py
@@ -58,12 +66,10 @@ python3 tests/test-mcp-bridge-call-budget.py
 DRLINK_MCP_RUNTIME=rust \
 DRLINK_MCP_NATIVE_LIBRARY="$ROOT/native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so" \
 python3 tests/test-mcp-server-full-control.py
+python3 tests/test-approval-account-drift.py
 DRLINK_MCP_RUNTIME=rust \
 DRLINK_MCP_NATIVE_LIBRARY="$ROOT/native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so" \
 python3 tests/test-mcp-server-local-executor.py
-DRLINK_MCP_RUNTIME=rust \
-DRLINK_MCP_NATIVE_LIBRARY="$ROOT/native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so" \
-
 echo "=== human E2E finding → fast regression links (supporting only) ==="
 python3 tests/test_persona_findings.py
 python3 tools/persona_findings.py
@@ -115,6 +121,8 @@ python3 tests/test-client-installer-url-hostname.py
 python3 tests/test-server-online-bootstrap.py
 python3 tests/test-package-distribution.py
 python3 tests/test-install-txn-state-query.py
+python3 tests/test-rollback-stale-control-socket.py
+python3 tests/test-port-reservation-identity.py
 python3 tests/test-zero-touch-entry-fields.py
 python3 tests/test-zero-touch-locator-index.py
 # The real Stage-1 root check and Server-local approval must also be
@@ -132,6 +140,15 @@ python3 tests/test-zero-touch-guided-preflight.py
 python3 tests/test-operator-input-validation.py
 python3 tests/test-remote-service-activation-exit.py
 python3 tests/test-hsi-service-hostnames.py
+python3 tests/test-hsi-application-intent.py
+python3 tests/test-hsi-publication-domain.py
+python3 tests/test-hsi-certificate-scope.py
+python3 tests/test-web-authority.py
+python3 tests/test-web-source-compilation.py
+python3 tests/test-web-manager.py
+python3 tests/test-web-move.py
+python3 tests/test-web-names.py
+python3 tests/test-wildcard-certificate.py
 python3 tests/test-v24-remote-service-distributed-atomicity.py RemoteServiceDistributedAtomicity.test_managed_request_applies_and_receipts_public_hostname
 python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_agent_hostname_value_is_validated_stored_and_returned
 python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_idna_hostnames_repeat_sync_use_server_canonical_value_without_churn
@@ -150,6 +167,7 @@ python3 tests/test-e2e-scenario-lifecycle.py
 python3 tests/test-guided-configuration-input.py
 python3 tests/test-human-ux-cli-session-timeout.py
 python3 tests/test-access-plugin-newuserconn-burst.py
+python3 tests/test-access-plugin-fairness.py
 python3 tests/test-repl-live-inventory.py
 python3 tests/test-client-python-runtime.py
 python3 tests/test-cli-reconciliation-role-parser-regression.py
@@ -161,6 +179,12 @@ python3 tests/test-agent-status-policy-generation.py
 python3 tests/test-enrollment-retention-recovery-guidance.py
 python3 tests/test-public-help-required-operands.py
 python3 tests/test-native-restore-confirmation.py
+python3 tests/test-execution-approval-record.py
+python3 tests/test-uei-account-roles.py
+python3 tests/test-mcp-tls-renewal-schedule.py
+python3 tests/test-software-rollback.py
+python3 tests/test-software-rollback-cli.py
+./tests/test-software-rollback-wrapper.sh
 python3 tests/test-audit-tail-validation.py
 python3 tests/test-public-audit-control-history.py
 python3 tests/test-full-e2e-public-recovery-regressions.py
@@ -252,6 +276,7 @@ python3 tests/test-v24-reference-delete-upsert-race.py
 python3 tests/test-v24-network-object-remote-reference.py
 python3 tests/test-p013-policy-hotpath.py
 python3 tests/test-access-plugin-integrity-hotpath.py
+python3 tests/test-access-decision-verification.py
 python3 tests/test-access-plugin-hotpath-efficiency.py
 python3 tests/test-access-plugin-connection-reuse.py
 python3 tests/test-access-plugin-db-reader-bound.py
@@ -261,6 +286,7 @@ python3 tests/test-v24-offline-tombstone-duplicate.py
 echo "=== Native MCP full-control regressions ==="
 python3 tests/test-mcp-server-full-control.py
 python3 tests/test-mcp-full-control-rollout.py
+python3 tests/test-execution-approval-migration.py
 python3 tests/test-mcp-server-self.py
 python3 tests/test-mcp-operator-rollout.py
 python3 tests/test-mcp-native-direct-upgrade.py
@@ -275,11 +301,14 @@ python3 tests/test-db-change-watcher.py
 python3 tests/test-db-topic-wake.py
 python3 tests/test-held-claim-wake.py
 python3 tests/test-agent-held-claim.py
+python3 tests/test-cli-examples-and-names.py
+python3 tests/test-update-keeps-service-access.py
 python3 tests/test-mcp-bridge-held-claim.py
 python3 tests/test-mcp-bridge-workers.py
 python3 tests/test-lperf-egress-benchmark.py
 python3 tests/test-ai-access-eval-equivalence.py
 python3 tests/test-ai-jobs-schema-once.py
+python3 tests/test-ai-job-history-cost.py
 python3 tests/test-mcp-public-tls-lifecycle.py \
   McpTlsLifecycleTests.test_stopped_frontend_does_not_block_private_ca_or_import_recovery \
   McpTlsLifecycleTests.test_http01_publication_still_denies_unavailable_frontend_worker

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import select
 import socket
 import ssl
 import stat
@@ -261,10 +262,12 @@ def _install_egress_gateway(allocator):
         return allocator._install_egress_gateway
 
 
-def _open_control_plane(cfg):
+def _open_control_plane(cfg, *, spool_maintenance=None):
     if RP is None:
         return None
     try:
+        if spool_maintenance is not None:
+            return RP.open_plane(cfg, spool_maintenance=spool_maintenance)
         return RP.open_plane(cfg)
     except Exception as exc:
         print('allocator control-plane open failed: %s' % exc, flush=True)
@@ -420,9 +423,24 @@ def _load_bounded():
         Path('/usr/local/lib/drlink/frp_bounded_server.py'),
     ):
         if path.is_file():
-            spec = importlib.util.spec_from_file_location('frp_bounded_server', path)
+            # ControlPlane imports parked_slot by its canonical module
+            # name. Use the same module instance so its thread-local active
+            # slot and shared parked cap refer to this allocator.
+            name = 'frp_bounded_server'
+            previous = sys.modules.get(name)
+            if previous is not None and Path(previous.__file__).resolve() == path.resolve():
+                return previous
+            spec = importlib.util.spec_from_file_location(name, path)
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            sys.modules[name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if previous is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = previous
+                raise
             return mod
     return None
 
@@ -2234,6 +2252,11 @@ class Allocator:
     def __init__(self, config_path, *, initial_cfg=None):
         self._ai_job_planes = []
         self._ai_job_planes_lock = threading.Lock()
+        self._request_spool_maintenance = RP.RequestSpoolMaintenance() if RP is not None else None
+        # SQLite has one writer. Limit simultaneous request initialization
+        # (including persistent PRAGMAs) before entering its busy handler.
+        # No plane, transaction or Registry Lock is shared or retained here.
+        self._ai_init_gate = threading.BoundedSemaphore(2)
         self.config_path = config_path
         self._cfg_mtime_ns = None
         self._entry_rate_lock = threading.Lock()
@@ -2244,6 +2267,19 @@ class Allocator:
         self._apply_config(initial_cfg if initial_cfg is not None else load_json(config_path), force_paths=True)
         ensure_secret_dir(self.enrollments_dir, 0o700)
         ensure_secret_dir(self.bootstrap_dir, 0o700)
+
+    def open_request_plane(self):
+        """The plane of one request, on a connection of its own.
+
+        A complete open reads the whole database, history included, and happens
+        before the caller is known. So the service repeats it on a schedule and
+        when the file or schema changed, not for every request.
+        """
+        # Existing bounded ingress owns the waiting request. Only serialize
+        # initialization, not signature verification, claims or completions.
+        with self._ai_init_gate:
+            return _open_control_plane(self.cfg,
+                spool_maintenance=self._request_spool_maintenance)
 
     def _config_mtime_ns(self):
         try:
@@ -2374,6 +2410,7 @@ class Allocator:
         proxy_id=None,
         extra_used=None,
         enabled=True,
+        require_exact_port=False,
     ):
         """Authoritatively allocate/reserve a Remote Service endpoint in the registry.
 
@@ -2463,6 +2500,10 @@ class Allocator:
                     remote_port = None
                 elif owner != (machine_id, sid) and not port_is_available(remote_port):
                     remote_port = None
+            if require_exact_port and (coerce_port(preserve_port) is None or remote_port != coerce_port(preserve_port)):
+                # All edits so far are in the in-memory registry. Fail before
+                # saving or allocating a substitute endpoint.
+                raise RegistrySchemaError("Exact endpoint restoration unavailable")
             if remote_port is None:
                 # Exclude our previous port from "used" so allocate can reclaim it.
                 prev_port = coerce_port(previous.get('remote_port'))
@@ -3407,7 +3448,7 @@ class Allocator:
                 return True
             holder_id = str(record.get('install_grant_holder_id') or '')
             if holder_id and INSTALL_GRANT is not None:
-                plane = _open_control_plane(self.cfg)
+                plane = self.open_request_plane()
                 if plane is None:
                     return False
                 try:
@@ -3433,7 +3474,14 @@ class Allocator:
         now = int(time.time())
         # Enrollment/bootstrap metadata uses pair-aware retention (default 30d).
         # Do not independently delete enrollment files; that left orphan tickets.
-        self.expire_nonces(now)
+        # Startup may overlap the restore/old allocator's registry lock.
+        # Do not rewrite its nonce snapshot or block service startup under
+        # restore; the next authenticated request prunes under that lock.
+        try:
+            with CLOCKS.ExclusiveFileLock(registry_lock_path(self.registry_file), timeout=0):
+                self.expire_nonces(now)
+        except CLOCKS.LockTimeout:
+            print('WARNING: management nonce cleanup deferred until registry is available', flush=True)
         self.cleanup_expired_bootstrap_tickets(now, force=True)
 
     def load_nonces(self):
@@ -3499,6 +3547,11 @@ class Allocator:
         if not NONCE_RE.fullmatch(nonce or ''):
             return 'invalid nonce'
         data = self.expire_nonces(now)
+        return self._commit_checked_nonce_data(data, machine_id, nonce, now)
+
+    def _commit_checked_nonce_data(self, data, machine_id, nonce, now):
+        # A caller may reuse a snapshot only inside the same registry lock.
+        # Generic check-then-commit callers still reload before committing.
         nonces = data['nonces']
         key = f'{machine_id}:{nonce}'
         if key in nonces:
@@ -3510,10 +3563,11 @@ class Allocator:
         # never drop entries younger than that under size pressure.
         protect_after_commit = 2 * MAX_CLOCK_SKEW
         horizon_floor = now + (MGMT_NONCE_TTL - protect_after_commit)
-        owned = sorted(
-            ((k, nonces[k]) for k in list(nonces) if k.startswith(prefix)),
-            key=lambda item: item[1],
-        )
+        owned = [(k, expiry) for k, expiry in nonces.items() if k.startswith(prefix)]
+        # Sorting is only needed for eviction. Retain legacy sorting/error
+        # behavior for non-integer legacy/corrupt store values.
+        if len(owned) >= MAX_NONCES_PER_CLIENT or any(type(expiry) is not int for _, expiry in owned):
+            owned.sort(key=lambda item: item[1])
         while len(owned) >= MAX_NONCES_PER_CLIENT:
             old_key, old_exp = owned[0]
             # Still inside the signature acceptance window → refuse eviction.
@@ -3524,6 +3578,42 @@ class Allocator:
         nonces[key] = now + MGMT_NONCE_TTL
         self.save_nonces(data)
         return None
+
+    @contextmanager
+    def ai_nonce_admission(self):
+        """One request-owned snapshot, protected by the existing registry lock.
+
+        Preserve signature -> nonce check -> trusted host -> durable commit.
+        Never retain data after the lock exits, use across requests, or expose
+        it to general management mutations. Expiry cleanup remains the same
+        durable operation as check_nonce(), including its error behavior.
+        """
+        with self.registry_lock():
+            checked = None
+            active = True
+            def check(machine_id, nonce, now):
+                nonlocal checked
+                if not active or checked is not None:
+                    raise RuntimeError("invalid nonce admission lifecycle")
+                if not NONCE_RE.fullmatch(nonce or ''):
+                    return 'invalid nonce'
+                data = self.expire_nonces(now)
+                if f'{machine_id}:{nonce}' in data['nonces']:
+                    return 'replayed request'
+                checked = (machine_id, nonce, now, data)
+                return None
+            def commit(machine_id, nonce, now):
+                nonlocal checked
+                if not active or checked is None or checked[:3] != (machine_id, nonce, now):
+                    raise RuntimeError("nonce admission snapshot mismatch")
+                data = checked[3]
+                checked = None
+                return self._commit_checked_nonce_data(data, machine_id, nonce, now)
+            try:
+                yield check, commit
+            finally:
+                active = False
+                checked = None
 
     def consume_nonce(self, machine_id, nonce, now):
         """Replay defense: a captured signed request cannot be reused.
@@ -3587,7 +3677,8 @@ class Allocator:
         client['mgmt_revoked_at'] = None
         return mac, None
 
-    def verify_mgmt_against_client(self, client, machine_id, headers, body, op=None, method=None, path=None):
+    def verify_mgmt_against_client(self, client, machine_id, headers, body, op=None, method=None, path=None,
+                                   nonce_check=None):
         try:
             ts = int(str(headers.get('X-Timestamp') or headers.get('X-Mgmt-Timestamp') or ''))
         except Exception:
@@ -3620,7 +3711,7 @@ class Allocator:
             return str(exc), None, None
         if not ok:
             return 'invalid signature', None, None
-        nonce_error = self.check_nonce(machine_id, nonce, now)
+        nonce_error = (nonce_check or self.check_nonce)(machine_id, nonce, now)
         if nonce_error:
             return nonce_error, None, None
         return None, now, nonce
@@ -4645,6 +4736,153 @@ class Allocator:
 
 
 
+class DeferredAllocatorClaim:
+    """Retain the exact TLS session after admission, not an exported raw FD.
+
+    A fresh request-owned plane is opened on a wake. No connection or
+    registry lock is held while waiting. The original signed admission
+    and nonce are never replayed.
+    """
+    def __init__(self, handler, allocator, plane, auth, limit, hold, execution=None):
+        self.handler = handler
+        # Carried only by an account-bound claim, so that its resume checks it again.
+        self._resume_options = {} if execution is None else {'execution': execution}
+        self.allocator = allocator
+        self.db_file = Path(plane.db_file)
+        self.db_identity = plane._db_ident
+        self._first_step = True
+        self.auth = auth
+        self.limit = limit
+        self.deadline = time.monotonic() + hold
+        self.coordinator = handler.server.native_deferred
+        self.token = 0
+        self.subscription = None
+        self._lock = threading.RLock()
+        self._closed = False
+        self._owns_response = False
+
+    def register(self):
+        from drlink_db_watch import get_watcher
+        with self._lock:
+            self.token = self.coordinator.reserve(self)
+            if not self.token:
+                return False
+            try:
+                # Register BEFORE the post-admission look on the first
+                # continuation. An earlier commit is found by that look.
+                self.subscription = get_watcher(self.db_file).subscribe(
+                    "claim", self.auth.machine_id,
+                    on_signal=lambda: self.coordinator.notify(self.token))
+                self.handler.server.defer_current_request(
+                    lambda: self.coordinator.arm(self.token),
+                    lambda: self.coordinator.cancel(self.token))
+                self._owns_response = True
+                self.handler._deferred_response = True
+                # HTTP/1.1 permits a server to close after a response.
+                # Never keep a dedicated idle handler for a held claim,
+                # even when the client originally requested keep-alive.
+                self.handler.close_connection = True
+                return True
+            except BaseException:
+                self.coordinator.cancel(self.token)
+                raise
+
+    def _idle_probe(self):
+        reader = getattr(self.handler.server, "idle_probe_reader", None)
+        if reader is not None:
+            path = RP.db_path(RP.root_from_cfg(self.allocator.cfg))
+            return reader.probe(path, self.db_file, self.db_identity,
+                                self.auth.machine_id, self._idle_probe_fresh)
+        return self._idle_probe_fresh()
+
+    def _idle_probe_fresh(self):
+        # This read-only hint cannot authorize, claim or return a response.
+        # Do not open a write/migration connection on every idle timer tick.
+        # First look, expiry, changed DB, errors, and any queued row go through
+        # the original fully validated request-owned plane.
+        import sqlite3
+        from drlink_control_db import connect_read_only, ControlPlaneError
+        from contextlib import closing
+        try:
+            path = RP.db_path(RP.root_from_cfg(self.allocator.cfg))
+            st = path.stat()
+            if path != self.db_file or (st.st_dev, st.st_ino) != self.db_identity:
+                return False
+            with closing(connect_read_only(path=path)) as conn:
+                with closing(conn.execute(
+                        "SELECT 1 FROM ai_jobs WHERE status='queued' AND client_id=? LIMIT 1",
+                        (self.auth.machine_id,))) as cursor:
+                    idle = cursor.fetchone() is None
+                st = path.stat()
+                return idle and (st.st_dev, st.st_ino) == self.db_identity
+        except (OSError, sqlite3.Error, ControlPlaneError):
+            return False
+
+    def _agent_gone(self):
+        """True once the Agent closed this connection, for example by restarting.
+
+        A job claimed for a closed connection reaches nobody and only times out,
+        so the wait must end without a claim. Only the hang-up state is read; the
+        TLS stream is left alone.
+        """
+        try:
+            poller = select.poll()
+            poller.register(self.handler.request, getattr(select, 'POLLRDHUP', 0x2000))
+            return bool(poller.poll(0))
+        except (AttributeError, OSError, TypeError, ValueError):
+            return False  # No hang-up report on this platform: wait as before.
+
+    def step(self):
+        with self._lock:
+            if self._closed or self._agent_gone():
+                return None
+            first = self._first_step
+            self._first_step = False
+            if not first and time.monotonic() < self.deadline and self._idle_probe():
+                return max(0, min(1.0, self.deadline-time.monotonic()))
+            plane = self.allocator.open_request_plane()
+            if plane is None:
+                result = (503, api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'))
+            else:
+                try:
+                    # A restored database may have the identical pathname but
+                    # a different inode. A parked admission must not be carried
+                    # into that replacement or a now-unidentifiable database.
+                    if (Path(plane.db_file) != self.db_file
+                            or self.db_identity is None
+                            or plane._db_ident != self.db_identity
+                            or plane._db_file_ident() != self.db_identity):
+                        result = (503, api_error('control plane changed', 'SERVER_MUTATION_FAILED'))
+                    else:
+                        result = MGMT_SYNC.resume_deferred_ai_claim(
+                            plane, self.auth, self.limit, time.monotonic() >= self.deadline,
+                            **self._resume_options)
+                finally:
+                    _close_control_plane(plane, 'deferred management claim')
+            if result is None:
+                return max(0, min(1.0, self.deadline-time.monotonic()))
+            self.handler.send_json(result[0], result[1], close=True)
+            return None
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if self.subscription is not None:
+                    self.subscription.close()
+                    self.subscription = None
+            finally:
+                # Close only the handler's own TLS socket and stream
+                # wrappers; no descriptor duplication or raw TLS reads.
+                if self._owns_response:
+                    try:
+                        self.handler._finish_deferred()
+                    finally:
+                        self.handler.server.shutdown_request(self.handler.request)
+
+
 def make_handler(allocator):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'drlink/1.2'
@@ -4657,6 +4895,17 @@ def make_handler(allocator):
                 self.request.settimeout(ALLOCATOR_REQUEST_TIMEOUT_SEC)
             except OSError:
                 pass
+
+        def finish(self):
+            if not getattr(self, '_deferred_response', False):
+                super().finish()
+
+        def _finish_deferred(self):
+            super().finish()
+
+        def _defer_claim(self, plane, auth, limit, hold, execution=None):
+            task = DeferredAllocatorClaim(self, allocator, plane, auth, limit, hold, execution)
+            return task.register()
 
         def log_message(self, fmt, *args):
             # BaseHTTPRequestHandler includes the CONNECT request target in
@@ -4673,14 +4922,35 @@ def make_handler(allocator):
             print('%s - %s' % (self.address_string(), message), flush=True)
 
         def send_json(self, code, data, close=False):
+            if getattr(self, '_response_write_failed', False):
+                # A response may already be on the wire. Never emit a
+                # second status line after an incomplete first response.
+                raise ConnectionError("management response already failed")
             body = json.dumps(data).encode()
-            self.send_response(code)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(body)))
-            if close:
-                self.send_header('Connection', 'close')
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                if close:
+                    self.send_header('Connection', 'close')
+                self.end_headers()
+                native = getattr(self.server, 'native_framed_stream', None)
+                if native is None:
+                    self.wfile.write(body)
+                else:
+                    native.write(self.wfile.write, body, self.request)
+            except BaseException:
+                self._response_write_failed = True
+                self.close_connection = True
+                raise
+
+        def _read_exact_management_body(self, length):
+            native = getattr(self.server, 'native_framed_stream', None)
+            body = (native.read(self.rfile, length) if native is not None
+                    else self.rfile.read(length))
+            if len(body) != length:
+                raise OSError("incomplete management request body")
+            return body
 
         def _reject_request_body(self, code, data, declared_length,
                                  transfer_encoding=None, has_content_length=False):
@@ -5028,7 +5298,7 @@ def make_handler(allocator):
                         )
                         return
                 if path == '/v1/catalog' and MGMT_SYNC is not None:
-                    plane = _open_control_plane(allocator.cfg)
+                    plane = allocator.open_request_plane()
                     if plane is None:
                         self.send_json(
                             503,
@@ -5096,7 +5366,7 @@ def make_handler(allocator):
             try:
                 module, gateway = _install_egress_gateway(allocator)
                 hostname, port = module.EG.parse_authority_host_port(targets[0])
-                plane = _open_control_plane(allocator.cfg)
+                plane = allocator.open_request_plane()
                 if plane is None:
                     self.send_error(503, 'Controlled Egress unavailable')
                     return
@@ -5155,7 +5425,7 @@ def make_handler(allocator):
             try:
                 module, gateway = _install_egress_gateway(allocator)
                 hostname, port = module.EG.parse_authority_host_port(self.path)
-                plane = _open_control_plane(allocator.cfg)
+                plane = allocator.open_request_plane()
                 if plane is None:
                     self.send_error(503, 'Controlled Egress unavailable')
                     return
@@ -5200,7 +5470,7 @@ def make_handler(allocator):
                     )
                     return
                 try:
-                    body = self.rfile.read(length)
+                    body = self._read_exact_management_body(length)
                 except Exception:
                     self.send_json(
                         400, {'error': 'invalid request body length'}, close=True
@@ -5257,7 +5527,7 @@ def make_handler(allocator):
                                 json.dumps(api_error('bootstrap unavailable', 'BOOTSTRAP_RATE_LIMIT')),
                             )
                             return
-                        plane = _open_control_plane(allocator.cfg)
+                        plane = allocator.open_request_plane()
                         if plane is None:
                             self.send_json(503, api_error(
                                 'control plane unavailable', 'SERVER_MUTATION_FAILED'))
@@ -5273,6 +5543,8 @@ def make_handler(allocator):
                         return
                     if path in (
                         '/v1/remote-services',
+                        '/v1/web-publications',
+                        '/v1/web-connection',
                         '/v1/remote-services-status',
                         '/v1/agent-lifecycle',
                         '/v1/ai-jobs/claim',
@@ -5280,7 +5552,7 @@ def make_handler(allocator):
                         '/v1/install-grant',
                         '/v1/install-grant/close',
                     ) and MGMT_SYNC is not None:
-                        plane = _open_control_plane(allocator.cfg)
+                        plane = allocator.open_request_plane()
                         if plane is None:
                             self.send_json(
                                 503,
@@ -5291,6 +5563,12 @@ def make_handler(allocator):
                             )
                             return
                         try:
+                            # A deferred response explicitly closes its
+                            # connection, including a keep-alive request.
+                            native_deferred = getattr(self.server, 'native_deferred', None)
+                            defer_args = ({'defer_claim': self._defer_claim}
+                                          if path == '/v1/ai-jobs/claim'
+                                          and native_deferred is not None else {})
                             handled = MGMT_SYNC.handle_allocator_http(
                                 plane,
                                 'POST',
@@ -5300,7 +5578,10 @@ def make_handler(allocator):
                                 verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
                                 peer_host=CREG.request_source_ip(
                                     self.client_address[0], self.headers),
+                                **defer_args,
                             )
+                            if handled is MGMT_SYNC.DEFERRED_CLAIM:
+                                return
                             if handled is not None:
                                 self.send_json(handled[0], handled[1])
                                 return
@@ -5337,7 +5618,25 @@ def make_handler(allocator):
                         ),
                     )
 
-            self._with_slot(_handle)
+            # Classify the canonical request target before body/DB/nonce
+            # work. Reserve capacity for completion/heartbeat/control.
+            # A refused claim has no mutation or nonce side effect.
+            if (self._request_path() == '/v1/ai-jobs/claim'
+                    and getattr(self.server, 'native_deferred', None) is not None):
+                if not self.server.try_claim_work():
+                    self.close_connection = True
+                    enc = self.headers.get_all('Transfer-Encoding') or []
+                    self._reject_request_body(
+                        503, api_error('server is busy; retry later', 'SERVER_BUSY'),
+                        self._content_length(required=True), transfer_encoding=enc or None,
+                        has_content_length='Content-Length' in self.headers)
+                    return
+                try:
+                    self._with_slot(_handle)
+                finally:
+                    self.server.release_claim_work()
+            else:
+                self._with_slot(_handle)
 
         def do_DELETE(self):
             def _handle():
@@ -5360,17 +5659,17 @@ def make_handler(allocator):
                     return
                 if length_values:
                     if length > 0 and (
-                            not path.startswith('/v1/remote-services/') or MGMT_SYNC is None):
+                            not path.startswith(('/v1/remote-services/', '/v1/web-publications/')) or MGMT_SYNC is None):
                         self._reject_request_body(
                             400, {'error': 'request body not supported'}, length)
                         return
-                if path.startswith('/v1/remote-services/') and MGMT_SYNC is not None:
+                if path.startswith(('/v1/remote-services/', '/v1/web-publications/')) and MGMT_SYNC is not None:
                     if length > 65536:
                         self._reject_request_body(
                             413, api_error('request body is too large', 'INVALID_REQUEST'),
                             length)
                         return
-                    plane = _open_control_plane(allocator.cfg)
+                    plane = allocator.open_request_plane()
                     if plane is None:
                         self._reject_request_body(
                             503,
@@ -5379,7 +5678,11 @@ def make_handler(allocator):
                         )
                         return
                     try:
-                        raw = self.rfile.read(length) if length else b''
+                        try:
+                            raw = self._read_exact_management_body(length) if length else b''
+                        except Exception:
+                            self.send_json(400, {'error': 'invalid request body length'}, close=True)
+                            return
                         handled = MGMT_SYNC.handle_allocator_http(
                             plane,
                             'DELETE',
@@ -5429,6 +5732,89 @@ def allocator_ssl_context(cfg):
     return context
 
 
+def make_allocator_server(allocator, host, port, context):
+    handler = make_handler(allocator)
+    if BOUNDED is None:
+        raise SystemExit(BOUNDED_LOAD_ERROR)
+
+    def _reject(request, _addr):
+        # Overload path receives a raw TCP socket (TLS is deferred to workers).
+        # Close without attempting an HTTP reply — clients expect TLS.
+        BOUNDED.close_quietly(request)
+
+    class AllocatorServer(BOUNDED.BoundedThreadingMixIn, HTTPServer):
+        max_concurrent = ALLOCATOR_MAX_CONCURRENT
+        request_timeout = float(ALLOCATOR_REQUEST_TIMEOUT_SEC)
+        handshake_timeout = float(ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC)
+        daemon_threads = True
+        reject_callback = staticmethod(_reject)
+        ssl_context = context
+        idle_probe_reader = None
+
+        def service_actions(self):
+            if self.idle_probe_reader is not None:
+                self.idle_probe_reader.retire_idle()
+            super().service_actions()
+
+        def server_close(self):
+            try:
+                super().server_close()
+            finally:
+                if self.idle_probe_reader is not None:
+                    self.idle_probe_reader.close()
+
+        def prepare_request(self, request, client_address):
+            """Wrap + handshake in the worker so accept() stays non-blocking."""
+            del client_address
+            ctx = self.ssl_context
+            hs_timeout = float(self.handshake_timeout)
+            request.settimeout(hs_timeout)
+            ssl_sock = ctx.wrap_socket(
+                request,
+                server_side=True,
+                do_handshake_on_connect=False,
+            )
+            try:
+                ssl_sock.settimeout(hs_timeout)
+                ssl_sock.do_handshake()
+                ssl_sock.settimeout(float(self.request_timeout))
+            except Exception:
+                try:
+                    ssl_sock.close()
+                except OSError as exc:
+                    _note_best_effort_failure('TLS handshake socket close', exc)
+                raise
+            return ssl_sock
+
+    # Plain listen → accept raw → worker does bounded TLS handshake.
+    # Wrapping the listening socket would run handshake inside accept() and
+    # starve healthy clients when peers stall mid-ClientHello (AUDIT-004).
+    server = AllocatorServer((host, port), handler)
+    if RP is not None and MGMT_SYNC is not None:
+        from drlink_control_db import IdleClaimProbeReader
+        server.idle_probe_reader = IdleClaimProbeReader()
+    return server
+
+
+def watch_database_integrity(root, interval=3600.0):
+    """Access decisions verify only the tables that they use. Damage in the others
+    (history, audit) would go unnoticed, so management looks at all of them hourly."""
+    def look():
+        while True:
+            time.sleep(interval)
+            try:
+                plane = RP.ControlPlane(root, read_only=True)
+                try:
+                    problem = None if plane.status().get('db_healthy') else 'the integrity check failed'
+                finally:
+                    plane.close()
+            except Exception as exc:
+                problem = str(exc) or type(exc).__name__
+            if problem:
+                print('ERROR: Control DB: %s. Run: sudo drlink system doctor' % problem, flush=True)
+    threading.Thread(target=look, name='drlink-db-integrity', daemon=True).start()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', required=True)
@@ -5470,58 +5856,19 @@ def main():
     if port is None:
         raise SystemExit('ERROR: allocator_listen_port is not configured')
     context = allocator_ssl_context(allocator.cfg)
-    handler = make_handler(allocator)
-    if BOUNDED is None:
-        raise SystemExit(BOUNDED_LOAD_ERROR)
-
-    def _reject(request, _addr):
-        # Overload path receives a raw TCP socket (TLS is deferred to workers).
-        # Close without attempting an HTTP reply — clients expect TLS.
-        try:
-            request.close()
-        except OSError:
-            pass
-
-    class AllocatorServer(BOUNDED.BoundedThreadingMixIn, HTTPServer):
-        max_concurrent = ALLOCATOR_MAX_CONCURRENT
-        request_timeout = float(ALLOCATOR_REQUEST_TIMEOUT_SEC)
-        handshake_timeout = float(ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC)
-        daemon_threads = True
-        reject_callback = staticmethod(_reject)
-        ssl_context = context
-
-        def prepare_request(self, request, client_address):
-            """Wrap + handshake in the worker so accept() stays non-blocking."""
-            del client_address
-            ctx = self.ssl_context
-            hs_timeout = float(self.handshake_timeout)
-            try:
-                request.settimeout(hs_timeout)
-            except (OSError, AttributeError):
-                pass
-            ssl_sock = ctx.wrap_socket(
-                request,
-                server_side=True,
-                do_handshake_on_connect=False,
-            )
-            try:
-                ssl_sock.settimeout(hs_timeout)
-                ssl_sock.do_handshake()
-                ssl_sock.settimeout(float(self.request_timeout))
-            except Exception:
-                try:
-                    ssl_sock.close()
-                except OSError:
-                    pass
-                raise
-            return ssl_sock
-
-    # Plain listen → accept raw → worker does bounded TLS handshake.
-    # Wrapping the listening socket would run handshake inside accept() and
-    # starve healthy clients when peers stall mid-ClientHello (AUDIT-004).
-    server = AllocatorServer((host, port), handler)
-    print(f'FRP allocator listening on https://{host}:{port}', flush=True)
-    server.serve_forever()
+    server = make_allocator_server(allocator, host, port, context)
+    try:
+        server.enable_native_ingress()
+        server.enable_native_deferred()
+        if RP is not None:
+            import drlink_expiry_relay
+            root = RP.root_from_cfg(allocator.cfg)
+            drlink_expiry_relay.start(root)
+            watch_database_integrity(root)
+        print(f'FRP allocator listening on https://{host}:{port}', flush=True)
+        server.serve_forever()
+    finally:
+        server.server_close()
 
 
 if __name__ == '__main__':

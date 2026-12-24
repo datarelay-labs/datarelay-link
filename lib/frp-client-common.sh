@@ -501,8 +501,9 @@ frp_allocator_curl() {
     # Zero-Touch supplies this explicit first hop before the protected Agent
     # proxy store exists. Override generic bypass lists so installer traffic
     # cannot silently dial the management origin directly.
-    curl --silent --show-error --cacert "$dest" \
-      --proxy "$DRLINK_CUSTOMER_PROXY" --noproxy "" "$@"
+    # From the environment, not --proxy: the address may hold a password.
+    https_proxy="$DRLINK_CUSTOMER_PROXY" curl --silent --show-error --cacert "$dest" \
+      --noproxy "" "$@"
   else
     curl --silent --show-error --cacert "$dest" "$@"
   fi
@@ -5254,6 +5255,23 @@ frp_client_install_lifecycle_unit() {
   fi
 }
 
+# Accounts of the Agent services that run without root, and the unit of the
+# connection for services published by hostname. The Agent starts that unit
+# itself when its Server publishes such a service.
+frp_client_prepare_unprivileged() {
+  local source="${1:-}" dest
+  if declare -F frp_is_darwin >/dev/null 2>&1 && frp_is_darwin; then
+    return 0
+  fi
+  [[ -n "$source" ]] || source="${_FRP_INSTALL_CLIENT_DIR:-}"
+  dest="$(frp_client_path /etc/systemd/system/drlink-web-client.service)"
+  mkdir -p "$(dirname "$dest")"
+  frp_write_compatible_systemd_unit "$source/client/drlink-web-client.service" "$dest" || return 1
+  if [[ -z "${FRP_CLIENT_TEST_ROOT:-}" && "$EUID" -eq 0 ]]; then
+    python3 "$source/lib/frp_service_accounts.py" ensure agent || return 1
+  fi
+}
+
 frp_client_install_ai_agent_unit() {
   local source="${1:-}"
   local dest src
@@ -5283,7 +5301,12 @@ After=network-online.target drlink-client.service
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=6s
+TimeoutStartSec=30s
+TimeoutStopSec=2s
+LimitCORE=0
 ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink_ai_agent.py
 Restart=always
 RestartSec=5
@@ -5472,6 +5495,28 @@ frp_client_capture_ai_agent_service_state() {
   fi
 }
 
+# Exit 0 when every connection of the running Agent service is up now.
+frp_client_connection_ready() {
+  if frp_client_ai_agent_systemd_skipped; then
+    return 1
+  fi
+  python3 - "$(frp_client_lib_dir)" "$(frp_client_toml_path)" <<'PY' >/dev/null 2>&1
+import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from drlink_frpc_supervisor import live_status
+shown = subprocess.check_output(["systemctl", "show", "drlink-client", "-p", "InvocationID"], timeout=10)
+sys.exit(0 if live_status(sys.argv[2], shown.decode().strip().partition("=")[2]) else 1)
+PY
+}
+
+frp_client_wait_connection_ready() {
+  local deadline=$((SECONDS + $1))
+  until frp_client_connection_ready; do
+    (( SECONDS < deadline )) || return 1
+    sleep 1
+  done
+}
+
 frp_client_activate_linux_runtime_units() {
   local restart_client="${1:-0}"
   if declare -F frp_is_darwin >/dev/null 2>&1 && frp_is_darwin; then
@@ -5625,6 +5670,7 @@ frp_client_restore_ai_agent_service_state() {
 
 frp_client_converge_lifecycle_unit() {
   local source="${1:-}"
+  frp_client_prepare_unprivileged "$source" || return 1
   frp_client_install_lifecycle_unit "$source" || return 1
   frp_client_activate_lifecycle_unit || return 1
   return 0
@@ -5748,13 +5794,21 @@ PY
   return 0
 }
 
+# The separate connection of names published by hostname stops and starts with the Agent.
+frp_client_web_connection() {
+  local py
+  [[ "${FRP_SKIP_SYSTEMD:-}" != "1" && -z "${FRP_CLIENT_TEST_ROOT:-}" ]] || return 0
+  py="$(frp_client_path /usr/local/lib/drlink/drlink_web_agent.py)"
+  [[ ! -f "$py" ]] || python3 "$py" "$1"
+}
+
 frp_client_pause_cmd() {
   local already=0
   if ! frp_client_runtime_active && ! frp_client_autostart_enabled; then
     already=1
   fi
   frp_client_set_lifecycle_intent paused || return 1
-  if ! frp_client_stop; then
+  if ! frp_client_stop || ! frp_client_web_connection pause; then
     frp_client_set_lifecycle_intent running >/dev/null 2>&1 || true
     return 1
   fi
@@ -5796,6 +5850,8 @@ frp_client_resume_cmd() {
     return 1
   fi
   frp_client_set_lifecycle_intent running || return 1
+  frp_client_web_connection resume ||
+    echo "WARNING: the connection for published hostnames has not started yet; the Agent tries again within a minute." >&2
   if [[ "${FRP_SKIP_SYSTEMD:-}" == "1" || -n "${FRP_CLIENT_TEST_ROOT:-}" ]]; then
     FRP_CLIENT_TEST_RUNTIME=active
     export FRP_CLIENT_TEST_RUNTIME
@@ -5971,6 +6027,10 @@ frp_client_proxy_helper() {
   printf '%s' "$py"
 }
 
+frp_client_web_dir() {
+  if frp_is_darwin; then printf '%s-web' "$(frp_client_path /etc/frp)"; else printf '/var/lib/drlink-web'; fi
+}
+
 frp_client_proxy_activate() {
   # $1 helper $2 config dir $3 state $4 token ; returns 0 only when the Agent
   # is running with the new proxy setting and every proxy registered.
@@ -5982,15 +6042,19 @@ frp_client_proxy_activate() {
   frp_client_restart_runtime_cmd >/dev/null || return 1
   # Bash 3.2 / <=4.3 + set -u: an empty "${names[@]}" is an unbound variable.
   frp_client_wait_proxies ${names[@]+"${names[@]}"} || return 1
+  # Names published by hostname use a connection of their own on the same way out.
+  if [[ -z "${FRP_CLIENT_TEST_ROOT:-}" && -d "$(frp_client_web_dir)" ]] && ! python3 "$(dirname "$py")/drlink_web_agent.py"; then
+    echo "WARNING: the connection for published hostnames has not changed yet; the Agent tries again within a minute." >&2
+  fi
 }
 
 frp_client_persist_customer_proxy() {
   # Record an owner-approved customer proxy carried by Bootstrap/installer.
-  # The URL is credential-free; it applies to this Agent only.
-  local dir="$1" url="${DRLINK_CUSTOMER_PROXY:-}" py
-  [[ -n "$url" ]] || return 0
+  # It applies to this Agent only. A login that Bootstrap asked for comes with it.
+  local dir="$1" py
+  [[ -n "${DRLINK_CUSTOMER_PROXY:-}" ]] || return 0
   py="$(frp_client_proxy_helper)" || return 1
-  python3 "$py" candidate --dir "$dir" "$url" >/dev/null || return 1
+  python3 "$py" candidate --dir "$dir" --from-bootstrap >/dev/null || return 1
   python3 "$py" activate --dir "$dir" || return 1
   python3 "$py" finish --dir "$dir" || true
   echo "Customer proxy recorded for this Agent only."
@@ -6609,6 +6673,7 @@ frp_client_upgrade_destinations() {
       "usr/bin/drlink:0755:tools/drlink" \
       "etc/systemd/system/drlink-client.service:0644:client/drlink-client.service" \
       "etc/systemd/system/drlink-ai-agent.service:0644:client/drlink-ai-agent.service" \
+      "etc/systemd/system/drlink-web-client.service:0644:client/drlink-web-client.service" \
       "etc/systemd/system/drlink-lifecycle.service:0644:client/drlink-lifecycle.service"
   fi
 }
@@ -6830,8 +6895,49 @@ PY
   return 1
 }
 
+frp_client_check_candidate_execution_floor() {
+  local candidate="$1" kind="$2" floor_lib
+  floor_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  python3 - "$floor_lib" "$(frp_client_state_path)" "$candidate" "$kind" <<'PYFLOOR'
+import sys
+sys.path.insert(0,sys.argv[1])
+from drlink_v24_runtime import assert_agent_execution_candidate_compatible
+from drlink_control_db import ControlPlaneError
+try:assert_agent_execution_candidate_compatible(sys.argv[2],sys.argv[3],bundle=sys.argv[4]=="bundle")
+except (ControlPlaneError,OSError,ValueError) as exc:raise SystemExit(str(exc))
+PYFLOOR
+}
+
+frp_client_assert_execution_payload_compatible() {
+  local payload="$1" floor_lib
+  # Use the running source's existing Agent library. Do not import staged code.
+  floor_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  python3 - "$floor_lib" "$(frp_client_state_path)" "$payload" <<'PYFLOOR'
+import sys
+sys.path.insert(0,sys.argv[1])
+from drlink_v24_runtime import assert_agent_execution_payload_compatible
+from drlink_control_db import ControlPlaneError
+try:assert_agent_execution_payload_compatible(sys.argv[2],sys.argv[3])
+except (ControlPlaneError,OSError,ValueError) as exc:raise SystemExit(str(exc))
+PYFLOOR
+}
+
+frp_client_keep_inherited_execution() {
+  local floor_lib
+  floor_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  python3 - "$floor_lib" "$(frp_client_state_path)" "$(frp_client_path /usr/local/lib/drlink)" <<'PYKEEP'
+import sys
+sys.path.insert(0,sys.argv[1])
+from drlink_v24_runtime import keep_inherited_execution
+from drlink_control_db import ControlPlaneError
+try:keep_inherited_execution(sys.argv[2],sys.argv[3])
+except (ControlPlaneError,OSError,ValueError) as exc:raise SystemExit("ERROR: Agent state: "+str(exc))
+PYKEEP
+}
+
 frp_client_upgrade_validate_staged() {
   local staged="$1" rel mode src dest
+  frp_client_assert_execution_payload_compatible "$staged" || return 1
   while IFS=: read -r rel mode src; do
     [[ -n "$rel" ]] || continue
     dest="${staged}/${rel}"
@@ -7142,7 +7248,8 @@ frp_client_upgrade_rollback() {
     return 1
   fi
   _FRP_CLIENT_UPGRADE_IN_ROLLBACK=1
-  if frp_client_upgrade_restore_tools "$backup" \
+  if frp_client_assert_execution_payload_compatible "$backup/files" \
+    && frp_client_upgrade_restore_tools "$backup" \
     && frp_client_upgrade_verify_restored "$backup" \
     && frp_client_restore_ai_agent_service_state "$backup"; then
     echo "UPGRADE_ROLLBACK=PASS"
@@ -7181,6 +7288,7 @@ frp_client_upgrade_stage() {
 frp_client_upgrade_install_staged() {
   local staged="$1" live rel mode src rendered
   local replaced=0
+  frp_client_keep_inherited_execution || return 1
   while IFS=: read -r rel mode src; do
     [[ -n "$rel" ]] || continue
     live="$(frp_client_path "/${rel}")"
@@ -7307,6 +7415,7 @@ frp_client_apply_upgrade() {
     return 1
   fi
 
+  frp_client_check_candidate_execution_floor "$source" source || return 1
   # Serialize against apply/sync/frp-update and other client mutations.
   frp_acquire_client_lock || return 1
   _frp_client_upgrade_release_lock() {
@@ -7607,6 +7716,10 @@ PY
       _restart_client_unit=1
     fi
   fi
+  _connection_before=0
+  if [[ "$_restart_client_unit" == "1" ]] && frp_client_connection_ready; then
+    _connection_before=1
+  fi
 
   echo "Installing management files..."
   if ! frp_client_upgrade_install_staged "$staged"; then
@@ -7630,8 +7743,15 @@ PY
     fi
     _lifecycle_converged=1
   else
-    if ! frp_client_activate_linux_runtime_units "$_restart_client_unit"; then
+    if ! frp_client_prepare_unprivileged "$source" ||
+       ! frp_client_activate_linux_runtime_units "$_restart_client_unit"; then
       echo "ERROR: failed to converge Linux Agent units; restoring previous management files." >&2
+      frp_client_upgrade_rollback "$backup" HEALTH_CHECK_FAILED || return 2
+      return 1
+    fi
+    # A working connection must work again before the update counts as done.
+    if [[ "$_connection_before" == "1" ]] && ! frp_client_wait_connection_ready 60; then
+      echo "ERROR: the Agent did not reconnect after the update; restoring the previous version." >&2
       frp_client_upgrade_rollback "$backup" HEALTH_CHECK_FAILED || return 2
       return 1
     fi
@@ -8090,6 +8210,10 @@ frp_client_fetch_and_upgrade() {
     return 1
   fi
 
+  if ! frp_client_check_candidate_execution_floor "$archive" bundle; then
+    frp_emit_failure_class INTEGRITY_FAILED
+    return 1
+  fi
   chmod 0755 "$archive"
   if [[ "$server_local" == "1" ]]; then
     echo "Applying qualified update from DRLink Server..."

@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -497,7 +498,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         from threading import Thread
 
         handler = self.plugin.make_handler(self.cache, "/access-auth")
-        server = self.plugin.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server = self.plugin.AccessServer(("127.0.0.1", 0), handler)
         port = server.server_address[1]
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -570,7 +571,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         self.cache.reload(force=True)
 
         handler = self.plugin.make_handler(self.cache, "/access-auth")
-        server = self.plugin.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server = self.plugin.AccessServer(("127.0.0.1", 0), handler)
         port = server.server_address[1]
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -637,92 +638,79 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         from concurrent.futures import ThreadPoolExecutor
         from contextlib import redirect_stderr
         from http.client import HTTPConnection
+        from unittest import mock
 
         self.assertIsNotNone(self.plugin.AccessServer)
 
-        class FakePlane:
-            def status(self):
-                return {
-                    "db_healthy": True,
-                    "mismatch": False,
-                    "clients": 1,
-                    "services": 1,
-                }
-
-            def close(self):
-                pass
-
         class BlockingCache:
-            def __init__(self, expected):
-                self.expected = expected
-                self.gate = threading.Event()
-                self.full = threading.Event()
-                self.lock = threading.Lock()
-                self.active = 0
-                self.peak = 0
+            """The control DB does not answer until ``gate`` opens."""
+            def __init__(self):
+                self.gate, self.reading = threading.Event(), threading.Semaphore(0)
 
             def open_isolated(self):
-                with self.lock:
-                    self.active += 1
-                    self.peak = max(self.peak, self.active)
-                    if self.active == self.expected:
-                        self.full.set()
-                try:
-                    if not self.gate.wait(5):
-                        return None, "fixture timeout", {}
-                    return FakePlane(), None, {}
-                finally:
-                    with self.lock:
-                        self.active -= 1
+                self.reading.release()
+                self.gate.wait(20)
+                return None, "fixture DB unavailable", {}
 
-        # Saturation semantics (503 fail-closed, slot recovery, FD bound) are
-        # exercised at a small fixed bound. The production default is much larger
-        # (F-008: connection bursts must not be rejected; see
-        # test-access-plugin-burst-capacity.py), and saturating it here would
-        # need ~1000 threads.
-        saturation_bound = 32
-        small_server_cls = type(
-            "SmallAccessServer",
-            (self.plugin.AccessServer,),
-            {"max_concurrent": saturation_bound, "request_queue_size": saturation_bound * 2},
-        )
-        cache = BlockingCache(saturation_bound)
+        # The production default is much larger (F-008: connection bursts must not be rejected; see
+        # test-access-plugin-burst-capacity.py).
+        bound = 32
+        cache = BlockingCache()
+        # One decision at a time: a second one would start beside the hanging one and empty the queue.
+        deciders = mock.patch.object(self.plugin, "ACCESS_DB_MAX_CONCURRENT", 1)
+        deciders.start()
+        self.addCleanup(deciders.stop)
         handler = self.plugin.make_handler(cache, "/access-auth")
-        server = small_server_cls(("127.0.0.1", 0), handler)
+        small = type("SmallAccessServer", (self.plugin.AccessServer,), {"max_waiting": bound})
+        server = small(("127.0.0.1", 0), handler)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
+        def ask(number):
+            body = json.dumps({"op": "NewUserConn", "content": {
+                "proxy_name": "p", "remote_addr": "198.51.100.%d:4000" % number}})
+            conn = HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                conn.request("POST", "/access-auth?op=NewUserConn", body)
+                return json.loads(conn.getresponse().read())
+            finally:
+                conn.close()
+
         def health():
-            conn = HTTPConnection("127.0.0.1", port, timeout=5)
+            conn = HTTPConnection("127.0.0.1", port, timeout=15)
             try:
                 conn.request("GET", "/healthz")
                 resp = conn.getresponse()
-                return resp.status, json.loads(resp.read().decode())
+                return resp.status, json.loads(resp.read())
             finally:
                 conn.close()
 
         fd_path = Path("/proc/self/fd")
         before_fds = len(list(fd_path.iterdir())) if fd_path.is_dir() else None
-        stderr = io.StringIO()
         try:
-            with redirect_stderr(stderr):
-                with ThreadPoolExecutor(max_workers=server.max_concurrent) as pool:
-                    held = [pool.submit(health) for _ in range(server.max_concurrent)]
-                    self.assertTrue(
-                        cache.full.wait(3), "production handler slots did not fill"
-                    )
-                    busy_status, busy = health()
-                    self.assertEqual(busy_status, 503)
-                    self.assertTrue(busy.get("reject"), busy)
-                    self.assertEqual(busy.get("reject_reason"), "server busy")
-                    cache.gate.set()
-                    self.assertEqual(
-                        [f.result()[0] for f in held], [200] * server.max_concurrent
-                    )
-                recovered_status, recovered = health()
-                self.assertEqual(recovered_status, 200)
-                self.assertTrue(recovered.get("ok"), recovered)
+            with redirect_stderr(io.StringIO()), ThreadPoolExecutor(max_workers=bound + 10) as pool:
+                first = pool.submit(ask, 0)
+                self.assertTrue(cache.reading.acquire(timeout=5))
+                held = [pool.submit(ask, number) for number in range(1, bound + 1)]
+                deadline = time.monotonic() + 5
+                while handler._queue.waiting < bound and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertEqual(handler._queue.waiting, bound)
+                started = time.monotonic()
+                self.assertEqual(ask(200), {"reject": True, "reject_reason": "server busy", "unchange": True})
+                self.assertLess(time.monotonic() - started, 2, "a full queue refuses at once")
+                checks = [pool.submit(health) for _ in range(handler.HEALTH_CHECKS)]
+                for _ in checks:
+                    self.assertTrue(cache.reading.acquire(timeout=5))
+                status, busy = health()
+                self.assertEqual((status, busy.get("reject_reason")), (503, "server busy"))
+                cache.gate.set()
+                answers = [f.result() for f in [first, *held]]
+                self.assertEqual({a["reject"] for a in answers}, {True}, "without a policy nobody is allowed")
+                self.assertEqual({a["reject_reason"] for a in answers}, {"authorization unavailable"})
+                self.assertEqual({f.result()[1].get("error") for f in checks}, {"fixture DB unavailable"})
+                self.assertEqual(ask(201)["reject_reason"], "authorization unavailable", "and capacity is back")
         finally:
             cache.gate.set()
             server.shutdown()
@@ -730,9 +718,69 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             thread.join(timeout=3)
 
         after_fds = len(list(fd_path.iterdir())) if fd_path.is_dir() else None
-        self.assertEqual(cache.peak, server.max_concurrent)
         if before_fds is not None and after_fds is not None:
             self.assertLessEqual(after_fds, before_fds + 1, (before_fds, after_fds))
+
+    def test_callback_exact_framing_and_current_policy(self):
+        import threading
+        from http.client import HTTPConnection
+        import drlink_v24 as v24
+        from drlink_control_plane import ControlPlane
+        mode_plane=ControlPlane(str(self.root))
+        try:
+            v24.ensure_policy_mode(mode_plane,"remote","whitelist",oneshot=True)
+        finally:
+            mode_plane.close()
+        self.cache.reload(force=True)
+        cls=type("AccessFixture",(self.plugin.AccessServer,),{"request_timeout":.25})
+        server=cls(("127.0.0.1",0),self.plugin.make_handler(self.cache,"/access-auth"))
+        thread=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01},daemon=True)
+        thread.start()
+        port=server.server_address[1]
+        proxy=self.RP.expected_proxy_name("alpha-host",self.mid,"ssh")
+        def callback(ip, body=None, headers=None):
+            payload=json.dumps({"op":"NewUserConn","content":{"proxy_name":proxy,
+                       "remote_addr":ip+":12345"}}).encode() if body is None else body
+            c=HTTPConnection("127.0.0.1",port,timeout=3)
+            try:
+                c.request("POST","/access-auth?op=NewUserConn",payload,headers or {})
+                reply=c.getresponse()
+                return reply.status,json.loads(reply.read())
+            finally:
+                c.close()
+        try:
+            # Real listener and canonical SQLite authority, not a mock verdict.
+            self.assertEqual(callback("198.51.100.9"),(200,{"reject":False,"unchange":True}))
+            self.assertTrue(callback("203.0.113.9")[1]["reject"])
+            self.assertTrue(callback("198.51.100.9",b"{bad")[1]["reject"])
+            # A complete valid JSON prefix with a longer declared length
+            # must fail closed, never be evaluated as an allowed callback.
+            valid=json.dumps({"op":"NewUserConn","content":{"proxy_name":proxy,
+                        "remote_addr":"198.51.100.9:12345"}}).encode()
+            self.assertTrue(callback("198.51.100.9",valid,
+                                      {"Content-Length":str(len(valid)+1)})[1]["reject"])
+            self.assertTrue(callback("198.51.100.9",valid,
+                                      {"Transfer-Encoding":"chunked","Content-Length":str(len(valid))})[1]["reject"])
+            # New committed policy must be observed on the next request.
+            update=ControlPlane(str(self.root))
+            try:
+                update.set_rule_enabled("remote","allow-office",False,confirm=True)
+            finally:
+                update.close()
+            self.assertTrue(callback("198.51.100.9")[1]["reject"])
+            # Each real authorization, including the changed-policy
+            # denial, retains its existing audit correlation. Malformed
+            # framing never reaches authorization.
+            log_path=self.plugin.ACL.conn_log_path(self.cache.cfg)
+            self.assertTrue(log_path.is_relative_to(self.root))
+            events=[json.loads(line) for line in log_path.read_text().splitlines()]
+            self.assertEqual([e["decision"] for e in events],
+                [self.RP.DECISION_ALLOW,self.RP.DECISION_DENY,self.RP.DECISION_DENY])
+            self.assertEqual([e["proxy_name"] for e in events],[proxy]*3)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
 
     def test_newuserconn_integrity_scan_count(self):
         """Quantify the current full integrity-scan cost per NewUserConn request."""
@@ -763,7 +811,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             "op": "NewUserConn",
             "content": {"proxy_name": proxy, "remote_addr": "198.51.100.9:12345"},
         }).encode()
-        original = control_plane.integrity_check
+        original = control_plane.decision_integrity_check
         calls = []
         self.assertIsNone(
             self.cache._inner.plane,
@@ -779,7 +827,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
 
         try:
             with redirect_stderr(io.StringIO()):
-                with mock.patch.object(control_plane, "integrity_check", side_effect=counted):
+                with mock.patch.object(control_plane, "decision_integrity_check", side_effect=counted):
                     for _ in range(6):
                         conn = HTTPConnection("127.0.0.1", port, timeout=5)
                         try:
@@ -830,8 +878,8 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             "request authorization must not recreate a long-lived cached SQLite connection",
         )
 
-    def test_newuserconn_isolated_plane_readers_are_bounded_and_parallel(self):
-        """Request-private read-only policy connections must not serialize NewUserConn."""
+    def test_newuserconn_isolated_plane_readers_are_bounded_and_shared(self):
+        """NewUserConn callbacks that arrive together must not be decided one by one."""
         import io
         import os
         import threading
@@ -853,10 +901,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
 
         handler = self.plugin.make_handler(self.cache, "/access-auth")
 
-        class SixteenSlotAccessServer(self.plugin.AccessServer):
-            max_concurrent = 16
-
-        server = SixteenSlotAccessServer(("127.0.0.1", 0), handler)
+        server = self.plugin.AccessServer(("127.0.0.1", 0), handler)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -921,17 +966,22 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                 with mock.patch.object(self.plugin.RP, "authorize_remote", side_effect=observed):
                     with ThreadPoolExecutor(max_workers=16) as pool:
                         results = list(pool.map(one, range(16)))
-            request_elapsed = time.monotonic() - started
+                    request_elapsed = time.monotonic() - started
+                    parallel_peak = peak
+                    started = time.monotonic()
+                    results += [one(index) for index in range(16)]
+                    serial_elapsed = time.monotonic() - started
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
         after_fds = db_fds()
 
-        self.assertEqual(peak, self.plugin.ACCESS_DB_MAX_CONCURRENT, peak)
-        # This measures implementation parallelism, not a product latency SLO.
+        self.assertLessEqual(parallel_peak, self.plugin.ACCESS_DB_MAX_CONCURRENT)
+        # Requests that wait together are decided together: the same requests, one after the other on the
+        # same machine, are what the parallel ones must beat.
         self.assertGreaterEqual(request_elapsed, 0.09, request_elapsed)
-        self.assertLess(request_elapsed, 0.80, request_elapsed)
+        self.assertLess(request_elapsed, serial_elapsed, (request_elapsed, serial_elapsed))
         if before_fds is not None and after_fds is not None:
             self.assertLessEqual(after_fds, before_fds + 1, (before_fds, after_fds))
         for status, body in results:

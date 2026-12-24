@@ -72,5 +72,19 @@ try {
     try { Update-FrpV24RuntimeStatus | Out-Null } catch { $rejected = $_.Exception.Message -eq 'tampered signed response' }
     Assert-FrpTrue $rejected 'integrity failure propagates'
     Assert-FrpEqual 'DEGRADED' $script:Saved.ssh.status 'failed integrity never leaves stale healthy'
+    $endpointItem = @{endpoint_host='remote.example.test';remote_port=6000;local_port=22;preset='ssh';service_object='ssh'}
+    Assert-FrpEqual 'ssh -p 6000 <username>@remote.example.test' (Format-FrpV24ConnectionEndpoint -Item $endpointItem) 'copy-ready legacy SSH'
+    $endpointItem.service_object='custom'
+    $catalog = [pscustomobject]@{serviceObjects=@([pscustomobject]@{name='custom';type='tcp';application='https';port=8443})}
+    Assert-FrpEqual 'https://remote.example.test:6000' (Format-FrpV24ConnectionEndpoint -Item $endpointItem -Catalog $catalog) 'application metadata takes precedence'
+    $catalog.serviceObjects[0].application='tcp'
+    Assert-FrpEqual 'remote.example.test:6000' (Format-FrpV24ConnectionEndpoint -Item $endpointItem -Catalog $catalog) 'explicit generic TCP remains raw endpoint'
+    $catalog.serviceObjects[0].application='http'
+    $endpointItem.endpoint_host='2001:db8::1'
+    Assert-FrpEqual 'http://[2001:db8::1]:6000' (Format-FrpV24ConnectionEndpoint -Item $endpointItem -Catalog $catalog) 'IPv6 URL authority'
+    $endpointItem.endpoint_host='example.test;whoami'
+    Assert-FrpEqual '-' (Format-FrpV24ConnectionEndpoint -Item $endpointItem -Catalog $catalog) 'unsafe host never copied'
+    $endpointItem.pending_allocation=$true
+    Assert-FrpEqual 'Pending allocation' (Format-FrpV24ConnectionEndpoint -Item $endpointItem -Catalog $catalog) 'pending allocation is not an endpoint'
     Write-FrpTestPass 'test-v24-runtime-verification'
 } finally { Remove-FrpWindowsTestRoot }

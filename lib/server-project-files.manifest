@@ -18,23 +18,30 @@
 #   3. registry.lock
 
 project usr/local/lib/drlink/frp-port-allocator.py 0700 server/frp-port-allocator.py python
-project usr/local/lib/drlink/frp-access-plugin.py 0700 server/frp-access-plugin.py python
+project usr/local/lib/drlink/frp-access-plugin.py 0755 server/frp-access-plugin.py python
 # Readable by unprivileged User=drlink-egress (executed via /usr/bin/python3).
 project usr/local/lib/drlink/frp-egress-gateway.py 0644 server/frp-egress-gateway.py python
 project usr/local/lib/drlink/drlink-tcp-egress.py 0644 server/drlink-tcp-egress.py python
 project usr/local/lib/drlink/frp_access_control.py 0644 lib/frp_access_control.py python
 project usr/local/lib/drlink/frp_egress_control.py 0644 lib/frp_egress_control.py python
 project usr/local/lib/drlink/frp_egress_runtime.py 0644 lib/frp_egress_runtime.py python
+project usr/local/lib/drlink/drlink_egress_handoff.py 0644 lib/drlink_egress_handoff.py python
+project usr/local/lib/drlink/drlink_egress_broker.py 0644 lib/drlink_egress_broker.py python
+project usr/local/lib/drlink/drlink_egress_worker.py 0644 lib/drlink_egress_worker.py python
 project usr/local/lib/drlink/native/aarch64-unknown-linux-gnu/libdrlink_egress.so 0644 lib/native/aarch64-unknown-linux-gnu/libdrlink_egress.so none
 project usr/local/lib/drlink/native/aarch64-unknown-linux-gnu/libdrlink_mcp_runtime.so 0644 lib/native/aarch64-unknown-linux-gnu/libdrlink_mcp_runtime.so none
 project usr/local/lib/drlink/native/aarch64-unknown-linux-gnu/drlink-mcp-server 0755 lib/native/aarch64-unknown-linux-gnu/drlink-mcp-server none
 project usr/local/lib/drlink/native/aarch64-unknown-linux-gnu/mcp-server-build.json 0644 lib/native/aarch64-unknown-linux-gnu/mcp-server-build.json none
 project usr/local/lib/drlink/native/aarch64-unknown-linux-gnu/runtime-build.json 0644 lib/native/aarch64-unknown-linux-gnu/runtime-build.json none
+project usr/local/lib/drlink/native/aarch64-unknown-linux-gnu/drlink-relay 0755 lib/native/aarch64-unknown-linux-gnu/drlink-relay none
+project usr/local/lib/drlink/native/aarch64-unknown-linux-gnu/drlink-egress-worker 0755 lib/native/aarch64-unknown-linux-gnu/drlink-egress-worker none
 project usr/local/lib/drlink/native/x86_64-unknown-linux-gnu/libdrlink_egress.so 0644 lib/native/x86_64-unknown-linux-gnu/libdrlink_egress.so none
 project usr/local/lib/drlink/native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so 0644 lib/native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so none
 project usr/local/lib/drlink/native/x86_64-unknown-linux-gnu/drlink-mcp-server 0755 lib/native/x86_64-unknown-linux-gnu/drlink-mcp-server none
 project usr/local/lib/drlink/native/x86_64-unknown-linux-gnu/mcp-server-build.json 0644 lib/native/x86_64-unknown-linux-gnu/mcp-server-build.json none
 project usr/local/lib/drlink/native/x86_64-unknown-linux-gnu/runtime-build.json 0644 lib/native/x86_64-unknown-linux-gnu/runtime-build.json none
+project usr/local/lib/drlink/native/x86_64-unknown-linux-gnu/drlink-relay 0755 lib/native/x86_64-unknown-linux-gnu/drlink-relay none
+project usr/local/lib/drlink/native/x86_64-unknown-linux-gnu/drlink-egress-worker 0755 lib/native/x86_64-unknown-linux-gnu/drlink-egress-worker none
 project usr/local/lib/drlink/frp_state_paths.py 0644 lib/frp_state_paths.py python
 project usr/local/lib/drlink/frp_service_profiles.py 0644 lib/frp_service_profiles.py python
 project usr/local/lib/drlink/frp_mgmt_auth.py 0644 lib/frp_mgmt_auth.py python
@@ -82,6 +89,18 @@ project usr/local/lib/drlink/drlink_mcp_server_executor.py 0644 lib/drlink_mcp_s
 project usr/local/lib/drlink/drlink_mcp_full_control.py 0644 lib/drlink_mcp_full_control.py python
 project usr/local/lib/drlink/operator-native-mcp-full-control.py 0700 tools/operator-native-mcp-full-control.py python
 project usr/local/lib/drlink/drlink_mcp_tls.py 0644 lib/drlink_mcp_tls.py python
+project usr/local/lib/drlink/frp_service_accounts.py 0644 lib/frp_service_accounts.py python
+project usr/local/lib/drlink/drlink_web_publication.py 0644 lib/drlink_web_publication.py python
+project usr/local/lib/drlink/drlink_web_authority.py 0644 lib/drlink_web_authority.py python
+project usr/local/lib/drlink/drlink_web_manager.py 0644 lib/drlink_web_manager.py python
+project usr/local/lib/drlink/drlink_web_agent.py 0644 lib/drlink_web_agent.py python
+project usr/local/lib/drlink/drlink_web_files.py 0644 lib/drlink_web_files.py python
+project usr/local/lib/drlink/drlink_dns.py 0644 lib/drlink_dns.py python
+project usr/local/lib/drlink/drlink_dns01.py 0644 lib/drlink_dns01.py python
+project usr/local/lib/drlink/drlink_web_check.py 0644 lib/drlink_web_check.py python
+project usr/local/lib/drlink/drlink_web_names.py 0644 lib/drlink_web_names.py python
+project usr/local/lib/drlink/drlink-relay-launch 0755 server/drlink-relay-launch none
+project usr/local/lib/drlink/drlink-frontend.cil 0644 server/drlink-frontend.cil none
 project usr/local/lib/drlink/drlink_mcp_tls_renew.py 0755 lib/drlink_mcp_tls_renew.py python
 project usr/local/lib/drlink/frp_infrastructure_ports.py 0644 lib/frp_infrastructure_ports.py python
 project usr/local/lib/drlink/frp_ctl_repl.py 0644 lib/frp_ctl_repl.py python
@@ -96,6 +115,7 @@ optional usr/local/lib/drlink/data/egress-recipes/https-api.json 0644 lib/data/e
 optional usr/local/lib/drlink/data/egress-recipes/http-update.json 0644 lib/data/egress-recipes/http-update.json none
 optional usr/local/lib/drlink/data/egress-recipes/tcp-fixed.json 0644 lib/data/egress-recipes/tcp-fixed.json none
 project usr/local/lib/drlink/frp_install_txn.py 0644 lib/frp_install_txn.py python
+project usr/local/lib/drlink/frp_software_rollback.py 0644 lib/frp_software_rollback.py python
 project usr/local/lib/drlink/frp-server-upgrade.sh 0644 lib/frp-server-upgrade.sh bash
 project usr/local/lib/drlink/frp_client_registry.py 0644 lib/frp_client_registry.py python
 project usr/local/lib/drlink/frp_enrollment_lifecycle.py 0644 lib/frp_enrollment_lifecycle.py python
@@ -111,6 +131,13 @@ project usr/local/lib/drlink/release-manifest.json 0644 release-manifest.json no
 optional usr/local/lib/drlink/SHA256SUMS 0644 SHA256SUMS none
 unit etc/systemd/system/drlink-server.service 0644 server/drlink-server.service none
 unit etc/systemd/system/drlink-allocator.service 0644 server/drlink-allocator.service none
+unit etc/systemd/system/drlink-relay.socket 0644 server/drlink-relay.socket none
+unit etc/systemd/system/drlink-relay.service 0644 server/drlink-relay.service none
+unit etc/systemd/system/drlink-web-authority.socket 0644 server/drlink-web-authority.socket none
+unit etc/systemd/system/drlink-web-authority.service 0644 server/drlink-web-authority.service none
+unit etc/systemd/system/drlink-web-manager.socket 0644 server/drlink-web-manager.socket none
+unit etc/systemd/system/drlink-web-manager.service 0644 server/drlink-web-manager.service none
+unit etc/systemd/system/drlink-web-lane@.service 0644 server/drlink-web-lane@.service none
 unit etc/systemd/system/drlink-access.service 0644 server/drlink-access.service none
 unit etc/systemd/system/drlink-egress.service 0644 server/drlink-egress.service none
 unit etc/systemd/system/drlink-tcp-egress.service 0644 server/drlink-tcp-egress.service none
@@ -143,6 +170,8 @@ project usr/local/lib/drlink/frp-update 0755 tools/frp-update bash
 project usr/local/lib/drlink/frp-upstream 0755 tools/frp-upstream bash
 project usr/local/lib/drlink/frpctl 0755 tools/frpctl bash
 project usr/local/bin/drlink 0755 tools/drlink bash
+# sudo on Enterprise Linux does not look in /usr/local/bin.
+project usr/bin/drlink 0755 tools/drlink bash
 generated etc/drlink/config.json - - none
 generated etc/frp/frps.toml - - none
 generated etc/drlink/frontend.conf - - none

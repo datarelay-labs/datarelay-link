@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import platform
 import time
@@ -130,25 +131,41 @@ def reconcile_once(root: Optional[str] = None) -> dict:
         # A crashed Apply has released its process lock, but its transaction
         # may still own an unresolved Server generation. Do not let the worker
         # restart or reproject it before explicit authenticated recovery.
-        pending = lock.with_name("apply-pending.json")
-        if os.path.lexists(pending):
-            return {"status": "DEFERRED", "updated": 0, "reason": "pending Apply recovery"}
+        for name, reason in (("apply-pending.json", "pending Apply recovery"),
+                             ("enroll-pending.json", "pending enrollment recovery")):
+            if os.path.lexists(lock.with_name(name)):
+                return {"status": "DEFERRED", "updated": 0, "reason": reason}
         return _reconcile_once(root)
+
+
+def follow_web_connection(heartbeat, root: Optional[str] = None) -> None:
+    """Names published by hostname have their own connection; its trouble is only its own."""
+    if "web_connection" not in (heartbeat or {}) or (root and str(root) != "/"):
+        return
+    try:
+        import drlink_web_agent
+        drlink_web_agent.follow(heartbeat["web_connection"])
+    except Exception as exc:
+        logging.getLogger(__name__).warning("web connection is not up to date: %s", exc)
 
 
 # Set when a heartbeat could not reach the Server. The Server only requests
 # reconciliation after >AGENT_HEARTBEAT_SECONDS of silence, so a shorter outage
 # in which the Server catalog changed would otherwise never reach this Agent.
 _reconnect_sync_pending = False
+# Whether the Server knows names of this Agent that are published by hostname.
+_web_names = False
 
 
 def _reconcile_once(root: Optional[str] = None) -> dict:
-    global _reconnect_sync_pending
+    global _reconnect_sync_pending, _web_names
     try:
         heartbeat = heartbeat_once(root)
     except Exception:
         _reconnect_sync_pending = True
         raise
+    _web_names = bool((heartbeat or {}).get("web_names"))
+    follow_web_connection(heartbeat, root)
     reconnect_sync = _reconnect_sync_pending
     server_requests_reconciliation = bool((heartbeat or {}).get("reconcile_required", False))
     from drlink_control_plane import ControlPlane
@@ -198,22 +215,32 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
         plane.close()
 
 def worker(root: Optional[str] = None) -> int:
+    from drlink_mgmt_sync import agent_management_transport
+    with agent_management_transport():
+        return _worker_loop(root)
+
+
+def _worker_loop(root: Optional[str] = None) -> int:
     idle = max(5, int(os.environ.get("DRLINK_LIFECYCLE_IDLE_SECONDS") or DEFAULT_IDLE_SECONDS))
     retry = max(1, int(os.environ.get("DRLINK_LIFECYCLE_RETRY_SECONDS") or DEFAULT_RETRY_SECONDS))
+    from drlink_mcp_runtime import publish_runtime_metrics
     backoff = retry
     while True:
         try:
             result = reconcile_once(root)
+            publish_runtime_metrics()
             status = str(result.get("status") or "").upper()
             if status in ("OFFLINE", "DEGRADED", "DEFERRED"):
                 time.sleep(backoff)
                 backoff = min(MAX_RETRY_SECONDS, max(retry, backoff * 2))
             else:
                 backoff = retry
-                time.sleep(idle)
+                # A name published on the Server should not wait for a slow round.
+                time.sleep(min(idle, 10) if _web_names else idle)
         except KeyboardInterrupt:
             return 0
         except Exception:
+            publish_runtime_metrics()
             time.sleep(backoff)
             backoff = min(MAX_RETRY_SECONDS, max(retry, backoff * 2))
 

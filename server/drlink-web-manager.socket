@@ -1,0 +1,9 @@
+[Unit]
+Description=Data Relay Link web manager socket
+
+[Socket]
+ListenStream=/run/drlink-web-manager.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

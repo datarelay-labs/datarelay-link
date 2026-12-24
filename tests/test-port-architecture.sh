@@ -261,7 +261,7 @@ assert 'proxyBindAddr = "0.0.0.0"' in toml
 assert 'transport.tls.force = false' in toml
 assert '[[httpPlugins]]' in toml
 assert 'name = "frp-access"' in toml
-assert 'NewUserConn' in toml
+assert 'ops = ["NewUserConn"]' in toml
 conf = Path(sys.argv[3]).read_text()
 assert 'location = "/~!frp"' in conf
 assert 'proxy_pass http://127.0.0.1:7000' in conf

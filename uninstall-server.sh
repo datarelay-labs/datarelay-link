@@ -469,9 +469,21 @@ frp_u_rm_legacy_frps_unit_if_owned() {
   fi
 }
 
+frp_u_web_units() {
+  # The manager first: it would start the others again. Sockets before the
+  # services they start.
+  printf '%s\n' drlink-web-manager.socket drlink-web-manager.service drlink-relay.socket drlink-relay.service \
+    drlink-web-authority.socket drlink-web-authority.service
+  local record
+  for record in "$(frp_u_path /var/lib/drlink/web/lanes)"/*/; do
+    [[ -d "$record" ]] || continue
+    printf 'drlink-web-lane@%s.service\n' "$(basename "$record")"
+  done
+}
+
 frp_u_stop_product_units() {
   local unit
-  for unit in drlink-mcp-tls-renew.timer drlink-mcp-tls-renew drlink-mcp-bridge drlink-frontend drlink-tcp-egress drlink-egress drlink-access drlink-allocator drlink-server frps frp-port-allocator frp-access-plugin frp-egress-gateway frp-frontend; do
+  for unit in $(frp_u_web_units) drlink-mcp-tls-renew.timer drlink-mcp-tls-renew drlink-mcp-bridge drlink-frontend drlink-tcp-egress drlink-egress drlink-access drlink-allocator drlink-server frps frp-port-allocator frp-access-plugin frp-egress-gateway frp-frontend; do
     if ! frp_u_should_manage_unit "$unit"; then
       continue
     fi
@@ -496,7 +508,7 @@ frp_u_stop_product_units() {
 
 frp_u_disable_product_units() {
   local unit enabled
-  for unit in drlink-mcp-tls-renew.timer drlink-mcp-tls-renew drlink-mcp-bridge drlink-frontend drlink-tcp-egress drlink-egress drlink-access drlink-allocator drlink-server frps frp-port-allocator frp-access-plugin frp-egress-gateway frp-frontend; do
+  for unit in $(frp_u_web_units) drlink-mcp-tls-renew.timer drlink-mcp-tls-renew drlink-mcp-bridge drlink-frontend drlink-tcp-egress drlink-egress drlink-access drlink-allocator drlink-server frps frp-port-allocator frp-access-plugin frp-egress-gateway frp-frontend; do
     if ! frp_u_should_manage_unit "$unit"; then
       continue
     fi
@@ -564,6 +576,10 @@ else
   # Fallback when the helper is already gone (partial uninstall / exotic layout).
   frp_u_rm_file "$(frp_u_path /etc/systemd/system/drlink-server.service)"
   frp_u_rm_file "$(frp_u_path /etc/systemd/system/drlink-allocator.service)"
+  for f in drlink-relay.socket drlink-relay.service drlink-web-authority.socket drlink-web-authority.service \
+    drlink-web-manager.socket drlink-web-manager.service drlink-web-lane@.service; do
+    frp_u_rm_file "$(frp_u_path "/etc/systemd/system/${f}")"
+  done
   frp_u_rm_file "$(frp_u_path /etc/systemd/system/drlink-access.service)"
   frp_u_rm_file "$(frp_u_path /etc/systemd/system/drlink-egress.service)"
   frp_u_rm_file "$(frp_u_path /etc/systemd/system/drlink-tcp-egress.service)"
@@ -591,7 +607,7 @@ else
   if [[ -d "$libdir" && ! -L "$libdir" ]]; then
     for f in frp-port-allocator.py frp-access-plugin.py frp-egress-gateway.py drlink-tcp-egress.py frp_access_control.py frp_egress_control.py frp_egress_runtime.py frp_pki.py frp_frontend.py frp_client_registry.py \
       frp_enrollment_lifecycle.py frp_audit.py frp_zero_touch.py drlink_qualified_artifacts.py \
-      frp_install_txn.py frp_health_check.py frp_service_profiles.py \
+      frp_install_txn.py frp_software_rollback.py frp_health_check.py frp_service_profiles.py \
       frp-server-upgrade.sh frp_project_files.py frp_control_locks.py frp_server_config.py \
       server-project-files.manifest release-manifest.json SHA256SUMS; do
       frp_u_rm_file "${libdir}/${f}"
@@ -704,6 +720,17 @@ try_rm_rf "$(frp_u_path /etc/drlink/pki)"
 try_rm_file "$(frp_u_path /etc/drlink/config.json)"
 try_rm_file "$(frp_u_path /etc/drlink/version)"
 try_rm_rf "$(frp_u_path /var/log/drlink)"
+try_rm_rf "$(frp_u_path /var/log/drlink-web)"
+for runtime_path in drlink drlink-relay drlink-web-authority drlink-frontend drlink-frps drlink-mcp-control; do
+  try_rm_rf "$(frp_u_path "/run/${runtime_path}")"
+done
+try_rm_file "$(frp_u_path /run/drlink-web-manager.sock)"
+rmdir "$(frp_u_path /usr/local/share/drlink)" 2>/dev/null || true
+# The approval to run commands on this Server must not come back with a later installation.
+try_rm_rf "$(frp_u_path /etc/systemd/system/drlink-mcp-bridge.service.d)"
+if [[ "$(frp_u_path /)" == / ]] && command -v semodule >/dev/null 2>&1 && semodule -l 2>/dev/null | grep -q '^drlink-frontend\b'; then
+  semodule -r drlink-frontend || echo "WARNING: remove the SELinux policy module with: semodule -r drlink-frontend" >&2
+fi
 try_rm_rf "$var_lib"
 try_rm_rf "$libdir"
 try_rm_rf "$(frp_u_path /etc/drlink)"
@@ -715,7 +742,8 @@ try_rm_rf "$(frp_u_path /var/log/drlink)"
 # only remove low-UID system accounts that this product created.
 try_rm_rf "$(frp_u_path /var/lib/drlink-mcp)"
 if [[ -z "${FRP_UNINSTALL_TEST_ROOT:-}" ]] && command -v userdel >/dev/null 2>&1; then
-  for acct in drlink-mcp drlink-egress; do
+  for acct in drlink-mcp drlink-egress drlink-access drlink-frps drlink-mcp-net drlink-frontend drlink-relay \
+    drlink-web-authority drlink-web-lane drlink-run drlink-state; do
     if getent passwd "$acct" >/dev/null 2>&1; then
       acct_uid="$(id -u "$acct" 2>/dev/null || echo 65534)"
       if [[ "$acct_uid" =~ ^[0-9]+$ ]] && (( acct_uid < 1000 )); then

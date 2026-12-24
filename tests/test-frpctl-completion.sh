@@ -360,7 +360,8 @@ if pid == 0:
 
 buf = bytearray()
 
-def read_more(seconds):
+def read_raw(seconds):
+    """False when the other side has closed."""
     end = time.time() + seconds
     while time.time() < end:
         remain = max(0.0, end - time.time())
@@ -371,13 +372,27 @@ def read_more(seconds):
             chunk = os.read(fd, 4096)
         except OSError as exc:
             if exc.errno == errno.EIO:
-                break
+                return False
             raise
         if not chunk:
-            break
+            return False
         buf.extend(chunk)
+    return True
 
-def wait_prompt(timeout=8):
+
+def read_more(seconds, patience=10):
+    """Everything the last input causes: wait for the first output however busy
+    the machine is, then until nothing more comes."""
+    start, end = len(buf), time.time() + patience
+    while read_raw(seconds) and len(buf) == start and time.time() < end:
+        pass
+    size = -1
+    while size != len(buf):
+        size = len(buf)
+        if not read_raw(0.3):
+            break
+
+def wait_prompt(timeout=60):
     end = time.time() + timeout
     while time.time() < end:
         read_more(0.25)
@@ -506,7 +521,8 @@ if pid == 0:
 buf = bytearray()
 
 
-def read_more(seconds):
+def read_raw(seconds):
+    """False when the other side has closed."""
     end = time.time() + seconds
     while time.time() < end:
         remain = max(0.0, end - time.time())
@@ -517,14 +533,28 @@ def read_more(seconds):
             chunk = os.read(fd, 4096)
         except OSError as exc:
             if exc.errno == errno.EIO:
-                break
+                return False
             raise
         if not chunk:
-            break
+            return False
         buf.extend(chunk)
+    return True
 
 
-def wait_prompt(timeout=8):
+def read_more(seconds, patience=10):
+    """Everything the last input causes: wait for the first output however busy
+    the machine is, then until nothing more comes."""
+    start, end = len(buf), time.time() + patience
+    while read_raw(seconds) and len(buf) == start and time.time() < end:
+        pass
+    size = -1
+    while size != len(buf):
+        size = len(buf)
+        if not read_raw(0.3):
+            break
+
+
+def wait_prompt(timeout=60):
     end = time.time() + timeout
     while time.time() < end:
         read_more(0.25)

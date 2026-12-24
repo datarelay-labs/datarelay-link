@@ -17,6 +17,7 @@ import fcntl
 import importlib.util
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -29,6 +30,7 @@ from typing import Any, Optional
 
 ACCESS_SCHEMA_VERSION = 1
 DEFAULT_ACCESS_PATH = "/var/lib/drlink/access-control.json"
+_LOG = logging.getLogger(__name__)
 DEFAULT_CONN_LOG_PATH = "/var/log/drlink/access/connections.jsonl"
 LEGACY_CONN_LOG_PATH = "/var/log/drlink/access-conn.jsonl"
 DEFAULT_PLUGIN_ADDR = "127.0.0.1:6101"
@@ -1065,7 +1067,9 @@ def parse_remote_addr(remote_addr: str) -> str:
         # bare IPv6 without brackets, or host without port
         host = text
     try:
-        return ipaddress.ip_address(host).compressed
+        address = ipaddress.ip_address(host)
+        # An IPv4 visitor may arrive written as IPv6 (::ffff:192.0.2.1).
+        return (getattr(address, "ipv4_mapped", None) or address).compressed
     except ValueError as exc:
         raise AccessError("invalid remote address: %s" % remote_addr) from exc
 
@@ -1291,12 +1295,20 @@ def authorize(
         return result
 
 
+_conn_log_pruned = None
+
+
 def _rotate_conn_log(path: Path) -> None:
     try:
         if not path.exists():
             return
         if path.stat().st_size < CONN_LOG_MAX_BYTES:
-            # age-based prune of rotated files
+            # age-based prune of rotated files, at most once a minute
+            global _conn_log_pruned
+            now = time.monotonic()
+            if _conn_log_pruned is not None and now - _conn_log_pruned < 60:
+                return
+            _conn_log_pruned = now
             cutoff = time.time() - CONN_LOG_MAX_AGE_DAYS * 86400
             for sibling in path.parent.glob(path.name + ".*"):
                 try:
@@ -1322,59 +1334,45 @@ def _rotate_conn_log(path: Path) -> None:
 
 
 def emit_conn_log(event: dict, path: Optional[Path] = None, cfg: Optional[dict] = None) -> None:
-    """Best-effort bounded connection authorization log. Never raises to callers.
+    """Best-effort bounded connection authorization log. Never raises to callers."""
+    emit_conn_logs([event], path, cfg)
 
-    Flock the log inode (not a sidecar ``*.lock``) so traverse-only log
-    directories remain compatible if the access plugin ever drops privileges.
-    """
-    try:
-        path = path or conn_log_path(cfg)
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
-        try:
-            _rotate_conn_log(path)
-        except OSError:
-            pass
-        record = {
-            "timestamp": event.get("timestamp") or utc_now_iso(),
-            "client_id": event.get("client_id"),
-            "client_label": event.get("client_label"),
-            "service_id": event.get("service_id"),
-            "public_port": event.get("public_port"),
-            "source_ip": event.get("source_ip"),
-            "access_mode": event.get("access_mode"),
-            "access_list_id": event.get("access_list_id"),
-            "access_list_name": event.get("access_list_name"),
-            "matched_entry_id": event.get("matched_entry_id"),
-            "matched_entry_name": event.get("matched_entry_name"),
-            "decision": event.get("decision"),
-            "reason": event.get("reason"),
-            "proxy_name": event.get("proxy_name"),
-        }
-        line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
-        flags = os.O_WRONLY | os.O_APPEND
-        if not path.exists():
-            flags |= os.O_CREAT
-        fd = os.open(str(path), flags, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            if flags & os.O_CREAT:
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
-                    pass
-                # Do NOT chmod shared /var/log/drlink parent — clears egress ACL.
-            os.write(fd, line.encode("utf-8"))
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(fd)
-    except Exception:
+
+CONN_LOG_FIELDS = (
+    "client_id", "client_label", "service_id", "public_port", "source_ip", "access_mode", "access_list_id",
+    "access_list_name", "matched_entry_id", "matched_entry_name", "decision", "reason", "proxy_name",
+)
+
+
+def emit_conn_logs(events: list, path: Optional[Path] = None, cfg: Optional[dict] = None) -> None:
+    """One line for each event, written together. Never raises to callers."""
+    if not events:
         return
+    try:
+        _append_conn_log(events, path or conn_log_path(cfg))
+    except Exception as exc:
+        _LOG.warning("%d access connections not logged (%s)", len(events), type(exc).__name__)
+
+
+def _append_conn_log(events: list, path: Path) -> None:
+    """Flock the log inode (not a sidecar ``*.lock``) so traverse-only log directories stay usable.
+
+    Do NOT chmod the shared /var/log/drlink parent: that clears the egress ACL.
+    """
+    if not path.parent.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    _rotate_conn_log(path)
+    lines = "".join(
+        json.dumps(dict({field: event.get(field) for field in CONN_LOG_FIELDS},
+                        timestamp=event.get("timestamp") or utc_now_iso()),
+                   sort_keys=True, separators=(",", ":")) + "\n"
+        for event in events)
+    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, lines.encode("utf-8"))
+    finally:
+        os.close(fd)  # releases the lock
 
 
 def read_conn_log(

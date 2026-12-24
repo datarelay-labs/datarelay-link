@@ -6,6 +6,12 @@ This client reuses the existing Data Relay Link allocator protocol (bootstrap re
 
 FRP pin: **0.71.0** Windows amd64 (`frp_0.71.0_windows_amd64.zip`).
 
+## Planned Native Runtime lifecycle improvement (NRA)
+
+The [integrated architecture roadmap](DATA_RELAY_ROADMAP.md) plans cross-platform executor and supervisor lifecycle improvements, preserving the Windows Agent's existing identity, permissions, install/recovery and Job Object semantics. A full native executor port is conditional on design evidence and separate scope approval; current PowerShell behavior remains supported. Final native Windows qualification is part of the integrated NRA-6 campaign.
+
+The expanded roadmap adds NRA-2B Agent transport and applicable NRA-4A bounded helper integration with Windows-compatible trust/proxy/account and Job Object contracts. Full Windows native executor (NRA-4B) remains conditional on actual evidence and separate scope, not a completed port. Preserve PowerShell installation/recovery; no claim of installed Windows qualification.
+
 ## Install layout
 
 ```text
@@ -67,9 +73,18 @@ Pinned allocator CA verification and hostname/IP SAN checks both apply on the .N
 - A Remote Service becomes `HEALTHY` only after the owned current `frpc.exe` process logs a successful proxy start in its current Server connection and the Server acknowledges the same endpoint through the signed status API. Old log entries, a replaced process/configuration, failed integrity verification, or a mismatched endpoint cannot establish health. Stable lifecycle heartbeats report status without restarting active Remote Services.
 - Server-managed Remote Service requests (`set managed-host <HOST> remote-service ...`) arrive in the signed lifecycle response and are applied by the lifecycle worker under the same client lock as local edits, through the ordinary `set`/`unset remote-service` operations. A request whose expected definition no longer matches the local one is rejected as `CONFLICT`, a request that was started but not recorded is reported `INTERRUPTED` and never retried, and the public endpoint, service ID, access policy and local settings are preserved. Results (`APPLIED` or `FAILED`) are reported on the next signed lifecycle exchange without raw error text.
 
-### Planned customer proxy support (IE/AP)
+### Customer proxy
 
-Use the Server-generated short command; if a proxy was selected, the native curl.exe downloader receives its proxy option from the first request. Credentials are entered safely on the local Host. The Agent retains the setting only for its DRLink installer/update, management and FRP control; no machine-wide proxy change. Required downloads use existing Server Egress with a scoped grant; existing Server-local artifacts and verification unchanged. See [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) and [CLI Reference](CLI_REFERENCE.md). Pending native Windows qualification.
+`drlink set proxy <http://host:port>`, `drlink show proxy` and `drlink unset proxy` are the same as on
+the Linux and macOS Agent (see [CLI Reference](CLI_REFERENCE.md)). The Agent uses the proxy for the
+management connection, updates and both `frpc` connections. The setting is `state\agent-proxy.json`,
+readable by SYSTEM and administrators only; no Windows, user or service proxy setting is read or
+changed. A setting that cannot be read stops the Agent's requests instead of making them direct. A
+change is checked against the proxy first and is undone when the Remote Services do not come back.
+
+During installation the proxy comes with the Server-issued command. When it asks for a user name and
+password, add `-U <user name>` after the proxy address; `curl.exe` asks for the password, and the
+installation asks once more.
 
 ## Windows native AI executor (candidate)
 
@@ -127,7 +142,7 @@ tools\drlink.cmd show status
 tools\drlink.cmd show agent
 tools\drlink.cmd show remote-services
 tools\drlink.cmd show remote-service <NAME>
-tools\drlink.cmd set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled
+tools\drlink.cmd set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <auto|NAME|FQDN|none> enabled|disabled
 tools\drlink.cmd unset remote-service <NAME>
 tools\drlink.cmd system info
 tools\drlink.cmd system pause
@@ -180,3 +195,19 @@ under `ProgramData` persists across reboot.
 - No secrets in `client-state.json` or status/info output
 - CA pin required for first enrollment
 - Identity private key: DPAPI on Windows; plain restricted file only under Linux test root (`FRP_WINDOWS_ROOT`) with a warning
+
+## UEI execution support boundary (target)
+
+Existing SYSTEM lifecycle identity is not an AI execution grant. Use an explicitly approved existing Windows account and actual token/SID/profile/OS rights, not password vault, inherited SYSTEM or user-name substitution. Reuse native Windows executor and Job Object, qualify token identity, profile, file ownership, descendant termination and restart on native Windows. No auto-grant on install/upgrade/rollback; until compatible and configured, deny AI execution while retaining connectivity.
+
+## Web services by hostname
+
+A new Remote Service whose Service Object has `application http` or `https` is published by hostname, as on Linux and
+macOS; `publication port` asks for a Port. The names, the states and the certificates are described in
+[CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md).
+
+These names have a connection of their own: `frpc.exe` with the configuration in `<product root>\web`, run by the
+Scheduled Task `DataRelayLinkWeb` as LOCAL SERVICE without raised privileges. It starts at boot, and the lifecycle worker
+starts it again when it stops. Its private key is made on this host and never leaves it. The certificate is renewed by
+replacing one file, without a restart. `system pause`, `system resume` and `system uninstall` stop, start and remove it with
+the Agent. An engine update stops it for the replacement of `frpc.exe` only.

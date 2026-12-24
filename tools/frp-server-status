@@ -408,6 +408,9 @@ allocator_public=""
 public_host=""
 public_ip=""
 public_hostname=""
+publication_domain=""
+web_publishing="disabled"
+web_names="-"
 allocator_url=""
 ca_fingerprint=""
 deployment_mode=""
@@ -465,6 +468,18 @@ if host:
 alias = cfg.get('public_hostname')
 if alias is not None and str(alias).strip():
     print('public_hostname=' + shlex.quote(str(alias).strip()))
+domain = cfg.get('publication_domain')
+if isinstance(domain, str) and domain.strip():
+    print('publication_domain=' + shlex.quote(domain.strip()))
+if cfg.get('web_publishing') is True:
+    print('web_publishing=enabled')
+    try:
+        names = json.loads((Path(sys.argv[1]).parents[2] / 'var/lib/drlink/web/external.json').read_text(encoding='utf-8'))
+        good = sum(1 for r in names.values() if r.get('state') == 'VERIFIED')
+        print('web_names=' + shlex.quote('%d of %d verified from outside%s' % (
+            good, len(names), '' if good == len(names) else ' (details: system diagnostics)')))
+    except (OSError, ValueError, AttributeError):
+        pass
 bootstrap = cfg.get('bootstrap_hostname') or cfg.get('public_hostname')
 if bootstrap is not None and str(bootstrap).strip():
     print('bootstrap_hostname=' + shlex.quote(str(bootstrap).strip().lower()))
@@ -658,6 +673,9 @@ Public host     : ${public_host_state}
 Public IP       : ${public_ip_display:-missing}
 Public hostname : ${public_hostname_display}
 Bootstrap host  : ${bootstrap_hostname_display}
+Publication domain : ${publication_domain:-not configured}
+Web publishing  : ${web_publishing}
+Published names : ${web_names}
 
 drlink-server   : ${frps_state}
 drlink-allocator: ${allocator_state}

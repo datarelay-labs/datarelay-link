@@ -53,6 +53,26 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
     def full_call(self):
         return mock.call(self.plane.return_value, root=self.root, force_runtime=False)
 
+    def test_long_lived_lifecycle_worker_owns_one_transport_scope(self):
+        import drlink_mgmt_sync as mgmt
+        from contextlib import contextmanager
+        events=[]
+        @contextmanager
+        def scoped():
+            events.append("open")
+            try:
+                yield
+            finally:
+                events.append("close")
+        def loop(root):
+            self.assertEqual(events,["open"])
+            self.assertEqual(root,self.root)
+            return 0
+        with mock.patch.object(mgmt,"agent_management_transport",scoped), \
+                mock.patch.object(lifecycle,"_worker_loop",side_effect=loop):
+            self.assertEqual(lifecycle.worker(self.root),0)
+        self.assertEqual(events,["open","close"])
+
     def test_pending_apply_prevents_worker_runtime_mutation(self):
         etc = Path(self.root) / "etc/frp"
         etc.mkdir(parents=True)
@@ -68,6 +88,16 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         with mock.patch.object(lifecycle, "_reconcile_once", return_value={"status": "HEARTBEAT"}) as reconcile:
             self.assertEqual(lifecycle.reconcile_once(self.root)["status"], "HEARTBEAT")
             reconcile.assert_called_once_with(self.root)
+
+    def test_normal_worker_defers_pending_enrollment(self):
+        state=Path(self.root)/'etc/frp'
+        state.mkdir(parents=True)
+        marker=state/'enroll-pending.json'
+        marker.write_text('retained')
+        with mock.patch.object(lifecycle,'_reconcile_once') as reconcile:
+            self.assertEqual(lifecycle.reconcile_once(self.root)['reason'],'pending enrollment recovery')
+            reconcile.assert_not_called()
+        self.assertEqual(marker.read_text(),'retained')
 
     def test_heartbeat_applies_typed_remote_service_requests(self):
         requests = [{"id": "request"}]

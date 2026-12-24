@@ -219,7 +219,8 @@ class UpgradeRuntimePreservationTests(unittest.TestCase):
             self.assertEqual(receipt['result']['status'],'DEFERRED')
             # Real worker retry after installer releases its barrier: apply the
             # pending disable, retaining every other publication and endpoint.
-            subprocess.run([sys.executable,__file__,'--worker',str(root)],env=env,check=True,capture_output=True,text=True)
+            retry=subprocess.run([sys.executable,__file__,'--worker',str(root)],env=env,capture_output=True,text=True)
+            self.assertEqual(retry.returncode,0,'worker retry failed\n'+retry.stdout+retry.stderr)
             receipt=json.loads((root/'worker-receipt.json').read_text())
             self.assertEqual(receipt['result']['status'],'SYNCHRONIZED')
             self.assertEqual(receipt['removed_proxies'],['rs-service01'])

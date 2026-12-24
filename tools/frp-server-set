@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Set or unset optional server hostname settings.
+"""Set or unset optional server settings.
 
 Supported keys:
   hostname            — published-service access alias (public_hostname)
   bootstrap-hostname  — Zero-Touch public TLS bootstrap hostname
+  publication-domain  — suffix for new web publication intent
+  web-publishing      — shared FQDN web publishing on TCP/80 and TCP/443
   managed-job-timeout-cap — maximum Async Job deadline in seconds (1..86400)
 
-These update server hostname metadata or the Async Job deadline cap:
+These update Server metadata, the private Relay reservation pool or the Async Job deadline cap:
   - do not restart drlink-server / allocator / frontend
   - do not rotate CA, tokens, or CLIENT IDs
   - do not change remote_port reservations
   - do not rewrite allocator_public_url or FRP control endpoints
-  - do not create DNS records, issue certificates, or configure ACME
+  - do not create DNS records or issue certificates; they show what is needed
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 sys.dont_write_bytecode = True
@@ -38,6 +41,9 @@ def _load(name, rel):
         candidates.insert(1, Path(root) / 'usr/local/lib/drlink' / rel)
     for path in candidates:
         if path.is_file():
+            # Sibling modules are part of this selected installed/source tree.
+            if str(path.parent) not in sys.path:
+                sys.path.insert(0,str(path.parent))
             spec = importlib.util.spec_from_file_location(name, str(path))
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
@@ -51,7 +57,10 @@ def usage():
         '  frp-server-set hostname <fqdn>\n'
         '  frp-server-set hostname --unset\n'
         '  frp-server-set bootstrap-hostname <fqdn>\n'
-        '  frp-server-set bootstrap-hostname --unset\n',
+        '  frp-server-set bootstrap-hostname --unset\n'
+        '  frp-server-set publication-domain <fqdn>\n'
+        '  frp-server-set publication-domain --unset\n'
+        '  frp-server-set web-publishing <enabled|disabled> [--review]\n'
         '  frp-server-set managed-job-timeout-cap <1..86400>\n'
         '  frp-server-set managed-job-timeout-cap --unset\n',
         file=sys.stderr,
@@ -59,15 +68,68 @@ def usage():
     raise SystemExit(2)
 
 
+def set_web_publishing(argv):
+    review = argv[2:] == ['--review']
+    if argv[1] not in ('enabled', 'disabled') or argv[2:] and not review:
+        usage()
+    enabled = argv[1] == 'enabled'
+    MANAGER = _load('drlink_web_manager', 'drlink_web_manager.py')
+    root = Path(os.environ.get('FRP_DEPLOY_TEST_ROOT', '') or '/')
+    try:
+        result = MANAGER.switch(root, enabled, review=review)
+    except Exception as exc:
+        fail(str(exc))
+    if review:
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    if result['changed']:
+        try:
+            _load('frp_audit', 'frp_audit.py').try_emit(
+                'server.web_publishing_%s' % argv[1], actor='frp-server-set', details={})
+        except Exception as exc:
+            print('WARNING: server setting audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
+    print('Web publishing %s%s.' % (argv[1], '' if result['changed'] else ' already'))
+    if enabled:
+        print('Public ports: TCP/443%s must reach this Server.' % (' and TCP/80' if result['http'] else ''))
+        for problem in result['problems']:
+            print('Attention: %s' % problem)
+        if not result['publication_domain']:
+            print('Next: set server publication-domain <FQDN>')
+        else:
+            config = _load('frp_server_config', 'frp_server_config.py')
+            _print_outside(config.load_config(config.config_path()))
+    return 0
+
+
+def _print_outside(cfg):
+    """The one DNS record and the certificate that all published names need, as they are now."""
+    root = os.environ.get('FRP_DEPLOY_TEST_ROOT', '') or None
+    try:
+        found = _load('drlink_web_check', 'drlink_web_check.py').outside(root, cfg)
+    except Exception as exc:
+        print('WARNING: DNS and certificates were not checked: %s' % exc)
+        return
+    for topic, level, text, todo in found:
+        if topic == 'names':
+            continue
+        print('%-12s: %s' % ({'dns': 'DNS'}.get(topic, topic.capitalize()), text))
+        if todo:
+            print('%-12s: %s' % ('To do' if level != 'ok' else 'Note', todo))
+    if cfg.get('web_publishing') is not True:
+        print('Next: set server web-publishing enabled')
+
+
 def main(argv):
     if len(argv) < 2:
         usage()
     key = argv[0]
+    if key == 'web-publishing':
+        return set_web_publishing(argv)
     if key not in ('hostname', 'bootstrap-hostname', 'bootstrap_hostname',
-                   'managed-job-timeout-cap'):
+                   'managed-job-timeout-cap', 'publication-domain'):
         usage()
     normalized = ('bootstrap-hostname' if key.startswith('bootstrap') else
-                  'managed-job-timeout-cap' if key == 'managed-job-timeout-cap' else 'hostname')
+                  key if key in ('managed-job-timeout-cap', 'publication-domain') else 'hostname')
     action = argv[1]
     unset = action in ('--unset', 'unset', '')
     hostname = ''
@@ -109,6 +171,8 @@ def main(argv):
                     cfg['public_host'] = str(cfg['public_ip']).strip()
             elif normalized == 'bootstrap-hostname':
                 previous = SCFG.set_bootstrap_hostname(cfg, '' if unset else hostname)
+            elif normalized == 'publication-domain':
+                previous = SCFG.set_publication_domain(cfg, '' if unset else hostname)
             else:
                 previous = cfg.get('managed_job_timeout_cap_seconds')
                 if unset:
@@ -119,8 +183,8 @@ def main(argv):
                 frontend = _load('frp_frontend', 'frp_frontend.py')
                 proposed = (SCFG.public_hostname(cfg) if normalized == 'hostname'
                             else SCFG.bootstrap_hostname(cfg))
-                frontend.load_external_vhosts(root, reserved_hosts=(proposed,))
-            SCFG.atomic_write_config(cfg_path, cfg)
+                frontend.external_ingress_for_root(root, reserved_hosts=(proposed,))
+            SCFG.atomic_write_config(cfg_path,cfg)
     except LOCKS.LockTimeout:
         fail('timed out waiting for the server lifecycle lock')
     except SCFG.ConfigError as exc:
@@ -135,6 +199,12 @@ def main(argv):
                 'server.managed_job_timeout_cap_%s' % ('unset' if unset else 'set'),
                 actor='frp-server-set',
                 details={'seconds': timeout_cap if not unset else None, 'previous': previous},
+            )
+        elif normalized == 'publication-domain':
+            AUDIT.try_emit(
+                'server.publication_domain_%s' % ('unset' if unset else 'set'),
+                actor='frp-server-set',
+                details={'domain': SCFG.publication_domain(cfg), 'previous': previous},
             )
         else:
             if normalized == 'hostname':
@@ -163,6 +233,15 @@ def main(argv):
         print()
         print('FRP control endpoint is unchanged: %s' % control)
         print('No services were restarted.')
+        return 0
+
+    if normalized == 'publication-domain':
+        print('Publication domain %s.' %
+              ('unset' if unset else 'set: ' + SCFG.publication_domain(cfg)))
+        print('Existing services keep their names. No services were restarted.')
+        if unset:
+            return 0
+        _print_outside(cfg)
         return 0
 
     if normalized == 'managed-job-timeout-cap':

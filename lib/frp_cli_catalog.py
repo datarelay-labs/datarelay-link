@@ -818,14 +818,21 @@ def find(tokens, role=None, include_aliases=False):
         args = (_arg("HOST", C_CLIENT), _arg("remote-service", ["remote-service"]),
                 _arg("<NAME>", C_CLIENT_SERVICE))
         best = dict(best, args=args, tail="any" if setting else None,
-                    tail_fields={"destination": None, "service": None, "enabled": False, "disabled": False}
+                    tail_fields={"destination": None, "service": None, "hostname": None,
+                                 "publication": ["fqdn","port"], "application": ["http","https"],
+                                 "public-scheme": ["http","https"], "tls": ["server","passthrough"],
+                                 "origin-host":None,"origin-tls-name":None,"origin-trust":None,
+                                 "move":["start","finish","cancel"],"hostname":["auto"],
+                                 "enabled": False, "disabled": False}
                     if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
                     confirmation="none" if setting else "y_n",
                     summary=("Create or edit" if setting else "Delete") + " an owned Remote Service from the Server",
-                    detail="The request is applied by the authenticated owning Agent. "
-                           "PENDING is not active. Remote Access policy is unchanged.",
+                    detail="Port requests are applied by the authenticated owning Agent. "
+                           "A service published by hostname takes effect on the Server at once. "
+                           "New services default to this-host; existing edits preserve destination. "
+                           "Remote Access policy is unchanged.",
                     examples=(("set managed-host ubuntu-prod remote-service https",
-                               "set managed-host ubuntu-prod remote-service https destination this-host service https enabled")
+                               "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled")
                               if setting else ("unset managed-host ubuntu-prod remote-service https",)))
     if best is not None and best["path"] == ("unset", "managed-host") \
             and len(tokens) >= 4 and tokens[3] == "group":
@@ -1507,6 +1514,7 @@ def domain_help(topic, role):
             "  show managed-services\n"
             "  show managed-host <HOST>\n"
             "  show managed-host <HOST> remote-services\n"
+                "  show managed-host <HOST> remote-services moves\n"
             "  set managed-host <HOST> remote-service <NAME>\n"
             "  unset managed-host <HOST> remote-service <NAME>\n"
             "  show managed-host <HOST> agent\n"
@@ -1560,6 +1568,8 @@ def domain_help(topic, role):
             "  show service-object <NAME> references\n"
             "  set service-object <NAME> type <tcp|udp|fixed-tcp> port <PORT>\n"
             "  set service-object <NAME> port <PORT>\n"
+            "  set service-object <NAME> application <tcp|http|https>\n"
+            "  Application describes ordinary TCP intent; it does not enable shared ingress.\n"
             "  set service-group <NAME> members a,b\n"
             "  show service-group <NAME> references\n"
         )
@@ -1587,7 +1597,9 @@ def domain_help(topic, role):
             return "Managed Services inventory is available on a Data Relay Link server.\n"
         return ("Managed Services\n================\n\n"
                 "  show managed-services\n\n"
-                "List all Server port mappings with host, service, target and status.\n"
+                "List Port and hostname publications with host, service, target and status.\n"
+                "Public connection: SSH command, HTTP/HTTPS URL, RDP command or host:port. Replace <username> before SSH.\n"
+                "INGRESS_READY: visitors reach the hostname. UNVERIFIED: the Server serves it, not confirmed from outside. PENDING_INGRESS: not served yet.\n"
                 "Disabled and pending mappings are included; released mappings are excluded.\n")
     if topic in ("remote-service", "remote-services"):
         if server:
@@ -1596,9 +1608,14 @@ def domain_help(topic, role):
                 "On the Server:\n"
                 "  show managed-services\n"
                 "  show managed-host <HOST> remote-services\n"
+                "  show managed-host <HOST> remote-services moves\n"
                 "  set managed-host <HOST> remote-service <NAME>\n"
                 "  unset managed-host <HOST> remote-service <NAME>\n"
-                "Requests are applied by the owning compatible Agent; PENDING is not active.\n\n"
+                "  set managed-host <HOST> remote-service <NAME> service <SERVICE> enabled|disabled\n"
+                "  set managed-host <HOST> remote-service <NAME> service https publication fqdn enabled\n"
+                "Port requests are applied by the owning Agent; PENDING is not active yet.\n"
+                "With publication fqdn the Server serves the hostname at once when web publishing is enabled.\n"
+                "New services default to this-host.\n\n"
                 "On an Agent Host:\n"
                 "  show remote-services\n"
                 "  set remote-service <NAME>\n"
@@ -1617,7 +1634,11 @@ def domain_help(topic, role):
             "  show remote-services\n"
             "  show remote-service <NAME>\n"
             "  set remote-service <NAME>   (reviewed create/edit wizard)\n"
-            "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled\n"
+            "  set remote-service <NAME> service <SERVICE> enabled|disabled\n"
+            "  set remote-service <NAME> service https publication fqdn enabled\n"
+            "  New services default to this-host. Optional destination <DEST>, hostname <FQDN|none> (port) or <auto|FQDN> (FQDN).\n"
+            "  Existing edits preserve omitted fields.\n"
+            "  With publication fqdn the Server serves the hostname at once when web publishing is enabled there.\n"
             "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
         )
     if topic == "internet-access":
@@ -1675,6 +1696,7 @@ def domain_help(topic, role):
             "  set ai-access <RULE> source <IDENTITY> \\\n"
             "      destination <DEST> permission <PERM|GROUP> enabled\n"
             "  set ai-access <RULE> enabled|disabled\n"
+            "  set ai-access <RULE> execution host-default\n"
             "  set ai-access <RULE> job-timeout <seconds|inherit>\n"
             "  set ai-access enabled|disabled\n"
             "The final enabled|disabled form controls global enforcement; it does not create or change a Rule.\n"
@@ -1718,7 +1740,7 @@ def domain_help(topic, role):
                     "  system update check-engine",
                     "  system backup",
                     "  system backup validate <PATH>",
-                    "  system restore <PATH>",
+                    "  system restore <PATH> [withdraw-execution]",
                     "  system revisions",
                     "  system revision <REVISION>",
                     "  system diff <REVISION_A> <REVISION_B>",
@@ -1747,8 +1769,22 @@ def domain_help(topic, role):
                     "  system certificate renew",
                     "  system certificate status",
                     "  system certificate preflight",
+                    "  system certificate remote-service status",
+                    "  system certificate remote-service wildcard set cloudflare [staging]",
+                    "  system certificate remote-service wildcard status",
+                    "  system certificate remote-service wildcard check",
+                    "  system certificate remote-service wildcard renew",
+                    "  system certificate remote-service wildcard remove",
+                    "  system certificate remote-service issue <FQDN> [auto-renew]",
+                    "  system certificate remote-service renew <FQDN> <REVISION> [auto-renew]",
+                    "  system certificate remote-service import <CERT> <KEY> [CHAIN]",
+                    "  system certificate remote-service import-origin-trust <NAME> <CA>",
+                    "  system certificate remote-service rollback <SCOPE> <REVISION>",
+                    "  system certificate remote-service revoke <SCOPE> <REVISION>",
                     "  set server public-hostname <FQDN>",
                     "  set server bootstrap-hostname <FQDN>",
+                    "  set server publication-domain <FQDN>",
+                    "  set server web-publishing <enabled|disabled> [review]",
                 ]
             )
         if client:
@@ -1809,7 +1845,7 @@ def commands_help(role):
         for cmd in cmds:
             lines.append("  %s" % usage_line(cmd))
         lines.append("")
-    lines.append("See also: help commands")
+    lines.append("Details for one command: help <command words>, for example: help set ai-access")
     if (role or "").strip().lower() in ("unknown", "uninstalled"):
         lines.extend(["", "Role-specific commands are unavailable until installation state is known.",
                       "Run: system diagnostics"])
@@ -1884,8 +1920,23 @@ _SET_OBJECT_IMPACT = (
 
 _IMPACT_BY_PATH = {
     ("system", "restore"): (
+        "Check the archive first with: system backup validate <FILE> (read-only). "
         "Replaces the current server state with the archive contents (a "
-        "pre-restore snapshot is taken first) and restarts services."
+        "pre-restore snapshot is taken first) and restarts services. Credentials, "
+        "access settings and the local execution approval can change to what the archive "
+        "holds; each such effect asks for confirmation."
+    ),
+    ("unset", "enrollment"): (
+        "Active enrollment (pending or bound): withdraws its approval, so the code can no longer "
+        "enroll a host; this is not deleting history. Completed, expired or revoked enrollment: "
+        "removes only the retained record. Running it again after it succeeded finds no active "
+        "enrollment and may remove the retained record instead; check with: show enrollments."
+    ),
+    ("system", "execution"): (
+        "status only reads the stored approval and does not verify that a command really runs. "
+        "configure approves the local accounts, roots and default directory for AI command "
+        "execution. withdraw removes that approval, so AI command execution stops until it is "
+        "configured again. To check real behavior, use: test ai-access (read-only)."
     ),
     ("system", "update", "product"): (
         "Replaces the installed management software and restarts services; "
@@ -1912,9 +1963,10 @@ _IMPACT_BY_PATH = {
         "running Agent is not stopped. Use system autostart enable to undo."
     ),
     ("system", "synchronize"): (
-        "Allocates pending endpoints, applies earlier requested deletes and "
-        "activates Remote Services; activation may interrupt active "
-        "connections."
+        "Allocates pending endpoints, applies earlier requested deletes (those Remote "
+        "Services are removed from this Agent Host now) and activates Remote Services; "
+        "activation may interrupt active connections. A summary of what is pending is "
+        "printed before it applies."
     ),
     ("system", "rollback"): (
         "Re-applies a prior configuration revision after validation, diff and "
@@ -2019,12 +2071,208 @@ def command_impact(cmd):
     return _IMPACT_RISK_FALLBACK.get(cmd.get("risk"), "")
 
 
+_RISK_PLAIN = {
+    "security_change": "changes access or security settings",
+    "security_widening": "can broaden access",
+    "outage": "may interrupt active connections or services",
+    "irreversible": "cannot be undone",
+    "metadata": "changes labels or descriptions only",
+}
+_CONFIRM_PLAIN = {
+    "y_n": "asks y/N before it applies",
+    "conditional_y_n": "asks y/N only when the change broadens or narrows access",
+}
+
+
+# Decision-first lead paragraph (rendered right after the one-line summary) and
+# per-command presentation overrides.  Wording only: no command, argument or behavior changes.
+_HELP_LEAD = {
+    ("show", "managed-services"): (
+        "Managed Services are the Remote Services of ALL Managed Hosts, listed Server-wide. "
+        "For one host: show managed-host <HOST> remote-services. "
+        "On an Agent Host the same objects, for that host only, are called Remote Services: show remote-services."
+    ),
+    ("show", "remote-services"): (
+        "Lists the Remote Services of THIS Agent Host only. "
+        "On the Server the Remote Services of all Managed Hosts are called Managed Services: show managed-services."
+    ),
+    ("show", "managed-hosts"): (
+        "Lists ALL Managed Hosts enrolled with this Server, not this host alone. "
+        "For the state of this host itself: show status."
+    ),
+    ("show", "status"): (
+        "Summary of THIS host in its installed role. More detail: system status (Server only) or "
+        "system info (Agent only, connection information). All enrolled hosts: show managed-hosts (Server); "
+        "this host's services: show remote-services (Agent)."
+    ),
+    ("system", "status"): (
+        "Server only. Detailed status of THIS Server plus its read-only settings; show status is the shorter "
+        "summary. Hosts managed by this Server: show managed-hosts."
+    ),
+    ("system", "info"): (
+        "Agent only. Connection information of THIS Agent Host; show status is the status summary. "
+        "On a Server use: system status."
+    ),
+    ("set", "ai-access"): (
+        "Creates or edits ONE rule: a new name creates it, an existing name edits it. Changing the destination "
+        "REPLACES the old destination; nothing else is deleted. To switch the whole AI Access policy instead, "
+        "use set ai-access enabled|disabled, which affects every rule. Next: show ai-access, then test ai-access."
+    ),
+    ("unset", "managed-host"): (
+        "Three different actions. unset managed-host <HOST> retires the Managed Host (Server trust and inventory "
+        "are removed). unset managed-host <HOST> group <GROUP> removes only that group membership; the host, its "
+        "Remote Services and ports stay. unset managed-host <HOST> remote-service <NAME> queues deletion of one "
+        "Remote Service; the host stays enrolled."
+    ),
+    ("test", "internet-access"): (
+        "Source and service are registered names (Network Object or Group, Service Object or Group), not IP/CIDR "
+        "or protocol:port. Destination is a registered name, a literal IP address or hostname. It only prints the "
+        "policy decision: it opens no connection and changes nothing."
+    ),
+    ("system", "certificate", "remote-service", "revoke"): (
+        "Local only: this Server stops using the certificate and removes its private key. Names that no other "
+        "certificate covers stop being served. It does NOT revoke the certificate at the CA."
+    ),
+    ("system", "certificate", "remote-service", "rollback"): (
+        "Serves the previous certificate of this scope again. Existing connections stay."
+    ),
+}
+
+_HELP_USAGE = {
+    ("test", "internet-access"): (
+        "test internet-access source <SOURCE> destination <DESTINATION> service <SERVICE>"
+    ),
+}
+
+_RISK_PLAIN_BY_PATH = {
+    ("unset", "managed-host"): (
+        "retirement cannot be undone; the group form only changes membership and "
+        "the remote-service form queues one deletion"
+    ),
+}
+
+
+def _plain(table, token):
+    text = table.get(str(token))
+    return " (%s)" % text if text else ""
+
+
+# What each fixed choice of a command does. "?" shows it beside the choice; a
+# choice that is a command of its own uses that command's summary.
+_CHOICE_SUMMARY = {
+    ("set", "server"): {
+        "public-hostname": "Public name of this Server",
+        "bootstrap-hostname": "Name used in installation commands; the public name when unset",
+        "publication-domain": "Domain below which web services get their names",
+        "web-publishing": "enabled or disabled: serve web services by hostname on 443 (and 80)",
+    },
+    ("unset", "server"): {
+        "public-hostname": "Clear the public name of this Server",
+        "bootstrap-hostname": "Use the public name in installation commands again",
+        "publication-domain": "Clear the domain of automatic web names",
+    },
+    ("set", "enrollment"): {
+        "zero-touch": "One command to paste on the new host; valid 1 hour by default, 24 hours at most",
+        "manual": "An Enrollment Code for the interactive installer; valid 30 days at most",
+    },
+    ("set", "mcp-server"): {
+        "hostname": "Public name AI clients connect to",
+        "mode": "How the public certificate is obtained",
+        "contact-email": "Address given to the certificate authority",
+        "acme-environment": "Production or test certificate authority",
+        "acme-directory": "Address of another ACME certificate authority",
+    },
+    ("system", "diagnostics"): {
+        "control-plane": "Configuration database and stored state",
+        "runtime": "Services, ports and connections of this host",
+        "mcp": "AI connection endpoint and its certificate",
+    },
+    ("system", "certificate"): {
+        "remote-service": "Certificates of the web services published by hostname",
+    },
+    ("system", "execution"): {
+        "status": "Show which OS accounts are approved; not a live test",
+        "configure": "Choose and approve existing OS accounts; asks before it applies",
+        "withdraw": "Withdraw the approval; AI commands and file work are then refused",
+    },
+    ("set", "ai-identity"): {
+        "rotate": "Replace the credential; the old one stops working",
+        "revoke": "End this Identity's access",
+        "authentication": "Choose how the AI client signs in",
+        "oauth-redirect": "Set the allowed OAuth redirect address",
+        "approve": "Accept a waiting OAuth registration request",
+        "deny": "Refuse a waiting OAuth registration request",
+    },
+    ("set", "managed-host"): {
+        "group": "Put the host into a Managed Host Group",
+        "remote-service": "Create, change or move a Remote Service of the host",
+    },
+    ("unset", "managed-host"): {
+        "group": "Take the host out of a Managed Host Group",
+        "remote-service": "Remove a Remote Service of the host",
+    },
+    ("show", "managed-host"): {
+        "remote-services": "Its Remote Services and their state",
+        "agent": "Its Agent version and connection",
+        "addresses": "Its reported network addresses",
+    },
+}
+
+# What to enter after a field name. An entry for one command wins.
+_FIELD_SUMMARY = {
+    "expires": "24h, 7d, a time with offset (RFC 3339) or never; WHITELIST Rules only",
+    "enabled": "switch on",
+    "disabled": "switch off; the definition stays",
+    "members": "names, separated by commas",
+    ("set", "remote-access", "source"): "Network Object or Network Group the visitor connects from",
+    ("set", "remote-access", "destination"): "Managed Host, Network Object or Network Group that is reached",
+    ("set", "remote-access", "service"): "Service Object or Service Group",
+    ("set", "internet-access", "source"): "Managed Host, Network Object or Network Group that connects out",
+    ("set", "internet-access", "destination"): "Network Object or Network Group on the Internet",
+    ("set", "internet-access", "service"): "Service Object or Service Group (TCP, HTTP, HTTPS)",
+    ("set", "ai-access", "source"): "AI Identity",
+    ("set", "ai-access", "destination"): "Managed Host, Network Group, managed-hosts:trusted or server:self",
+    ("set", "ai-access", "permission"): "Permission Object or Permission Group",
+    ("set", "ai-access", "paths"): "absolute paths files may be used in, such as '/srv/**', separated by commas",
+    ("set", "ai-access", "accounts"): "OS accounts commands may run as, separated by commas",
+    ("set", "ai-access", "default-account"): "the one of these accounts used when none is named",
+    ("set", "network-object", "value"): "address, prefix (192.0.2.0/24) or name, as the type says",
+    ("set", "service-object", "port"): "TCP or UDP port, 1 to 65535",
+    ("set", "permission-object", "permissions"): "permission names, separated by commas",
+    ("set", "remote-service", "destination"): "this-host, or a Network Object this Agent can reach",
+    ("set", "remote-service", "service"): "Service Object",
+    ("set", "remote-service", "hostname"): "auto, or a name below the publication domain",
+    ("set", "remote-service", "origin-host"): "Host header the application expects",
+    ("set", "remote-service", "origin-tls-name"): "name in the application's own certificate",
+    ("set", "remote-service", "origin-trust"): "imported CA that signed the application's certificate",
+}
+
+
+def choice_summary(path, choice):
+    """One line for one fixed choice after ``path``; empty when it says it itself."""
+    text = _CHOICE_SUMMARY.get(tuple(path), {}).get(choice)
+    if text is None:
+        child = find(list(path) + [choice])
+        text = child["summary"] if child and len(child["path"]) == len(path) + 1 else ""
+    return text
+
+
+def field_summary(path, field):
+    return _FIELD_SUMMARY.get(tuple(path) + (field,)) or _FIELD_SUMMARY.get(field) or "value"
+
+
 def command_help(cmd):
     title = " ".join(cmd["path"])
-    lines = [title, "=" * len(title), "", "Usage:", "  %s" % usage_line(cmd), ""]
+    path_key = tuple(cmd["path"])
+    lines = [title, "=" * len(title), "", "Usage:", "  %s" % _HELP_USAGE.get(path_key, usage_line(cmd)), ""]
     lines.append(cmd["summary"])
+    if _HELP_LEAD.get(path_key):
+        lines.extend(["", _HELP_LEAD[path_key]])
     if cmd["detail"]:
         lines.extend(["", cmd["detail"]])
+    impact = command_impact(cmd)
+    if impact:
+        lines.extend(["", "Impact: %s" % impact])
     help_args = cmd.get("help_args", cmd["args"])
     if help_args:
         rows = []
@@ -2036,10 +2284,16 @@ def command_help(cmd):
                 rows.append((arg["name"], "required" if arg["required"] else "optional"))
         lines.extend(["", "Arguments:"])
         lines.extend(_fmt_rows(rows))
+        for arg in help_args:
+            if isinstance(arg["complete"], (list, tuple)):
+                rows = [(str(c), choice_summary(cmd["path"], str(c))) for c in arg["complete"]]
+                if all(text for _name, text in rows):
+                    lines.extend(["", "%s:" % arg["name"]])
+                    lines.extend(_fmt_rows(rows))
     if cmd.get("tail_fields"):
         rows = []
         for field, choices in cmd["tail_fields"].items():
-            description = "one of: %s" % ", ".join(choices) if isinstance(choices, list) else ("switch" if choices is False else "value")
+            description = "one of: %s" % ", ".join(choices) if isinstance(choices, list) else field_summary(cmd["path"], field)
             rows.append((field, description))
         lines.extend(["", "Fields after the name:"])
         lines.extend(_fmt_rows(rows))
@@ -2071,16 +2325,16 @@ def command_help(cmd):
         lines.extend(["", "Automation options:"])
         lines.extend(_fmt_rows(rows))
     if cmd.get("risk") and cmd["risk"] != "none":
-        lines.extend(["", "Risk: %s" % cmd["risk"]])
+        risk_plain = _plain(_RISK_PLAIN, cmd["risk"])
+        if path_key in _RISK_PLAIN_BY_PATH:
+            risk_plain = " (%s)" % _RISK_PLAIN_BY_PATH[path_key]
+        lines.extend(["", "Risk: %s%s" % (cmd["risk"], risk_plain)])
     if cmd.get("confirmation") and cmd["confirmation"] != "none":
-        lines.extend(["", "Confirmation: %s" % cmd["confirmation"]])
+        lines.extend(["", "Confirmation: %s%s" % (cmd["confirmation"], _plain(_CONFIRM_PLAIN, cmd["confirmation"]))])
     if cmd["examples"]:
         lines.extend(["", "Examples:"])
         for item in cmd["examples"]:
             lines.append("  %s" % item)
-    impact = command_impact(cmd)
-    if impact:
-        lines.extend(["", "Impact: %s" % impact])
     if is_destructive(cmd):
         lines.extend(["", "This command is destructive."])
     return "\n".join(lines) + "\n"
@@ -2448,8 +2702,8 @@ NAVIGATION_TREE = {
     "server.remote": (
         ("server_ra_list", "Rules", "List Remote Access Rules and their Rule-local state.", "command", "show remote-access"),
         ("server_ra_create", "Create Remote Access rule", "Create or edit one Remote Access Rule; this does not change global enforcement.", "command", "set remote-access"),
-        ("server_ra_enable", "Enable Enforcement", "Enable global Remote Access enforcement.", "command", "set remote-access enabled"),
-        ("server_ra_disable", "Disable Enforcement", "Disable global Remote Access enforcement; this means ALLOW ALL.", "command", "set remote-access disabled"),
+        ("server_ra_enable", "Enable Enforcement", "Enable global Remote Access enforcement; requests are evaluated against the saved Rules again.", "command", "set remote-access enabled"),
+        ("server_ra_disable", "Disable Enforcement (ALLOW ALL)", "Disable global Remote Access enforcement; this means ALLOW ALL: every Remote Access request is allowed and saved Rules are kept but ignored. To turn off one Rule only: set remote-access <RULE> disabled.", "command", "set remote-access disabled"),
         ("server_ra_test", "Test / Explain", "Evaluate a Remote Access request against current policy.", "command", "test remote-access"),
         ("back", "Back", "", "back", None),
     ),
@@ -2461,7 +2715,7 @@ NAVIGATION_TREE = {
         ("server_ai_create_rule", "Create or edit Access Rule", "Create or edit one AI Access Rule; this does not change global enforcement.", "command", "set ai-access"),
         ("server_ai_permissions", "Permission Objects / Groups", "Review the permission sets available to AI Access Rules.", "submenu", "server.ai.permissions"),
         ("server_ai_enable", "Enable Enforcement", "Enable global AI Access enforcement; existing Rules remain unchanged.", "command", "set ai-access enabled"),
-        ("server_ai_disable", "Disable Enforcement", "Disable global AI Access enforcement; this does not edit a Rule.", "command", "set ai-access disabled"),
+        ("server_ai_disable", "Disable Enforcement (DENY ALL)", "Disable global AI Access enforcement; this means DENY ALL: every AI Access request is blocked and saved Rules are kept but ignored. This does not edit a Rule. To turn off one Rule only: set ai-access <RULE> disabled.", "command", "set ai-access disabled"),
         ("server_ai_log", "Access Log", "Review recorded AI Access decisions.", "command", "show ai-access-log"),
         ("server_ai_test", "Test / Explain", "Evaluate an AI Access request against current policy.", "command", "test ai-access"),
         ("back", "Back", "", "back", None),
@@ -2486,8 +2740,8 @@ NAVIGATION_TREE = {
     "server.internet": (
         ("server_ia_list", "Rules", "List Internet Access Rules and their Rule-local state.", "command", "show internet-access"),
         ("server_ia_create", "Create Internet Access rule", "Create or edit one Internet Access Rule; this does not change global enforcement.", "command", "set internet-access"),
-        ("server_ia_enable", "Enable Enforcement", "Enable global Internet Access enforcement.", "command", "set internet-access enabled"),
-        ("server_ia_disable", "Disable Enforcement", "Disable global Internet Access enforcement; this means DENY ALL.", "command", "set internet-access disabled"),
+        ("server_ia_enable", "Enable Enforcement", "Enable global Internet Access enforcement; requests are evaluated against the saved Rules again.", "command", "set internet-access enabled"),
+        ("server_ia_disable", "Disable Enforcement (DENY ALL)", "Disable global Internet Access enforcement; this means DENY ALL: every Internet Access request is blocked and saved Rules are kept but ignored. To turn off one Rule only: set internet-access <RULE> disabled.", "command", "set internet-access disabled"),
         ("server_ia_test", "Test / Explain", "Evaluate an Internet Access request against current policy.", "command", "test internet-access"),
         ("back", "Back", "", "back", None),
     ),
@@ -2530,12 +2784,27 @@ NAVIGATION_TREE = {
         ("certificate_issue", "Issue Certificate", "Request and install a certificate for the configured hostname.", "command", "system certificate issue"),
         ("certificate_import", "Import Certificate", "Install a certificate and matching private key from local files.", "workflow", "import_mcp_certificate"),
         ("certificate_renew", "Renew Certificate", "Renew the certificate for the configured hostname.", "command", "system certificate renew"),
+        ("remote_certificate_status", "Remote Service Certificate Status", "Show the certificates of names published by hostname.", "command", "system certificate remote-service status"),
+        ("wildcard_status", "Automatic Wildcard Certificate Status", "Show the certificate for all published names and its renewal.", "command", "system certificate remote-service wildcard status"),
+        ("wildcard_set", "Set Up Automatic Wildcard Certificate", "Enter a Cloudflare API token once; the certificate is obtained and renewed automatically.", "command", "system certificate remote-service wildcard set cloudflare"),
+        ("wildcard_check", "Check DNS Provider Access", "Test the stored API token with one temporary DNS record.", "command", "system certificate remote-service wildcard check"),
+        ("wildcard_renew", "Renew Wildcard Certificate Now", "Request a new wildcard certificate at once. Existing connections stay.", "command", "system certificate remote-service wildcard renew"),
+        ("wildcard_remove", "Remove DNS Provider", "Remove the API token; the certificate stays until it expires; confirmation required.", "command", "system certificate remote-service wildcard remove"),
+        ("remote_certificate_issue", "Issue Remote Service Certificate", "Request a certificate for one published hostname by HTTP-01 on TCP/80.", "workflow", "issue_remote_service_certificate"),
+        ("remote_certificate_renew", "Renew Remote Service Certificate", "Renew the certificate of one hostname now. Existing connections stay.", "workflow", "renew_remote_service_certificate"),
+        ("remote_certificate_import", "Import Remote Service Certificate", "Validate a certificate and key and serve them. Existing connections stay.", "workflow", "import_remote_service_certificate"),
+        ("remote_certificate_rollback", "Rollback Remote Service Certificate", "Serve the previous certificate of a scope again.", "workflow", "rollback_remote_service_certificate"),
+        ("remote_certificate_revoke", "Withdraw Remote Service Certificate", "Stop serving a certificate and remove its key here; confirmation required.", "workflow", "revoke_remote_service_certificate"),
+        ("remote_origin_trust_import", "Import Remote Service Origin Trust", "Store the CA that verifies an HTTPS target.", "workflow", "import_remote_service_origin_trust"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.settings": (
         ("server_show_settings", "Show current Server settings", "Inspect configured endpoints, hostnames and port range.", "command", "system status"),
         ("server_set_public", "Remote Service public hostname", "Set the public FQDN used by Remote Service endpoints.", "workflow", "set_public_hostname"),
         ("server_set_bootstrap", "Bootstrap hostname", "Set the hostname used by the Zero-Touch bootstrap endpoint.", "workflow", "set_bootstrap_hostname"),
+        ("server_set_publication_domain", "Publication domain", "Configure the suffix of automatic hostnames.", "workflow", "set_publication_domain"),
+        ("server_enable_web_publishing", "Enable web publishing", "Serve FQDN Remote Services on TCP/80 and TCP/443; keeps existing endpoints.", "command", "set server web-publishing enabled"),
+        ("server_disable_web_publishing", "Disable web publishing", "Ends connections of names published by hostname; settings are kept.", "command", "set server web-publishing disabled"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.backup": (

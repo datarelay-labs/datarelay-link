@@ -16,6 +16,7 @@ import json
 import os
 import re
 import secrets
+import struct
 import sys
 import tempfile
 import threading
@@ -302,6 +303,53 @@ def _egress_uid_gid():
     return uid, gid
 
 
+def state_gid() -> Optional[int]:
+    """Group that may read the configuration and the Control DB."""
+    try:
+        import grp
+
+        return grp.getgrnam("drlink-state").gr_gid
+    except (ImportError, KeyError):
+        return None
+
+
+_ACL_GROUP_OBJ = 4
+
+
+def _share(path: Path, gid: int, mode: int) -> None:
+    """Give the group what ``mode`` says, without a moment in which nobody has it.
+
+    SQLite gives new -wal and -shm files the owner, group and mode of the
+    database, so readers keep their access when those files are made again. A
+    named ACL would not be copied. Named entries that exist are left alone, but
+    with an ACL chmod changes its mask and not what the owning group may do.
+    """
+    info = path.lstat()
+    name = "system.posix_acl_access"
+    try:
+        acl = os.getxattr(path, name, follow_symlinks=False) if name in os.listxattr(path, follow_symlinks=False) else b""
+    except (AttributeError, OSError):
+        acl = b""               # no extended attributes, so no ACL either
+    wanted = acl[:4] + b"".join(
+        struct.pack("<HHI", tag, mode >> 3 & 7 if tag == _ACL_GROUP_OBJ else perm, who)
+        for tag, perm, who in struct.iter_unpack("<HHI", acl[4:]))
+    if acl == wanted and (info.st_uid, info.st_gid, info.st_mode & 0o7777) == (0, gid, mode):
+        return
+    os.chown(path, 0, gid)
+    if acl != wanted:
+        os.setxattr(path, name, wanted, follow_symlinks=False)
+    os.chmod(path, mode)
+
+
+def share_program_files(directories, group: str = "drlink-run") -> None:
+    """The services without root read and list the installed programs; other accounts do neither."""
+    import grp
+
+    gid = grp.getgrnam(group).gr_gid
+    for directory in directories:
+        _share(Path(directory), gid, 0o750)
+
+
 def ensure_service_parent_traverse(paths: Optional[list] = None) -> list[str]:
     """Grant drlink-egress traverse-only access on shared runtime and log parents.
 
@@ -316,6 +364,8 @@ def ensure_service_parent_traverse(paths: Optional[list] = None) -> list[str]:
     uid, gid = _egress_uid_gid()
     if uid is None or gid is None:
         return repaired
+    shared_gid = state_gid()
+    shared_gid = gid if shared_gid is None else shared_gid
     if paths is None:
         test_root = os.environ.get("FRP_DEPLOY_TEST_ROOT") or os.environ.get("FRP_SERVER_TEST_ROOT") or ""
         if test_root:
@@ -328,7 +378,7 @@ def ensure_service_parent_traverse(paths: Optional[list] = None) -> list[str]:
     for directory in parents:
         try:
             directory.mkdir(parents=True, exist_ok=True)
-            os.chown(directory, 0, gid)
+            os.chown(directory, 0, shared_gid)
             os.chmod(directory, 0o710)
             repaired.append(str(directory))
         except OSError as exc:
@@ -377,6 +427,30 @@ def _setfacl_user(path: Path, perms: str) -> bool:
         return proc.returncode == 0
     except OSError:
         return False
+
+
+def _reapply_state_group(shared_gid, egress_gid, *, directories, config_path, control_path, control_db_path,
+                         runtime_dir, internet_runtime_path, critical_inventory_path, egress_log_dir, conn_log_path):
+    wanted = [(d, shared_gid, 0o710) for d in directories if d.is_dir()]
+    wanted += [(p, shared_gid, 0o640) for p in (
+        config_path, control_path, control_db_path, Path(str(control_db_path) + "-wal"),
+        Path(str(control_db_path) + "-shm"), internet_runtime_path) if p.is_file()]
+    if runtime_dir.is_dir():
+        wanted.append((runtime_dir, shared_gid, 0o710))
+    if critical_inventory_path.is_file():
+        wanted.append((critical_inventory_path, 0, 0o600))
+    if egress_gid is not None and egress_log_dir.is_dir():
+        wanted.append((egress_log_dir, egress_gid, 0o770))
+        if conn_log_path.parent.is_dir():
+            conn_log_path.touch(exist_ok=True)
+            wanted.append((conn_log_path, egress_gid, 0o660))
+    for path, gid, mode in wanted:
+        try:
+            _share(path, gid, mode)
+        except OSError as exc:
+            if not path.exists():
+                continue        # a -wal or -shm file that was just removed
+            sys.stderr.write("[drlink] access for unprivileged services not granted path=%s error=%s\n" % (path, exc))
 
 
 def reapply_egress_runtime_permissions(
@@ -450,6 +524,15 @@ def reapply_egress_runtime_permissions(
                 egress_log_dir.mkdir(parents=True, exist_ok=True)
             except OSError:
                 pass
+
+    shared_gid = state_gid()
+    if shared_gid is not None:
+        _reapply_state_group(shared_gid, gid, directories=(etc_proj, var_lib, var_log, run_dir) if parents else (),
+                             config_path=config_path, control_path=control_path, control_db_path=control_db_path,
+                             runtime_dir=runtime_dir, internet_runtime_path=internet_runtime_path,
+                             critical_inventory_path=critical_inventory_path, egress_log_dir=egress_log_dir,
+                             conn_log_path=conn_log_path)
+        return
 
     parent_dirs = []
     if parents:
@@ -604,8 +687,9 @@ def atomic_write_json(path: Path, data: dict, mode: int = 0o600) -> None:
             json.dump(data, handle, indent=2, sort_keys=True)
             handle.write("\n")
             handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            _locks().keep_shared_group(handle.fileno(), path)
             os.fsync(handle.fileno())
-        os.chmod(tmp, mode)
         os.replace(tmp, path)
         # Inode replacement drops ACLs/group mode. Re-grant egress access for
         # the runtime policy file without widening secret material.
@@ -1969,6 +2053,16 @@ def _note_conn_log_failure(path: Path, detail: str) -> None:
     )
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Complete a locked record or rotation chunk, including short writes."""
+    remaining = memoryview(data)
+    while remaining:
+        written = os.write(fd, remaining)
+        if written <= 0:
+            raise OSError("connection audit write made no progress")
+        remaining = remaining[written:]
+
+
 def emit_conn_log(event: dict, path: Optional[Path] = None, cfg: Optional[dict] = None) -> None:
     """Best-effort connection log. Never raises. Never logs secrets/payloads.
 
@@ -2032,7 +2126,14 @@ def emit_conn_log(event: dict, path: Optional[Path] = None, cfg: Optional[dict] 
                     pass
             if os.fstat(fd).st_size >= CONN_LOG_MAX_BYTES:
                 _rotate_conn_log_locked(path, fd)
-            os.write(fd, line.encode("utf-8"))
+            # Roll back a partially appended record on a terminal write
+            # error. The same inode lock excludes other product writers.
+            start_size = os.fstat(fd).st_size
+            try:
+                _write_all(fd, line.encode("utf-8"))
+            except OSError:
+                os.ftruncate(fd, start_size)
+                raise
         finally:
             _unlock_close(fd)
     except Exception as exc:
@@ -2078,7 +2179,8 @@ def _open_conn_log_locked(path: Path, attempts: int = 8) -> tuple[Optional[int],
                 continue
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            if os.fstat(fd).st_ino == os.stat(str(path)).st_ino:
+            actual, named = os.fstat(fd), os.stat(str(path))
+            if (actual.st_dev, actual.st_ino) == (named.st_dev, named.st_ino):
                 return fd, created
         except OSError:
             _unlock_close(fd)
@@ -2115,7 +2217,7 @@ def _rotate_conn_log_locked(path: Path, fd: int) -> None:
                     chunk = src_file.read(256 * 1024)
                     if not chunk:
                         break
-                    os.write(out, chunk)
+                    _write_all(out, chunk)
         finally:
             os.close(out)
         os.replace(tmp, Path("%s.1" % path))
@@ -2124,7 +2226,8 @@ def _rotate_conn_log_locked(path: Path, fd: int) -> None:
             reapply_egress_runtime_permissions(conn_log_path=path, parents=False)
         except OSError:
             pass
-    except OSError:
+    except OSError as exc:
+        _note_conn_log_failure(path, "rotation failed: " + type(exc).__name__)
         return
 
 

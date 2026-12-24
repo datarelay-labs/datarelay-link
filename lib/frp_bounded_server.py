@@ -10,9 +10,15 @@ Use BoundedThreadingMixIn (or wrap process_request) so the limit is real.
 from __future__ import annotations
 
 import contextlib
+import concurrent.futures
+from collections import OrderedDict, deque
+import http.client
+import json
 import logging
+import selectors
 import socket
 import threading
+import time
 from typing import Iterator, Optional
 
 # The server whose worker thread is running this request (None outside one).
@@ -49,6 +55,92 @@ class BoundedThreadingMixIn:
         self._parked_lock = threading.Lock()
         self._parked = 0
         super().__init__(*args, **kwargs)
+
+    def defer_current_request(self, activate, abort):
+        """Transfer one admitted request after its handler has unwound."""
+        if getattr(_current, "server", None) is not self or getattr(_current, "deferred", None):
+            raise RuntimeError("invalid deferred request ownership")
+        _current.deferred = (activate, abort)
+
+    def enable_native_ingress(self):
+        from drlink_mcp_runtime import open_native_listener_accept, open_native_framed_stream
+        self.native_framed_stream = open_native_framed_stream()
+        accept = open_native_listener_accept()
+        if accept is None:
+            return
+        # Existing socketserver selector remains the readiness authority.
+        # accept4 cannot block if a ready connection disappears first.
+        self.socket.setblocking(False)
+        self.native_accept = accept
+        self._ingress_pool = IngressWorkers(int(self.max_concurrent)+int(self.max_parked))
+
+    def get_request(self):
+        native = getattr(self, "native_accept", None)
+        if native is not None:
+            return native.accept(self.socket)
+        return super().get_request()
+
+    def enable_native_deferred(self):
+        from drlink_mcp_runtime import open_native_deadline_queue
+        queue = open_native_deadline_queue(int(self.max_parked))
+        # Reserve non-claim application capacity inside the existing global
+        # active limit. Both newly admitted and resumed claims use this gate.
+        # TLS/header parsing is still bounded by the shared ingress limit;
+        # an unauthenticated connection flood is not a classified claim.
+        self._claim_sem = None
+        if queue is not None and self.max_concurrent > 1:
+            reserve = min(4, max(1, int(self.max_concurrent) // 4))
+            self._claim_sem = threading.BoundedSemaphore(int(self.max_concurrent) - reserve)
+        self.native_deferred = (DeferredRequests(self, queue)
+                                if queue is not None else None)
+
+    def try_claim_work(self):
+        gate = getattr(self, "_claim_sem", None)
+        return gate is None or gate.acquire(blocking=False)
+
+    def release_claim_work(self):
+        gate = getattr(self, "_claim_sem", None)
+        if gate is not None:
+            gate.release()
+
+    def service_actions(self):
+        from drlink_mcp_runtime import publish_runtime_metrics
+        publish_runtime_metrics()
+        super().service_actions()
+
+    def server_close(self):
+        try:
+            ingress = getattr(self, "_ingress_pool", None)
+            if ingress is not None:
+                ingress.close()
+            deferred = getattr(self, "native_deferred", None)
+            if deferred is not None:
+                deferred.close()
+        finally:
+            super().server_close()
+
+    def closed_requests_drained(self):
+        """Nonblocking retirement observation after listener/accept-loop close.
+
+        Only owners that prohibit deferral may use this proof. Do not join
+        a request under a lifecycle lock it might need to finish.
+        """
+        if self.socket.fileno()!=-1 or self.max_parked!=0:
+            return False
+        with self._parked_lock:
+            if self._parked:
+                return False
+        acquired=0
+        try:
+            for _ in range(int(self.max_concurrent)):
+                if not self._slot_sem.acquire(blocking=False):
+                    return False
+                acquired+=1
+            pool=getattr(self,"_ingress_pool",None)
+            return pool is None or pool.drained()
+        finally:
+            for _ in range(acquired):
+                self._slot_sem.release()
 
     def _try_park(self) -> bool:
         """Count one parked request; refuse above ``max_parked``."""
@@ -95,6 +187,8 @@ class BoundedThreadingMixIn:
         def run():
             sock = request
             _current.server = self
+            _current.deferred = None
+            completed = False
             try:
                 try:
                     sock = self.prepare_request(request, client_address)
@@ -114,13 +208,30 @@ class BoundedThreadingMixIn:
                         except OSError as exc:
                             _LOG.debug("bounded server request shutdown failed (%s)", type(exc).__name__)
                 else:
-                    try:
-                        self.shutdown_request(sock)
-                    except OSError as exc:
-                        _LOG.debug("bounded server request shutdown failed (%s)", type(exc).__name__)
+                    completed = True
+                    if _current.deferred is None:
+                        try:
+                            self.shutdown_request(sock)
+                        except OSError as exc:
+                            _LOG.debug("bounded server request shutdown failed (%s)", type(exc).__name__)
             finally:
+                deferred = _current.deferred
+                _current.deferred = None
                 _current.server = None
                 self._slot_sem.release()
+                if deferred is not None:
+                    activate, abort = deferred
+                    if completed:
+                        activate()
+                    else:
+                        abort()
+
+        pool = getattr(self, "_ingress_pool", None)
+        if pool is not None:
+            if not pool.submit(run):
+                self._slot_sem.release()
+                close_quietly(request)
+            return
 
         t = threading.Thread(target=run)
         t.daemon = self.daemon_threads
@@ -136,6 +247,219 @@ class BoundedThreadingMixIn:
                              type(exc).__name__)
             close_quietly(request)
             return
+
+
+class IngressWorkers:
+    """Reusable, bounded daemon workers for existing TLS/HTTP handlers.
+
+    One admitted task is backed by a worker reservation, not an unbounded
+    executor backlog. Retain the old active + parked maximum even for
+    legacy persistent requests. Idle workers retire. Shutdown preserves
+    the existing daemon semantics for long-lived installer tunnels.
+    """
+    def __init__(self, capacity, idle_seconds=30):
+        if capacity < 1:
+            raise ValueError("invalid ingress capacity")
+        self.capacity, self.idle_seconds = capacity, idle_seconds
+        self._cond = threading.Condition()
+        self._tasks = deque()
+        self._admitted = 0
+        self._count = 0
+        self._closed = False
+
+    def submit(self, task):
+        with self._cond:
+            if self._closed or self._admitted >= self.capacity:
+                return False
+            self._tasks.append(task)
+            self._admitted += 1
+            if self._admitted > self._count:
+                self._count += 1
+                try:
+                    threading.Thread(target=self._run, name="drlink-ingress",
+                                     daemon=True).start()
+                except Exception as exc:
+                    self._tasks.pop()
+                    self._admitted -= 1
+                    self._count -= 1
+                    _LOG.warning("ingress worker start failed (%s)", type(exc).__name__)
+                    return False
+            self._cond.notify()
+            return True
+
+    def _run(self):
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._tasks or self._closed,
+                                    timeout=self.idle_seconds)
+                if not self._tasks:
+                    self._count -= 1
+                    return
+                task = self._tasks.popleft()
+            try:
+                task()
+            except BaseException as exc:
+                _LOG.warning("ingress worker failed (%s)", type(exc).__name__)
+            finally:
+                # Nobody waits for a finished task. Waking the idle workers here would cost
+                # every request one wake-up of each of them.
+                with self._cond:
+                    self._admitted -= 1
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def drained(self):
+        with self._cond:
+            return self._closed and not self._tasks and self._admitted==0 and self._count==0
+
+
+class DeferredRequests:
+    """Bounded native readiness queue + a fixed continuation worker pool.
+
+    No request waits on a dedicated thread. Each token retains its capacity
+    through dispatch/resume; the original server's active slot is required
+    before running any continuation. No TLS or application parsing here.
+    """
+    MAX_RESUME_WORKERS = 4
+
+    def __init__(self, server, queue):
+        self.server, self.queue = server, queue
+        self._lock = threading.Lock()
+        self._tasks = {}
+        self._closed = False
+        workers = min(self.MAX_RESUME_WORKERS, max(1, int(server.max_concurrent)//2))
+        self._workers = threading.BoundedSemaphore(workers)
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers,
+                                                          thread_name_prefix="drlink-resume")
+        self._dispatcher = threading.Thread(target=self._dispatch,
+                                            name="drlink-native-wait", daemon=True)
+        try:
+            self._dispatcher.start()
+        except BaseException:
+            self.queue.stop()
+            self._pool.shutdown(wait=True)
+            self.queue.close()
+            raise
+
+    def reserve(self, task):
+        with self._lock:
+            if self._closed:
+                return 0
+            if not self.server._try_park():
+                return 0
+            token = 0
+            try:
+                token = self.queue.reserve()
+                if token:
+                    self._tasks[token] = task
+                    return token
+            except BaseException:
+                # No continuation owns the parked slot until reserve and
+                # task registration both succeed.
+                try:
+                    if token:
+                        self.queue.remove(token)
+                finally:
+                    self.server._unpark()
+                raise
+            self.server._unpark()
+            return 0
+
+    def arm(self, token, delay=0):
+        try:
+            armed = self.queue.arm(token, delay)
+        except Exception as exc:
+            _LOG.warning("deferred request arm failed (%s)", type(exc).__name__)
+            armed = False
+        if not armed:
+            self.cancel(token)
+
+    def notify(self, token):
+        self.queue.notify(token)
+
+    def cancel(self, token):
+        with self._lock:
+            task = self._tasks.pop(token, None)
+            try:
+                self.queue.remove(token)
+            except Exception as exc:
+                # The native queue may now be unhealthy, but the Python
+                # request and parked permit remain our cleanup responsibility.
+                _LOG.warning("deferred request removal failed (%s)", type(exc).__name__)
+        if task is not None:
+            try:
+                task.close()
+            except Exception as exc:
+                _LOG.warning("deferred request cleanup failed (%s)", type(exc).__name__)
+            finally:
+                self.server._unpark()
+
+    def _dispatch(self):
+        while True:
+            self._workers.acquire()
+            token = self.queue.take()
+            if not token:
+                self._workers.release()
+                return
+            # Claim continuations cannot consume reserved non-claim work.
+            # Acquire without waiting for a claim permit while holding ingress.
+            if not self.server.try_claim_work():
+                self._workers.release()
+                self.arm(token, .01)
+                continue
+            if not self.server._slot_sem.acquire(timeout=.1):
+                self.server.release_claim_work()
+                self._workers.release()
+                self.arm(token, .01)
+                continue
+            with self._lock:
+                task = self._tasks.get(token)
+            if task is None:
+                self.server._slot_sem.release()
+                self.server.release_claim_work()
+                self._workers.release()
+                continue
+            try:
+                self._pool.submit(self._resume, token, task)
+            except RuntimeError:
+                self.server._slot_sem.release()
+                self.server.release_claim_work()
+                self._workers.release()
+                self.cancel(token)
+
+    def _resume(self, token, task):
+        delay = None
+        try:
+            delay = task.step()
+        except Exception as exc:
+            _LOG.warning("deferred request failed (%s)", type(exc).__name__)
+        finally:
+            try:
+                if delay is None:
+                    self.cancel(token)
+                else:
+                    self.arm(token, delay)
+            finally:
+                self.server._slot_sem.release()
+                self.server.release_claim_work()
+                self._workers.release()
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.queue.stop()
+        self._dispatcher.join()
+        self._pool.shutdown(wait=True)
+        with self._lock:
+            tokens = list(self._tasks)
+        for token in tokens:
+            self.cancel(token)
+        self.queue.close()
 
 
 @contextlib.contextmanager
@@ -174,3 +498,224 @@ def close_quietly(sock: Optional[socket.socket]) -> None:
         sock.close()
     except OSError as exc:
         _LOG.warning("bounded server socket close failed (%s)", type(exc).__name__)
+
+
+class CallbackRequest:
+    """One callback connection: the request it carries and where its answer goes."""
+    __slots__ = ("sock", "buffer", "deadline", "method", "target", "body")
+
+    def __init__(self, sock, deadline):
+        self.sock, self.deadline = sock, deadline
+        self.buffer = bytearray()
+        self.method = self.target = ""
+        self.body = None  # None: the framing was not acceptable
+
+    def feed(self, data) -> bool:
+        """Add received bytes; True once the request is complete or can never be."""
+        self.buffer += data
+        end = self.buffer.find(b"\r\n\r\n")
+        if end < 0:
+            return len(self.buffer) > CallbackServer.max_head
+        if not self.method:
+            self._parse_head(bytes(self.buffer[:end]))
+        if self.body is None:
+            return True
+        size = self.body
+        if len(self.buffer) - end - 4 < size:
+            return False
+        self.body = bytes(self.buffer[end + 4:end + 4 + size])
+        return True
+
+    def _parse_head(self, head):
+        """Set method, target and the declared body length. Ambiguous framing leaves ``body`` None."""
+        lines = head.split(b"\r\n")
+        words = lines[0].decode("latin-1").split(" ")
+        self.method, self.target = (words[0], words[1]) if len(words) == 3 else ("?", "")
+        lengths = []
+        for line in lines[1:]:
+            name, colon, value = line.partition(b":")
+            name = name.lower()
+            if not colon or name != name.strip() or name == b"transfer-encoding":
+                return
+            if name == b"content-length":
+                lengths.append(value.strip())
+        length = lengths[0] if lengths else b"0"
+        if len(lengths) < 2 and length.isdigit() and len(length) < 10 and int(length) <= CallbackServer.max_body:
+            self.body = int(length)
+
+
+class CallbackServer:
+    """Answers short JSON callbacks of a local process from one thread, without a thread per connection.
+
+    A connection costs a buffer, not a worker, so a burst reaches the application at once and the application -
+    not the order of arrival - decides who is served and who is refused. ``application`` gets:
+
+      - ``attach(server)`` / ``close()``: life cycle
+      - ``request(req)``: a complete request, on the server thread; must not block
+      - ``tick(now) -> seconds``: called after each turn; returns when it wants the next one at the latest
+
+    It answers each request once, from any thread, with ``server.reply(req, status, payload)``.
+    """
+
+    max_head, max_body = 65536, 1048576
+    request_queue_size = 1024
+    max_incomplete = 1024    # connections whose request has not arrived completely
+    request_timeout = 5.0    # for the request to arrive
+
+    def __init__(self, address, application):
+        family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
+        self.socket = socket.socket(family, socket.SOCK_STREAM)
+        self._selector = selectors.DefaultSelector()
+        self._waker, self._woken = socket.socketpair()
+        self._stop, self._stopped = threading.Event(), threading.Event()
+        self._stopped.set()
+        self._incomplete = OrderedDict()  # request -> None, oldest first
+        self._answers = deque()
+        self._thread = None
+        self.application = application
+        try:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.socket.bind(address)
+            self.socket.listen(self.request_queue_size)
+            self.server_address = self.socket.getsockname()
+            for end in (self.socket, self._waker, self._woken):
+                end.setblocking(False)
+            self._selector.register(self.socket, selectors.EVENT_READ, None)
+            self._selector.register(self._woken, selectors.EVENT_READ, self._woken)
+            application.attach(self)
+        except BaseException:
+            self.server_close()
+            raise
+
+    def serve_forever(self, poll_interval=0.5):
+        self._thread = threading.get_ident()
+        self._stopped.clear()
+        wait = 0.0
+        try:
+            while not self._stop.is_set():
+                for key, _mask in self._selector.select(max(0.0, min(wait, poll_interval))):
+                    if key.data is None:
+                        self._accept()
+                    elif key.data is self._woken:
+                        self._drain_wakeups()
+                    else:
+                        self._receive(key.data)
+                now = time.monotonic()
+                self._expire_incomplete(now)
+                wait = self.application.tick(now)
+                self._send_answers()
+                if self._answers:
+                    wait = 0.0
+        finally:
+            self._thread = None
+            self._stopped.set()
+
+    def shutdown(self):
+        self._stop.set()
+        self._wake()
+        self._stopped.wait()
+
+    def server_close(self):
+        self.application.close()
+        for req in list(self._incomplete):
+            close_quietly(req.sock)
+        self._incomplete.clear()
+        while self._answers:
+            close_quietly(self._answers.popleft()[0].sock)
+        self._selector.close()
+        for end in (self.socket, self._waker, self._woken):
+            close_quietly(end)
+
+    def reply(self, req, status, payload):
+        self._answers.append((req, status, payload))
+        if threading.get_ident() != self._thread:
+            self._wake()
+
+    def _wake(self):
+        try:
+            with contextlib.suppress(BlockingIOError):  # full: a wake-up is already on its way
+                self._waker.send(b"\0")
+        except OSError as exc:
+            _LOG.debug("callback server wake-up failed (%s)", type(exc).__name__)
+
+    def _drain_wakeups(self):
+        with contextlib.suppress(BlockingIOError):  # empty
+            while len(self._woken.recv(4096)) == 4096:
+                pass
+
+    def _accept(self):
+        for _ in range(256):  # then give the answers a turn
+            try:
+                sock, _peer = self.socket.accept()
+            except BlockingIOError:
+                return
+            except OSError as exc:
+                _LOG.warning("callback server accept failed (%s)", type(exc).__name__)
+                time.sleep(0.01)
+                return
+            sock.setblocking(False)
+            req = CallbackRequest(sock, time.monotonic() + self.request_timeout)
+            self._incomplete[req] = None
+            if not self._receive(req, registered=False):  # usually the request is already here
+                self._selector.register(sock, selectors.EVENT_READ, req)
+            if len(self._incomplete) > self.max_incomplete:
+                self._abandon(next(iter(self._incomplete)))
+
+    def _receive(self, req, registered=True) -> bool:
+        """Read what has arrived. True when the request has left the incomplete ones."""
+        try:
+            data = req.sock.recv(65536)
+        except BlockingIOError:
+            return False
+        except OSError:
+            data = b""
+        if data and not req.feed(data):
+            return False
+        if registered:
+            self._selector.unregister(req.sock)
+        del self._incomplete[req]
+        if data:
+            self._hand_over(req)
+        elif req.method:  # the body was cut short
+            req.body = None
+            self._hand_over(req)
+        else:
+            close_quietly(req.sock)
+        return True
+
+    def _hand_over(self, req):
+        req.buffer = None
+        try:
+            self.application.request(req)
+        except Exception as exc:
+            _LOG.warning("callback request failed (%s)", type(exc).__name__)
+            self.reply(req, 500, {"reject": True, "reject_reason": "internal error", "unchange": True})
+
+    def _abandon(self, req):
+        self._selector.unregister(req.sock)
+        del self._incomplete[req]
+        if req.method:
+            req.body = None
+            self._hand_over(req)
+        else:
+            close_quietly(req.sock)
+
+    def _expire_incomplete(self, now):
+        while self._incomplete:
+            req = next(iter(self._incomplete))
+            if req.deadline > now:
+                return
+            self._abandon(req)
+
+    def _send_answers(self):
+        for _ in range(len(self._answers)):
+            req, status, payload = self._answers.popleft()
+            body = json.dumps(payload).encode("utf-8")
+            head = "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % (
+                status, http.client.responses.get(status, "Status"), len(body))
+            try:
+                req.sock.sendall(head.encode("latin-1") + body)
+                req.sock.shutdown(socket.SHUT_WR)
+            except OSError as exc:
+                _LOG.debug("callback answer not delivered (%s)", type(exc).__name__)
+            close_quietly(req.sock)

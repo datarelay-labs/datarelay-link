@@ -426,6 +426,7 @@ No changes were applied.
         if ($actual -ne $expected) {
             throw 'ERROR: FRP package SHA256 mismatch'
         }
+        if (-not $StageDirectory) { Stop-FrpWebProcess }
         Expand-FrpZipSafe -ZipPath $tmpZip -DestinationDir $binDir -EntryName 'frpc.exe' | Out-Null
         if (-not (Test-Path -LiteralPath $dest)) {
             throw 'ERROR: frpc.exe extract failed'
@@ -590,6 +591,7 @@ function Invoke-FrpInterruptedEngineRecovery {
             Stop-FrpClient | Out-Null
             if ((Get-FrpClientStatus).Running) { throw 'ERROR: relay shutdown could not be verified' }
         }
+        Stop-FrpWebProcess
         foreach ($name in $targets.Keys) {
             $dest = $targets[$name]
             $expectedHash = $j.snapshot_sha256.$name
@@ -1835,6 +1837,8 @@ function Invoke-FrpZeroTouch {
         # single-use Bootstrap Ticket.
         Initialize-FrpDirectories
         Protect-FrpExecutionTree
+        # The proxy of this command, before the first request; an earlier attempt's does not remain.
+        Write-FrpCustomerProxy -Proxy $(if ($env:DRLINK_CUSTOMER_PROXY) { ConvertTo-FrpCustomerProxy -Url $env:DRLINK_CUSTOMER_PROXY })
         $machineId = Get-FrpOrCreateClientId
         if (-not $Hostname) {
             $Hostname = $env:COMPUTERNAME

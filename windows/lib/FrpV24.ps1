@@ -25,12 +25,13 @@ function Get-FrpV24MgmtOperation {
     param([string]$Method, [string]$Path)
     $m = ([string]$Method).ToUpperInvariant()
     if ($m -eq 'GET' -and $Path -eq '/v1/catalog') { return 'catalog.read' }
-    if ($m -eq 'POST' -and $Path -eq '/v1/remote-services') { return 'remote-service.set' }
+    if ($m -eq 'POST' -and $Path -in @('/v1/remote-services','/v1/web-publications')) { return 'remote-service.set' }
     if ($m -eq 'POST' -and $Path -eq '/v1/remote-services-status') { return 'remote-service.status' }
+    if ($m -eq 'POST' -and $Path -eq '/v1/web-connection') { return 'web.connection' }
     if ($m -eq 'POST' -and $Path -eq '/v1/agent-lifecycle') { return 'agent.lifecycle' }
     if ($m -eq 'POST' -and $Path -eq '/v1/ai-jobs/claim') { return 'ai-job.claim' }
     if ($m -eq 'POST' -and $Path -eq '/v1/ai-jobs/complete') { return 'ai-job.complete' }
-    if ($m -eq 'DELETE' -and $Path -match '^/v1/remote-services/[^/]+$') { return 'remote-service.delete' }
+    if ($m -eq 'DELETE' -and $Path -match '^/v1/(remote-services|web-publications)/[^/]+$') { return 'remote-service.delete' }
     throw 'ERROR: unsupported management operation'
 }
 
@@ -43,8 +44,13 @@ function Get-FrpV24FixtureResponse {
     }
     if ($Method -eq 'GET' -and $Path -eq '/v1/catalog') {
         $raw = Get-Content -LiteralPath (Join-Path $root 'catalog.json') -Raw
-        return ($raw | ConvertFrom-Json)
+        $fixture = $raw | ConvertFrom-Json
+        if (Test-FrpV24PendingWebCatalogMarker -Catalog $fixture) {
+            throw 'ERROR: pending FQDN catalog requires a dedicated signed protocol fixture'
+        }
+        return $fixture
     }
+    if ($Path -match '^/v1/web-publications(?:/|$)') { throw 'ERROR: pending FQDN requires a dedicated protocol fixture' }
     if ($Method -eq 'DELETE') {
         return [pscustomobject]@{ status = 'DELETED'; name = [Uri]::UnescapeDataString(($Path -split '/')[-1]) }
     }
@@ -75,10 +81,17 @@ function Invoke-FrpV24MgmtRequest {
     param([string]$Method, [string]$Path, $Body = $null, [int]$TimeoutSec = 30)
     $op = Get-FrpV24MgmtOperation -Method $Method -Path $Path
     $aiJob = $op -in @('ai-job.claim', 'ai-job.complete')
+    $webWrite = $Path -match '^/v1/web-publications(?:/|$)'
+    $epochWrite = Test-FrpObjectHasProperty -Object $Body -Name 'expected_server_epoch'
+    $webConnection = $op -eq 'web.connection'
+    $boundWrite = $webWrite -or $epochWrite -or $webConnection
     # A job response must never use the unsigned local fixture adapter.
-    if (-not $aiJob) {
+    if (-not $aiJob -and -not $webConnection) {
         $fixture = Get-FrpV24FixtureResponse -Method $Method -Path $Path -Body $Body
-        if ($null -ne $fixture) { return $fixture }
+        if ($null -ne $fixture) {
+            if ($boundWrite) { throw 'ERROR: versioned publication requires a dedicated signed protocol fixture' }
+            return $fixture
+        }
     }
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
     $base = Get-FrpV24MgmtBaseUrl
@@ -104,14 +117,24 @@ function Invoke-FrpV24MgmtRequest {
     $url = $base.TrimEnd('/') + $Path
     $wireBody = $bodyText
     if ($Method -eq 'GET') { $wireBody = $null }
+    if ($boundWrite -and -not (Read-FrpIdentityMac)) { throw 'ERROR: pending FQDN requires enrolled response key' }
     $raw = Invoke-FrpHttpsJson -Method $Method -Url $url -Body $wireBody -Headers $headers -TimeoutSec $TimeoutSec
     if (-not $raw) {
         if ($aiJob) { throw 'ERROR: missing signed AI job response' }
+        if ($boundWrite) { throw 'ERROR: missing signed versioned publication response' }
         return [pscustomobject]@{}
     }
     $data = ConvertFrom-FrpJson -Json $raw
-    if ($data.error) { throw ('ERROR: Server management request failed: {0}' -f [string]$data.error) }
+    if ($data.error) {
+        throw ('ERROR: Server management request failed: {0}' -f [string]$data.error)
+    }
     $props = @($data.PSObject.Properties.Name)
+    $webCatalog = $op -eq 'catalog.read' -and ($props -contains 'pendingWebPublicationCAS' -or
+        $props -contains 'pendingWebPublicationEpoch' -or $props -contains 'ownedPendingWebPublications' -or
+        $props -contains 'pendingWebAssignedHostname')
+    if (($boundWrite -or $webCatalog) -and $props -notcontains 'response_hmac') {
+        throw 'ERROR: missing signed pending FQDN response HMAC'
+    }
     if ($aiJob -and $props -notcontains 'response_hmac') { throw 'ERROR: missing signed AI job response HMAC' }
     if ((Test-FrpObjectHasProperty -Object $Body -Name 'expected_publication_version') -and $props -notcontains 'response_hmac') {
         throw 'ERROR: missing signed publication mutation acknowledgment'
@@ -128,8 +151,14 @@ function Invoke-FrpV24MgmtRequest {
         if (-not (Test-FrpFixedTimeEquals -Left $received -Right $expected -IgnoreCase)) {
             throw 'ERROR: Server management response failed integrity verification'
         }
+        if (($boundWrite -or $webCatalog) -and ($data.request_nonce -isnot [string] -or
+            -not (Test-FrpFixedTimeEquals -Left $data.request_nonce -Right $nonce))) {
+            throw 'ERROR: pending FQDN response nonce integrity verification failed'
+        }
         $data.PSObject.Properties.Remove('response_hmac')
+        if ($boundWrite -or $webCatalog) { $data.PSObject.Properties.Remove('request_nonce') }
     }
+    if ($webCatalog) { @(Get-FrpV24PendingWebRecords -Catalog $data) | Out-Null }
     return $data
 }
 
@@ -137,24 +166,123 @@ function Get-FrpV24CatalogCachePath {
     return (Join-Path (Get-FrpStateDir) 'v24-catalog.json')
 }
 
+function Test-FrpV24PositiveInteger {
+    param($Value)
+    return (($Value -is [int] -or $Value -is [long]) -and $Value -gt 0)
+}
+
+function Test-FrpV24PendingWebCatalogMarker {
+    param($Catalog)
+    foreach ($field in @('pendingWebPublicationCAS','pendingWebPublicationEpoch','ownedPendingWebPublications','pendingWebAssignedHostname')) {
+        if (Test-FrpObjectHasProperty -Object $Catalog -Name $field) { return $true }
+    }
+    return $false
+}
+
+function Get-FrpV24PendingWebRecords {
+    param($Catalog, [switch]$AllowRetained)
+    if (-not (Test-FrpV24PendingWebCatalogMarker -Catalog $Catalog)) {
+        if ($AllowRetained -and (Test-FrpObjectHasProperty -Object $Catalog -Name 'lastObservedPendingWebCatalog')) {
+            $Catalog = $Catalog.lastObservedPendingWebCatalog
+        } else { return }
+    }
+    if (-not (Test-FrpV24PositiveInteger $Catalog.pendingWebPublicationCAS) -or $Catalog.pendingWebPublicationCAS -ne 1 -or
+        $Catalog.pendingWebPublicationEpoch -isnot [string] -or -not $Catalog.pendingWebPublicationEpoch -or
+        $Catalog.ownedPendingWebPublications -isnot [System.Collections.IList]) {
+        throw 'ERROR: invalid pending FQDN Server catalog'
+    }
+    $seen = @{}
+    $records = @()
+    foreach ($row in $Catalog.ownedPendingWebPublications) {
+        if ($null -eq $row -or $row.name -isnot [string] -or -not $row.name -or $seen.ContainsKey($row.name) -or
+            $row.id -isnot [string] -or -not $row.id -or -not (Test-FrpV24PositiveInteger $row.generation) -or
+            $row.server_epoch -cne $Catalog.pendingWebPublicationEpoch -or $row.state -cne 'PENDING_INGRESS' -or
+            $row.publication_mode -cne 'fqdn' -or -not (Test-FrpObjectHasProperty -Object $row -Name 'public_port') -or
+            $null -ne $row.public_port -or $row.desired_enabled -isnot [bool] -or
+            $row.public_hostname -isnot [string] -or -not $row.public_hostname -or
+            $row.application -cnotin @('http','https') -or $row.public_scheme -cnotin @('http','https') -or
+            $row.hostname_intent -cnotin @('auto','explicit') -or -not (Test-FrpObjectHasProperty -Object $row -Name 'tls_mode') -or
+            ($row.public_scheme -ceq 'http' -and $null -ne $row.tls_mode) -or
+            ($row.public_scheme -ceq 'https' -and $row.tls_mode -cnotin @('server','passthrough')) -or
+            ($row.tls_mode -ceq 'passthrough' -and $row.application -cne 'https')) {
+            throw 'ERROR: invalid pending FQDN Server catalog record'
+        }
+        foreach ($field in @('destination','service')) {
+            if (-not (Test-FrpObjectHasProperty -Object $row -Name $field) -or
+                ($null -ne $row.$field -and $row.$field -isnot [string])) { throw 'ERROR: invalid pending FQDN definition' }
+        }
+        if ($row.public_hostname -cmatch '[^\x00-\x7F]' -or
+            (ConvertTo-FrpV24StoredHostname -Value $row.public_hostname) -cne $row.public_hostname -or
+            $row.public_hostname -match '\.(localhost|local|test|invalid|onion)\z') {
+            throw 'ERROR: invalid canonical pending FQDN hostname'
+        }
+        foreach ($key in (Get-FrpV24OriginFieldNames)) {
+            if ((Test-FrpObjectHasProperty -Object $row -Name $key) -and
+                ($row.$key -isnot [string] -or -not $row.$key -or $row.$key -ceq 'none')) {
+                throw 'ERROR: invalid pending FQDN origin intent'
+            }
+        }
+        $origin=Get-FrpV24OriginFields -Record $row
+        $canonical=ConvertTo-FrpV24OriginFields -Values $origin -Application $row.application -TlsMode $row.tls_mode
+        if ((Get-FrpCanonicalJson $canonical) -cne (Get-FrpCanonicalJson $origin)) {throw 'ERROR: invalid pending FQDN origin intent'}
+        $seen[$row.name] = $true
+        $records += $row
+    }
+    return $records
+}
+
+function Get-FrpV24PendingWebRecord {
+    param([string]$Name,$Catalog,[switch]$AllowRetained)
+    foreach ($row in @(Get-FrpV24PendingWebRecords -Catalog $Catalog -AllowRetained:$AllowRetained)) {
+        if ($row.name -ieq $Name) { return $row }
+    }
+    return $null
+}
+
+function Assert-FrpV24NoPendingWebPortMutation {
+    param([string]$Name,$Catalog)
+    if ((Get-FrpV24PendingWebRecord -Name $Name -Catalog $Catalog -AllowRetained) -or
+        (Get-FrpV24PendingWebRecord -Name $Name -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained)) {
+        throw 'ERROR: PUBLICATION_CONFLICT: pending FQDN cannot be interpreted as a legacy port Remote Service; review publication mode'
+    }
+}
+
 function Save-FrpV24CatalogCache {
     param([Parameter(Mandatory=$true)]$Catalog)
     Initialize-FrpDirectories
     $path = Get-FrpV24CatalogCachePath
+    # Keep the last observed FQDN projection in the existing catalog file
+    # across an older Server/downgrade response, without advertising its
+    # cached version as fresh Server authority.
+    $stored = ConvertTo-FrpPlainObject $Catalog
+    $stored.Remove('lastObservedPendingWebCatalog')
+    if (Test-FrpV24PendingWebCatalogMarker -Catalog $Catalog) {
+        @(Get-FrpV24PendingWebRecords -Catalog $Catalog) | Out-Null
+    } elseif (Test-Path -LiteralPath $path) {
+        $prior = ConvertFrom-FrpJson -Json (Get-Content -LiteralPath $path -Raw)
+        $old = @(Get-FrpV24PendingWebRecords -Catalog $prior -AllowRetained)
+        if ($old.Count -gt 0) {
+            $stored['lastObservedPendingWebCatalog'] = @{
+                pendingWebPublicationCAS=1;pendingWebPublicationEpoch=[string]$old[0].server_epoch
+                ownedPendingWebPublications=$old
+            }
+        }
+    }
     $tmp = $path + '.tmp'
-    [System.IO.File]::WriteAllText($tmp, ($Catalog | ConvertTo-Json -Depth 12) + [Environment]::NewLine)
+    [System.IO.File]::WriteAllText($tmp, ($stored | ConvertTo-Json -Depth 12) + [Environment]::NewLine)
     Restrict-FrpFileAcl -Path $tmp
     Move-Item -LiteralPath $tmp -Destination $path -Force
     Restrict-FrpFileAcl -Path $path
 }
 
 function Get-FrpV24Catalog {
+    param([switch]$ReadOnly,[switch]$RequireLive)
     try {
         $catalog = Invoke-FrpV24MgmtRequest -Method GET -Path '/v1/catalog'
-        Save-FrpV24CatalogCache -Catalog $catalog
+        if (-not $ReadOnly) { Save-FrpV24CatalogCache -Catalog $catalog }
         return $catalog
     } catch {
-        if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        if ($RequireLive -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
         $path = Get-FrpV24CatalogCachePath
         if (Test-Path -LiteralPath $path) {
             return ((Get-Content -LiteralPath $path -Raw) | ConvertFrom-Json)
@@ -912,14 +1040,100 @@ function Get-FrpV24RemoteRecord {
     return $null
 }
 
-function Format-FrpV24RemoteRecord {
-    param($Item)
-    if ($null -eq $Item) { return '' }
-    $endpoint = '-'
-    if ($Item.pending_allocation -eq $true) { $endpoint = 'Pending allocation' }
-    elseif ($Item.remote_port) {
-        $endpoint = $(if ($Item.endpoint_host) { ('{0}:{1}' -f $Item.endpoint_host, $Item.remote_port) } else { [string]$Item.remote_port })
+function Format-FrpV24ConnectionEndpoint {
+    param($Item, $Catalog)
+    if ($Item.pending_allocation -eq $true -or $null -eq $Item.remote_port) { return 'Pending allocation' }
+    $port = 0
+    if (-not [int]::TryParse([string]$Item.remote_port, [ref]$port) -or $port -lt 1 -or $port -gt 65535) { return '-' }
+    $address = ([string]$Item.endpoint_host).Trim()
+    if ($address.StartsWith('[') -and $address.EndsWith(']')) { $address = $address.Substring(1,$address.Length-2) }
+    if (-not $address -or $address -in @('-','pending','unconfigured') -or $address.Contains('%')) { return '-' }
+    $ip = $null
+    if ([System.Net.IPAddress]::TryParse($address, [ref]$ip)) {
+        $address = $ip.ToString()
+    } else {
+        $address = $address.TrimEnd('.').ToLowerInvariant()
+        if (-not $address -or $address.Length -gt 253) { return '-' }
+        foreach ($label in $address.Split('.')) {
+            if ($label.Length -gt 63 -or $label -cnotmatch '^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\z') { return '-' }
+        }
     }
+    $authority = if ($address.Contains(':')) { '[' + $address + ']' } else { $address }
+    $endpoint = '{0}:{1}' -f $authority,$port
+    $name = [string]$Item.service_object
+    if (-not $name) { $name = [string]$Item.preset }
+    $matches = @($Catalog.serviceObjects | Where-Object { $_ -and [string]$_.name -ieq $name })
+    $protocol = ''
+    if ($matches.Count -eq 1) {
+        $obj = $matches[0]
+        if ([string]$obj.type -notin @('tcp','fixed-tcp')) { return $endpoint }
+        $application = [string]$obj.application
+        if ($application -in @('http','https')) { $protocol = $application }
+        elseif ([string]$obj.name -ieq 'ssh' -and [string]$obj.port -eq '22') { $protocol = 'ssh' }
+        elseif ([string]$obj.name -ieq 'rdp' -and [string]$obj.port -eq '3389') { $protocol = 'rdp' }
+        elseif (-not $application) {
+            $protocol = switch ([string]$obj.port) { '22' {'ssh'} '80' {'http'} '443' {'https'} '3389' {'rdp'} }
+        }
+    } elseif ($matches.Count -eq 0) {
+        # Legacy records without application metadata: display-only origin port hint.
+        if ([string]$Item.preset -in @('ssh','http','https','rdp')) { $protocol = [string]$Item.preset }
+        else { $protocol = switch ([string]$Item.local_port) { '22' {'ssh'} '80' {'http'} '443' {'https'} '3389' {'rdp'} } }
+    }
+    switch ($protocol) {
+        'ssh' { return ('ssh -p {0} <username>@{1}' -f $port,$address) }
+        'http' { return ('http://{0}' -f $endpoint) }
+        'https' { return ('https://{0}' -f $endpoint) }
+        'rdp' { return ('mstsc /v:{0}' -f $endpoint) }
+        default { return $endpoint }
+    }
+}
+
+function Read-FrpV24ReviewCatalog {
+    $path = Get-FrpV24CatalogCachePath
+    if (Test-Path -LiteralPath $path) {
+        return (ConvertFrom-FrpJson -Json (Get-Content -LiteralPath $path -Raw))
+    }
+    return $null
+}
+
+function Read-FrpV24DisplayCatalog {
+    # Display only: no network request, cache mutation or authority claim.
+    $path = Get-FrpV24CatalogCachePath
+    if (Test-Path -LiteralPath $path) {
+        try { return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -ErrorAction Stop) } catch { return $null }
+    }
+    return $null
+}
+
+function Get-FrpV24ObservedWebCatalog {
+    # Authenticated read only. Never rewrite the cache from show or interpret
+    # a legacy/unavailable catalog as deletion of a retained FQDN.
+    $cached=Read-FrpV24ReviewCatalog
+    if (-not (Test-FrpIsEnrolled)) { return $cached }
+    try {
+        $live=Get-FrpV24Catalog -ReadOnly -RequireLive
+        if (Test-FrpV24PendingWebCatalogMarker -Catalog $live) {
+            @(Get-FrpV24PendingWebRecords -Catalog $live) | Out-Null
+            return $live
+        }
+    } catch {
+        if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+    }
+    return $cached
+}
+
+function Resolve-FrpV24PendingWebForEdit {
+    param([Parameter(Mandatory=$true)][string]$Name)
+    $cached=Get-FrpV24PendingWebRecord -Name $Name -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained
+    if ($cached) { return $cached }
+    if (Get-FrpV24RemoteRecord -Name $Name) { return $null }
+    return (Get-FrpV24PendingWebRecord -Name $Name -Catalog (Get-FrpV24ObservedWebCatalog) -AllowRetained)
+}
+
+function Format-FrpV24RemoteRecord {
+    param($Item, $Catalog)
+    if ($null -eq $Item) { return '' }
+    $endpoint = Format-FrpV24ConnectionEndpoint -Item $Item -Catalog $Catalog
     $destination = [string]$Item.destination
     if (-not $destination) { $destination = [string]$Item.local_ip }
     $service = [string]$Item.service_object
@@ -941,20 +1155,81 @@ function Format-FrpV24RemoteRecord {
     elseif ($Item.pending_publication) { $lines += '  Publication : Pending Server acknowledgment' }
     return ($lines -join [Environment]::NewLine)
 }
+function Format-FrpV24OutsideCheck {
+    # The same words as drlink_web_check.describe.
+    param($Result)
+    if (-not $Result) { return 'not checked yet' }
+    $words=@{VERIFIED='verified from DNS to the service';NOT_READY='not ready';DNS_NOT_SET='DNS is not set';
+        DNS_ELSEWHERE='DNS points elsewhere';DNS_UNKNOWN='DNS does not answer';UNREACHABLE='not reachable';
+        TLS_FAILED='TLS fails';NOT_ALLOWED='not confirmed';SERVICE_FAILED='the service does not answer'}
+    $text=if ($words.ContainsKey([string]$Result.state)) {$words[[string]$Result.state]} else {'not checked'}
+    if ($Result.state -cne 'VERIFIED') { if ($Result.detail) { $text+=' - '+$Result.detail } }
+    elseif ((Test-FrpObjectHasProperty -Object $Result -Name 'trusted') -and $Result.trusted -eq $false) {
+        $text+='; the certificate is not from a public authority'
+    }
+    $age=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-[long]$Result.checked_at
+    if ($age -gt 900) { $text+=' (no recent check)' }
+    return $text
+}
+
+function Format-FrpV24PendingWebRecord {
+    param($Row,$Running=@())
+    $origin=Get-FrpV24OriginFields -Record $Row
+    $outside=if (Test-FrpObjectHasProperty -Object $Row -Name 'external') {$Row.external} else {$null}
+    $dns=if (Test-FrpObjectHasProperty -Object $Row -Name 'dns') {$Row.dns} else {$null}
+    $ready=[bool]$Row.desired_enabled -and (Test-FrpWebServiceRunning -Name $Row.name -Running $Running)
+    $verified=$ready -and -not $dns -and $outside -and $outside.state -ceq 'VERIFIED'
+    $advice=if ($dns) {$dns.advice} elseif ($outside) {$outside.advice} else {$null}
+    return (@(
+        ('Remote Service: {0}' -f $Row.name)
+        ('  Destination : {0}' -f $Row.destination)
+        ('  Service     : {0}' -f $Row.service)
+        ('  State       : {0}' -f $(if (-not $Row.desired_enabled) {'DISABLED'}
+            elseif ($verified) {'INGRESS_READY (visitors reach the name; target health not verified)'}
+            elseif ($ready) {'UNVERIFIED (connected for this hostname; not confirmed from outside yet)'}
+            else {'PENDING_INGRESS (reserved; the Server shows why it is not published)'}))
+        ('  Publication : FQDN ({0})' -f $(if ($Row.hostname_intent -ceq 'auto') {'automatic name'} else {'chosen name'}))
+        ('  {0}: {1}://{2} ({3})' -f $(if ($verified) {'Endpoint    '} else {'Proposed URL'}),$Row.public_scheme,$Row.public_hostname,
+            $(if ($verified) {'Remote Access policy applies'} else {'not verified from outside yet'}))
+        if ($Row.desired_enabled) {
+            if ($dns) {('  DNS         : {0}' -f $dns.detail)} else {('  From outside: {0}' -f (Format-FrpV24OutsideCheck $outside))}
+            if ($advice) {('  To do       : {0}' -f $advice)}
+        }
+        if ((Test-FrpObjectHasProperty -Object $Row -Name 'previous_hostname') -and $Row.previous_hostname) {
+            ('  Replaces    : {0} keeps working until the new hostname is verified; then it is withdrawn.' -f $Row.previous_hostname)
+            ('                To keep it: set remote-service {0} hostname {1}' -f $Row.name,$Row.previous_hostname)
+        } else {('  Change name : set remote-service {0} hostname <NAME|FQDN|auto>' -f $Row.name)}
+        ('  Application : {0}' -f $Row.application)
+        ('  TLS Mode    : {0}' -f $(if ($Row.tls_mode) {$Row.tls_mode} else {'none'}))
+        foreach ($key in (Get-FrpV24OriginFieldNames)) {
+            if ($origin.ContainsKey($key)) {('  {0}: {1}' -f $key,$origin[$key])}
+        }
+    ) -join [Environment]::NewLine)
+}
 function Show-FrpV24RemoteServices {
     if (-not (Test-Path -LiteralPath (Get-FrpStatePath))) {
         Write-Host 'No Remote Services configured.'
         return 0
     }
     $map = ConvertTo-FrpV24RemoteMap
-    if ($map.Count -eq 0) {
+    $catalog = Read-FrpV24DisplayCatalog
+    $pending = @(Get-FrpV24PendingWebRecords -Catalog (Get-FrpV24ObservedWebCatalog) -AllowRetained)
+    if ($map.Count -eq 0 -and $pending.Count -eq 0) {
         Write-Host 'No Remote Services configured.'
     }
+    $running = @(if ($pending.Count) { Get-FrpWebRunningNames })
+    foreach ($row in $pending) {
+        Write-Host (Format-FrpV24PendingWebRecord -Row $row -Running $running)
+        Write-Host ''
+        if ($map.Contains([string]$row.name)) { Write-Host 'WARNING: conflicting legacy local state; review before changing publication.' }
+    }
     foreach ($key in @($map.Keys | Sort-Object)) {
+        if (@($pending | Where-Object { $_.name -ieq $key }).Count -gt 0) { continue }
         $item = $map[$key]
-        Write-Host (Format-FrpV24RemoteRecord -Item $item)
+        Write-Host (Format-FrpV24RemoteRecord -Item $item -Catalog $catalog)
         Write-Host ''
     }
+    if ($map.Count -gt 0) { Write-Host 'Replace <username> with your SSH login name. Legacy standard-port hints do not verify target application availability.' }
     foreach ($entry in @(Get-FrpV24PendingDeletes)) {
         Write-Host ('Pending Server release: {0} ({1})' -f $entry.name,$(if ($entry.conflict) {'CONFLICT; review before retrying'} else {'retained until acknowledged'}))
     }
@@ -968,11 +1243,19 @@ function Show-FrpV24RemoteService {
         return 1
     }
     $item = Get-FrpV24RemoteRecord -Name $Name
+    $catalog = Read-FrpV24DisplayCatalog
+    $pending = Get-FrpV24PendingWebRecord -Name $Name -Catalog (Get-FrpV24ObservedWebCatalog) -AllowRetained
+    if ($pending) {
+        Write-Host (Format-FrpV24PendingWebRecord -Row $pending -Running (Get-FrpWebRunningNames))
+        if ($item) { Write-Host 'WARNING: conflicting legacy local state; review before changing publication.' }
+        return 0
+    }
     if ($null -eq $item) {
         Write-Host ('ERROR: Remote Service not found: {0}' -f $Name)
         return 1
     }
-    Write-Host (Format-FrpV24RemoteRecord -Item $item)
+    Write-Host (Format-FrpV24RemoteRecord -Item $item -Catalog $catalog)
+    Write-Host 'Replace <username> with your SSH login name. Legacy standard-port hints do not verify target application availability.'
     return 0
 }
 function Convert-FrpV24AckToRecord {
@@ -1046,6 +1329,7 @@ function Assert-FrpV24UniqueBinding {
 
 function Get-FrpV24ExpectedPublicationVersion {
     param([string]$Name,$Existing,$Catalog)
+    Assert-FrpV24NoPendingWebPortMutation -Name $Name -Catalog $Catalog
     # A saved observation takes precedence over any subsequently fetched
     # catalog; refreshing a queued write's base would defeat compare-and-set.
     $queued = @(Get-FrpV24PendingDeletes | Where-Object { [string]$_.name -ieq $Name })
@@ -1076,6 +1360,9 @@ function Get-FrpV24ExpectedPublicationVersion {
         [int]$pub.target_port -ne [int]$Existing.local_port -or
         [string]$pub.target_host -ine [string]$Existing.local_ip -or
         [bool]$pub.enabled -ne [bool]$Existing.enabled -or
+        ((Test-FrpObjectHasProperty -Object $Existing -Name 'public_hostname') -and
+            ((-not (Test-FrpObjectHasProperty -Object $pub -Name 'public_hostname')) -or
+             [string]$pub.public_hostname -cne [string]$Existing.public_hostname)) -or
         ($Existing.v24_remote_service -and
             ([string]$pub.destination -ine [string]$Existing.destination -or
              [string]$pub.service -ine [string]$Existing.service_object))) {
@@ -1101,6 +1388,11 @@ function Get-FrpV24MatchingPublication {
         [string]$pub.target_host -ine [string]$Item.local_ip -or
         ($Item.remote_port -and [int]$pub.endpoint_port -ne [int]$Item.remote_port) -or
         ([bool]$Item.enabled -and [int]$pub.endpoint_port -lt 1)) { return $null }
+    # Never treat a stale alias as acknowledgement of a queued hostname edit.
+    if (Test-FrpObjectHasProperty -Object $Item -Name 'public_hostname') {
+        if (-not (Test-FrpObjectHasProperty -Object $pub -Name 'public_hostname') -or
+            [string]$pub.public_hostname -cne [string]$Item.public_hostname) { return $null }
+    }
     if ($Item.publication_id -and [string]$pub.publication_id -cne [string]$Item.publication_id) { return $null }
     if ($Item.publication_generation -and [int64]$pub.generation -lt [int64]$Item.publication_generation) { return $null }
     $objects=@($Catalog.serviceObjects | Where-Object {
@@ -1124,6 +1416,7 @@ function Get-FrpV24MatchingPublication {
 function Get-FrpV24ReviewedPublicationVersion {
     param([string]$Name,[string]$Action)
     $catalog=Invoke-FrpV24MgmtRequest -Method GET -Path '/v1/catalog'
+    Assert-FrpV24NoPendingWebPortMutation -Name $Name -Catalog $catalog
     if ($catalog.publicationVersionCAS -ne 1) { throw 'ERROR: PUBLICATION_CONFLICT: live Server version verification required' }
     $matches=@($catalog.ownedRemoteServices | Where-Object { $_ -and [string]$_.name -ieq $Name })
     if ($matches.Count -gt 1) { throw 'ERROR: duplicate Server publication authority' }
@@ -1181,6 +1474,439 @@ function Set-FrpV24PublicationConflict {
     }
 }
 
+# Local schema validation for a DNS alias; the Server remains authoritative
+# for reservation conflicts and canonical acknowledged identity.
+function ConvertTo-FrpV24StoredHostname {
+    # With Domain, one label such as portal means portal.<Domain>, as on the Server.
+    param([AllowNull()][AllowEmptyString()][string]$Value,[AllowNull()][AllowEmptyString()][string]$Domain)
+    $name = ([string]$Value).Trim().TrimEnd('.').ToLowerInvariant()
+    if (-not $name) { return '' }
+    if ($Domain -and -not $name.Contains('.')) { $name = "$name.$Domain" }
+    # Unicode input must reach the Server unchanged: its IDNA contract
+    # differs from platform-dependent .NET IDNA (F012). Preview may retain
+    # raw intent, but only the authoritative Server can canonicalize it.
+    if ($Value -cmatch '[^\x00-\x7F]') {
+        if ($Value.Trim() -match '[\s/:*?#@]' -or $Value.Contains('\')) { throw 'ERROR: public hostname must be a valid DNS name' }
+        return $Value.Trim()
+    }
+    $ip = $null
+    if ($name.Length -gt 253 -or -not $name.Contains('.') -or
+        [System.Net.IPAddress]::TryParse($name, [ref]$ip)) {
+        throw 'ERROR: public hostname must be a fully qualified DNS name, not an IP address'
+    }
+    foreach ($label in $name.Split('.')) {
+        if ($label.Length -gt 63 -or $label -cnotmatch '^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\z') {
+            throw 'ERROR: public hostname must be a valid DNS name'
+        }
+    }
+    return $name
+}
+
+function ConvertTo-FrpV24PublicHostnameChange {
+    param([AllowNull()][AllowEmptyString()][string]$Stored,
+          [AllowNull()][AllowEmptyString()][string]$Candidate,
+          [AllowNull()][AllowEmptyString()][string]$Domain)
+    $previous = [string]$Stored
+    $invalidPrevious = $false
+    try { $previous = ConvertTo-FrpV24StoredHostname -Value $Stored }
+    catch { $invalidPrevious = $true }
+    if ($invalidPrevious -and $Candidate -ceq $Stored) { return $previous }
+    $name = ConvertTo-FrpV24StoredHostname -Value $Candidate -Domain $Domain
+    if ($name -ceq $previous) { return $previous }
+    if ($name -match '\.(localhost|local|test|invalid|onion)\z') {
+        throw 'ERROR: public hostname uses a reserved DNS suffix'
+    }
+    return $name
+}
+
+function Get-FrpV24PendingWebVersion {
+    param($Record)
+    if ($null -eq $Record) { return @{id=$null;generation=$null} }
+    return @{id=[string]$Record.id;generation=[long]$Record.generation}
+}
+
+function Test-FrpV24PendingWebVersionEqual {
+    param($Left,$Right)
+    return ($Left.id -ceq $Right.id -and $Left.generation -eq $Right.generation)
+}
+
+
+function Get-FrpV24OriginFieldNames {
+    return @('origin_host','origin_tls_name','origin_trust_ref')
+}
+
+function Get-FrpV24OriginFields {
+    param($Record)
+    $out=@{}
+    foreach ($key in (Get-FrpV24OriginFieldNames)) {
+        if ($null -ne $Record -and (Test-FrpObjectHasProperty -Object $Record -Name $key)) {
+            if ($null -ne $Record.$key -and $Record.$key -cne 'none') {$out[$key]=$Record.$key}
+        }
+    }
+    return $out
+}
+
+function ConvertTo-FrpV24OriginFields {
+    param($Values,[string]$Application,$TlsMode)
+    $result=@{}
+    foreach ($key in $Values.Keys) {
+        if ($key -cnotin (Get-FrpV24OriginFieldNames)) {throw 'ERROR: invalid origin override field'}
+        $value=$Values[$key]
+        if ($null -eq $value -or $value -ceq 'none') {continue}
+        if ($value -isnot [string] -or -not $value) {throw 'ERROR: invalid origin override'}
+        if ($key -ceq 'origin_trust_ref') {
+            if ($value -cnotmatch '\A[a-z][a-z0-9-]{0,62}\z') {throw 'ERROR: origin trust requires a named Server reference'}
+        } else {
+            $hostPart=$value
+            $portPart=$null
+            if ($key -ceq 'origin_host' -and $value.StartsWith('[')) {
+                if ($value -cnotmatch '\A\[([0-9a-f:]+)\](?::([1-9][0-9]{0,4}))?\z') {throw 'ERROR: invalid canonical IPv6 origin Host'}
+                $ipText=$Matches[1]; $portPart=$Matches[2]
+                $address=$null
+                if (-not [System.Net.IPAddress]::TryParse($ipText,[ref]$address) -or
+                    $address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetworkV6 -or
+                    $address.ToString() -cne $ipText) {throw 'ERROR: invalid canonical IPv6 origin Host'}
+                $hostPart=$null
+            } elseif ($key -ceq 'origin_host' -and $value.Contains(':')) {
+                if ($value -cnotmatch '\A([^:]+):([1-9][0-9]{0,4})\z') {throw 'ERROR: invalid origin Host port'}
+                $hostPart=$Matches[1];$portPart=$Matches[2]
+            }
+            if ($hostPart) {
+                if ($hostPart.Length -gt 253) {throw 'ERROR: invalid origin DNS name'}
+                foreach ($label in $hostPart.Split('.')) {
+                    if ($label -cnotmatch '\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z') {throw 'ERROR: invalid canonical origin DNS name'}
+                }
+                if ($key -ceq 'origin_tls_name' -and $hostPart -match '\A(?:[0-9]{1,3}\.){3}[0-9]{1,3}\z') {
+                    $address=$null
+                    if ([System.Net.IPAddress]::TryParse($hostPart,[ref]$address) -and $address.ToString() -ceq $hostPart) {
+                        throw 'ERROR: origin TLS name must be DNS name'
+                    }
+                }
+            }
+            if ($portPart -and [int]$portPart -gt 65535) {throw 'ERROR: invalid origin Host port'}
+        }
+        $result[$key]=$value
+    }
+    if ($result.Count -and $TlsMode -ceq 'passthrough') {throw 'ERROR: origin overrides are not applicable to TLS passthrough'}
+    if ($Application -cne 'https' -and ($result.ContainsKey('origin_tls_name') -or $result.ContainsKey('origin_trust_ref'))) {
+        throw 'ERROR: origin TLS name/trust require HTTPS origin'
+    }
+    return $result
+}
+
+function Test-FrpV24OriginFieldsEqual {
+    param($Record,$Body)
+    $actual=Get-FrpV24OriginFields -Record $Record
+    $wanted=Get-FrpV24OriginFields -Record $Body.origin_fields
+    return ((Get-FrpCanonicalJson $actual) -ceq (Get-FrpCanonicalJson $wanted))
+}
+
+function Test-FrpV24NewWebFqdnFirst {
+    <#
+    .SYNOPSIS
+      A new service whose Service Object says http or https is published by hostname, when the
+      authenticated Server confirms that it can. The same rule as agent_new_web_fqdn_first.
+    #>
+    param([Parameter(Mandatory=$true)][string]$Name,[Parameter(Mandatory=$true)][string]$Service,$Fields=@{},$Catalog=$null)
+    if ($Fields.Contains('hostname') -and [string]$Fields['hostname'] -ieq 'none') { return $false }
+    if (Get-FrpV24RemoteRecord -Name $Name) { return $false }
+    if ($null -eq $Catalog) {
+        try { $Catalog=Get-FrpV24Catalog -ReadOnly -RequireLive }
+        catch {
+            if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { return $false }
+            $known=Read-FrpV24DisplayCatalog
+            if ($known -and @($known.serviceObjects | Where-Object { $_ -and $_.name -ieq $Service -and $_.type -ceq 'tcp' -and
+                    $_.application -cin @('http','https') }).Count -gt 0) {
+                throw ('ERROR: The Server does not answer, and it names Web services. Run the command again when it does, ' +
+                    'or add publication port. No changes were applied.')
+            }
+            return $false
+        }
+    }
+    if (@($Catalog.ownedRemoteServices | Where-Object { $_ -and $_.name -ieq $Name }).Count -gt 0) { return $false }
+    # An explicit name needs no publication domain on the Server; naming a service does.
+    $support=if ($Fields.Count) {'pendingWebNames'} else {'pendingWebFqdnFirst'}
+    foreach ($field in @('pendingWebPublicationCAS',$support)) {
+        if (-not (Test-FrpObjectHasProperty -Object $Catalog -Name $field) -or -not (Test-FrpV24PositiveInteger $Catalog.$field) -or
+            $Catalog.$field -ne 1) { return $false }
+    }
+    $objects=@($Catalog.serviceObjects | Where-Object { $_ -and $_.name -ieq $Service })
+    return ($objects.Count -eq 1 -and $objects[0].type -ceq 'tcp' -and $objects[0].application -cin @('http','https'))
+}
+
+function Get-FrpV24WebNamePreview {
+    # The name the Server would give now; nothing is taken. $null when this Server cannot say.
+    param([Parameter(Mandatory=$true)][string]$Name,[string]$Hostname='auto',$Catalog)
+    if (-not (Test-FrpObjectHasProperty -Object $Catalog -Name 'pendingWebNames') -or $Catalog.pendingWebNames -ne 1) { return $null }
+    return (Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/web-publications' `
+        -Body @{protocol_version=1;preview=@{name=$Name;hostname=$Hostname}})
+}
+
+function New-FrpV24PendingWebBody {
+    param([string]$Name,$Fields,$Catalog,$Current,$Version,[string]$Epoch)
+    $body = [ordered]@{protocol_version=1;expected_publication_version=$Version;expected_server_epoch=$Epoch}
+    if (-not $current -and (-not $Fields.service -or -not $Fields.Contains('enabled'))) {
+        throw 'ERROR: new FQDN requires service and enabled|disabled; destination defaults to this-host'
+    }
+    $dest = if ($Fields.Contains('destination')) { $Fields.destination } elseif ($current) {$current.destination} else {'this-host'}
+    $service = if ($Fields.Contains('service')) {$Fields.service} else {$current.service}
+    $enabled = if ($Fields.Contains('enabled')) {$Fields.enabled} else {$current.desired_enabled}
+    if ($dest -isnot [string] -or -not $dest.Trim() -or $service -isnot [string] -or -not $service.Trim() -or $enabled -isnot [bool]) {
+        throw 'ERROR: invalid pending FQDN destination, service or desired state'
+    }
+    $matches=@($catalog.serviceObjects | Where-Object { $_ -and $_.name -ieq $service })
+    if ($matches.Count -ne 1) { throw 'ERROR: missing or duplicate Server Service Object for pending FQDN' }
+    $obj = Get-FrpV24ServiceObject -Name $service -Catalog $catalog
+    $app = if ($Fields.Contains('application')) {$Fields.application} elseif ($current) {$current.application} else {$obj.application}
+    $scheme = if ($Fields.Contains('public_scheme')) {$Fields.public_scheme} elseif ($current) {$current.public_scheme} else {$app}
+    $tls = if ($Fields.Contains('tls_mode')) {$Fields.tls_mode} elseif ($current -and $scheme -ceq $current.public_scheme) {$current.tls_mode} elseif ($scheme -ceq 'https') {'server'} else {$null}
+    if ($obj.type -cne 'tcp' -or $app -cnotin @('http','https') -or $scheme -cnotin @('http','https') -or
+        ($scheme -ceq 'http' -and $null -ne $tls) -or ($scheme -ceq 'https' -and $tls -cnotin @('server','passthrough')) -or
+        ($tls -ceq 'passthrough' -and $app -cne 'https') -or
+        ($app -ceq 'https' -and $scheme -ceq 'http' -and -not $Fields.Contains('public_scheme') -and
+            -not ($current.application -ceq 'https' -and $current.public_scheme -ceq 'http'))) {
+        throw 'ERROR: invalid or implicit FQDN application/public scheme/TLS mode'
+    }
+    $hostname = if ($Fields.Contains('hostname')) {$Fields.hostname} elseif ($current -and $current.hostname_intent -ceq 'explicit') {$current.public_hostname} else {'auto'}
+    if ($hostname -isnot [string] -or -not $hostname.Trim() -or $hostname -ceq 'none') {
+        throw 'ERROR: FQDN publication requires hostname auto or DNS name'
+    }
+    if ($hostname -ieq 'auto') { $hostname = 'auto' }
+    else {
+        $domain = if (Test-FrpObjectHasProperty -Object $catalog -Name 'pendingWebDomain') {[string]$catalog.pendingWebDomain} else {''}
+        if (-not $domain -and -not $hostname.Contains('.')) {
+            throw ('ERROR: hostname {0} needs a Server with a publication-domain; give a full DNS name instead' -f $hostname)
+        }
+        $hostname = ConvertTo-FrpV24PublicHostnameChange -Stored '' -Candidate $hostname -Domain $domain
+    }
+    if ($Fields.Contains('assigned_hostname')) {
+        $assigned = $Fields.assigned_hostname
+        if ($hostname -cne 'auto' -or -not (Test-FrpV24PositiveInteger $catalog.pendingWebAssignedHostname) -or
+            $catalog.pendingWebAssignedHostname -ne 1 -or $assigned -isnot [string] -or -not $assigned -or
+            $assigned -cmatch '[^\x00-\x7F]' -or
+            (ConvertTo-FrpV24PublicHostnameChange -Stored '' -Candidate $assigned) -cne $assigned) {
+            throw 'ERROR: exact automatic FQDN restoration unsupported or invalid'
+        }
+        $body['assigned_hostname']=$assigned
+    }
+    $body['name']=$Name
+    $body['destination']=$dest
+    $body['service']=[string]$obj.name
+    $body['enabled']=$enabled
+    $body['application']=$app
+    $body['public_scheme']=$scheme
+    if ($null -ne $tls) {$body['tls_mode']=$tls}
+    $body['hostname']=$hostname
+    $previous=Get-FrpV24OriginFields -Record $Current
+    $origin=@{}+$previous
+    $changed=$false
+    foreach ($key in (Get-FrpV24OriginFieldNames)) {
+        if ($Fields.Contains($key)) {$origin[$key]=$Fields[$key];$changed=$true}
+    }
+    if ($changed -or $previous.Count) {
+        if (-not (Test-FrpV24PositiveInteger $Catalog.pendingWebOriginIntent) -or $Catalog.pendingWebOriginIntent -ne 1) {
+            throw 'ERROR: Server does not support reviewed web origin intent'
+        }
+        $canonical=ConvertTo-FrpV24OriginFields -Values $origin -Application $app -TlsMode $tls
+        $body['origin_contract']=1
+        $body['origin_fields']=@{}
+        foreach ($key in (Get-FrpV24OriginFieldNames)) {
+            if ($origin.ContainsKey($key)) {$body.origin_fields[$key]=$canonical[$key]}
+        }
+    }
+    return $body
+}
+
+function Get-FrpV24PendingWebSelectorReview {
+    param($Body,$Catalog)
+    if (-not (Test-FrpV24PositiveInteger $Catalog.pendingWebSelectorCAS) -or $Catalog.pendingWebSelectorCAS -ne 1) {
+        throw 'ERROR: Server does not support atomic FQDN selector review'
+    }
+    $objects=@($Catalog.serviceObjects | Where-Object { $_ -and $_.name -ieq $Body.service })
+    $targets=@($Catalog.pendingWebDestinations | Where-Object { $_ -and $_.name -ieq $Body.destination })
+    if ($objects.Count -ne 1 -or $targets.Count -ne 1) { throw 'ERROR: FQDN selector missing or ambiguous in reviewed catalog' }
+    $obj=$objects[0]
+    $review=$targets[0].review
+    if (-not $obj.id -or -not (Test-FrpV24PositiveInteger $obj.generation) -or -not $review.target_host -or
+        $review.target_mode -cnotin @('self','routed')) { throw 'ERROR: invalid FQDN selector review' }
+    return (Get-FrpCanonicalJson @{service=@{id=$obj.id;generation=$obj.generation;type=$obj.type;port=$obj.port;application=$obj.application};
+        destination=$review})
+}
+
+function ConvertTo-FrpV24PendingWebRestoreFields {
+    param($Record,$Catalog)
+    if (-not $Record.destination -or -not $Record.service) { throw 'ERROR: cannot restore incomplete pending FQDN definition' }
+    $fields=@{destination=$Record.destination;service=$Record.service;enabled=$Record.desired_enabled;
+        application=$Record.application;public_scheme=$Record.public_scheme;tls_mode=$Record.tls_mode}
+    if ($Record.hostname_intent -ceq 'auto') {
+        if (-not (Test-FrpV24PositiveInteger $Catalog.pendingWebAssignedHostname) -or $Catalog.pendingWebAssignedHostname -ne 1) {
+            throw 'ERROR: Server cannot restore exact automatic FQDN'
+        }
+        $fields['hostname']='auto'
+        $fields['assigned_hostname']=$Record.public_hostname
+    } else { $fields['hostname']=$Record.public_hostname }
+    $origin=Get-FrpV24OriginFields -Record $Record
+    foreach ($key in $origin.Keys) {$fields[$key]=$origin[$key]}
+    return $fields
+}
+
+function Test-FrpV24PendingWebDesired {
+    param($Record,$Body)
+    if (-not $Record) { return $false }
+    $intent = if ($Body.hostname -ceq 'auto') {'auto'} else {'explicit'}
+    $hostValue = if ($intent -ceq 'auto') {$Body.assigned_hostname} else {$Body.hostname}
+    if ($intent -ceq 'auto' -and -not $hostValue -and $Record.hostname_intent -ceq 'auto') { $hostValue=$Record.public_hostname }
+    return ($Record.destination -ceq $Body.destination -and $Record.service -ieq $Body.service -and
+        $Record.desired_enabled -eq $Body.enabled -and $Record.application -ceq $Body.application -and
+        $Record.public_scheme -ceq $Body.public_scheme -and $Record.tls_mode -ceq $Body.tls_mode -and
+        $Record.hostname_intent -ceq $intent -and $Record.public_hostname -ceq $hostValue -and
+        (Test-FrpV24OriginFieldsEqual -Record $Record -Body $Body))
+}
+
+function Invoke-FrpV24PendingWebChange {
+    # Caller holds the existing Windows Agent client lock. Never write FRP
+    # state or enter the legacy offline queue for a pending web reservation.
+    param([Parameter(Mandatory=$true)][string]$Name,$Fields=@{},[switch]$Cancel,
+          [switch]$NoConfirm,$Reviewed=$null,[switch]$Quiet,$Effects=$null,[switch]$Connect)
+    if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
+    Assert-FrpV24EngineTransactionClear
+    if ($Name -notmatch '^[A-Za-z][A-Za-z0-9._-]*\z') { throw 'ERROR: invalid Remote Service name' }
+    foreach ($key in $Fields.Keys) {
+        if ($key -notin @('destination','service','enabled','application','hostname','public_scheme','tls_mode','assigned_hostname','origin_host','origin_tls_name','origin_trust_ref')) {
+            throw 'ERROR: unsupported pending FQDN field'
+        }
+    }
+    if ($Cancel -and $Fields.Count) { throw 'ERROR: cancellation cannot include present-state fields' }
+    if ((Get-FrpV24RemoteRecord -Name $Name) -or
+        @(Get-FrpV24PendingDeletes | Where-Object { [string]$_.name -ieq $Name }).Count -gt 0) {
+        throw 'ERROR: existing or queued port Remote Service requires reviewed migration'
+    }
+    $observed = Get-FrpV24PendingWebRecord -Name $Name -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained
+    $catalog = Invoke-FrpV24MgmtRequest -Method GET -Path '/v1/catalog'
+    if (-not (Test-FrpV24PendingWebCatalogMarker -Catalog $catalog)) {
+        throw 'ERROR: Server does not support pending FQDN publication protocol'
+    }
+    $current = Get-FrpV24PendingWebRecord -Name $Name -Catalog $catalog
+    $epoch = [string]$catalog.pendingWebPublicationEpoch
+    if (@($catalog.ownedRemoteServices | Where-Object { $_ -and $_.name -ieq $Name }).Count -gt 0) {
+        throw 'ERROR: existing Server port Remote Service requires reviewed migration'
+    }
+    $version = Get-FrpV24PendingWebVersion -Record $current
+    # Refresh on conflict for explicit operator review, not automatic retry.
+    Save-FrpV24CatalogCache -Catalog $catalog
+    if ($null -ne $Reviewed) {
+        if ($Reviewed.epoch -cne $epoch -or
+            -not (Test-FrpV24PendingWebVersionEqual -Left $Reviewed.version -Right $version)) {
+            throw 'ERROR: PUBLICATION_CONFLICT: FQDN changed after review'
+        }
+    } elseif (($observed -and ($observed.server_epoch -cne $epoch -or
+                  -not (Test-FrpV24PendingWebVersionEqual -Left (Get-FrpV24PendingWebVersion $observed) -Right $version))) -or
+              ($current -and -not $observed)) {
+        throw 'ERROR: PUBLICATION_CONFLICT: review the current FQDN using show remote-service before retrying'
+    }
+    $body = [ordered]@{protocol_version=1;expected_publication_version=$version;expected_server_epoch=$epoch}
+    if ($Cancel) {
+        if (-not $current) { throw 'ERROR: no observed pending FQDN reservation to cancel' }
+        if (-not $NoConfirm -and -not (Confirm-FrpV24Destructive -Prompt ('Delete Remote Service {0}? Visitors can then no longer reach {1}.' -f $Name,$current.public_hostname))) {
+            if (-not $Quiet) { Write-Host 'Cancelled. No changes were applied.' }
+            return 0
+        }
+        if ((Get-FrpV24OriginFields -Record $current).Count) {
+            if (-not (Test-FrpV24PositiveInteger $catalog.pendingWebOriginIntent) -or $catalog.pendingWebOriginIntent -ne 1) {
+                throw 'ERROR: Server does not support reviewed web origin intent'
+            }
+            $body['origin_contract']=1
+        }
+        $path = '/v1/web-publications/' + [Uri]::EscapeDataString($Name)
+        $method = 'DELETE'
+    } else {
+        $body = New-FrpV24PendingWebBody -Name $Name -Fields $Fields -Catalog $catalog -Current $current -Version $version -Epoch $epoch
+        $dest=$body.destination; $enabled=$body.enabled; $app=$body.application
+        $scheme=$body.public_scheme; $tls=$body.tls_mode; $hostname=$body.hostname
+        $selector=Get-FrpV24PendingWebSelectorReview -Body $body -Catalog $catalog
+        if ($Reviewed -and (Test-FrpObjectHasProperty -Object $Reviewed -Name 'selector') -and
+            $Reviewed.selector -cne $selector) {
+            throw 'ERROR: PUBLICATION_CONFLICT: FQDN selector changed after review'
+        }
+        $body['expected_selector']=ConvertFrom-FrpJson -Json $selector
+        $path='/v1/web-publications'
+        $method='POST'
+    }
+    $effect = $null
+    if ($null -ne $Effects) {
+        $priorSelector=$null
+        if ($current) {
+            ConvertTo-FrpV24PendingWebRestoreFields -Record $current -Catalog $catalog | Out-Null
+            $priorSelector=Get-FrpV24PendingWebSelectorReview -Body $current -Catalog $catalog
+            if (-not (Test-FrpV24PositiveInteger $catalog.pendingWebPriorSelectorCAS) -or
+                $catalog.pendingWebPriorSelectorCAS -ne 1 -or -not $Reviewed -or
+                $Reviewed.priorSelector -cne $priorSelector) {
+                throw 'ERROR: PUBLICATION_CONFLICT: prior FQDN selector changed or Server lacks atomic prior review'
+            }
+            $body['expected_prior_selector']=ConvertFrom-FrpJson -Json $priorSelector
+        }
+        $effect = [pscustomobject]@{name=$Name;epoch=$epoch;before=$current;priorSelector=$priorSelector;after=$null;acknowledged=$false;unchanged=$false}
+        [void]$Effects.Add($effect)
+    }
+    try {
+        $ack = Invoke-FrpV24MgmtRequest -Method $method -Path $path -Body $body
+        if ($ack.name -ine $Name) { throw 'invalid acknowledgment name' }
+        if ($Cancel) {
+            if ($ack.state -cne 'CANCELLED' -or $ack.id -cne $current.id) { throw 'invalid cancellation acknowledgment' }
+            $expected = Get-FrpV24PendingWebVersion -Record $null
+        } else {
+            if ($ack.state -cne 'PENDING_INGRESS' -or $ack.publication_mode -cne 'fqdn' -or
+                $ack.server_epoch -cne $epoch -or $ack.id -isnot [string] -or -not $ack.id -or
+                -not (Test-FrpV24PositiveInteger $ack.generation) -or
+                -not (Test-FrpObjectHasProperty -Object $ack -Name 'public_port') -or $null -ne $ack.public_port -or
+                ($current -and ($ack.id -cne $current.id -or $ack.generation -notin @($current.generation,($current.generation+1)))) -or
+                (-not $current -and $ack.generation -ne 1)) { throw 'invalid reservation acknowledgment' }
+            $expected = Get-FrpV24PendingWebVersion -Record $ack
+        }
+        if ($effect) {
+            $effect.after=$expected
+            $effect.acknowledged=$true
+            $effect.unchanged=(-not $Cancel -and (Test-FrpV24PendingWebVersionEqual -Left $version -Right $expected))
+        }
+        $after = Invoke-FrpV24MgmtRequest -Method GET -Path '/v1/catalog'
+        if (-not (Test-FrpV24PendingWebCatalogMarker -Catalog $after)) { throw 'FQDN capability disappeared' }
+        $projected = Get-FrpV24PendingWebRecord -Name $Name -Catalog $after
+        if ($after.pendingWebPublicationEpoch -cne $epoch -or
+            -not (Test-FrpV24PendingWebVersionEqual -Left (Get-FrpV24PendingWebVersion $projected) -Right $expected) -or
+            @($after.ownedRemoteServices | Where-Object { $_ -and $_.name -ieq $Name }).Count -gt 0) {
+            throw 'PUBLICATION_CONFLICT: reservation changed after acknowledgment'
+        }
+        if (-not $Cancel) {
+            $intent = if ($hostname -ceq 'auto') {'auto'} else {'explicit'}
+            if ($projected.destination -cne $dest -or $projected.service -ine $body.service -or
+                $projected.desired_enabled -ne $enabled -or $projected.application -cne $app -or
+                $projected.public_scheme -cne $scheme -or $projected.tls_mode -cne $tls -or
+                $projected.hostname_intent -cne $intent -or $projected.public_hostname -cne $ack.public_hostname -or
+                ($body.Contains('assigned_hostname') -and $projected.public_hostname -cne $body.assigned_hostname) -or
+                ($hostname -cne 'auto' -and $hostname -cnotmatch '[^\x00-\x7F]' -and $projected.public_hostname -cne $hostname) -or
+                -not (Test-FrpV24OriginFieldsEqual -Record $projected -Body $body)) {
+                throw 'pending FQDN desired-state acknowledgment differs'
+            }
+        }
+        Save-FrpV24CatalogCache -Catalog $after
+    } catch {
+        # No automatic replay/fallback after a possible committed write.
+        throw ('ERROR: RECOVERY_REQUIRED: pending FQDN write not fully verified; synchronize and review before retrying. {0}' -f $_.Exception.Message)
+    }
+    if ($Reviewed -and (Test-FrpObjectHasProperty -Object $Reviewed -Name 'appliedVersion')) { $Reviewed.appliedVersion=$expected }
+    if (-not $Quiet) {
+        if ($Cancel) { Write-Host ('Remote Service deleted: {0}' -f $Name) }
+        else {
+            if ($Connect) { Publish-FrpWebNow -Name $(if ($projected.desired_enabled) {$Name} else {''}) }
+            if ((Test-FrpObjectHasProperty -Object $ack -Name 'dns') -and $ack.dns) {
+                $projected | Add-Member -NotePropertyName dns -NotePropertyValue $ack.dns -Force
+            }
+            Write-Host (Format-FrpV24PendingWebRecord -Row $projected -Running (Get-FrpWebRunningNames))
+        }
+    }
+    return 0
+}
+
 function Invoke-FrpV24SetRemoteService {
     param(
         [Parameter(Mandatory=$true)][string]$Name,
@@ -1191,11 +1917,25 @@ function Invoke-FrpV24SetRemoteService {
         [switch]$Quiet,
         [switch]$RequireServer,
         $ManagedRequest = $null,
+        $ExpectedVersion=$null,[string]$ExpectedEpoch,[string]$ExpectedSelector,
+        $Effect=$null,[switch]$Recovery,
+        [Nullable[int]]$ExactEndpointPort,
         [AllowNull()][AllowEmptyString()][string]$PublicHostname
     )
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
     Assert-FrpV24EngineTransactionClear
+    Assert-FrpV24NoPendingWebPortMutation -Name $Name -Catalog (Read-FrpV24ReviewCatalog)
     $existing = Get-FrpV24RemoteRecord -Name $Name
+    $hostnameExplicit = $PSBoundParameters.ContainsKey('PublicHostname')
+    # A later unrelated offline edit must not discard an earlier unacknowledged
+    # hostname change (including an explicit clear).
+    $sendHostname = $hostnameExplicit -or ($existing.pending_publication -and
+        (Test-FrpObjectHasProperty -Object $existing -Name 'public_hostname'))
+    if ($hostnameExplicit) {
+        $PublicHostname = ConvertTo-FrpV24PublicHostnameChange -Stored ([string]$existing.public_hostname) -Candidate $PublicHostname
+    } elseif ($sendHostname) {
+        $PublicHostname = [string]$existing.public_hostname
+    }
     $explicitBinding=($Destination -and $Service -and $null -ne $Enabled)
     $queuedConflict=@(Get-FrpV24PendingDeletes | Where-Object { [string]$_.name -ieq $Name -and $_.conflict }).Count -gt 0
     $reviewed=$null
@@ -1211,19 +1951,36 @@ function Invoke-FrpV24SetRemoteService {
         throw 'ERROR: new Remote Service requires destination and service'
     }
     if ($null -eq $Enabled) { $Enabled = $true }
-    $catalog = if ($reviewed) { $reviewed.Catalog } else { Get-FrpV24Catalog }
-    try { $baseVersion = if ($reviewed) { $reviewed.Version } else { Get-FrpV24ExpectedPublicationVersion -Name $Name -Existing $existing -Catalog $catalog } }
+    $catalog = if ($reviewed) { $reviewed.Catalog } else { Get-FrpV24Catalog -RequireLive:$RequireServer }
+    if ($Recovery -and (-not $RequireServer -or -not $ExpectedEpoch -or $null -eq $ExpectedVersion)) { throw 'ERROR: recovery requires reviewed Server authority' }
+    try { $baseVersion = if ($Recovery) { Get-FrpV24MixedPortVersion -Name $Name -Catalog $catalog }
+        elseif ($reviewed) { $reviewed.Version } else { Get-FrpV24ExpectedPublicationVersion -Name $Name -Existing $existing -Catalog $catalog } }
     catch {
-        if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') { Set-FrpV24PublicationConflict -Name $Name -DeferRuntime:$RequireServer }
+        if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') { if (-not $RequireServer) { Set-FrpV24PublicationConflict -Name $Name } }
         throw
     }
     if ($null -ne $baseVersion -and $catalog.publicationVersionCAS -ne 1) {
-        Set-FrpV24PublicationConflict -Name $Name -DeferRuntime:$RequireServer
+        if (-not $RequireServer) { Set-FrpV24PublicationConflict -Name $Name }
         throw 'ERROR: PUBLICATION_CONFLICT: Server version check unavailable; versioned intent retained'
     }
+    if ($ExpectedEpoch) {
+        if (-not $RequireServer -or $catalog.portPublicationEpochCAS -ne 1 -or $catalog.portPublicationSelectorCAS -ne 1 -or
+            $catalog.pendingWebPublicationEpoch -cne $ExpectedEpoch -or $null -eq $ExpectedVersion -or
+            -not (Test-FrpV24PendingWebVersionEqual -Left $baseVersion -Right $ExpectedVersion)) {
+            throw 'ERROR: PUBLICATION_CONFLICT: reviewed port authority unavailable or changed'
+        }
+        $baseVersion=$ExpectedVersion
+    }
     $sobj = Get-FrpV24ServiceObject -Name $Service -Catalog $catalog
-    $target = Resolve-FrpV24DestinationTarget -Destination $Destination -Catalog $catalog
-    Assert-FrpV24UniqueBinding -Name $Name -Destination $Destination -Service ([string]$sobj.name) -Catalog $catalog -Map (ConvertTo-FrpV24RemoteMap)
+    if ($ExpectedEpoch) {
+        $selector=Get-FrpV24PendingWebSelectorReview -Body @{destination=$Destination;service=$Service} -Catalog $catalog
+        if (-not $ExpectedSelector -or $ExpectedSelector -cne $selector) { throw 'ERROR: PUBLICATION_CONFLICT: reviewed port selector changed' }
+        $selectorBody=ConvertFrom-FrpJson -Json $selector
+        $target=[pscustomobject]@{Host=$selectorBody.destination.target_host;Mode=$selectorBody.destination.target_mode;ClientId=$selectorBody.destination.destination_client_id}
+    } else { $target = Resolve-FrpV24DestinationTarget -Destination $Destination -Catalog $catalog }
+    if (-not $Recovery) {
+        Assert-FrpV24UniqueBinding -Name $Name -Destination $Destination -Service ([string]$sobj.name) -Catalog $catalog -Map (ConvertTo-FrpV24RemoteMap)
+    }
     # Preflight an enabling edit before either Server or Agent desired-state mutation.
     # Do not block a restrictive disable/delete or offline desired-state recording.
     if ($Enabled -and -not $SkipRuntime -and -not $env:FRP_WINDOWS_V24_FIXTURE_DIR -and (Test-FrpIsWindowsHost) -and (Get-FrpClientStatus).Running) {
@@ -1248,20 +2005,71 @@ function Invoke-FrpV24SetRemoteService {
     if ($target.ClientId) { $body['destination_client_id'] = [string]$target.ClientId }
     if ($null -ne $preserve) { $body['preserve_endpoint_port'] = $preserve }
     if ($null -ne $baseVersion) { $body['expected_publication_version']=$baseVersion }
-    if ($PSBoundParameters.ContainsKey('PublicHostname')) { $body['public_hostname'] = [string]$PublicHostname }
+    if ($ExpectedEpoch) {
+        $body['expected_server_epoch']=$ExpectedEpoch
+        $body['expected_selector']=$selectorBody
+    }
+    if ($null -ne $ExactEndpointPort) {
+        if (-not $ExpectedEpoch -or $ExactEndpointPort -lt 1 -or $ExactEndpointPort -gt 65535) { throw 'ERROR: exact port requires reviewed epoch/version' }
+        $body['preserve_endpoint_port']=[int]$ExactEndpointPort
+        $body['require_exact_endpoint_port']=$true
+    }
+    if ($sendHostname) { $body['public_hostname'] = [string]$PublicHostname }
     if ($null -ne $ManagedRequest) { $body['managed_request'] = $ManagedRequest }
     $offline=$false
     try {
+        if ($Effect) { $Effect.attempted=$true }
         $ack = Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/remote-services' -Body $body
+        if ($ExpectedEpoch) {
+            $expectedAlias=if ($sendHostname) {[string]$PublicHostname} else {[string]$existing.public_hostname}
+            if ($ack.server_epoch -cne $ExpectedEpoch -or $ack.name -ine $Name -or
+                $ack.publication_id -isnot [string] -or -not $ack.publication_id -or
+                -not (Test-FrpV24PositiveInteger $ack.publication_generation) -or
+                ($baseVersion.id -and ($ack.publication_id -cne $baseVersion.id -or $ack.publication_generation -lt $baseVersion.generation)) -or
+                $ack.destination -cne $Destination -or $ack.service -ine $Service -or
+                $ack.enabled -isnot [bool] -or $ack.enabled -ne $Enabled -or
+                $ack.target_host -cne $target.Host -or [int]$ack.target_port -ne [int]$sobj.port -or
+                $ack.target_mode -cne $target.Mode -or [string]$ack.destination_client_id -cne [string]$target.ClientId -or
+                $ack.pool_class -cne $pool -or -not (Test-FrpV24PositiveInteger $ack.endpoint_port) -or
+                $ack.endpoint_port -gt 65535 -or
+                -not (Test-FrpObjectHasProperty -Object $ack -Name 'public_hostname') -or
+                ($expectedAlias -cnotmatch '[^\x00-\x7F]' -and [string]$ack.public_hostname -cne $expectedAlias) -or
+                ($null -ne $ExactEndpointPort -and $ack.endpoint_port -ne $ExactEndpointPort)) {
+                throw 'ERROR: invalid epoch-bound port acknowledgment; synchronize before retrying'
+            }
+            # Record the authenticated ownership receipt before local writes.
+            if ($Effect) {
+                $Effect.after=@{id=$ack.publication_id;generation=$ack.publication_generation}
+                $Effect.verified=$true
+            }
+        }
+        if ($sendHostname) {
+            if (-not (Test-FrpObjectHasProperty -Object $ack -Name 'public_hostname')) {
+                throw 'ERROR: missing hostname acknowledgment; synchronize before retrying'
+            }
+            if ($null -ne $ack.public_hostname -and $ack.public_hostname -isnot [string]) {
+                throw 'ERROR: invalid hostname acknowledgment; synchronize before retrying'
+            }
+            if ($PublicHostname -cnotmatch '[^\x00-\x7F]' -and
+                [string]$ack.public_hostname -cne [string]$PublicHostname) {
+                throw 'ERROR: hostname acknowledgment differs from requested intent; synchronize before retrying'
+            }
+        }
+        if ($null -ne $ExactEndpointPort -and [int]$ack.endpoint_port -ne [int]$ExactEndpointPort) {
+            throw 'ERROR: exact port restoration was not acknowledged'
+        }
         if ($null -ne $baseVersion -and (-not $ack.publication_id -or [int64]$ack.publication_generation -lt 1)) {
             throw 'ERROR: missing versioned publication acknowledgment; synchronize before retrying'
         }
     } catch {
         if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') {
-            Set-FrpV24PublicationConflict -Name $Name -DeferRuntime:$RequireServer
+            if (-not $RequireServer) { Set-FrpV24PublicationConflict -Name $Name }
             throw
         }
         if ($reviewed -or $RequireServer -or $null -ne $ManagedRequest -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        if ($sendHostname -and $PublicHostname -cmatch '[^\x00-\x7F]') {
+            throw 'ERROR: Unicode hostname requires live Server IDNA validation; no local intent changed'
+        }
         $offline=$true
         $state = Read-FrpClientState
         $ack = [pscustomobject]@{
@@ -1286,6 +2094,10 @@ function Invoke-FrpV24SetRemoteService {
     $key = ([string]$Name).ToLowerInvariant()
     $map[$key] = Convert-FrpV24AckToRecord -Ack $ack
     if ($offline) {
+        if ($sendHostname) { $map[$key]['public_hostname'] = [string]$PublicHostname }
+        elseif (Test-FrpObjectHasProperty -Object $existing -Name 'public_hostname') {
+            $map[$key]['public_hostname'] = [string]$existing.public_hostname
+        }
         $map[$key]['pending_publication']=$true
         if ($null -ne $baseVersion) {
             if ($baseVersion.id) {
@@ -1318,34 +2130,48 @@ function Invoke-FrpV24UnsetRemoteService {
         [switch]$NoConfirm,
         [switch]$SkipRuntime,
         [switch]$Quiet,
-        $ManagedRequest = $null
+        [switch]$RequireServer,
+        $ManagedRequest = $null,
+        $ExpectedVersion=$null,[string]$ExpectedEpoch,$Effect=$null,[switch]$Recovery
     )
     Assert-FrpV24EngineTransactionClear
+    Assert-FrpV24NoPendingWebPortMutation -Name $Name -Catalog (Read-FrpV24ReviewCatalog)
     $existing = Get-FrpV24RemoteRecord -Name $Name
     $queuedConflict=@(Get-FrpV24PendingDeletes | Where-Object { [string]$_.name -ieq $Name -and $_.conflict }).Count -gt 0
     $reviewed=$null
     if (($existing.publication_conflict -or $queuedConflict) -and -not $NoConfirm -and -not $SkipRuntime) {
         $reviewed=Get-FrpV24ReviewedPublicationVersion -Name $Name -Action 'delete'
     }
-    if ($null -eq $existing -and -not $reviewed) { throw ('ERROR: Remote Service not found: {0}' -f $Name) }
+    if ($Recovery -and (-not $RequireServer -or -not $ExpectedEpoch -or $null -eq $ExpectedVersion)) { throw 'ERROR: recovery requires reviewed Server authority' }
+    if ($null -eq $existing -and -not $reviewed -and -not $Recovery) { throw ('ERROR: Remote Service not found: {0}' -f $Name) }
     if (-not $NoConfirm -and -not $reviewed) {
         if (-not (Confirm-FrpV24Destructive -Prompt ('Delete Remote Service {0}?' -f $Name))) {
             Write-Host 'Cancelled. No changes were applied.'
             return 0
         }
     }
-    $catalog=if ($reviewed) { $reviewed.Catalog } else { Get-FrpV24Catalog }
-    try { $baseVersion=if ($reviewed) { $reviewed.Version } else { Get-FrpV24ExpectedPublicationVersion -Name $Name -Existing $existing -Catalog $catalog } }
+    $catalog=if ($reviewed) { $reviewed.Catalog } else { Get-FrpV24Catalog -RequireLive:$RequireServer }
+    try { $baseVersion=if ($Recovery) { Get-FrpV24MixedPortVersion -Name $Name -Catalog $catalog }
+        elseif ($reviewed) { $reviewed.Version } else { Get-FrpV24ExpectedPublicationVersion -Name $Name -Existing $existing -Catalog $catalog } }
     catch {
-        if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') { Set-FrpV24PublicationConflict -Name $Name }
+        if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') { if (-not $RequireServer) { Set-FrpV24PublicationConflict -Name $Name } }
         throw
     }
     if ($null -ne $baseVersion -and $catalog.publicationVersionCAS -ne 1) {
-        Set-FrpV24PublicationConflict -Name $Name
+        if (-not $RequireServer) { Set-FrpV24PublicationConflict -Name $Name }
         throw 'ERROR: PUBLICATION_CONFLICT: Server version check unavailable; versioned intent retained'
+    }
+    if ($ExpectedEpoch) {
+        if (-not $RequireServer -or $catalog.portPublicationEpochCAS -ne 1 -or $catalog.portPublicationSelectorCAS -ne 1 -or
+            $catalog.pendingWebPublicationEpoch -cne $ExpectedEpoch -or $null -eq $ExpectedVersion -or
+            -not (Test-FrpV24PendingWebVersionEqual -Left $baseVersion -Right $ExpectedVersion)) {
+            throw 'ERROR: PUBLICATION_CONFLICT: reviewed port authority unavailable or changed'
+        }
+        $baseVersion=$ExpectedVersion
     }
     $body=$null
     if ($null -ne $baseVersion) { $body=@{expected_publication_version=$baseVersion} }
+    if ($ExpectedEpoch) {$body['expected_server_epoch']=$ExpectedEpoch}
     $escaped = [Uri]::EscapeDataString($Name)
     $queued = $false
     try {
@@ -1353,12 +2179,20 @@ function Invoke-FrpV24UnsetRemoteService {
             if ($null -eq $body) { $body=@{} }
             $body['managed_request']=$ManagedRequest
         }
+        if ($Effect) { $Effect.attempted=$true }
         $ack=Invoke-FrpV24MgmtRequest -Method DELETE -Path ('/v1/remote-services/' + $escaped) -Body $body
+        if ($ExpectedEpoch) {
+            if ($ack.server_epoch -cne $ExpectedEpoch -or $ack.status -cne 'DELETED' -or $ack.name -ine $Name -or
+                $ack.publication_id -cne $baseVersion.id -or $ack.publication_generation -ne $baseVersion.generation) {
+                throw 'ERROR: invalid epoch-bound port deletion acknowledgment'
+            }
+            if ($Effect) { $Effect.after=@{id=$null;generation=$null};$Effect.verified=$true }
+        }
         if ($null -ne $baseVersion -and $ack.status -notin @('ABSENT','DELETED')) { throw 'ERROR: deletion acknowledgment not verified' }
         Remove-FrpV24PendingDelete -Name $Name
     } catch {
-        if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') { Set-FrpV24PublicationConflict -Name $Name; throw }
-        if ($reviewed -or $null -ne $ManagedRequest -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        if ($_.Exception.Message -match 'PUBLICATION_CONFLICT') { if (-not $RequireServer) { Set-FrpV24PublicationConflict -Name $Name }; throw }
+        if ($reviewed -or $RequireServer -or $null -ne $ManagedRequest -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
         Set-FrpV24ConfigPending
         Add-FrpV24PendingDelete -Name $Name -ExpectedVersion $baseVersion
         $queued = $true
@@ -1405,6 +2239,7 @@ function Invoke-FrpV24Synchronize {
     foreach ($entry in @(Get-FrpV24PendingDeletes)) {
         try {
             $name=[string]$entry.name
+            Assert-FrpV24NoPendingWebPortMutation -Name $name -Catalog $catalog
             # Both a present intent and a queued delete can survive a crash
             # between two durable writes. Neither wins by accident.
             if ($null -ne (Get-FrpV24RemoteRecord -Name $name)) {
@@ -1525,6 +2360,9 @@ function Invoke-FrpV24Synchronize {
                 Quiet = $true
                 RequireServer = $true
             }
+            if (Test-FrpObjectHasProperty -Object $item -Name 'public_hostname') {
+                $setArgs['PublicHostname'] = [string]$item.public_hostname
+            }
             Invoke-FrpV24SetRemoteService @setArgs | Out-Null
             $changed++
         } catch {
@@ -1568,6 +2406,14 @@ function ConvertFrom-FrpV24YamlScalar {
     if ($v -ieq 'true') { return $true }
     if ($v -ieq 'false') { return $false }
     return $v
+}
+
+function ConvertFrom-FrpV24BundleHostnameScalar {
+    param([AllowEmptyString()][string]$Text)
+    $v = $Text.Trim()
+    # Do not turn a quoted literal "null" into an alias clear.
+    if ($v -eq '' -or $v -cin @('null','Null','NULL','~')) { return '' }
+    return ConvertFrom-FrpV24YamlScalar -Text $Text
 }
 
 function ConvertTo-FrpV24YamlScalar {
@@ -1650,21 +2496,53 @@ function ConvertTo-FrpV24ValidatedAgentBundle {
         if ($null -eq $item -or $item -isnot [pscustomobject]) { throw 'ERROR: remoteServices entry must be a mapping' }
         $fields = @($item.PSObject.Properties.Name)
         foreach ($field in $fields) {
-            if ($field -cnotin @('name','destination','service','enabled','state')) { throw ('ERROR: unknown Remote Service field: {0}' -f $field) }
+            if ($field -cnotin @('name','destination','service','enabled','publicHostname','state','publication','application','hostnameIntent','publicScheme','tlsMode','originHost','originTlsName','originTrustRef')) { throw ('ERROR: unknown Remote Service field: {0}' -f $field) }
         }
         if ($item.name -isnot [string] -or [string]::IsNullOrWhiteSpace($item.name)) { throw 'ERROR: Remote Service name is required' }
         $item.name = $item.name.Trim()
         if ('state' -cin $fields) {
             if ($item.state -isnot [string] -or $item.state.Trim().ToLowerInvariant() -ne 'absent') { throw 'ERROR: Remote Service state must be absent when supplied' }
-            if (@($fields | Where-Object { $_ -cnotin @('name','state') }).Count) { throw 'ERROR: absent Remote Service cannot contain present-state fields' }
+            if (@($fields | Where-Object { $_ -cnotin @('name','state','publication') }).Count) { throw 'ERROR: absent Remote Service cannot contain present-state fields' }
+            if ('publication' -cin $fields -and ($item.publication -isnot [string] -or $item.publication -cnotin @('port','fqdn'))) {
+                throw 'ERROR: invalid Remote Service publication'
+            }
             $item.state = 'absent'
             continue
+        }
+        foreach ($enum in @('publication','application','hostnameIntent','publicScheme','tlsMode')) {
+            if ($enum -cnotin $fields) { continue }
+            $accepted = switch ($enum) {
+                'publication' { 'fqdn'; 'port' }
+                'application' { 'http'; 'https' }
+                'hostnameIntent' { 'auto'; 'explicit' }
+                'publicScheme' { 'http'; 'https' }
+                'tlsMode' { 'server'; 'passthrough' }
+            }
+            if ($enum -ceq 'tlsMode' -and $null -eq $item.$enum) { continue }
+            if ($item.$enum -isnot [string] -or $item.$enum -cnotin $accepted) {
+                throw ('ERROR: invalid Remote Service {0}' -f $enum)
+            }
+        }
+        foreach ($originField in @('originHost','originTlsName','originTrustRef')) {
+            if ($originField -cin $fields -and $null -ne $item.$originField -and
+                ($item.$originField -isnot [string] -or -not $item.$originField)) {
+                throw ('ERROR: invalid Remote Service {0}' -f $originField)
+            }
+        }
+        if ($item.publication -ceq 'port' -and @($fields | Where-Object { $_ -cin @('application','hostnameIntent','publicScheme','tlsMode','originHost','originTlsName','originTrustRef') }).Count) {
+            throw 'ERROR: pending web fields cannot be supplied for port publication'
         }
         foreach ($field in @('destination','service')) {
             if ($field -cin $fields) {
                 if ($item.$field -isnot [string] -or [string]::IsNullOrWhiteSpace($item.$field)) { throw ('ERROR: Remote Service {0} {1} must be a nonempty name' -f $item.name,$field) }
                 $item.$field = $item.$field.Trim()
             }
+        }
+        if ('publicHostname' -cin $fields) {
+            if ($null -ne $item.publicHostname -and $item.publicHostname -isnot [string]) {
+                throw 'ERROR: Remote Service public hostname must be a string or null'
+            }
+            $item.publicHostname = [string]$item.publicHostname
         }
         if ('enabled' -cin $fields) {
             $value = $item.enabled
@@ -1752,7 +2630,7 @@ function Read-FrpV24AgentBundle {
             continue
         }
         if ($inRemote -and $line -match '^[ ]{4}\[\][ ]*$') { continue }
-        if ($inRemote -and $line -match '^(?<indent>[ ]{2}|[ ]{4})-[ ]+(?<field>name|destination|service|enabled|state):[ ]*(?<value>.*?)[ ]*$') {
+        if ($inRemote -and $line -match '^(?<indent>[ ]{2}|[ ]{4})-[ ]+(?<field>name|destination|service|enabled|publicHostname|state|publication|application|hostnameIntent|publicScheme|tlsMode|originHost|originTlsName|originTrustRef):[ ]*(?<value>.*?)[ ]*$') {
             $itemIndent = $Matches['indent'].Length
             if ($null -ne $sequenceIndent -and $sequenceIndent -ne $itemIndent) {
                 throw 'ERROR: remoteServices sequence items must use the same indentation'
@@ -1761,19 +2639,23 @@ function Read-FrpV24AgentBundle {
             if ($null -ne $current) { [void]$items.Add([pscustomobject]$current) }
             $current = [ordered]@{}
             $field = $Matches['field']
-            $value = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            $value = if ($field -ceq 'publicHostname') { ConvertFrom-FrpV24BundleHostnameScalar -Text $Matches['value'] }
+                     elseif ($field -cin @('tlsMode','originHost','originTlsName','originTrustRef') -and $Matches['value'].Trim() -cin @('null','Null','NULL','~','')) { $null }
+                     else { ConvertFrom-FrpV24YamlScalar -Text $Matches['value'] }
             if ($field -eq 'name') { $value = [string]$value }
             $current[$field] = $value
             continue
         }
-        if ($inRemote -and $line -match '^(?<indent>[ ]+)(?<field>destination|service|enabled|state|name):[ ]*(?<value>.*?)[ ]*$') {
+        if ($inRemote -and $line -match '^(?<indent>[ ]+)(?<field>destination|service|enabled|publicHostname|state|name|publication|application|hostnameIntent|publicScheme|tlsMode|originHost|originTlsName|originTrustRef):[ ]*(?<value>.*?)[ ]*$') {
             if ($null -eq $current) { throw 'ERROR: remoteServices item must start with a list entry' }
             if ($Matches['indent'].Length -ne ($sequenceIndent + 2)) {
                 throw 'ERROR: remoteServices fields must align with their item'
             }
             $field = $Matches['field']
             if ($current.Contains($field)) { throw ('ERROR: duplicate key in Remote Service: {0}' -f $field) }
-            $value = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            $value = if ($field -ceq 'publicHostname') { ConvertFrom-FrpV24BundleHostnameScalar -Text $Matches['value'] }
+                     elseif ($field -cin @('tlsMode','originHost','originTlsName','originTrustRef') -and $Matches['value'].Trim() -cin @('null','Null','NULL','~','')) { $null }
+                     else { ConvertFrom-FrpV24YamlScalar -Text $Matches['value'] }
             if ($field -eq 'name') { $value = [string]$value }
             $current[$field] = $value
             continue
@@ -1788,6 +2670,9 @@ function Read-FrpV24AgentBundle {
     return ConvertTo-FrpV24ValidatedAgentBundle -Body ([pscustomobject]$body)
 }
 function Export-FrpV24AgentBundleText {
+    param($Catalog=$null)
+    if (-not (Test-FrpV24PendingWebCatalogMarker -Catalog $Catalog)) { $Catalog=Read-FrpV24ReviewCatalog }
+    $pending=@(Get-FrpV24PendingWebRecords -Catalog $Catalog -AllowRetained)
     $lines = New-Object System.Collections.ArrayList
     [void]$lines.Add('configurationBundle:')
     [void]$lines.Add('  context: agent')
@@ -1806,9 +2691,33 @@ function Export-FrpV24AgentBundleText {
         $item = $map[$key]
         $count++
         [void]$lines.Add(('    - name: {0}' -f (ConvertTo-FrpV24YamlScalar -Text ([string]$item.id))))
+        [void]$lines.Add('      publication: port')
         [void]$lines.Add(('      destination: {0}' -f (ConvertTo-FrpV24YamlScalar -Text ([string]$item.destination))))
         [void]$lines.Add(('      service: {0}' -f (ConvertTo-FrpV24YamlScalar -Text ([string]$item.service_object))))
         [void]$lines.Add(('      enabled: {0}' -f $(if ($item.enabled -eq $false) { 'false' } else { 'true' })))
+        if (Test-FrpObjectHasProperty -Object $item -Name 'public_hostname') {
+            if ([string]$item.public_hostname) {
+                [void]$lines.Add(('      publicHostname: {0}' -f (ConvertTo-FrpV24YamlScalar -Text ([string]$item.public_hostname))))
+            } else { [void]$lines.Add('      publicHostname: null') }
+        }
+    }
+    foreach ($row in @($pending | Sort-Object name)) {
+        if (@($map.Keys | Where-Object { $_ -ieq $row.name }).Count -gt 0 -or -not $row.destination -or -not $row.service) {
+            throw 'ERROR: conflicting or incomplete pending FQDN definition; no file written'
+        }
+        $count++
+        [void]$lines.Add(('    - name: {0}' -f (ConvertTo-FrpV24YamlScalar -Text $row.name)))
+        [void]$lines.Add('      publication: fqdn')
+        foreach ($pair in @(@('destination','destination'),@('service','service'),@('application','application'),
+                           @('hostnameIntent','hostname_intent'),@('publicHostname','public_hostname'),@('publicScheme','public_scheme'))) {
+            [void]$lines.Add(('      {0}: {1}' -f $pair[0],(ConvertTo-FrpV24YamlScalar -Text $row.($pair[1]))))
+        }
+        if ($null -eq $row.tls_mode) { [void]$lines.Add('      tlsMode: null') }
+        else { [void]$lines.Add(('      tlsMode: {0}' -f (ConvertTo-FrpV24YamlScalar -Text $row.tls_mode))) }
+        foreach ($pair in @(@('originHost','origin_host'),@('originTlsName','origin_tls_name'),@('originTrustRef','origin_trust_ref'))) {
+            if ($row.($pair[1])) {[void]$lines.Add(('      {0}: {1}' -f $pair[0],(ConvertTo-FrpV24YamlScalar -Text $row.($pair[1]))))}
+        }
+        [void]$lines.Add(('      enabled: {0}' -f $(if ($row.desired_enabled) {'true'} else {'false'})))
     }
     if ($count -eq 0) { $lines[$remoteLineIndex] = '  remoteServices: []' }
     return (($lines -join [Environment]::NewLine) + [Environment]::NewLine)
@@ -1816,17 +2725,147 @@ function Export-FrpV24AgentBundleText {
 
 function Export-FrpV24AgentBundle {
     param([Parameter(Mandatory=$true)][string]$Path)
-    $text = Export-FrpV24AgentBundleText
+    # Check live authority when reachable; never omit a newly created Server
+    # reservation from a legacy Windows-only export. Offline exports retain
+    # the existing last-observed semantics.
+    $catalog = $null
+    if (Test-FrpIsEnrolled) {
+        try { $catalog = Invoke-FrpV24MgmtRequest -Method GET -Path '/v1/catalog' }
+        catch { if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw } }
+    }
+    $text = Export-FrpV24AgentBundleText -Catalog $catalog
     [System.IO.File]::WriteAllText($Path, $text, [System.Text.UTF8Encoding]::new($false))
     Write-Host ('Configuration exported (redacted): {0}' -f $Path)
     return 0
 }
+function Test-FrpV24BundleWebIntent {
+    param($Item)
+    return ($Item.publication -ceq 'fqdn' -or @(@('application','hostnameIntent','publicScheme','tlsMode','originHost','originTlsName','originTrustRef') |
+        Where-Object { Test-FrpObjectHasProperty -Object $Item -Name $_ }).Count -gt 0)
+}
+
+function Test-FrpV24BundleNewWebItem {
+    # A new item that leaves the publication to its Service Object, as on the command line.
+    param($Item,$Catalog)
+    if ((Test-FrpObjectHasProperty -Object $Item -Name 'publication') -or $Item.state -ceq 'absent' -or -not $Item.service -or
+        -not (Test-FrpObjectHasProperty -Object $Item -Name 'enabled')) { return $false }
+    $fields=@{}
+    if (Test-FrpObjectHasProperty -Object $Item -Name 'publicHostname') {
+        if (-not $Item.publicHostname) { return $false }       # null clears a Port service's hostname
+        $fields['hostname']=[string]$Item.publicHostname
+    }
+    return (Test-FrpV24NewWebFqdnFirst -Name ([string]$Item.name) -Service ([string]$Item.service) -Fields $fields -Catalog $Catalog)
+}
+
+function New-FrpV24PendingWebBundleChange {
+    param($Item,$Catalog,$Current)
+    $name=[string]$Item.name
+    if ($name -notmatch '^[A-Za-z][A-Za-z0-9._-]*\z') { throw 'ERROR: invalid Remote Service name' }
+    if (-not (Test-FrpV24PendingWebCatalogMarker -Catalog $Catalog)) { throw 'ERROR: live pending FQDN protocol required' }
+    if ($Item.publication -ceq 'port') { throw 'ERROR: pending FQDN to port migration requires separate review' }
+    if ((Get-FrpV24RemoteRecord -Name $name) -or
+        @(Get-FrpV24PendingDeletes | Where-Object { $_.name -ieq $name }).Count -gt 0 -or
+        @($Catalog.ownedRemoteServices | Where-Object { $_ -and $_.name -ieq $name }).Count -gt 0) {
+        throw 'ERROR: existing or queued port Remote Service requires reviewed migration'
+    }
+    $version=Get-FrpV24PendingWebVersion -Record $Current
+    $review=[pscustomobject]@{epoch=$Catalog.pendingWebPublicationEpoch;version=$version;appliedVersion=$null}
+    if ($Current) {
+        if ((Get-FrpV24OriginFields -Record $Current).Count -and
+            (-not (Test-FrpV24PositiveInteger $Catalog.pendingWebOriginIntent) -or $Catalog.pendingWebOriginIntent -ne 1)) {
+            throw 'ERROR: Server does not support reviewed web origin intent'
+        }
+        if (-not (Test-FrpV24PositiveInteger $Catalog.pendingWebPriorSelectorCAS) -or $Catalog.pendingWebPriorSelectorCAS -ne 1) {
+            throw 'ERROR: Server cannot fence prior FQDN selector during Bundle Apply'
+        }
+        ConvertTo-FrpV24PendingWebRestoreFields -Record $Current -Catalog $Catalog | Out-Null
+        $review | Add-Member -NotePropertyName priorSelector -NotePropertyValue (Get-FrpV24PendingWebSelectorReview -Body $Current -Catalog $Catalog)
+    }
+    if ($Item.state -ceq 'absent') {
+        $absence=[pscustomobject]@{name=$name;state='absent';publication='fqdn'}
+        return [pscustomobject]@{kind='pending-web';name=$name;item=$absence;before=$Current;review=$review;fields=@{};
+            op=$(if ($Current) {'DELETE'} else {'NO_CHANGE'})}
+    }
+    $fields=@{}
+    foreach ($pair in @(@('destination','destination'),@('service','service'),@('enabled','enabled'),
+                       @('application','application'),@('publicScheme','public_scheme'),@('tlsMode','tls_mode'),
+                       @('originHost','origin_host'),@('originTlsName','origin_tls_name'),@('originTrustRef','origin_trust_ref'))) {
+        if (Test-FrpObjectHasProperty -Object $Item -Name $pair[0]) { $fields[$pair[1]]=$Item.($pair[0]) }
+    }
+    if (-not $Current -and -not $fields.Contains('enabled')) { $fields['enabled']=$true }
+    $hasHost=(Test-FrpObjectHasProperty -Object $Item -Name 'publicHostname') -and [string]$Item.publicHostname -ine 'auto'
+    $intent=if (Test-FrpObjectHasProperty -Object $Item -Name 'hostnameIntent') {$Item.hostnameIntent}
+            elseif ($hasHost) {'explicit'} elseif ($Current) {$Current.hostname_intent} else {'auto'}
+    if ($hasHost -and -not $Item.publicHostname) { throw 'ERROR: pending FQDN cannot clear its hostname' }
+    $hostname=if ($hasHost) {$Item.publicHostname} elseif ($Current -and $Current.hostname_intent -ceq $intent) {$Current.public_hostname} else {$null}
+    if ($intent -ceq 'auto') {
+        $fields['hostname']='auto'
+        if ($hostname) { $fields['assigned_hostname']=$hostname }
+    } elseif ($intent -ceq 'explicit' -and $hostname) { $fields['hostname']=$hostname }
+    else { throw 'ERROR: explicit pending FQDN requires a DNS name' }
+    $body=New-FrpV24PendingWebBody -Name $name -Fields $fields -Catalog $Catalog -Current $Current -Version $version -Epoch $review.epoch
+    $review | Add-Member -NotePropertyName selector -NotePropertyValue (Get-FrpV24PendingWebSelectorReview -Body $body -Catalog $Catalog)
+    # Materialize the exact reviewed intent, never recompute defaults at Apply.
+    foreach ($key in @('destination','service','enabled','application','public_scheme','hostname')) { $fields[$key]=$body[$key] }
+    $fields['tls_mode']=$body.tls_mode
+    if ($body.Contains('origin_fields')) {
+        foreach ($key in $body.origin_fields.Keys) {$fields[$key]=$body.origin_fields[$key]}
+    }
+    $op=if (-not $Current) {'CREATE'} elseif (Test-FrpV24PendingWebDesired -Record $Current -Body $body) {'NO_CHANGE'} else {'UPDATE'}
+    $normalized=[pscustomobject]@{name=$name;publication='fqdn';destination=$body.destination;service=$body.service;enabled=$body.enabled;
+        application=$body.application;publicScheme=$body.public_scheme;tlsMode=$body.tls_mode;hostnameIntent=$intent;
+        publicHostname=$(if ($intent -ceq 'auto') {$body.assigned_hostname} else {$body.hostname})}
+    if ($body.Contains('origin_fields')) {
+        foreach ($pair in @(@('originHost','origin_host'),@('originTlsName','origin_tls_name'),@('originTrustRef','origin_trust_ref'))) {
+            if ($body.origin_fields.ContainsKey($pair[1])) {
+                $normalized | Add-Member -NotePropertyName $pair[0] -NotePropertyValue $body.origin_fields[$pair[1]]
+            }
+        }
+    }
+    return [pscustomobject]@{kind='pending-web';name=$name;item=$normalized;before=$Current;review=$review;fields=$fields;op=$op}
+}
+
 function Get-FrpV24BundlePlan {
     param($Bundle)
-    $catalog = Get-FrpV24Catalog
+    $cached=Read-FrpV24ReviewCatalog
+    $requireLive=$false
+    foreach ($item in @($Bundle.remoteServices)) {
+        if ((Test-FrpV24BundleWebIntent -Item $item) -or
+            (Get-FrpV24PendingWebRecord -Name ([string]$item.name) -Catalog $cached -AllowRetained)) { $requireLive=$true }
+    }
+    $catalog = Get-FrpV24Catalog -ReadOnly -RequireLive:$requireLive
+    if (-not $requireLive -and (Test-FrpV24PendingWebCatalogMarker -Catalog $catalog)) {
+        # A catalog fetched from cache is never live review authority.
+        $matches=@($Bundle.remoteServices | Where-Object {
+            Get-FrpV24PendingWebRecord -Name ([string]$_.name) -Catalog $catalog })
+        if ($matches.Count) { $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive }
+    }
+    $liveCatalog=$requireLive
     $changes = New-Object System.Collections.ArrayList
     foreach ($item in @($Bundle.remoteServices)) {
         $name = [string]$item.name
+        $observed=Get-FrpV24PendingWebRecord -Name $name -Catalog $cached -AllowRetained
+        $current=Get-FrpV24PendingWebRecord -Name $name -Catalog $catalog
+        $explicit=Test-FrpV24BundleWebIntent -Item $item
+        if (-not $current -and -not $explicit -and -not $observed -and (Test-FrpV24BundleNewWebItem -Item $item -Catalog $catalog)) {
+            if (-not $liveCatalog) {
+                # A name is reserved only against live, authenticated Server state.
+                $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive; $liveCatalog=$true
+                $current=Get-FrpV24PendingWebRecord -Name $name -Catalog $catalog
+            }
+            $explicit=$true
+        }
+        if ($current -or $explicit -or $observed) {
+            if ($current -and -not $explicit -and -not $observed -and $item.state -cne 'absent') {
+                throw 'ERROR: newly observed pending FQDN; explicitly select publication fqdn or synchronize and review'
+            }
+            if ($observed -and -not $current -and -not $explicit -and $item.state -cne 'absent') {
+                throw 'ERROR: observed pending FQDN is no longer present; synchronize and review'
+            }
+            [void]$changes.Add((New-FrpV24PendingWebBundleChange -Item $item -Catalog $catalog -Current $current))
+            continue
+        }
+        Assert-FrpV24NoPendingWebPortMutation -Name $name -Catalog $catalog
         $existing = Get-FrpV24RemoteRecord -Name $name
         $state = ([string]$item.state).Trim().ToLowerInvariant()
         if ($state -eq 'absent') {
@@ -1846,6 +2885,9 @@ function Get-FrpV24BundlePlan {
             $item | Add-Member -NotePropertyName $field -NotePropertyValue $value -Force
         }
         Get-FrpV24ServiceObject -Name ([string]$item.service) -Catalog $catalog | Out-Null
+        if (Test-FrpObjectHasProperty -Object $item -Name 'publicHostname') {
+            $item.publicHostname = ConvertTo-FrpV24PublicHostnameChange -Stored ([string]$existing.public_hostname) -Candidate $item.publicHostname
+        }
         $op = 'CREATE'
         if ($null -ne $existing) {
             if (-not $existing.v24_remote_service -or -not [string]$existing.service_object) {
@@ -1853,7 +2895,10 @@ function Get-FrpV24BundlePlan {
             }
             $same = ([string]$existing.destination -ieq [string]$item.destination) -and
                 ([string]$existing.service_object -ieq [string]$item.service) -and
-                ([bool]$existing.enabled -eq [bool]$item.enabled)
+                ([bool]$existing.enabled -eq [bool]$item.enabled) -and
+                ((-not (Test-FrpObjectHasProperty -Object $item -Name 'publicHostname')) -or
+                    ((Test-FrpObjectHasProperty -Object $existing -Name 'public_hostname') -and
+                        ([string]$existing.public_hostname -ceq [string]$item.publicHostname)))
             $op = $(if ($same) { 'NO_CHANGE' } else { 'UPDATE' })
         }
         [void]$changes.Add([pscustomobject]@{ op=$op; name=$name; item=$item; before=$existing })
@@ -1863,6 +2908,13 @@ function Get-FrpV24BundlePlan {
     $currentMap = ConvertTo-FrpV24RemoteMap
     foreach ($key in @($currentMap.Keys)) { $desired[([string]$key).ToLowerInvariant()] = $currentMap[$key] }
     $names = @{}
+    foreach ($row in @(Get-FrpV24PendingWebRecords -Catalog $catalog)) {
+        $key=$row.name.ToLowerInvariant()
+        if ($desired.ContainsKey($key)) { throw 'ERROR: conflicting pending FQDN and local port desired state' }
+        if ($row.destination -and $row.service) {
+            $desired[$key]=[pscustomobject]@{destination=$row.destination;service_object=$row.service;v24_remote_service=$true}
+        }
+    }
     foreach ($change in @($changes)) {
         $key = ([string]$change.name).ToLowerInvariant()
         if ($names.ContainsKey($key)) { throw ('ERROR: duplicate Remote Service name: {0}' -f $change.name) }
@@ -1874,6 +2926,35 @@ function Get-FrpV24BundlePlan {
     }
     foreach ($change in @($changes | Where-Object { $_.op -in @('CREATE','UPDATE') })) {
         Assert-FrpV24UniqueBinding -Name ([string]$change.name) -Destination ([string]$change.item.destination) -Service ([string]$change.item.service) -Catalog $catalog -Map $desired -CheckDesired
+    }
+    $web=@($changes | Where-Object { $_.kind -eq 'pending-web' })
+    if ($web.Count) {
+        foreach ($change in @($changes | Where-Object { $_.kind -ne 'pending-web' -and $_.op -ne 'NO_CHANGE' })) {
+            $version=Get-FrpV24MixedPortVersion -Name $change.name -Catalog $catalog
+            $expected=Get-FrpV24ExpectedPublicationVersion -Name $change.name -Existing $change.before -Catalog $catalog
+            if (-not (Test-FrpV24PendingWebVersionEqual -Left $version -Right $expected)) {
+                throw 'ERROR: PUBLICATION_CONFLICT: port publication differs from local desired state'
+            }
+            if ($change.before -and (-not (Get-FrpV24MatchingPublication -Item $change.before -Catalog $catalog))) {
+                throw 'ERROR: mixed Bundle requires a fully acknowledged port definition before review'
+            }
+            $change | Add-Member -NotePropertyName portReview -NotePropertyValue $version
+            $priorSelector=if ($change.before) {Get-FrpV24PendingWebSelectorReview -Body @{destination=$change.before.destination;service=$change.before.service_object} -Catalog $catalog}
+            if ($change.before) {
+                $prior=ConvertFrom-FrpJson -Json $priorSelector
+                $signed=@($catalog.ownedRemoteServices | Where-Object { $_ -and $_.name -ieq $change.name })[0]
+                if ($prior.destination.target_host -cne $change.before.local_ip -or
+                    [int]$prior.service.port -ne [int]$change.before.local_port -or
+                    [string]$signed.public_hostname -cne [string]$change.before.public_hostname -or
+                    [string]$signed.destination_client_id -cne [string]$prior.destination.destination_client_id) {
+                    throw 'ERROR: prior port binding differs from reviewed selector'
+                }
+            }
+            $change | Add-Member -NotePropertyName priorPortSelector -NotePropertyValue $priorSelector
+            if ($change.op -ne 'DELETE') {
+                $change | Add-Member -NotePropertyName portSelector -NotePropertyValue (Get-FrpV24PendingWebSelectorReview -Body $change.item -Catalog $catalog)
+            }
+        }
     }
     return ,$changes.ToArray()
 }
@@ -1891,6 +2972,10 @@ function Write-FrpV24BundlePlan {
     Write-Host ('  = {0} NO CHANGE' -f $same)
     foreach ($c in @($Changes)) {
         Write-Host ('  [{0}] remoteServices/{1}' -f $c.op, $c.name)
+        if ($c.kind -eq 'pending-web' -and $c.op -ne 'DELETE' -and $c.item.state -ne 'absent') {
+            Write-Host ('      {0} {1} -> {2}/{3} (published by hostname)' -f
+                $c.item.publicScheme,$(if ($c.item.publicHostname) {$c.item.publicHostname} else {'auto'}),$c.item.destination,$c.item.service)
+        }
     }
 }
 
@@ -1915,13 +3000,24 @@ function Test-FrpV24AgentBundle {
     }
 }
 function Restore-FrpV24BundleChange {
-    param($Change)
+    param($Change,[switch]$RequireServer,$ExpectedVersion=$null,[string]$ExpectedEpoch)
     $before = $Change.before
     $name = [string]$Change.name
     if ($null -eq $before) {
         $current = Get-FrpV24RemoteRecord -Name $name
-        if ($null -ne $current) {
-            Invoke-FrpV24UnsetRemoteService -Name $name -NoConfirm -SkipRuntime -Quiet | Out-Null
+        if ($null -ne $current -or ($RequireServer -and $ExpectedVersion.id)) {
+            $deleteArgs=@{Name=$name;NoConfirm=$true;SkipRuntime=$true;Quiet=$true}
+            if ($RequireServer) {
+                $deleteArgs['RequireServer']=$true
+                $deleteArgs['ExpectedVersion']=$ExpectedVersion
+                $deleteArgs['ExpectedEpoch']=$ExpectedEpoch
+                $deleteArgs['Recovery']=$true
+            }
+            Invoke-FrpV24UnsetRemoteService @deleteArgs | Out-Null
+        }
+        if ($RequireServer) {
+            $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive
+            if ((Get-FrpV24MixedPortVersion -Name $name -Catalog $catalog).id) { throw 'ERROR: restored port absence not verified' }
         }
         return
     }
@@ -1938,7 +3034,136 @@ function Restore-FrpV24BundleChange {
         SkipRuntime = $true
         Quiet = $true
     }
+    # Restore exact prior alias when compensating a hostname mutation.
+    if ((Test-FrpObjectHasProperty -Object $before -Name 'public_hostname') -or
+        (Test-FrpObjectHasProperty -Object $Change.item -Name 'publicHostname')) {
+        $args['PublicHostname'] = [string]$before.public_hostname
+    }
+    if ($RequireServer) {
+        $args['RequireServer']=$true
+        $args['ExpectedVersion']=$ExpectedVersion
+        $args['ExpectedEpoch']=$ExpectedEpoch
+        $args['ExpectedSelector']=$Change.priorPortSelector
+        $args['Recovery']=$true
+        if ($before.remote_port) {$args['ExactEndpointPort']=[int]$before.remote_port}
+    }
     Invoke-FrpV24SetRemoteService @args | Out-Null
+    if ($RequireServer) {
+        $local=Get-FrpV24RemoteRecord -Name $name
+        $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive
+        $version=Get-FrpV24MixedPortVersion -Name $name -Catalog $catalog
+        if (-not $local -or -not (Get-FrpV24MatchingPublication -Item $local -Catalog $catalog) -or
+            $local.publication_id -cne $version.id -or
+            [long]$local.publication_generation -ne $version.generation -or
+            $local.destination -cne $before.destination -or $local.service_object -ine $before.service_object -or
+            [bool]$local.enabled -ne [bool]$before.enabled -or [string]$local.public_hostname -cne [string]$before.public_hostname -or
+            [int]$local.remote_port -ne [int]$before.remote_port -or
+            [string]$local.local_ip -cne [string]$before.local_ip -or [int]$local.local_port -ne [int]$before.local_port) {
+            throw 'ERROR: restored port definition not verified'
+        }
+    }
+}
+
+function Get-FrpV24MixedPortVersion {
+    param([string]$Name,$Catalog)
+    if ($Catalog.publicationVersionCAS -ne 1 -or -not (Test-FrpV24PositiveInteger $Catalog.portPublicationEpochCAS) -or
+        $Catalog.portPublicationEpochCAS -ne 1 -or -not (Test-FrpV24PositiveInteger $Catalog.portPublicationSelectorCAS) -or
+        $Catalog.portPublicationSelectorCAS -ne 1 -or -not (Test-FrpV24PendingWebCatalogMarker -Catalog $Catalog)) {
+        throw 'ERROR: mixed Bundle requires current Server port and FQDN version authority'
+    }
+    $matches=@($Catalog.ownedRemoteServices | Where-Object { $_ -and $_.name -ieq $Name })
+    if ($matches.Count -eq 0) { return @{id=$null;generation=$null} }
+    if ($matches.Count -ne 1 -or -not $matches[0].publication_id -or
+        -not (Test-FrpV24PositiveInteger $matches[0].generation)) { throw 'ERROR: invalid signed port publication authority' }
+    return @{id=[string]$matches[0].publication_id;generation=[long]$matches[0].generation}
+}
+
+function Confirm-FrpV24MixedPortEffect {
+    param($Change,[string]$Epoch)
+    $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive
+    if ($catalog.pendingWebPublicationEpoch -cne $Epoch) { throw 'ERROR: Server epoch changed during mixed Bundle' }
+    Assert-FrpV24NoPendingWebPortMutation -Name $Change.name -Catalog $catalog
+    $version=Get-FrpV24MixedPortVersion -Name $Change.name -Catalog $catalog
+    $local=Get-FrpV24RemoteRecord -Name $Change.name
+    if ($Change.op -ne 'DELETE' -and $Change.portSelector -cne (Get-FrpV24PendingWebSelectorReview -Body $Change.item -Catalog $catalog)) {
+        throw 'ERROR: PUBLICATION_CONFLICT: port selector changed after acknowledgment'
+    }
+    if ($Change.op -eq 'DELETE') {
+        if ($version.id -or $local) { throw 'ERROR: port deletion not verified' }
+    } elseif (-not $local -or -not (Get-FrpV24MatchingPublication -Item $local -Catalog $catalog) -or -not $version.id -or
+        $local.publication_id -cne $version.id -or [long]$local.publication_generation -ne $version.generation) {
+        throw 'ERROR: port acknowledgment not verified against signed catalog'
+    }
+    return $version
+}
+
+function Assert-FrpV24PendingWebBundleReview {
+    param($Changes,[switch]$Final)
+    $web=@($Changes | Where-Object { $_.kind -eq 'pending-web' })
+    if (-not $web.Count) { return }
+    $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive
+    if (-not (Test-FrpV24PendingWebCatalogMarker -Catalog $catalog)) { throw 'ERROR: pending FQDN protocol changed after review' }
+    foreach ($c in $web) {
+        $current=Get-FrpV24PendingWebRecord -Name $c.name -Catalog $catalog
+        $version=if ($Final -and $c.review.appliedVersion) {$c.review.appliedVersion} else {$c.review.version}
+        if ($catalog.pendingWebPublicationEpoch -cne $c.review.epoch -or
+            -not (Test-FrpV24PendingWebVersionEqual -Left $version -Right (Get-FrpV24PendingWebVersion -Record $current)) -or
+            @($catalog.ownedRemoteServices | Where-Object { $_ -and $_.name -ieq $c.name }).Count) {
+            throw 'ERROR: PUBLICATION_CONFLICT: pending FQDN changed after Bundle review'
+        }
+        if (-not $Final -and (Test-FrpObjectHasProperty -Object $c.review -Name 'priorSelector')) {
+            if (-not $current -or -not (Test-FrpV24PositiveInteger $catalog.pendingWebPriorSelectorCAS) -or
+                $catalog.pendingWebPriorSelectorCAS -ne 1 -or
+                $c.review.priorSelector -cne (Get-FrpV24PendingWebSelectorReview -Body $current -Catalog $catalog)) {
+                throw 'ERROR: PUBLICATION_CONFLICT: prior FQDN selector changed after Bundle review'
+            }
+        }
+        if ($c.item.state -cne 'absent' -and $c.review.selector) {
+            $body=New-FrpV24PendingWebBody -Name $c.name -Fields $c.fields -Catalog $catalog -Current $current -Version $version -Epoch $c.review.epoch
+            if ($Final -and -not (Test-FrpV24OriginFieldsEqual -Record $current -Body $body)) {
+                throw 'ERROR: PUBLICATION_CONFLICT: FQDN origin changed before Bundle commit'
+            }
+            if ($c.review.selector -cne (Get-FrpV24PendingWebSelectorReview -Body $body -Catalog $catalog)) {
+                throw 'ERROR: PUBLICATION_CONFLICT: FQDN selector changed after Bundle review'
+            }
+        }
+    }
+    if ($Final) { Save-FrpV24CatalogCache -Catalog $catalog }
+}
+
+function Restore-FrpV24PendingWebEffect {
+    param($Effect)
+    if (-not $Effect.acknowledged) {
+        throw 'ERROR: RECOVERY_REQUIRED: pending FQDN write outcome unknown; no automatic compensation of an unowned version'
+    }
+    $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive
+    if (-not (Test-FrpV24PendingWebCatalogMarker -Catalog $catalog)) { throw 'ERROR: pending FQDN protocol unavailable for compensation' }
+    $current=Get-FrpV24PendingWebRecord -Name $Effect.name -Catalog $catalog
+    if ($catalog.pendingWebPublicationEpoch -cne $Effect.epoch -or
+        -not (Test-FrpV24PendingWebVersionEqual -Left $Effect.after -Right (Get-FrpV24PendingWebVersion -Record $current)) -or
+        @($catalog.ownedRemoteServices | Where-Object { $_ -and $_.name -ieq $Effect.name }).Count) {
+        throw 'ERROR: PUBLICATION_CONFLICT: acknowledged pending FQDN version changed; do not overwrite another operator'
+    }
+    if ($Effect.unchanged) { Save-FrpV24CatalogCache -Catalog $catalog; return }
+    $review=[pscustomobject]@{epoch=$Effect.epoch;version=$Effect.after}
+    if ($Effect.before) {
+        $fields=ConvertTo-FrpV24PendingWebRestoreFields -Record $Effect.before -Catalog $catalog
+        $originNow=Get-FrpV24OriginFields -Record $current
+        foreach ($key in $originNow.Keys) {
+            if (-not $fields.ContainsKey($key)) {$fields[$key]=$null}
+        }
+        $selector=Get-FrpV24PendingWebSelectorReview -Body $Effect.before -Catalog $catalog
+        if (-not $Effect.priorSelector -or $selector -cne $Effect.priorSelector) {
+            throw 'ERROR: PUBLICATION_CONFLICT: prior FQDN selector changed; cannot restore previous binding'
+        }
+        $review | Add-Member -NotePropertyName selector -NotePropertyValue $selector
+        Invoke-FrpV24PendingWebChange -Name $Effect.name -Fields $fields -Reviewed $review -Quiet | Out-Null
+        $restored=Get-FrpV24PendingWebRecord -Name $Effect.name -Catalog (Read-FrpV24ReviewCatalog)
+        $restoreBody=New-FrpV24PendingWebBody -Name $Effect.name -Fields $fields -Catalog $catalog -Current $restored -Version (Get-FrpV24PendingWebVersion $restored) -Epoch $Effect.epoch
+        if (-not (Test-FrpV24PendingWebDesired -Record $restored -Body $restoreBody)) { throw 'ERROR: pending FQDN desired-state compensation not verified' }
+    } elseif ($current) {
+        Invoke-FrpV24PendingWebChange -Name $Effect.name -Cancel -NoConfirm -Reviewed $review -Quiet | Out-Null
+    }
 }
 
 function Invoke-FrpV24AgentBundleApply {
@@ -1964,13 +3189,51 @@ function Invoke-FrpV24AgentBundleApply {
         return 0
     }
     $applied = New-Object System.Collections.ArrayList
+    $webEffects = New-Object System.Collections.ArrayList
+    $portTouched=$false
+    $webChanges=@($changes | Where-Object { $_.kind -eq 'pending-web' })
+    $mixed=($webChanges.Count -gt 0 -and @($mutating | Where-Object { $_.kind -ne 'pending-web' }).Count -gt 0)
+    $epoch=if ($mixed) {[string]$webChanges[0].review.epoch} else {''}
     try {
+        Assert-FrpV24PendingWebBundleReview -Changes $changes
         foreach ($c in @($mutating | Where-Object { $_.op -eq 'DELETE' }) + @($mutating | Where-Object { $_.op -ne 'DELETE' })) {
-            # Register before applying: an operation that fails after it changed local state
-            # must be compensated too (the restore is idempotent for an untouched record).
-            [void]$applied.Add($c)
+            if ($c.kind -eq 'pending-web') {
+                $countBefore=$webEffects.Count
+                try {
+                    Invoke-FrpV24PendingWebChange -Name $c.name -Fields $c.fields -Cancel:($c.op -eq 'DELETE') -NoConfirm -Reviewed $c.review -Effects $webEffects -Quiet | Out-Null
+                } finally {
+                    # Journal only actual attempted remote writes, not preflight failures.
+                    if ($webEffects.Count -gt $countBefore) {
+                        [void]$applied.Add([pscustomobject]@{kind='pending-web-effect';effect=$webEffects[$countBefore]})
+                    }
+                }
+                continue
+            }
+            # Legacy-only bundles retain the existing rollback path. Mixed
+            # bundles cannot queue offline writes or guess a lost port receipt.
+            $entry=$c
+            if ($mixed) {
+                $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive
+                if ($catalog.pendingWebPublicationEpoch -cne $epoch) { throw 'ERROR: Server epoch changed during mixed Bundle' }
+                $version=Get-FrpV24MixedPortVersion -Name $c.name -Catalog $catalog
+                $expected=Get-FrpV24ExpectedPublicationVersion -Name $c.name -Existing $c.before -Catalog $catalog
+                if (-not (Test-FrpV24PendingWebVersionEqual -Left $version -Right $expected) -or
+                    -not (Test-FrpV24PendingWebVersionEqual -Left $version -Right $c.portReview)) {
+                    throw 'ERROR: PUBLICATION_CONFLICT: port publication changed after review'
+                }
+                $entry=[pscustomobject]@{kind='mixed-port-effect';change=$c;attempted=$false;verified=$false;after=$null}
+            }
+            [void]$applied.Add($entry)
+            $portTouched=$true
             if ($c.op -eq 'DELETE') {
-                Invoke-FrpV24UnsetRemoteService -Name ([string]$c.name) -NoConfirm -SkipRuntime -Quiet | Out-Null
+                $deleteArgs=@{Name=[string]$c.name;NoConfirm=$true;SkipRuntime=$true;Quiet=$true}
+                if ($mixed) {
+                    $deleteArgs['RequireServer']=$true
+                    $deleteArgs['ExpectedVersion']=$c.portReview
+                    $deleteArgs['ExpectedEpoch']=$epoch
+                    $deleteArgs['Effect']=$entry
+                }
+                Invoke-FrpV24UnsetRemoteService @deleteArgs | Out-Null
             } else {
                 $args = @{
                     Name = [string]$c.name
@@ -1980,18 +3243,60 @@ function Invoke-FrpV24AgentBundleApply {
                     SkipRuntime = $true
                     Quiet = $true
                 }
+                if (Test-FrpObjectHasProperty -Object $c.item -Name 'publicHostname') {
+                    $args['PublicHostname'] = [string]$c.item.publicHostname
+                }
+                if ($mixed) {
+                    $args['RequireServer']=$true
+                    $args['ExpectedVersion']=$c.portReview
+                    $args['ExpectedEpoch']=$epoch
+                    $args['ExpectedSelector']=$c.portSelector
+                    $args['Effect']=$entry
+                    if ($c.before.remote_port) {$args['ExactEndpointPort']=[int]$c.before.remote_port}
+                }
                 Invoke-FrpV24SetRemoteService @args | Out-Null
             }
+            if ($mixed) {
+                if (-not $entry.verified -or -not (Test-FrpV24PendingWebVersionEqual -Left $entry.after -Right (Confirm-FrpV24MixedPortEffect -Change $c -Epoch $epoch))) {
+                    throw 'ERROR: mixed port receipt differs from final signed catalog'
+                }
+            }
         }
-        Update-FrpV24Runtime
+        Assert-FrpV24PendingWebBundleReview -Changes $changes -Final
+        if ($mixed) {
+            foreach ($effect in @($applied | Where-Object {$_.kind -eq 'mixed-port-effect'})) {
+                if (-not (Test-FrpV24PendingWebVersionEqual -Left $effect.after -Right (Confirm-FrpV24MixedPortEffect -Change $effect.change -Epoch $epoch))) {
+                    throw 'ERROR: PUBLICATION_CONFLICT: mixed Bundle port changed before final activation'
+                }
+            }
+        }
+        if ($portTouched) { Update-FrpV24Runtime }
     } catch {
         $original = $_.Exception.Message
         $rollbackOk = $true
+        $rollbackErrors=@()
         for ($i = $applied.Count - 1; $i -ge 0; $i--) {
-            try { Restore-FrpV24BundleChange -Change $applied[$i] }
-            catch { $rollbackOk = $false }
+            try {
+                if ($applied[$i].kind -eq 'pending-web-effect') {
+                    Restore-FrpV24PendingWebEffect -Effect $applied[$i].effect
+                } elseif ($applied[$i].kind -eq 'mixed-port-effect') {
+                    $effect=$applied[$i]
+                    if (-not $effect.attempted) { continue }
+                    if (-not $effect.verified) { throw 'ERROR: mixed Bundle port write outcome unverified; review before compensating' }
+                    $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive
+                    if ($catalog.pendingWebPublicationEpoch -cne $epoch -or
+                        -not (Test-FrpV24PendingWebVersionEqual -Left $effect.after -Right (Get-FrpV24MixedPortVersion -Name $effect.change.name -Catalog $catalog))) {
+                        throw 'ERROR: PUBLICATION_CONFLICT: mixed Bundle port changed after acknowledgment'
+                    }
+                    Restore-FrpV24BundleChange -Change $effect.change -RequireServer -ExpectedVersion $effect.after -ExpectedEpoch $epoch
+                } else { Restore-FrpV24BundleChange -Change $applied[$i] }
+            } catch { $rollbackOk = $false; $rollbackErrors += $_.Exception.Message }
         }
-        try { Update-FrpV24Runtime } catch { $rollbackOk = $false }
+        # Never activate an uncertain mixed desired state. Keep the existing
+        # runtime and require reconciliation if any remote effect is unowned.
+        if ($portTouched -and (-not $mixed -or ($rollbackOk -and @($applied | Where-Object {$_.kind -eq 'mixed-port-effect' -and $_.attempted}).Count))) {
+            try { Update-FrpV24Runtime } catch { $rollbackOk = $false; $rollbackErrors += $_.Exception.Message }
+        }
         if ($rollbackOk) {
             Write-Host 'ERROR: ConfigurationBundle apply failed.'
             Write-Host 'Previous configuration was restored.'
@@ -2000,6 +3305,7 @@ function Invoke-FrpV24AgentBundleApply {
             Write-Host 'ERROR: ConfigurationBundle apply failed and automatic rollback was incomplete.'
             Write-Host 'RECOVERY_REQUIRED'
             Write-Host $original
+            foreach ($detail in $rollbackErrors) { Write-Host $detail }
         }
         return 1
     }

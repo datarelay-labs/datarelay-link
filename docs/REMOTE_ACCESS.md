@@ -3,6 +3,11 @@
 > **Status:** v2.4 operator/developer guide
 > **Authority:** Exact CLI behavior is defined by `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`.
 
+
+## Native Remote Access transport and Supervisor (NRA-3 / NRA-3A)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) retains the first-batch Python FRP supervisor lifecycle improvements, current service identity/reservations and official Go FRP. NRA-3A adds bounded native FRP Access Plugin HTTP callback reception/dispatch, including NewUserConn, without replacing FRP or duplicating Remote Access policy. Preserve current BLACKLIST/WHITELIST decisions, exact callback protocol/error behavior, policy revision and correlated audit, configured endpoints and recovery. No extra public port or grant. Implement together with other additional runtime work, then qualify overload, policy changes, real callback behavior and installed lifecycle on one candidate.
+
 ## 1. Two separate concepts
 
 ```text
@@ -189,9 +194,9 @@ Remote Access permits the request
 
 A policy result of ALLOW does not imply that the target service is reachable.
 
-### Planned customer proxy transport (IE/AP)
+### Agent behind a customer proxy
 
-The optional per-Agent proxy affects only outbound DRLink management/control and installer/update connections, not the Agent-to-target LAN/localhost connection or operator-to-published endpoint. Existing Remote Service creation, policy, port allocation and SSH/HTTP/HTTPS connection commands are unchanged. Test direct and proxy Agents concurrently on the same Server, and preserve endpoint reservations across proxy changes/restart/update. Pending FRP TCP/WSS proxy qualification.
+The optional per-Agent proxy affects only outbound DRLink management/control and installer/update connections, not the Agent-to-target LAN/localhost connection or operator-to-published endpoint. Existing Remote Service creation, policy, port allocation and SSH/HTTP/HTTPS connection commands are unchanged. Public endpoints stay the same when the proxy of an Agent changes.
 
 ## 12. Troubleshooting
 
@@ -205,3 +210,7 @@ system diagnostics
 ```
 
 Policy-test output and Remote Service runtime status should be read separately: authorization can be ALLOW while connectivity is DEGRADED.
+
+## UEI separation from Remote Access (target)
+
+Unified Execution Identity changes AI execution authorization only. An unconfigured or incompatible AI executor must not disable existing Remote Services, Remote Access or enrollment. Remote Access is not proof of execution account eligibility and does not grant a shell through MCP.

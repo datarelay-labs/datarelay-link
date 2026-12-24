@@ -227,6 +227,13 @@ class OAuthRefreshTokenRaceTests(unittest.TestCase):
             refresh_token=refresh, client_id="race-client", resource="https://example.invalid/mcp")
         self.assertIsNone(again)
 
+    def test_statements_run_on_the_oldest_supported_sqlite(self):
+        # Enterprise Linux 8 has SQLite 3.26 and 9 has 3.34; there a sign-in must not
+        # end in a syntax error. RETURNING needs 3.35, UPDATE ... FROM needs 3.33.
+        source = "".join(Path(ROOT, "lib", name).read_text(encoding="utf-8") for name in (
+            "drlink_control_plane.py", "drlink_control_db.py", "drlink_mcp_bridge.py", "drlink_mcp_control.py"))
+        self.assertNotRegex(source, r'"[^"\n]*\bRETURNING [a-z_]')
+
     def test_concurrent_redemption_succeeds_exactly_once(self):
         refresh = self.issue_refresh()
         results = []
@@ -237,7 +244,7 @@ class OAuthRefreshTokenRaceTests(unittest.TestCase):
             # The statement that follows the validating SELECT starts here; holding it back
             # lets every racing request finish its SELECT first, which is the interleaving
             # that two processes can produce at any time.
-            if statement.lstrip().startswith("UPDATE ai_oauth_tokens SET revoked_at"):
+            if statement.lstrip().startswith(("BEGIN IMMEDIATE", "UPDATE ai_oauth_tokens SET revoked_at")):
                 time.sleep(0.3)
 
         def redeem():

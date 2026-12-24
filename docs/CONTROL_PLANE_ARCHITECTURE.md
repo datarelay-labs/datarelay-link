@@ -6,6 +6,57 @@
 > **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 > **Important:** Internal table/helper names such as `managed_endpoints`, `published_services`, `service_presets`, and `ai_principals` are storage/compatibility names only. They are not public v2.4 product nouns.
 
+
+## Unified Execution Identity (UEI target)
+
+**2026-12-16 owner decision; UEI-1 architecture selection and detailed contract, implementation not started.** [P0 roadmap](DATA_RELAY_ROADMAP.md#p0-unified-execution-identity-uei--owner-decision-2026-12-16), [user contract](AI_ACCESS_MCP.md#41-canonical-execution-account-contract). Preserve the existing Python policy/state authority and native worker boundary; neither an additional IAM subsystem nor a blanket language migration is admitted.
+
+### Existing source and privilege-boundary evidence
+
+| Component | Reuse / required integration |
+|---|---|
+| `drlink_v24.resolve_ai_execution_grant` and AI Access | Complete identity/target/capability/account/path grant from one SQL snapshot; extend the target eligibility contract, not a second rule engine. |
+| `drlink_mcp_full_control.Account`, configured account resolution, `launch_options`, environment and native child capture | Existing POSIX account drop with real UID/GID/supplementary groups, selected HOME and sanitized environment; extract the shared contract, eliminate implicit Agent identity execution. |
+| `native/drlink-mcp-server/src/file_worker.rs`, runtime file/process I/O and direct process read | Reuse NRA-4A worker; no listener, account switch, policy engine or command runner inside the file worker. Same-account Python compatibility only if qualified and equally fenced. |
+| `drlink_ai_agent` and `drlink_agent_jobs.JobSupervisor` | Preserve signed claim/complete and durable job identity/attempt/cursor/timeout state; replace direct inherited-identity execution paths and bind original account to all actions and recovery. |
+| `drlink_mcp_bridge.sweep_managed_jobs` / native Server grant monitor | Reuse existing reauthorization and cancellation; add independently enforced target-local expiry and native descendant containment, not reliance on a connected Server or client polling. |
+| Windows native executor / Job Object; macOS POSIX runtime | Retain existing platform boundaries; no Windows or macOS capability claim before actual native evidence. |
+
+Existing integrated checkpoint `3c720e80` and reviewed PR heads: #337 `13325be5`, #348 `57d6d0b6`, #349 `3a8e0bb6`, #355 `85fa8fa0`. The latter two have newer local worktree commits. Local NRA `2e7207f7` preserves broker and deferred-request cleanup ownership; local MCP `83d966b8` includes profile-consistency-gated account discovery, bounded allowlisted running-profile parsing, optional default-directory migration and pinned-preview upgrade refusal. Read their deltas and preserve these semantics in the existing integration lane; do not duplicate or merge their active worktrees without coordination. All four PRs remain open; skipped/cancelled/failed checks are not PASS. Current `client/drlink-ai-agent.service` lacks a User setting and direct Agent subprocess paths inherit the service account; `server/drlink-mcp-bridge.service` explicitly uses root. The existing Rust file worker assumes the parent already selected and authorized the OS account.
+
+| Boundary option | Code/OS comparison and disposition |
+|---|---|
+| Existing privileged management owner + account-scoped native launcher | **Selected for UEI integration.** Retain the existing management owner and single authorization/JobSupervisor authority. Command, file and process execution occurs only after OS account selection in a child/native worker. Management state, keys and terminal receipts stay owner-controlled. Native fixtures prove the current account drop, private IPC and OS containment primitives; the full integrated boundary remains to be implemented. |
+| Unprivileged Agent + new minimal privileged helper | Not selected for this integration. The current private IPC is 0700/0600 and requires same effective UID (SO_PEERCRED); a nonprivileged caller is rejected even when a disposable fixture socket is reachable. A cross-UID helper would require a new independently authenticated privilege protocol and ownership/recovery boundary, not merely a service-user switch. No actual cross-UID helper exists in the inspected code. Do not claim it was implemented or benchmarked. Revisit only with concrete evidence that the existing restricted management boundary cannot satisfy the security contract. |
+
+The selected structure is not a claim that a privileged network-facing management process is immune to compromise. Keep authenticated bounded transport and dispatch at the existing management boundary, never evaluate arbitrary user shell/file actions in its process, and do not open a general privileged IPC endpoint. Minimize child-inherited descriptors and environment. A workload with actual OS administrative or escalation rights can administer the host and Link; no isolation from such authority is promised. The owner-approved account is not the Agent service user.
+
+**Actual Linux design evidence:** account fixture `sj_c46a4d8121c4bc4733def0fdbee0cb23` passed at `3c720e80` (selected UID/GID, groups, HOME, file ownership, Git init, protected dummy file denial, sanitized environment, cross-UID launch denial). Account has supplementary sudo/adm and other privileged-admin groups; no actual escalation or GitHub authentication was tested. IPC fixture `sj_a558e15f5c7b824791fedaeab37d3c53` at `cdc1c926`: same-UID existing runtime call passes, nonowner cannot reach private socket, nonowner rejected by existing peer credential check even with deliberately reachable *temporary* socket. Existing JobSupervisor shell-wrapper fails to create exit receipt as the selected unprivileged account in owner-private state directory. Therefore preserve owner-held durable metadata and have the existing supervisor record authenticated native outcome, not child-written exit files or chown. Native fixture `sj_ff1036e1b6f79ee8a43396544a06efbd`: existing process-group kill leaves a separately sessioned fixture child alive; systemd transient unit with selected account and control-group kill stops both parent and detached child on fixed local expiry (4.12 s observed). The attempted live RuntimeMaxSec update was rejected by systemd 255 (`Cannot set property RuntimeMaxUSec, or unknown property`, `sj_992ca0622ce3df18cf00d012b03676c7`). Do not design renewable leases around that unsupported mutation. Owner-watchdog and BindsTo fixture `sj_02a48520447eb4390e5224862d340fc7`: main-process notify watchdog expiry stopped dependent selected-account job (6.3 s observed). These are isolated native primitives, not installed UEI, actual-user or performance evidence. All temporary units were stopped; no installed services or accounts were changed.
+
+### Common execution contract and transition
+
+The Server resolves the authenticated AI Identity and one complete matching AI Access Rule; the target independently resolves the locally approved existing default or explicit allowed account and checks live identity, capabilities, direct-file limits and grant freshness. One account binding and operation/attempt identity governs Command, File, Process, Async Job and Restart Recovery. Internal signed claims bind target enrollment, principal, rule revision/fingerprint, account generation (including OS identity and applicable groups), operation/operand, bounded local expiry and attempt; neither a model-supplied identity field nor an old Agent fallback grants authority. Do not expose these internal fields in ordinary user workflows. Policy edits, account deletion/recreation, group/default changes and unsupported peers fence new work. On grant expiry or revocation, deny future access, stop tracked descendants using a native OS boundary, and preserve terminal receipts. Restart must prove the exact process/account/containment generation or quarantine, never replay. Explicitly authorized administrators retain real OS administrative power; Link cannot promise isolation from an account that the OS allows to administer Link itself. Direct-file scopes are not a general shell sandbox.
+
+Review one existing default at host setup. Extra accounts and administrator execution are opt-in. Existing AI Access rules reference the approved target default or restrict choices; ordinary calls omit run_as. Discovery returns identity-filtered account names and readiness; Job poll/input/stop cannot change the original account. No new IAM, vault, IdP, per-call approval, profile policy engine or separate permanent per-user worker. Linux native containment must be demonstrated against detached descendants, macOS/Windows must prove equivalent lifecycle on actual supported OS; unsupported paths deny. Preserve existing connectivity independently of execution. Versioned persisted state and mixed-version negotiation must enforce a non-widening execution floor on both sides, including upgrades, rollback and restore; old root/SYSTEM settings are not authority to grant a new default. No automatic replay or insecure downgrade. Exact public schema/catalog changes and complete generated-manifest validation follow design freeze; no speculative live tool advertisement.
+
+### Implementation contract for UEI-2/3
+
+- **Canonical configuration:** preserve existing explicit `execution: {default: NAME, accounts: [...]}` binding; add a distinct explicit host-default mode to the existing rule representation, not a second permission engine. Host-default rules select only the locally approved nonadministrative default, never an alternate or privileged account. A target-specific explicitly reviewed binding can select approved alternatives/admin accounts; both rule and target must authorize actual OS identity. A group host-default reference resolves separately for each eligible host; names never become a cross-host identity. Existing Server-self explicit defaults remain valid only under verified local eligibility. Absence, malformed data and unsupported negotiation deny account-bearing operations. No legacy inherited-service-identity grant, including old admin permissions. A host default change is one reviewed setup operation, invalidates old grants, and never auto-approves a new administrator. Read-only keeps the existing nonprivileged-reader and no-shell contract. Host-info metadata is separately authorized and must not imply execution readiness.
+- **Execution identity and admission:** reuse `resolve_ai_execution_grant`, existing complete-rule references and signed Management API claim/complete; bind immutable enrollment, principal, rule revision, selected account identity and local approval generation, operation/operand and attempt to the same grant. Claim only with current compatible target readiness and exact snapshot; revalidate at native launch and on every continuation. The original attempt is never replayed. No public argument can supply internal grants, UID/GID/SID, identity, owner, expiry or a local profile. Direct-file operations validate scope and perform actual I/O under selected OS authority, not privileged parent I/O. The selected account's approved HOME/cwd, groups, native profile and existing Git config apply; do not import management credentials or descriptors. Explicit administrator eligibility is separate from ordinary defaults, including OS-native privileged identities that are not literally named root/SYSTEM.
+- **Account lifecycle:** re-resolve current account and group/rights snapshot on admission, renewal and recovery. Persist approved generation and available OS/provider identity evidence; invalidate on observed deletion, replacement, UID/GID/SID/name, HOME, relevant group or account-source changes. For local POSIX accounts, use protected approval generation and conservative account-source change detection, not name/UID alone. When identity continuity cannot be established, deny until reapproved. Identical delete/recreate events invisible to the underlying OS/provider cannot be guaranteed detectable: document this limitation rather than invent an OS identity generation. Do not store passwords or copy credentials.
+- **One lifecycle owner:** evolve existing `JobSupervisor` into shared execution lifecycle for Server-self and Managed Host; existing FullControlRuntime/API becomes compatibility adapter, not another authoritative job registry. Short synchronous commands/file/process workers use the same authorization and launch boundary and bounded I/O; existing native Rust worker remains one-shot account-scoped I/O, never a privileged RPC server. Job records and actual exit receipts are private to the existing management owner. Persist launch intent before native admission; bind exact native containment generation and process identity, reject stale receipts/PID reuse, retain output and timeout semantics. No child-written privileged metadata. Job polling/input/stop/recovery reuses the immutable original account and current entitlement.
+- **Linux native lifecycle:** require nondelegated systemd/cgroup containment created before command start, fixed maximum job duration, control-group termination and verified terminal native result. Reuse existing management owner and its supervisor; locally enforce a renewable short authority lease using monotonic/boot-bound expiry and validated signed renewal with strictly advancing attempt/sequence. A native owner watchdog plus dependency-bound job units must stop workloads on supervisor failure/hang; watchdog heartbeat is tied to completed bounded checks of active grant/account/expiry state, not an independent unconditional timer. No post-launch cgroup move race, no editable job-control socket from execution account, no mutable RuntimeMaxSec renewal. On lost owner, terminate and reconcile known terminal/unknown state rather than replay. On transport reconnect, only still-current unexpired grants renew; expired or revoked work never restarts. UEI-3 must prove real offline expiry, renewal, watchdog failure and exact restart reconciliation; fixture timings are not a product SLA. OS-authorized administrators may bypass OS-level containment; this is outside guarantees against an ordinary nonprivileged workload.
+- **Platform and migration:** Linux first, use existing native macOS/Windows executor/Job Object boundaries only where the OS can establish the approved account without credential collection and prove descendant/recovery semantics. Otherwise execution is unavailable for that platform/operation, with network connectivity preserved. Persist a non-widening compatibility floor; enforce at both Server dispatch and Agent execution before any old payload can run. Reject unsupported rollback/restore (including an old binary that cannot honor the floor) instead of claiming a legacy executable can enforce a new rule. Preserve management state, enrollment and unrelated connectivity. Never mutate actual account rights as part of upgrade.
+
+The exact source/public-surface worklist and evidence are recorded in [UEI document reconciliation](UEI_DOCUMENT_RECONCILIATION.md). No new feature is advertised until implementation and native qualification. The selected boundary is the final design direction for this integration; implementation-discovered constraints require updating this contract rather than weakening it.
+
+
+## Native Runtime boundary (expanded NRA; 2026-12-14)
+
+The existing schema/authority below remains current. At development candidate `c1414072`, native Egress relay/accept/HTTP I/O and Rust MCP front end/control transport are wired, and POSIX I/O lifecycle helpers are integrated. [NRA-1A/2A/2B/4A/3A](DATA_RELAY_ROADMAP.md) extend native runtime ownership to bounded connection setup, Management API transport and Held Claim waiting, Agent communication, account-bound File/Process Worker and FRP Access transport. Implement once in the current integration lane, then audit/freeze/test; no new policy engine or state authority.
+
+Python owns current identity/signature/MAC/nonce validation and commit, job claim/attempt/complete, policy/AI Access, audit and SQLite. Transport may wait asynchronously and use bounded versioned authenticated IPC; it cannot execute/claim without fresh authoritative acceptance or release capacity early on disconnect. No duplicate nonce store, implicit retry of mutations, stale grants, unauthorized native DB mutation or weaker transaction durability. Improve redundant nonce JSON I/O, lock/tail and transaction structure within this same authority. Preserve TLS, endpoints, OS identity/paths and protocol compatibility; conditional Grant Relay and Windows rewrite remain subject to the roadmap's boundaries. Qualify the whole expanded batch together under NRA-6.
+
 ## 1. Purpose and authority
 
 This document describes current internal control-plane structure and implementation constraints. It must not redefine the public model.
@@ -444,6 +495,62 @@ closed during frontend configuration generation. The setting applies only to
 the shared-443 stream routes; it does not change port-based listeners.
 
 Service identity and public-port reservation semantics remain stable across ordinary edits unless explicitly released.
+
+### Web publishing by hostname
+
+One HTTPS port carries every published name. Three jobs that used to be one are separate programs, so that
+none of them can stop or widen the others:
+
+| Program | Account | Job |
+|---|---|---|
+| nginx (`drlink-frontend`) | workers without root | Terminates public TLS. Its configuration contains certificates only: no name, Agent or policy. |
+| `drlink-relay` | `drlink-relay` | Carries connections. Holds one view per Agent and decides nothing on its own. |
+| `drlink-web-authority` | `drlink-web-authority` | Reads the Control DB and says who may connect. Read-only, no network, no management function. |
+| `drlink-web-manager` | root, no network request reaches it | Creates and removes the private connections, signs Agent certificates, hands nginx its certificates. |
+| `drlink-web-lane@ID` | one dynamic account each | A stock FRPS for one Agent on a loopback address of its own. |
+| Agent web connection | Linux `drlink-web`, macOS `_drlinkweb`, Windows LOCAL SERVICE | A stock frpc that carries only published names: the unit `drlink-web-client`, the launchd job `com.datarelay.drlink.web`, or the task `DataRelayLinkWeb`. |
+
+**Admission.** For every new connection the relay asks the authority whether its views are still current, and
+the authority looks at the database again after the question arrived. No answer, a late answer (2 s), a damaged
+table, an unreadable lane record or a lost authority means that the connection is refused with 503. There is no
+grace period. Existing connections are not touched by any of these: they end only when the authority *knows*
+that they are no longer allowed.
+
+**Management is not part of this path.** With the allocator, the MCP bridge and the web manager stopped,
+published names keep serving and policy changes made with the CLI on the Server still apply.
+
+**What is verified.** The tables that the decision reads, their indexes and the references between them.
+A damaged history table is reported by management every hour and by `system doctor`; it does not close
+published services.
+
+**Change order.** The Control DB commit comes first. The manager then prepares the private connection, the
+authority gives the relay the new views, and only then is the Agent told to connect. Taking something away
+returns after the connections that it carried have ended.
+
+**Names.** The Server alone gives a hostname, in the transaction that stores it. DNS is asked before that
+transaction, never inside it. The web manager checks every published name from outside, beside its other work:
+DNS, connection, certificate, answer. Only a name that was verified this way is shown as working, may replace an
+older hostname, or lets a move release its Port. A name and the name that it replaces are two entries of the same
+service, each with a proxy of its own, so withdrawing one does not touch the connections of the other.
+
+**Certificate for all names.** With a DNS provider set, the ordinary certificate renewal also keeps one wildcard
+certificate for the publication domain, proven by DNS-01. Every TXT record is written down in
+`/var/lib/drlink/tls/dns01/pending.json` before it is made; a process that stops leaves that list, and the next run
+removes exactly those records by their content. The provider's API token is in `settings.json` beside it, readable
+by root only. It is part of a Server backup and never of a support bundle, an export, a log or the output of a command.
+
+**Private connections.** Each Agent has a certificate authority, an FRPS process, a loopback address and a
+gate secret of its own. The Agent makes its key itself and gets a certificate for 30 days over the signed
+management API. It renews 20 days before the end by replacing one file, which frpc reads when it next connects:
+nothing is reloaded and no connection ends. The FRPS certificate lives as long as the private connection. There
+is no shared token.
+
+**Public certificates.** Importing, renewing or rolling back a certificate writes a new file and reloads nginx.
+Running connections stay with the worker that accepted them. HTTP-01 challenges are answered by the permanent
+port 80 server without a reload.
+
+**Another Server state.** Every private connection is bound to the Server epoch. After a restore they are all
+ended and made again with new keys.
 
 ## 17. Remote Service target modes
 
@@ -952,7 +1059,7 @@ paths       → direct-file scopes
 enabled / disabled
 ```
 
-AI Access is WHITELIST-only: no policy, disabled enforcement, unsupported mode or no complete matching enabled rule is DENY. Authentication is required, never sufficient. For server:self, a single matching rule must authorize capability, selected account and path together, with independent Server-local eligibility. No cross-rule account grant union. Conflicting implicit defaults fail closed; explicit account selection must satisfy a complete grant. Native root is explicitly locally approved and granted to the identity, never inferred. Managed Host authorization and existing Agent execution remain centrally managed and unchanged. See [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract).
+AI Access is WHITELIST-only: no policy, disabled enforcement, unsupported mode or no complete matching enabled rule is DENY. Authentication is required, never sufficient. For each qualified execution target, a single matching rule must authorize capability, selected account and path together, with independent target-local eligibility. No cross-rule account grant union. Conflicting implicit defaults fail closed; explicit account selection must satisfy a complete grant. Native root is explicitly locally approved and granted to the identity, never inferred. UEI retains central AI Access and adds independent host-local account eligibility, replacing inherited service-identity execution only after qualification. See [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract).
 
 ## 39. Initial MCP capability surface
 
@@ -1003,7 +1110,7 @@ Therefore:
 true read-only AI role => exec=false
 ```
 
-When `exec=true`, the chosen account's real OS authority, groups and any pre-existing escalation rights apply. Direct-file paths and initial cwd are not a shell sandbox. Native Server root requires explicit local and per-rule approval; AI discovers allowed native accounts, defaults to the authorized account and explicitly selects another only for the user's task. Managed Hosts retain existing Agent execution; AI-specific authorization remains central. No automatic escalation. See the canonical execution-account contract.
+When `exec=true`, the chosen account's real OS authority, groups and any pre-existing escalation rights apply. Direct-file paths and initial cwd are not a shell sandbox. Native Server root requires explicit local and per-rule approval; AI discovers allowed native accounts, defaults to the authorized account and explicitly selects another only for the user's task. UEI targets the same account contract on Managed Hosts; AI-specific authorization remains central. Historical inherited Agent execution is not qualified UEI. No automatic escalation. See the canonical execution-account contract.
 
 ## 41. AI authorization timing
 
@@ -1104,8 +1211,7 @@ short-lived resource-bound `drauth_` access token. That access token is not the
 Static Bearer token. Existing separately scoped automation authentication is not an additional interactive client-support claim.
 ChatGPT Web, Claude Web, Claude Code and Codex are the planned interactive clients using authorization_code+PKCE,
 with DCR or CIMD for client registration and refresh tokens for persistent
-sessions; verify each actual client. DCR/CIMD clients remain unbound until an operator approves OAuth
-consent against a concrete AI Identity. For the target beginner UX, use the single approval lifecycle in `AI_ACCESS_MCP.md`.
+sessions; verify each actual client. Each DCR/CIMD authorization transaction remains unbound until explicit operator approval against a concrete AI Identity, including reconnect. The application registry is independent of AI Identity ownership. Legacy application aliases never select the principal of a new request. Pending approval, authorization codes and token grants carry the principal ID; existing grants and policies are retained. Static named Identity clients are unchanged. Legacy already-bound unapproved dynamic requests require fresh consent, not reassignment. For the target beginner UX, use the single approval lifecycle in `AI_ACCESS_MCP.md`.
 
 Issuer, resource, authorization endpoint, token endpoint, registration
 endpoint, and Protected Resource Metadata are taken from the configured

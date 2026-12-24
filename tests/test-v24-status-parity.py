@@ -746,13 +746,24 @@ class StatusParityTests(unittest.TestCase):
         from unittest import mock
         import drlink_v24_runtime as runtime
 
-        for platform_name in ('darwin', 'win32', 'freebsd14'):
+        # macOS has its own launchd proof; an unreadable answer fails closed.
+        with mock.patch.object(runtime.sys, 'platform', 'darwin'), \
+             mock.patch.object(runtime.subprocess, 'check_output',
+                               side_effect=OSError('launchctl unavailable')):
+            self.assertFalse(runtime._current_runtime_ready(None, 'agent-a', {}))
+        for platform_name in ('win32', 'freebsd14'):
             with self.subTest(platform=platform_name), \
                  mock.patch.object(runtime.sys, 'platform', platform_name), \
-                 mock.patch.object(runtime.subprocess, 'check_output') as output:
+                 mock.patch.object(runtime.subprocess, 'check_output',
+                                   return_value='\tstate = waiting\n') as output:
                 self.assertFalse(runtime._current_runtime_ready(
                     None, 'agent-a', {}))
-                output.assert_not_called()
+                if platform_name == 'darwin':
+                    output.assert_called_once_with(
+                        ['launchctl', 'print', 'system/' + runtime._DARWIN_FRPC_LABEL],
+                        text=True, timeout=5, stderr=runtime.subprocess.DEVNULL)
+                else:
+                    output.assert_not_called()
 
     def test_idle_heartbeat_demotes_lost_proxy_and_recovers_without_replay(self):
         from unittest import mock
@@ -2037,7 +2048,7 @@ class StaleEndpointTruthTests(unittest.TestCase):
         shown = self._show_agent("ssh-access")
         # Port preservation is the contract under test; host display follows
         # resolve_public_endpoint_host and must not require invented drlink.local.
-        self.assertIn(":%s" % port, shown)
+        self.assertRegex(shown, r"(?m)^Endpoint: ssh -p %d <username>@\S+$" % port)
         self.assertNotIn("Pending allocation", shown)
 
     def test_DEPENDENCY_INVALID_NO_REALLOCATION(self):
@@ -2108,7 +2119,8 @@ class StaleEndpointTruthTests(unittest.TestCase):
         endpoint_host = str(agent["endpoint_host"] or "").strip()
         self.assertTrue(endpoint_host)
         self.assertNotEqual(endpoint_host, "drlink.local")
-        self.assertIn("%s:%s" % (endpoint_host, agent["endpoint_port"]), shown)
+        self.assertIn("Endpoint: ssh -p %s <username>@%s" %
+                      (agent["endpoint_port"], endpoint_host), shown)
         os.environ.pop("DRLINK_SERVER_REACHABLE", None)
 
     def test_AGENT_STATUS_COUNTS_LOCAL_REMOTE_SERVICES(self):
