@@ -9,12 +9,15 @@ Managed project-file lists come from server-project-files.manifest.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from frp_project_files import protected_exact, protected_prefixes, snapshot_rels
@@ -395,6 +398,49 @@ def _restore_enabled(unit, enabled):
     return True
 
 
+CONTROL_SOCKET_UNIT = 'drlink-mcp-bridge.service'
+CONTROL_SOCKET_DIRS = ('/run/drlink', '/run/drlink-mcp-control')
+# Longer than RestartSec, so a service that dies right after its start is seen.
+SETTLE_SECONDS = 3
+
+
+def _clear_stale_control_socket(unit):
+    """Remove the control socket that a killed process left; True when the path is free.
+
+    Releases without RuntimeDirectory= refuse to start while the path exists.
+    Call only after the unit stopped. A socket that still answers, another file
+    type and any other directory are left alone, and the restore fails instead.
+    """
+    if unit != CONTROL_SOCKET_UNIT:
+        return True
+    shown = _run_systemctl_query(['show', '-p', 'Environment', '--value', unit])
+    if shown is None:
+        return False
+    path = Path('/run/drlink/mcp-control.sock')
+    for word in (shown.stdout or '').split():
+        if word.startswith('DRLINK_MCP_CONTROL_SOCKET='):
+            path = Path(word.split('=', 1)[1])
+    if not os.path.lexists(path):
+        return True
+    if str(path.parent) not in CONTROL_SOCKET_DIRS or not stat.S_ISSOCK(os.lstat(path).st_mode):
+        return False
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(3)
+        if probe.connect_ex(str(path)) != errno.ECONNREFUSED:
+            return False
+    path.unlink()
+    return True
+
+
+def _invocations(units):
+    """Which start of each unit is running; a crash and restart changes it."""
+    found = {}
+    for unit in units:
+        shown = _run_systemctl_query(['show', '-p', 'InvocationID', '--value', unit])
+        found[unit] = None if shown is None else (shown.stdout or '').strip()
+    return found
+
+
 def _restore_active(unit, item):
     existed = _unit_existed(item)
     active = item.get('active')
@@ -417,7 +463,10 @@ def _restore_active(unit, item):
             return False
         return current.get('active') != 'active'
     if active == 'active':
-        return _systemctl(['restart', unit], timeout=60)
+        if unit != CONTROL_SOCKET_UNIT:
+            return _systemctl(['restart', unit], timeout=60)
+        return (_systemctl(['stop', unit], timeout=60) and _clear_stale_control_socket(unit)
+                and _systemctl(['start', unit], timeout=60))
     if active in ('inactive', 'failed'):
         if not _systemctl(['stop', unit], timeout=60):
             return False
@@ -478,6 +527,11 @@ def verify_service_states(meta, skip=False):
         return True
     if not _systemctl_executable():
         return True
+    running = [str(item['unit']) for item in services.get('units') or []
+               if item.get('unit') and _unit_existed(item) and item.get('active') == 'active']
+    before = _invocations(running)
+    if running:
+        time.sleep(SETTLE_SECONDS)
     for item in services.get('units') or []:
         unit = str(item.get('unit') or '')
         if not unit:
@@ -498,6 +552,8 @@ def verify_service_states(meta, skip=False):
             return False
         if expected_active in ('inactive', 'failed') and current.get('active') == 'active':
             return False
+    if None in before.values() or _invocations(running) != before:
+        return False
     nginx = services.get('nginx') or {}
     if nginx:
         current = _unit_state('nginx.service')

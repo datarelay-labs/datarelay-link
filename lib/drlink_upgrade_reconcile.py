@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from drlink_control_db import ControlPlaneError, utc_now_iso
+from drlink_control_db import ControlPlaneError, reserve_public_port, utc_now_iso
 from drlink_control_plane import ControlPlane
 import drlink_transitions as _transitions
 
@@ -1216,12 +1216,7 @@ def _import_legacy_service(plane: ControlPlane, client_id: str, sid: str, rec: d
         pub = _published_for(plane, client_id, str(sid).strip().lower())
         if pub is not None:
             with plane.batch():
-                plane.conn.execute(
-                    "INSERT OR REPLACE INTO port_reservations"
-                    "(public_port, client_id, service_id, service_name, released, created_at) "
-                    "VALUES (?, ?, ?, ?, 0, ?)",
-                    (int(remote_port), client_id, pub["id"], pub["name"], utc_now_iso()),
-                )
+                reserve_public_port(plane.conn, int(remote_port), client_id, pub["id"], pub["name"])
 
 
 def _release_stale_port(plane: ControlPlane, port: int, pub=None, meta=None, reason: str = "") -> None:
@@ -1991,12 +1986,7 @@ def apply_upgrade_reconciliation(
                                             "UPDATE published_services SET public_port = ?, updated_at = ? WHERE id = ?",
                                             (want, utc_now_iso(), canon["id"]),
                                         )
-                                    plane.conn.execute(
-                                        "INSERT OR REPLACE INTO port_reservations"
-                                        "(public_port, client_id, service_id, service_name, released, created_at) "
-                                        "VALUES (?, ?, ?, ?, 0, ?)",
-                                        (want, cid_s, canon["id"], canon["name"], utc_now_iso()),
-                                    )
+                                    reserve_public_port(plane.conn, want, cid_s, canon["id"], canon["name"])
                         continue
                     existing = _published_for(plane, cid_s, str(sid))
                     if existing is None:
@@ -2018,12 +2008,7 @@ def apply_upgrade_reconciliation(
                                     "UPDATE published_services SET public_port = ?, updated_at = ? WHERE id = ?",
                                     (want, utc_now_iso(), existing["id"]),
                                 )
-                                plane.conn.execute(
-                                    "INSERT OR REPLACE INTO port_reservations"
-                                    "(public_port, client_id, service_id, service_name, released, created_at) "
-                                    "VALUES (?, ?, ?, ?, 0, ?)",
-                                    (want, cid_s, existing["id"], existing["name"], utc_now_iso()),
-                                )
+                                reserve_public_port(plane.conn, want, cid_s, existing["id"], existing["name"])
 
             # Exact Server-owned bootstrap registry is the only repair authority.
             apply_legacy_enrolled_lan_projection_repairs(plane, legacy_lan_repairs)

@@ -1352,6 +1352,26 @@ def open_control_db_readonly(
     return connect_read_only(path=path, root=root)
 
 
+def reserve_public_port(conn, port, client_id, service_id, service_name, *, now=None) -> None:
+    """Record who owns a public port. Every writer goes through here.
+
+    Status changes re-save the same reservation, so its creation time is kept.
+    It starts again only for another owner or after a release.
+    """
+    with ConnectionWriter(conn).batch():
+        conn.execute(
+            "INSERT INTO port_reservations"
+            "(public_port, client_id, service_id, service_name, released, created_at) "
+            "VALUES (?, ?, ?, ?, 0, ?) ON CONFLICT(public_port) DO UPDATE SET "
+            "created_at = CASE WHEN released = 0 AND client_id IS excluded.client_id "
+            "AND (service_id IS excluded.service_id OR (service_id = '' AND service_name = excluded.service_name)) "
+            "THEN created_at ELSE excluded.created_at END, "
+            "client_id = excluded.client_id, service_id = excluded.service_id, "
+            "service_name = excluded.service_name, released = 0",
+            (int(port), client_id, service_id, service_name, now or utc_now_iso()),
+        )
+
+
 def pragma_snapshot(conn: sqlite3.Connection) -> dict:
     out = {}
     for name, _expected in SUPPORTED_PRAGMAS:

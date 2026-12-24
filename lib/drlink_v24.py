@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import drlink_transitions as _transitions
-from drlink_control_db import ControlPlaneError, NoOpMutation, utc_now_iso
+from drlink_control_db import ControlPlaneError, NoOpMutation, reserve_public_port, utc_now_iso
 
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
 _LOG = logging.getLogger(__name__)
@@ -8801,11 +8801,7 @@ def allocate_endpoint_port(plane_db, client_id: str, service_name: str, pool_cla
             if not _os_free(port):
                 continue
             with plane_db.batch():
-                plane_db.conn.execute(
-                    "INSERT OR REPLACE INTO port_reservations(public_port, client_id, service_id, service_name, released, created_at) "
-                    "VALUES (?, ?, '', ?, 0, ?)",
-                    (port, client_id, service_name, utc_now_iso()),
-                )
+                reserve_public_port(plane_db.conn, port, client_id, "", service_name)
             if not getattr(plane_db, "_batch_mode", False):
                 _commit_if_autonomous(plane_db)
             return port
