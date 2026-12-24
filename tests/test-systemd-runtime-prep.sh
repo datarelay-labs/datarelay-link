@@ -133,6 +133,7 @@ live_unit() {
     -e "s#/etc/drlink#${SERVICE_ROOT}/etc/drlink#g" \
     -e "s#/etc/frp#${SERVICE_ROOT}/etc/frp#g" \
     -e "s#g=drlink-egress#g=${GROUP}#" \
+    -e "s#drlink-access:drlink-access#${GROUP}:${GROUP}#g" \
     -e "s#^User=.*#User=root#" \
     -e "s#^Group=.*#Group=root#" \
     -e 's#^Type=.*#Type=oneshot#' \
@@ -156,6 +157,10 @@ live_unit() {
     "${SERVICE_ROOT}/lib/drlink/runtime" \
     "${SERVICE_ROOT}/etc/drlink" \
     "${SERVICE_ROOT}/etc/frp"
+  # No account of the product exists here, so nothing may name one.
+  if grep -E '^ExecStartPre=/bin/sh.*chown[^;]* drlink-[a-z]' "$rendered" >/dev/null; then
+    fail "$base prepares its directories for an account this proof does not render"
+  fi
   : >"${SERVICE_ROOT}/etc/drlink/config.json"
   : >"${SERVICE_ROOT}/lib/drlink/drlink.db"
   : >"${SERVICE_ROOT}/lib/drlink/drlink.db-wal"

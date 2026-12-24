@@ -39,7 +39,10 @@ Assert-FrpTrue ($tls -match 'finally') 'tls finally present'
 Assert-FrpTrue ($tls -match 'ServerCertificateValidationCallback = \$previous') 'tls restores callback'
 Assert-FrpTrue ($tls -match 'GetRawCertData\(\)') 'pin validator rebuilds leaf from DER (WinPS 5.1 safe)'
 Assert-FrpTrue ($tls -match 'thread-pool / default runspace') 'pin callback documents runspace self-containment'
-Assert-FrpTrue ($tls -match '\$previousCallback') 'ca fetch restores previousCallback'
+$fetch = [regex]::Match($tls, '(?s)function Get-FrpCaCertificate .*?\n\}').Value
+Assert-FrpTrue ($fetch -match '\$req\.ServerCertificateValidationCallback =') 'ca fetch exempts its own request'
+Assert-FrpTrue ($fetch -match '\$req\.KeepAlive = \$false') 'no later request takes over the unchecked connection'
+Assert-FrpTrue ($fetch -notmatch 'ServicePointManager') 'ca fetch never changes the certificate check of the process'
 
 # Hostname validation must never short-circuit with -or $true near MatchesHostname.
 Assert-FrpTrue ($tls -notmatch 'MatchesHostname[^\r\n]*-or\s*\$true') 'no MatchesHostname -or $true'

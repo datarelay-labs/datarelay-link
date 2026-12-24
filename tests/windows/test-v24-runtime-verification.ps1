@@ -1,12 +1,14 @@
 # Verify native runtime evidence and signed acknowledgement before HEALTHY.
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot '_import.ps1')
+$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+$listener.Start()  # the published target answers
 try {
     Set-Content -LiteralPath (Get-FrpTomlPath) -Value '# runtime fixture'
     $script:ProcessTicks = 123456
     function Get-FrpRuntimeProcessIdentity { return $script:ProcessTicks }
     function Get-FrpClientStatus { return [pscustomobject]@{Running=$true;Pid=42} }
-    $map = [ordered]@{ ssh = [ordered]@{id='ssh';enabled=$true;remote_port=6002;v24_remote_service=$true;status='DEGRADED';pending_allocation=$false} }
+    $map = [ordered]@{ ssh = [ordered]@{id='ssh';enabled=$true;remote_port=6002;v24_remote_service=$true;status='DEGRADED';pending_allocation=$false;local_ip='127.0.0.1';local_port=$listener.LocalEndpoint.Port} }
     $log = Get-FrpLogPath
     Set-Content -LiteralPath $log -Value '[old] login to server success [old]'
     Add-Content -LiteralPath $log -Value '[old] [agent-ssh] start proxy success'

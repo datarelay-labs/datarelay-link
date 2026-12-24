@@ -461,7 +461,7 @@ class OlderReleaseStateTests(unittest.TestCase):
     def test_the_running_program_survives_the_replacement_of_its_own_modules(self):
         # As installed: the rollback runs from the directory whose files it replaces.
         live = self.fx.root / LIB
-        for source in (ROOT / "lib").glob("*.py"):
+        for source in [*(ROOT / "lib").glob("*.py"), ROOT / "lib/server-project-files.manifest"]:
             shutil.copy2(source, live / source.name)
         config = json.loads((self.fx.root / "etc/drlink/config.json").read_text())
         del config["server_execution_identity"]
