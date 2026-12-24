@@ -261,13 +261,17 @@ def available(root,sid):
         return {'scenario_id':sid,'free':free,'busy_or_cleanup':busy,'mapped_not_assigned':candidates,
                 'disposition':'SELECT_FREE_OR_QUEUE','readiness':'not-probed'}
 
+def require_active_snapshot(data,sid,targets=None):
+    """Validate under the caller-held lifecycle transaction, not a stale cache."""
+    entry=data['sessions'].get(sid)
+    if not entry:raise ValueError('begin scenario lease before recording actions')
+    if targets and not set(targets)<=set(entry['targets']):raise ValueError('action target outside scenario lease')
+    return entry.copy()
+
 def require_active(root,sid,targets=None):
     if not path(root).exists():return None
     with transaction(root) as (data,_):
-        entry=data['sessions'].get(sid)
-        if not entry:raise ValueError('begin scenario lease before recording actions')
-        if targets and not set(targets)<=set(entry['targets']):raise ValueError('action target outside scenario lease')
-        return entry.copy()
+        return require_active_snapshot(data,sid,targets)
 
 def hold(data,entry,sid,receipt,failed_targets):
     """Quarantine what was not cleaned: the named hosts, or the whole lease."""

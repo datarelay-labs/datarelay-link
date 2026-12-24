@@ -84,7 +84,13 @@ def variants():
                  "any": ["server", "linux", "windows", "macos"]}[row["roles"]]
         for number, (kind, text) in enumerate(forms, 1):
             form_id = f"{path.replace(' ', '.')}#{number:02d}"
-            out[form_id] = {"path": path, "kind": kind, "form": text, "cells": cells,
+            # Wrong-context proof must be observed on the *opposite* role.
+            # Keeping the allowed-role cells for this negative was impossible
+            # to satisfy truthfully and risked 118 mislabeled form outcomes.
+            actual_cells = cells
+            if kind == "refuse" and text.endswith("on the wrong role: exit code 1 and where to run it"):
+                actual_cells = ["linux","windows","macos"] if row["roles"]=="server" else ["server"]
+            out[form_id] = {"path": path, "kind": kind, "form": text, "cells": actual_cells,
                             "owner": matrix.command_owner(path, row["category"])}
     return out
 
@@ -144,13 +150,11 @@ def _cells_of(root, target):
     return out
 
 
-@cli.serialized
-def record(root, selector, scenario, *, result, target, installed_head, command, evidence, reason=""):
-    """Record one receipt for one or more forms that the same transcript shows."""
-    data = read(root)
-    chosen = [k for part in selector.split(",") for k in data["results"] if fnmatch.fnmatchcase(k, part)]
+def _stage_record(root, data, chosen, scenario, *, result, target, installed_head, command, evidence, reason="", receipts, lease_state=None):
+    """Stage an actual reviewed form disposition; never writes the ledger."""
+
     if not chosen:
-        raise ValueError("no planned form matches: " + selector)
+        raise ValueError("no planned form matches")
     if any(k.startswith("DA-") for k in chosen) and chosen != [scenario]:
         raise ValueError("record one DA cell under its own lease")
     if result not in {"PASS", "FAIL"} | cli.BLOCKED:
@@ -161,10 +165,15 @@ def record(root, selector, scenario, *, result, target, installed_head, command,
         raise ValueError("a failure needs what was expected and what happened")
     if not command:
         raise ValueError("record the command that was typed")
-    life.require_active(root, scenario, target.split(";"))
+    lease=(life.require_active_snapshot(lease_state,scenario,target.split(";"))
+           if lease_state is not None else life.require_active(root,scenario,target.split(";")))
     if result == "PASS":
+        if lease and lease.get("observe_only"):
+            raise ValueError("observation-only lease cannot qualify command form")
         bound_installed_head(ROOT, data["source_head"], installed_head)
-    receipt = life.evidence(root, evidence)
+    if evidence not in receipts:
+        receipts[evidence] = life.evidence(root,evidence)
+    receipt = receipts[evidence]
     proven = _cells_of(root, target)
     entry = {"result": result, "target": target, "installed_head": installed_head, "command": command,
              "evidence": evidence, "receipt_sha256": receipt["sha256"], "reason": reason,
@@ -181,7 +190,41 @@ def record(root, selector, scenario, *, result, target, installed_head, command,
     if not changed:
         raise ValueError("target proves no open platform of these forms")
     data["attempts"].append(dict(entry, forms=changed))
-    cli.write_json_atomic(ledger(root), data)
+    return changed
+
+
+@cli.serialized
+def record(root, selector, scenario, *, result, target, installed_head, command, evidence, reason=""):
+    """Legacy single-action interface; existing semantics preserved."""
+    data=read(root)
+    chosen=[k for part in selector.split(",") for k in data["results"] if fnmatch.fnmatchcase(k,part)]
+    changed=_stage_record(root,data,chosen,scenario,result=result,target=target,installed_head=installed_head,
+                          command=command,evidence=evidence,reason=reason,receipts={})
+    cli.write_json_atomic(ledger(root),data)
+    return changed
+
+
+@cli.serialized
+def record_forms_batch(root, records):
+    """Atomic explicit form/target records. No wildcard or multi-host claims."""
+    if not isinstance(records,list) or not 1<=len(records)<=256:
+        raise ValueError("form batch must have 1..256 explicit records")
+    data=read(root); receipts={}; seen=set(); changed=[]
+    required={"form_id","scenario","result","target","installed_head","command","evidence","reason"}
+    with life.transaction(root) as (lease_state,_):
+        for rec in records:
+            if not isinstance(rec,dict) or set(rec)!=required or not all(isinstance(v,str) for v in rec.values()):
+                raise ValueError("form record requires exact named string fields")
+            fid=rec["form_id"]; target=rec["target"]
+            if fid not in data["results"] or ";" in target or not target:
+                raise ValueError("exact form ID and one actual target required (no wildcard)")
+            key=(fid,target)
+            if key in seen: raise ValueError("duplicate form/target in batch")
+            seen.add(key)
+            changed.extend(_stage_record(root,data,[fid],**{k:v for k,v in rec.items() if k!="form_id"},receipts=receipts,lease_state=lease_state))
+        for name,receipt in receipts.items():
+            if life.evidence(root,name)!=receipt: raise ValueError("receipt changed during batch")
+        cli.write_json_atomic(ledger(root),data)
     return changed
 
 
@@ -211,10 +254,14 @@ def summary(root):
         open_leases = sorted(state["sessions"]) + sorted(state.get("suspended", {})) + sorted(state["quarantine"])
     unassigned = sorted(plan.get("platforms_not_assigned", {}))
     cli_only = base["ALL_APPLICABLE_CLI_E2E_PASS"] and not open_leases and not unassigned
-    clean = all(c["PASS"] == c["required"] for c in (commands, cells))
+    missing_forms={fid:sorted(set(row["cells"])-set(data["results"][fid]))
+                   for fid,row in data["plan"]["commands"].items()
+                   if set(row["cells"])-set(data["results"][fid])}
+    clean = all(c["PASS"] == c["required"] for c in (commands, cells)) and not missing_forms
     return {"CLI_ONLY_E2E_PASS": cli_only, "ALL_CLI_USER_JOURNEYS_PASS": cli_only and clean,
             "FULL_USER_E2E_PASS": False, "commands": commands, "ai_administration": cells,
-            "open_leases": open_leases, "platforms_not_assigned": unassigned}
+            "open_leases": open_leases, "platforms_not_assigned": unassigned,
+            "form_platforms_not_assigned": missing_forms}
 
 
 def remaining(root, path=""):

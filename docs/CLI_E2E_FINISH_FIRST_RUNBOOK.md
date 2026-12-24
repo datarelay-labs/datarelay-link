@@ -2,6 +2,8 @@
 
 Revision 2026-12-24, second edition. For new runs only. A run that already started keeps its own frozen contract. 3.0 and the Web Console are out of scope.
 
+**2026-12-25 integrated execution supplement (new runs only):** [Integrated CLI mission runbook](CLI_E2E_INTEGRATED_RUNBOOK.md) and [51-step matrix](CLI_E2E_INTEGRATED_MISSION_MATRIX.md) route shared same-run proof, corrected wrong-role command cells, reviewed batch recording and close checks. All canonical assertions, existing resource locks and full qualification gates remain intact.
+
 This page is for the person or agent who controls the run. The acting user never reads it: that user starts from the installed `drlink` and its own help.
 
 | Question | Where the answer is |

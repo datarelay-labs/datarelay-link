@@ -186,15 +186,15 @@ def covered_cells(root, item, target):
     return covered
 
 
-@serialized
-def record_criterion(root, cid, *, result, installed_head, target, command, evidence, reason):
-    plan = read_criteria(root)
+def _stage_criterion(root, plan, rows, cid, *, result, installed_head, target, command, evidence, reason, receipts, lease_state=None):
+    """Validate/stage one actual disposition without publishing any file."""
     if plan is None or cid not in plan["results"]:
         raise ValueError("unknown criterion or legacy run; initialize a new run")
     if result not in {"PASS", "FAIL", "PARTIAL", "FAIL_PRECONDITION", "MEASURED_NOT_QUALIFIED"} | BLOCKED:
         raise ValueError("invalid criterion disposition; unsupported subcases must be documented in the group")
     if lifecycle_enabled(root):
-        lease=lifecycle.require_active(root,cid.split(".")[0],target.split(";"))
+        lease=(lifecycle.require_active_snapshot(lease_state,cid.split(".")[0],target.split(";"))
+               if lease_state is not None else lifecycle.require_active(root,cid.split(".")[0],target.split(";")))
         if lease.get("observe_only") and result=="PASS":
             raise ValueError("observation-only lease cannot qualify product criterion")
         if result == "PARTIAL":
@@ -204,7 +204,7 @@ def record_criterion(root, cid, *, result, installed_head, target, command, evid
     item = plan["results"][cid]
     if item["result"] == "PASS":
         raise ValueError("freeze passed criterion evidence; use a new RUN_ID to retest")
-    parent = next(r for r in read_ledger(root) if r["SCENARIO_ID"] == cid.split(".")[0])
+    parent = next(r for r in rows if r["SCENARIO_ID"] == cid.split(".")[0])
     if parent["RESULT"] in POSITIVE | {"NOT_APPLICABLE"}:
         raise ValueError("parent verdict frozen; use new RUN_ID")
     if not target or not command or not evidence or not evidence_file(root, evidence):
@@ -217,7 +217,7 @@ def record_criterion(root, cid, *, result, installed_head, target, command, evid
         raise ValueError("incomplete criterion needs concrete reason")
     entry = {"result": result, "installed_head": installed_head,
         "target": target, "command": command, "evidence": evidence,
-        "reason": reason, "receipt_sha256": hashlib.sha256((root / evidence).read_bytes()).hexdigest(), "recorded_utc": utc_now()}
+        "reason": reason, "receipt_sha256": _receipt_digest(root, evidence, receipts), "recorded_utc": utc_now()}
     cells = item.get("cells", {})
     covered = covered_cells(root, item, target) if cells else []
     earlier = [cells[name] for name in covered] if cells else [item]
@@ -232,7 +232,49 @@ def record_criterion(root, cid, *, result, installed_head, target, command, evid
                 cells[name] = entry
         entry = dict(entry, cells=cells, result=combine(cells))
     plan["results"][cid] = dict(entry, attempts=attempts)
+
+
+def _receipt_digest(root, name, cache):
+    if name not in cache:
+        cache[name] = hashlib.sha256((root / name).read_bytes()).hexdigest()
+    return cache[name]
+
+
+@serialized
+def record_criterion(root, cid, *, result, installed_head, target, command, evidence, reason):
+    plan = read_criteria(root)
+    _stage_criterion(root, plan, read_ledger(root), cid, result=result, installed_head=installed_head,
+                     target=target, command=command, evidence=evidence, reason=reason, receipts={})
     write_json_atomic(criterion_path(root), plan)
+
+
+@serialized
+def record_criteria_batch(root, records):
+    """Atomic bounded batch: same existing authority and validation per row.
+    Read/verify the historical ledger once, hash each current receipt once, write once.
+    Actual reviewed criterion outcomes only; no automatic inference from a mission.
+    """
+    if not isinstance(records, list) or not 1 <= len(records) <= 256:
+        raise ValueError("criterion batch must have 1..256 explicit records")
+    if not lifecycle_enabled(root): raise ValueError("new batch requires frozen scenario leases")
+    plan, rows = read_criteria(root), read_ledger(root)
+    seen, receipts = set(), {}
+    required = {"cid","result","installed_head","target","command","evidence","reason"}
+    with lifecycle.transaction(root) as (lease_state,_):
+        for rec in records:
+            if not isinstance(rec,dict) or set(rec)!=required or not all(isinstance(v,str) for v in rec.values()):
+                raise ValueError("criterion record requires exact named string fields")
+            key=(rec["cid"],rec["target"])
+            if key in seen: raise ValueError("duplicate criterion/target in batch")
+            seen.add(key)
+            _stage_criterion(root,plan,rows,**rec,receipts=receipts,lease_state=lease_state)
+        # A receipt changed during validation must never be published as PASS.
+        for name,digest in receipts.items():
+            if not evidence_file(root,name) or hashlib.sha256((root/name).read_bytes()).hexdigest()!=digest:
+                raise ValueError("receipt changed during batch")
+        write_json_atomic(criterion_path(root),plan)
+    return len(records)
+
 
 def pending_criteria(root, rows):
     plan = read_criteria(root)
