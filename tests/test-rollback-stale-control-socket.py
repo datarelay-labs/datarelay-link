@@ -53,7 +53,8 @@ class StaleControlSocketTests(unittest.TestCase):
         self.path = Path(self.tmp.name) / "mcp-control.sock"
         for patch in (mock.patch.dict(os.environ, {"FRP_INSTALL_TXN_HOOK_SYSTEMCTL": "/fake/systemctl"}),
                       mock.patch.object(txn, "CONTROL_SOCKET_DIRS", (self.tmp.name,)),
-                      mock.patch.object(txn, "SETTLE_SECONDS", 0)):
+                      mock.patch.object(txn, "SETTLE_SECONDS", 0),
+                      mock.patch.object(txn, "BRIDGE_START_SECONDS", 0)):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -95,9 +96,37 @@ class StaleControlSocketTests(unittest.TestCase):
         self.assertTrue(self.path.is_socket())
 
     def test_service_that_keeps_restarting_is_not_reported_as_restored(self):
-        applied, verified = self.restore(FakeSystemd(self.path, crash_loop=True))
-        self.assertTrue(applied)
-        self.assertFalse(verified)
+        fake = FakeSystemd(self.path, crash_loop=True)
+        self.assertEqual(self.restore(fake), (False, False))
+        self.assertEqual(sum(c == ["start", BRIDGE] for c in fake.calls), txn.BRIDGE_ATTEMPTS)
+
+    def test_an_older_bridge_that_was_too_slow_is_started_again(self):
+        """It opens a large control DB while the other services do, gives up after 5 s and leaves its socket."""
+        fake = FakeSystemd(self.path)
+        original, starts = fake.run, []
+
+        def run(args, timeout=30):
+            original(args, timeout)
+            if args == ["start", BRIDGE]:
+                starts.append(os.path.lexists(self.path))
+                if len(starts) < 3:
+                    self.listener().close()
+                    fake.active = "failed"
+            return True
+        fake.run = run
+        self.assertEqual(self.restore(fake), (True, True))
+        self.assertEqual(starts, [False] * 3, "each start needs a free path")
+
+    def test_the_bridge_stops_before_the_reload_and_starts_after_the_other_services(self):
+        fake = FakeSystemd(self.path)
+        meta = {"services": {"skipped": False, "units": [
+            dict(ACTIVE), dict(ACTIVE, unit="drlink-allocator.service")]}}
+        with mock.patch.object(txn, "_systemctl", side_effect=fake.run), \
+             mock.patch.object(txn, "_run_systemctl_query", side_effect=fake.query):
+            self.assertTrue(txn.apply_service_states(meta))
+        calls = [" ".join(c) for c in fake.calls]
+        self.assertLess(calls.index("stop " + BRIDGE), calls.index("daemon-reload"))
+        self.assertLess(calls.index("restart drlink-allocator.service"), calls.index("start " + BRIDGE))
 
 
 if __name__ == "__main__":

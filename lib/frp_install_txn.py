@@ -436,6 +436,20 @@ CONTROL_SOCKET_UNIT = 'drlink-mcp-bridge.service'
 CONTROL_SOCKET_DIRS = ('/run/drlink', '/run/drlink-mcp-control')
 # Longer than RestartSec, so a service that dies right after its start is seen.
 SETTLE_SECONDS = 3
+# Older releases give the MCP authority 5 s to open the control DB and create its socket, and give up otherwise.
+BRIDGE_START_SECONDS = 8
+BRIDGE_ATTEMPTS = 5
+
+
+def _control_socket(unit):
+    shown = _run_systemctl_query(['show', '-p', 'Environment', '--value', unit])
+    if shown is None:
+        return None
+    path = Path('/run/drlink/mcp-control.sock')
+    for word in (shown.stdout or '').split():
+        if word.startswith('DRLINK_MCP_CONTROL_SOCKET='):
+            path = Path(word.split('=', 1)[1])
+    return path
 
 
 def _clear_stale_control_socket(unit):
@@ -445,15 +459,9 @@ def _clear_stale_control_socket(unit):
     Call only after the unit stopped. A socket that still answers, another file
     type and any other directory are left alone, and the restore fails instead.
     """
-    if unit != CONTROL_SOCKET_UNIT:
-        return True
-    shown = _run_systemctl_query(['show', '-p', 'Environment', '--value', unit])
-    if shown is None:
+    path = _control_socket(unit)
+    if path is None:
         return False
-    path = Path('/run/drlink/mcp-control.sock')
-    for word in (shown.stdout or '').split():
-        if word.startswith('DRLINK_MCP_CONTROL_SOCKET='):
-            path = Path(word.split('=', 1)[1])
     if not os.path.lexists(path):
         return True
     if str(path.parent) not in CONTROL_SOCKET_DIRS or not stat.S_ISSOCK(os.lstat(path).st_mode):
@@ -473,6 +481,33 @@ def _invocations(units):
         shown = _run_systemctl_query(['show', '-p', 'InvocationID', '--value', unit])
         found[unit] = None if shown is None else (shown.stdout or '').strip()
     return found
+
+
+def _bridge_stays_up(unit):
+    """True once its authority answers, or when it outlived the time in which older releases give up."""
+    first, end = _invocations([unit])[unit], time.monotonic() + BRIDGE_START_SECONDS
+    while True:
+        if first is None or _unit_state(unit).get('active') != 'active' or _invocations([unit])[unit] != first:
+            return False
+        path = _control_socket(unit)
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(3)
+            if path is not None and probe.connect_ex(str(path)) == 0:
+                return True
+        if time.monotonic() >= end:
+            return True
+        time.sleep(0.5)
+
+
+def _start_bridge(unit):
+    """An older release loses its start against the other services opening a large control DB: try again."""
+    for attempt in range(BRIDGE_ATTEMPTS):
+        time.sleep(attempt * SETTLE_SECONDS)
+        if not _systemctl(['stop', unit], timeout=60) or not _clear_stale_control_socket(unit):
+            return False
+        if _systemctl(['start', unit], timeout=60) and _bridge_stays_up(unit):
+            return True
+    return False
 
 
 def _restore_active(unit, item):
@@ -499,8 +534,7 @@ def _restore_active(unit, item):
     if active == 'active':
         if unit != CONTROL_SOCKET_UNIT:
             return _systemctl(['restart', unit], timeout=60)
-        return (_systemctl(['stop', unit], timeout=60) and _clear_stale_control_socket(unit)
-                and _systemctl(['start', unit], timeout=60))
+        return _start_bridge(unit)
     if active in ('inactive', 'failed'):
         if not _systemctl(['stop', unit], timeout=60):
             return False
@@ -543,6 +577,11 @@ def apply_service_states(meta, skip=False, root=None):
                 _remove_enablement(root, str(item['unit']))
     except OSError:
         return False
+    # The reload changes how the running bridge has to report to its watchdog, which would kill it and leave its
+    # control socket behind. It stops first and comes back last, when the other services have opened the control DB.
+    items.sort(key=lambda item: item.get('unit') == CONTROL_SOCKET_UNIT)
+    if items and items[-1].get('unit') == CONTROL_SOCKET_UNIT:
+        _systemctl(['stop', CONTROL_SOCKET_UNIT], timeout=60)
     # Units are observed as the restored files describe them. Until this reload
     # SELinux may refuse to say anything about a running unit whose file is gone.
     if not _systemctl(['daemon-reload'], timeout=30):
@@ -554,9 +593,9 @@ def apply_service_states(meta, skip=False, root=None):
         current = _unit_state(unit)
         if current.get('query_errors'):
             return False
-    for item in services.get('units') or []:
+    for item in items:
         unit = str(item.get('unit') or '')
-        if not unit:
+        if not unit or item is services.get('nginx'):
             continue
         if _unit_existed(item):
             if not _restore_enabled(unit, item.get('enabled')):
