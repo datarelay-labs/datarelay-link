@@ -1589,12 +1589,17 @@ def converge_legacy_ai_activity(
     conn: sqlite3.Connection,
     *,
     limit: int = LEGACY_AI_ACTIVITY_CONVERGENCE_BATCH,
+    before: Optional[int] = None,
+    remaining: Optional[int] = None,
 ) -> dict:
     """Boundedly converge legacy ai_activity rows into unified v3 audit_events.
 
     ai_activity remains a compatibility migration source only. New 3.0 activity
     is written directly to audit_events; this routine adopts the legacy
     companion audit row when one exists, avoiding duplicate history.
+
+    A caller that takes over a long history passes the ``before`` and ``remaining`` of the
+    last batch, so that each batch does not read the finished part again.
     """
     tables = {
         str(row[0])
@@ -1642,14 +1647,15 @@ def converge_legacy_ai_activity(
     batch = max(1, min(int(limit), 1000))
     rows = conn.execute(
         "SELECT a.* FROM ai_activity a "
-        "WHERE a.id > ? AND NOT EXISTS ("
+        "WHERE a.id > ? AND a.id < ? AND NOT EXISTS ("
         "SELECT 1 FROM audit_events e "
         "WHERE e.source='legacy-ai_activity' AND e.source_sequence=a.id"
         ") ORDER BY a.id DESC LIMIT ?",
-        (converged, batch),
+        (converged, newest + 1 if before is None else int(before), batch),
     ).fetchall()
     if not rows:
-        _mark_ai_activity_converged(conn, newest)
+        if before is None:
+            _mark_ai_activity_converged(conn, newest)
         return {"processed": 0, "remaining": 0}
 
     processed = 0
@@ -1779,16 +1785,20 @@ def converge_legacy_ai_activity(
             pass
         raise
 
-    remaining = int(
-        conn.execute(
-            "SELECT COUNT(*) FROM ai_activity a "
-            "WHERE NOT EXISTS ("
-            "SELECT 1 FROM audit_events e "
-            "WHERE e.source='legacy-ai_activity' AND e.source_sequence=a.id"
-            ")"
-        ).fetchone()[0]
-        or 0
-    )
+    if remaining is None:
+        remaining = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM ai_activity a "
+                "WHERE a.id > ? AND NOT EXISTS ("
+                "SELECT 1 FROM audit_events e "
+                "WHERE e.source='legacy-ai_activity' AND e.source_sequence=a.id"
+                ")",
+                (converged,),
+            ).fetchone()[0]
+            or 0
+        )
+    else:
+        remaining = max(0, int(remaining) - processed)
     conn.execute(
         "INSERT OR REPLACE INTO system_meta(key,value) VALUES (?,?)",
         (
@@ -1796,7 +1806,27 @@ def converge_legacy_ai_activity(
             "complete" if remaining == 0 else "in-progress",
         ),
     )
-    return {"processed": processed, "remaining": remaining}
+    return {"processed": processed, "remaining": remaining, "before": int(rows[-1]["id"])}
+
+
+def converge_all_legacy_ai_activity(conn: sqlite3.Connection) -> None:
+    """Take over the whole legacy history, one bounded write transaction at a time."""
+    before = remaining = None
+    previous = None
+    while True:
+        state = converge_legacy_ai_activity(conn, before=before, remaining=remaining)
+        if not state["processed"]:
+            if before is None:
+                return
+            # The pass is over. A new one finds nothing, or rows written meanwhile.
+            before = remaining = None
+            continue
+        if before is None:
+            left = state["processed"] + state["remaining"]
+            if previous is not None and left >= previous:
+                raise ControlPlaneError("Legacy AI activity convergence made no progress.")
+            previous = left
+        before, remaining = state["before"], state["remaining"]
 
 
 def initialize(conn: sqlite3.Connection) -> None:
@@ -2023,13 +2053,11 @@ def open_control_db(root: Optional[str] = None, *, create: bool = True) -> sqlit
     initialize(conn)
     # Fully converge legacy AI activity before returning the writable Core DB,
     # but keep every writer hold bounded to one migration batch.
-    while True:
-        state = converge_legacy_ai_activity(conn)
-        if int(state.get("remaining") or 0) == 0:
-            break
-        if int(state.get("processed") or 0) == 0:
-            conn.close()
-            raise ControlPlaneError("Legacy AI activity convergence made no progress.")
+    try:
+        converge_all_legacy_ai_activity(conn)
+    except ControlPlaneError:
+        conn.close()
+        raise
     return conn
 
 

@@ -171,6 +171,42 @@ class OpenCost(unittest.TestCase):
             DB.initialize(plane.conn), DB.converge_legacy_ai_activity(plane.conn)))
         self.assertLess(changes, 20)
 
+    def test_each_batch_continues_below_the_last_one(self):
+        real = DB.converge_legacy_ai_activity
+        calls = []
+
+        def batch(conn, **position):
+            calls.append(position.get("before"))
+            if len(calls) == 3:  # another process still writes
+                conn.execute(
+                    "INSERT INTO ai_activity(timestamp,principal_name,endpoint_name,capability,result) "
+                    "VALUES('2026-01-02T00:00:00Z','late','h','exec','ALLOW')")
+            return real(conn, **position)
+
+        with mock.patch.object(DB, "converge_legacy_ai_activity", batch):
+            plane = ControlPlane(root=self.root)
+        self.addCleanup(plane.close)
+        passes = [[]]
+        for before in calls:
+            if before is None:
+                passes.append([])
+            else:
+                passes[-1].append(before)
+        self.assertEqual(len(passes[1]), 3000 // DB.LEGACY_AI_ACTIVITY_CONVERGENCE_BATCH)
+        self.assertEqual(passes[1], sorted(passes[1], reverse=True))
+        self.assertEqual(plane.conn.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='legacy-ai_activity'").fetchone()[0], 3001)
+        self.assertEqual(plane.conn.execute(
+            "SELECT value FROM system_meta WHERE key='v30_ai_activity_convergence'").fetchone()[0], "complete")
+
+    def test_a_takeover_without_progress_stops(self):
+        with mock.patch.object(
+            DB, "converge_legacy_ai_activity",
+            side_effect=lambda conn, before=None, remaining=None: (
+                {"processed": 200, "remaining": 0, "before": 1} if before is None else {"processed": 0, "remaining": 0}),
+        ), self.assertRaisesRegex(DB.ControlPlaneError, "no progress"):
+            ControlPlane(root=self.root)
+
     def test_the_lookups_use_an_index(self):
         plane = ControlPlane(root=self.root)
         self.addCleanup(plane.close)
