@@ -1561,11 +1561,16 @@ def ensure_ai_jobs_safety_schema_once(conn) -> None:
 
 def ensure_ai_auth_schema(conn: sqlite3.Connection) -> None:
     with ConnectionWriter(conn).batch():
-        _ensure_ai_auth_schema_in_batch(conn)
+        if _ensure_ai_auth_schema_in_batch(conn):
+            conn.execute("UPDATE ai_oauth_dcr_clients SET used_at = created_at "
+                         "WHERE client_id IN (SELECT client_id FROM ai_oauth_tokens)")
 
 
-def _ensure_ai_auth_schema_in_batch(conn: sqlite3.Connection) -> None:
-    """Additive AI auth tables/columns without bumping SCHEMA_VERSION."""
+def _ensure_ai_auth_schema_in_batch(conn: sqlite3.Connection) -> bool:
+    """Additive AI auth tables/columns without bumping SCHEMA_VERSION.
+
+    True when applications got their "used" mark just now and it has to be filled in.
+    """
     cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(ai_principals)")}
     if cols and "auth_mode" not in cols:
         conn.execute(
@@ -1592,15 +1597,14 @@ def _ensure_ai_auth_schema_in_batch(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN rotated_from TEXT")
     if tok_cols and "family" not in tok_cols:
         conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN family TEXT")  # one per sign-in; NULL: from an older release
-    dcr_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(ai_oauth_dcr_clients)")}
-    if dcr_cols and "used_at" not in dcr_cols:
+    unmarked = bool(dcr_cols) and "used_at" not in dcr_cols
+    if unmarked:
         conn.execute("ALTER TABLE ai_oauth_dcr_clients ADD COLUMN used_at TEXT NOT NULL DEFAULT ''")
-        conn.execute("UPDATE ai_oauth_dcr_clients SET used_at = created_at "
-                     "WHERE client_id IN (SELECT client_id FROM ai_oauth_tokens)")
     ensure_oauth_pending_completion_schema(conn)
     ensure_enrollment_plans_schema(conn)
     ensure_ai_jobs_safety_schema(conn)
     ensure_ai_activity_correlation_schema(conn)
+    return unmarked
 
 
 def ensure_ai_activity_correlation_schema(conn: sqlite3.Connection) -> None:

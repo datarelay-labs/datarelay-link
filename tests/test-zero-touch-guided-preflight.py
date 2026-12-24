@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import ssl
+import threading
 import subprocess
 import sys
 import tempfile
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,9 +41,21 @@ class GuidedPreflight(unittest.TestCase):
             "control_port": 443,
         }
 
+    def answer(self, pki):
+        """The entry address: its key goes into the command, so something has to answer there."""
+        server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(pki["server_crt"], pki["server_key"])
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.config = {key: re.sub(r"127\.0\.0\.1:\d+", "127.0.0.1:%d" % server.server_port, value)
+                       if isinstance(value, str) else value for key, value in self.config.items()}
+
     def invoke(self, platform: int, *, usable: bool):
         if usable:
-            frp_pki.ensure_pki(self.root / "etc/drlink/pki", "127.0.0.1")
+            self.answer(frp_pki.ensure_pki(self.root / "etc/drlink/pki", "127.0.0.1"))
         (self.root / "etc/drlink/config.json").write_text(
             json.dumps(self.config) + "\n", encoding="utf-8"
         )
@@ -56,7 +72,7 @@ class GuidedPreflight(unittest.TestCase):
                    FRP_SKIP_SYSTEMD="1", HOME=str(self.root))
         proc = subprocess.run(
             [str(ROOT / "tools/frpctl")], env=env, capture_output=True,
-            text=True, timeout=30, check=False,
+            text=True, timeout=90, check=False,
         )
         text = proc.stdout + proc.stderr
         self.assertEqual(proc.returncode, 0, text[-450:])

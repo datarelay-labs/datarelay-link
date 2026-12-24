@@ -23,6 +23,8 @@ Environment=DRLINK_MCP_NATIVE_OWNER_UNIT=drlink-mcp-bridge.service
 # The process that talks to the network gives up root once the local control
 # authority runs. That authority starts commands as the approved accounts.
 Environment=DRLINK_MCP_RUN_AS=drlink-mcp-net
+# A command that is killed for lack of memory does not stop the Bridge.
+OOMPolicy=continue
 Restart=on-failure
 RestartSec=2
 # 78: invalid configuration. Restarting cannot fix it; the journal has the fix.

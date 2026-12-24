@@ -819,6 +819,36 @@ def _drain(stream, output: Output, stop: threading.Event) -> None:
         stream.close()
 
 
+JOB_MARK = "DRLINK_JOB_ID"
+
+
+def _kill_marked(pid: str, mark: bytes) -> bool:
+    """Kill the process if it carries the mark. False: gone, or never one of ours."""
+    try:
+        with open("/proc/%s/environ" % pid, "rb") as handle:
+            if mark not in handle.read().split(b"\0"):
+                return False
+        os.kill(int(pid), signal.SIGKILL)
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def _end_detached(identifier: str) -> None:
+    """Kill what an ended job moved out of its process group (setsid, double fork).
+
+    Everything a command starts inherits the mark in its environment. A command
+    that finished by itself may leave a service behind; one that was stopped, ran
+    out of time or lost its approval may not.
+    """
+    mark = ("%s=%s" % (JOB_MARK, identifier)).encode("ascii")
+    for _ in range(5):  # a process may start another one while this reads the list
+        processes = [name for name in os.listdir("/proc") if name.isdigit()] if os.path.isdir("/proc") else []
+        if not any([_kill_marked(pid, mark) for pid in processes]):
+            return
+        time.sleep(0.02)
+
+
 def _terminate(job: Job, *, timeout: bool = False) -> None:
     # Only the finish worker reaps the leader. Holding its waitable PID until
     # group cleanup prevents a completed job from signaling a reused PGID.
@@ -834,6 +864,7 @@ def _terminate(job: Job, *, timeout: bool = False) -> None:
             os.killpg(job.process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+    _end_detached(job.identifier)
 
 
 class FullControlRuntime:
@@ -1080,12 +1111,17 @@ class FullControlRuntime:
                 del self.jobs[oldest]
             if len(self.jobs) >= MAX_JOBS:
                 raise FullControlDenied("Native process limit reached; collect or stop existing jobs")
+            identifier = "sj_" + secrets.token_hex(16)
+            environment[JOB_MARK] = identifier
             proc = subprocess.Popen(argv, cwd=cwd, env=environment,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, start_new_session=True,
                                     close_fds=True, **account.launch_options())
             os.set_blocking(proc.stdin.fileno(), False)
-            identifier = "sj_" + secrets.token_hex(16)
+            try:  # when memory runs out the kernel takes the command, not the Bridge
+                Path("/proc/%d/oom_score_adj" % proc.pid).write_text("500", encoding="ascii")
+            except OSError:
+                _LOG.debug("oom_score_adj not set", exc_info=True)
             job = Job(identifier, owner, account, cwd,
                       hashlib.sha256(json.dumps(argv).encode()).hexdigest()[:16], proc,
                       grant_rule=grant_rule)

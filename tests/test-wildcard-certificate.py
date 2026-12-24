@@ -448,6 +448,44 @@ class Wildcard(Publications, unittest.TestCase):
         self.assertTrue(tls.wildcard_missing(self.root))
 
 
+class TokenStaysHere(unittest.TestCase):
+    """The API token goes to the address that is set, over TLS, and nowhere else."""
+
+    def test_an_address_without_tls_is_refused(self):
+        with mock.patch.dict(os.environ, {"DRLINK_CLOUDFLARE_API": "http://api.example.net/client/v4"}):
+            with self.assertRaises(dns01.Dns01Error) as refused:
+                dns01.Cloudflare(TOKEN)
+        self.assertEqual(refused.exception.code, "DNS_PROVIDER_ADDRESS")
+
+    def test_a_redirect_does_not_take_the_token_along(self):
+        seen = []
+
+        class Other(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"success": true, "result": []}')
+
+            def log_message(self, *_):
+                pass
+        other = ThreadingHTTPServer(("127.0.0.1", 0), Other)
+
+        class First(Other):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:%d/" % other.server_port)
+                self.end_headers()
+        first = ThreadingHTTPServer(("127.0.0.1", 0), First)
+        for server in (first, other):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        with self.assertRaises(dns01.Dns01Error):
+            dns01.Cloudflare(TOKEN, api="http://127.0.0.1:%d" % first.server_port).find({"id": "z1"}, CHALLENGE)
+        self.assertEqual(seen, [])
+
+
 class Waiting(unittest.TestCase):
     ZONE = {"name": "example.com", "nameservers": []}
 

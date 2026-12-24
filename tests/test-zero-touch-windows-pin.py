@@ -168,6 +168,61 @@ class WindowsPinnedCaCommandTests(unittest.TestCase):
             for case in ('name_mismatch','cert_missing','name_and_chain','only_private_ca_chain'):
                 self.assertIn('TLS_CASE_PASS '+case,proc.stdout)
 
+    @unittest.skipUnless(shutil.which('pwsh') and os.name != 'nt', 'isolated PowerShell interpreter unavailable')
+    def test_the_ca_download_trusts_the_fingerprint_and_leaves_the_process_strict(self):
+        import frp_pki
+        lib = ROOT / 'windows/lib'
+        source = (lib / 'FrpTls.ps1').read_text()
+        body = source[source.index('function Get-FrpCaCertificate'):source.index('function Test-FrpDnsNameMatchesHostname')]
+        self.assertNotIn('ServicePointManager', body)
+        with tempfile.TemporaryDirectory(prefix='drlink-ca-') as tmp:
+            root = Path(tmp)
+            pki = frp_pki.ensure_pki(root / 'pki', '127.0.0.1')
+            answer = {'body': Path(pki['ca_crt']).read_bytes()}
+
+            class Handler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    try:
+                        self.wfile.write(answer['body'])
+                    except OSError:
+                        pass  # the client stopped reading
+
+                def log_message(self, *_):
+                    pass
+            server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(pki['server_crt'], pki['server_key'])
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            origin = 'https://127.0.0.1:%d' % server.server_port
+
+            def fetch(fingerprint):
+                (root / 't.ps1').write_text(
+                    "$ErrorActionPreference='Stop'\n. '%s'\n. '%s'\n"
+                    "function Read-FrpCustomerProxy { $null }\nfunction Set-FrpRequestCustomerProxy { param($Request) }\n"
+                    "Get-FrpCaCertificate -AllocatorUrl '%s/enroll' -ExpectedSha256 '%s' -DestinationPath '%s'\n"
+                    "try { [Net.HttpWebRequest]::Create('%s/ca.crt').GetResponse(); 'PROCESS_TRUSTS_ANY' } catch { 'PROCESS_STRICT' }\n"
+                    % (lib / 'FrpCrypto.ps1', lib / 'FrpTls.ps1', origin, fingerprint, root / 'ca.out', origin))
+                return subprocess.run(['pwsh', '-NoProfile', '-File', str(root / 't.ps1')],
+                                      capture_output=True, text=True, timeout=60)
+            wrong = fetch('0' * 64)
+            self.assertNotEqual(wrong.returncode, 0)
+            self.assertIn('CA fingerprint mismatch', wrong.stdout + wrong.stderr)
+            answer['body'] = b'x' * 200000
+            large = fetch(pki['fingerprint'])
+            self.assertNotEqual(large.returncode, 0)
+            self.assertIn('too large', large.stdout + large.stderr)
+            self.assertFalse((root / 'ca.out').exists())
+            answer['body'] = Path(pki['ca_crt']).read_bytes()
+            good = fetch(pki['fingerprint'])
+            self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+            self.assertIn('PROCESS_STRICT', good.stdout)
+            self.assertEqual((root / 'ca.out').read_bytes(), answer['body'])
+
     def test_rendered_entry_private_tls(self):
         """Real HTTPS and generated Stage-1; downloaded installer is inert."""
         requested = os.environ.get('DRLINK_STAGE_TEST_POWERSHELL')

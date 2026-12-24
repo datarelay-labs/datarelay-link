@@ -497,9 +497,13 @@ def entry_identity(authority, ca_file):
         return None, ''
 
     def leaf(context, address=host):
+        """The certificate that answers, or None when this context does not trust it."""
         with socket.create_connection((address, port), 5) as raw:
-            with context.wrap_socket(raw, server_hostname=host) as tls:
-                return tls.getpeercert(True)
+            try:
+                with context.wrap_socket(raw, server_hostname=host) as tls:
+                    return tls.getpeercert(True)
+            except ssl.SSLError:
+                return None
 
     def key_pin(certificate):
         from cryptography import x509
@@ -510,16 +514,12 @@ def entry_identity(authority, ca_file):
 
     try:
         own = ssl.create_default_context(cafile=str(ca_file))
-        try:
-            return own, key_pin(leaf(own))
-        except ssl.SSLError:
-            pass
+        seen = leaf(own)
+        if seen:
+            return own, key_pin(seen)
         public = ssl.create_default_context()
-        try:
-            leaf(public)
+        if leaf(public):
             return public, ''
-        except ssl.SSLError:
-            pass
         unverified = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         unverified.check_hostname, unverified.verify_mode = False, ssl.CERT_NONE
         seen = leaf(unverified)
@@ -527,7 +527,7 @@ def entry_identity(authority, ca_file):
             local = leaf(unverified, '127.0.0.1')
         except OSError:
             local = None
-        if seen == local:
+        if seen and seen == local:
             return unverified, key_pin(seen)
     except (OSError, ValueError) as exc:
         fail('Bootstrap HTTPS endpoint is not reachable (%s); no enrollment was issued. Run sudo drlink system diagnostics '

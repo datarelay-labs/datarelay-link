@@ -1775,7 +1775,7 @@ def _listens_locally(host, port):
                                                                       or bound.version == 6)):
                         return True
     except (OSError, ValueError, IndexError):
-        pass
+        return False
     return False
 
 

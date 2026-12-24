@@ -214,6 +214,32 @@ if grep -F '198.51.100.99' "$WORKDIR/case-c.out" >/dev/null; then
 fi
 pass "CASE C missing public host fails"
 
+# CASE C2 — no outside service learns of the installation unless the operator asks for it.
+ask_public_ip() (  # answers to the "Public IP" question, one a line
+  printf '%s\n' "$@" >"$WORKDIR/answers"; : >"$WORKDIR/asked"
+  frp_has_tty() { return 0; }
+  curl() { printf '%s\n' "$*" >>"$WORKDIR/asked"; echo 198.51.100.7; }
+  prompt() {
+    local answer=""
+    if [[ "$1" == "Public IP" ]]; then answer="$(head -1 "$WORKDIR/answers")"; sed -i 1d "$WORKDIR/answers"; fi
+    printf -v "$3" '%s' "${answer:-$2}"
+    [[ "$1" != "Public IP" || -z "${!3}" || "${!3}" == "?" ]] || { echo "RESULT=${!3}"; exit 0; }
+  }
+  export FRP_SERVER_CONFIG="$WORKDIR/missing-config.json"
+  load_existing_server_config
+  resolve_server_settings
+)
+reset_env
+ask_public_ip 203.0.113.10 | grep -qx 'RESULT=203.0.113.10' || fail "CASE C2 typed address"
+[[ ! -s "$WORKDIR/asked" ]] || fail "CASE C2 asked an outside service without being told to"
+reset_env
+ask_public_ip '?' '' | grep -qx 'RESULT=198.51.100.7' || fail "CASE C2 looked-up address"
+grep -q 'https://ifconfig.me' "$WORKDIR/asked" || fail "CASE C2 did not look the address up"
+if sed '/^resolve_server_settings()/,/^}/d' "$ROOT/install-server.sh" | grep -n 'ifconfig\.me'; then
+  fail "CASE C2 the installer asks an outside service elsewhere"
+fi
+pass "CASE C2 the public address is looked up only on request"
+
 # CASE D — rerun reuses existing runtime config. HTTP URLs are not reused.
 EXISTING="$WORKDIR/existing-config.json"
 python3 - "$EXISTING" <<'PY'

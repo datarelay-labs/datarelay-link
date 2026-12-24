@@ -33,6 +33,15 @@ PENDING = "var/lib/drlink/tls/dns01/pending.json"
 PROPAGATION_SECONDS = 180
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The request carries the token: it goes to the address it was made for or nowhere."""
+    def redirect_request(self, *_args):
+        return None
+
+
+_NO_REDIRECT = urllib.request.build_opener(_NoRedirect)
+
+
 class Dns01Error(Exception):
     def __init__(self, text, code, *, retry_after=0):
         super().__init__(text)
@@ -124,6 +133,9 @@ class Cloudflare(Provider):
             raise Dns01Error("this is not a Cloudflare API token", "DNS_TOKEN_INVALID")
         self._token, self.timeout = token, timeout
         self.api = (api or os.environ.get("DRLINK_CLOUDFLARE_API") or self.api).rstrip("/")
+        parts = urllib.parse.urlsplit(self.api)
+        if parts.scheme != "https" and parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise Dns01Error("the Cloudflare address must use HTTPS", "DNS_PROVIDER_ADDRESS")
 
     def _call(self, method, path, body=None, query=None):
         url = self.api + path + ("?" + urllib.parse.urlencode(query) if query else "")
@@ -132,7 +144,7 @@ class Cloudflare(Provider):
                                                   "User-Agent": "DataRelay-Link"})
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as reply:
+                with _NO_REDIRECT.open(request, timeout=self.timeout) as reply:
                     answer = json.loads(reply.read(4 << 20))
                 break
             except urllib.error.HTTPError as exc:

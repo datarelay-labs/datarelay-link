@@ -1,5 +1,5 @@
 # FrpTls.ps1 — CA pin bootstrap + pinned HTTPS JSON client.
-# One-shot insecure fetch ONLY for /ca.crt bytes; never leave a global TLS bypass.
+# One request, for /ca.crt alone, takes any certificate; the process never does.
 
 if ((Test-Path variable:script:FrpTlsLoaded) -and $script:FrpTlsLoaded) { return }
 $script:FrpTlsLoaded = $true
@@ -76,25 +76,18 @@ function Get-FrpCaCertificate {
     $origin = Get-FrpAllocatorOrigin -AllocatorUrl $AllocatorUrl
     $caUrl = "$origin/ca.crt"
 
-    $previousCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
     $bytes = $null
     if ($env:FRP_ALLOCATOR_CA_FILE) {
         $bytes = [IO.File]::ReadAllBytes($env:FRP_ALLOCATOR_CA_FILE)
     } else {
-    try {
-        # Temporary bypass ONLY for this CA download. Restored in finally.
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
-            param($sender, $certificate, $chain, $sslPolicyErrors)
-            return $true
-        }
-
+        # Only this one request takes any certificate: what it returns counts by its fingerprint alone.
         # curl.exe would need a proxy password in its arguments.
         if ($null -eq (Read-FrpCustomerProxy) -and (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
             $tmp = [System.IO.Path]::GetTempFileName()
             try {
                 $p = Start-Process -FilePath 'curl.exe' -ArgumentList @(
                     '--fail', '--silent', '--show-error', '--max-time', '30',
-                    '--proto', '=https', '--insecure', '-o', $tmp, $caUrl
+                    '--proto', '=https', '--max-filesize', '65536', '--insecure', '-o', $tmp, $caUrl
                 ) -Wait -PassThru -NoNewWindow
                 if ($p.ExitCode -ne 0) {
                     throw "ERROR: allocator TLS CA certificate could not be downloaded from $caUrl"
@@ -104,8 +97,13 @@ function Get-FrpCaCertificate {
                 Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
             }
         } else {
-            # .NET WebClient / HttpWebRequest with temporary callback
             $req = [System.Net.HttpWebRequest]::Create($caUrl)
+            # A script block needs a runspace on the thread that checks the certificate; this does not.
+            if (-not ('DataRelayLink.CaDownload' -as [type])) {
+                Add-Type -TypeDefinition 'namespace DataRelayLink { public static class CaDownload { public static bool Any(object s, System.Security.Cryptography.X509Certificates.X509Certificate c, System.Security.Cryptography.X509Certificates.X509Chain h, System.Net.Security.SslPolicyErrors e) { return true; } } }'
+            }
+            $req.ServerCertificateValidationCallback = [Delegate]::CreateDelegate([System.Net.Security.RemoteCertificateValidationCallback], [DataRelayLink.CaDownload], 'Any')
+            $req.KeepAlive = $false  # no later request may take over a connection that nobody checked
             Set-FrpRequestCustomerProxy -Request $req
             $req.Method = 'GET'
             $req.Timeout = 30000
@@ -114,15 +112,16 @@ function Get-FrpCaCertificate {
             try {
                 $stream = $resp.GetResponseStream()
                 $ms = New-Object System.IO.MemoryStream
-                $stream.CopyTo($ms)
+                $buffer = New-Object byte[] 8192
+                while (($n = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    if ($ms.Length + $n -gt 65536) { throw 'ERROR: allocator TLS CA certificate is too large' }
+                    $ms.Write($buffer, 0, $n)
+                }
                 $bytes = $ms.ToArray()
             } finally {
                 $resp.Close()
             }
         }
-    } finally {
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $previousCallback
-    }
     }
 
     if (-not $bytes -or $bytes.Length -lt 32) {

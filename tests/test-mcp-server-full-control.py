@@ -250,6 +250,56 @@ class FullControlRuntimeTests(unittest.TestCase):
         self.assertTrue(final["timed_out"])
         self.assertLess(final["exit_status"], 0)
 
+    DETACH = ("import os,sys,time\n"
+              "if os.fork() == 0:\n"
+              "    os.setsid()\n"
+              "    if os.fork() == 0:\n"
+              "        print(os.getpid(), flush=True); os.close(1); os.close(2)\n"
+              "        time.sleep(60)\n"
+              "    os._exit(0)\n"
+              "time.sleep(%s)\n")
+
+    def detached(self, seconds, **options):
+        result = self.run_command([sys.executable, "-c", self.DETACH % seconds], **options)
+        deadline = time.monotonic() + 8
+        while not result["stdout"]["text"].endswith("\n") and time.monotonic() < deadline:
+            result = self.runtime.poll(self.owner, result["job_id"], wait_ms=100)
+        pid = int(result["stdout"]["text"])
+        self.addCleanup(lambda: subprocess.run(["kill", "-9", str(pid)], capture_output=True))
+        return result, pid
+
+    @staticmethod
+    def alive(pid):
+        try:
+            return Path("/proc/%d/stat" % pid).read_text().rsplit(") ", 1)[1][0] not in "ZX"
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+
+    def gone(self, pid):
+        deadline = time.monotonic() + 3
+        while self.alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return not self.alive(pid)
+
+    def test_a_process_that_left_the_group_ends_with_a_job_that_is_ended(self):
+        result, pid = self.detached(60)
+        self.runtime.stop(self.owner, result["job_id"])
+        self.assertTrue(self.gone(pid), "a stopped job left a process behind")
+        result, pid = self.detached(60, timeout_seconds=1)
+        self.assertTrue(self.completed(result)["timed_out"])
+        self.assertTrue(self.gone(pid), "a job that ran out of time left a process behind")
+
+    def test_a_service_started_by_a_finished_job_goes_on(self):
+        result, pid = self.detached(0)
+        result = self.completed(result)
+        self.runtime.stop(self.owner, result["job_id"])
+        time.sleep(0.2)
+        self.assertTrue(self.alive(pid))
+
+    def test_the_kernel_takes_the_command_before_the_bridge(self):
+        result = self.completed(self.run_command(command="sleep 0.3; cat /proc/self/oom_score_adj"))
+        self.assertGreaterEqual(int(result["stdout"]["text"]), 500)
+
     def test_file_worker_roundtrip_and_out_of_scope_denial(self):
         file = self.root / "new.txt"
         full.execute_file_action("write_file", {"path": str(file), "content": "first"}, self.patterns)
