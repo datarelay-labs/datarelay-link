@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # P3.1 only: manual group CRUD, membership, persistence, doctor, and CLI.
 set -euo pipefail
+# Reads all of its input: "grep -q" leaves at the first match, and the command before it then fails on a closed pipe.
+has() { [[ "$(grep -c "$@")" -gt 0 ]]; }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
@@ -51,8 +53,8 @@ PY
 ! "$GSET" create customer-acme
 ! "$GSET" create all
 ! "$GSET" create 'bad name!'
-"$GROUP_TOOL" | grep -q customer-acme
-"$GROUP_TOOL" "${GID:0:8}" | grep -q 'ACME systems'
+"$GROUP_TOOL" | has customer-acme
+"$GROUP_TOOL" "${GID:0:8}" | has 'ACME systems'
 
 "$GSET" set "$GID" description 'ACME Korea systems'
 "$GSET" set customer-acme name acme-korea
@@ -60,15 +62,15 @@ PY
 "$GSET" add-member aaaaaaaa pilot
 "$GSET" add-member aaaaaaaa seoul
 "$GSET" add-member bbbbbbbb acme-korea
-"$GSET" add-member aaaaaaaa acme-korea | grep -qi already
-"$ROOT/tools/frp-client-info" aaaaaaaa groups | grep -q acme-korea
+"$GSET" add-member aaaaaaaa acme-korea | has -i already
+"$ROOT/tools/frp-client-info" aaaaaaaa groups | has acme-korea
 "$ROOT/tools/frp-clients" --group acme-korea >"$WORKDIR/filter"
 grep -q aaaaaaaa "$WORKDIR/filter"
 grep -q bbbbbbbb "$WORKDIR/filter"
 ! grep -q cccccccc "$WORKDIR/filter"
 
 "$GSET" remove-member aaaaaaaa pilot
-"$GSET" remove-member aaaaaaaa pilot | grep -qi 'not in group'
+"$GSET" remove-member aaaaaaaa pilot | has -i 'not in group'
 
 # --- F33: destructive group delete confirmation -------------------------
 cat >"$WORKDIR/pty-answer.py" <<'PY'
@@ -155,7 +157,7 @@ assert not any(g.get('name') == 'seoul' for g in state['groups'].values())
 PY
 
 # --yes deletes non-interactively.
-"$GSET" delete pilot --yes </dev/null | grep -q 'Deleted Managed Host Group'
+"$GSET" delete pilot --yes </dev/null | has 'Deleted Managed Host Group'
 ! group_exists pilot
 
 python3 - "$REG" "$GID" <<'PY'
@@ -238,9 +240,9 @@ PY
 ! "$GSET" create another-group >/dev/null 2>&1
 cp "$WORKDIR/good" "$REG"
 
-"$CTL" show managed-host-groups | grep -q acme-korea
-"$CTL" show managed-host-group acme-korea | grep -q "$GID"
-"$ROOT/tools/frp-clients" | grep -q aaaaaaaa
+"$CTL" show managed-host-groups | has acme-korea
+"$CTL" show managed-host-group acme-korea | has "$GID"
+"$ROOT/tools/frp-clients" | has aaaaaaaa
 "$CTL" set managed-host-group safe-group
 "$CTL" set managed-host-group safe-group description 'literal $HOME `id` ; text'
 "$CTL" set managed-host-group safe-group name safer-group
