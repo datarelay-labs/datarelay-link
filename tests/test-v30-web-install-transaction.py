@@ -350,6 +350,14 @@ class WebInstallTransactionTests(unittest.TestCase):
         self.installer().install(self.next)
         self.assertIn("/* next */", (self.root / "usr/local/share/drlink-web/styles.css").read_text())
 
+    def test_a_strict_umask_leaves_the_pages_readable(self):
+        entry = str(self.next / "lib/drlink_console_install.py")
+        subprocess.run(["sh", "-c", 'umask 077; exec "$@"', "sh", sys.executable, entry, "install"], check=True,
+                       env=dict(os.environ, DRLINK_WEB_INSTALL_ROOT=str(self.root)), stdout=subprocess.DEVNULL)
+        pages = self.root / "usr/local/share/drlink-web"
+        for path in [pages, *pages.rglob("*")]:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755 if path.is_dir() else 0o644, path)
+
     def test_sigterm_restores(self):
         env = dict(os.environ, DRLINK_WEB_INSTALL_ROOT=str(self.root))
         entry = str(self.next / "lib/drlink_console_install.py")

@@ -56,22 +56,12 @@ grep -qE '^ExecStartPre=\+|^ProtectSystem=' "$WORK/old.service" && fail "old sys
 pass "OLD_SYSTEMD_UNIT"
 
 # The program directory of an earlier version, or of a strict umask, is opened for reading.
-grant() {
-  sed -n '/^frp_server_grant_program_dirs() {/,/^}/p' "$ROOT/install-server.sh" | sed 's/\${EUID} -eq 0/1 -eq 1/' >"$WORK/grant.sh"
-  bash -c 'set -euo pipefail; . "$1/grant.sh"; T="$1/tree"; ACL="$2"
-    getent() { :; }; frp_server_fs() { printf "%s%s" "$T" "$1"; }
-    chgrp() { :; }
-    setfacl() { [[ "$ACL" == yes ]] && touch "$3.ok"; }
-    chmod() { [[ "$ACL" == broken ]] || touch "$2.ok"; }
-    frp_service_user_can_traverse() { [[ "$2" == list && -e "$1.ok" ]]; }
-    frp_server_grant_program_dirs' _ "$WORK" "$1"
-}
-mkdir -p "$WORK/tree/usr/local/lib/drlink/data/egress-recipes"
-for how in yes no; do
-  find "$WORK/tree" -name '*.ok' -delete; grant "$how" || fail "program directory is not opened (access list: $how)"
-  [[ "$(find "$WORK/tree" -name '*.ok' | wc -l)" == 3 ]] || fail "a program directory was left out"
-done
-find "$WORK/tree" -name '*.ok' -delete
-grant broken 2>"$WORK/grant.txt" && fail "an unreadable program directory is accepted"
-grep -q 'drlink-egress cannot read' "$WORK/grant.txt" || fail "no reason for the unreadable directory"
+P="$WORK/tree/usr/local/lib/drlink"; (umask 077; mkdir -p "$P/data/egress-recipes")
+setfacl -m "u:$(id -un):--x" "$P" 2>/dev/null || true
+open_dirs() { bash -c 'set -euo pipefail; frp_server_fs() { printf "%s%s" "$1/tree" "$2"; }
+  eval "$(sed -n "/^frp_server_open_program_dirs() {/,/^}/p" "$2/install-server.sh" | sed "s#frp_server_fs /#frp_server_fs $1 /#")"
+  frp_server_open_program_dirs' _ "$WORK" "$ROOT"; }
+open_dirs || fail "program directory is not opened"
+[[ "$(stat -c %a "$P" "$P/data" "$P/data/egress-recipes" | sort -u)" == 755 ]] || fail "program directory mode"
+python3 -c 'import os,sys; sys.exit("system.posix_acl_access" in os.listxattr(sys.argv[1]))' "$P" || fail "an old access list is left"
 pass "PROGRAM_DIRECTORY_READABLE"

@@ -35,6 +35,7 @@ CORE_LIB = "usr/local/lib/drlink"
 CORE_DB = "var/lib/drlink/drlink.db"
 SHARE = "usr/local/share/drlink-web"
 STATE = "var/lib/drlink-console"
+STATIC = "usr/local/share/drlink-web/"
 MARKER = SHARE + "/build.json"
 MANIFEST = "lib/web-project-files.manifest"
 # The Core schema this package was built for. A test keeps it equal to Core's.
@@ -520,6 +521,10 @@ class ConsoleInstaller:
                 for row in rows:
                     target = self.at(row["dest"])
                     target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    if row["dest"].startswith(STATIC):
+                        # The console account reads these, also after a strict umask.
+                        for folder in (self.at(STATIC), target.parent):
+                            folder.chmod(0o755)
                     new = target.with_name("." + target.name + STAGED)
                     _write(new, row["data"], row["mode"])
                     staged.append((new, target))

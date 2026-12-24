@@ -1444,7 +1444,7 @@ frp_server_apply_project_upgrade() {
     frp_emit_failure_class FILE_COMMIT_FAILED
     return 1
   fi
-  if ! frp_server_grant_program_dirs || ! frp_install_qualified_artifacts_from "$source"; then
+  if ! frp_server_open_program_dirs || ! frp_install_qualified_artifacts_from "$source"; then
     frp_server_upgrade_rollback "$snapshot"
     frp_emit_failure_class FILE_COMMIT_FAILED
     return 1
