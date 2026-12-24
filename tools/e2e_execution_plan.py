@@ -580,6 +580,10 @@ def _simulate(ids, hosts, recovery_server, batch, lanes=SHARED_LANES, forms=Fals
     todo = [s for sid in ids for s in segments(sid, hosts, **options)]
     if full:
         import e2e_scenario_lifecycle as life
+        # Same MCP Server performs its Direct setup and actual AI user tasks.
+        for task in todo:
+            if task["sid"] in life.UNIFIED_MCP_DA:
+                task["lock"]="M"
         todo += [{"sid": "AI-" + s, "lock": "M", "before": 0, "min": MIXED_AI_MIN, "after": 0, "cells": [], "need": [],
                   "wait_for": ["A-006"]} for s in sorted(life.MIXED)]
     if forms:
@@ -719,6 +723,7 @@ def next_work(root):
     if not life.path(root).exists():
         raise ValueError("next needs a run with a frozen host inventory")
     full = not cli.ledger_path(root).exists()
+    unified = cli.unified(root)
     rows = {} if full else {r["SCENARIO_ID"]: r for r in cli.read_ledger(root)}
     plan = None if full else cli.read_criteria(root)
     with life.transaction(root) as (state, _frozen):
@@ -736,7 +741,21 @@ def next_work(root):
                 if item["result"] == "NOT_RUN" and "primary" in row:
                     left = forms.setdefault(row["primary"], {})
                     left[cell] = left.get(cell, 0) + 1
+    scoped=set()
+    if unified:
+        import csv
+        with (root/"ledger/scenario-results.tsv").open(newline="") as f:
+            for row in csv.DictReader(f,delimiter="\t"):
+                sid=row["SCENARIO_ID"]
+                if row["APPLICABLE"]!="NO" or sid=="P-019":continue
+                mark=root/"ledger/full-roles"/(sid+"-scope.json")
+                if not mark.is_file():raise ValueError("conditional scope proof missing: "+sid)
+                decision=json.loads(mark.read_text())
+                if decision["run_id"]!=root.name or decision["source_head"]!=plan["source_head"] or life.evidence(root,decision["notice"]["path"])!=decision["notice"]:
+                    raise ValueError("conditional scope proof changed: "+sid)
+                scoped.add(sid)
     for sid in sorted(in_run, key=lambda s: (s not in active, s not in waiting, PLAN[s]["wave"], s)):
+        if sid in scoped:continue
         if sid in final and sid not in active and sid not in waiting:
             continue
         if sid == "P-019" and not full and rows[sid]["PERFORMANCE_PROFILE"] != cli.OPTIONAL_SELECTED:
@@ -744,6 +763,8 @@ def next_work(root):
         open_cells = frozen_cells[sid] if full else {
             cid: cli.open_cells(item) for cid, item in plan["results"].items()
             if cid.startswith(sid + ".") and item["result"] == "NOT_RUN"}
+        if unified and sid+".AI" in state["plan"][sid]["criteria"]:
+            open_cells[sid+".AI"]=[]
         wanted = sorted({c for cells in frozen_cells[sid].values() for c in cells})
         pending = [p for p in PLAN[sid]["after"] if p in in_run and p not in final]
 
@@ -763,7 +784,9 @@ def next_work(root):
                      "WAITS_FOR" if before else "READY",
             "waits_for": before, "ready_platforms": ready, "proof_can_come_from": share, "open_forms": forms.get(sid, {}), "continuation": waiting.get(sid, {}).get("continuation", ""),
             "failed_predecessors": [p for p in PLAN[sid]["after"] if str(final.get(p, "")).startswith("FAIL")],
-            "open": open_cells, "lock": PLAN[sid]["lock"], "minutes": minutes(sid),
+            "open": open_cells, "direct_status": rows.get(sid,{}).get("RESULT","NOT_RUN"),
+            "full_role_pending": unified and sid+".AI" in state["plan"][sid]["criteria"],
+            "lock": PLAN[sid]["lock"], "minutes": minutes(sid),
             "fixtures": sorted({n for cid in [*open_cells, sid] for n in needs(cid)}),
             "free_hosts": place["free"], "busy_hosts": place["busy_or_cleanup"]})
     return out

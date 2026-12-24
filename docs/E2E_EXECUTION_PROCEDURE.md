@@ -104,3 +104,5 @@ For the planned Universal MCP candidate, execute the actual four-client UMCP-6/7
 ## UEI integrated qualification (target)
 
 After the UEI-1 document gate and UEI-2/3 implementation, run the integrated native campaign within the existing authorized estate and scenario ledger. Verify real setup/default account UX and independent actual AI operations, revocation/disconnect/restart, no implicit administrative rollback, and unaffected network connectivity. Preserve previous active lanes, fixture credentials, existing release gates and exact Source HEAD. No duplicate test actor or installed permissions change from this note.
+
+**2026-12-25 unified Full execution:** For release use the new RUN_ID initializer and single Direct+AI campaign in [CLI_E2E_FINISH_FIRST_RUNBOOK](CLI_E2E_FINISH_FIRST_RUNBOOK.md). Keep canonical 116-row scenario-results.tsv; Direct CLI evidence and DA/form ledgers are same-run sidecars. No separate CLI-only release prerequisite and no reused prior-run PASS. Actual roles and separate FCS remain required.

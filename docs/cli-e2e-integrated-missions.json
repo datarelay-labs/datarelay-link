@@ -1,6 +1,6 @@
 {
  "schema": 2,
- "base_contract_sha256": "10d8190830fadc8a96d3b684fa9e7b0108d6871fae62a1ec889aa1535db3e675",
+ "base_contract_sha256": "89d315b52ea42299ab4c5d3905dd3c63f0230bf253680572d4aaf7a7ef3fb131",
  "scenario_titles": {
   "U-001": "Published SSH service — MANDATORY",
   "U-002": "HTTP, HTTPS, and Custom TCP services — MANDATORY",
@@ -1683,6 +1683,6 @@
   "DA-10": {"goal": "`unset mcp-server` vs purge, `unset ai-access policy`, unapproved identity, reference-safe deletion, CLI invalid/malformed/wrong role, exact log filters", "oracle": "review and actual removal only test instance/owned records; state and real TLS/client denial independent; restore next baseline."}
  },
  "full_only": ["A-006", "C-006", "P-011", "U-007", "U-011", "X-001", "X-002", "X-003", "X-004", "X-005", "X-007", "X-008", "X-009", "X-010"],
- "mixed_ai": ["A-004", "A-007", "A-009", "A-011", "A-012", "A-016", "C-015", "P-023", "P-024", "S-017", "S-024", "U-009", "U-013"],
+ "mixed_ai": ["A-004", "A-007", "A-009", "A-011", "A-012", "A-016", "C-015", "P-023", "P-024", "S-017", "S-024", "U-003", "U-009", "U-013"],
  "counts": {"scenarios": 116, "cli_scenarios": 102, "criteria": 359, "paths": 135, "forms": 1007, "form_cells": 1655, "da": 10, "steps": 51}
 }

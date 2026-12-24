@@ -157,3 +157,5 @@ Track: mandatory requirement coverage; platform-specific mandatory coverage; unv
 ## UEI evidence boundary (target)
 
 Require an actual native OS on a registered test host for each claimed execution platform: account token/UID, groups, environment, ownership, credential isolation fixture, descendant containment, local expiry without Server, restart and mixed-version/restore/rollback floor. Document which test is source/fixture/native/actual-client and never infer one from another. Existing test methods, exact-HEAD, two complete Full User runs and performance/soak gates remain binding.
+
+**2026-12-25 unified Full scheduling:** Two fresh complete same-HEAD Full User E2E passes include Direct CLI/DA/form proof in the same RUN_ID as actual AI/MCP roles. No standalone CLI-only rehearsal is required for release; narrowed diagnostics remain separate and do not replace any Full role. The canonical Full TSV, FCS, thresholds, actual traffic, repetition, soak and existing release validators remain unchanged.

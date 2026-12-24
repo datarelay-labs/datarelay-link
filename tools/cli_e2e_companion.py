@@ -113,7 +113,7 @@ def _digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def initialize(root, source_head, *, extended_soak=False, host_inventory=None, proof=False):
+def initialize(root, source_head, *, extended_soak=False, host_inventory=None, proof=False, full_campaign=False):
     """Start one run: criteria, command variants and AI administration cells."""
     if host_inventory is None:
         raise ValueError("an all-CLI run needs the owner-private host inventory")
@@ -122,7 +122,7 @@ def initialize(root, source_head, *, extended_soak=False, host_inventory=None, p
     commands = variants()
     cells = ai_cells()
     cli.initialize(root, cli.CANONICAL.read_text(encoding="utf-8"), source_head, extended_soak=extended_soak,
-                   host_inventory=host_inventory, extra_ids=sorted(cells), proof=proof)
+                   host_inventory=host_inventory, extra_ids=sorted(cells), proof=proof, full_campaign=full_campaign)
     plan = {"commands": commands, "ai": cells}
     results = {k: {c: {"result": "NOT_RUN"} for c in v["cells"] if c in known} for k, v in commands.items()}
     results.update({k: {"server": {"result": "NOT_RUN"}} for k in cells})
@@ -149,7 +149,7 @@ def _cells_of(root, target):
         row = hosts.get(alias)
         if row is None:
             raise ValueError("target is not in the frozen inventory: " + alias)
-        out |= {"server"} if row["role"] == "server" else execution.host_cells(row)
+        out |= {"server"} if row["role"] in {"server","mcp-server"} else execution.host_cells(row)
     return out
 
 
@@ -380,7 +380,16 @@ def close(root, sid, cleanup, cleanup_evidence):
     item = data["results"][sid]["server"]
     if item["result"] == "NOT_RUN":
         raise ValueError("record the result first, or suspend the cell")
-    return life.close(root, sid, item["result"], cleanup, cleanup_evidence, item["reason"])
+    if cli.unified(root):
+        for fid,form in data["plan"]["commands"].items():
+            if form.get("primary")!=sid: continue
+            cells=data["results"][fid]
+            if any(c["result"]=="NOT_RUN" for c in cells.values()):
+                raise ValueError("finish open DA command form: "+fid)
+            if item["result"]=="PASS" and (set(cells)!=set(form["cells"]) or any(c["result"]!="PASS" for c in cells.values())):
+                raise ValueError("DA form incomplete or failed: "+fid)
+    return life.close(root, sid, item["result"], cleanup, cleanup_evidence, item["reason"],
+                      unified_da=cli.unified(root))
 
 
 def summary(root):

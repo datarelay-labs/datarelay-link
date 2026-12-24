@@ -1,6 +1,6 @@
 # DataRelay Link 2.4 — CLI Full User E2E: finish-first runbook
 
-Revision 2026-12-25, third edition. For new runs only. A run that already started keeps its own frozen contract. 3.0 and the Web Console are out of scope.
+Revision 2026-12-25, fourth edition — unified Full campaign. For new runs only. A run that already started keeps its own frozen contract. 3.0 and the Web Console are out of scope.
 
 This page is for the person or agent who controls the run. The acting user never reads it: that user starts from the installed `drlink` and its own help.
 
@@ -12,15 +12,17 @@ This page is for the person or agent who controls the run. The acting user never
 | How to run, stop and continue | This page |
 | Why earlier runs did not finish | [Blocker audit](CLI_ONLY_E2E_BLOCKER_AUDIT.md) |
 
-## 1. Three results
+## 1. One qualification campaign, three distinct views
 
-| Result | Contains | Tool that decides |
+**Release execution is Full User E2E PASS1 and PASS2, each on a fresh RUN_ID at one unchanged qualified candidate. Within each Full run execute Direct CLI, Direct AI administration and the genuine retained AI/MCP user roles as ONE integrated campaign. There is no mandatory separate 102-scenario CLI-only rehearsal or ALL_CLI pass before either Full pass.** The CLI subset and command-form completeness are measured inside each Full run, not obtained by copying an older CLI-only report.
+
+| View | Contents inside the same fresh Full RUN | Authority |
 |---|---|---|
-| `CLI_ONLY_E2E` | 102 scenarios, 359 criteria, every registered platform a criterion names | `cli_only_e2e_inventory.py summary` |
-| `ALL_CLI_USER_JOURNEYS` | The above, every form of the 135 public commands, and DA-01..DA-10 | `cli_e2e_companion.py summary` |
-| `FULL_USER_E2E` | All 116 scenarios with separate direct and AI evidence, twice on one Source HEAD | Full User ledger |
+| Direct projection | 102 original Direct CLI scenarios, 359 criterion groups, all assigned platform cells | Direct sidecar `ledger/direct-results.tsv`, `criteria.json`, actual action proofs |
+| All CLI coverage | Same Direct work plus all 135 public paths, 1,007 forms, 1,655 role/platform cells and DA-01..DA-10 | `companion.json` and actual reviewed evidence |
+| Full User E2E | 116 canonical rows, including 14 MCP-only/conditional IDs and all mixed-role AI substeps, actual role receipts | `ledger/scenario-results.tsv`, Full lifecycle, A-016/finding/cleanup ledgers, existing formal validators |
 
-One result never stands for another. `test ai-access` says what a rule would decide; it does not prove an AI call.
+A separate CLI-only campaign is available **only for an explicitly requested narrower diagnostic**, not an additional release prerequisite. Never import PASS across separate RUN_IDs, even on the same HEAD. A Direct PASS cannot satisfy an actual AI/MCP role. Neither view substitutes for the separately mandatory runtime non-destructive CLI Feature/Scenario Reconciliation (FCS), machine qualification, CI, or owner release decision.
 
 ## 2. Hosts
 
@@ -35,55 +37,93 @@ Use only the hosts of the owner-private inventory. Do not create a virtual machi
 | Windows, macOS | frp-e2e-windows, frp-e2e-macos | The only proof for their platform. Real workstations: no reset beyond the product |
 | Proxy lane | dev-drproxy | Customer proxy and Egress checks. Policy changes there need the existing administrator sign-in |
 | Off-site client | frp-e2e-aws | The only registered Agent host in another network. See section 7 |
-| MCP lane | mcp-link | Full profile only |
+| MCP lane | mcp-link only if explicitly assigned as a disposable dedicated MCP Server | Actual external AI client work and same-endpoint Direct setup; do not touch a production alias |
 | Recovery Server | none assigned | frp-e2e-linux114 is the candidate. The private inventory still lists it as reserved. See section 7 |
 | Never a target | frp-e2e-kvm, frp-e2e-proxmox and its aliases, frp-e2e-rocky9-rescue, frp-e2e-client, drl-a019-* | Management, or reserved for another purpose |
 
 The functional Server, the Linux guests' hypervisor and the controller are in one public network. A Linux guest is a real client for traffic, but it does not prove access from another network.
 
-## 3. Run
+## 3. Start and run a unified Full pass
+
+First integrate the documentation and test-only tools into the final qualified **2.4 candidate** and regenerate its required artifacts/checksums. Record exact source/provenance HEAD, installed content HEAD and artifact hashes, contract digest and private host map. The documentation branch alone is not an installed candidate.
+
+For release, initialize a fresh persistent private directory. For PASS2 choose a different directory and the same candidate, not PASS1's directory.
 
 ```sh
-umask 077; mkdir -p "$RUN"            # private directory outside /tmp
+umask 077; mkdir -p "$RUN"            # new empty private directory outside /tmp
 export DRLINK_E2E_HOST_INVENTORY=~/.config/drlink/e2e-hosts.json
-python3 tools/cli_e2e_companion.py init --run-root "$RUN" --source-head "$HEAD"
+python3 tools/full_e2e_campaign.py init --run-root "$RUN" \
+  --source-head "$HEAD" --pass-name PASS1
+python3 tools/e2e_execution_plan.py next --run-root "$RUN"
 ```
 
-`init` freezes the hosts, 359 criteria with their platforms, the command forms and DA-01..DA-10. Use `cli_only_e2e_inventory.py init` when only `CLI_ONLY_E2E` is wanted. A run that started before 25 December keeps its own rules: do not convert its receipts.
+The initializer freezes one inventory, one source/contract, one lease registry, the 116-row canonical Full TSV, the Direct projection (102 IDs), the 359 criteria, 1,007 forms/1,655 cells, ten DA cells, and explicit actual AI groups. It never runs a product command or creates evidence of PASS. Add `--extended-soak` only if explicitly selected. Do not run the old Full generator or standalone CLI initializer on the same RUN.
 
-Repeat until `next` is empty:
+Repeat until all applicable Direct, DA, form and actual AI work is dispositioned and cleanup verified:
 
 ```sh
-# 1. What can run now, on which platform, and which other scenario could supply a proof.
-python3 tools/e2e_execution_plan.py next --run-root "$RUN"
-
-# 2. Reserve the hosts. A scenario that needs the Server alone first prepares its hosts without it.
+# Reserve a safe existing host and use installed drlink as the acting user.
 python3 tools/e2e_scenario_lifecycle.py begin --run-root "$RUN" --scenario-id A-013 \
   --targets 'frp-e2e-server;frp-e2e-ubuntu22' --namespace "$NS" --prepare
 python3 tools/e2e_scenario_lifecycle.py lock --run-root "$RUN" --scenario-id A-013
-
-# 3. Act as the user. Save one proof for each action, then use it for everything it shows.
 python3 tools/e2e_proof.py save --run-root "$RUN" --draft pool-1.json --proof receipts/pool-1.json
 python3 tools/e2e_proof.py apply --run-root "$RUN" --proof receipts/pool-1.json \
   --criteria A-013.01,A-013.03,S-013.01,S-013.03,S-020.02
-
-# 4. Read the Server state back and give the Server to the next scenario. Recording can follow later.
 python3 tools/e2e_scenario_lifecycle.py unlock --run-root "$RUN" --scenario-id A-013 \
   --cleanup-evidence receipts/pool-restored.txt
 
-# 5a. Nothing is open: close. The same gaps that check-close names are refused here.
+# Actual completed Direct role: existing checks validate all groups, forms, repeats, cleanup.
 python3 tools/cli_e2e_mission_plan.py check-close --run-root "$RUN" --scenario-id A-013
 python3 tools/cli_only_e2e_inventory.py record --run-root "$RUN" --scenario-id A-013 --result PASS \
   --target 'frp-e2e-server;frp-e2e-ubuntu22' --installed-head "$INSTALLED" --actual-command "$TYPED" \
   --evidence receipts/pool-1.json --cleanup DONE --cleanup-evidence receipts/pool-clean.txt
+python3 tools/full_e2e_campaign.py checkpoint --run-root "$RUN"
 
-# 5b. A platform is not free, or the session ends: free the hosts, keep the scenario open.
+# Direct-only roles (including O-013/O-014) close once, with explicit reason-coded AI N/A.
+# For a real mixed role add --ai-receipt containing independently reviewed actual AI proof.
+python3 tools/full_e2e_campaign.py finish --run-root "$RUN" --scenario-id A-013 \
+  --use-case-id "$UC" --cleanup DONE --cleanup-evidence receipts/pool-clean.txt
+
+# An incomplete role releases actual owned resources; keep the same RUN.
 python3 tools/cli_only_e2e_inventory.py suspend --run-root "$RUN" --scenario-id A-013 \
-  --continuation 'Fill the Fixed TCP pool and free one port' \
+  --continuation 'Complete the Fixed TCP pool action on the remaining platform' \
   --cleanup DONE --cleanup-evidence receipts/pool-clean.txt
 ```
 
-A DA cell uses `begin`, one `apply --criteria DA-04` for each step, `cli_e2e_companion.py record --id DA-04 --scenario-id DA-04` for its result and `cli_e2e_companion.py close --id DA-04`.
+In the unified campaign `cli_only_e2e_inventory.py record` seals the Direct role only. It **does not close the Full scenario lease or mark Full PASS**. `checkpoint` updates canonical Full rows from the Direct sidecar, keeping Full IN_PROGRESS until genuine applicable roles and cleanup are verified. A Direct role already completed can be suspended while waiting for a real AI client or host; re-open the same scenario when available, without re-executing valid Direct proof. Before preparing M, unlock/release F and other idle hosts as allowed; global state changes remain locked. Existing `finish-full` cannot bypass unified closure.
+
+DA-01..06, DA-08 and DA-10 are scheduled on the actual explicitly assigned MCP Server in unified runs, so practical endpoint/identity/permission setup can also support the genuine AI workflows on that **same Server**. DA-07/09 follow existing update/restore lane on F/R as appropriate. Create only run-owned test resources; retain necessary setup until its AI dependent workflow ends, then clean up. Do not transfer one Server's auth/policy/traffic evidence to another Server. DA closure uses existing proof save/apply, exact form/step evidence, companion record and companion close. DA describes Direct administration, not external AI effects.
+
+For Full-only original IDs U-007/U-011/A-006/C-006/P-011 and applicable X cases, reserve the actual M lane and complete the actual Direct setup plus independent AI persona. `finish` needs `--direct-receipt` **and** `--ai-receipt`; a DA summary without actual same-endpoint setup is insufficient. For mixed original IDs the Direct receipt is derived from the reviewed sidecar, and a separate actual `--ai-receipt` is required. Required AI scope cannot be marked N/A. Relevant conditionals are only resolved with explicit approved product-scope evidence, not missing infrastructure.
+
+### Actual role receipt format (reviewer writes after real action)
+
+The actual AI receipt or the actual Direct setup receipt for a Full-only scenario is a private JSON file. Include the exact frozen criterion IDs (consult `scenario-lifecycle.json`), not a generic prose PASS. Example fields below are placeholders, never actual evidence:
+
+```json
+{"run_id":"ACTUAL_RUN_ID","source_head":"ACTUAL_FULL_GIT_SHA","installed_head":"ACTUAL_INSTALLED_SOURCE_SHA",
+ "scenario_id":"U-007","role":"ai","actor":"ACTUAL_TEST_PERSONA","client":"ACTUAL_SUPPORTED_CLIENT",
+ "actual_action":"ACTUAL_USER_GOAL_AND_REQUEST","observed_effect":"ACTUAL_NATIVE_TARGET_EFFECT",
+ "criteria":[{"id":"U-007.AI","result":"ACTUAL_OUTCOME","reason":"ACTUAL_NEGATIVE_OR_BLOCK_REASON_IF_NEEDED",
+              "targets":["ACTUAL_OWNED_TARGET_ALIAS"],"evidence":"receipts/ACTUAL_AI_OBSERVATION.json"}],
+ "client_witnesses":{"ChatGPT Web":"receipts/ACTUAL_CHATGPT_UI.json","Claude Web":"receipts/ACTUAL_CLAUDE_WEB.json",
+                     "Claude Code":"receipts/ACTUAL_CLAUDE_CODE.json","Codex":"receipts/ACTUAL_CODEX.json"}}
+```
+
+Four distinct actual clients for U-007 follow UMCP-6/7 plus current supported owner/UI consent. No machine-only substitute. The role receipt verifier checks provenance, exact criteria, actual target lease and distinct evidence files/digests; it does not decide that an asserted effect was actually correct. The auditor must independently review actual client requests/results and real receiver/UID/deny/effect evidence. A missing actual client or consent is an explicit blocker, not N/A.
+
+```sh
+python3 tools/full_e2e_campaign.py finish --run-root "$RUN" --scenario-id U-007 \
+  --use-case-id "$UC" --direct-receipt receipts/ACTUAL_DIRECT_SETUP.json \
+  --ai-receipt receipts/ACTUAL_AI_ROLE.json --cleanup DONE --cleanup-evidence receipts/ACTUAL_CLEANUP.txt
+python3 tools/full_e2e_campaign.py checkpoint --run-root "$RUN"
+python3 tools/full_e2e_campaign.py status --run-root "$RUN"
+python3 tools/full_e2e_campaign.py trace-draft --run-root "$RUN" > "$RUN/ledger/trace-review.json"
+```
+
+The trace draft references each exact Direct form/role/platform receipt (including DA-to-original scenario candidates) and leaves discovery source and retained AI trace for actual auditor reconciliation. Generate the existing canonical `cli-command-traceability.tsv` and findings/persona/process ledgers from reviewed proof; don't rerun the CLI solely to populate another reporting format. Same-endpoint, same-state proof must be checked before linking. `status` never awards release PASS. Final canonical evidence and the existing double-Full release validators remain mandatory.
+
+Conditional P-020 uses actual documented unsupported-infrastructure proof, then `scope-out`. Optional Plugin X scenarios may be scoped out only if the owner explicitly approves the exact product/release scope, with a private JSON decision identifying RUN, source, scenario, owner decision reference, reason, and product-scope evidence; inability to obtain a client/host/token does not qualify. P-019 remains optional unless selected; mandatory P-013 one-hour soak stays. For a narrowed standalone CLI request only, use `cli_e2e_companion.py init` (all CLI) or `cli_only_e2e_inventory.py init` (102-ID subset) in its own separate diagnostic RUN. Neither substitutes for the Full campaign.
 
 ### One action, one proof
 
@@ -155,7 +195,7 @@ python3 tools/e2e_proof.py probe --run-root "$RUN" --scenario-id U-013 --on frp-
 4. The class of the scenario in the matrix says what to restore before the next action.
 5. `e2e_scenario_lifecycle.py owners` lists which run holds which host. It sees only runs that use these tools. Before the first change on a Server read `system revisions`: a recent revision that this run did not make means that somebody else is using the host. Suspend and take other work.
 6. `forget` frees the hosts of a run whose private directory no longer exists, after their state was read back.
-7. Do not ask the owner again to continue. Stop only when `next` is empty, or when every open row waits for the same proven blocker.
+7. Do not ask the owner again to continue. Stop only when every runnable Direct/form/DA and applicable actual AI role is dispositioned with cleanup, or every open item has a proven blocker. An empty CLI-only view does not mean Full is complete.
 
 A product defect is recorded as FAIL. Finish the other criteria, do not change the product during the run, and hand over the findings afterwards. A scenario whose predecessor failed is still tried; use `FAIL_PRECONDITION` only when that failure makes its result impossible.
 
@@ -232,4 +272,4 @@ Real public commands on isolated test identities. A real AI call, OAuth sign-in 
 
 ## 8. Final check
 
-Before a result is reported: `next` is empty, no lease or suspended scenario is open, no host is held back, every command form has a receipt, and `summary` of both ledgers was read from the frozen run. A documentation commit is never the product Source HEAD. No merge, deployment, release or 3.0 change follows from this run.
+Before a result is reported: all current applicable Full rows and Direct/form/DA cells are reconciled; no open lease/suspended scenario/held-back host; all actual AI roles have their own receipts. Inspect unified status, existing authoritative CLI and Full summaries and external canonical release validator. New PASS2 gets a fresh RUN_ID on the same unchanged candidate. Existing FCS remains mandatory. A documentation commit is never the product Source HEAD. No merge, deployment, release or 3.0 change follows from this run.

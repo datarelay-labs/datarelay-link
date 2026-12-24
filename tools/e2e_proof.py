@@ -155,7 +155,7 @@ def load_proof(root, name, state=None):
         with life.transaction(root) as (state, _):
             pass
     inventory = registry.load(root / "ledger/host-inventory.json")["hosts"]
-    servers = {h["ssh_alias"] for h in inventory if h["role"] == "server"}
+    servers = {h["ssh_alias"] for h in inventory if h["role"] in {"server","mcp-server"}}
     check_locks(state, proof, lease_of(state, proof), servers)
     return dict(proof, name=name, digest=digest)
 
@@ -256,7 +256,7 @@ def forms_shown(root, proof, commands):
     hosts = {h["ssh_alias"]: h for h in registry.load(life.safe_root(root) / "ledger/host-inventory.json")["hosts"]}
     out = []
     for alias in sorted({s["on"] for s in proof["steps"]}):
-        cells = {"server"} if hosts[alias]["role"] == "server" else execution.host_cells(hosts[alias])
+        cells = {"server"} if hosts[alias]["role"] in {"server","mcp-server"} else execution.host_cells(hosts[alias])
         steps = [dict(s, words=words(s["typed"]), text=(life.safe_root(root) / s["output"]).read_text(encoding="utf-8", errors="replace"))
                  for s in proof["steps"] if s["on"] == alias]
         for fid, row in commands.items():

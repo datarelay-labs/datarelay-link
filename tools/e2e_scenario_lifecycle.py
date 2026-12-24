@@ -28,7 +28,10 @@ ISOLATED = frozenset(s for s,r in execution.PLAN.items() if r['lock'] in {'S','I
 AI_ONLY = frozenset({'U-007','U-011','O-013','O-014','A-006','C-006','P-011',
                      'X-001','X-002','X-003','X-004','X-005','X-007','X-008','X-009','X-010'})
 MCP_ONLY = AI_ONLY-{'O-013','O-014'}
-MIXED = frozenset({'U-009','U-013','A-004','A-007','A-009','A-011','A-012','A-016','S-017','S-024','C-015','P-023','P-024'})
+# In a unified campaign these Direct administration cells prepare and use
+# the actual dedicated MCP Server instead of recreating its configuration on F.
+UNIFIED_MCP_DA=frozenset({'DA-01','DA-02','DA-03','DA-04','DA-05','DA-06','DA-08','DA-10'})
+MIXED = frozenset({'U-003','U-009','U-013','A-004','A-007','A-009','A-011','A-012','A-016','S-017','S-024','C-015','P-023','P-024'})
 BLOCKED = frozenset({'BLOCKED_ENVIRONMENT','BLOCKED_TOOLING','BLOCKED_PLATFORM_DENIAL','BLOCKED_MANAGEMENT_PATH'})
 TERMINAL = BLOCKED | {'PASS','FAIL','PARTIAL','FAIL_PRECONDITION','MEASURED_NOT_QUALIFIED',
                      'FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED','NOT_APPLICABLE'}
@@ -72,7 +75,7 @@ def owned_by(resources, alias):
     """Lease keys of one host: the host itself and its planes."""
     return {k for k in resources if k==alias or k.startswith(alias+'#')}
 
-def initialize(root, ids, data, mode, criteria=None):
+def initialize(root, ids, data, mode, criteria=None, unified=False):
     if data is None: return None
     root=safe_root(root)
     if mode not in ('cli','full'): raise ValueError('unknown mode')
@@ -84,8 +87,8 @@ def initialize(root, ids, data, mode, criteria=None):
     plan={}
     for sid in ids:
         if mode=='cli' and sid in MCP_ONLY: continue
-        ai=mode=='full' and sid in MCP_ONLY
-        mixed=mode=='full' and sid in MIXED
+        ai=mode=='full' and (sid in MCP_ONLY or (unified and sid in UNIFIED_MCP_DA))
+        mixed=mode=='full' and (sid in MIXED or (unified and not ai and sid+'.AI' in (criteria or {})))
         # A scenario that rebuilds a Server may use the recovery Server instead,
         # so it does not stop every other lane of the functional Server.
         servers=func+(recovery if execution.rebuilds_server(sid) else [])
@@ -112,7 +115,7 @@ def initialize(root, ids, data, mode, criteria=None):
                    'planes':execution.server_resources(sid)[1],
                    'mcp_servers':mcp if ai or mixed else [],
                    'server_access':'shared' if sid in ISOLATED and not mixed else 'exclusive'}
-    state={'version':1,'mode':mode,'plan':plan,'plan_sha256':digest(plan),
+    state={'version':1,'mode':mode,'unified_full':bool(unified),'plan':plan,'plan_sha256':digest(plan),
            'inventory_sha256':digest(data),'sessions':{},'suspended':{},'history':[],'quarantine':{}}
     p=path(root)
     fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -395,7 +398,7 @@ def active(root,sid):
         entry=data['sessions'].get(sid)
         return entry.copy() if entry else None
 
-def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,commit_parent=None,failed_targets=None):
+def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,commit_parent=None,failed_targets=None,unified_da=False):
     if result not in TERMINAL:raise ValueError('terminal disposition required')
     if cleanup not in CLEAN|{'FAILED','BLOCKED_HOST'}:raise ValueError('explicit cleanup disposition required')
     receipt=evidence(root,cleanup_evidence)
@@ -410,7 +413,12 @@ def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,
         if not entry:raise ValueError('no active scenario to close')
         if entry.get('observe_only') and result not in BLOCKED|{'PARTIAL','FAIL','FAIL_PRECONDITION'}:
             raise ValueError('observation-only lease cannot qualify product completion')
-        if data['mode']=='full':
+        if data.get('unified_full'):
+            if sid.startswith('DA-'):
+                if not unified_da: raise ValueError('unified DA closure must use companion')
+            elif commit_parent is None:
+                raise ValueError('unified Full closure must use full_e2e_campaign finish')
+        if data['mode']=='full' and not (data.get('unified_full') and sid.startswith('DA-')):
             # These are receipts for the separately evaluated personas, not a
             # replacement for the authoritative Full User acceptance validator.
             if not role_receipts or set(role_receipts)!={'direct','ai'}:

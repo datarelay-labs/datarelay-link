@@ -23,10 +23,19 @@ The last row still leaves out 60 minutes to clean the hosts and install the cand
 | `CLI_ONLY_E2E` | yes | 46 h | 58 h | 92 h | 116 h |
 | `ALL_CLI_USER_JOURNEYS` | no | 62 h | 78 h | 125 h | 156 h |
 | `ALL_CLI_USER_JOURNEYS` | yes | 53 h | 67 h | 106 h | 133 h |
-| `FULL_USER_E2E` | no | 63 h | 78 h | 125 h | 157 h |
-| `FULL_USER_E2E` | yes | 53 h | 66 h | 106 h | 133 h |
+| `FULL_USER_E2E` | no | 59 h | 74 h | 118 h | 147 h |
+| `FULL_USER_E2E` | yes | 50 h | 63 h | 100 h | 125 h |
 
-Only `FULL_USER_E2E` needs two passes on one Source HEAD for a release. Its AI lane runs on the MCP Server beside the CLI lanes. Real AI clients, consent pages and the optional Plugin stack are outside the control of the plan.
+### Release campaign (do not add a third CLI run)
+
+| Model with 25% reserve | Standalone CLI rehearsal plus two unified Full passes | Required unified Full passes | Duplicate rehearsal removed |
+|---|---|---|---|
+| One functional Server | 216 h | 147 h | 69 h |
+| Recovery Server assigned | 183 h | 125 h | 58 h |
+
+This is an illustrative planning comparison, not an observed saving or time budget. The dedicated MCP lane must actually be assigned; M Direct setup and external client work share that lane, not an assumed extra functional Server. The current solver still estimates mechanical form overhead as shared F work; calibrate it from the first real pilot.
+
+Only `FULL_USER_E2E` needs two passes on one Source HEAD for release. Each unified Full run includes the Direct CLI and command-form/DA views; do not add another standalone CLI-only or ALL_CLI run to the release schedule. Its AI lane runs on the explicitly assigned MCP Server beside the CLI lanes. Real AI clients, consent pages and the optional Plugin stack are outside the control of the plan.
 
 Two things set the length. The functional Server is held alone for 45 h of the 61 h CLI schedule; more Agent hosts do not shorten that part. The longest chain of work that must follow each other takes 7 h, with any number of hosts: O-002 → U-009 → A-018 → S-017 → S-025.
 

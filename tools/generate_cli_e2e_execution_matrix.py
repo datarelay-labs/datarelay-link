@@ -120,7 +120,15 @@ def schedule_text(groups):
     for name,rows in est.items():
         for r in rows:
             out.append(f"| `{name}` | {'yes' if r['recovery_server'] else 'no'} | {hours(r['one_pass'])} | {hours(r['with_reserve'])} | {hours(r['two_passes'])} | {hours(r['two_with_reserve'])} |")
-    out+=['',f'Only `FULL_USER_E2E` needs two passes on one Source HEAD for a release. Its AI lane runs on the MCP Server beside the CLI lanes. {MIXED_NOTE}','',
+    out+=['','### Release campaign (do not add a third CLI run)','',
+           '| Model with 25% reserve | Standalone CLI rehearsal plus two unified Full passes | Required unified Full passes | Duplicate rehearsal removed |',
+           '|---|---|---|---|']
+    for i,full in enumerate(est["FULL_USER_E2E"]):
+        direct=est["CLI_ONLY_E2E"][i]["with_reserve"]
+        both=full["two_with_reserve"]
+        out.append(f"| {'Recovery Server assigned' if i else 'One functional Server'} | {hours(direct+both)} | {hours(both)} | {hours(direct)} |")
+    out+=['','This is an illustrative planning comparison, not an observed saving or time budget. The dedicated MCP lane must actually be assigned; M Direct setup and external client work share that lane, not an assumed extra functional Server. The current solver still estimates mechanical form overhead as shared F work; calibrate it from the first real pilot.']
+    out+=['',f'Only `FULL_USER_E2E` needs two passes on one Source HEAD for release. Each unified Full run includes the Direct CLI and command-form/DA views; do not add another standalone CLI-only or ALL_CLI run to the release schedule. Its AI lane runs on the explicitly assigned MCP Server beside the CLI lanes. {MIXED_NOTE}','',
      f"Two things set the length. The functional Server is held alone for {hours(one['server_alone_minutes'])} of the {hours(one['minutes'])} CLI schedule; more Agent hosts do not shorten that part. The longest chain of work that must follow each other takes {hours(one['chain_minutes'])}, with any number of hosts: {' → '.join(one['chain'])}.",'',
      '### Assumptions behind the numbers','',
      '| Item | Value | Basis |','|---|---|---|',
