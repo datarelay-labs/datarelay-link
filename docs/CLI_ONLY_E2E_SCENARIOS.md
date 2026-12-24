@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `6617bce54dd479382253bdff4fcfc305c59a187d6634520e13510eba78e05ffd`
+> **Canonical Full User E2E SHA256:** `f2d49332e09bf958e3d164e8624d287ccffa01da4dc36ea79d5b9a8537b8e9c8`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
@@ -966,7 +966,7 @@ unset managed-host-group <GROUP>
 unset managed-host <HOST>
 ~~~
 
-Verify Managed Host Group membership add/remove changes inventory membership only and preserves Managed Host identity, Remote Services, and public ports. Verify a Managed Host Group is not treated as a Network Group. Verify group deletion requires interactive y/N confirmation and does not teach or accept public `--yes`. Finally, verify bare Managed Host removal is reference-safe and displays impact before destructive cleanup.
+Verify Managed Host Group membership add/remove changes inventory membership only and preserves Managed Host identity, Remote Services, and public ports. Verify a Managed Host Group is not treated as a Network Group. Verify group deletion asks y/N and changes nothing without an answer; `--yes` at the end answers it. Finally, verify bare Managed Host removal is reference-safe and displays impact before destructive cleanup.
 
 
 ## A-002 — Network Objects and Groups — MANDATORY

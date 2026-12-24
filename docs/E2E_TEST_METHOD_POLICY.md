@@ -22,6 +22,7 @@ For the [NRA architecture improvement batch](DATA_RELAY_ROADMAP.md), use one int
 5. No product code change, production effect, release, merge, or new global test-start veto is authorized by this methodology. Owner-private host routes and secrets stay outside tracked documents. Readiness is per operation; independent permitted lanes continue if an unrelated prerequisite is missing.
 6. The owner-approved **direction** is risk-based planning, not approval of individual scenario exclusions. The applicability matrix is a draft until the owner explicitly signs its reviewed, exact-revision contents.
 7. If a test/release document conflicts with current product code, actual qualified release scope, or another contract, record a conflict for resolution; do not silently weaken one source. For v2.4.0 the current Product Master, release governance and Full User E2E all require MCP. Earlier MCP-excluded text is historical and does not authorize exclusion. Any proposed de-scoping requires a separately approved exact-revision product/release contract; the CLI-only E2E exclusion is test-track-specific and never a full-release waiver.
+8. No virtual machines (owner decision 2026-12-24): tests run on the test hosts registered in the SSH Config of the development server. Never create or start a QEMU/KVM or other virtual machine for them, on any host. A test no registered host can run is NOT_RUN.
 
 ## 2. Three complementary tracks (A)
 
@@ -153,4 +154,4 @@ Track: mandatory requirement coverage; platform-specific mandatory coverage; unv
 
 ## UEI evidence boundary (target)
 
-Require actual native OS or VM for each claimed execution platform: account token/UID, groups, environment, ownership, credential isolation fixture, descendant containment, local expiry without Server, restart and mixed-version/restore/rollback floor. Document which test is source/fixture/native/actual-client and never infer one from another. Existing test methods, exact-HEAD, two complete Full User runs and performance/soak gates remain binding.
+Require an actual native OS on a registered test host for each claimed execution platform: account token/UID, groups, environment, ownership, credential isolation fixture, descendant containment, local expiry without Server, restart and mixed-version/restore/rollback floor. Document which test is source/fixture/native/actual-client and never infer one from another. Existing test methods, exact-HEAD, two complete Full User runs and performance/soak gates remain binding.

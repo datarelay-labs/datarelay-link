@@ -86,10 +86,10 @@ if [[ ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null 2>&1; the
 fi
 # The live proof creates and deletes a real OS account and installs a temporary system
 # unit, so it must never run on a shared host or on a host with Link installed. It runs on
-# a dedicated CI runner (GITHUB_ACTIONS=true) or a dedicated test VM that is explicitly
+# a dedicated CI runner (GITHUB_ACTIONS=true) or a dedicated test host that is explicitly
 # marked with DRLINK_DEDICATED_TEST_HOST=1. Elsewhere it is reported as SKIP, never PASS.
 if [[ "${GITHUB_ACTIONS:-}" != "true" && "${DRLINK_DEDICATED_TEST_HOST:-}" != "1" ]]; then
-  echo "SKIP live systemd runtime prep (not a dedicated CI runner or test VM; set DRLINK_DEDICATED_TEST_HOST=1 on a dedicated VM)"
+  echo "SKIP live systemd runtime prep (not a dedicated CI runner or test host; set DRLINK_DEDICATED_TEST_HOST=1 on one)"
   exit 0
 fi
 for marker in /etc/drlink/config.json /usr/local/lib/drlink/frp_frontend.py; do
