@@ -707,7 +707,20 @@ async fn oauth_authorize(
     }
 }
 
-async fn oauth_continue(State(state): State<AppState>, uri: Uri) -> Response {
+async fn oauth_continue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
+) -> Response {
+    // Every call reads the control database. A waiting page asks a few times a minute.
+    if rate_limited(&state, "continue", &client_source(peer, &headers), 120, 60) {
+        return oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+            Some("authorization rate limit exceeded"),
+        );
+    }
     let token = query_fields(&uri).remove("t").unwrap_or_default();
     let reply = match control_call(&state, json!({"op":"oauth_complete","token":token})).await {
         Ok(value) => value,
@@ -927,6 +940,10 @@ async fn oauth_token(
             Json(reply.get("token").cloned().unwrap_or(json!({}))),
         )
             .into_response();
+        // RFC 6749 section 5.1: no cache on the way may keep the tokens.
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         cors(&mut response);
         response
     } else if reply.get("kind").and_then(Value::as_str) == Some("invalid_client") {

@@ -1590,6 +1590,13 @@ def _ensure_ai_auth_schema_in_batch(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN kind TEXT NOT NULL DEFAULT 'access'")
     if tok_cols and "rotated_from" not in tok_cols:
         conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN rotated_from TEXT")
+    if tok_cols and "family" not in tok_cols:
+        conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN family TEXT")  # one per sign-in; NULL: from an older release
+    dcr_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(ai_oauth_dcr_clients)")}
+    if dcr_cols and "used_at" not in dcr_cols:
+        conn.execute("ALTER TABLE ai_oauth_dcr_clients ADD COLUMN used_at TEXT NOT NULL DEFAULT ''")
+        conn.execute("UPDATE ai_oauth_dcr_clients SET used_at = created_at "
+                     "WHERE client_id IN (SELECT client_id FROM ai_oauth_tokens)")
     ensure_oauth_pending_completion_schema(conn)
     ensure_enrollment_plans_schema(conn)
     ensure_ai_jobs_safety_schema(conn)

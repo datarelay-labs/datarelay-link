@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import drlink_mcp_bridge as bridge_module  # noqa: E402
 from drlink_control_db import ControlPlaneError  # noqa: E402
+from drlink_control_plane import OAuthClientAuthError  # noqa: E402
 from drlink_control_plane import (  # noqa: E402
     AI_JOB_SPOOL_RETENTION_MAX_SECONDS,
     AI_JOB_SPOOL_RETENTION_MIN_SECONDS,
@@ -111,6 +112,8 @@ def _dispatch(bridge, request: dict) -> dict:
             return {"ok": False, "kind": "invalid_request"}
         try:
             issued = bridge.issue_oauth_token(fields)
+        except OAuthClientAuthError:
+            return {"ok": False, "kind": "invalid_client"}
         except ControlPlaneError as exc:
             return {"ok": False, "kind": "invalid_request", "description": str(exc)}
         if issued is not None:

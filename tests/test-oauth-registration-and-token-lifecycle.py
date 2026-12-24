@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""What an OAuth application may leave behind, and what a copied credential is worth."""
+import hashlib
+import base64
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+import drlink_control_plane as cp  # noqa: E402
+import drlink_mcp_control as control  # noqa: E402
+from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
+
+RESOURCE = "https://mcp.example.test/mcp"
+REDIRECT = "https://app.example.test/callback"
+VERIFIER = "v" * 43
+CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).decode().rstrip("=")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="drlink-oauth-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.plane = ControlPlane(self.root)
+        self.addCleanup(self.plane.close)
+        self.plane.set_ai_principal("ops", enabled=True)
+        self.plane.conn.execute("UPDATE ai_principals SET credential_status='verified', auth_mode='oauth' WHERE name='ops'")
+        self.plane.commit_if_autonomous()
+
+    def register(self, **kwargs):
+        return self.plane.register_oauth_client(dict({"redirect_uris": [REDIRECT]}, **kwargs))
+
+    def pending(self, client_id, **kwargs):
+        return self.plane.create_oauth_pending(**dict(
+            dict(client_id=client_id, redirect_uri=REDIRECT, code_challenge=CHALLENGE, resource=RESOURCE, state="s"), **kwargs))
+
+    def code(self, client_id):
+        request = self.pending(client_id)
+        self.plane.approve_oauth_pending(request["id"], "ops")
+        return self.plane.complete_oauth_pending_browser(request["completion_token"])["code"]
+
+    def sign_in(self, client_id, secret=""):
+        return self.plane.exchange_authorization_code(
+            code=self.code(client_id), verifier=VERIFIER, redirect_uri=REDIRECT, resource=RESOURCE,
+            client_id=client_id, client_secret=secret)
+
+    def refresh(self, client_id, token, secret=""):
+        return self.plane.exchange_refresh_token(refresh_token=token, client_id=client_id, resource=RESOURCE, client_secret=secret)
+
+    def works(self, issued):
+        return self.plane.authenticate_oauth_token(issued["access_token"], RESOURCE) is not None
+
+    def count(self, table):
+        return self.plane.conn.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
+
+    def later(self, seconds):
+        moment = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        stamp = lambda t: t.replace(microsecond=0).isoformat().replace("+00:00", "Z")  # noqa: E731
+        for patch in (mock.patch.object(cp, "utc_now_iso", side_effect=lambda: stamp(moment)),
+                      mock.patch.object(ControlPlane, "_iso_plus_seconds",
+                                        lambda _self, plus: stamp(moment + timedelta(seconds=int(plus))))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+
+class RegistrationTests(Base):
+    def test_registrations_nobody_approved_do_not_pile_up(self):
+        used = self.register()["client_id"]
+        self.sign_in(used)
+        waiting = self.register()["client_id"]
+        self.pending(waiting)
+        with mock.patch.object(cp, "OAUTH_UNUSED_CLIENTS_MAX", 5):
+            made = [self.register()["client_id"] for _ in range(20)]
+        kept = {row[0] for row in self.plane.conn.execute("SELECT client_id FROM ai_oauth_dcr_clients")}
+        self.assertEqual(kept, {used, waiting, *made[-5:]})
+        self.later(cp.OAUTH_UNUSED_CLIENT_SECONDS + 5)
+        self.plane.conn.execute("DELETE FROM ai_oauth_pending")
+        last = self.register()["client_id"]
+        self.assertEqual({row[0] for row in self.plane.conn.execute("SELECT client_id FROM ai_oauth_dcr_clients")}, {used, last})
+        self.pending(used)  # an approved application is known for good
+
+    def test_an_issued_secret_is_asked_for(self):
+        for method in ("client_secret_post", "client_secret_basic"):
+            app = self.register(token_endpoint_auth_method=method)
+            for wrong in ("", "drcs_guess", app["client_secret"] + "x"):
+                with self.assertRaises(cp.OAuthClientAuthError):
+                    self.sign_in(app["client_id"], wrong)
+            issued = self.sign_in(app["client_id"], app["client_secret"])
+            with self.assertRaises(cp.OAuthClientAuthError):
+                self.refresh(app["client_id"], issued["refresh_token"])
+            self.assertTrue(self.refresh(app["client_id"], issued["refresh_token"], app["client_secret"]))
+        self.assertTrue(self.sign_in(self.register()["client_id"]), "a public client has no secret")
+
+    def test_the_endpoint_says_invalid_client(self):
+        bridge = mock.Mock()
+        bridge.issue_oauth_token.side_effect = cp.OAuthClientAuthError("no")
+        with mock.patch.object(control, "bridge_module"):
+            reply = control._dispatch(bridge, {"op": "oauth_token", "fields": {"grant_type": "authorization_code"}})
+        self.assertEqual(reply, {"ok": False, "kind": "invalid_client"})
+
+    def test_pkce_values_have_their_form(self):
+        client = self.register()["client_id"]
+        for challenge in ("", "a" * 42, "a" * 44, "a" * 42 + "=", "\u00e9" * 43):
+            with self.subTest(challenge=challenge), self.assertRaisesRegex(ControlPlaneError, "code_challenge"):
+                self.pending(client, code_challenge=challenge)
+        code = self.code(client)
+        for verifier in ("", "short", "\u00e9" * 43, "v" * 129, VERIFIER + "\n"):
+            self.assertIsNone(self.plane.exchange_authorization_code(
+                code=code, verifier=verifier, redirect_uri=REDIRECT, resource=RESOURCE, client_id=client))
+
+    def test_a_client_that_describes_itself_is_read_again(self):
+        url = "https://app.example.test/client.json"
+        document = {"client_id": url, "redirect_uris": [REDIRECT], "client_name": "app"}
+        with mock.patch.object(ControlPlane, "_fetch_cimd_document", side_effect=lambda _url: dict(document)) as fetch:
+            self.pending(url)
+            self.pending(url)
+            self.assertEqual(fetch.call_count, 1)
+            document["redirect_uris"] = ["https://app.example.test/new"]
+            self.later(cp.CIMD_REFRESH_SECONDS + 5)
+            with self.assertRaisesRegex(ControlPlaneError, "redirect_uri is not registered"):
+                self.pending(url)
+            self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(self.count("ai_oauth_dcr_clients"), 1)
+
+    def test_a_slow_answer_ends(self):
+        reads = []
+
+        class Slow:
+            status = 200
+
+            def read1(self, _size):
+                reads.append(1)
+                return b"x"
+
+            def getheaders(self):
+                return []
+        clock = iter(range(0, 1000, 3))
+        with mock.patch.object(ControlPlane, "_cimd_ssl_context"), mock.patch("socket.create_connection"), \
+                mock.patch("http.client.HTTPSConnection") as connection, \
+                mock.patch.object(cp.time, "monotonic", side_effect=lambda: next(clock)):
+            connection.return_value.getresponse.return_value = Slow()
+            with self.assertRaisesRegex(ControlPlaneError, "too long"):
+                self.plane._cimd_https_get_pinned(mock.Mock(hostname="a.test", port=443, path="/c", query=""), "93.184.216.34")
+        self.assertLess(len(reads), 5)
+
+
+class CodeAndTokenTests(Base):
+    def test_no_usable_code_is_stored(self):
+        client = self.register()["client_id"]
+        request = self.pending(client)
+        self.plane.approve_oauth_pending(request["id"], "ops")
+        self.assertEqual(self.count("ai_oauth_codes"), 0)
+        code = self.plane.complete_oauth_pending_browser(request["completion_token"])["code"]
+        dump = "\n".join(self.plane.conn.iterdump())
+        self.assertNotIn(code, dump)
+        self.assertIn(hashlib.sha256(code.encode()).hexdigest(), dump)
+        with self.assertRaises(ControlPlaneError):
+            self.plane.complete_oauth_pending_browser(request["completion_token"])
+
+    def test_a_first_identity_is_proven_by_its_last_approval_only(self):
+        self.plane.set_ai_principal("new", enabled=True)
+        target = self.plane.get_principal("new")["id"]
+        self.plane.conn.execute("UPDATE ai_principals SET credential_status='pending', auth_mode='oauth' WHERE id=?", (target,))
+        self.plane.conn.execute("INSERT INTO system_meta(key,value) VALUES (?, 'first')", ("oauth_operator_bootstrap:" + target,))
+        client = self.register()["client_id"]
+        older, newer = self.pending(client), self.pending(client, state="2")
+        self.plane.approve_oauth_pending(older["id"], "new")
+        self.plane.approve_oauth_pending(newer["id"], "new")
+        self.assertEqual(self.plane.complete_oauth_pending_browser(older["completion_token"])["status"], "denied")
+        code = self.plane.complete_oauth_pending_browser(newer["completion_token"])["code"]
+        self.assertTrue(self.plane.exchange_authorization_code(
+            code=code, verifier=VERIFIER, redirect_uri=REDIRECT, resource=RESOURCE, client_id=client))
+        self.assertEqual(self.plane.get_principal("new")["credential_status"], "verified")
+
+    def test_a_copied_refresh_token_ends_the_sign_in(self):
+        client = self.register()["client_id"]
+        first, elsewhere = self.sign_in(client), self.sign_in(client)
+        second = self.refresh(client, first["refresh_token"])
+        self.assertFalse(self.works(first))
+        # A repeated request whose answer got lost is refused and harms nothing ...
+        self.assertIsNone(self.refresh(client, first["refresh_token"]))
+        self.assertTrue(self.works(second))
+        # ... the same token long after it was exchanged is a copy.
+        self.later(cp.OAUTH_REFRESH_RETRY_SECONDS + 5)
+        self.assertIsNone(self.refresh("another-client", first["refresh_token"]))
+        self.assertTrue(self.works(second))
+        self.assertIsNone(self.refresh(client, first["refresh_token"]))
+        self.assertFalse(self.works(second))
+        self.assertIsNone(self.refresh(client, second["refresh_token"]))
+        self.assertTrue(self.works(elsewhere), "another sign-in of the same application goes on")
+
+    def test_two_sign_ins_of_one_application_do_not_end_each_other(self):
+        client = self.register()["client_id"]
+        laptop, phone = self.sign_in(client), self.sign_in(client)
+        laptop = self.refresh(client, laptop["refresh_token"])
+        phone = self.refresh(client, phone["refresh_token"])
+        self.assertTrue(self.works(laptop) and self.works(phone))
+        self.assertTrue(self.plane.revoke_oauth_credential(phone["refresh_token"]))
+        self.assertEqual((self.works(laptop), self.works(phone)), (True, False))
+
+    def test_tokens_of_an_older_release_still_rotate(self):
+        client = self.register()["client_id"]
+        old = self.sign_in(client)
+        self.plane.conn.execute("UPDATE ai_oauth_tokens SET family = NULL")
+        new = self.refresh(client, old["refresh_token"])
+        self.assertTrue(self.works(new))
+        self.assertFalse(self.works(old))
+        self.assertTrue(self.refresh(client, new["refresh_token"]))
+
+    def test_expired_rows_go(self):
+        client = self.register()["client_id"]
+        self.sign_in(client)
+        self.later(cp.OAUTH_REFRESH_TTL + 2 * 86400)
+        self.sign_in(client)
+        self.assertEqual((self.count("ai_oauth_tokens"), self.count("ai_oauth_codes")), (2, 1))
+
+    def test_the_database_of_an_older_release_keeps_its_used_applications(self):
+        used, unused = self.register()["client_id"], self.register()["client_id"]
+        self.sign_in(used)
+        path = Path(self.root) / "var/lib/drlink/drlink.db"
+        self.plane.close()
+        import sqlite3
+        conn = sqlite3.connect(path)
+        for table, column in (("ai_oauth_dcr_clients", "used_at"), ("ai_oauth_tokens", "family")):
+            keep = [r[1] for r in conn.execute("PRAGMA table_info(%s)" % table) if r[1] != column]
+            conn.executescript("CREATE TABLE copy AS SELECT %s FROM %s; DROP TABLE %s; ALTER TABLE copy RENAME TO %s;"
+                               % (",".join(keep), table, table, table))
+        conn.close()
+        self.plane = ControlPlane(self.root)
+        self.addCleanup(self.plane.close)
+        rows = dict(self.plane.conn.execute("SELECT client_id, used_at != '' FROM ai_oauth_dcr_clients").fetchall())
+        self.assertEqual(rows, {used: 1, unused: 0})
+        self.assertTrue(json.dumps(rows))
+
+
+if __name__ == "__main__":
+    unittest.main()

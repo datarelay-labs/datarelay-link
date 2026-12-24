@@ -913,6 +913,7 @@ class MCPBridge:
                 refresh_token=str(fields.get("refresh_token") or ""),
                 client_id=str(fields.get("client_id") or ""),
                 resource=resource,
+                client_secret=str(fields.get("client_secret") or ""),
             )
         resource = self._require_canonical_resource(str(fields.get("resource") or ""))
         if grant == "client_credentials":
@@ -929,6 +930,7 @@ class MCPBridge:
                 redirect_uri=str(fields.get("redirect_uri") or ""),
                 resource=resource,
                 client_id=str(fields.get("client_id") or ""),
+                client_secret=str(fields.get("client_secret") or ""),
             )
         return None
 

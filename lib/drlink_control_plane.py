@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import hmac
 import itertools
 import ipaddress
 import drlink_rule_expiry as _rule_expiry
@@ -102,6 +103,10 @@ def revision_snapshot_retention() -> int:
     except ValueError:
         return REVISION_SNAPSHOT_RETENTION_DEFAULT
     return value if value >= 0 else REVISION_SNAPSHOT_RETENTION_DEFAULT
+
+
+class OAuthClientAuthError(ControlPlaneError):
+    """The application did not prove the secret it was issued."""
 
 
 class OAuthScopeError(ControlPlaneError):
@@ -280,7 +285,13 @@ OAUTH_PENDING_MAX_PER_CLIENT = 16
 # One trusted admission source cannot consume the global pool by rotating clients.
 OAUTH_PENDING_MAX_PER_SOURCE = 32
 OAUTH_PENDING_MAX_GLOBAL = 128
+OAUTH_UNUSED_CLIENTS_MAX = 500  # registrations nobody approved yet
+OAUTH_UNUSED_CLIENT_SECONDS = 7 * 24 * 3600
+OAUTH_REFRESH_RETRY_SECONDS = 60  # a repeated request whose answer got lost, not a copy
+PKCE_CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+PKCE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 CIMD_FETCH_TIMEOUT = 8
+CIMD_REFRESH_SECONDS = 24 * 3600
 CIMD_FETCH_MAX_BYTES = 5 * 1024  # IETF CIMD draft recommended maximum
 # Extra special-use destinations beyond ipaddress "public" flags (CGNAT, docs, etc.).
 _CIMD_BLOCKED_NETWORKS = tuple(
@@ -5441,6 +5452,8 @@ class ControlPlane:
         ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
     def _pkce_s256(self, verifier: str) -> str:
+        if not PKCE_VERIFIER_RE.fullmatch(str(verifier)):
+            return ""  # matches no challenge: those are always 43 characters
         digest = hashlib.sha256(str(verifier).encode("ascii")).digest()
         return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
@@ -5765,6 +5778,7 @@ class ControlPlane:
             raise ControlPlaneError("CIMD destination is not allowed")
 
         context = self._cimd_ssl_context()
+        deadline = time.monotonic() + CIMD_FETCH_TIMEOUT
         sock = socket.create_connection((peer, port), timeout=CIMD_FETCH_TIMEOUT)
         try:
             ssock = context.wrap_socket(sock, server_hostname=host)
@@ -5788,7 +5802,9 @@ class ControlPlane:
             chunks: list[bytes] = []
             total = 0
             while True:
-                chunk = resp.read(8192)
+                if time.monotonic() > deadline:
+                    raise ControlPlaneError("CIMD metadata fetch took too long")
+                chunk = resp.read1(8192)
                 if not chunk:
                     break
                 total += len(chunk)
@@ -5809,13 +5825,16 @@ class ControlPlane:
         requested = self._cimd_exact_identifier(url)
         parsed = self._cimd_validate_request_url(requested)
         peers = self._cimd_resolve_validated_ips(parsed.hostname)
-        peer = peers[0]
-        try:
-            status, headers, raw = self._cimd_https_get_pinned(parsed, peer)
-        except ControlPlaneError:
-            raise
-        except Exception as exc:
-            raise ControlPlaneError("CIMD metadata fetch failed") from exc
+        for peer in peers[:3]:
+            try:
+                status, headers, raw = self._cimd_https_get_pinned(parsed, peer)
+                break
+            except ControlPlaneError:
+                raise
+            except Exception as exc:
+                failure = exc
+        else:
+            raise ControlPlaneError("CIMD metadata fetch failed") from failure
         if 300 <= status < 400:
             raise ControlPlaneError("CIMD metadata redirect is not allowed")
         if status != 200:
@@ -5832,6 +5851,24 @@ class ControlPlane:
         if not isinstance(meta_client_id, str) or meta_client_id != requested:
             raise ControlPlaneError("CIMD metadata client_id must exactly match the requested URL")
         return doc
+
+    def _prune_oauth_registrations(self) -> None:
+        """Anybody can register an application. Forget the ones no operator ever approved."""
+        unused = ("FROM ai_oauth_dcr_clients WHERE used_at = '' AND client_id NOT IN (SELECT client_id FROM ai_oauth_pending) "
+                  "AND client_id NOT IN (SELECT client_id FROM ai_oauth_codes)")
+        with self._db_lock, self.batch():
+            self.conn.execute("DELETE " + unused + " AND created_at < ?", (self._iso_plus_seconds(-OAUTH_UNUSED_CLIENT_SECONDS),))
+            self.conn.execute(
+                "DELETE FROM ai_oauth_dcr_clients WHERE client_id IN (SELECT client_id " + unused
+                + " ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)", (OAUTH_UNUSED_CLIENTS_MAX - 1,))
+
+    def _assert_oauth_client_secret(self, client_id: str, client_secret: str) -> None:
+        """An application that was issued a secret proves it at the token endpoint."""
+        registration = self._lookup_dcr_client(client_id)
+        expected = registration["client_secret_hash"] if registration is not None else None
+        if expected and not hmac.compare_digest(
+                expected, hashlib.sha256(str(client_secret or "").encode("utf-8")).hexdigest()):
+            raise OAuthClientAuthError("client authentication failed")
 
     def register_oauth_client(self, metadata: dict, *, supported_scopes=("drlink.ai", "offline_access")) -> dict:
         """RFC 7591 Dynamic Client Registration (public clients)."""
@@ -5870,6 +5907,7 @@ class ControlPlane:
             secret = "drcs_" + secrets.token_urlsafe(24)
             secret_hash = hashlib.sha256(secret.encode("utf-8")).hexdigest()
         now = utc_now_iso()
+        self._prune_oauth_registrations()
         self.conn.execute(
             "INSERT INTO ai_oauth_dcr_clients(client_id, redirect_uris, token_endpoint_auth_method, "
             "client_secret_hash, client_name, metadata_url, scope, created_at) VALUES (?, ?, ?, ?, ?, '', ?, ?)",
@@ -5905,7 +5943,7 @@ class ControlPlane:
         # Older releases also wrote a principal-bound alias for the same ID.
         # The independent registration takes precedence without touching old
         # grants, codes, tokens or identity-owned static registrations.
-        dcr = self._lookup_dcr_client(client_id)
+        dcr = self._lookup_dcr_client(client_id) if _cimd_doc is None else None
         static = self._lookup_oauth_client(client_id)
         if static is not None and dcr is None and not str(client_id).startswith("https://"):
             allowed = self._redirect_uris_list(static["redirect_uris"])
@@ -5954,18 +5992,14 @@ class ControlPlane:
             cimd_scopes = tuple(dict.fromkeys(x for x in cimd_scope.split() if x))
             if "drlink.ai" not in cimd_scopes or any(x not in ("drlink.ai", "offline_access") for x in cimd_scopes):
                 raise ControlPlaneError("unsupported scope in CIMD metadata")
-            self.conn.execute(
-                "INSERT OR REPLACE INTO ai_oauth_dcr_clients(client_id, redirect_uris, token_endpoint_auth_method, "
-                "client_secret_hash, client_name, metadata_url, scope, created_at) VALUES (?, ?, 'none', NULL, ?, ?, ?, ?)",
-                (
-                    client_id,
-                    "\n".join(allowed),
-                    str(doc.get("client_name") or "cimd")[:128],
-                    client_id,
-                    " ".join(cimd_scopes),
-                    now,
-                ),
-            )
+            values = ("\n".join(allowed), str(doc.get("client_name") or "cimd")[:128], client_id, " ".join(cimd_scopes), now, client_id)
+            if not self.conn.execute(
+                    "UPDATE ai_oauth_dcr_clients SET redirect_uris = ?, client_name = ?, metadata_url = ?, scope = ?, "
+                    "created_at = ? WHERE client_id = ?", values).rowcount:
+                self._prune_oauth_registrations()
+                self.conn.execute(
+                    "INSERT INTO ai_oauth_dcr_clients(redirect_uris, client_name, metadata_url, scope, created_at, client_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)", values)
             return {
                 "client_id": client_id,
                 "principal_id": self._ensure_oauth_unbound_principal(),
@@ -6058,8 +6092,8 @@ class ControlPlane:
         source: str = "",
         scope: str = "drlink.ai offline_access",
     ) -> dict:
-        if not code_challenge:
-            raise ControlPlaneError("code_challenge is required")
+        if not PKCE_CHALLENGE_RE.fullmatch(str(code_challenge or "")):
+            raise ControlPlaneError("code_challenge must be the 43 characters of an S256 challenge")
         requested_scopes = tuple(dict.fromkeys(x for x in str(scope or "drlink.ai offline_access").split() if x))
         if "drlink.ai" not in requested_scopes or any(x not in ("drlink.ai", "offline_access") for x in requested_scopes):
             raise ControlPlaneError("unsupported OAuth scope")
@@ -6067,7 +6101,10 @@ class ControlPlane:
         # CIMD metadata is fetched before the DB lock so a slow peer cannot stall admission.
         cimd_doc = None
         with self._db_lock:
-            dcr_known = self._lookup_dcr_client(client_id) is not None
+            known = self._lookup_dcr_client(client_id)
+            # A client that describes itself at its URL can change or withdraw a redirect there.
+            dcr_known = known is not None and (
+                not known["metadata_url"] or known["created_at"] > self._iso_plus_seconds(-CIMD_REFRESH_SECONDS))
         if not dcr_known and str(client_id).startswith("https://"):
             cimd_doc = self._fetch_cimd_document(client_id)
         pending_id = _new_id("oap")
@@ -6307,8 +6344,6 @@ class ControlPlane:
                     "pending OAuth request is bound to a different AI Identity", "wrong_identity",
                     bound_identity=principal["name"])
             principal_id = principal["id"]
-        code = "drc_" + secrets.token_urlsafe(24)
-        digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
         now = utc_now_iso()
         if first_identity_approval:
             # Keep a one-use fingerprint of the explicit operator bootstrap.
@@ -6318,7 +6353,7 @@ class ControlPlane:
             prior = self.conn.execute(
                 "SELECT value FROM system_meta WHERE key = ?", (bootstrap_key,)
             ).fetchone()
-            if prior is not None and str(prior["value"]) != digest:
+            if prior is not None:
                 self.conn.execute(
                     "DELETE FROM ai_oauth_codes WHERE code_hash = ? AND principal_id = ? "
                     "AND used_at IS NULL",
@@ -6335,30 +6370,15 @@ class ControlPlane:
                         updates={"decision_at": now, "code_plain": ""})
             self.conn.execute(
                 "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
-                (bootstrap_key, digest),
+                (bootstrap_key, "approval:" + str(pending_id)),
             )
-        self.conn.execute(
-            "INSERT INTO ai_oauth_codes(code_hash, principal_id, client_id, redirect_uri, code_challenge, resource, scope, expires_at, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                digest,
-                principal_id,
-                row["client_id"],
-                row["redirect_uri"],
-                row["code_challenge"],
-                row["resource"],
-                str(row["scope"] or "drlink.ai"),
-                self._iso_plus_seconds(300),
-                now,
-            ),
-        )
         if retain_for_browser:
             _transitions.transition(
                 self.conn, "ai_oauth_pending", pending_id, frm="pending", to="approved",
                 client_id=row["client_id"],
-                updates={"decision_at": now, "code_plain": code, "principal_id": principal_id},
+                updates={"decision_at": now, "principal_id": principal_id},
             )
-            # Browser /oauth/continue is the sole production delivery boundary for the raw code.
+            # Browser /oauth/continue makes the code and is its sole production delivery boundary.
             return {
                 "redirect_uri": row["redirect_uri"],
                 "state": row["state"],
@@ -6367,6 +6387,7 @@ class ControlPlane:
                 "status": "approved",
             }
         # Auto-approve / direct redirect: code is delivered immediately; drop pending.
+        code = self._issue_oauth_code(row, principal_id)
         self.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (pending_id,))
         return {
             "code": code,
@@ -6376,6 +6397,21 @@ class ControlPlane:
             "completion_token": row["completion_token"],
             "status": "approved",
         }
+
+    def _issue_oauth_code(self, row, principal_id: str) -> str:
+        """The one-time code of an approved request; only its digest is stored."""
+        code = "drc_" + secrets.token_urlsafe(24)
+        digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        self.conn.execute("DELETE FROM ai_oauth_codes WHERE expires_at < ?", (self._iso_plus_seconds(-86400),))
+        self.conn.execute(
+            "INSERT INTO ai_oauth_codes(code_hash, principal_id, client_id, redirect_uri, code_challenge, resource, scope, expires_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (digest, principal_id, row["client_id"], row["redirect_uri"], row["code_challenge"], row["resource"],
+             str(row["scope"] or "drlink.ai"), self._iso_plus_seconds(300), utc_now_iso()))
+        self.conn.execute(
+            "UPDATE system_meta SET value = ? WHERE key = ? AND value = ?",
+            (digest, "oauth_operator_bootstrap:%s" % principal_id, "approval:" + str(row["id"])))
+        return code
 
     def deny_oauth_pending(self, pending_id: str, *, principal_name: Optional[str] = None) -> dict:
         row = self.conn.execute("SELECT * FROM ai_oauth_pending WHERE id = ?", (pending_id,)).fetchone()
@@ -6470,11 +6506,12 @@ class ControlPlane:
         if claimed is None:
             raise ControlPlaneError("OAuth continuation already used")
         status = str(claimed["status"] or "")
-        code_plain = str(claimed["code_plain"] or "").strip()
         redirect_uri = claimed["redirect_uri"]
         state = claimed["state"]
         # Drop the pending row after consumption so tokens cannot be replayed.
-        self.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (row["id"],))
+        with self.batch():
+            self.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (row["id"],))
+            code = self._issue_oauth_code(claimed, claimed["principal_id"]) if status == "approved" else ""
         if status == "denied":
             return {
                 "status": "denied",
@@ -6483,13 +6520,13 @@ class ControlPlane:
                 "error": "access_denied",
                 "error_description": "The resource owner denied the request",
             }
-        if status != "approved" or not code_plain:
+        if status != "approved":
             raise ControlPlaneError("OAuth request is not completable")
         return {
             "status": "approved",
             "redirect_uri": redirect_uri,
             "state": state,
-            "code": code_plain,
+            "code": code,
         }
 
     def issue_oauth_access_token(
@@ -6502,6 +6539,7 @@ class ControlPlane:
         include_refresh: bool = False,
         rotated_from: Optional[str] = None,
         scope: str = "drlink.ai",
+        family: Optional[str] = None,
     ) -> dict:
         granted = tuple(dict.fromkeys(x for x in str(scope or "drlink.ai").split() if x))
         if "drlink.ai" not in granted or any(x not in ("drlink.ai", "offline_access") for x in granted):
@@ -6511,10 +6549,11 @@ class ControlPlane:
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
         fp = digest[:12]
         now = utc_now_iso()
+        self.conn.execute("DELETE FROM ai_oauth_tokens WHERE expires_at < ?", (self._iso_plus_seconds(-86400),))
         self.conn.execute(
-            "INSERT INTO ai_oauth_tokens(token_hash, principal_id, client_id, resource, expires_at, fingerprint, created_at, kind, rotated_from) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'access', ?)",
-            (digest, principal_id, client_id, resource or "", self._iso_plus_seconds(ttl), fp, now, rotated_from),
+            "INSERT INTO ai_oauth_tokens(token_hash, principal_id, client_id, resource, expires_at, fingerprint, created_at, kind, rotated_from, family) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'access', ?, ?)",
+            (digest, principal_id, client_id, resource or "", self._iso_plus_seconds(ttl), fp, now, rotated_from, family),
         )
         issued = {
             "access_token": token,
@@ -6526,8 +6565,8 @@ class ControlPlane:
             refresh = "drref_" + secrets.token_urlsafe(32)
             rdigest = hashlib.sha256(refresh.encode("utf-8")).hexdigest()
             self.conn.execute(
-                "INSERT INTO ai_oauth_tokens(token_hash, principal_id, client_id, resource, expires_at, fingerprint, created_at, kind, rotated_from) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'refresh', ?)",
+                "INSERT INTO ai_oauth_tokens(token_hash, principal_id, client_id, resource, expires_at, fingerprint, created_at, kind, rotated_from, family) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'refresh', ?, ?)",
                 (
                     rdigest,
                     principal_id,
@@ -6537,6 +6576,7 @@ class ControlPlane:
                     rdigest[:12],
                     now,
                     rotated_from,
+                    family,
                 ),
             )
             issued["refresh_token"] = refresh
@@ -6555,8 +6595,9 @@ class ControlPlane:
         )
 
     def exchange_authorization_code(
-        self, *, code: str, verifier: str, redirect_uri: str, resource: str, client_id: str
+        self, *, code: str, verifier: str, redirect_uri: str, resource: str, client_id: str, client_secret: str = ""
     ) -> Optional[dict]:
+        self._assert_oauth_client_secret(client_id, client_secret)
         digest = hashlib.sha256(str(code or "").encode("utf-8")).hexdigest()
         row = self.conn.execute(
             "SELECT * FROM ai_oauth_codes WHERE code_hash = ? AND used_at IS NULL", (digest,)
@@ -6619,7 +6660,10 @@ class ControlPlane:
             )
             self.conn.execute("DELETE FROM system_meta WHERE key = ?", (bootstrap_key,))
             # Authentication establishes identity only. Authorization is configured separately.
+        self.conn.execute(
+            "UPDATE ai_oauth_dcr_clients SET used_at = ? WHERE client_id = ? AND used_at = ''", (utc_now_iso(), client_id))
         return self.issue_oauth_access_token(
+            family=digest,
             principal_id=row["principal_id"],
             client_id=client_id,
             resource=row["resource"] or resource,
@@ -6628,8 +6672,9 @@ class ControlPlane:
         )
 
     def exchange_refresh_token(
-        self, *, refresh_token: str, client_id: str, resource: str
+        self, *, refresh_token: str, client_id: str, resource: str, client_secret: str = ""
     ) -> Optional[dict]:
+        self._assert_oauth_client_secret(client_id, client_secret)
         digest = hashlib.sha256(str(refresh_token or "").encode("utf-8")).hexdigest()
         now = utc_now_iso()
         row = self.conn.execute(
@@ -6641,6 +6686,7 @@ class ControlPlane:
             (digest, now),
         ).fetchone()
         if row is None:
+            self._end_replayed_oauth_family(digest, client_id)
             return None
         if str(row["client_id"] or "") != str(client_id or ""):
             return None
@@ -6655,13 +6701,10 @@ class ControlPlane:
             "ai_oauth_tokens", "token_hash", digest, "revoked_at", "kind = 'refresh' AND revoked_at IS NULL", now)
         if claimed is None:
             return None
-        # Rotate: revoke presented refresh (+ sibling access tokens for same client/resource).
-        self.conn.execute(
-            "UPDATE ai_oauth_tokens SET revoked_at = ? WHERE client_id = ? AND resource = ? "
-            "AND principal_id = ? AND revoked_at IS NULL",
-            (now, row["client_id"], stored, row["principal_id"]),
-        )
+        # Rotate: the tokens of this sign-in end, not those of another one of the same application.
+        self._revoke_oauth_family(row, now)
         return self.issue_oauth_access_token(
+            family=row["family"] or digest,
             principal_id=row["principal_id"],
             client_id=row["client_id"],
             resource=stored,
@@ -6669,6 +6712,28 @@ class ControlPlane:
             rotated_from=digest,
             scope="drlink.ai offline_access",
         )
+
+    def _revoke_oauth_family(self, row, now: str) -> None:
+        """End one sign-in: every token that goes back to the same authorization."""
+        self.conn.execute(
+            "UPDATE ai_oauth_tokens SET revoked_at = ? WHERE client_id IS ? AND resource = ? "
+            "AND principal_id = ? AND family IS ? AND revoked_at IS NULL",
+            (now, row["client_id"], row["resource"], row["principal_id"], row["family"]),
+        )
+
+    def _end_replayed_oauth_family(self, digest: str, client_id: str) -> None:
+        """A refresh token that was exchanged long ago comes back: somebody has a copy.
+
+        Who of the two is the owner cannot be told, so the sign-in ends for both.
+        A client that repeats a request whose answer got lost does so at once.
+        """
+        row = self.conn.execute(
+            "SELECT * FROM ai_oauth_tokens WHERE token_hash = ? AND kind = 'refresh' AND client_id = ? AND family IS NOT NULL "
+            "AND revoked_at < ? AND token_hash IN (SELECT rotated_from FROM ai_oauth_tokens WHERE rotated_from IS NOT NULL)",
+            (digest, str(client_id or ""), self._iso_plus_seconds(-OAUTH_REFRESH_RETRY_SECONDS))).fetchone()
+        if row is not None:
+            LOG.warning("a used refresh token was presented again; the sign-in %s has ended", str(row["family"])[:12])
+            self._revoke_oauth_family(row, utc_now_iso())
 
     def revoke_oauth_credential(self, token: str) -> bool:
         digest = hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
@@ -6678,11 +6743,7 @@ class ControlPlane:
         ).fetchone()
         if row is None:
             return False
-        self.conn.execute(
-            "UPDATE ai_oauth_tokens SET revoked_at = ? WHERE client_id = ? AND resource = ? "
-            "AND principal_id = ? AND revoked_at IS NULL",
-            (now, row["client_id"], row["resource"], row["principal_id"]),
-        )
+        self._revoke_oauth_family(row, now)
         return True
 
     def authenticate_static_bearer(self, token: str) -> Optional[sqlite3.Row]:
