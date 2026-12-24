@@ -20,7 +20,7 @@ v30_run_script() {
   local host="$1" file="$2" log="$3" env="$4"; shift 4
   local remote; remote="/var/tmp/drlink-qual-$(basename "$file")"
   pq_ssh "$host" "cat > '$remote' && chmod 700 '$remote'" <"$file" || return 1
-  pq_ssh "$host" "sudo env $env bash '$remote' $*; rc=\$?; rm -f '$remote'; exit \$rc" >"$log" 2>&1
+  pq_ssh "$host" "sudo sh -c 'umask ${FRP_E2E_UMASK:-022}; exec \"\$@\"' sh env $env bash '$remote' $*; rc=\$?; rm -f '$remote'; exit \$rc" >"$log" 2>&1
 }
 
 # Register HOST as an Agent of SERVER with one Remote Service.

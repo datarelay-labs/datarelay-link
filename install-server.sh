@@ -2214,16 +2214,38 @@ frp_server_ensure_sandbox_dirs() {
   fi
 }
 
+frp_server_grant_program_dirs() {
+  # The egress services import their modules by name, for which Python lists the
+  # directory. With a strict umask the installer makes it for root only, and 2.4 lets
+  # drlink-egress pass through it but not list it. The files are public program code.
+  local lib_dir dir
+  [[ ${EUID} -eq 0 ]] && getent passwd drlink-egress >/dev/null 2>&1 || return 0
+  lib_dir="$(frp_server_fs /usr/local/lib/drlink)"
+  for dir in "$lib_dir" "$lib_dir/data" "$lib_dir/data/egress-recipes"; do
+    [[ -d "$dir" && ! -L "$dir" ]] || continue
+    frp_service_user_can_traverse "$dir" list && continue
+    if ! setfacl -m u:drlink-egress:r-x "$dir" 2>/dev/null; then
+      chgrp drlink-egress "$dir" && chmod g+rx "$dir" || true
+    fi
+    frp_service_user_can_traverse "$dir" list || {
+      echo "ERROR: drlink-egress cannot read ${dir}" >&2
+      return 1
+    }
+  done
+}
+
 frp_service_user_can_traverse() {
-  # Exit 0 only when drlink-egress can execute/traverse the directory.
+  # Exit 0 only when drlink-egress can execute/traverse the directory, and with a
+  # second argument "list" also read its names.
   # Missing python or a failed probe is not success: callers then apply 0710.
-  local path="$1"
+  local path="$1" want="${2:-}"
   if ! command -v python3 >/dev/null 2>&1; then
     return 1
   fi
-  python3 - "$path" <<'PY'
+  python3 - "$path" "$want" <<'PY'
 import os, sys, pwd
 path = sys.argv[1]
+need = os.X_OK | (os.R_OK if sys.argv[2] == "list" else 0)
 if os.geteuid() != 0:
     sys.exit(1)
 try:
@@ -2235,7 +2257,7 @@ if os.fork() == 0:
         os.setgroups([])
         os.setgid(pw.pw_gid)
         os.setuid(pw.pw_uid)
-        ok = os.access(path, os.X_OK)
+        ok = os.access(path, need)
     except OSError:
         ok = False
     os._exit(0 if ok else 1)
@@ -2929,6 +2951,10 @@ PY
   fi
 
   frp_server_ensure_sandbox_dirs
+  frp_server_grant_program_dirs || {
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "the egress services cannot read the program files"
+    return 1
+  }
   frp_ensure_egress_tls
   if ! frp_server_skip_systemd; then
     systemctl daemon-reload || {

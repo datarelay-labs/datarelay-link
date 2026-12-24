@@ -23,9 +23,9 @@ jobs:
         os: [ubuntu-24.04, ubuntu-26.04]
         stage: [install, upgrade]
         include:
-          # This image has a proxy of its own that uses port 443 now and then.
+          # Hosts with a strict umask for root are common.
           - os: ubuntu-26.04
-            control_port: 8443
+            umask: '077'
     env:
       V24_SOURCE: 93224ea763684e1975107aa5aab180f85b7fb98e
     steps:
@@ -65,7 +65,9 @@ jobs:
           FRP_E2E_SKIP_POWER_LOSS: 'YES'
           FRP_E2E_UPGRADE_DISPOSABLE: 'YES'
           FRP_E2E_UPGRADE_REHEARSAL: 'YES'
-          FRP_E2E_CONTROL_PORT: ${{ matrix.control_port }}
+          # The images have a proxy of their own that takes port 443 now and then.
+          FRP_E2E_CONTROL_PORT: 8443
+          FRP_E2E_UMASK: ${{ matrix.umask }}
           STAGE: ${{ matrix.stage }}
           FRP_E2E_OUT_DIR: /tmp/v30-native-install
         run: |

@@ -54,3 +54,24 @@ bash -c '. "$1/lib/frp-common.sh"; frp_systemd_supports_service_hardening() { re
 grep -qE '^ExecStartPre=\+|^ProtectSystem=' "$WORK/old.service" && fail "old systemd gets a new directive"
 [[ "$(grep -c '^ExecStartPre=/bin/sh' "$WORK/old.service")" == 2 ]] || fail "old systemd lost the preparation"
 pass "OLD_SYSTEMD_UNIT"
+
+# The program directory of an earlier version, or of a strict umask, is opened for reading.
+grant() {
+  sed -n '/^frp_server_grant_program_dirs() {/,/^}/p' "$ROOT/install-server.sh" | sed 's/\${EUID} -eq 0/1 -eq 1/' >"$WORK/grant.sh"
+  bash -c 'set -euo pipefail; . "$1/grant.sh"; T="$1/tree"; ACL="$2"
+    getent() { :; }; frp_server_fs() { printf "%s%s" "$T" "$1"; }
+    chgrp() { :; }
+    setfacl() { [[ "$ACL" == yes ]] && touch "$3.ok"; }
+    chmod() { [[ "$ACL" == broken ]] || touch "$2.ok"; }
+    frp_service_user_can_traverse() { [[ "$2" == list && -e "$1.ok" ]]; }
+    frp_server_grant_program_dirs' _ "$WORK" "$1"
+}
+mkdir -p "$WORK/tree/usr/local/lib/drlink/data/egress-recipes"
+for how in yes no; do
+  find "$WORK/tree" -name '*.ok' -delete; grant "$how" || fail "program directory is not opened (access list: $how)"
+  [[ "$(find "$WORK/tree" -name '*.ok' | wc -l)" == 3 ]] || fail "a program directory was left out"
+done
+find "$WORK/tree" -name '*.ok' -delete
+grant broken 2>"$WORK/grant.txt" && fail "an unreadable program directory is accepted"
+grep -q 'drlink-egress cannot read' "$WORK/grant.txt" || fail "no reason for the unreadable directory"
+pass "PROGRAM_DIRECTORY_READABLE"

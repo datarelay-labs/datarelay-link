@@ -10,6 +10,7 @@
 # it the package is staged from the source tree. FRP_E2E_SKIP_POWER_LOSS=YES leaves out the
 # reset, for a host that cannot come back from one: R-05 is then NOT_RUN and the result is
 # never PASS but PARTIAL (exit 3). FRP_E2E_CONTROL_PORT replaces port 443 of the Server.
+# FRP_E2E_UMASK is the umask of the installers (022).
 set -uo pipefail
 V30_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$V30_ROOT/tests/lib/prod-qual-common.sh"
