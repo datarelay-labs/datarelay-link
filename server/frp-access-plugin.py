@@ -14,6 +14,7 @@ import os
 import sys
 import threading
 import time
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from pathlib import Path
@@ -106,6 +107,11 @@ _REUSE_FAULT_REASONS = frozenset(
 # DB/WAL file fingerprint changes, and at least every N seconds.
 ACCESS_INTEGRITY_RECHECK_SECONDS = float(os.environ.get("FRP_ACCESS_INTEGRITY_RECHECK_SECONDS", "0"))
 _ACCESS_REQUEST_SLOTS = threading.BoundedSemaphore(ACCESS_MAX_CONCURRENT)
+# How long a new connection may wait for its decision before it is refused, and how many different (proxy, source)
+# pairs one verified snapshot decides. The waiting line is shorter than the HTTP slots, so a crowded line is thinned
+# out by DecisionQueue (heaviest first) and never by whoever finds the last HTTP slot taken.
+ACCESS_DECISION_DEADLINE_SECONDS = 5.0
+ACCESS_BATCH_MAX = 64
 
 
 def _reject_busy(request, _client_address):
@@ -236,7 +242,8 @@ class PolicyCache:
             self.load_error = None
             self._root = root
 
-        self._reader_slots.acquire()
+        if not self._reader_slots.acquire(timeout=ACCESS_DECISION_DEADLINE_SECONDS):
+            return None, "authorization readers busy", cfg
         plane = None
         try:
             plane = self._checkout_idle(root, db)
@@ -383,7 +390,201 @@ class PolicyCache:
             return None
 
 
+class Overloaded(Exception):
+    """No decision was reached for this connection; it must be refused."""
+
+
+class _Ticket:
+    __slots__ = ("key", "remote_addr", "wake", "verdict", "cfg", "state")
+
+    def __init__(self, key, remote_addr):
+        self.key, self.remote_addr = key, remote_addr
+        self.wake = threading.Event()
+        self.verdict = self.cfg = None
+        self.state = "waiting"  # waiting -> (deciding ->) done | dropped; or waiting -> leading
+
+
+class DecisionQueue:
+    """Decides waiting connections together, in turn, and within a deadline.
+
+    One slow or flooded port must not take the authorization of the others with it. A connection that gave up is
+    not visible here (frps does not cancel its callback), so a queue that serves strictly in order and one by one
+    spends its time on connections nobody waits for any more.
+
+    * All connections of one source to one proxy that are waiting when a decision starts share that decision. Every
+      decision still reads a snapshot taken after the connection arrived; nothing is kept for later connections.
+    * One verified read snapshot decides up to ``ACCESS_BATCH_MAX`` different (proxy, source) pairs, taken in turn
+      over the proxies and, within a proxy, over the sources.
+    * When the queue is crowded, the proxy and source with the most waiting connections lose one for each newcomer.
+    * A connection without a decision after ``ACCESS_DECISION_DEADLINE_SECONDS`` is refused and leaves the queue.
+    """
+
+    def __init__(self, decide, leaders, limit, deadline):
+        self._decide, self._max_leaders = decide, leaders
+        self._limit, self._deadline = limit, deadline
+        self._lock = threading.Lock()
+        self._waiting = OrderedDict()  # proxy -> OrderedDict(source -> [tickets]); front = next in turn
+        self._count = 0
+        self._leaders = 0
+
+    def submit(self, proxy, source, remote_addr):
+        """Return ``(verdict, cfg)``; raise Overloaded when this connection must be refused undecided."""
+        ends = time.monotonic() + self._deadline
+        ticket = _Ticket((proxy, source), remote_addr)
+        with self._lock:
+            if self._count >= self._limit:
+                self._drop_from_heaviest(ticket.key)
+            self._waiting.setdefault(proxy, OrderedDict()).setdefault(source, []).append(ticket)
+            self._count += 1
+            if self._leaders < self._max_leaders:
+                self._leaders += 1
+                ticket.state = "leading"
+        if ticket.state == "waiting":
+            ticket.wake.wait(max(0.0, ends - time.monotonic()))
+            with self._lock:
+                if ticket.state in ("waiting", "deciding"):  # out of time: nobody may answer it any more
+                    if ticket.state == "waiting":
+                        self._remove(ticket)
+                    ticket.state = "dropped"
+        if ticket.state == "leading":
+            self._lead(ticket)
+        if ticket.state != "done":
+            raise Overloaded("server busy")
+        return ticket.verdict, ticket.cfg
+
+    def _lead(self, own):
+        """Decide batches until the own connection is answered, then hand over to a waiting one."""
+        try:
+            while own.verdict is None and own.cfg is None:
+                with self._lock:
+                    batch = self._take()
+                if not batch:
+                    return
+                verdicts, cfg = {}, {}
+                try:
+                    verdicts, cfg = self._decide([(key, tickets[0].remote_addr) for key, tickets in batch])
+                except Exception as exc:
+                    _LOG.warning("access decision batch failed (%s)", type(exc).__name__)
+                finally:
+                    with self._lock:
+                        for key, tickets in batch:
+                            for ticket in tickets:
+                                if ticket.state in ("deciding", "leading"):
+                                    ticket.verdict, ticket.cfg = verdicts.get(key), cfg
+                                    ticket.state = "done"
+                                    ticket.wake.set()
+        finally:
+            with self._lock:
+                heir = next((t for sources in self._waiting.values() for ts in sources.values() for t in ts), None)
+                if heir is None:
+                    self._leaders -= 1
+                else:
+                    heir.state = "leading"
+                    heir.wake.set()
+
+    def _take(self):
+        batch = []
+        while self._waiting and len(batch) < ACCESS_BATCH_MAX:
+            proxy, sources = self._waiting.popitem(last=False)
+            source, tickets = sources.popitem(last=False)
+            if sources:
+                self._waiting[proxy] = sources  # behind the other proxies
+            for ticket in tickets:
+                if ticket.state == "waiting":
+                    ticket.state = "deciding"
+            self._count -= len(tickets)
+            batch.append(((proxy, source), tickets))
+        return batch
+
+    def _remove(self, ticket):
+        proxy, source = ticket.key
+        sources = self._waiting[proxy]
+        sources[source].remove(ticket)
+        self._count -= 1
+        if not sources[source]:
+            del sources[source]
+            if not sources:
+                del self._waiting[proxy]
+
+    def _drop_from_heaviest(self, newcomer):
+        """Make room by refusing one connection of the heaviest source of the heaviest proxy."""
+        load = {proxy: sum(map(len, sources.values())) for proxy, sources in self._waiting.items()}
+        load[newcomer[0]] = load.get(newcomer[0], 0) + 1
+        proxy = max(load, key=load.get)
+        sources = {source: len(tickets) for source, tickets in self._waiting.get(proxy, {}).items()}
+        if proxy == newcomer[0]:
+            sources[newcomer[1]] = sources.get(newcomer[1], 0) + 1
+        source = max(sources, key=sources.get)
+        tickets = self._waiting.get(proxy, {}).get(source, ())
+        victim = next((t for t in tickets if t.state == "waiting"), None)
+        if victim is None or (proxy, source) == newcomer:
+            raise Overloaded("server busy")
+        self._remove(victim)
+        victim.state = "dropped"
+        victim.wake.set()
+
+
+def _decide_together(cache, asked):
+    """Answer ``[((proxy, source), remote_addr)]`` from one verified read snapshot: ``({key: verdict}, cfg)``.
+
+    A missing verdict means "authorization unavailable" and refuses the connection.
+    """
+    plane, load_error, cfg = cache.open_isolated()
+    if load_error is not None or plane is None:
+        unavailable = {"decision": RP.DECISION_DENY, "reason": RP.REASON_DB_UNAVAILABLE, "unavailable": True}
+        return {key: dict(unavailable, proxy_name=key[0], source_ip=addr,
+                          timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())) for key, addr in asked}, cfg
+    verdicts, reusable = {}, False
+    try:
+        validated = getattr(plane, "_access_validated_revision", None)
+        if len(asked) > 1:
+            plane.conn.execute("BEGIN")  # one snapshot, so verifying it once covers every decision below
+        failed = None
+        for key, addr in asked:
+            if failed is not None:
+                verdicts[key] = dict(failed, proxy_name=key[0], source_ip=key[1])
+                continue
+            extra = {} if validated is None else {"validated_revision": validated}
+            try:
+                verdict = RP.authorize_remote(plane, proxy_name=key[0], source_ip=addr, **extra)
+            except Exception as exc:
+                # A DB/API fault must reject this connection, not drop the plugin response or fail open.
+                _LOG.warning("access decision failed (%s)", type(exc).__name__)
+                continue
+            verdicts[key] = verdict
+            reason = str(verdict.get("reason") or "")
+            if len(asked) > 1 and reason in (RP.REASON_DB_UNAVAILABLE, RP.REASON_GENERATION_MISMATCH):
+                failed = verdict  # the snapshot itself is not usable
+            elif len(asked) > 1 and validated is None and reason not in _REUSE_FAULT_REASONS:
+                validated = verdict.get("db_revision")
+        reusable = len(verdicts) == len(asked) and not any(
+            str(v.get("reason") or "") in _REUSE_FAULT_REASONS for v in verdicts.values())
+    finally:
+        try:
+            if len(asked) > 1 and plane.conn.in_transaction:
+                plane.conn.execute("ROLLBACK")
+        except Exception as exc:
+            reusable = False
+            _LOG.warning("access snapshot was not closed (%s)", type(exc).__name__)
+        _release_plane(cache, plane, reusable)
+    return verdicts, cfg
+
+
+def _release_plane(cache, plane, reusable=False):
+    try:
+        cache.release_isolated(plane, reusable)
+    except Exception as release_exc:
+        _LOG.warning("isolated access plane release failed (%s); closing directly", type(release_exc).__name__)
+        try:
+            plane.close()
+        except Exception as close_exc:
+            _LOG.warning("direct access plane close failed (%s)", type(close_exc).__name__)
+
+
 def make_handler(cache: PolicyCache, plugin_path: str):
+    decisions = DecisionQueue(lambda asked: _decide_together(cache, asked), leaders=ACCESS_DB_MAX_CONCURRENT,
+                              limit=max(1, ACCESS_MAX_CONCURRENT * 3 // 4), deadline=ACCESS_DECISION_DEADLINE_SECONDS)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -438,17 +639,17 @@ def make_handler(cache: PolicyCache, plugin_path: str):
             else:
                 native.write(self.wfile.write, body, self.request)
 
-        def _close_plane(self, plane, reusable=False):
-            if plane is None:
+        def _refuse(self, reason: str):
+            self._send_json(200, {"reject": True, "reject_reason": reason, "unchange": True})
+
+        def _log_decision(self, event, cfg):
+            # Logging must not affect allow/deny.
+            if ACL is None:
                 return
             try:
-                cache.release_isolated(plane, reusable)
-            except Exception as release_exc:
-                _LOG.warning("isolated access plane release failed (%s); closing directly", type(release_exc).__name__)
-                try:
-                    plane.close()
-                except Exception as close_exc:
-                    _LOG.warning("direct access plane close failed (%s)", type(close_exc).__name__)
+                ACL.emit_conn_log(event, cfg=cfg)
+            except Exception as exc:
+                _LOG.warning("access decision connection log failed (%s)", type(exc).__name__)
 
         def do_GET(self):
             def _handle():
@@ -478,7 +679,7 @@ def make_handler(cache: PolicyCache, plugin_path: str):
                             },
                         )
                     finally:
-                        self._close_plane(plane)
+                        _release_plane(cache, plane)
                     return
                 self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -512,77 +713,28 @@ def make_handler(cache: PolicyCache, plugin_path: str):
                     )
                     return
 
-                plane = None
-                reusable = False
                 proxy_name = str(content.get("proxy_name") or "")
                 remote_addr = str(content.get("remote_addr") or "")
                 try:
-                    plane, load_error, cfg = cache.open_isolated()
-
-                    if load_error is not None or plane is None:
-                        # Fail closed when authoritative SQLite policy cannot be loaded.
-                        event = {
-                            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                            "proxy_name": proxy_name,
-                            "source_ip": remote_addr,
-                            "decision": RP.DECISION_DENY,
-                            "reason": RP.REASON_DB_UNAVAILABLE,
-                        }
-                        if ACL is not None:
-                            try:
-                                ACL.emit_conn_log(event, cfg=cfg)
-                            except Exception as exc:
-                                _LOG.warning("access denial connection log failed (%s)", type(exc).__name__)
-                        self._send_json(
-                            200,
-                            {
-                                "reject": True,
-                                "reject_reason": "authorization unavailable",
-                                "unchange": True,
-                            },
-                        )
-                        return
-
-                    try:
-                        extra = {}
-                        validated = getattr(plane, "_access_validated_revision", None)
-                        if validated is not None:
-                            extra["validated_revision"] = validated
-                        verdict = RP.authorize_remote(
-                            plane,
-                            proxy_name=proxy_name,
-                            source_ip=remote_addr,
-                            **extra,
-                        )
-                    except Exception:
-                        # A DB/API fault must reject this connection, not drop
-                        # the plugin response or fail open.
-                        self._send_json(
-                            200,
-                            {
-                                "reject": True,
-                                "reject_reason": "authorization unavailable",
-                                "unchange": True,
-                            },
-                        )
-                        return
-                    # Logging must not affect allow/deny.
-                    reusable = str(verdict.get("reason") or "") not in _REUSE_FAULT_REASONS
-                    if ACL is not None:
-                        try:
-                            ACL.emit_conn_log(verdict, cfg=cfg)
-                        except Exception as exc:
-                            _LOG.warning("access decision connection log failed (%s)", type(exc).__name__)
-                    if verdict.get("decision") == RP.DECISION_ALLOW:
-                        self._send_json(200, {"reject": False, "unchange": True})
-                    else:
-                        reason = str(verdict.get("reason") or "denied")
-                        self._send_json(
-                            200,
-                            {"reject": True, "reject_reason": reason, "unchange": True},
-                        )
-                finally:
-                    self._close_plane(plane, reusable)
+                    source = RP.parse_remote_addr(remote_addr)
+                except Exception:
+                    source = remote_addr  # refused by the decision itself
+                try:
+                    verdict, cfg = decisions.submit(proxy_name, source, remote_addr)
+                except Overloaded as exc:
+                    self._refuse(str(exc))
+                    return
+                if verdict is None:
+                    self._refuse("authorization unavailable")
+                    return
+                self._log_decision(verdict, cfg)
+                if verdict.get("unavailable"):
+                    # Fail closed when authoritative SQLite policy cannot be loaded.
+                    self._refuse("authorization unavailable")
+                elif verdict.get("decision") == RP.DECISION_ALLOW:
+                    self._send_json(200, {"reject": False, "unchange": True})
+                else:
+                    self._refuse(str(verdict.get("reason") or "denied"))
 
             self._with_slot(_handle)
 
