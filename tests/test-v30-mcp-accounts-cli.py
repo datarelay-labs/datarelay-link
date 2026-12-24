@@ -95,6 +95,13 @@ class Cli(unittest.TestCase):
         self.assertIn("approve-oauth %s <AI-IDENTITY>" % pending["id"], text)
         for part in ("client.example", "198.51.100.9", "not verified", "Check with the person"):
             self.assertIn(part, text)
+        # The internal placeholder of unnamed requests is not an identity to manage.
+        self.assertNotIn("__oauth", self.ok("show", "ai-identities"))
+        from drlink_management_service import ManagementQueryService
+
+        with ManagementQueryService(self.root) as query:
+            self.assertEqual([row["name"] for row in query.list_inventory("ai-identity").items], ["alice"])
+            self.assertEqual(query.global_search("oauth_unbound", limit=20)["items"], [])
         # The client chooses its own name: it cannot draw on the terminal.
         self.assertNotIn("\x1b", text)
         self.assertNotIn(pending["completion_token"], text)

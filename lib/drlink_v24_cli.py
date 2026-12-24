@@ -549,7 +549,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     if res in ("ai-identities",):
         _require_server(plane, "AI Identities")
         rows = plane.conn.execute(
-            "SELECT name, enabled, credential_status FROM ai_principals ORDER BY name"
+            "SELECT name, enabled, credential_status FROM ai_principals "
+            "WHERE name <> '__oauth_unbound__' ORDER BY name"
         ).fetchall()
         if not rows:
             sys.stdout.write("No AI Identities configured.\n")

@@ -829,7 +829,8 @@ def _show(plane: ControlPlane, rest):
             sys.stdout.write("  %s %s\n" % (m["id"][:8], m["label"] or "-"))
         return 0
     if res in ("ai-principals",):
-        for p in plane.conn.execute("SELECT name, enabled, credential_status FROM ai_principals ORDER BY name"):
+        for p in plane.conn.execute("SELECT name, enabled, credential_status FROM ai_principals "
+            "WHERE name <> '__oauth_unbound__' ORDER BY name"):
             sys.stdout.write("%s enabled=%s credential=%s\n" % (p["name"], p["enabled"], p["credential_status"]))
         return 0
     if res == "ai-principal":

@@ -78,6 +78,11 @@ class WebAiAccounts(unittest.TestCase):
             self.assertNotIn(secret, text)
         for name in ("credential_hash", "token_hash", "code_challenge"):
             self.assertNotIn(name, text)
+        # The Activity log names the person and the client, not only their IDs.
+        page = self.app.read_api("/api/v1/audit", {"category": ["SECURITY_LIFECYCLE"]}, self.admin)
+        events = {item["event_type"]: item for item in page["items"]}
+        self.assertEqual(events["ai.sign_in.approved"]["actor_name"], "admin")
+        self.assertEqual(events["ai.connection.opened"]["resource_name"], "Shared")
         closed = self.post("/disconnect", {"connection_id": row["id"]})
         self.assertEqual((closed["name"], closed["operation"]), ("alice", "disconnect"))
         self.assertIsNone(self.plane.authenticate_principal(tokens["access_token"], resource=RESOURCE))

@@ -155,7 +155,8 @@ _RESOURCE_SPECS: dict[str, dict[str, str]] = {
         ),
     },
     "ai-identity": {
-        "from": "ai_principals a",
+        # Without the internal placeholder that unnamed sign-in requests point to.
+        "from": "(SELECT * FROM ai_principals WHERE name <> '__oauth_unbound__') a",
         "id": "a.id",
         "name": "a.name",
         "select": (
@@ -1917,19 +1918,32 @@ class ManagementQueryService:
 
         The recorded event is unchanged. A deleted resource has no name; its ID
         and the recorded summaries remain the evidence."""
-        idents = sorted({str(item[key]) for item in items
+        def bare(value: Any) -> str:
+            """An actor is recorded with the surface it used, such as web:<id>."""
+            text = str(value or "")
+            return text.split(":", 1)[1] if text.startswith(("web:", "ai:")) else text
+
+        idents = sorted({bare(item[key]) for item in items
                          for key in ("actor_id", "resource_id") if item[key]})
         if not idents:
             return
         marks = ",".join("?" * len(idents))
         found: dict[str, str] = {}
+        present = {
+            str(row[0])
+            for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
         for table, column in (
             ("clients", "label"), ("published_services", "name"), ("policy_rules", "name"),
             ("ai_policy_rules", "name"), ("objects", "name"), ("object_groups", "name"),
             ("service_objects", "name"), ("service_groups", "name"), ("permission_objects", "name"),
             ("permission_groups", "name"), ("ai_principals", "name"), ("client_groups", "name"),
-            ("web_operators", "username"),
+            ("web_operators", "username"), ("proxy_users", "name"),
+            ("ai_oauth_connections", "client_name"), ("management_service_accounts", "name"),
+            ("management_webhooks", "name"),
         ):
+            if table not in present:
+                continue
             for row in self.conn.execute(
                 "SELECT id,%s AS name FROM %s WHERE id IN (%s)" % (column, table, marks), idents,
             ):
@@ -1942,7 +1956,7 @@ class ManagementQueryService:
             found[str(row["id"])] = "session of " + str(row["username"])
         for item in items:
             for key, label in (("actor_id", "actor_name"), ("resource_id", "resource_name")):
-                name = found.get(str(item[key] or ""))
+                name = found.get(bare(item[key]))
                 if name and name != item[key]:
                     item[label] = name
 

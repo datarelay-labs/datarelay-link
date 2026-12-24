@@ -521,7 +521,7 @@ def export_configuration(plane: ControlPlane) -> str:
         spec["fixedTcp"] = fixed
 
     principals = []
-    for row in plane.conn.execute("SELECT * FROM ai_principals ORDER BY name"):
+    for row in plane.conn.execute("SELECT * FROM ai_principals WHERE name <> '__oauth_unbound__' ORDER BY name"):
         principals.append(
             {
                 "name": row["name"],
