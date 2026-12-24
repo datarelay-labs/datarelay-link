@@ -1766,14 +1766,14 @@ def _refuse_name_in_other_case(plane: ControlPlane, res: str, name: str) -> None
     if res not in _NAME_TABLES:
         return
     label, table, scope = _NAME_TABLES[res]
-    for (stored,) in plane.conn.execute(
+    row = plane.conn.execute(
         "SELECT name FROM %s WHERE name = ? COLLATE NOCASE%s" % (table, scope), (name,)
-    ):
-        if stored != name:
-            raise ControlPlaneError(
-                "ERROR:\n%s '%s' already exists. Names that differ only in letter case are the same name.\n\n"
-                "To change it, use: set %s %s\n\nNo changes were applied." % (label, stored, res, stored)
-            )
+    ).fetchone()
+    if row is not None and str(row[0]).casefold() == name.casefold() and row[0] != name:
+        raise ControlPlaneError(
+            "ERROR:\n%s '%s' already exists. Names that differ only in letter case are the same name.\n\n"
+            "To change it, use: set %s %s\n\nNo changes were applied." % (label, row[0], res, row[0])
+        )
 
 
 def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
