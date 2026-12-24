@@ -4,6 +4,10 @@
 Never rotates or deletes CA material, the FRP token, the registry, or
 reservations. Those paths are excluded from both snapshot and restore.
 
+The control database is protected too, with one exception: an upgrade can move it
+to a newer schema, and the earlier version then refuses to open it. So the snapshot
+holds a copy, and `restore-db` puts that copy back if the schema has changed.
+
 Managed project-file lists come from server-project-files.manifest.
 """
 from __future__ import annotations
@@ -12,6 +16,7 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -242,12 +247,97 @@ def snapshot(root, dest, extra=None):
         'absent': absent,
         'services': service_states,
         'extra': extra or {},
+        'control_db': snapshot_control_db(root, dest),
     }
     (dest / 'metadata.json').write_text(
         json.dumps(meta, indent=2, sort_keys=True) + '\n', encoding='utf-8'
     )
     os.chmod(dest / 'metadata.json', 0o600)
     return meta
+
+
+CONTROL_DB_REL = 'var/lib/drlink/drlink.db'
+CONTROL_DB_COPY = 'control-db.sqlite'
+
+
+def _open_db(path, mode='ro'):
+    return sqlite3.connect('%s?mode=%s' % (Path(path).resolve().as_uri(), mode), uri=True, timeout=30)
+
+
+def _db_schema(path):
+    """The schema version of a control database; None when it cannot be read."""
+    try:
+        conn = _open_db(path)
+        try:
+            return conn.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def _fsync(path):
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def snapshot_control_db(root, dest):
+    """Copy the running control database, whole and consistent."""
+    source = Path(root) / CONTROL_DB_REL
+    if not source.is_file() or _db_schema(source) is None:
+        return None
+    target = Path(dest) / CONTROL_DB_COPY
+    info = source.stat()
+    os.close(os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    live = _open_db(source)
+    try:
+        copy = sqlite3.connect(str(target))
+        try:
+            live.backup(copy)
+            copy.execute('PRAGMA journal_mode=DELETE')
+        finally:
+            copy.close()
+    finally:
+        live.close()
+    _fsync(target)
+    return {'schema': _db_schema(target), 'uid': info.st_uid, 'gid': info.st_gid, 'mode': _mode(source)}
+
+
+def control_db_changed(root, dest):
+    """True when the live schema is not the one of the snapshot."""
+    copy = Path(dest) / CONTROL_DB_COPY
+    return copy.is_file() and _db_schema(Path(root) / CONTROL_DB_REL) != _db_schema(copy)
+
+
+def restore_control_db(root, dest):
+    """Put the copy back. The services that use the database must be stopped."""
+    live = Path(root) / CONTROL_DB_REL
+    copy = Path(dest) / CONTROL_DB_COPY
+    owner = json.loads((Path(dest) / 'metadata.json').read_text(encoding='utf-8'))['control_db']
+    if live.is_file() and _db_schema(live) is not None:
+        # Leave no write-ahead log that could be replayed into the restored file.
+        # This needs the database for itself and fails if a process still uses it.
+        conn = _open_db(live, 'rw')
+        try:
+            if conn.execute('PRAGMA journal_mode=DELETE').fetchone()[0] != 'delete':
+                raise sqlite3.OperationalError('the control database is still in use')
+        finally:
+            conn.close()
+    staged = live.with_name(live.name + '.rollback.tmp')
+    shutil.copyfile(str(copy), str(staged))
+    if os.geteuid() == 0:
+        os.chown(str(staged), owner['uid'], owner['gid'])
+    os.chmod(str(staged), owner['mode'])
+    _fsync(staged)
+    for suffix in ('-wal', '-shm'):
+        extra = live.with_name(live.name + suffix)
+        if extra.exists():
+            extra.unlink()
+    os.replace(str(staged), str(live))
+    _fsync(live.parent)
 
 
 def restore(root, dest):
@@ -395,7 +485,7 @@ def verify_service_states(meta, skip=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Server installer snapshot/restore')
-    parser.add_argument('action', choices=('snapshot', 'restore'))
+    parser.add_argument('action', choices=('snapshot', 'restore', 'db-changed', 'restore-db'))
     parser.add_argument('--root', required=True)
     parser.add_argument('--dest', required=True)
     parser.add_argument(
@@ -406,6 +496,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.action == 'snapshot':
         snapshot(args.root, args.dest)
+        return 0
+    if args.action == 'db-changed':
+        return 0 if control_db_changed(args.root, args.dest) else 1
+    if args.action == 'restore-db':
+        try:
+            restore_control_db(args.root, args.dest)
+        except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+            sys.stderr.write('ERROR: the control database was not restored: %s\n' % exc)
+            return 1
         return 0
     meta = restore(args.root, args.dest)
     if meta is None:

@@ -826,6 +826,38 @@ print("ok")
 PY
 pass "PROJECT_UPDATE_ROLLBACK_EGRESS_TCP_RUNTIME"
 
+# A failure after the migration returns the database of the earlier version.
+DBBACK="$WORKDIR/rollback-database"
+setup_tree "$DBBACK"
+rm -f "$DBBACK/var/lib/drlink/registry.json"
+mkdir -p "$DBBACK/var/lib/drlink/runtime"
+printf '{"schema_version":2,"reserved":[],"clients":{}}\n' >"$DBBACK/var/lib/drlink/runtime/client-inventory.json"
+python3 - "$ROOT" "$DBBACK/var/lib/drlink/drlink.db" <<'PY'
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("fixture", sys.argv[1] + "/tests/test-v30-upgrade-database-rollback.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.make_v2_database(Path(sys.argv[2])).close()
+PY
+db_schema() { python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT MAX(version), (SELECT COUNT(*) FROM objects) FROM schema_migrations").fetchone())' "$1/var/lib/drlink/drlink.db"; }
+[[ "$(db_schema "$DBBACK")" == "(2, 1)" ]] || fail "database rollback fixture"
+if env FRP_RELEASE_CHANNEL="$TREE_CHANNEL" FRP_SERVER_TEST_ROOT="$DBBACK" \
+  FRP_SERVER_UPGRADE_HOOK_FAIL=runtime-converged \
+  "$UPDATE" --source "$ROOT" >"$WORKDIR/dbback.out" 2>"$WORKDIR/dbback.err"; then
+  fail "database rollback fixture should fail"
+fi
+grep -q 'simulated runtime convergence failure' "$WORKDIR/dbback.err" || { cat "$WORKDIR/dbback.err" >&2; fail "database rollback reached another failure"; }
+grep -q 'CONTROL_DB_RESTORED=YES' "$WORKDIR/dbback.out" || fail "database restore marker"
+grep -q 'UPGRADE_ROLLBACK=PASS' "$WORKDIR/dbback.out" || fail "database rollback marker"
+[[ "$(db_schema "$DBBACK")" == "(2, 1)" ]] || fail "the failed update left the new schema"
+# The same Server can then be updated.
+env FRP_RELEASE_CHANNEL="$TREE_CHANNEL" FRP_SERVER_TEST_ROOT="$DBBACK" \
+  "$UPDATE" --source "$ROOT" >"$WORKDIR/dbnext.out" 2>"$WORKDIR/dbnext.err" || { cat "$WORKDIR/dbnext.err" >&2; fail "update after a rollback"; }
+[[ "$(db_schema "$DBBACK")" == "("*", 1)" && "$(db_schema "$DBBACK")" != "(2, 1)" ]] || fail "the next update did not migrate"
+grep -q 'enable drlink-audit-ingest.timer' "$DBBACK/var/lib/drlink/install-actions.log" || fail "the update did not enable the audit timer"
+pass "PROJECT_UPDATE_ROLLBACK_CONTROL_DATABASE"
+
 # Stale MCP bridge process and generated frontend must converge on project update.
 seed_stale_oauth_runtime() {
   local tree="$1" bridge conf

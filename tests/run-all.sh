@@ -291,6 +291,7 @@ python3 tests/test-v24-restore-atomic-cutover.py
 python3 tests/test-v24-unified-disaster-recovery.py
 python3 tests/test-v30-upgrade-observations.py
 python3 tests/test-v30-host-qualification.py
+python3 tests/test-v30-upgrade-database-rollback.py
 python3 tests/test-v30-database-integrity-cost.py
 python3 tests/test-v30-apply-transaction.py
 python3 tests/test-v30-management-foundation.py

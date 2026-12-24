@@ -70,6 +70,8 @@ jobs:
             upgrade) bash tests/run-v240-to-v300-upgrade-e2e.sh || rc=$? ;;
           esac
           [[ "$rc" != 3 ]] || exit 0
+          sudo ss -ltnp
+          systemctl list-units --no-pager --plain 'drlink-*' 'nginx*' 'apache*' || true
           for log in /tmp/v30-native-install/*.{log,txt,json}; do
             echo "::group::$(basename "$log")"
             tail -n 60 "$log" | sed -E 's/(zt1\.|[Tt]oken[^A-Za-z0-9]{1,4})[A-Za-z0-9._-]+/\1REDACTED/g'

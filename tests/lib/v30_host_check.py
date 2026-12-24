@@ -190,6 +190,9 @@ def check_running():
             problems.append("%s is %s" % (unit, state.get("ActiveState")))
         if state.get("MainPID", "0") != "0":
             pids[unit] = int(state["MainPID"])
+    timer = "drlink-audit-ingest.timer"
+    if os.path.exists("/etc/systemd/system/" + timer) and run("systemctl", "is-active", timer).stdout.strip() != "active":
+        problems.append("%s is not running" % timer)
     if "drlink-server.service" not in pids:
         problems.append("drlink-server.service is not running")
     return {"pids": pids}, problems
