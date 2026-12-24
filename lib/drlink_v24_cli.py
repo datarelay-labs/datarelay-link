@@ -197,6 +197,8 @@ def _access_rule_activation_result(plane: ControlPlane, resource: str, name: str
 
 def credential_word(principal) -> str:
     status = str(principal["credential_status"] or "")
+    if not principal["enabled"] and status.lower() != "revoked":
+        return "DISABLED"
     return "VERIFIED" if status.lower() in ("verified", "active", "configured", "ok") else status or "UNBOUND"
 
 

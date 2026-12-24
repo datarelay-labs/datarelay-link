@@ -6,6 +6,24 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 
 ## [Unreleased]
 
+### Changed for operators upgrading to this version
+
+- AI commands on a Managed Host need an execution approval typed on that host
+  (`drlink system execution configure`). A host without one keeps its connection and its Remote
+  Services, and its AI commands are refused with the missing step. `system execution exception`
+  on the Server can allow one host, account, permission and period; nothing is allowed silently.
+- An Agent reports a Remote Service whose target no longer accepts connections as DEGRADED, and
+  records its platform, so the advice for AI approval fits the host. AI operations do not run on macOS.
+- A path rule of AI Access is one exact path or a directory followed by `/**`. Other wildcards are refused.
+- The one-line Zero-Touch command checks the key of the Server and the digest of the script before
+  anything runs. Commands issued before the update lack these checks; issue new ones.
+- The product update compares Agents, Remote Services, web names, access rules and AI commands with
+  their state before the update, and returns to the earlier version when they do not come back.
+- `system backup [FILE] encrypted` protects a backup with a passphrase.
+- `--json` on commands that read, `--yes` on commands that ask, and fixed exit codes.
+- Connections refused without a decision under overload are recorded, one line per port, source and
+  reason every 10 seconds.
+
 ### Planned — UEI P0 (owner 2026-12-16)
 
 Unified Execution Identity supersedes the historical Server-self-only account-selection target for future qualified Managed Hosts. UEI-1 design/doc reconciliation is in progress; no runtime changes or new supported capability are claimed. See the roadmap. Existing version and qualification gates are unchanged.

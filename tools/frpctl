@@ -3548,7 +3548,8 @@ if restore_mod is not None:
         withdraw=sys.argv[4]=="1"
         if restore_mod.assert_execution_restore_floor(root,extracted,withdraw=withdraw):
             restore_mod._assert_execution_quiescent(root)
-            print("Execution recovery: local approval will be withdrawn; restored AI identities and Rules disabled; AI credentials revoked. Reapproval and new credentials required.")
+            print("Execution recovery: local approval will be withdrawn; restored AI identities and Rules disabled; AI credentials revoked.")
+            print("Afterwards: 'set ai-identity <IDENTITY> rotate' and 'set ai-access <RULE> enabled' on the Server, 'system execution configure' on each host.")
             print()
         impact = restore_mod.calculate_restore_access_security_impact(root, extracted)
         if impact:

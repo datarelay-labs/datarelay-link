@@ -5452,7 +5452,10 @@ class ControlPlane:
                 (now, principal["id"]),
             )
             self.conn.execute(
+                # A new credential is how an operator takes a revoked identity back into use, also
+                # after a restore that withdrew execution. One disabled by configuration stays disabled.
                 "UPDATE ai_principals SET credential_hash = ?, credential_fingerprint = ?, "
+                "enabled = CASE WHEN credential_status = 'revoked' THEN 1 ELSE enabled END, "
                 "credential_status = 'active', auth_mode = COALESCE(NULLIF(auth_mode, ''), 'static-bearer'), "
                 "row_version = row_version + 1, updated_at = ? WHERE id = ?",
                 (digest, fp, now, principal["id"]),
@@ -6290,12 +6293,18 @@ class ControlPlane:
         self.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (row["id"],))
 
     def _oauth_approval_lifecycle_error(self, name: str) -> ControlPlaneError:
-        """Revoked and unverified identities stay fail-closed. Approval does not revive them."""
+        """Revoked, disabled and unverified identities stay fail-closed. Approval does not revive them."""
+        row = self.get_principal(name)
+        if row is not None and str(row["credential_status"] or "").lower() == "revoked":
+            step = ("Approval leaves a revoked identity revoked. Take it back into use first, then approve again:\n"
+                    "  set ai-identity %s rotate" % name)
+        elif row is not None and not row["enabled"]:
+            step = "The AI Identity is disabled by configuration (enabled: false). Approval does not enable it."
+        else:
+            step = "Verify the AI Identity explicitly before OAuth approval:\n  set ai-identity %s" % name
         return ControlPlaneError(
-            "ERROR:\nAI Identity '%s' is revoked or not VERIFIED.\n\n"
-            "Verify or reactivate the AI Identity explicitly before OAuth approval.\n"
-            "Approval leaves a revoked identity revoked.\n\n"
-            "No changes were applied." % name
+            "ERROR:\nAI Identity '%s' is revoked, disabled or not VERIFIED.\n\n%s\n\n"
+            "No changes were applied." % (name, step)
         )
 
     def approve_oauth_pending(
@@ -6381,7 +6390,7 @@ class ControlPlane:
                 target = self.get_principal(name)
                 first_identity_approval = True
             elif not int(target["enabled"] or 0):
-                raise ControlPlaneError("AI Identity not found or disabled: %s" % principal_name)
+                raise self._oauth_approval_lifecycle_error(target["name"])
             elif str(target["credential_status"] or "").lower() not in ("verified", "active"):
                 # Repeat an explicit operator consent for a first-time identity
                 # whose previous approved code has not verified it yet.
@@ -6404,8 +6413,10 @@ class ControlPlane:
             )
             principal_id = target["id"]
         else:
-            if principal is None or not int(principal["enabled"] or 0):
-                raise ControlPlaneError("AI Identity disabled or missing")
+            if principal is None:
+                raise ControlPlaneError("AI Identity missing")
+            if not int(principal["enabled"] or 0):
+                raise self._oauth_approval_lifecycle_error(principal["name"])
             # pending: in-progress verification ceremony (stage_ai_identity_oauth).
             # verified/active: already trusted. none and other untrusted states are not.
             if str(principal["credential_status"] or "").lower() not in ("pending", "verified", "active"):

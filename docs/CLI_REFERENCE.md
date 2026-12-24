@@ -891,8 +891,11 @@ The existing transaction preserves the original archive and native
 receipt directory, restores network/enrollment configuration, but
 withdraws local execution approval, disables restored AI identities and
 Rules and revokes AI credentials. Automatic rollback likewise does
-not revive execution authority. Reapprove local execution and review
-central AI Access and credentials before enabling execution again.
+not revive execution authority. Afterwards, on the Server, take each AI
+Identity back into use with a new credential (`set ai-identity <IDENTITY>
+rotate`; a client that signs in with OAuth then connects again and is
+approved), review each Rule and enable it (`set ai-access <RULE> enabled`),
+and approve local execution again on every host.
 Database-only restore of UEI authority, recovery with missing/corrupt
 live execution history, and installed candidate qualification are not
 yet supported. No change to the public TTY confirmation requirement.
