@@ -50,7 +50,7 @@ if "install-web.sh" in command:
     open(os.path.join(state, "web-gone" if "uninstall-web" in command else "web"), "w").close(); sys.exit(0)
 if "uninstall-server.sh" in command: open(os.path.join(state, "purged"), "w").close()
 if "--one-line" in command:
-    print("curl -fsSL 'https://x/a' | sudo bash -s -- 'zt1.SECRETVALUE'"); sys.exit(0)
+    print("sudo bash -c 'set -e; curl -fsSL https://x/a | bash -s -- zt1.SECRETVALUE'"); sys.exit(0)
 if command == "bash -s": print(data.decode()); sys.exit(1 if wrong == "agent" else 0)
 if "remote-services" in command: print("qual-ssh"); sys.exit(0)
 if "%{http_code}" in command: print("200", end=""); sys.exit(0)

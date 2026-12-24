@@ -29,7 +29,7 @@ v30_enroll_agent() {
   local server="$1" agent="$2" name="$3" log="$4" command
   local answer
   answer="$(pq_ssh "$server" "sudo /usr/local/lib/drlink/frp-create-client --one-line --client-name '$name'" 2>&1)"
-  command="$(grep -E "sudo bash -s -- '|\| *sudo bash" <<<"$answer" | head -1)"
+  command="$(grep -E "^ *sudo bash -c '|sudo bash -s -- '|\| *sudo bash" <<<"$answer" | head -1)"
   [[ -n "$command" ]] || {
     { echo "no install command was issued"; sed -E "s/zt1\.[A-Za-z0-9._-]+/zt1.REDACTED/g; s#https?://[^ ]+#URL#g" <<<"$answer"; } >"$log"; return 1; }
   pq_ssh "$agent" "bash -s" <<<"$command" 2>&1 | sed -E "s/zt1\.[A-Za-z0-9._-]+/zt1.REDACTED/g" >"$log"
