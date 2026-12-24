@@ -87,9 +87,9 @@ class _Origin(threading.Thread):
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+            threading.Thread(target=self._answer, args=(conn,), daemon=True).start()
 
-    def _handle(self, conn: socket.socket):
+    def _answer(self, conn: socket.socket):
         conn.settimeout(2.0)
         try:
             while True:

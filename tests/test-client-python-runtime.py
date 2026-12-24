@@ -26,7 +26,7 @@ class ClientPythonRuntime(unittest.TestCase):
                        'runpy.run_path(sys.argv[0], run_name="__main__")\' "$@";; esac\n'
                        'echo "platform Python 3.6 cannot load product modules" >&2\nexit 1\n' % sys.executable)
         old.chmod(0o755)
-        self.supported = binaries / 'python3.12'
+        self.supported = binaries / 'python3.13'
         self.supported.symlink_to(sys.executable)
         self.env = os.environ.copy()
         self.env.update(PATH=str(binaries) + ':' + self.env['PATH'],

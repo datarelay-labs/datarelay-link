@@ -128,6 +128,7 @@ live_unit() {
   sed \
     -e "s#/run/drlink#${RUN_PARENT}#g" \
     -e "s#^RuntimeDirectory=drlink/#RuntimeDirectory=${RUN_NAME}/#" \
+    -e "/^RuntimeDirectory=/s# drlink-# ${RUN_NAME}-#g" \
     -e "s#/var/log/drlink#${SERVICE_ROOT}/log/drlink#g" \
     -e "s#/var/lib/drlink#${SERVICE_ROOT}/lib/drlink#g" \
     -e "s#/etc/drlink#${SERVICE_ROOT}/etc/drlink#g" \
