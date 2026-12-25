@@ -1,18 +1,18 @@
 {
-  "build_script": "0966ea057fad99b10d5f9f9f135748729998b1c3c32b9210b42ccc3505580bc6",
+  "build_script": "2e14b6f0bb238c2ce8597a2621bd8fb2574dba70d29db90e031415f0551d4065",
   "cargo_locks": {
     "drlink-egress": "e7c2dccae55bf7ec5d73bf163710f1f222c60eb813cb6278466c5df2ee081b66",
     "drlink-mcp-runtime": "11d2766469f396dd6af54653689735b2977099e59f0a2235e5efdea3d7df1f49"
   },
   "executables": {},
   "libraries": {
-    "libdrlink_egress.dylib": "6510bd2dea27d44118232495c12a09b7bdf02b9e93791a697e8b9ccf6ca79f53",
-    "libdrlink_mcp_runtime.dylib": "a19874ff49640e481731eab2aff6ff10f77c9a70080e022d7159f400fe04d06a"
+    "libdrlink_egress.dylib": "7b2f59cbaab3e4be67d55a72eb631f4007a3d836953b083b785f520e23d81786",
+    "libdrlink_mcp_runtime.dylib": "940ab5aa5a8c07fcae603d34569836f2ec54a84552b722bdda78eea1691276bb"
   },
   "linker": "cc",
   "linker_version": "Apple clang version 17.0.0 (clang-1700.0.13.5)",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "c64b1be414595faf5e2e7cb7388f67c17526d2f8",
+  "source_head": "53ef256dfe2927771f3cfed0c3f4d6586162a7ab",
   "target": "aarch64-apple-darwin"
 }
