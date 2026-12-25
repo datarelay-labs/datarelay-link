@@ -85,6 +85,11 @@ def summarize(calls, seconds=None):
     return row
 
 
+def host_cpu():
+    with open("/proc/stat", encoding="ascii") as stat:
+        return [int(value) for value in stat.readline().split()[1:9]]
+
+
 def split_phases(calls, first_sent, initial_seconds):
     """By the moment a call was SENT, never by how long it took."""
     edge = first_sent + initial_seconds
@@ -119,6 +124,7 @@ class Fixture:
         self.hosts = self.names[:30]
         self.processes = {}
         self.samples = []
+        self.writes = []
         self._ids = iter(range(10, 10 ** 9))
         self._id_lock = threading.Lock()
         self._start(stack)
@@ -365,6 +371,35 @@ class Fixture:
         thread.start()
         stack.callback(lambda: (stop.set(), thread.join(timeout=30)))
 
+    def watch_host(self, stack):
+        """The disk and processor of the host, apart from the product.
+
+        A small write of its own, ten times a second, on the file system of the database. When it takes long, the
+        storage of the host stood still for everybody. It explains a result and never changes one.
+        """
+        stop = threading.Event()
+
+        def loop():
+            with (self.root / "host-probe").open("wb", buffering=0) as probe:
+                while not stop.wait(.1):
+                    began = time.monotonic()
+                    probe.write(b"x" * 4096)
+                    os.fdatasync(probe.fileno())
+                    self.writes.append((began, (time.monotonic() - began) * 1000))
+        thread = threading.Thread(target=loop, daemon=True)
+        thread.start()
+        stack.callback(lambda: (stop.set(), thread.join(timeout=30)))
+
+    def host_since(self, began, before):
+        times = [ms for at, ms in self.writes if at >= began]
+        spent = [b - a for a, b in zip(before, host_cpu())]
+        total = max(1, sum(spent))
+        return {"write_p50_ms": percentile(times, .5) if times else None,
+                "write_max_ms": round(max(times), 1) if times else None,
+                "writes_over_500_ms": sum(ms > 500 for ms in times),
+                "cpu_percent": round(100 * (total - spent[3] - spent[4]) / total, 1),
+                "waiting_for_disk_percent": round(100 * spent[4] / total, 1)}
+
     def queue_times(self):
         with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % self.database, uri=True)) as db:
             rows = db.execute("SELECT queue_ms, run_ms, total_ms, status FROM ai_jobs").fetchall()
@@ -386,15 +421,17 @@ def phase(report, fixture, name, calls, began, extra=None):
                               for k in after if k != "at"}
         row["pss_mib"] = {k: round(after[k]["pss_kib"] / 1024, 1) for k in after if k != "at"}
     row.update(extra or {})
+    row["host"] = fixture.host_since(began, report["_cpu"].get(name) or host_cpu())
     report["phases"][name] = row
     print("%-15s %s" % (name, json.dumps({k: row.get(k) for k in (
-        "calls", "failed", "errors", "p50_ms", "p95_ms", "p99_ms", "max_ms", "calls_per_second")
+        "calls", "failed", "errors", "p50_ms", "p95_ms", "p99_ms", "max_ms", "calls_per_second", "host")
         if row.get(k) not in (None, {})})), flush=True)
     return row
 
 
 def mark(report, fixture, name):
     report.setdefault("_marks", {})[name] = fixture.measure()
+    report.setdefault("_cpu", {})[name] = host_cpu()
     return time.monotonic()
 
 
@@ -434,6 +471,7 @@ def measure(args, report):
         fixture = Fixture(stack, args.address, args.agents, report)
         fixture.start_egress_load(stack)
         fixture.sampler(stack, 10 if args.soak else 5)
+        fixture.watch_host(stack)
         denied = []
 
         # Services just started: the mixed load begins.
@@ -513,6 +551,7 @@ def measure(args, report):
                       for word in ("Traceback", "internal error", "dispatched job error"))
             for name in ("mcp", "management", "egress-http", "egress-tcp")}
     report.pop("_marks", None)
+    report.pop("_cpu", None)
     report["host"]["load_after"] = os.getloadavg()
     result = verdicts(report["phases"])
     result["denials"] = ("PASS" if report["denied_during_load"]["calls"]
@@ -522,7 +561,9 @@ def measure(args, report):
         result["overload"] = "FAIL" if report["phases"]["overload"]["failed_otherwise"] else "PASS"
     one = report["one_address"]
     result["address_limit"] = "PASS" if one["refused"] and not one["refused_before_the_limit"] else "FAIL"
-    result["resources"] = "FAIL" if report["growing"] else "PASS"
+    if args.soak:
+        # Only an even load shows a leak. The phases of a run differ (overload, large files); there it is a figure.
+        result["resources"] = "FAIL" if report["growing"] else "PASS"
     result["services"] = ("PASS" if all(v == "running until stopped"
                                         for v in report["processes_at_the_end"].values()) else "FAIL")
     result["logs"] = "FAIL" if any(report["errors_in_logs"].values()) else "PASS"
@@ -548,6 +589,7 @@ def main():
         measure(args, report)
     finally:
         report.pop("_marks", None)
+        report.pop("_cpu", None)
         args.output.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     print("verdicts        " + json.dumps(report["verdicts"]), flush=True)
     print("MCP_ACCEPTANCE=%s head=%s agents=%d" % (report["result"], report["head"][:12], report["agents"]))

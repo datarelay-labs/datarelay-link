@@ -30,6 +30,11 @@ counts for this contract only when it was made after the decision.
   carries an Egress connection that must be denied.
 - **At least three runs** with 100 Agents, on a host without other load, from one committed source. Each result
   records the source, the host, its load before and after, and the queue, processor, memory and descriptor figures.
+- **The host is measured beside the product.** Ten times a second the run writes a small file of its own on the disk of
+  the database. A write that takes more than 500 ms shows that the storage of the host stood still, not the product.
+  These figures explain a result; they never change a verdict, and a failed run stays failed. No other test, upgrade or
+  backup may run on hosts that share the storage: on 2026-12-25 upgrades of a test Server beside three runs stopped the
+  disk for up to 2.3 seconds at a time and made each of the three fail.
 
 ## How to run it
 
@@ -41,8 +46,8 @@ python3 tests/run-mcp-acceptance.py --address ... --output soak.json --soak 3600
 
 Phases of a run: initial, normal, sustained (30 callers without a pause), 30 calls to one host, overload (200
 callers), recovery, one command at a time, commands that run for two seconds, files of 1 MiB. The soak replaces the
-phases by one hour of the mixed load with a wave every five seconds, and fails when a service ends, writes an internal
-error, or keeps growing in memory or descriptors.
+phases by one hour of the mixed load with a wave every five seconds. A run fails when a service ends or writes an
+internal error; the soak, whose load is even, also fails when a service keeps growing in memory or descriptors.
 
 The run uses the packaged MCP server, the control and management services and both Egress gateways of the source tree
 on a Control DB of its own. It does not use or change what is installed on the host. The limits also apply to scenario

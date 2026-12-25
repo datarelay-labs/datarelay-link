@@ -64,5 +64,7 @@ Three runs of each (median of six later waves):
 | three | 880 ms |
 | six | 898 ms |
 
-More threads make it slower and more processes gain little: then the one writer of the database is the limit. The
-objective needs fewer and shorter write transactions in the way of a job, which is a change of its structure.
+More threads make it slower and more processes gain little. The first reading was that the one writer of the database is
+the limit then. Timing every write transaction does not support that: a call has three in the control service, each
+about 1 ms long after a wait of about 2 ms, while the same service spends about 20 ms of processor time on the call. The
+processor time of the Python services is the limit, as stated under "What is left", and the objective needs less of it.
