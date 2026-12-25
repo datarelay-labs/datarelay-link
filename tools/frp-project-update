@@ -194,4 +194,4 @@ FRP_EXPECTED_SOURCE_REF="$FRP_RESOLVED_SOURCE_REF" \
 FRP_EXPECTED_RELEASE_CHANNEL="$FRP_RESOLVED_RELEASE_CHANNEL" \
 FRP_BUNDLE_SHA256="$expected" \
 FRP_RELEASE_CHANNEL="$FRP_RESOLVED_RELEASE_CHANNEL" \
-  exec bash "$bundle" "${args[@]}"
+  bash "$bundle" "${args[@]}"  # not exec: the download is removed afterwards

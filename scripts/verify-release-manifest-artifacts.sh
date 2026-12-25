@@ -59,6 +59,8 @@ for name, meta in artifacts.items():
     if not file_path.is_file():
         errors.append('%s: artifact file missing: %s' % (name, path))
         continue
+    if meta.get('size') is not None and meta['size'] != file_path.stat().st_size:
+        errors.append('%s: release-manifest size != file (%s vs %s)' % (name, meta['size'], file_path.stat().st_size))
     actual = hashlib.sha256(file_path.read_bytes()).hexdigest()
     if actual != want:
         errors.append(

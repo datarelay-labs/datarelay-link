@@ -909,19 +909,9 @@ if [[ "${FRP_UPDATE_HOOK_SKIP_SYSTEMD:-}" != "1" || \
     fi
     chmod 600 "$_frp_update_host_role_lock" 2>/dev/null || true
   else
-    _frp_update_host_role_lock_dir="${_frp_update_host_role_lock}.dir"
-    if [[ -d "$_frp_update_host_role_lock_dir" ]]; then
-      _frp_update_lock_pid="$(cat "$_frp_update_host_role_lock_dir/pid" 2>/dev/null || true)"
-      echo "ERROR: shared host-role directory lock exists (owner PID ${_frp_update_lock_pid:-unknown}); inspect and clear it only after confirming no lifecycle operation is active." >&2
-      exit 1
-    fi
-    if ! mkdir -m 700 "$_frp_update_host_role_lock_dir" 2>/dev/null; then
-      echo "ERROR: another Server or Agent installation/update/restore is already running." >&2
-      exit 1
-    fi
-    printf '%s\n' "$$" >"$_frp_update_host_role_lock_dir/pid"
-    chmod 600 "$_frp_update_host_role_lock_dir/pid" 2>/dev/null || true
-    FRP_UPDATE_HOST_ROLE_LOCK_DIR="$_frp_update_host_role_lock_dir"
+    # Takes over the lock of an owner that was killed.
+    frp_acquire_host_role_directory_lock "$_frp_update_host_role_lock" || exit 1
+    FRP_UPDATE_HOST_ROLE_LOCK_DIR="${_frp_update_host_role_lock}.dir"
   fi
 fi
 precheck || exit 1

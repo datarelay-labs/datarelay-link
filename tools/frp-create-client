@@ -531,7 +531,7 @@ def entry_identity(authority, ca_file):
             return unverified, key_pin(seen)
     except (OSError, ValueError) as exc:
         fail('Bootstrap HTTPS endpoint is not reachable (%s); no enrollment was issued. Run sudo drlink system diagnostics '
-             'and, if the Server configuration needs to be reconciled, sudo drlink system synchronize.' % exc)
+             'and sudo drlink system certificate status.' % exc)
     fail('https://%s answers with a certificate that is neither publicly trusted for this name nor from this Server; '
          'no enrollment was issued. Check the address and what answers there.' % authority)
 
@@ -569,7 +569,7 @@ def validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp):
             finally:
                 exc.close()
         except (OSError, ValueError):
-            fail('Bootstrap HTTPS endpoint is not reachable; no enrollment was issued. Run sudo drlink system diagnostics and, if the Server configuration needs to be reconciled, sudo drlink system synchronize.')
+            fail('Bootstrap HTTPS endpoint is not reachable; no enrollment was issued. Run sudo drlink system diagnostics and sudo drlink system certificate status.')
     preflight_installer_url(
         installer, label='Agent installer URL', strict_https=not bool(_test_root()),
         ca_file=ca_file if zt.same_https_origin(installer, allocator) and not _test_root() else None)
@@ -844,17 +844,6 @@ def load_services_file(path):
     return data
 
 
-def first_ssh_preflight(services):
-    for item in services:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get('preset') or '').strip().lower() != 'ssh':
-            continue
-        port = coerce_port(item.get('local_port')) or 22
-        return port
-    return 22
-
-
 def is_interactive_stdin():
     if 'FRP_CREATE_CLIENT_TEST_INPUT' in os.environ:
         return True
@@ -971,7 +960,7 @@ def _enrollment_track_hints(tracking_id=''):
     return lines
 
 
-def print_client_configuration(name, note, services=None, ssh_port=None):
+def print_client_configuration(name, note, services=None):
     print()
     print('Managed Host configuration')
     print('==========================')
@@ -983,13 +972,6 @@ def print_client_configuration(name, note, services=None, ssh_port=None):
     print('--------')
     print()
     rows = list(services or [])
-    if not rows and ssh_port:
-        rows = [{
-            'preset': 'ssh',
-            'name': 'SSH',
-            'local_ip': '127.0.0.1',
-            'local_port': ssh_port or 22,
-        }]
     if not rows:
         print('(none — management registration only)')
         print()
@@ -1087,7 +1069,7 @@ def print_entry_command(authority, locator, platform, ttl, ticket_id, script, pi
         command = zt.render_entry_command(authority, locator, platform, proxy=proxy, pin=pin,
                                           digest=zt.entry_script_digest(script, platform))
     except ValueError as exc:
-        fail('%s. Enrollment %s was issued without a command; revoke it with sudo drlink revoke enrollment %s.'
+        fail('%s. Enrollment %s was issued without a command; withdraw it with sudo drlink unset enrollment %s.'
              % (exc, ticket_id, ticket_id))
     print()
     print('Zero-touch Agent command')
@@ -1261,8 +1243,7 @@ def main(argv=None):
     except alloc_mod.ServiceValidationError as exc:
         fail(str(exc))
 
-    ssh_pre_port = first_ssh_preflight(services)
-    print_client_configuration(client_name, note, services=services, ssh_port=ssh_pre_port)
+    print_client_configuration(client_name, note, services=services)
     if not confirm_client_setup():
         return 0
 

@@ -1,28 +1,8 @@
 name: Package distribution R2 test namespace
 
+# Run by hand on the candidate that is to be tested; it uploads to the test namespace.
 on:
-  push:
-    branches: [feat/structural-hardening-product-wide-20261204]
-    paths:
-      - '.github/workflows/package-r2-test.yml'
-      - 'SHA256SUMS'
-      - 'release-manifest.json'
-      - 'lib/drlink_package_distribution.py'
-      - 'lib/frp_zero_touch.py'
-      - 'tools/package-manifest.py'
-      - 'tools/r2_test_upload.py'
-      - 'tools/check_r2_secret_hygiene.py'
-      - 'tools/r2_test_consumer_smoke.py'
-      - 'tests/test-package-distribution.py'
-      - 'tests/test-server-online-bootstrap.py'
-      - 'scripts/bootstrap-server-online.sh'
-      - 'scripts/build-release-artifacts.sh'
-      - 'dist/**'
-      - 'install-server.sh'
-      - 'install-client.sh'
-      - 'windows/install-client.ps1'
-      - 'uninstall-*.sh'
-      - 'third_party/frp/v0.71.0/**'
+  workflow_dispatch:
 
 permissions:
   contents: read

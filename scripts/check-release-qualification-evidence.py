@@ -15,7 +15,6 @@ from urllib.parse import urlsplit
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-SSH_EXCEPTION_RE = re.compile(r"^(UBUNTU|ROCKY|AWS_LINUX|WINDOWS|MACOS|UBUNTU24)_SSH$")
 BAD_GATE_VALUES = {"FAIL", "BLOCKED", "NOT_RUN"}
 
 
@@ -213,7 +212,7 @@ def validate_summary(summary: object, pass_name: str, head: str, public_mcp_endp
             errors.append(f"{pass_name} gate {key} must be {want}, got {got or '<missing>'}")
     for key, value in gates.items():
         value_s = str(value)
-        if value_s in BAD_GATE_VALUES and not SSH_EXCEPTION_RE.fullmatch(str(key)):
+        if value_s in BAD_GATE_VALUES:
             errors.append(f"{pass_name} contains terminal blocking gate {key}={value_s}")
     evidence_paths = summary.get("evidence_paths")
     if not isinstance(evidence_paths, dict):

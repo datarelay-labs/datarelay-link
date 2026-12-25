@@ -399,11 +399,32 @@ def atomic_file(source: Path, target: Path, rel: str) -> None:
             temporary.unlink()
 
 
+def _to_disk(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _finish_earlier_replacement(target: Path) -> None:
+    """A restore that was killed between two renames left the directory under another name."""
+    for old in sorted(target.parent.glob(f".{target.name}.restore-old-*")):
+        if target.exists():
+            shutil.rmtree(old)
+        else:
+            os.replace(old, target)
+    for staged in target.parent.glob(f".{target.name}.restore-*"):
+        if ".restore-old-" not in staged.name:
+            shutil.rmtree(staged)
+
+
 def replace_tree(source: Path | None, target: Path, rel: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(target.parent, 0o700)
     if target.is_symlink():
         raise RestoreError(f"refusing to restore through symlink: /{rel}")
+    _finish_earlier_replacement(target)
     staged = Path(tempfile.mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
     old = target.with_name(f".{target.name}.restore-old-{os.getpid()}")
     try:
@@ -419,12 +440,16 @@ def replace_tree(source: Path | None, target: Path, rel: str) -> None:
                 os.chmod(file_path, fixed_mode(child))
                 if os.geteuid() == 0:
                     os.chown(file_path, 0, 0)
+                _to_disk(file_path)
+            for directory in [p for p in staged.rglob("*") if p.is_dir()] + [staged]:
+                _to_disk(directory)
         if old.exists():
             shutil.rmtree(old)
         if target.exists():
             os.replace(target, old)
         if source is not None and source.is_dir():
             os.replace(staged, target)
+        _to_disk(target.parent)
         if old.exists():
             shutil.rmtree(old)
     finally:
@@ -1285,6 +1310,22 @@ class _Interruption:
         self._previous = {}
 
 
+def _refuse_over_unfinished_work(root: Path) -> None:
+    """The record of an interrupted installation or update is what completes it. A restore must not take its place."""
+    for name in ("server-update-pending.json", "update-pending.json"):
+        marker = root / "var/lib/drlink" / name
+        if not os.path.lexists(marker):
+            continue
+        try:
+            operation = str(json.loads(marker.read_text(encoding="utf-8")).get("operation") or "unknown")
+        except (OSError, ValueError, AttributeError) as exc:
+            raise RestoreError(f"RECOVERY_REQUIRED: the record of an unfinished operation cannot be read: {marker}") from exc
+        if operation != "restore":
+            raise RestoreError(
+                f"RECOVERY_REQUIRED: an earlier operation ({operation}) was interrupted and has to be completed first. "
+                "Run the same installation or update again, then restore. No changes were applied.")
+
+
 def _clear_txn(root: Path) -> None:
     marker = root / "var/lib/drlink/server-update-pending.json"
     if marker.is_file():
@@ -1300,7 +1341,7 @@ def _clear_txn(root: Path) -> None:
             op = str(data.get("operation") or "").strip()
         except Exception:
             return
-        if op in ("restore", "install", "project-update", "frp-update"):
+        if op == "restore":
             legacy.unlink()
 
 
@@ -1913,7 +1954,9 @@ def main() -> int:
             assert_same_version_restore(root, manifest)
             needs_withdrawal=assert_execution_restore_floor(root,candidate,withdraw=True)
             if needs_withdrawal:
-                print("UEI recovery: local execution withdrawn; AI identities and Rules disabled, AI credentials revoked.")
+                print("This backup is restored only with: system restore <FILE> withdraw-execution")
+                print("  That withdraws the local execution approval, disables the AI identities and Rules of the "
+                      "backup and revokes their credentials. This check changed nothing.")
             validate_restore_external_frontend(root, candidate)
             # Read-only validate: report security impact but never mutate / confirm.
             try:
@@ -1973,6 +2016,7 @@ def main() -> int:
         lock_cm.__enter__()
         try:
             needs_withdrawal=assert_execution_restore_floor(root,candidate,withdraw=withdraw_execution)
+            _refuse_over_unfinished_work(root)
             if needs_withdrawal:
                 from drlink_control_db import execution_maintenance_pending
                 if execution_maintenance_pending(root) and not _interrupted_execution_recovery(root):

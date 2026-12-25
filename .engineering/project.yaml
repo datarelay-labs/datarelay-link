@@ -35,5 +35,5 @@ operations:
   health_command: python3 lib/frp_health_check.py
   backup_command: tools/frp-backup
   restore_test_command: bash tests/test-backup-restore.sh
-  upgrade_command: ''
-  rollback_command: ''
+  upgrade_command: bash tests/test-server-project-update.sh
+  rollback_command: python3 tests/test-software-rollback.py

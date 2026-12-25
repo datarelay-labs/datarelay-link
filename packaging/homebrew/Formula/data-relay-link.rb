@@ -8,7 +8,7 @@ class DataRelayLink < Formula
   desc "Data Relay Link client for Apple Silicon macOS"
   homepage "https://github.com/datarelay-labs/datarelay-link"
   version "2.4.0"
-  license "MIT"
+  license :cannot_represent # Data Relay Source Available License 1.0, see LICENSE
 
   depends_on arch: :arm64
   depends_on :macos

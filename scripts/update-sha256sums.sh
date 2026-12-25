@@ -46,6 +46,7 @@ for _name, meta in artifacts.items():
     if path not in sums:
         raise SystemExit('ERROR: artifact path missing from SHA256SUMS: %s' % path)
     meta['sha256'] = sums[path]
+    meta['size'] = Path(path).stat().st_size
     synced += 1
 manifest_path.write_text(
     json.dumps(manifest, indent=2, sort_keys=False) + '\n', encoding='utf-8'

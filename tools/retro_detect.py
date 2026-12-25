@@ -273,6 +273,9 @@ def main(argv=None) -> int:
             print("retro-detect: manifest %s (%d entries)" % ("FAIL" if problems else "OK", len(defects)), file=sys.stderr)
             return 1 if problems else 0
         if a.id:
+            unknown = sorted(set(a.id) - {d["id"] for d in defects})
+            if unknown:
+                raise ValueError("not in the manifest: %s" % ", ".join(unknown))
             defects = [d for d in defects if d["id"] in a.id]
         results = []
         for d in defects:

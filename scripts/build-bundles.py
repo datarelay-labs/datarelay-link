@@ -291,9 +291,9 @@ if len(parts) >= 3 and parts[0] == owner and parts[1] in allowed:
 import os, re
 from urllib.parse import unquote, urlsplit
 pat = re.compile(
-    r"https://raw\\.githubusercontent\\.com/datarelay-labs/"
+    r"https://raw\.githubusercontent\.com/datarelay-labs/"
     r"(?:datarelay-link|data-relay-link)/"
-    r"([^/\\s\"']+)/dist/bootstrap-server\\.sh"
+    r"([^/\s\"']+)/dist/bootstrap-server\.sh"
 )
 pgid = os.getpgid(0)
 for name in os.listdir("/proc"):
@@ -305,7 +305,7 @@ for name in os.listdir("/proc"):
         raw = open(f"/proc/{name}/cmdline", "rb").read()
     except (OSError, ProcessLookupError, PermissionError):
         continue
-    text = raw.replace(b"\\0", b" ").decode("utf-8", "replace")
+    text = raw.replace(b"\0", b" ").decode("utf-8", "replace")
     m = pat.search(text)
     if not m:
         continue
@@ -362,7 +362,7 @@ for rel in client_files:
         client_lines.append(f'chmod +x "$TMP/{rel}"')
 client_lines.append('echo "Preparing installation..."')
 client_lines.append('echo "Installing Data Relay Link Agent Host..."')
-client_lines.append('exec "$TMP/install-client.sh" "$@"')
+client_lines.append('"$TMP/install-client.sh" "$@"')  # not exec: the trap removes $TMP
 put('bootstrap-client.sh', '\n'.join(client_lines)+'\n')
 (dist/'bootstrap-client.sh').chmod(0o755)
 

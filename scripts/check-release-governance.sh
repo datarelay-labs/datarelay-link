@@ -61,29 +61,26 @@ MANIFEST_REF="$(python3 -c 'import json;print(json.load(open("release-manifest.j
 MANIFEST_HEAD="$(python3 -c 'import json;print(json.load(open("release-manifest.json"))["source_head"])')"
 MCP="$(python3 -c 'import json;print(json.load(open("release-manifest.json"))["features"]["mcp_included"])')"
 
-# --- Stable-without-tag guard ----------------------------------------------
+# --- The committed channel ---------------------------------------------------
+# A stable release is a projection of the qualified commit (scripts/project-stable-release.py).
+# A commit cannot name itself as its own source, so no commit carries the stable channel.
+if [[ "$MANIFEST_CHANNEL" == "stable" || "$RELEASE_CHANNEL" == "stable" ]]; then
+  fail "STABLE_CHANNEL_COMMITTED: VERSION and release-manifest.json keep the candidate's channel; scripts/project-stable-release.py makes the stable release"
+else
+  pass "STABLE_CHANNEL_NOT_COMMITTED"
+fi
 TAG_EXISTS=0
 if git rev-parse --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
   TAG_EXISTS=1
-fi
-if [[ "$MANIFEST_CHANNEL" == "stable" && "$TAG_EXISTS" -eq 0 ]]; then
-  fail "STABLE_WITHOUT_TAG: manifest claims stable but ${TAG} does not exist"
-else
-  pass "STABLE_WITHOUT_TAG_GUARD"
-fi
-if [[ "$RELEASE_CHANNEL" == "stable" && "$TAG_EXISTS" -eq 0 ]]; then
-  fail "VERSION_STABLE_WITHOUT_TAG"
-else
-  pass "VERSION_STABLE_WITHOUT_TAG_GUARD"
 fi
 
 # --- Tag match when present ------------------------------------------------
 if [[ "$TAG_EXISTS" -eq 1 ]]; then
   TAG_HEAD="$(git rev-list -n 1 "refs/tags/${TAG}")"
-  if [[ "$TAG" == "v${PROJECT_VERSION}" ]]; then
+  if [[ "$(git show "refs/tags/${TAG}^{commit}:VERSION" 2>/dev/null | sed -n 's/^PROJECT_VERSION=//p')" == "$PROJECT_VERSION" ]]; then
     pass "TAG_MATCHES_PRODUCT_VERSION"
   else
-    fail "TAG_MATCHES_PRODUCT_VERSION"
+    fail "TAG_MATCHES_PRODUCT_VERSION: ${TAG} is on a commit of another product version"
   fi
   # The tag is the qualified provenance commit. source_head remains its
   # content parent. A post-PASS2 metadata commit must not become the tag.
@@ -101,14 +98,10 @@ fi
 # --- Installer source ref immutability -------------------------------------
 case "$MANIFEST_REF" in
   main|master|latest)
-    if [[ "$MANIFEST_CHANNEL" == "stable" ]]; then
-      fail "INSTALLER_SOURCE_REF_IMMUTABLE: stable uses mutable $MANIFEST_REF"
+    if [[ "$MANIFEST_CHANNEL" == "development" && "$TAG_EXISTS" -eq 0 ]]; then
+      fail "INSTALLER_SOURCE_REF_IMMUTABLE: pretags development must pin exact SHA, got $MANIFEST_REF"
     else
-      if [[ "$MANIFEST_CHANNEL" == "development" && "$TAG_EXISTS" -eq 0 ]]; then
-        fail "INSTALLER_SOURCE_REF_IMMUTABLE: pretags development must pin exact SHA, got $MANIFEST_REF"
-      else
-        pass "INSTALLER_SOURCE_REF_IMMUTABLE (explicit tip)"
-      fi
+      pass "INSTALLER_SOURCE_REF_IMMUTABLE (explicit tip)"
     fi
     ;;
   *)
@@ -173,14 +166,23 @@ else
   pass "CONTROL_PLANE_SCHEMA_COMPATIBLE (n/a)"
 fi
 
-# --- Historical tag immutability (presence) --------------------------------
-for hist in v2.1.0 v2.1.1 v2.1.2 v2.1.3 v2.2.0 v2.2.1 v2.3.0; do
-  if git rev-parse --verify "refs/tags/${hist}" >/dev/null 2>&1; then
-    pass "HISTORICAL_TAG_PRESENT_${hist}"
+# --- Historical tag immutability --------------------------------------------
+while read -r hist commit; do
+  found="$(git rev-list -n 1 "refs/tags/${hist}" 2>/dev/null || true)"
+  if [[ "$found" == "$commit" ]]; then
+    pass "HISTORICAL_TAG_UNCHANGED_${hist}"
   else
-    fail "HISTORICAL_TAG_PRESENT_${hist}"
+    fail "HISTORICAL_TAG_UNCHANGED_${hist}: ${found:-absent}, released as ${commit}"
   fi
-done
+done <<'TAGS'
+v2.1.0 d509f69c41ebc0089393f2a3b1c5c9995a8623a3
+v2.1.1 729fe31b69adae5e65bf9aaf45efe82d8deab867
+v2.1.2 6f25e190ba48444d05bfe77fdd4f2c9105a235e2
+v2.1.3 97cb84ebb0b09d771c623778b1a551edd6fc9204
+v2.2.0 04a2474c6f3b83f444341752bfd6c4a500480556
+v2.2.1 19d4b6fb8a9bee2d477ace6f5c3ed70310e7ea8f
+v2.3.0 025ba51af6c4c4628e61d870ccdca4f55a8414e0
+TAGS
 if git rev-parse --verify refs/tags/v2.3.1 >/dev/null 2>&1; then
   pass "HISTORICAL_V231_TAG_OPTIONAL_PRESENT"
 else

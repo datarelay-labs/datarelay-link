@@ -123,7 +123,8 @@ def changed_files(base: str) -> tuple[list[str], bool]:
     if not base:
         return [], True
     payload = subprocess.check_output(
-        ["git", "diff", "--name-only", "--diff-filter=ACMRTUXB", f"{base}...HEAD"],
+        # Without rename detection a move is the old path deleted and the new one added.
+        ["git", "diff", "--name-only", "--no-renames", f"{base}...HEAD"],
         text=True,
     )
     return [line.strip() for line in payload.splitlines() if line.strip()], False
