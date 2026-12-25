@@ -1,7 +1,8 @@
 # 30 AI calls at the same time, 100 Agents (2026-12-24)
 
-Target: p95 of 550 ms or less, approved for #302. **Not reached.** This page says what was measured, what was
-changed and what is left. It does not change the target.
+Target at that time: p95 of 550 ms or less, approved for #302. **Not reached.** This page says what was measured, what
+was changed and what is left, and its verdict stays. On 2026-12-25 the owner made 550 ms the long-term objective and set
+the release condition of 2.4 in [MCP_ACCEPTANCE.md](MCP_ACCEPTANCE.md); measurements against it are recorded there.
 
 ## The workload
 
@@ -39,4 +40,29 @@ damage (`FRP_ACCESS_INTEGRITY_RECHECK_SECONDS`, now at every decision) and reuse
 (`FRP_ACCESS_CONNECTION_REUSE`, off). They stay as they are until the owner decides. Reaching the target under this
 workload otherwise needs the claim and admission path in native code.
 
-The official gate on an otherwise idle host: NOT RUN.
+## Added on 2026-12-25
+
+The gate on an otherwise idle host (10 processors, 2.0 GHz, load below 1), three runs: first wave p95 1142 to 1198 ms,
+later waves 742 to 859 ms. **Not reached.** From the entry in the queue to the answer a job took 173 to 242 ms (p95); the
+rest is the wait for the one turn in the control service.
+
+What was tried in an experiment tree and not adopted, in turns with the unchanged code. The host was slower in these
+runs, so only the lines of one table compare. One run of each (two later waves, the slower one):
+
+| Calls at a time | Later waves, p95 |
+|---|---|
+| one in each service, as it is | 898 ms |
+| two in the control service | 927 ms |
+| two in the management service | 1037 ms |
+| three in the control and two in the management service | 1068 ms |
+
+Three runs of each (median of six later waves):
+
+| Processes of each of the two services | Later waves, p95 |
+|---|---|
+| one, as it is | 1012 ms |
+| three | 880 ms |
+| six | 898 ms |
+
+More threads make it slower and more processes gain little: then the one writer of the database is the limit. The
+objective needs fewer and shorter write transactions in the way of a job, which is a change of its structure.

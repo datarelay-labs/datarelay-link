@@ -99,7 +99,8 @@ Egress Worker CPU gates unmet.
 
 Integrated development artifact synchronization and full affected
 functional/security/compatibility checks; measured performance tuning
-(500ms preferred, 550ms ceiling, conditional 600ms not adopted; Egress
+(500ms preferred, 550ms ceiling, conditional 600ms not adopted, replaced on
+2026-12-25 by [MCP_ACCEPTANCE.md](performance/MCP_ACCEPTANCE.md); Egress
 Worker CPU -30% vs FFI); native OS install/update/rollback and actual MCP
 clients; representative 3600s/planned 24h soak and two full same-HEAD User
 E2E passes. Native-host testing only; no production, release, permission

@@ -1,5 +1,8 @@
 # Historical Python MCP Bridge dispatch proposal (AUD-21)
 
+> The 500 ms goal in this design is the goal of its time. Since 2026-12-25 the release condition of 2.4 is
+> [MCP_ACCEPTANCE.md](performance/MCP_ACCEPTANCE.md) and 550 ms is the long-term objective.
+
 > **Retired:** this proposal describes the former Python public listener and its
 > worker configuration. The public MCP endpoint is now the Rust Native MCP
 > server; do not apply the Python listener, `serve(workers=...)`, or service

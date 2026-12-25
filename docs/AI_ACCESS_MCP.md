@@ -61,6 +61,8 @@ MCP does not create a separate public identity model. Managed Host tools accept 
 
 ## 2. Connect and authenticate an AI Identity
 
+The MCP server takes 120 requests a minute from one address and answers more with HTTP 429 (`rate_limited`). When it has too many calls at the same moment it answers `busy` (JSON-RPC -32001) with `retry_after_ms`; nothing was started, and the call can be repeated after that time.
+
 Use `set mcp-server` for MCP Server Settings (Configure endpoint, TLS and Server execution; Diagnostics). Use `set ai-identity [NAME]` to connect or manage an AI Identity and review pending requests. Authorization is separately managed by `set ai-access`.
 
 ```text

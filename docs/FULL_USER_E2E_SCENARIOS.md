@@ -2991,6 +2991,9 @@ The current product documents do not define universal numeric throughput/CPS/lat
 - if no numeric thresholds are defined, report PERFORMANCE_NUMERIC_QUALIFICATION=MEASURED_NOT_QUALIFIED rather than inventing a PASS threshold;
 - functional failures under load are always FAIL regardless of numeric SLO.
 
+One numeric profile is approved: the response times of AI/MCP commands, owner decision of 2026-12-25,
+[performance/MCP_ACCEPTANCE.md](performance/MCP_ACCEPTANCE.md). It applies to P-011 and to the AI/MCP part of P-013.
+
 Required performance evidence:
 
 ~~~text
@@ -3191,6 +3194,18 @@ When the prerequisite holds, measure representative allowed operations:
 - concurrent AI/MCP sessions;
 - authentication/authorization latency;
 - audit generation under load.
+
+Numeric limits (approved profile, [performance/MCP_ACCEPTANCE.md](performance/MCP_ACCEPTANCE.md)):
+
+- one light AI command: p95 1 s;
+- 100 connected Agents and 30 AI commands at the same moment beside HTTP and Fixed TCP Egress: p95 2 s in normal
+  operation, p95 3 s for the calls sent in the first 10 seconds of the load;
+- 550 ms is the long-term objective, not a condition of 2.4.
+
+Report the time that a command itself runs, and file transfers, apart from the MCP overhead; long commands, asynchronous
+jobs and transfers have no common limit. Include every failed or unanswered call in the percentiles. On installed hosts,
+report the network round trip as well. With fewer real hosts than 100, state the number of connected Agents; the limits
+stay the same, and the load of 100 Agents is shown by `tests/run-mcp-acceptance.py` on the same candidate.
 
 Also verify denied operations remain denied under concurrent load.
 

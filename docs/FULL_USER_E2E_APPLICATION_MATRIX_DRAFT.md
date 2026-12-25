@@ -103,7 +103,7 @@ Before signing, fill the missing platform/role/topology/Direct+AI applicability,
 | P-008 | Mixed-service workload — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | P-009 | Multi-host scale — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | P-010 | Internet Access throughput and bidirectional application data — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
-| P-011 | AI/MCP performance — MANDATORY for v2.4.0 | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
+| P-011 | AI/MCP performance — MANDATORY for v2.4.0 | Performance/Soak | REVIEW_REQUIRED (retain current contract; limits in performance/MCP_ACCEPTANCE.md since 2026-12-25) | REVIEW_REQUIRED | PENDING |
 | P-012 | Connection churn and reconnect storm — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | P-013 | Soak / long-duration stability — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | P-014 | Backup/restart/recovery under load — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |

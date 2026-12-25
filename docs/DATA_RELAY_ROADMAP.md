@@ -76,8 +76,10 @@ Python policy. No new porting target without a new explicit scope decision.
 Continue the integrated correctness, development bundle/provenance, measured
 performance and installed acceptance work. A test-discovered defect in an
 admitted path remains a required fix, not a new migration project.
-The 500/550ms MCP latency gates and -30% Egress Worker CPU target remain
-unchanged. No final performance, installed acceptance or release PASS is
+The 500/550ms MCP latency gates and -30% Egress Worker CPU target remained
+unchanged at that time; since 2026-12-25 the MCP gate of 2.4 is the
+[acceptance contract](performance/MCP_ACCEPTANCE.md) and 550 ms is the
+long-term objective. No final performance, installed acceptance or release PASS is
 claimed by source scope closure.
 
 ### Owner sequencing refresh — four large work packages (2026-12-14 KST)
@@ -760,7 +762,24 @@ Use current Rust Native MCP parity evidence, `tests/run-egress-benchmark.py` and
 
 **Latest bounded R3 correction (`be9b8f3`, 2026-11-27):** An exact Apple Silicon run on `88e6f61` found that status 9 could be returned after only one 8 KiB read, before a normal child's remaining buffered output reached EOF. Rust now continues nonblocking reads while data is available and classifies an open inherited pipe only after a zero-timeout poll finds no buffered data. The dual-pipe 210 KiB process regression, pinned native tests on Linux x86_64/ARM64 and Apple Silicon, Apple client-port checks, and pinned FRP verification passed in workflow `46062751724`. Refreshed target package provenance, release artifact closure, and exact-head full local/PR gates are being completed on the resulting candidate.
 
-The latest #302 owner decision keeps MCP mixed-load p95 at 500 ms preferred and 550 ms as the current ceiling, including soak qualification, while preserving the workload and all security/resource bounds. It conditionally permits 600 ms inclusive only after a representative controlled retest rules out avoidable contention/harness effects and evidence-based safe tuning establishes the best reasonably achievable result. The current evidence does not meet that condition, so the mixed-load test remains at 550 ms. On `b4e9fd2`, clean Rust-selected shared-plane waves completed 90/90 jobs, three denied MCP calls, 20/20 egress acknowledgements, one policy denial, 21 audit IDs, zero unauthorized jobs/connections and 38 fixture FDs. Measurements varied: p95 409/494 ms passed the preferred target; other unprofiled runs measured 562/569/592 ms and exceeded the current ceiling. A 3,600-second attempt stopped on p95 592 ms in wave 2; a later attempt stopped on p95 569 ms in its first wave. The standalone Rust MCP scale suite also missed at 531 ms for 30 distributed targets and 645 ms for 30 calls to one target. These failures remain open and no soak PASS is claimed. A fallback interval experiment had no benefit and was reverted. The existing full mixed workload, thresholds, audit/security checks and 3,600-second requirement are unchanged.
+### Owner decision 2026-12-25 — MCP acceptance for Link 2.4 (#302)
+
+The release condition for MCP response times of 2.4 is, from this date:
+
+| Load | Limit |
+| --- | --- |
+| One light AI command | p95 1 s |
+| 100 connected Agents, 30 AI commands at the same moment, HTTP and Fixed TCP Egress beside them, normal operation | p95 2 s |
+| The same load, initial phase (calls sent in the first 10 seconds) | p95 3 s |
+| Long-term objective, not a condition of 2.4 | p95 550 ms |
+
+Definitions, measurement and results are in [MCP_ACCEPTANCE.md](performance/MCP_ACCEPTANCE.md). The decision changes
+response-time limits only. DB protection, TLS, OAuth, AI Access, Remote and Internet Access rules, execution rights and
+audit stay as they are, and no check may be dropped to become faster. Results from before this date keep the verdict of
+the limit that applied to them; none of them becomes a PASS. The paragraphs below are that history: where they name
+500 ms, 550 ms or 600 ms as the limit, they describe the limit of their time.
+
+The #302 owner decision of 2026-11-27 (superseded on 2026-12-25) kept MCP mixed-load p95 at 500 ms preferred and 550 ms as the current ceiling, including soak qualification, while preserving the workload and all security/resource bounds. It conditionally permits 600 ms inclusive only after a representative controlled retest rules out avoidable contention/harness effects and evidence-based safe tuning establishes the best reasonably achievable result. The current evidence does not meet that condition, so the mixed-load test remains at 550 ms. On `b4e9fd2`, clean Rust-selected shared-plane waves completed 90/90 jobs, three denied MCP calls, 20/20 egress acknowledgements, one policy denial, 21 audit IDs, zero unauthorized jobs/connections and 38 fixture FDs. Measurements varied: p95 409/494 ms passed the preferred target; other unprofiled runs measured 562/569/592 ms and exceeded the current ceiling. A 3,600-second attempt stopped on p95 592 ms in wave 2; a later attempt stopped on p95 569 ms in its first wave. The standalone Rust MCP scale suite also missed at 531 ms for 30 distributed targets and 645 ms for 30 calls to one target. These failures remain open and no soak PASS is claimed. A fallback interval experiment had no benefit and was reverted. The existing full mixed workload, thresholds, audit/security checks and 3,600-second requirement are unchanged.
 
 The recorded 2026-11-27 authorized-host lookup returned only `final-e2e-rocky9-pass2` with `connectivity=disconnected` and `ai_executor=not_ready`. Surface Reconciliation and real Direct/AI-assisted Full User E2E remain NOT_RUN. Local regressions do not substitute for those gates. Continue investigating the MCP p95 tail and rerun the same mixed workload/3,600-second soak only after the existing ceiling is met; continue unaffected integration and qualification work meanwhile.
 
@@ -886,7 +905,7 @@ Source-first sequence (owner direction 2026-12-15): implement the remaining admi
 | WP1 — Operational Relay | Complete shared/Direct/Control lifecycle, native Server and Agent service integration, owned ingress and quarantine/recovery, explicit pool configuration and upgrade/restore guard, Windows native CSR/material ACL and child lifecycle (Windows execution deferred by owner). All selected source paths wired, no unreviewed activation. | IN_PROGRESS |
 | WP2 — FQDN product | Server TLS activation/renewal/revocation/rollback, verified port-to-FQDN replacement and cutover, new web default with explicit legacy port mode, coherent CLI/Wizard/Bundle and compatibility. All admitted HSI source closed. | PENDING |
 | WP3 — Integrated qualification | Audit and freeze combined source; regenerate native artifacts/provenance once; functional/security/platform/install/update/rollback/restore tests and native CI, including selected NRA/OMI/MCP changes. Fix concrete failures and requalify affected gates. | PENDING |
-| WP4 — Performance and resilience | Exact candidate p95 <=550 ms (500 preferred), worker CPU -30% versus FFI, memory/overload/reconnect, mixed load, 3600-second and planned 24-hour soak. Measure before tuning. | PENDING |
+| WP4 — Performance and resilience | Exact candidate meets the [MCP acceptance contract](performance/MCP_ACCEPTANCE.md) (owner 2026-12-25; before that p95 <=550 ms, not reached), worker CPU -30% versus FFI, memory/overload/reconnect, mixed load, 3600-second and planned 24-hour soak. Measure before tuning. | PENDING |
 | WP5 — Final user acceptance | Independent OAuth consent/refresh/revoke for four real MCP clients, canonical 116-ID native Full User E2E plus HSI acceptance journeys, two complete same-HEAD PASS runs. Merge/release/production remain separate. | PENDING |
 
 **Large-batch execution consolidation (owner request 2026-12-16):** retain WP identifiers above for historical evidence; execute the remaining work as four large batches, not individual helper milestones.
@@ -1140,7 +1159,8 @@ Claude and ChatGPT audited the same HEAD independently; the merged result is
 IA-01…IA-22 in Issue #45 (comment 7366748139) and on dev-drlink
 `/home/aella/audit/AUDIT-INTEGRATED-20261203-caed4587.md`. This entry records
 priorities only. It does not convert any NOT_RUN item to PASS, lower the MCP
-mixed-load p95 ceiling (500 ms preferred / 550 ms max), exclude any test, or
+mixed-load p95 ceiling (500 ms preferred / 550 ms max at that time; replaced by
+the owner on 2026-12-25, see [MCP_ACCEPTANCE.md](performance/MCP_ACCEPTANCE.md)), exclude any test, or
 authorize merge, deployment or release. The full audit is not complete; the
 UNVERIFIED list in the report remains open.
 

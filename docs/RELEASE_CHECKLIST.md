@@ -18,6 +18,7 @@ The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) requires a single integrated
 
 ## 1. Candidate identity
 
+- [ ] MCP response times of the exact candidate meet [`performance/MCP_ACCEPTANCE.md`](performance/MCP_ACCEPTANCE.md): three runs with 100 Agents, one with 30, and the one-hour mixed load.
 - [ ] `PROJECT_VERSION=2.4.0`.
 - [ ] Candidate identity is an exact-SHA development build, or an optional `2.4.0-rc.N` / `preview` build. Preview/RC is not mandatory.
 - [ ] `SOURCE_HEAD` is the exact 40-character SHA.
