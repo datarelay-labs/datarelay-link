@@ -209,6 +209,11 @@ If automatic restoration is incomplete, the product must report that truthfully 
 
 Rollback/restore is a configuration mutation and remains subject to validation and security-impact rules.
 
+Update the Server first and the Agents once the Server is to stay. An updated Agent takes no AI work from a Server
+whose version does not name the approved account of each command: after such a Server is rolled back, AI commands to
+that Agent end as timed out, and the Agent logs `Server has no compatible account-bound claim receipt`. Ports keep
+working. Update the Server again, or install the previous version on that Agent as well.
+
 ## 9. Relay Engine upgrade
 
 Relay Engine is the pinned upstream `fatedier/frp` dependency.
