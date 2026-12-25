@@ -218,33 +218,6 @@ for bad in 'https://x.com' 'x.com:443' 'x.com/path' 'user@x.com' 'foo;bar' '203.
 done
 pass 'reject invalid hostnames'
 
-# Status shows IP + hostname
-STATUS="$(
-  env \
-    FRP_UPDATE_TEST_HARNESS=1 \
-    FRP_UPDATE_TEST_MARKER="$MARKER" \
-    FRP_DEPLOY_TEST_ROOT="$TREE" \
-    FRP_UPDATE_ROOT="$TREE" \
-    FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
-    FRP_STATUS_SKIP_UPSTREAM=1 \
-    "$ROOT/tools/frp-server-status" 2>/dev/null || true
-)"
-echo "$STATUS" | grep -q 'Public IP       : 203.0.113.10' || fail "status missing Public IP: $STATUS"
-echo "$STATUS" | grep -q 'Public hostname : frp.example.com' || fail "status missing hostname: $STATUS"
-# Keep legacy readiness signal
-echo "$STATUS" | grep -q 'Public host     : configured' || fail 'legacy Public host readiness missing'
-pass 'server status UX'
-
-# Access display preferred/fallback
-INFO="$(
-  env FRP_DEPLOY_TEST_ROOT="$TREE" \
-    "$ROOT/tools/frp-client-info" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa services
-)"
-echo "$INFO" | grep -q 'Preferred:' || fail "client-info missing Preferred: $INFO"
-echo "$INFO" | grep -q 'frp.example.com' || fail "client-info missing hostname: $INFO"
-echo "$INFO" | grep -q '203.0.113.10' || fail "client-info missing fallback IP: $INFO"
-pass 'client-info preferred/fallback'
-
 # Allocator control host stays IP; additive public_hostname
 python3 - "$ROOT" "$TREE" <<'PY' || fail 'allocator response fields'
 import importlib.util, json, sys
@@ -348,17 +321,6 @@ svc = reg['clients']['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 assert svc['remote_port'] == 6000
 print('unset ok')
 PY
-STATUS2="$(
-  env \
-    FRP_UPDATE_TEST_HARNESS=1 \
-    FRP_UPDATE_TEST_MARKER="$MARKER" \
-    FRP_DEPLOY_TEST_ROOT="$TREE" \
-    FRP_UPDATE_ROOT="$TREE" \
-    FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
-    FRP_STATUS_SKIP_UPSTREAM=1 \
-    "$ROOT/tools/frp-server-status" 2>/dev/null || true
-)"
-echo "$STATUS2" | grep -q 'Public hostname : not configured' || fail "status after unset: $STATUS2"
 pass 'unset server public-hostname behavior'
 
 # Installer fresh IP validation + hostname persistence helpers

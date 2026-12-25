@@ -63,8 +63,7 @@ PY
 "$GSET" add-member aaaaaaaa seoul
 "$GSET" add-member bbbbbbbb acme-korea
 "$GSET" add-member aaaaaaaa acme-korea | has -i already
-"$ROOT/tools/frp-client-info" aaaaaaaa groups | has acme-korea
-"$ROOT/tools/frp-clients" --group acme-korea >"$WORKDIR/filter"
+"$ROOT/tools/frp-groups" acme-korea >"$WORKDIR/filter"
 grep -q aaaaaaaa "$WORKDIR/filter"
 grep -q bbbbbbbb "$WORKDIR/filter"
 ! grep -q cccccccc "$WORKDIR/filter"
@@ -208,13 +207,11 @@ from pathlib import Path
 repo, reg = Path(sys.argv[1]), Path(sys.argv[2])
 state = json.loads(reg.read_text())
 
-
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, str(path))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
 
 alloc = load('frp_port_allocator', repo / 'server' / 'frp-port-allocator.py')
 try:
@@ -242,7 +239,6 @@ cp "$WORKDIR/good" "$REG"
 
 "$CTL" show managed-host-groups | has acme-korea
 "$CTL" show managed-host-group acme-korea | has "$GID"
-"$ROOT/tools/frp-clients" | has aaaaaaaa
 "$CTL" set managed-host-group safe-group
 "$CTL" set managed-host-group safe-group description 'literal $HOME `id` ; text'
 "$CTL" set managed-host-group safe-group name safer-group

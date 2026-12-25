@@ -121,29 +121,6 @@ function New-FrpClientToml {
     return $DestinationPath
 }
 
-function Test-FrpClientToml {
-    param([string]$TomlPath, [string]$FrpcPath)
-    if (-not $TomlPath) { $TomlPath = Get-FrpTomlPath }
-    if (-not $FrpcPath) { $FrpcPath = Get-FrpFrpcPath }
-    if (-not (Test-Path -LiteralPath $FrpcPath)) {
-        return @{ Ok = $false; Skipped = $true; Message = 'frpc.exe not available' }
-    }
-    if (-not (Test-Path -LiteralPath $TomlPath)) {
-        return @{ Ok = $false; Skipped = $false; Message = 'frpc.toml missing' }
-    }
-    # On Linux test hosts frpc.exe cannot run; skip.
-    if (-not (Test-FrpIsWindowsHost)) {
-        return @{ Ok = $true; Skipped = $true; Message = 'verify skipped on non-Windows host' }
-    }
-    $p = Start-Process -FilePath $FrpcPath -ArgumentList @('verify', '-c', $TomlPath) -Wait -PassThru -NoNewWindow `
-        -RedirectStandardOutput (Join-Path (Get-FrpLogsDir) 'verify.out') `
-        -RedirectStandardError (Join-Path (Get-FrpLogsDir) 'verify.err')
-    if ($p.ExitCode -eq 0) {
-        return @{ Ok = $true; Skipped = $false; Message = 'ok' }
-    }
-    return @{ Ok = $false; Skipped = $false; Message = 'frpc verify failed' }
-}
-
 function Get-FrpTokenFromToml {
     param([string]$TomlPath)
     if (-not $TomlPath) { $TomlPath = Get-FrpTomlPath }

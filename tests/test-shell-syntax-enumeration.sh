@@ -21,7 +21,7 @@ fixture_environment.update(
     GIT_TERMINAL_PROMPT="0", LC_ALL="C",
 )
 all_tools = (
-    "frp-server-status", "frp-project-update", "frp-update",
+    "frp-project-update", "frp-update",
     "frp-upstream", "frp-client", "frpctl",
 )
 # Preserve each runner's scope: fast PR checks tracked shell files only;
@@ -36,7 +36,6 @@ valid = "#!/usr/bin/env bash\nprintf executed > .syntax-executed\n"
 invalid = "#!/usr/bin/env bash\nif then\n"
 failures = []
 cases = []
-
 
 def check_case(checks, name, broken=None, tracked=True, empty_shell_inventory=False, edge_names=False):
     cases.append(name)
@@ -78,7 +77,6 @@ def check_case(checks, name, broken=None, tracked=True, empty_shell_inventory=Fa
             print(result.stderr[-2000:])
         else:
             print("PASS %s" % name)
-
 
 for name, filename, start_marker, end_marker, tools, includes_untracked in runners:
     runner = (suite / filename).read_text()

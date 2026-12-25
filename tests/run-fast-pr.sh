@@ -120,7 +120,6 @@ python3 tests/test-v24-managed-host-liveness.py
 python3 tests/test-cli-inventory-selection-journey.py
 python3 tests/test-enrolled-routed-target-parity.py
 python3 tests/test-mcp-owner-default-access.py
-python3 tests/test-client-installer-url-hostname.py
 python3 tests/test-server-online-bootstrap.py
 python3 tests/test-package-distribution.py
 python3 tests/test-install-txn-state-query.py
@@ -319,9 +318,6 @@ python3 tests/test-mcp-server-full-control.py
 python3 tests/test-mcp-full-control-rollout.py
 python3 tests/test-execution-approval-migration.py
 python3 tests/test-mcp-server-self.py
-python3 tests/test-mcp-operator-rollout.py
-python3 tests/test-mcp-native-direct-upgrade.py
-python3 tests/test-mcp-native-domain.py
 python3 tests/test-mcp-bridge-internal-error-logging.py
 python3 tests/test-mcp-bridge-intent-audit.py
 DRLINK_FAST_PR=1 python3 tests/test-mcp-managed-host-jobs.py

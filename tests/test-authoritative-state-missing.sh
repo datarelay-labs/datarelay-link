@@ -99,13 +99,6 @@ JSON
 cp "$WORKDIR/var/lib/drlink/registry.json" "$WORKDIR/registry.bak"
 rm -f "$WORKDIR/var/lib/drlink/registry.json"
 
-if "$ROOT/tools/frp-clients" >/dev/null 2>"$WORKDIR/clients.err"; then
-  fail "frp-clients should error when registry missing"
-fi
-grep -qi 'missing\|authoritative\|ERROR' "$WORKDIR/clients.err" || fail "clients error message"
-[[ ! -f "$WORKDIR/var/lib/drlink/registry.json" ]] || fail "clients recreated registry"
-pass "frp-clients missing registry"
-
 if "$ROOT/tools/frp-groups" >/dev/null 2>"$WORKDIR/groups.err"; then
   fail "frp-groups should error when registry missing"
 fi

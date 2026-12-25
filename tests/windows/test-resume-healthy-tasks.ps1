@@ -9,10 +9,12 @@ $src = Get-Content -LiteralPath $clientPath -Raw
 $m = [regex]::Match($src, "(?s)'resume'\s*\{\s*if \(-not \(Enter-FrpClientLock\).*?Write-Host 'Agent Host resumed\.'")
 Assert-FrpTrue $m.Success 'resume block located'
 $block = $m.Value
+$autostart = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'windows/lib/FrpAutostart.ps1') -Raw
+$repair = [regex]::Match($autostart, '(?ms)^function Repair-FrpLifecycleTask \{.*?^\}').Value
 
 Assert-FrpTrue ($block -match 'Test-FrpAutostartHealthy') 'resume checks autostart task health before registering'
-Assert-FrpTrue ($block -match 'Test-FrpLifecycleTaskHealthy') 'resume checks lifecycle task health before registering'
+Assert-FrpTrue ($repair -match '^function Repair-FrpLifecycleTask \{(?s).*?if \(-not \(Test-FrpLifecycleTaskHealthy\)\) \{ Install-FrpLifecycleTask') 'resume checks lifecycle task health before registering'
 Assert-FrpTrue ($block -match 'if \(-not \$autoHealthy\)\s*\{\s*Install-FrpAutostartTask') 'autostart task re-registered only when not healthy'
-Assert-FrpTrue ($block -match 'if \(-not \$lifecycleHealthy\)\s*\{\s*Install-FrpLifecycleTask') 'lifecycle task re-registered only when not healthy'
+Assert-FrpTrue ($block -match '(?m)^\s*Repair-FrpLifecycleTask\s*$' -and $block -notmatch 'Install-FrpLifecycleTask') 'lifecycle task re-registered only when not healthy'
 Assert-FrpTrue ($block -notmatch '(?m)^\s*Install-Frp(Autostart|Lifecycle)Task \| Out-Null\s*$') 'no unconditional task registration in resume'
 Write-Host 'PASS test-resume-healthy-tasks'

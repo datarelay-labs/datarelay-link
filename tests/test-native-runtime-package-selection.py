@@ -323,7 +323,7 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
         target = "x86_64-unknown-linux-gnu"
         directory = fixture / "lib/native" / target
         directory.mkdir(parents=True)
-        for rel in (*verifier.SOURCES, "scripts/build-native-mcp-server.sh"):
+        for rel in verifier.SOURCES:
             path = fixture / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(rel)

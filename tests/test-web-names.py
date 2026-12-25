@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -451,12 +452,16 @@ class FromOutside(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             log = Path(root) / check.VISITORS
             log.parent.mkdir(parents=True)
-            rows = [{"timestamp": 100, "hostname": self.ENTRY["hostname"], "decision": "ALLOW"},
-                    {"timestamp": 300, "hostname": "b." + DOMAIN, "decision": "ALLOW"},
-                    {"timestamp": 300, "hostname": self.ENTRY["hostname"], "decision": "DENY"}]
+            now = time.time()
+            rows = [{"timestamp": now - 300, "hostname": self.ENTRY["hostname"], "decision": "ALLOW"},
+                    {"timestamp": now - 100, "hostname": "b." + DOMAIN, "decision": "ALLOW"},
+                    {"timestamp": now - 100, "hostname": self.ENTRY["hostname"], "decision": "DENY"}]
             log.write_text("".join(json.dumps(r) + "\n" for r in rows))
-            self.assertEqual(self.run_check(Zone(wildcard=[HERE]), denied, root=root, since=200)[0]["state"], check.NOT_ALLOWED)
-            self.assertEqual(self.run_check(Zone(wildcard=[HERE]), denied, root=root, since=50)[0]["state"], check.VERIFIED)
+            self.assertEqual(self.run_check(Zone(wildcard=[HERE]), denied, root=root, since=now - 200)[0]["state"], check.NOT_ALLOWED)
+            self.assertEqual(self.run_check(Zone(wildcard=[HERE]), denied, root=root, since=now - 350)[0]["state"], check.VERIFIED)
+            with mock.patch.object(check, "VISITOR_SECONDS", 200):
+                self.assertEqual(self.run_check(Zone(wildcard=[HERE]), denied, root=root)[0]["state"], check.NOT_ALLOWED,
+                                 "a visit of long ago says nothing about now")
 
     def test_the_relay_and_the_service_are_told_apart(self):
         def answer(raw):

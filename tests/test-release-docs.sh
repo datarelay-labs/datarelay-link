@@ -94,10 +94,9 @@ grep -q 'no default username' README.md || fail "README missing no-default-usern
 grep -qF 'does **not**:' README.md || fail "README missing zero-touch negatives"
 pass "ZERO_TOUCH_DOCS"
 
-for cmd in frpctl frp-create-client frp-client frp-client-info frp-clients \
-  frp-client-set frp-release-service frp-release-client frp-revoke-client frp-update \
+for cmd in frpctl frp-create-client frp-client frp-update \
   frp-upstream frp-project-update frp-backup frp-restore frp-enrollments \
-  frp-enroll-bulk frp-enrollment-revoke frp-server-status frp-server-set frp-set-client-installer-url; do
+  frp-enroll-bulk frp-enrollment-revoke frp-server-set; do
   [[ -e "$ROOT/tools/$cmd" ]] || fail "documented command missing: $cmd"
 done
 pass "DOCUMENTED_COMMANDS_EXIST"

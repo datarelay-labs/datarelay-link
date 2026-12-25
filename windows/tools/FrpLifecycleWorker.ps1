@@ -5,7 +5,7 @@ $toolDir = $PSScriptRoot
 $libDir = Join-Path (Split-Path -Parent $toolDir) 'lib'
 $modules = foreach ($mod in @(
     'FrpPaths.ps1', 'FrpLock.ps1', 'FrpCrypto.ps1', 'FrpTls.ps1',
-    'FrpState.ps1', 'FrpDraft.ps1', 'FrpConfig.ps1', 'FrpProcess.ps1',
+    'FrpState.ps1', 'FrpConfig.ps1', 'FrpProcess.ps1',
     'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpCustomerProxy.ps1', 'FrpWeb.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1'
 )) {
     $path = Join-Path $libDir $mod
@@ -15,7 +15,6 @@ $modules = foreach ($mod in @(
 foreach ($path in $modules) { . $path }
 # A command of the user comes first; the worker tries again in its next round.
 $script:FrpClientLockWaitSeconds = 0
-
 
 # AI commands run in lanes of their own. Supervision and lifecycle share this loop with
 # independent clocks.

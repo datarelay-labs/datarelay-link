@@ -462,7 +462,7 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         mismatch = v24.managed_remote_service_failure_explanation(
             self.server, MACHINE, dict(base, reason='PUBLICATION_MISMATCH'))
         self.assertIn('reported this request as applied', mismatch)
-        self.assertIn('show remote-service second-https', mismatch)
+        self.assertIn('show managed-host %s remote-services' % MACHINE, mismatch, 'the Server has no show remote-service')
         self.assertNotIn('rejected', mismatch)
         self.assertNotIn('central-https', mismatch)
         self.assertIsNone(v24.managed_remote_service_failure_explanation(

@@ -50,8 +50,8 @@ class _Conn:
 
     def execute(self, sql, params=()):
         self.statements.append(sql)
-        if "FROM agent_object_catalog" in sql:
-            # No catalog row and no pending web reservation in this legacy-service
+        if "FROM agent_object_catalog" in sql or "request_receipts" in sql:
+            # No catalog row, no failed request and no pending web reservation in this legacy-service
             # fixture. The result is both iterated (pending-web scan) and fetchone()d
             # (connection display), like a real empty cursor.
             return _EmptyCursor()
@@ -117,7 +117,7 @@ class RemoteServiceShowDiagnosisTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("Status: DEGRADED", text)
         self.assertIn("First failing stage: Tunnel/Agent - Server management identity could not be verified", text)
-        self.assertIn("system diagnostics; show managed-hosts", text)
+        self.assertIn("system diagnostics; on the Server: show managed-hosts", text)
         self.assertNotIn("Verification: Current Agent/FRP proxy verified.", text)
 
     def test_unconfirmed_proxy_generation_points_to_synchronize(self):

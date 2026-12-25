@@ -416,7 +416,7 @@ class LegacyReintroductionGate(unittest.TestCase):
 
     def test_windows_agent_never_creates_or_forwards_ssh_login_metadata(self):
         current_windows = (
-            'windows/lib/FrpDraft.ps1', 'windows/lib/FrpState.ps1',
+            'windows/lib/FrpState.ps1',
             'windows/lib/FrpBootstrap.ps1', 'windows/install-client.ps1',
             'windows/tools/FrpClient.ps1',
         )

@@ -3221,8 +3221,10 @@ class MgmtTlsTests(unittest.TestCase):
         Path(self.tmp, "etc/drlink/allocator-ca.crt").write_text(
             "untrusted\n", encoding="utf-8"
         )
+        with self.assertRaises(mgmt.MgmtSyncError, msg="an installed Agent never skips the check"):
+            mgmt.fetch_server_catalog(root=self.tmp)
         buf = io.StringIO()
-        with redirect_stderr(buf):
+        with mock.patch.dict(os.environ, {"DRLINK_TEST_ROOT": self.tmp}), redirect_stderr(buf):
             catalog = mgmt.fetch_server_catalog(root=self.tmp)
         self.assertIn("serviceObjects", catalog)
         self.assertIn("management TLS certificate verification is disabled", buf.getvalue())

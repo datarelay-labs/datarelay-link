@@ -112,12 +112,6 @@ function Read-FrpPidMetadata {
     }
 }
 
-function Read-FrpPidFile {
-    $meta = Read-FrpPidMetadata
-    if ($null -eq $meta) { return $null }
-    return [int]$meta.pid
-}
-
 function Write-FrpPidFile {
     param(
         [Parameter(Mandatory = $true)][int]$ProcessId,

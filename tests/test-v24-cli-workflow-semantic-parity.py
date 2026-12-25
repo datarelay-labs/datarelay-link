@@ -174,7 +174,7 @@ class CancelledRuleAttributeMutation(_Base):
         self.assertTrue(self.plane._get_rule("remote", "cancel-last-allow")["enabled"])
         with mock.patch.dict(os.environ, {"DRLINK_CONFIRM": ""}), mock.patch("sys.stdin", io.StringIO("")):
             rc, out, err = self._run(
-                "unset", "remote-access", "cancel-last-allow", "enabled"
+                "set", "remote-access", "cancel-last-allow", "disabled"
             )
         self.assertNotEqual(rc, 0, "Cancelled public mutation must not exit successfully")
         self.assertIn("No changes were applied.", out + err)

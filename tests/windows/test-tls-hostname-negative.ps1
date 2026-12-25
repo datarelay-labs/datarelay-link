@@ -6,7 +6,6 @@ try {
     $tlsPath = Join-Path $script:WindowsLib 'FrpTls.ps1'
     $tlsSrc = Get-Content -LiteralPath $tlsPath -Raw
     Assert-FrpTrue ($tlsSrc -notmatch '-or\s*\$true') 'FrpTls.ps1 must not contain -or $true bypass'
-    Assert-FrpTrue ($tlsSrc -match 'function\s+Test-FrpCertificateHostname') 'Test-FrpCertificateHostname defined'
     Assert-FrpTrue ($tlsSrc -match 'FRP_WINDOWS_FORCE_DOTNET_HTTP') 'force .NET HTTP env hook present'
     Assert-FrpTrue ($tlsSrc -match 'FRP_WINDOWS_FORCE_CURL') 'curl allocator JSON is opt-in'
     Assert-FrpTrue ($tlsSrc -match 'ExpectedHost') 'POST pin validator uses explicit hostname'
@@ -78,27 +77,33 @@ subjectAltName=DNS:*.example.test
 extendedKeyUsage=serverAuth
 "@
     & openssl x509 -req -in $wildCsr -CA $caCrt -CAkey $caKey -CAcreateserial -out $wildCrt -days 2 -extfile $extWild 2>$null | Out-Null
+    $otherCrt = Join-Path $work 'other.crt'
+    & openssl req -new -x509 -key $goodKey -out $otherCrt -days 2 -subj '/CN=correct.example.test' -addext 'subjectAltName=DNS:correct.example.test' 2>$null | Out-Null
     $ErrorActionPreference = $prevEap
 
     $goodCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($goodCrt)
     $badCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($badCrt)
     $ipCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ipCrt)
     $wildCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($wildCrt)
+    function Test-AcceptedByAgent {
+        # The check that every HTTPS request of the Agent goes through, with the pinned CA.
+        param($Certificate, [string]$Hostname)
+        $pin = New-FrpPinnedServerCertificateValidator -CaPath $caCrt -ExpectedHost $Hostname
+        try { return [bool](& $pin.Callback $null $Certificate $null $null) } finally { $pin.Ca.Dispose() }
+    }
     try {
-        Assert-FrpTrue (Test-FrpCertificateHostname -Certificate $goodCert -Hostname 'correct.example.test') 'correct host PASS'
-        Assert-FrpTrue (-not (Test-FrpCertificateHostname -Certificate $goodCert -Hostname 'evil.example.test')) 'wrong host FAIL'
-        Assert-FrpTrue (-not (Test-FrpCertificateHostname -Certificate $badCert -Hostname 'correct.example.test')) 'wrong-SAN cert FAIL for correct host'
-        Assert-FrpTrue (Test-FrpCertificateHostname -Certificate $ipCert -Hostname '127.0.0.1') 'IP SAN PASS'
-        Assert-FrpTrue (-not (Test-FrpCertificateHostname -Certificate $ipCert -Hostname '10.0.0.1')) 'wrong IP FAIL'
-        Assert-FrpTrue (Test-FrpCertificateHostname -Certificate $wildCert -Hostname 'a.example.test') 'wildcard single-label PASS'
-        Assert-FrpTrue (-not (Test-FrpCertificateHostname -Certificate $wildCert -Hostname 'example.test')) 'wildcard apex FAIL'
-        Assert-FrpTrue (-not (Test-FrpCertificateHostname -Certificate $wildCert -Hostname 'a.b.example.test')) 'wildcard multi-label FAIL'
-        Assert-FrpTrue (-not (Test-FrpCertificateHostname -Certificate $goodCert -Hostname '')) 'empty hostname FAIL'
-
-        # Manual SAN path / dns helper unit cases (independent of MatchesHostname)
-        Assert-FrpTrue (Test-FrpDnsNameMatchesHostname -Pattern 'foo.bar' -Hostname 'foo.bar') 'dns exact'
-        Assert-FrpTrue (Test-FrpDnsNameMatchesHostname -Pattern '*.bar.test' -Hostname 'x.bar.test') 'dns wildcard ok'
-        Assert-FrpTrue (-not (Test-FrpDnsNameMatchesHostname -Pattern '*.bar.test' -Hostname 'y.x.bar.test')) 'dns wildcard deep fail'
+        Assert-FrpTrue (Test-AcceptedByAgent -Certificate $goodCert -Hostname 'correct.example.test') 'correct host PASS'
+        Assert-FrpTrue (-not (Test-AcceptedByAgent -Certificate $goodCert -Hostname 'evil.example.test')) 'wrong host FAIL'
+        Assert-FrpTrue (-not (Test-AcceptedByAgent -Certificate $badCert -Hostname 'correct.example.test')) 'wrong-SAN cert FAIL for correct host'
+        Assert-FrpTrue (Test-AcceptedByAgent -Certificate $ipCert -Hostname '127.0.0.1') 'IP SAN PASS'
+        Assert-FrpTrue (-not (Test-AcceptedByAgent -Certificate $ipCert -Hostname '10.0.0.1')) 'wrong IP FAIL'
+        Assert-FrpTrue (Test-AcceptedByAgent -Certificate $wildCert -Hostname 'a.example.test') 'wildcard single-label PASS'
+        Assert-FrpTrue (-not (Test-AcceptedByAgent -Certificate $wildCert -Hostname 'example.test')) 'wildcard apex FAIL'
+        Assert-FrpTrue (-not (Test-AcceptedByAgent -Certificate $wildCert -Hostname 'a.b.example.test')) 'wildcard multi-label FAIL'
+        Assert-FrpTrue (-not (Test-AcceptedByAgent -Certificate $goodCert -Hostname '')) 'empty hostname FAIL'
+        $self = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($otherCrt)
+        Assert-FrpTrue (-not (Test-AcceptedByAgent -Certificate $self -Hostname 'correct.example.test')) 'another issuer FAIL'
+        $self.Dispose()
 
         Write-FrpTestPass 'tls-hostname-unit'
     } finally {

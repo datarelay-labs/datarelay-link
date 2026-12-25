@@ -576,7 +576,6 @@ def _cmd(
 _MIGRATION_SOURCE_COMMANDS = ()
 
 
-
 # --- FINAL PUBLIC COMMAND SSOT (v2.4.0) -----------------------------------
 # Public grammar is the literal command tree in frp_cli_final_commands.json.
 # Migration source above is retained only as a private reference for internals;
@@ -874,7 +873,6 @@ def resolve_tokens(tokens, role=None):
     return list(tokens)
 
 
-
 def usage_line(cmd):
     parts = list(cmd["path"])
     for arg in cmd.get("help_args", cmd["args"]):
@@ -889,33 +887,7 @@ def usage_line(cmd):
 # --- alias expansion ------------------------------------------------------
 
 
-
-
-
-
 # --- canonical -> internal verb-first rewrite -----------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # v2.4 is an unreleased greenfield public CLI. Resource-first and flat
@@ -1011,8 +983,6 @@ def to_internal(tokens):
         client = rest[0]
         if len(rest) == 1:
             return ["release", "client", client]
-        if rest[1] == "trust":
-            return ["revoke", "client", client] + rest[2:]
         if rest[1] == "service" and len(rest) >= 3:
             return ["release", "service", client, rest[2]] + rest[3:]
         if rest[1] == "group" and len(rest) >= 3:
@@ -1039,102 +1009,6 @@ def to_internal(tokens):
     if path == ("set", "enrollment", "bulk"):
         return ["create", "enrollments"] + rest
 
-    if path == ("set", "service-profile"):
-        if not rest:
-            return ["set", "service-profile"]
-        if len(rest) == 1:
-            return ["create", "service-profile", rest[0]]
-        # Positional property edit: set service-profile <P> name|preset|… <value>
-        props = (
-            "name", "description", "preset", "target-host", "target-port",
-            "health-type", "health-timeout", "health-interval", "health-max-failed", "health-path",
-        )
-        if len(rest) >= 3 and rest[1] in props:
-            return ["set", "service-profile"] + rest
-        # Create-time machine flags (--preset, --target-host, …).
-        return ["create", "service-profile"] + rest
-
-    if path == ("set", "acl"):
-        if not rest:
-            return ["set", "acl"]
-        if len(rest) == 1:
-            return ["create", "access-list", rest[0]]
-        if len(rest) >= 3 and rest[1] == "source":
-            return ["add", "access-source", rest[0], rest[2]] + rest[3:]
-        if len(rest) >= 4 and rest[1] == "service":
-            # set acl <ACL> service <CLIENT> <SERVICE> → assign list to service
-            return ["set", "access-assign", rest[2], rest[3], rest[0]] + rest[4:]
-        if len(rest) >= 3 and rest[1] in ("name", "description"):
-            return ["set", "access-list", rest[0], rest[1], rest[2]] + rest[3:]
-        # Create-time machine flags (--description / --name). Positional
-        # name|description is metadata edit; --yes marks confirmed edit-info.
-        if any(str(t).startswith("-") for t in rest[1:]):
-            if "--yes" in rest:
-                return ["set", "access-list"] + rest
-            return ["create", "access-list"] + rest
-        return ["set", "access-list"] + rest
-
-    if path == ("set", "access-rule"):
-        if not rest:
-            return ["set", "access-rule"]
-        if len(rest) == 1:
-            return ["create", "access-list", rest[0]]
-        if any(str(t).startswith("-") for t in rest[1:]):
-            if "--yes" in rest:
-                return ["set", "access-list"] + rest
-            return ["create", "access-list"] + rest
-        return ["set", "access-list"] + rest
-
-    if path == ("set", "access-source"):
-        if not rest:
-            return ["set", "access-source"]
-        # --new-source marks atomic replace; otherwise add.
-        if "--new-source" in rest:
-            return ["set", "access-source"] + rest
-        return ["add", "access-source"] + rest
-
-    if path == ("set", "service-access"):
-        return ["set", "access-assign"] + rest
-
-    if path == ("unset", "service-access"):
-        return ["set", "access-public"] + rest
-
-    if path == ("set", "internet-profile"):
-        if not rest:
-            return ["set", "internet-profile"]
-        if len(rest) == 1:
-            return ["create", "egress-profile", rest[0]]
-        if len(rest) >= 2 and rest[1] == "enabled":
-            return ["enable", "egress-profile", rest[0]] + rest[2:]
-        if len(rest) >= 3 and rest[1] == "template":
-            # egress recipe apply <TEMPLATE> --name <NEW_PROFILE>
-            return ["egress", "recipe", "apply", rest[2], "--name", rest[0]] + rest[3:]
-        if len(rest) >= 3 and rest[1] == "source":
-            return ["add", "egress-source", rest[0], rest[2]] + rest[3:]
-        if len(rest) >= 5 and rest[1] == "destination":
-            # Keep positional PROTOCOL for match → backend --protocol mapping.
-            return [
-                "add",
-                "egress-destination",
-                rest[0],
-                rest[2],
-                rest[3],
-                rest[4],
-            ] + rest[5:]
-        if len(rest) >= 3 and rest[1] in ("name", "description"):
-            return ["set", "egress-profile"] + rest
-        return ["set", "egress-profile"] + rest
-
-    if path == ("set", "internet-source"):
-        if len(rest) >= 2:
-            return ["add", "egress-source", rest[0], rest[1]] + rest[2:]
-        return ["add", "egress-source"] + rest
-
-    if path == ("set", "internet-destination"):
-        if len(rest) >= 4:
-            # Keep positional PROTOCOL for match → backend --protocol mapping.
-            return ["add", "egress-destination", rest[0], rest[1], rest[2], rest[3]] + rest[4:]
-        return ["add", "egress-destination"] + rest
 
     if path == ("set", "server"):
         return ["set", "server"] + rest
@@ -1162,84 +1036,10 @@ def to_internal(tokens):
         # State-aware handling is done in the match/dispatch layer.
         return ["unset", "enrollment"] + rest
 
-    if path == ("unset", "service-profile"):
-        return ["delete", "service-profile"] + rest
-
-    if path == ("unset", "acl"):
-        if not rest:
-            return ["unset", "acl"]
-        if len(rest) >= 3 and rest[1] == "source":
-            return ["remove", "access-source", rest[0], rest[2]] + rest[3:]
-        if len(rest) >= 4 and rest[1] == "service":
-            # Preserve the ACL selector so the backend can fail closed when the
-            # service is not actually assigned to that ACL (never silently
-            # broaden via a typo'd selector).
-            return ["access", "unassign", rest[0], rest[2], rest[3]] + rest[4:]
-        return ["delete", "access-list", rest[0]] + rest[1:]
-
-    if path == ("unset", "access-rule"):
-        return ["delete", "access-list"] + rest
-
-    if path == ("unset", "access-source"):
-        return ["remove", "access-source"] + rest
-
-    if path == ("unset", "internet-profile"):
-        if not rest:
-            return ["unset", "internet-profile"]
-        if len(rest) >= 2 and rest[1] == "enabled":
-            return ["disable", "egress-profile", rest[0]] + rest[2:]
-        if len(rest) >= 3 and rest[1] == "source":
-            return ["remove", "egress-source", rest[0], rest[2]] + rest[3:]
-        if len(rest) >= 4 and rest[1] == "destination":
-            return [
-                "remove",
-                "egress-destination",
-                rest[0],
-                rest[2],
-                rest[3],
-            ] + rest[4:]
-        return ["delete", "egress-profile"] + rest
-
-    if path == ("unset", "internet-source"):
-        return ["remove", "egress-source"] + rest
-
-    if path == ("unset", "internet-destination"):
-        return ["remove", "egress-destination"] + rest
 
     if path == ("unset", "server"):
         return ["unset", "server"] + rest
 
-    if path == ("show", "acls"):
-        return ["show", "access-lists"] + rest
-    if path == ("show", "acl"):
-        return ["show", "access-list"] + rest
-    if path == ("show", "access-rules"):
-        return ["show", "access-lists"] + rest
-    if path == ("show", "access-rule"):
-        return ["show", "access-list"] + rest
-    if path == ("show", "internet"):
-        # Product status lives in the control plane. The legacy frp-egress
-        # management command is not installed.
-        return ["show", "internet"] + rest
-    if path == ("show", "internet-profiles"):
-        return ["show", "egress-profiles"] + rest
-    if path == ("show", "internet-profile"):
-        return ["show", "egress-profile"] + rest
-    if path == ("show", "internet-templates"):
-        return ["egress", "recipe", "list"] + rest
-    if path == ("show", "internet-template"):
-        return ["egress", "recipe", "show"] + rest
-
-    if path == ("test", "internet"):
-        # Policy + DNS evaluation is a control-plane command. Optional
-        # PROTOCOL is interpreted there, not by the removed frp-egress tool.
-        return ["test", "internet"] + rest
-    if path == ("test", "fixed-tcp"):
-        return ["egress", "tcp", "explain"] + rest
-    if path == ("test", "acl"):
-        return ["test", "access"] + rest
-    if path == ("test", "access"):
-        return ["test", "access"] + rest
 
     if path == ("system", "version"):
         return ["show", "version"] + rest
@@ -1272,24 +1072,6 @@ def to_internal(tokens):
         return ["support-bundle"]
     if path == ("system", "audit"):
         return ["show", "audit"] + rest
-    if path == ("system", "export", "internet-profile"):
-        if len(rest) >= 2:
-            return ["export", "egress", rest[0], "--output", rest[1]] + list(rest[2:])
-        return ["export", "egress"] + rest
-    if path == ("system", "import", "internet-profile"):
-        return ["import", "egress"] + rest
-    if path == ("system", "diff", "internet-profile"):
-        return ["diff", "egress"] + rest
-    if path == ("system", "cleanup", "access-rule"):
-        # system cleanup access-rule <RULE> expired → frp-access remove-expired
-        rule_tokens = [t for t in rest if t != "expired"]
-        return ["access", "remove-expired"] + rule_tokens
-    if path == ("system", "services", "apply"):
-        return ["apply"] + rest
-    if path == ("system", "services", "discard"):
-        return ["discard"] + rest
-    if path == ("system", "services", "sync"):
-        return ["sync"] + rest
     if path == ("system", "pause"):
         return ["pause"] + rest
     if path == ("system", "resume"):
@@ -1319,9 +1101,6 @@ def to_internal(tokens):
     if internal is None:
         return list(path) + rest
     return list(internal) + rest
-
-
-
 
 
 def strict_error(tokens):
@@ -2505,8 +2284,6 @@ def workflow_help(role):
             lines.extend(["", "  %s" % note])
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
-
-
 
 
 def parity_paths(role):

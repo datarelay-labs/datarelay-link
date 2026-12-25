@@ -29,12 +29,12 @@ class _Result:
 
 def _conn(*, rows=None, row=None):
     """MagicMock connection answering the service query with the given rows and the
-    Agent object-catalog query (a separate table) with an empty result."""
+    queries of the object catalog and of failed requests (separate tables) with an empty result."""
     conn = mock.MagicMock()
     answer = list(rows) if rows is not None else ([row] if row is not None else [])
 
     def execute(sql, *args, **kwargs):
-        if "agent_object_catalog" in sql:
+        if "agent_object_catalog" in sql or "request_receipts" in sql:
             return _Result([])
         return _Result(answer)
 

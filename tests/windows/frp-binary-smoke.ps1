@@ -70,16 +70,6 @@ try {
             if (-not $map.ContainsKey($k)) { throw "smoke cert status missing $k" }
         }
 
-        $leafProbe = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 (, ([System.IO.File]::ReadAllBytes((Join-Path $pkiDir 'leaf.crt'))))
-        try {
-            if (-not (Test-FrpCertificateHostname -Certificate $leafProbe -Hostname 'localhost')) {
-                throw 'fixture leaf rejected by Test-FrpCertificateHostname for localhost'
-            }
-            Write-Host 'FRP_SMOKE_HOSTNAME_PROBE=PASS'
-        } finally {
-            $leafProbe.Dispose()
-        }
-
         $server = Start-Process -FilePath $python -ArgumentList @(
             (Join-Path $RepoRoot 'tests\windows\serve_frp_smoke_https.py'),
             '--zip-path', $zipPath,

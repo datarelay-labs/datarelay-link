@@ -173,7 +173,6 @@ function Get-FrpAiExecutorStatusText {
     return 'Disabled (explicit protected local opt-in required)'
 }
 
-
 # "system execution": the approval of this host. The lifecycle worker runs as SYSTEM
 # and has no other account to offer, so the operator reads that before saying yes.
 function Show-FrpAiExecution {
@@ -527,7 +526,6 @@ function Invoke-FrpNativeAiFile {
         default { throw 'Unsupported file capability' }
     }
 }
-
 
 function Initialize-FrpNativeAiCommand {
     if (-not (Test-FrpIsWindowsHost)) { throw 'Native Windows execution required' }
@@ -1042,8 +1040,4 @@ function Get-FrpWorkerReceipt {
         $receipt.Text=('Lifecycle={0}; AI={1} (local receipt, verify Server readiness)' -f $body.lifecycle,$body.ai)
         return $receipt
     } catch { return $receipt }
-}
-
-function Get-FrpWorkerStatusText {
-    return (Get-FrpWorkerReceipt).Text
 }

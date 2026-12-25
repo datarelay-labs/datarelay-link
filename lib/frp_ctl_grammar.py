@@ -984,8 +984,6 @@ def _root_help(role):
     return CATALOG.root_help(role)
 
 
-
-
 def _update_help(role):
     _client, server = _role_parts(role)
     lines = [
@@ -1039,8 +1037,6 @@ def _update_redirect_help(role):
         lines.append("  system update check-engine")
     lines.extend(["", "See: help commands"])
     return "\n".join(lines) + "\n"
-
-
 
 
 NO_MANAGED_HOSTS = "(no Managed Hosts)\n"
@@ -1392,14 +1388,6 @@ def context_help(tokens, role, names=None, clients=None):
     }
     if tokens and tokens[0] in hidden_roots:
         return hidden_roots[tokens[0]]
-    if tokens == ["release"] and server:
-        return (
-            "release client <CLIENT>\n"
-            "  Revoke port reservations for the whole client and clear its registry entry.\n\n"
-            "release service <CLIENT> <SERVICE>\n"
-            "  Release one service reservation only; the client record remains.\n\n"
-            "These are destructive. Prefer revoke when you only need to block management trust.\n"
-        )
     if tokens == ["revoke"] and server:
         return (
             "revoke client <CLIENT>\n"
@@ -1408,17 +1396,6 @@ def context_help(tokens, role, names=None, clients=None):
             "  Prevent a pending or bound enrollment credential from being used.\n\n"
             "Revoke preserves the appropriate registry/reservation state.\n"
             "Use release to free ports, or delete enrollment for terminal metadata only.\n"
-        )
-    if tokens == ["delete"] and server:
-        return (
-            "unset managed-host-group <GROUP>\n"
-            "delete service-profile <PROFILE>\n"
-            "delete access-list <LIST>\n"
-            "delete egress-profile <PROFILE>\n"
-            "delete enrollment <ENROLLMENT>\n\n"
-            "delete enrollment removes terminal enrollment metadata only.\n"
-            "If the enrollment is still active, revoke it first:\n"
-            "  revoke enrollment <ID>\n"
         )
     catalog_text = _catalog_context_help(tokens, role, names=names, clients=clients)
     if catalog_text is not None:
@@ -1466,31 +1443,6 @@ def context_help(tokens, role, names=None, clients=None):
         if tokens[1] == "client":
             if len(tokens) == 2:
                 return _context_client_list(names, clients)
-            if len(tokens) == 3 or (len(tokens) == 4 and tokens[3] != "tag"):
-                if len(tokens) >= 4 and tokens[3] == "tag":
-                    return (
-                        "Available:\n\n"
-                        "  <key> <value>  Set a tag. Example: tag env oci\n"
-                    )
-                return (
-                    "Available settings:\n\n"
-                    "  label   Administrator display label\n"
-                    "  note    Administrator description\n"
-                    "  tag     Key/value metadata\n"
-                )
-            if len(tokens) >= 4 and tokens[3] == "tag":
-                cid = tokens[2] if len(tokens) > 2 else "<ID>"
-                return (
-                    "Usage:\n"
-                    "  set client <ID> tag <key> <value>\n\n"
-                    "Purpose:\n"
-                    "  Add or replace one client metadata tag.\n\n"
-                    "Example:\n"
-                    "  set client %s tag env production\n\n"
-                    "Remove:\n"
-                    "  unset client %s tag env\n"
-                    % (cid, cid)
-                )
         if tokens[1] == "service":
             return _fmt_available(
                 [
@@ -1604,57 +1556,12 @@ def context_help(tokens, role, names=None, clients=None):
             "  note    Administrator description\n"
             "  tag     Key/value metadata\n"
         )
-    if verb == "create":
-        if len(tokens) >= 2 and tokens[1] == "zero-touch":
-            return (
-                "Zero-touch enrollment\n"
-                "=====================\n\n"
-                "Usage:\n"
-                "  create zero-touch\n\n"
-                "Starts a guided workflow to generate a one-line Zero-touch\n"
-                "client installation command (SSH, RDP, or chosen services).\n\n"
-                "Recommended for everyday client onboarding.\n"
-            )
-        if len(tokens) >= 2 and tokens[1] == "enrollment":
-            return (
-                "Manual Enrollment Code\n"
-                "======================\n\n"
-                "Usage:\n"
-                "  enrollment create\n"
-                "Generate a Manual Enrollment Code for interactive client install.\n"
-                "For everyday onboarding prefer: create zero-touch\n"
-            )
-        if len(tokens) >= 2 and tokens[1] == "enrollments":
-            return (
-                "Bulk enrollment\n"
-                "===============\n\n"
-                "Usage:\n"
-                "  enrollment bulk --count N\n"
-                "  enrollment bulk --csv FILE\n"
-            )
-        if len(tokens) >= 2 and tokens[1] == "backup":
-            return "Usage:\n  create backup [path]\n"
-        return _fmt_available(
-            [
-                ("zero-touch", "Zero-touch enrollment (recommended)"),
-                ("enrollment", "Manual Enrollment Code"),
-                ("enrollments", "Bulk enrollment"),
-                ("backup", "Server backup"),
-            ]
-        )
     if verb == "update":
         rows = [
             ("project", "Update project management tools"),
             ("frp", "Update the FRP binary"),
         ]
         return _fmt_available(rows)
-    if verb == "release":
-        return _fmt_available(
-            [
-                ("client", "Release all reserved ports for a client"),
-                ("service", "Release one service reservation"),
-            ]
-        )
     if verb == "revoke":
         return _fmt_available(
             [
@@ -1697,8 +1604,6 @@ def _context_client_list(names, clients):
 
 def _concise_root(role):
     return CATALOG.concise_root(role)
-
-
 
 
 def canonical_root(token):
@@ -2138,21 +2043,9 @@ def match(tokens, role, names=None, clients=None):
         # it must preserve the same ownership guidance as executing the
         # command itself.
         client, server = _role_parts(role)
-        if (
-            len(raw_focus) >= 3
-            and raw_focus[:2] == ["system", "diagnostics"]
-            and client
-            and not server
-            and raw_focus[2] in ("control-plane", "mcp")
-        ):
-            return {
-                "status": "role",
-                "need": "server",
-                "command": " ".join(raw_focus[:3]),
-                "message": _ownership_error_message(
-                    ("system", "diagnostics", raw_focus[2]), "server"
-                ),
-            }
+        if client and not server and raw_focus[:2] == ["system", "diagnostics"] and raw_focus[2:3] in (
+                ["control-plane"], ["mcp"]):
+            return _match_system(raw_focus, role)
         exact_cmd = CATALOG.find(raw_focus, include_aliases=True) if raw_focus else None
         if exact_cmd is not None and not CATALOG.role_allows(exact_cmd["roles"], role):
             path = tuple(exact_cmd.get("path") or ())
@@ -2301,13 +2194,9 @@ def match(tokens, role, names=None, clients=None):
         if verb == "unset" and client:
             return fn(tokens, role, names)
         return {"status": "role", "need": "server", "command": verb}
-    if verb in ("apply", "discard", "sync", "pause", "resume", "restart", "autostart", "proxy") and not client:
-        return {"status": "role", "need": "client", "command": verb}
     if verb in ("enable", "disable"):
         if not client and not server:
             return {"status": "role", "need": "client or server", "command": verb}
-    if verb == "add" and not client and not server:
-        return {"status": "role", "need": "client or server", "command": verb}
     return fn(tokens, role, names)
 
 
@@ -2322,42 +2211,6 @@ def _match_test(tokens, role, names=None):
     target = tokens[1]
     if target in CONTROL_PLANE_TEST:
         return _control_plane_ok(tokens)
-    if target in ("access", "acl"):
-        if len(tokens) < 5:
-            return {
-                "status": "incomplete",
-                "message": (
-                    "Missing arguments.\n\n"
-                    "Usage:\n"
-                    "  test acl <CLIENT> <SERVICE> <SOURCE-IP>\n\n"
-                    "Example:\n"
-                    "  test acl dp1 ssh 10.10.10.25\n\n"
-                    "This checks ACL policy only.\n"
-                    "It does not open a live connection."
-                ),
-            }
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["test"] + list(tokens[2:]),
-        }
-    if target == "internet":
-        return _egress_explain_passthrough(list(tokens[2:]))
-    if target == "fixed-tcp":
-        if len(tokens) < 4:
-            return incomplete(
-                "Missing arguments.",
-                ["test fixed-tcp <ENTRY> <SOURCE-IP>"],
-                examples=["test fixed-tcp vendor-license 10.10.30.25"],
-            )
-        return {
-            "status": "ok",
-            "action": "egress_cmd",
-            "passthrough": ["tcp", "explain"] + list(tokens[2:]),
-        }
-    # Legacy absorbed forms after to_internal may already be explain/egress.
-    if target == "egress":
-        return _egress_explain_passthrough(list(tokens[2:]))
     return incomplete("Unknown test target.", ["test <target> ..."], avail)
 
 
@@ -2404,24 +2257,6 @@ def _match_explain_egress(tokens, role, names=None):
 
 def _match_access_root(tokens, role, names=None):
     pt = list(tokens[1:])
-    if pt and pt[0] == "remove-expired":
-        if len(pt) < 2:
-            return incomplete(
-                "Missing ACL.",
-                ["system cleanup access-rule <RULE> expired"],
-            )
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["remove-expired", pt[1]] + list(pt[2:]),
-            "confirm_expired": True,
-        }
-    if pt and pt[0] == "log" and len(pt) < 3:
-        return incomplete(
-            "Missing arguments.",
-            ["show access-log <CLIENT> <SERVICE>"],
-            examples=["show access-log dp1 ssh"],
-        )
     if pt and pt[0] == "test" and len(pt) < 4:
         return incomplete(
             "Missing arguments.",
@@ -2433,44 +2268,6 @@ def _match_access_root(tokens, role, names=None):
 
 def _match_egress_root(tokens, role, names=None):
     pt = list(tokens[1:])
-    # Guided Fixed TCP create: egress tcp create <NAME>
-    if len(pt) >= 2 and pt[0] == "tcp" and pt[1] == "create":
-        if len(pt) < 3:
-            return incomplete(
-                "Missing Fixed TCP name.",
-                ["set fixed-tcp <NAME>"],
-            )
-        return {
-            "status": "ok",
-            "action": "create_egress_tcp",
-            "name": pt[2],
-            "passthrough": list(pt[3:]),
-        }
-    if len(pt) >= 2 and pt[0] == "tcp" and pt[1] == "delete":
-        if len(pt) < 3:
-            return incomplete(
-                "Missing Fixed TCP entry.",
-                ["unset fixed-tcp <ENTRY>"],
-            )
-        return {
-            "status": "ok",
-            "action": "delete_egress_tcp",
-            "name": pt[2],
-            "passthrough": list(pt[3:]),
-        }
-    if len(pt) >= 2 and pt[0] == "tcp" and pt[1] == "explain":
-        if len(pt) < 4:
-            return incomplete(
-                "Missing arguments.",
-                ["test fixed-tcp <ENTRY> <SOURCE-IP>"],
-                examples=["test fixed-tcp vendor-license 10.10.30.25"],
-            )
-    if len(pt) >= 1 and pt[0] == "explain" and len(pt) < 4:
-        return incomplete(
-            "Missing arguments.",
-            ["test internet <SOURCE-IP> <HOST> <PORT> [PROTOCOL]"],
-            examples=["test internet 10.10.20.25 archive.ubuntu.com 443 https"],
-        )
     return {"status": "ok", "action": "egress_cmd", "passthrough": pt}
 
 
@@ -2548,13 +2345,11 @@ def _match_system(tokens, role, names=None):
         return {"status": "ok", "action": "show_server_status", "passthrough": []}
     if op == "diagnostics":
         client, server = _role_parts(role)
-        if len(tokens) > 2 and client and not server and tokens[2] in ("control-plane", "mcp"):
-            return {
-                "status": "role",
-                "need": "server",
-                "command": "system diagnostics %s" % tokens[2],
-                "message": _ownership_error_message(("system", "diagnostics", tokens[2]), "server"),
-            }
+        if client and not server and len(tokens) > 2 and tokens[2] in ("control-plane", "mcp"):
+            # The scope exists, on the other role: naming that is more use than "unknown".
+            path = tuple(tokens[:3])
+            return {"status": "role", "need": "server", "command": " ".join(path),
+                    "message": _ownership_error_message(path, "server")}
         allowed_scopes = ("control-plane", "runtime", "mcp") if server else ("runtime",)
         if len(tokens) > 2 and tokens[2] not in allowed_scopes and not tokens[2].startswith("--"):
             examples = ["system diagnostics"] + [
@@ -2696,31 +2491,6 @@ def _match_show(tokens, role, names=None):
         return {"status": "ok", "action": "show_status", "passthrough": tokens[2:]}
     if resource == "version":
         return {"status": "ok", "action": "show_version"}
-    if resource == "clients":
-        if len(tokens) > 3:
-            return incomplete(
-                "Unexpected arguments.",
-                ["show clients", "show clients <GROUP>"],
-            )
-        if len(tokens) == 3:
-            group = tokens[2]
-            if str(group).startswith("-"):
-                return {
-                    "status": "error",
-                    "exit_code": 2,
-                    "message": (
-                        "Unknown input: %s\n\n"
-                        "Data Relay Link commands do not use --options.\n\n"
-                        "Run:\n  show clients <GROUP>\n"
-                        % group
-                    ),
-                }
-            return {
-                "status": "ok",
-                "action": "show_clients",
-                "passthrough": ["--group", group],
-            }
-        return {"status": "ok", "action": "show_clients", "passthrough": []}
     if resource == "groups":
         if len(tokens) > 2:
             return incomplete("Unexpected arguments.", ["show managed-host-groups"])
@@ -2731,62 +2501,6 @@ def _match_show(tokens, role, names=None):
         if len(tokens) > 3:
             return incomplete("Unexpected arguments.", ["show managed-host-group <GROUP>"])
         return {"status": "ok", "action": "show_group", "group": tokens[2]}
-    if resource == "profiles":
-        if len(tokens) > 2:
-            return incomplete("Unexpected arguments.", ["show profiles"])
-        return {"status": "ok", "action": "show_profiles"}
-    if resource in ("profile", "service-profile"):
-        if len(tokens) < 3:
-            return incomplete("Missing profile selector.", ["show profile <PROFILE>"])
-        if len(tokens) > 3:
-            return incomplete("Unexpected arguments.", ["show profile <PROFILE>"])
-        return {"status": "ok", "action": "show_profile", "profile": tokens[2]}
-    if resource == "egress-profiles":
-        if len(tokens) > 2:
-            return incomplete("Unexpected arguments.", ["show egress-profiles"])
-        return {"status": "ok", "action": "show_egress_profiles"}
-    if resource == "access-lists":
-        return {"status": "ok", "action": "access_cmd", "passthrough": ["list"] + list(tokens[2:])}
-    if resource == "access-list":
-        if len(tokens) < 3:
-            return incomplete("Missing ACL.", ["show acl <ACL>"])
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["show", tokens[2]] + list(tokens[3:]),
-        }
-    if resource == "access-service":
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["show-service"] + list(tokens[2:]),
-        }
-    if resource == "access-log":
-        if len(tokens) < 4:
-            return incomplete(
-                "Missing arguments.",
-                ["show access-log <CLIENT> <SERVICE>"],
-                examples=["show access-log dp1 ssh"],
-            )
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["log"] + list(tokens[2:]),
-        }
-    if resource == "egress":
-        return {"status": "ok", "action": "egress_cmd", "passthrough": ["status"] + list(tokens[2:])}
-    if resource == "service-profiles":
-        if len(tokens) > 2:
-            return incomplete("Unexpected arguments.", ["show service-profiles"])
-        return {"status": "ok", "action": "show_profiles"}
-    if resource == "backups":
-        return incomplete("Use system backup / system restore.", ["system backup", "system restore <FILE>"])
-    if resource == "egress-profile":
-        if len(tokens) < 3:
-            return incomplete("Missing egress profile selector.", ["show egress-profile <PROFILE>"])
-        if len(tokens) > 3:
-            return incomplete("Unexpected arguments.", ["show egress-profile <PROFILE>"])
-        return {"status": "ok", "action": "show_egress_profile", "profile": tokens[2]}
     if resource == "enrollments":
         if len(tokens) > 2:
             return incomplete("Unexpected arguments.", ["show enrollments"])
@@ -2801,30 +2515,8 @@ def _match_show(tokens, role, names=None):
         return {"status": "ok", "action": "show_audit", "passthrough": list(tokens[2:])}
     if resource == "upstream":
         return {"status": "ok", "action": "show_upstream", "passthrough": tokens[2:]}
-    if resource == "services":
-        return {"status": "ok", "action": "show_services"}
     if resource == "info":
         return {"status": "ok", "action": "show_info"}
-    if resource in ("egress-tcp", "egress-tcp-entry"):
-        if resource == "egress-tcp" and len(tokens) == 2:
-            return {"status": "ok", "action": "egress_cmd", "passthrough": ["tcp", "list"]}
-        if len(tokens) < 3:
-            return incomplete("Missing Fixed TCP entry.", ["show fixed-tcp <ENTRY>"])
-        return {
-            "status": "ok",
-            "action": "egress_cmd",
-            "passthrough": ["tcp", "show", tokens[2]] + list(tokens[3:]),
-        }
-    if resource in ("egress-recipes", "egress-recipe"):
-        if resource == "egress-recipes":
-            return {"status": "ok", "action": "egress_cmd", "passthrough": ["recipe", "list"] + list(tokens[2:])}
-        if len(tokens) < 3:
-            return incomplete("Missing template.", ["show internet-template <TEMPLATE>"])
-        return {
-            "status": "ok",
-            "action": "egress_cmd",
-            "passthrough": ["recipe", "show", tokens[2]] + list(tokens[3:]),
-        }
     if resource == "client":
         if len(tokens) < 3:
             return missing_client_help(
@@ -2839,17 +2531,6 @@ def _match_show(tokens, role, names=None):
         view = tokens[3] if len(tokens) > 3 else "overview"
         if view in ("info",):
             view = "overview"
-        if view not in ("overview", "services", "tags", "groups"):
-            return incomplete(
-                "Unknown client view.",
-                [
-                    "show client <ID>",
-                    "show client <ID> services",
-                    "show client <ID> tags",
-                    "show client <ID> groups",
-                ],
-                ["services", "tags", "groups"],
-            )
         return {
             "status": "ok",
             "action": "show_client",
@@ -2902,44 +2583,6 @@ def _match_set(tokens, role, names=None):
                 ["label", "note", "tag"],
             )
         prop = tokens[3]
-        if prop not in ("label", "note", "tag"):
-            return incomplete(
-                "Unknown client setting.",
-                [
-                    "set client <ID> label <value>",
-                    "set client <ID> note <value>",
-                    "set client <ID> tag <key> <value>",
-                ],
-                ["label", "note", "tag"],
-            )
-        if prop == "tag":
-            if len(tokens) < 5:
-                return incomplete(
-                    "Missing tag key.",
-                    ["set client <ID> tag <key> <value>"],
-                    tip="drlink help set",
-                )
-            if len(tokens) == 5 and "=" in tokens[4]:
-                value = tokens[4]
-            elif len(tokens) < 6:
-                return incomplete(
-                    "Missing tag value.",
-                    ["set client <ID> tag <key> <value>"],
-                )
-            elif len(tokens) == 6:
-                value = "%s=%s" % (tokens[4], tokens[5])
-            else:
-                return {
-                    "status": "error",
-                    "message": "Too many arguments. Quote values that contain spaces.",
-                }
-            return {
-                "status": "ok",
-                "action": "set_client",
-                "client": tokens[2],
-                "property": "tag",
-                "value": value,
-            }
         if len(tokens) < 5:
             return incomplete(
                 "Missing %s value." % prop,
@@ -2963,12 +2606,6 @@ def _match_set(tokens, role, names=None):
             return {"status": "role", "need": "server", "command": "set managed-host-group"}
         if len(tokens) < 3:
             return incomplete("Missing group selector.", ["set managed-host-group <GROUP> name|description <value>"])
-        if len(tokens) < 4 or tokens[3] not in ("name", "description"):
-            return incomplete(
-                "Missing or unknown group property.",
-                ["set managed-host-group <GROUP> name|description <value>"],
-                ["name", "description"],
-            )
         if len(tokens) < 5:
             return incomplete("Missing value.", ["set managed-host-group <GROUP> %s <value>" % tokens[3]])
         if len(tokens) > 5:
@@ -2977,32 +2614,6 @@ def _match_set(tokens, role, names=None):
             "status": "ok",
             "action": "set_group",
             "group": tokens[2],
-            "property": tokens[3],
-            "value": tokens[4],
-        }
-    if resource in ("profile", "service-profile"):
-        props = [
-            "name", "description", "preset", "target-host", "target-port",
-            "health-type", "health-timeout", "health-interval", "health-max-failed", "health-path",
-        ]
-        if not server:
-            return {"status": "role", "need": "server", "command": "set profile"}
-        if len(tokens) < 3:
-            return incomplete("Missing profile selector.", ["set profile <PROFILE> <prop> <value>"])
-        if len(tokens) < 4 or tokens[3] not in props:
-            return incomplete(
-                "Missing or unknown profile property.",
-                ["set profile <PROFILE> <prop> <value>"],
-                props,
-            )
-        if len(tokens) < 5:
-            return incomplete("Missing value.", ["set profile <PROFILE> %s <value>" % tokens[3]])
-        if len(tokens) > 5:
-            return {"status": "error", "message": "Too many arguments. Quote values that contain spaces."}
-        return {
-            "status": "ok",
-            "action": "set_profile",
-            "profile": tokens[2],
             "property": tokens[3],
             "value": tokens[4],
         }
@@ -3031,122 +2642,6 @@ def _match_set(tokens, role, names=None):
             "property": tokens[3],
             "value": tokens[4],
         }
-    if resource == "access-list":
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing ACL.",
-                ["set acl <ACL>"],
-                examples=["set acl office-network"],
-            )
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["edit-info"] + list(tokens[2:]),
-        }
-    if resource == "acl":
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing ACL.",
-                [
-                    "set acl <ACL>",
-                    "set acl <ACL> source <IP-or-CIDR>",
-                    "set acl <ACL> service <CLIENT> <SERVICE>",
-                ],
-                examples=[
-                    "set acl office-network",
-                    "set acl office-network source 10.10.10.0/24",
-                    "set acl office-network service dp1 ssh",
-                ],
-            )
-        # Name-only create is rewritten before match; leftover nested forms
-        # should not reach here without rewrite.
-        return incomplete(
-            "Unknown ACL operation.",
-            [
-                "set acl <ACL>",
-                "set acl <ACL> name <VALUE>",
-                "set acl <ACL> description <VALUE>",
-                "set acl <ACL> source <IP-or-CIDR>",
-                "set acl <ACL> service <CLIENT> <SERVICE>",
-            ],
-        )
-    if resource == "access-source":
-        if len(tokens) < 3:
-            return incomplete("Missing ACL.", ["set acl <ACL> source <IP-or-CIDR>"])
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["replace-source"] + list(tokens[2:]),
-        }
-    if resource == "access-assign":
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["assign"] + list(tokens[2:]),
-        }
-    if resource == "access-public":
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["public"] + list(tokens[2:]),
-        }
-    if resource == "egress-profile":
-        if not server:
-            return {"status": "role", "need": "server", "command": "set internet-profile"}
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing Internet Access profile.",
-                [
-                    "set internet-profile <PROFILE>",
-                    "set internet-profile <PROFILE> source <CIDR>",
-                    "set internet-profile <PROFILE> destination <FQDN> <PORT> <PROTOCOL>",
-                    "set internet-profile <PROFILE> enabled",
-                ],
-                examples=[
-                    "set internet-profile ubuntu-update",
-                    "set internet-profile ubuntu-update source 10.10.20.0/24",
-                ],
-            )
-        # Canonical property form.
-        if len(tokens) >= 4 and tokens[3] in ("name", "description"):
-            if len(tokens) < 5:
-                return incomplete(
-                    "Missing value.",
-                    ["set internet-profile <PROFILE> %s <value>" % tokens[3]],
-                )
-            if len(tokens) > 5:
-                return {
-                    "status": "error",
-                    "message": "Too many arguments. Quote values that contain spaces.",
-                }
-            return {
-                "status": "ok",
-                "action": "set_egress_profile",
-                "profile": tokens[2],
-                "passthrough": ["--%s" % tokens[3], tokens[4]],
-            }
-        return {
-            "status": "ok",
-            "action": "set_egress_profile",
-            "profile": tokens[2],
-            "passthrough": tokens[3:],
-        }
-    if resource == "internet-profile":
-        if not server:
-            return {"status": "role", "need": "server", "command": "set internet-profile"}
-        return incomplete(
-            "Missing Internet Access profile.",
-            [
-                "set internet-profile <PROFILE>",
-                "set internet-profile <PROFILE> source <CIDR>",
-                "set internet-profile <PROFILE> destination <FQDN> <PORT> <PROTOCOL>",
-                "set internet-profile <PROFILE> enabled",
-            ],
-            examples=[
-                "set internet-profile ubuntu-update",
-                "set internet-profile ubuntu-update source 10.10.20.0/24",
-            ],
-        )
     if resource == "server":
         if not server:
             return {"status": "role", "need": "server", "command": "set server"}
@@ -3335,13 +2830,6 @@ def _match_unset(tokens, role, names=None):
                 "client": tokens[2],
                 "passthrough": list(tokens[3:]),
             }
-        if prop == "trust":
-            return {
-                "status": "ok",
-                "action": "revoke_client",
-                "client": tokens[2],
-                "passthrough": tokens[4:],
-            }
         if prop == "service":
             if len(tokens) < 5:
                 return incomplete(
@@ -3366,19 +2854,6 @@ def _match_unset(tokens, role, names=None):
                 "client": tokens[2],
                 "group": tokens[4],
             }
-        if prop not in ("label", "note", "tag"):
-            return incomplete(
-                "Unknown client setting.",
-                [
-                    "unset client <CLIENT> trust",
-                    "unset client <CLIENT> service <SERVICE>",
-                    "unset client <CLIENT> group <GROUP>",
-                    "unset client <CLIENT> label|note|tag",
-                ],
-                ["trust", "service", "group", "label", "note", "tag"],
-            )
-        if prop == "tag" and len(tokens) < 5:
-            return incomplete("Missing tag key.", ["unset client <CLIENT> tag <KEY>"])
         return {
             "status": "ok",
             "action": "unset_client",
@@ -3386,27 +2861,6 @@ def _match_unset(tokens, role, names=None):
             "property": prop,
             "value": tokens[4] if prop == "tag" else "",
         }
-    if resource in ("acl", "access-rule", "access-list"):
-        return incomplete(
-            "Missing ACL.",
-            [
-                "unset acl <ACL>",
-                "unset acl <ACL> source <IP-or-CIDR>",
-                "unset acl <ACL> service <CLIENT> <SERVICE>",
-            ],
-            examples=["unset acl office-network"],
-        )
-    if resource in ("internet-profile", "egress-profile"):
-        return incomplete(
-            "Missing Internet Access profile.",
-            [
-                "unset internet-profile <PROFILE>",
-                "unset internet-profile <PROFILE> enabled",
-                "unset internet-profile <PROFILE> source <CIDR>",
-                "unset internet-profile <PROFILE> destination <FQDN> <PORT> [PROTOCOL]",
-            ],
-            examples=["unset internet-profile ubuntu-update"],
-        )
     # Other unset forms should normally be rewritten by to_internal.
     return incomplete(
         "Unknown unset resource.",
@@ -3453,51 +2907,6 @@ def _match_create(tokens, role, names=None):
         return {
             "status": "ok",
             "action": "create_group",
-            "name": tokens[2],
-            "description": description,
-        }
-    if resource in ("profile", "service-profile"):
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing profile name.",
-                ["create service-profile <name>"],
-            )
-        return {
-            "status": "ok",
-            "action": "create_profile",
-            "name": tokens[2],
-            "passthrough": tokens[3:],
-        }
-    if resource == "access-list":
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing ACL name.",
-                ["set acl <ACL>"],
-                examples=["set acl office-network"],
-            )
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["create"] + list(tokens[2:]),
-        }
-    if resource == "egress-profile":
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing Internet Access profile name.",
-                ["set internet-profile <PROFILE>"],
-                examples=["set internet-profile ubuntu-update"],
-            )
-        description = ""
-        if len(tokens) > 3:
-            if len(tokens) != 5 or tokens[3] != "--description":
-                return incomplete(
-                    "Unexpected arguments.",
-                    ["create egress-profile <name>"],
-                )
-            description = tokens[4]
-        return {
-            "status": "ok",
-            "action": "create_egress_profile",
             "name": tokens[2],
             "description": description,
         }
@@ -3630,8 +3039,6 @@ def _match_update(tokens, role, names=None):
                 "message": "Data Relay Link commands do not use --options.",
             }
         action = "update_project" if resource in ("product", "project") else "update_frp"
-        if resource in ("frp", "engine") and not server and not client_role:
-            return {"status": "role", "need": "client or server", "command": "update engine"}
         return {"status": "ok", "action": action, "passthrough": tokens[2:]}
     avail = ["product", "engine"]
     return incomplete(
@@ -3659,203 +3066,14 @@ def _match_restore(tokens, role, names=None):
     return {"status":"ok","action":"restore_backup","path":rest[0],"passthrough":[]}
 
 
-
 def _match_add(tokens, role, names=None):
     client_role, server = _role_parts(role)
     if len(tokens) >= 2 and tokens[1] == "service" and client_role:
         return {"status": "ok", "action": "add_service", "passthrough": tokens[2:]}
-    if len(tokens) >= 2 and tokens[1] == "egress-destination" and server:
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing egress profile.",
-                ["add egress-destination <PROFILE>"],
-                tip="Press Tab after \"add egress-destination \" to select a profile.",
-            )
-        # Profile only → guided prompt in frpctl. Full host/port may be provided positionally.
-        if len(tokens) == 3:
-            return {
-                "status": "ok",
-                "action": "add_egress_destination",
-                "profile": tokens[2],
-                "host": "",
-                "port": "",
-                "protocol": "",
-                "passthrough": [],
-                "guided": True,
-            }
-        if len(tokens) < 5:
-            return incomplete(
-                "Destination FQDN and port required.",
-                ["set internet-destination <PROFILE> <FQDN> <PORT> <PROTOCOL>"],
-            )
-        protocol = ""
-        passthrough = list(tokens[5:])
-        if passthrough and not str(passthrough[0]).startswith("-"):
-            proto = str(passthrough[0]).lower()
-            if proto not in ("http", "https", "tcp"):
-                return {
-                    "status": "error",
-                    "exit_code": 2,
-                    "message": (
-                        "Invalid PROTOCOL %r.\n\n"
-                        "PROTOCOL must be one of: http, https, tcp"
-                    )
-                    % passthrough[0],
-                }
-            protocol = proto
-            passthrough = passthrough[1:]
-        elif len(tokens) >= 5 and len(tokens) == 5:
-            return incomplete(
-                "PROTOCOL is required.",
-                ["set internet-destination <PROFILE> <FQDN> <PORT> <PROTOCOL>"],
-                ["http", "https", "tcp"],
-            )
-        return {
-            "status": "ok",
-            "action": "add_egress_destination",
-            "profile": tokens[2],
-            "host": tokens[3],
-            "port": tokens[4],
-            "protocol": protocol,
-            "passthrough": passthrough,
-        }
-    if len(tokens) >= 2 and tokens[1] == "egress-source" and server:
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing egress profile.",
-                ["add egress-source <PROFILE>"],
-            )
-        if len(tokens) == 3:
-            return {
-                "status": "ok",
-                "action": "add_egress_source",
-                "profile": tokens[2],
-                "cidr": "",
-                "passthrough": [],
-                "guided": True,
-            }
-        return {
-            "status": "ok",
-            "action": "add_egress_source",
-            "profile": tokens[2],
-            "cidr": tokens[3],
-            "passthrough": tokens[4:],
-        }
-    if len(tokens) >= 2 and tokens[1] == "access-source" and server:
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing Access Rule.",
-                ["set access-source <RULE> <SOURCE>"],
-            )
-        if len(tokens) == 3:
-            return {
-                "status": "ok",
-                "action": "access_cmd",
-                "passthrough": ["add-source", tokens[2]],
-                "guided": True,
-            }
-        # Flag form: add access-source <LIST> --name … --source …
-        if str(tokens[3]).startswith("-"):
-            return {
-                "status": "ok",
-                "action": "access_cmd",
-                "passthrough": ["add-source", tokens[2]] + list(tokens[3:]),
-                "guided": False,
-            }
-        # Positional: add access-source <LIST> <SOURCE> [flags…]
-        source = tokens[3]
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": [
-                "add-source",
-                tokens[2],
-                "--name",
-                source,
-                "--source",
-                source,
-            ]
-            + list(tokens[4:]),
-            "guided": False,
-        }
     if len(tokens) >= 2 and tokens[1] == "client" and server:
         if len(tokens) < 5 or tokens[3] != "group":
             return incomplete("Missing group.", ["add client <CLIENT> group <GROUP>"])
         return {"status": "ok", "action": "add_group_member", "client": tokens[2], "group": tokens[4]}
-    if len(tokens) >= 2 and tokens[1] == "egress-profile" and server:
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing egress profile selector.",
-                [
-                    "add egress-profile <PROFILE> destination <FQDN> <PORT>",
-                    "add egress-profile <PROFILE> source <CIDR>",
-                ],
-            )
-        if len(tokens) < 4:
-            return incomplete(
-                "Missing destination|source.",
-                [
-                    "add egress-profile <PROFILE> destination <FQDN> <PORT>",
-                    "add egress-profile <PROFILE> source <CIDR>",
-                ],
-                ["destination", "source"],
-            )
-        kind = tokens[3]
-        if kind == "destination":
-            if len(tokens) < 6:
-                return incomplete(
-                    "Missing destination host/port.",
-                    ["add egress-profile <PROFILE> destination <FQDN> <PORT> [--protocol http|https]"],
-                )
-            # Allow trailing option flags after host/port (e.g. --protocol).
-            idx = 6
-            while idx < len(tokens):
-                if not str(tokens[idx]).startswith("-"):
-                    return incomplete(
-                        "Unexpected arguments.",
-                        ["add egress-profile <PROFILE> destination <FQDN> <PORT> [--protocol http|https]"],
-                    )
-                idx += 1
-                if idx < len(tokens) and not str(tokens[idx]).startswith("-"):
-                    idx += 1
-            return {
-                "status": "ok",
-                "action": "add_egress_destination",
-                "profile": tokens[2],
-                "host": tokens[4],
-                "port": tokens[5],
-                "passthrough": tokens[6:],
-            }
-        if kind == "source":
-            if len(tokens) < 5:
-                return incomplete(
-                    "Missing source CIDR.",
-                    ["add egress-profile <PROFILE> source <CIDR> [--name NAME]"],
-                )
-            idx = 5
-            while idx < len(tokens):
-                if not str(tokens[idx]).startswith("-"):
-                    return incomplete(
-                        "Unexpected arguments.",
-                        ["add egress-profile <PROFILE> source <CIDR> [--name NAME]"],
-                    )
-                idx += 1
-                if idx < len(tokens) and not str(tokens[idx]).startswith("-"):
-                    idx += 1
-            return {
-                "status": "ok",
-                "action": "add_egress_source",
-                "profile": tokens[2],
-                "cidr": tokens[4],
-                }
-        return incomplete(
-            "Unknown egress-profile add target.",
-            [
-                "add egress-profile <PROFILE> destination <FQDN> <PORT>",
-                "add egress-profile <PROFILE> source <CIDR>",
-            ],
-            ["destination", "source"],
-        )
     available = []
     if client_role:
         available.append("service")
@@ -3876,160 +3094,6 @@ def _match_add(tokens, role, names=None):
 
 def _match_remove(tokens, role, names=None):
     _, server = _role_parts(role)
-    if len(tokens) >= 2 and tokens[1] == "egress-destination" and server:
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing Internet Access profile.",
-                ["unset internet-destination <PROFILE> <FQDN> <PORT> [PROTOCOL]"],
-            )
-        if len(tokens) < 4:
-            return {
-                "status": "ok",
-                "action": "remove_egress_destination",
-                "profile": tokens[2],
-                "destination": "",
-                "host": "",
-                "port": "",
-                "protocol": "",
-                "passthrough": [],
-                "guided": True,
-            }
-        # Legacy selector form: remove egress-destination PROFILE SELECTOR
-        if len(tokens) == 4:
-            return {
-                "status": "ok",
-                "action": "remove_egress_destination",
-                "profile": tokens[2],
-                "destination": tokens[3],
-                "host": "",
-                "port": "",
-                "protocol": "",
-                "passthrough": [],
-            }
-        # Public form: PROFILE FQDN PORT [PROTOCOL]
-        protocol = ""
-        extra = list(tokens[5:])
-        if extra and not str(extra[0]).startswith("-"):
-            proto = str(extra[0]).lower()
-            if proto not in ("http", "https", "tcp"):
-                return {
-                    "status": "error",
-                    "exit_code": 2,
-                    "message": (
-                        "Invalid PROTOCOL %r.\n\n"
-                        "PROTOCOL must be one of: http, https, tcp"
-                    )
-                    % extra[0],
-                }
-            protocol = proto
-            extra = extra[1:]
-        return {
-            "status": "ok",
-            "action": "remove_egress_destination",
-            "profile": tokens[2],
-            "destination": "%s:%s" % (tokens[3], tokens[4]),
-            "host": tokens[3],
-            "port": tokens[4],
-            "protocol": protocol,
-            "passthrough": extra,
-        }
-    if len(tokens) >= 2 and tokens[1] == "egress-source" and server:
-        if len(tokens) < 3:
-            return incomplete("Missing egress profile.", ["remove egress-source <PROFILE> <SELECTOR>"])
-        if len(tokens) < 4:
-            return {
-                "status": "ok",
-                "action": "remove_egress_source",
-                "profile": tokens[2],
-                "source": "",
-                "passthrough": [],
-                "guided": True,
-            }
-        return {
-            "status": "ok",
-            "action": "remove_egress_source",
-            "profile": tokens[2],
-            "source": tokens[3],
-            "passthrough": tokens[4:],
-        }
-    if len(tokens) >= 2 and tokens[1] == "access-source" and server:
-        if len(tokens) < 3:
-            return incomplete("Missing Access Rule.", ["unset access-source <RULE> <SOURCE>"])
-        if len(tokens) == 3:
-            return {
-                "status": "ok",
-                "action": "access_cmd",
-                "passthrough": ["remove-source", tokens[2]],
-                "guided": True,
-            }
-        # Flag form: remove access-source <LIST> --source …
-        if str(tokens[3]).startswith("-"):
-            return {
-                "status": "ok",
-                "action": "access_cmd",
-                "passthrough": ["remove-source", tokens[2]] + list(tokens[3:]),
-                "guided": False,
-            }
-        source = tokens[3]
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["remove-source", tokens[2], "--source", source] + list(tokens[4:]),
-            "guided": False,
-        }
-    if len(tokens) >= 2 and tokens[1] == "egress-profile" and server:
-        if len(tokens) < 5:
-            return incomplete(
-                "Missing egress remove arguments.",
-                [
-                    "remove egress-profile <PROFILE> destination <SELECTOR>",
-                    "remove egress-profile <PROFILE> source <SELECTOR>",
-                ],
-                ["destination", "source"],
-            )
-        kind = tokens[3]
-        if kind == "destination" and len(tokens) >= 5:
-            idx = 5
-            while idx < len(tokens):
-                if not str(tokens[idx]).startswith("-"):
-                    return incomplete(
-                        "Unexpected arguments.",
-                        ["remove egress-profile <PROFILE> destination <SELECTOR> [--yes]"],
-                    )
-                idx += 1
-                if idx < len(tokens) and not str(tokens[idx]).startswith("-"):
-                    idx += 1
-            return {
-                "status": "ok",
-                "action": "remove_egress_destination",
-                "profile": tokens[2],
-                "destination": tokens[4],
-                }
-        if kind == "source" and len(tokens) >= 5:
-            idx = 5
-            while idx < len(tokens):
-                if not str(tokens[idx]).startswith("-"):
-                    return incomplete(
-                        "Unexpected arguments.",
-                        ["remove egress-profile <PROFILE> source <SELECTOR> [--yes]"],
-                    )
-                idx += 1
-                if idx < len(tokens) and not str(tokens[idx]).startswith("-"):
-                    idx += 1
-            return {
-                "status": "ok",
-                "action": "remove_egress_source",
-                "profile": tokens[2],
-                "source": tokens[4],
-                }
-        return incomplete(
-            "Unknown egress-profile remove target.",
-            [
-                "remove egress-profile <PROFILE> destination <SELECTOR> [--yes]",
-                "remove egress-profile <PROFILE> source <SELECTOR> [--yes]",
-            ],
-            ["destination", "source"],
-        )
     if len(tokens) < 5 or tokens[1] != "client" or tokens[3] != "group":
         avail = ["client"]
         if server:
@@ -4066,21 +3130,6 @@ def _match_delete(tokens, role, names=None):
                 tip="Revoke active enrollments first with: revoke enrollment <ID>",
             )
         return {"status": "ok", "action": "purge_enrollment", "id": tokens[2]}
-    if tokens[1] == "access-list":
-        if len(tokens) < 3:
-            return incomplete("Missing access list.", ["delete access-list <LIST>"])
-        return {
-            "status": "ok",
-            "action": "access_cmd",
-            "passthrough": ["delete", tokens[2]] + list(tokens[3:]),
-        }
-    if tokens[1] == "service-profile":
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing profile selector.",
-                ["delete service-profile <PROFILE>"],
-            )
-        return {"status": "ok", "action": "delete_profile", "profile": tokens[2]}
     if tokens[1] == "group":
         if len(tokens) < 3:
             return incomplete(
@@ -4095,33 +3144,6 @@ def _match_delete(tokens, role, names=None):
             "status": "ok",
             "action": "delete_group",
             "group": tokens[2],
-            "passthrough": tokens[3:],
-        }
-    if tokens[1] == "profile":
-        if len(tokens) < 3:
-            return incomplete("Missing profile selector.", ["delete profile <PROFILE>"], ["profile"])
-        return {"status": "ok", "action": "delete_profile", "profile": tokens[2]}
-    if tokens[1] == "egress-profile":
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing egress profile selector.",
-                ["delete egress-profile <PROFILE> [--yes]"],
-                ["egress-profile"],
-            )
-        idx = 3
-        while idx < len(tokens):
-            if not str(tokens[idx]).startswith("-"):
-                return incomplete(
-                    "Unexpected arguments.",
-                    ["delete egress-profile <PROFILE> [--yes]"],
-                )
-            idx += 1
-            if idx < len(tokens) and not str(tokens[idx]).startswith("-"):
-                idx += 1
-        return {
-            "status": "ok",
-            "action": "delete_egress_profile",
-            "profile": tokens[2],
             "passthrough": tokens[3:],
         }
     return incomplete(
@@ -4147,8 +3169,6 @@ def _match_enable_disable(tokens, role, names=None):
     verb = tokens[0]
     client_role, server = _role_parts(role)
     profile_resource = None
-    if len(tokens) >= 2 and tokens[1] in ("internet-profile", "egress-profile") and server:
-        profile_resource = tokens[1]
     if profile_resource is not None:
         public_resource = "internet-profile"
         if len(tokens) < 3:
@@ -4912,11 +3932,6 @@ def _canonical_completion(
             if len(filled) == 2:
                 return _filter(["public-hostname", "bootstrap-hostname", "publication-domain"], prefix)
         return []
-    if verb == "create":
-        if len(filled) == 1:
-            return _filter(_create_resources(role), prefix)
-        # Public UX is guided — never offer --options after create resources.
-        return []
     if verb == "revoke":
         if len(filled) == 1:
             return _filter(["client", "enrollment"], prefix)
@@ -4929,17 +3944,6 @@ def _canonical_completion(
         if filled[1] == "enrollments" and len(filled) == 2:
             return []
         return []
-    if verb == "release":
-        if len(filled) == 1:
-            return _filter(["client", "service"], prefix)
-        if filled[1] == "client" and len(filled) == 2:
-            return _filter(names, prefix)
-        if filled[1] == "service":
-            if len(filled) == 2:
-                return _filter(names, prefix)
-            if len(filled) == 3:
-                return _filter(services.get(filled[2], []), prefix)
-        return []
     if verb == "update":
         if len(filled) == 1:
             return _filter(["product", "project", "engine", "frp"], prefix)
@@ -4950,34 +3954,11 @@ def _canonical_completion(
         if len(filled) == 1:
             return _filter(["backup"], prefix)
         return []
-    if verb == "add":
-        if len(filled) == 1:
-            items = []
-            if client:
-                items.append("service")
-            if server:
-                items.append("client")
-            return _filter(items, prefix)
-        if filled[1] == "client" and server:
-            if len(filled) == 2:
-                return _filter(names, prefix)
-            if len(filled) == 3:
-                return _filter(["group"], prefix)
-            if len(filled) == 4:
-                return _filter(groups, prefix)
-        if filled[1] == "service" and client:
-            return _filter(
-                ["--preset", "--id", "--name", "--target-host", "--target-port"],
-                prefix,
-            )
-        return []
     if verb in ("enable", "disable"):
         if len(filled) == 1:
             return _filter(["service", "internet-profile"], prefix)
         if filled[1] == "service" and len(filled) == 2:
             return _filter(local_services, prefix)
-        if filled[1] in ("internet-profile", "egress-profile") and len(filled) == 2:
-            return _filter(egress_profiles or [], prefix)
         return []
     if verb == "remove":
         if len(filled) == 1:
@@ -4990,19 +3971,9 @@ def _canonical_completion(
             if len(filled) == 4:
                 return _filter(groups, prefix)
         return []
-    if verb in ("delete", "rename"):
-        if len(filled) == 1:
-            return _filter(["group"], prefix)
-        if filled[1] == "group" and len(filled) == 2:
-            return _filter(groups, prefix)
-        return []
-    if verb == "doctor":
-        return []
     if verb == "support-bundle":
         return []
     return []
-
-
 
 
 def complete_line(

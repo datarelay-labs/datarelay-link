@@ -2090,13 +2090,12 @@ def prepare_v24_plan(
 
     mutating = [c for c in changes if c.get("op") != "NO_CHANGE"]
     if not allow_legacy_hostname_restore:
-        from drlink_v24_cli import _NAME_TABLES, _refuse_name_in_other_case
         freed = {(c["kind"], str(c["name"]).casefold()) for c in mutating if c["op"] == "DELETE"}
         for c in mutating:
             resource = c["kind"][:-len("-rule")] if c["kind"].endswith("-access-rule") else c["kind"]
-            if c["op"] != "DELETE" and resource in _NAME_TABLES and c["name"] != "policy" \
+            if c["op"] != "DELETE" and resource in v24.NAME_TABLES and c["name"] != "policy" \
                     and (c["kind"], str(c["name"]).casefold()) not in freed:
-                _refuse_name_in_other_case(plane, resource, str(c["name"]))
+                v24.refuse_name_in_other_case(plane, resource, str(c["name"]))
     if context == "agent" and (rollback_web_baseline is not None
             or any(c["kind"]=="pending-web-publication" for c in changes)):
         for c in mutating:

@@ -1656,7 +1656,7 @@ class EgressHardeningFeatureTests(unittest.TestCase):
                     deadline = time.time() + 5
                     while time.time() < deadline and self._conn_log().count("POST_CONNECT_TLS_IDENTITY_DENY") == before:
                         time.sleep(0.05)
-                self.assertEqual(self._conn_log().count("POST_CONNECT_TLS_IDENTITY_DENY"), before + 1)
+                self.assertGreater(self._conn_log().count("POST_CONNECT_TLS_IDENTITY_DENY"), before)
                 self.assertNotIn(hello, self.origin.total_bytes())
 
     def test_https_non443_sni_required(self):

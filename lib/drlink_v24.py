@@ -8782,12 +8782,42 @@ def _accept_managed_receipt_acks(plane, sent: list, response: dict) -> None:
         pass
 
 
+NAME_TABLES = {
+    "network-object": ("Network Object", "objects", ""),
+    "network-group": ("Network Group", "object_groups", ""),
+    "service-object": ("Service Object", "service_objects", ""),
+    "service-group": ("Service Group", "service_groups", ""),
+    "permission-object": ("Permission Object", "permission_objects", ""),
+    "permission-group": ("Permission Group", "permission_groups", ""),
+    "remote-access": ("Remote Access Rule", "policy_rules", " AND plane = 'remote'"),
+    "internet-access": ("Internet Access Rule", "policy_rules", " AND plane = 'internet'"),
+    "ai-access": ("AI Access Rule", "ai_policy_rules", ""),
+    "ai-identity": ("AI Identity", "ai_principals", ""),
+    "remote-service": ("Remote Service", "agent_remote_services", ""),
+}
+
+
+def refuse_name_in_other_case(plane, res: str, name: str) -> None:
+    """``set`` with ``OFFICE`` must not silently change the stored ``office``."""
+    if res not in NAME_TABLES:
+        return
+    label, table, scope = NAME_TABLES[res]
+    row = plane.conn.execute(
+        "SELECT name FROM %s WHERE name = ? COLLATE NOCASE%s" % (table, scope), (name,)
+    ).fetchone()
+    if row is not None and str(row[0]).casefold() == name.casefold() and row[0] != name:
+        raise ControlPlaneError(
+            "ERROR:\n%s '%s' already exists. Names that differ only in letter case are the same name.\n\n"
+            "To change it, use: set %s %s\n\nNo changes were applied." % (label, row[0], res, row[0])
+        )
+
+
 def failed_server_request(plane, name: str) -> str:
     """Why the newest request of the Server for this Remote Service failed here; it stays on this Agent."""
     row = plane.conn.execute(
         "SELECT detail FROM agent_remote_service_request_receipts WHERE status='FAILED' "
         "AND lower(substr(detail,1,length(?)+1))=lower(?)||':' ORDER BY rowid DESC LIMIT 1", (name, name)).fetchone()
-    return str(row[0]).partition(": ")[2] if row else ""
+    return str(row["detail"]).partition(": ")[2] if row else ""
 
 
 def retry_managed_remote_service_receipts(plane, *, root: Optional[str] = None) -> Optional[dict]:

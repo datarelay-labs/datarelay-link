@@ -106,14 +106,14 @@ class AgentCompletionDeliveryTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         execute.assert_called_once()
 
-    def test_persistent_transient_failure_is_bounded_three_attempts(self):
-        with mock.patch.object(self.worker, "_claim", return_value=[self.job]), \
+    def test_persistent_transient_failure_ends_after_the_retry_time(self):
+        with mock.patch.object(agent, "COMPLETION_RETRY_SECONDS", 1.0), mock.patch.object(self.worker, "_claim", return_value=[self.job]), \
              mock.patch.object(agent, "execute_local", return_value={"result": "ALLOW"}) as execute, \
              mock.patch.object(self.worker, "_complete",
                                side_effect=ConnectionResetError("fixture")) as send:
             self.worker.run_once()
         execute.assert_called_once()
-        self.assertEqual(send.call_count, 3)
+        self.assertTrue(3 <= send.call_count <= 6, send.call_count)
 
     def test_expired_job_never_executes_or_retries_complete(self):
         expired = dict(self.job, deadline_at="2000-01-01T00:00:00Z")

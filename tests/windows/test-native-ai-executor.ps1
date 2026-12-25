@@ -171,14 +171,14 @@ try {
     Assert-FrpEqual 'CLAIM_OK' $cycle.Ai 'separately signed claim remains independently authenticated'
     # Receipt contains only fixed classifications; never arbitrary exception text.
     function Test-FrpAiProfileAcl { param($Path) return $true }
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'NOT TESTED') 'missing receipt not readiness'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'NOT TESTED') 'missing receipt not readiness'
     Write-FrpWorkerStatus -Lifecycle 'SYNC_FAILED' -Ai 'CLAIM_OK'
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'Lifecycle=SYNC_FAILED; AI=CLAIM_OK') 'fresh receipt reports distinct channels'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'Lifecycle=SYNC_FAILED; AI=CLAIM_OK') 'fresh receipt reports distinct channels'
     Write-FrpWorkerStatus -Lifecycle 'SYNC_OK' -Ai 'INTEGRITY_FAILED'
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'Lifecycle=SYNC_OK; AI=INTEGRITY_FAILED') 'receipt replaces previous status'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'Lifecycle=SYNC_OK; AI=INTEGRITY_FAILED') 'receipt replaces previous status'
     Write-FrpWorkerStatus -Lifecycle 'SYNC_OK' -Ai 'SECRET_FIXTURE'
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -notmatch 'SECRET_FIXTURE') 'reject arbitrary receipt values'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -notmatch 'SECRET_FIXTURE') 'reject arbitrary receipt values'
     @{timestamp=[DateTimeOffset]::UtcNow.AddMinutes(-3).ToString('o');lifecycle='SYNC_OK';ai='CLAIM_OK'} | ConvertTo-Json | Set-Content -LiteralPath (Get-FrpWorkerStatusPath)
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'stale') 'old successful receipt cannot imply live readiness'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'stale') 'old successful receipt cannot imply live readiness'
     Write-FrpTestPass 'test-native-ai-executor'
 } finally { Remove-FrpWindowsTestRoot }

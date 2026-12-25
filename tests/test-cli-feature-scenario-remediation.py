@@ -1988,7 +1988,6 @@ frpctl_nav_workflow manage_host
             "cli": (ROOT / "tools/frpctl").read_text(encoding="utf-8"),
             "installer": (ROOT / "install-client.sh").read_text(encoding="utf-8"),
             "catalog": (LIB / "frp_cli_final_commands.json").read_text(encoding="utf-8"),
-            "retire": (ROOT / "tools/frp-revoke-client").read_text(encoding="utf-8"),
             "enrollment-purge": (ROOT / "tools/frp-enrollment-purge").read_text(encoding="utf-8"),
             "enrollment-revoke": (ROOT / "tools/frp-enrollment-revoke").read_text(encoding="utf-8"),
         }
@@ -2011,7 +2010,6 @@ frpctl_nav_workflow manage_host
         self.assertIn("system synchronize", surfaces["agent"])
         self.assertIn("sudo drlink show internet-access", surfaces["doctor"])
         self.assertIn("sudo drlink set enrollment manual", surfaces["agent"])
-        self.assertIn("sudo drlink set enrollment manual", surfaces["retire"])
         self.assertIn("drlink unset enrollment", surfaces["enrollment-purge"])
         self.assertIn("drlink show enrollments", surfaces["enrollment-revoke"])
 

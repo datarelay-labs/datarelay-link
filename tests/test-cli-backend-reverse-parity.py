@@ -15,8 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Backend tools whose public CLI must reverse-map into the catalog.
 BACKEND_TOOLS = (
-    ("tools/frp-release-client", "client release"),
-    ("tools/frp-revoke-client", "client revoke"),
     ("tools/frp-create-client", "enrollment create"),
 )
 

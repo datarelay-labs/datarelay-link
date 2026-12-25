@@ -422,6 +422,7 @@ class Agent(Base):
         (state / "bin/frpc").write_text("one")
         own = root / "Library/Application Support/drlink-web"
         service.gid = os.getgid
+        service.running = lambda: loaded[0]
         connection = agent_module.Connection(root, service=service, request=self.management, admin=self.admin)
         current = publication.agent_connection(self.root, "agent1")["digest"]
         self.assertEqual(connection.bring_up_to_date(current), "UPDATED")
@@ -450,11 +451,25 @@ class Agent(Base):
         with self.change():
             self.publish("s3", "agent1", "three.example.com")
         self.manager.reconcile()
-        with mock.patch.object(self.connection, "admin", side_effect=OSError("away")), self.assertRaises(OSError):
+        # Stopped between the files and the reload: the next round tells frpc again.
+        with mock.patch.object(self.connection, "admin", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.follow()
         del self.admin_calls[:]
         self.assertEqual(self.follow(), "UPDATED")
         self.assertEqual(self.admin_calls, ["/api/reload"])
+
+    def test_a_program_that_does_not_answer_is_started_again_on_another_port(self):
+        self.follow()
+        before = self.connection.state()["admin_port"]
+        with self.change():
+            self.publish("s3", "agent1", "three.example.com")
+        self.manager.reconcile()
+        del self.units[:]
+        with mock.patch.object(self.connection, "admin", side_effect=OSError("away")):
+            self.assertEqual(self.follow(), "UPDATED")
+        self.assertIn("restart", self.units)
+        self.assertNotEqual(self.connection.state()["admin_port"], before)
+        self.assertEqual(self.follow(), "CURRENT")
 
     def test_the_customer_proxy_also_carries_this_connection(self):
         store = self.root / "agent/etc/frp"

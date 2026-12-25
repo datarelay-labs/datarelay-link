@@ -32,7 +32,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID  # noqa: E402
 
 from drlink_control_cli import dispatch  # noqa: E402
-from drlink_control_plane import ControlPlane  # noqa: E402
+from drlink_control_plane import ControlPlane, PublicUrlUnavailableError  # noqa: E402
 import drlink_mcp_tls as mcp_tls  # noqa: E402
 import frp_pki  # noqa: E402
 
@@ -274,6 +274,8 @@ class LocalAcmeServer:
                             authz["status"] = outcome
                             for c in authz["challenges"]:
                                 c["status"] = outcome
+                                if outcome == "invalid":  # RFC 8555 7.1.6: the reason is on the challenge
+                                    c["error"] = {"type": "urn:ietf:params:acme:error:unauthorized", "detail": "no valid proof at the address"}
                             up_url = authz_url if authz_url.startswith("http") else server.base + authz_url
                     for order in server.orders.values():
                         if all(server.authzs.get(u, {}).get("status") == "valid" for u in order.get("authorizations") or []):
@@ -287,6 +289,8 @@ class LocalAcmeServer:
                     order = server.orders.get(self.path[: -len("/finalize")]) or server.orders.get(server.base + self.path[: -len("/finalize")])
                     if not order:
                         return self._json(404, {"type": "urn:ietf:params:acme:error:malformed", "detail": "unknown order"})
+                    if order["status"] != "ready":
+                        return self._json(403, {"type": "urn:ietf:params:acme:error:orderNotReady", "detail": "order is not ready"})
                     if server.fail_finalize:
                         return self._json(400, {"type": "urn:ietf:params:acme:error:unauthorized", "detail": "challenge failed"})
                     csr_b64 = payload.get("csr") or ""
@@ -497,10 +501,8 @@ class McpTlsLifecycleTests(unittest.TestCase):
 
     def test_unreadable_tls_intent_is_not_reported_as_unconfigured(self):
         with mock.patch.object(mcp_tls, "load_state", side_effect=OSError("injected read error")):
-            self.assertEqual(
-                self.plane.mcp_public_url(),
-                "Unable to determine (TLS state unavailable)",
-            )
+            with self.assertRaises(PublicUrlUnavailableError):
+                self.plane.mcp_public_url()
 
     def test_unreadable_deployment_config_does_not_assume_public_frontend(self):
         config = Path(self.tmp) / "etc/drlink/config.json"
@@ -1213,6 +1215,7 @@ class McpTlsLifecycleTests(unittest.TestCase):
     def test_http01_modern_owner_uses_verified_worker_and_closes_receipt(self):
         with mock.patch.object(mcp_tls.sys,'platform','linux'), \
                 mock.patch.object(mcp_tls.os,'pidfd_open',create=True), \
+                mock.patch.object(mcp_tls,'finish_frontend_update',return_value=False), \
                 mock.patch.object(mcp_tls,'NativeSystemdFrontendIdentity') as identity, \
                 mock.patch('pwd.getpwuid',return_value=type('User',(),{'pw_name':'nobody'})()) as lookup:
             owner=identity.return_value

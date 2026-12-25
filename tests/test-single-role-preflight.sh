@@ -762,6 +762,9 @@ for fixture, want in zip(sys.argv[5:10], expected_cli):
     ).splitlines()
     if want == "conflict":
         assert role_checks == ["not-server", "not-client"], (fixture, role_checks)
+        inventory = Path(fixture) / "var/lib/drlink/runtime/client-inventory.json"
+        inventory.parent.mkdir(parents=True, exist_ok=True)
+        inventory.write_text('{"schema_version":2,"clients":{}}\n', encoding="utf-8")
         builder = BundleBuilder(Path(fixture))
         role_info = builder._doctor.detect_role(builder._doctor.Paths(str(fixture)))
         builder.role = role_info["role"]

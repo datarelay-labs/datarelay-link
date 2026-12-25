@@ -1400,7 +1400,6 @@ frp_server_upgrade_ensure_egress_account() {
   return 0
 }
 
-
 frp_server_upgrade_ensure_egress() {
   # Bring settings and units of Internet Access to this release.
   local egress_file cfg_file unit_file
@@ -1767,7 +1766,6 @@ path.write_text(json.dumps(cfg, sort_keys=True) + '\n')
 PYCODE
   FRP_SERVER_TEST_ROOT="$scratch" frp_server_apply_project_upgrade "$source" 1
 )
-
 
 frp_server_upgrade_schedule_renewal() {
   # An enabled timer that was stopped, or has no next run, ends certificate
@@ -2288,7 +2286,9 @@ frp_server_apply_project_upgrade() {
   # Canonical runtime is healthy; legacy path aliases are no longer needed.
   # A later version-write failure can still recreate them from the legacy
   # snapshot before service-state rollback.
-  if ! frp_server_upgrade_remove_legacy_path_compat; then
+  if ! frp_server_upgrade_remove_legacy_path_compat ||
+    ! python3 "$(frp_server_fs /usr/local/lib/drlink/frp_install_txn.py)" remove-retired \
+      --root "$(frp_server_snapshot_root)" --dest "$snapshot"; then
     frp_server_upgrade_rollback "$snapshot"
     frp_emit_failure_class FILE_COMMIT_FAILED
     return 1

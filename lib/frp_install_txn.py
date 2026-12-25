@@ -20,7 +20,7 @@ import sys
 import time
 from pathlib import Path
 
-from frp_project_files import protected_exact, protected_prefixes, snapshot_rels
+from frp_project_files import MANIFEST_NAME, load_entries, protected_exact, protected_prefixes, snapshot_rels
 
 PROTECTED_EXACT = protected_exact()
 PROTECTED_PREFIXES = protected_prefixes()
@@ -109,6 +109,24 @@ def snapshot_paths():
         seen.add(rel)
         ordered.append(rel)
     return tuple(ordered)
+
+
+def retired_rels(base):
+    """Program files of the release under ``base`` that this release no longer has."""
+    try:
+        entries = load_entries(Path(base) / 'usr/local/lib/drlink' / MANIFEST_NAME)
+    except (OSError, ValueError):
+        return ()
+    return tuple(e.dest for e in entries if e.cls in ('project', 'optional')
+                 and e.dest.startswith('usr/local/lib/drlink/') and '..' not in Path(e.dest).parts
+                 and e.dest not in SNAPSHOT_RELS)
+
+
+def remove_retired(root, dest):
+    """After a finished update. The snapshot holds them, so a rollback brings them back."""
+    for rel in retired_rels(Path(dest) / 'files'):
+        if (Path(dest) / 'files' / rel).is_file():
+            (Path(root) / rel).unlink(missing_ok=True)
 
 
 def service_capture_names():
@@ -267,7 +285,7 @@ def snapshot(root, dest, extra=None):
     files_dir.mkdir(parents=True, exist_ok=True)
     present = []
     absent = []
-    for rel in snapshot_paths():
+    for rel in snapshot_paths() + retired_rels(root):
         if _is_protected(rel):
             continue
         src = root / rel
@@ -657,7 +675,7 @@ def verify_service_states(meta, skip=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Server installer snapshot/restore')
-    parser.add_argument('action', choices=('snapshot', 'restore'))
+    parser.add_argument('action', choices=('snapshot', 'restore', 'remove-retired'))
     parser.add_argument('--root', required=True)
     parser.add_argument('--dest', required=True)
     parser.add_argument(
@@ -672,6 +690,9 @@ def main(argv=None):
         except ServiceStateQueryError as exc:
             sys.stderr.write('ERROR: %s\n' % exc)
             return 1
+        return 0
+    if args.action == 'remove-retired':
+        remove_retired(args.root, args.dest)
         return 0
     meta = restore(args.root, args.dest)
     if meta is None:

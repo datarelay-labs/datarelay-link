@@ -97,18 +97,9 @@ for f in \
   "$BASE_DIR/tools/frp-enrollment-revoke" \
   "$BASE_DIR/tools/frp-enrollment-purge" \
   "$BASE_DIR/tools/frp-enroll-bulk" \
-  "$BASE_DIR/tools/frp-clients" \
-  "$BASE_DIR/tools/frp-client-info" \
-  "$BASE_DIR/tools/frp-services" \
   "$BASE_DIR/tools/frp-groups" \
   "$BASE_DIR/tools/frp-group-set" \
-  "$BASE_DIR/tools/frp-release-client" \
-  "$BASE_DIR/tools/frp-release-service" \
-  "$BASE_DIR/tools/frp-revoke-client" \
-  "$BASE_DIR/tools/frp-client-set" \
-  "$BASE_DIR/tools/frp-set-client-installer-url" \
   "$BASE_DIR/tools/frp-server-set" \
-  "$BASE_DIR/tools/frp-server-status" \
   "$BASE_DIR/tools/frp-project-update" \
   "$BASE_DIR/tools/frp-backup" \
   "$BASE_DIR/tools/frp-restore" \
@@ -2186,7 +2177,6 @@ Data Relay Link Control
   Forward to:
     ${control_target}
 
-
 Enrollment HTTPS
   Public:
     TCP ${FRP_PUBLIC_HOST}:${FRP_ALLOCATOR_PUBLIC_PORT}
@@ -2211,14 +2201,12 @@ EOF2
   Forward to:
     ${alloc_target}
 
-
 Remote Services
   Public:
     TCP ${FRP_PORT_START}-${FRP_PORT_END}
 
   Forward to:
     same TCP port numbers on this Data Relay Link server (1:1)
-
 
 Internet Access (only when it is used, from the internal hosts that use it)
     TCP ${FRP_EGRESS_LISTEN_PORT}  proxy

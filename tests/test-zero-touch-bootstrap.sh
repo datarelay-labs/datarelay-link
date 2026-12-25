@@ -824,18 +824,9 @@ client = next(iter(state['clients'].values()))
 assert client['services']['ssh']['remote_port'] == 18300
 assert client.get('note') == 'customer-01'
 PY
-FRP_DEPLOY_TEST_ROOT="$LIVE_TREE" python3 "$ROOT/tools/frp-client-info" zt-host >"$WORKDIR/info.out"
-FRP_DEPLOY_TEST_ROOT="$LIVE_TREE" python3 "$ROOT/tools/frp-client-info" zt-host services >"$WORKDIR/info-svc.out"
-grep -q '203.0.113.10:18300' "$WORKDIR/info-svc.out" || fail "client-info public endpoint"
-grep -Fq "ssh -p 18300 <username>@203.0.113.10" "$WORKDIR/info-svc.out" || fail "client-info SSH placeholder"
-grep -q 'Description    : customer-01' "$WORKDIR/info.out" || fail "client-info note"
-if grep -q '127.0.0.1:18300' "$WORKDIR/info.out"; then
-  fail "internal listener in connection info"
-fi
 pass "ZERO_TOUCH_END_TO_END"
 pass "ZERO_TOUCH_NO_PROMPTS"
 pass "ZERO_TOUCH_SSH"
-pass "SSH_CONNECTION_INFO_PUBLIC_ENDPOINT"
 pass "BOOTSTRAP_TICKET_NOT_PERSISTED_CLIENT"
 
 # Allocator log has redeem path, not raw ticket.
