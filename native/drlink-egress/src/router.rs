@@ -1048,7 +1048,11 @@ impl<'a> Head<'a> {
         let (mut host, mut source, mut secure, mut fields) = (None, None, None, Vec::new());
         for line in lines {
             let at = line.iter().position(|b| *b == b':')?;
-            let (name, value) = (&line[..at], line[at + 1..].trim_ascii());
+            let (name, mut value) = (&line[..at], &line[at + 1..]);
+            // <[u8]>::trim_ascii needs a newer compiler than the pinned one.
+            while let [b' ' | b'\t', rest @ ..] | [rest @ .., b' ' | b'\t'] = value {
+                value = rest;
+            }
             if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
                 return None;
             }

@@ -333,12 +333,17 @@ pub fn operate(op: u8, path: &[u8], input: &[u8]) -> Result<Output> {
     Ok(output)
 }
 
+// c"..." literals need a newer compiler than the pinned one.
+#[cfg(target_os = "linux")]
+const POSIX_ACL: &std::ffi::CStr =
+    unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(b"system.posix_acl_access\0") };
+
 /// Gives the new file the access list of the old one. Without it the group bits, which are the
 /// mask of a list, would become what the owning group may do, and everybody named in it lose access.
 #[cfg(target_os = "linux")]
 fn keep_acl(parent: RawFd, leaf: &CString, new: RawFd) -> Result<()> {
     let old = name(&[format!("/proc/self/fd/{parent}/").as_bytes(), leaf.as_bytes()].concat())?;
-    let attribute = c"system.posix_acl_access";
+    let attribute = POSIX_ACL;
     let mut list = vec![0u8; 65536];
     let size =
         unsafe { libc::lgetxattr(old.as_ptr(), attribute.as_ptr(), list.as_mut_ptr().cast(), list.len()) };
@@ -466,7 +471,7 @@ mod tests {
             list.extend(id.to_le_bytes());
         }
         let target = CString::new(path.to_str().unwrap()).unwrap();
-        let attribute = c"system.posix_acl_access";
+        let attribute = POSIX_ACL;
         let set = unsafe {
             libc::setxattr(target.as_ptr(), attribute.as_ptr(), list.as_ptr().cast(), list.len(), 0)
         };
