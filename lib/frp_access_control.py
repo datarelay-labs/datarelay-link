@@ -247,14 +247,6 @@ def conn_log_path(cfg: Optional[dict] = None) -> Path:
     return path
 
 
-def registry_path_from_cfg(cfg: dict) -> Path:
-    path = Path(cfg["registry_file"])
-    root = deploy_root()
-    if root and not str(path).startswith(root):
-        path = Path(root + str(path))
-    return path
-
-
 def access_lock_path(path: Path) -> Path:
     return path.parent / (path.name + ".lock")
 
@@ -392,17 +384,6 @@ def try_load_access_state_for_display(
         return None, "error"
     except Exception:
         return None, "error"
-
-
-def display_status_label(status: str) -> str:
-    """Map try_load status to a short operator-facing ACCESS column token."""
-    if status == "ok":
-        return MODE_PUBLIC  # caller should not use this alone for summaries
-    if status == "unavailable":
-        return DISPLAY_POLICY_UNAVAILABLE
-    if status == "error":
-        return DISPLAY_ACCESS_ERROR
-    return DISPLAY_UNKNOWN
 
 
 def format_service_access_display(
@@ -868,17 +849,6 @@ def list_has_usable_entries(access_list: dict, now: Optional[datetime] = None) -
     return any(entry_is_active(entry, now) for entry in entries if isinstance(entry, dict))
 
 
-def ensure_referenced_list_keeps_usable(
-    state: dict, list_id: str, now: Optional[datetime] = None
-) -> None:
-    """Referenced ALLOWLIST must keep at least one usable source after mutation."""
-    if not list_services_using(state, list_id):
-        return
-    lst = (state.get("access_lists") or {}).get(list_id)
-    if not isinstance(lst, dict) or not list_has_usable_entries(lst, now=now):
-        raise AccessError(EMPTY_ALLOWLIST_MESSAGE)
-
-
 def find_source_entry(state: dict, list_id: str, selector: str) -> dict:
     lst = (state.get("access_lists") or {}).get(list_id)
     if not isinstance(lst, dict):
@@ -1020,27 +990,6 @@ def remove_expired_entries(state: dict, list_id: str, now: Optional[datetime] = 
     if removed:
         lst["updated_at"] = utc_now_iso()
     return removed
-
-
-def format_remaining(exp: Optional[datetime], now: Optional[datetime] = None) -> str:
-    if exp is None:
-        return "permanent"
-    now = now or utc_now()
-    if exp <= now:
-        return "expired"
-    delta = exp - now
-    seconds = int(delta.total_seconds())
-    days, rem = divmod(seconds, 86400)
-    hours, rem = divmod(rem, 3600)
-    minutes, _ = divmod(rem, 60)
-    parts = []
-    if days:
-        parts.append("%dd" % days)
-    if hours:
-        parts.append("%dh" % hours)
-    if minutes or not parts:
-        parts.append("%dm" % minutes)
-    return "expires in %s" % " ".join(parts)
 
 
 def entry_is_active(entry: dict, now: Optional[datetime] = None) -> bool:
@@ -1374,49 +1323,6 @@ def _append_conn_log(events: list, path: Path) -> None:
         os.write(fd, lines.encode("utf-8"))
     finally:
         os.close(fd)  # releases the lock
-
-
-def read_conn_log(
-    path: Optional[Path] = None,
-    cfg: Optional[dict] = None,
-    *,
-    client_id: Optional[str] = None,
-    service_id: Optional[str] = None,
-    decision: Optional[str] = None,
-    limit: int = 50,
-) -> list[dict]:
-    path = path or conn_log_path(cfg)
-    files = []
-    if path.exists():
-        files.append(path)
-    for idx in range(1, CONN_LOG_KEEP + 1):
-        rotated = path.with_name("%s.%d" % (path.name, idx))
-        if rotated.exists():
-            files.append(rotated)
-    events = []
-    for file_path in files:
-        try:
-            for line in file_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(item, dict):
-                    continue
-                if client_id and item.get("client_id") != client_id:
-                    continue
-                if service_id and item.get("service_id") != service_id:
-                    continue
-                if decision and str(item.get("decision") or "").upper() != decision.upper():
-                    continue
-                events.append(item)
-        except OSError:
-            continue
-    events.sort(key=lambda e: str(e.get("timestamp") or ""), reverse=True)
-    return events[: max(0, int(limit))]
 
 
 def doctor_issues(access_state: dict, registry: dict) -> list[dict]:

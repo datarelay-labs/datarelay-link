@@ -313,15 +313,6 @@ def _frpc_runtime_label(facts=None):
     return 'drlink-client.service'
 
 
-def _frpc_runtime_recovery(facts=None):
-    if _facts_is_darwin(facts):
-        return (
-            'inspect the job with launchctl print system/%s; doctor does not restart services'
-            % _doctor_launchd_label()
-        )
-    return 'inspect the unit with systemctl status drlink-client; doctor does not restart services'
-
-
 def _doctor_macos_state_root():
     return str(os.environ.get('FRP_MACOS_STATE_ROOT') or '/Library/Application Support/drlink').rstrip('/')
 

@@ -151,34 +151,6 @@ def fingerprints_match(left, right):
         return False
 
 
-def parse_https_url_host(url):
-    text = str(url or '').strip()
-    if not text.lower().startswith('https://'):
-        raise PkiError('allocator public URL must be HTTPS')
-    rest = text[8:]
-    if '/' in rest:
-        rest = rest.split('/', 1)[0]
-    if rest.startswith('['):
-        end = rest.find(']')
-        if end < 0:
-            raise PkiError('invalid allocator public URL host')
-        return rest[1:end]
-    if ':' in rest:
-        host, _port = rest.rsplit(':', 1)
-        return host
-    return rest
-
-
-def format_https_url(host, port, path='/enroll'):
-    host = str(host).strip()
-    port = int(port)
-    if is_ip_address(host) and ':' in host:
-        host = '[' + host + ']'
-    if port == 443:
-        return 'https://%s%s' % (host, path)
-    return 'https://%s:%s%s' % (host, port, path)
-
-
 def _write_mode(path, data, mode):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

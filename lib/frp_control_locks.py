@@ -146,10 +146,6 @@ def _held_control_state():
     return held
 
 
-def _control_state_key(root):
-    return str(control_state_lock_path(root).resolve())
-
-
 def _held_lifecycle():
     held = getattr(_TLS, "lifecycle", None)
     if held is None:

@@ -860,30 +860,6 @@ def _reapply_egress_permissions_after_restore(root: Path) -> None:
         return
 
 
-def _load_allocator_validator():
-    here = Path(__file__).resolve()
-    candidates = (
-        here.parent.parent / "server" / "frp-port-allocator.py",
-        Path("/usr/local/lib/drlink/frp-port-allocator.py"),
-    )
-    for path in candidates:
-        if path.is_file():
-            lib_dir = str(here.parent.parent / "lib")
-            if lib_dir not in sys.path:
-                sys.path.insert(0, lib_dir)
-            installed = str(Path("/usr/local/lib/drlink"))
-            if installed not in sys.path:
-                sys.path.insert(0, installed)
-            spec = importlib.util.spec_from_file_location("frp_port_allocator", str(path))
-            if spec is None or spec.loader is None:
-                continue
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[spec.name] = module
-            spec.loader.exec_module(module)
-            return module
-    return None
-
-
 def validate_staged_control_payload(extracted: Path) -> None:
     """Semantic preflight on staged backup payload before replacing live files."""
     payload = extracted / "payload"
@@ -1719,7 +1695,7 @@ def make_snapshot(root: Path) -> Path:
     backup_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(backup_dir, 0o700)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    snapshot = backup_dir / f"pre-restore-{stamp}-{os.getpid()}.tar.gz"
+    snapshot = backup_dir / f"pre-restore-{stamp}-{os.getpid()}-{os.urandom(3).hex()}.tar.gz"
     backup_tool = Path(__file__).resolve().with_name("frp-backup")
     env = os.environ.copy()
     env["FRP_BACKUP_ALREADY_LOCKED"] = "1"

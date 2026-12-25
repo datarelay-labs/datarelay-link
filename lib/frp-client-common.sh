@@ -936,12 +936,6 @@ frp_client_has_trustworthy_release_line() {
   return 0
 }
 
-frp_client_has_verified_build_identity() {
-  local sha
-  sha="$(frp_client_installed_bundle_sha256)"
-  [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
-}
-
 frp_client_explicit_expected_channel() {
   local raw="${FRP_EXPECTED_RELEASE_CHANNEL:-${FRP_RELEASE_CHANNEL:-}}"
   [[ -n "$raw" ]] || return 1
@@ -1367,15 +1361,6 @@ frp_confirm_yes() {
   case "$answer" in
     ''|Y|y|yes|YES) return 0 ;;
     *) return 1 ;;
-  esac
-}
-
-frp_preset_type_label() {
-  case "$1" in
-    ssh) printf 'SSH / TCP' ;;
-    http) printf 'HTTP / TCP' ;;
-    https) printf 'HTTPS / TCP' ;;
-    *) printf 'Custom TCP' ;;
   esac
 }
 
@@ -1808,49 +1793,6 @@ mod.print_public_exposure_notice(heading=True)
 PY
 }
 
-frp_atomic_write_text() {
-  local dest="$1" mode="$2"
-  python3 - "$dest" "$mode" <<'PY'
-import os, sys, tempfile
-from pathlib import Path
-
-
-def durable_replace(tmp, dest):
-    """Rename plus parent-directory fsync, so the name survives power loss."""
-    os.replace(tmp, dest)
-    try:
-        dfd = os.open(str(dest.parent), getattr(os, 'O_DIRECTORY', 0) | os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(dfd)
-    except OSError:
-        pass
-    finally:
-        os.close(dfd)
-
-
-dest = Path(sys.argv[1])
-mode = int(sys.argv[2], 8)
-text = sys.stdin.read()
-dest.parent.mkdir(parents=True, exist_ok=True)
-fd, tmp = tempfile.mkstemp(prefix=dest.name + '.', suffix='.tmp', dir=str(dest.parent))
-try:
-    with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-        fh.write(text)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.chmod(tmp, mode)
-    durable_replace(tmp, dest)
-except Exception:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
-PY
-}
-
 frp_atomic_copy_file() {
   local dest="$1" src="$2" mode="$3"
   python3 - "$dest" "$src" "$mode" <<'PY'
@@ -1953,32 +1895,6 @@ lower = raw.lower()
 if 'begin ' in lower and 'private key' in lower:
     raise SystemExit('private key material')
 walk(json.loads(raw))
-PY
-}
-
-frp_services_to_list() {
-  python3 - "$1" <<'PY'
-import json, sys
-from pathlib import Path
-data = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-if isinstance(data, list):
-    json.dump(data, sys.stdout)
-    sys.stdout.write('\n')
-    raise SystemExit(0)
-if not isinstance(data, dict):
-    raise SystemExit('ERROR: invalid services document')
-services = data.get('services', data)
-if isinstance(services, list):
-    json.dump(services, sys.stdout)
-    sys.stdout.write('\n')
-    raise SystemExit(0)
-out = []
-for sid, item in services.items():
-    rec = dict(item)
-    rec['id'] = rec.get('id') or sid
-    out.append(rec)
-json.dump(out, sys.stdout)
-sys.stdout.write('\n')
 PY
 }
 
@@ -3081,20 +2997,6 @@ if not url:
     raise SystemExit(1)
 sys.stdout.write(url)
 ' "$path" 2>/dev/null
-}
-
-frp_pending_enroll_read() {
-  local path
-  path="$(frp_pending_enroll_path)"
-  [[ -f "$path" ]] || return 1
-  python3 -c '
-import json, sys
-from pathlib import Path
-data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if not isinstance(data, dict):
-    raise SystemExit(1)
-print(json.dumps(data))
-' "$path"
 }
 
 frp_pending_enroll_clear() {
@@ -4420,11 +4322,6 @@ frp_state_has_no_diff() {
   [[ "$cls" == none ]]
 }
 
-# Compatibility alias — historical name returned success when there was NO diff.
-frp_state_has_diff() {
-  frp_state_has_no_diff "$1" "$2"
-}
-
 frp_apply_local_metadata() {
   local current="$1" candidate="$2"
   python3 - "$candidate" "$current" <<'PY'
@@ -4657,18 +4554,6 @@ frp_release_client_lock() {
       rm -rf "$lock"
     fi
   fi
-}
-
-frp_sha256_file() {
-  python3 - "$1" <<'PY'
-import hashlib, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-if not p.is_file():
-    sys.stdout.write('')
-else:
-    sys.stdout.write(hashlib.sha256(p.read_bytes()).hexdigest())
-PY
 }
 
 # Validate the journal before any recovery, replacement or removal. Do not

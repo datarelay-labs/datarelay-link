@@ -693,35 +693,6 @@ def _read_exact_body(sock: socket.socket, body_prefix: bytes, content_length: in
         spool.close()
 
 
-def _stream_request_body(
-    client: socket.socket,
-    upstream: socket.socket,
-    body_prefix: bytes,
-    content_length: int,
-) -> None:
-    """Stream exactly content_length bytes client→upstream (post-connect path).
-
-    Prefer _spool_exact_body before connect for incomplete-body fail-closed.
-    """
-    if content_length < 0:
-        raise EG.EgressError("invalid Content-Length")
-    if len(body_prefix) > content_length:
-        raise EG.EgressError("request body exceeds Content-Length")
-    remaining = content_length
-    if body_prefix:
-        upstream.sendall(body_prefix)
-        remaining -= len(body_prefix)
-    client.settimeout(CLIENT_BODY_TIMEOUT)
-    while remaining > 0:
-        chunk = client.recv(min(STREAM_BUF, remaining))
-        if not chunk:
-            raise EG.EgressError("incomplete request body")
-        if len(chunk) > remaining:
-            raise EG.EgressError("request body exceeds Content-Length")
-        upstream.sendall(chunk)
-        remaining -= len(chunk)
-
-
 def _new_ids() -> tuple[str, str]:
     import secrets
     return secrets.token_hex(8), secrets.token_hex(8)

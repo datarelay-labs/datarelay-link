@@ -653,14 +653,6 @@ def _require_agent(plane: ControlPlane) -> None:
         raise ControlPlaneError(v24.role_error_agent_resource())
 
 
-def maybe_handle_obsolete(res: str) -> None:
-    if res in OBSOLETE:
-        raise ControlPlaneError(
-            "ERROR:\n'%s' is not part of the canonical DRLink CLI.\n\n%s\n\nNo changes were applied."
-            % (res, OBSOLETE[res])
-        )
-
-
 def _legacy_backend_resource(res: str) -> bool:
     """True when a non-canonical noun still has a working backend implementation.
 

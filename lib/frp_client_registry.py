@@ -479,19 +479,6 @@ def find_client_id_by_label(state, label, exclude_id=None):
     return None
 
 
-def find_client_id_by_hostname(state, hostname, exclude_id=None):
-    """Return client id with the same hostname (case-insensitive), else None."""
-    wanted = str(hostname or '').strip().lower()
-    if not wanted:
-        return None
-    for mid, client in sorted_clients(state):
-        if exclude_id and mid == exclude_id:
-            continue
-        if str((client or {}).get('hostname') or '').strip().lower() == wanted:
-            return mid
-    return None
-
-
 def resolve_client_or_exit(state, query):
     try:
         return resolve_client(state, query)

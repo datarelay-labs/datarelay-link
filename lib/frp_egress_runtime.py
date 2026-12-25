@@ -357,11 +357,6 @@ class DnsResolver:
         with self._lock:
             return len(self._pos)
 
-    @property
-    def negative_cache_size(self) -> int:
-        with self._lock:
-            return len(self._neg)
-
     def known(self, hostname: str) -> bool:
         """True when an answer is at hand, so that nothing would be asked."""
         with self._lock:

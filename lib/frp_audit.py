@@ -189,24 +189,6 @@ def discover_audit_path(caller_file=None):
     return None
 
 
-def emit_from_tool(caller_file, event, **kwargs):
-    """Load this module from the repo or installed path, then emit. Never raises."""
-    try:
-        import importlib.util
-
-        path = discover_audit_path(caller_file)
-        if path is None:
-            return False
-        spec = importlib.util.spec_from_file_location("frp_audit", str(path))
-        if spec is None or spec.loader is None:
-            return False
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod.try_emit(event, **kwargs)
-    except Exception:
-        return False
-
-
 def sys_stderr_warn(message):
     import sys
 

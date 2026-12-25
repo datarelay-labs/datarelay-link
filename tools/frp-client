@@ -1288,19 +1288,6 @@ frp_client_ensure_pending() {
   CANDIDATE_FILE="$pending"
 }
 
-frp_client_local_service_ids() {
-  python3 - "$(frp_client_state_path)" <<'PY'
-import json, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-if not path.is_file():
-    raise SystemExit(0)
-state = json.loads(path.read_text(encoding='utf-8'))
-for sid in sorted((state.get('services') or {})):
-    print(sid)
-PY
-}
-
 frp_client_set_service_field() {
   local sid="$1" prop="$2" value="$3"
   frp_client_ensure_pending || return 1

@@ -138,41 +138,6 @@ FORMER_CLIENT_INSTALLER_REPO='frp-auto-deploy'
 RENAMED_CLIENT_INSTALLER_OWNER='datarelay-labs'
 RENAMED_CLIENT_INSTALLER_REPO='frp-auto-deploy'
 
-frp_legacy_client_installer_url() {
-  printf 'https://raw.githubusercontent.com/%s/%s/main/dist/bootstrap-client.sh' \
-    "$LEGACY_CLIENT_INSTALLER_OWNER" "$LEGACY_CLIENT_INSTALLER_REPO"
-}
-
-frp_is_former_product_installer_url() {
-  local url="${1:-}"
-  case "$url" in
-    https://raw.githubusercontent.com/${FORMER_CLIENT_INSTALLER_OWNER}/${FORMER_CLIENT_INSTALLER_REPO}/*) return 0 ;;
-    https://github.com/${FORMER_CLIENT_INSTALLER_OWNER}/${FORMER_CLIENT_INSTALLER_REPO}/*) return 0 ;;
-    https://raw.githubusercontent.com/${RENAMED_CLIENT_INSTALLER_OWNER}/${RENAMED_CLIENT_INSTALLER_REPO}/*) return 0 ;;
-    https://github.com/${RENAMED_CLIENT_INSTALLER_OWNER}/${RENAMED_CLIENT_INSTALLER_REPO}/*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-frp_migrate_legacy_client_installer_url() {
-  local legacy
-  legacy="$(frp_legacy_client_installer_url)"
-  if [[ "${CLIENT_INSTALLER_URL:-}" == "$legacy" ]]; then
-    CLIENT_INSTALLER_URL="$(frp_default_client_installer_url)"
-  fi
-  if frp_is_former_product_installer_url "${CLIENT_INSTALLER_URL:-}"; then
-    CLIENT_INSTALLER_URL="$(frp_default_client_installer_url)"
-  fi
-  if frp_is_former_product_installer_url "${WINDOWS_CLIENT_INSTALLER_URL:-}"; then
-    WINDOWS_CLIENT_INSTALLER_URL="$(frp_default_windows_client_installer_url)"
-  fi
-  if [[ -z "${FRP_CLIENT_INSTALLER_URL:-}" ]] && \
-     [[ "$(frp_release_channel)" == "stable" ]] && \
-     frp_is_official_main_installer_url "${CLIENT_INSTALLER_URL:-}"; then
-    CLIENT_INSTALLER_URL="$(frp_default_client_installer_url)"
-  fi
-}
-
 frp_server_fs() {
   local p="$1"
   if [[ -n "${FRP_SERVER_TEST_ROOT:-}" ]]; then
@@ -232,11 +197,6 @@ frp_valid_https_url() {
   local rest="${url#https://}"
   local hostport="${rest%%/*}"
   [[ -n "$hostport" ]]
-}
-
-frp_valid_http_url() {
-  # Historical name kept for sourced tests; allocator URLs must be HTTPS.
-  frp_valid_https_url "$@"
 }
 
 frp_valid_tcp_port() {
@@ -1956,15 +1916,6 @@ frp_frontend_validate_config() {
   fi
   rm -f "$check"
   return 0
-}
-
-frp_server_restore_frps_backup() {
-  local backup="$1" dest="$2"
-  if [[ -z "$backup" || ! -f "$backup" || -z "$dest" ]]; then
-    return 0
-  fi
-  cp "$backup" "$dest"
-  chmod 600 "$dest"
 }
 
 frp_server_lock_path() {

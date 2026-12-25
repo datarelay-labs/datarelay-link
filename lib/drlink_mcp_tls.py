@@ -4013,29 +4013,6 @@ def clear_tls(plane, root=None, *, purge_secrets: bool = False) -> dict:
     return _with_tls_lock(root, clear)
 
 
-def preflight_bundle_tls_clear(root):
-    """Check retained frontend ownership before a real Bundle writer begins."""
-    base=_root(root)
-    path=base/'etc/drlink/frontend.conf'
-    if path.exists() or path.is_symlink() or base==Path('/'):
-        _ordinary_frontend_bytes(base,path)
-
-
-def converge_bundle_tls_clear(plane, root=None):
-    """Apply a committed absent intent; preview/SQLite writers cannot call it."""
-    if plane.conn.in_transaction:
-        raise McpTlsError('TLS removal requires committed intent',
-                          failure_class='PROXY_CONFIG_INVALID')
-    root=_root(root)
-    def converge():
-        if load_state(plane)!=default_state():
-            raise McpTlsError('committed TLS intent changed before removal',
-                              failure_class='PROXY_CONFIG_INVALID')
-        _disable_tls_frontend(root)
-        _audit(plane,'certificate_removed',result='ok')
-    return _with_tls_lock(root,converge)
-
-
 RENEWAL_TIMER = "drlink-mcp-tls-renew.timer"
 
 
@@ -4270,48 +4247,3 @@ def support_bundle_public_meta(plane, root=None) -> dict:
         "last_failure_class": view.get("last_failure_class"),
         "cloud_compatible": view.get("cloud_compatible"),
     }
-
-
-def bundle_intent_from_item(item: dict) -> dict:
-    """Extract non-secret TLS intent from a ConfigurationBundle resource item."""
-    if not isinstance(item, dict):
-        raise McpTlsError("mcpTls resource must be a mapping", failure_class="BUNDLE_INVALID")
-    # Reject secrets hard.
-    for key in item.keys():
-        lk = str(key).lower().replace("-", "_")
-        if lk in (
-            "privatekey",
-            "private_key",
-            "accountkey",
-            "account_key",
-            "certkey",
-            "keypem",
-            "key_pem",
-            "fullchain",
-            "privkey",
-            "oauthsecret",
-            "bearer",
-            "staticbearer",
-            "dnsapikey",
-            "dns_api_key",
-            "dnsapisecret",
-        ):
-            raise McpTlsError(
-                "ConfigurationBundle must not contain TLS private material or secrets",
-                failure_class="BUNDLE_TLS_SECRET_FORBIDDEN",
-            )
-    out = {}
-    if "mode" in item:
-        out["mode"] = normalize_mode(item["mode"])
-    if "hostname" in item:
-        out["hostname"] = canonicalize_hostname(item["hostname"]) if item["hostname"] else ""
-    if "acmeEnvironment" in item or "acme_environment" in item:
-        env = str(item.get("acmeEnvironment") or item.get("acme_environment") or "").upper()
-        if env not in ACME_ENVIRONMENTS:
-            raise McpTlsError("acmeEnvironment must be STAGING or PRODUCTION", failure_class="BUNDLE_INVALID")
-        out["acme_environment"] = env
-    if "contactEmail" in item or "contact_email" in item:
-        out["contact_email"] = str(item.get("contactEmail") or item.get("contact_email") or "").strip()
-    if "acmeDirectoryUrl" in item or "acme_directory_url" in item:
-        out["acme_directory_url"] = str(item.get("acmeDirectoryUrl") or item.get("acme_directory_url") or "").strip()
-    return out

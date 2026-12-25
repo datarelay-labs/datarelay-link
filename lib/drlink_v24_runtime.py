@@ -1869,14 +1869,3 @@ def verified_remote_service_status(
         from drlink_v24 import DESTINATION_UNREACHABLE_REASON
         return 'DEGRADED', DESTINATION_UNREACHABLE_REASON
     return 'HEALTHY', ''
-
-
-def remove_remote_service_from_runtime(
-    plane_db,
-    name: str,
-    *,
-    root: Optional[str] = None,
-) -> dict:
-    """Remove one Remote Service proxy and re-apply runtime."""
-    # Desired row may already be deleted; temporarily ensure absence then reconcile.
-    return apply_agent_runtime(plane_db, root=root)

@@ -178,29 +178,6 @@ class BoundedThreadingMixIn:
         finally:
             super().server_close()
 
-    def closed_requests_drained(self):
-        """Nonblocking retirement observation after listener/accept-loop close.
-
-        Only owners that prohibit deferral may use this proof. Do not join
-        a request under a lifecycle lock it might need to finish.
-        """
-        if self.socket.fileno()!=-1 or self.max_parked!=0:
-            return False
-        with self._parked_lock:
-            if self._parked:
-                return False
-        acquired=0
-        try:
-            for _ in range(int(self.max_concurrent)):
-                if not self._slot_sem.acquire(blocking=False):
-                    return False
-                acquired+=1
-            pool=getattr(self,"_ingress_pool",None)
-            return pool is None or pool.drained()
-        finally:
-            for _ in range(acquired):
-                self._slot_sem.release()
-
     def _try_park(self) -> bool:
         """Count one parked request; refuse above ``max_parked``."""
         with self._parked_lock:

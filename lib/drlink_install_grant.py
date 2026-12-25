@@ -388,12 +388,6 @@ def _write_store(store_path, data: dict) -> None:
             os.unlink(tmp)
 
 
-def _policy_mode(plane) -> Optional[str]:
-    row = plane.conn.execute(
-        "SELECT mode FROM access_policies WHERE plane = 'internet'").fetchone()
-    return str(row["mode"]).lower() if row and row["mode"] else None
-
-
 def _drop_policy(plane, record: dict) -> None:
     """Remove a grant's own rules and objects; never touch anything else."""
     from drlink_control_plane import ControlPlaneError
@@ -417,36 +411,6 @@ def _drop_policy(plane, record: dict) -> None:
 def _close_record(record: dict, now: int, reason: str) -> None:
     record["status"] = reason
     record["closed_at"] = int(now)
-
-
-def _build_policy(plane, token: str, source: str, repos, expires_at: int) -> dict:
-    """Create the grant's objects and rules; the rules are enabled last."""
-    src_name = "%s%s-src" % (OBJECT_PREFIX, token)
-    record = {"objects": [], "rules": []}
-    try:
-        plane.set_object_type(src_name, "host")
-        record["objects"].append(src_name)
-        plane.set_object_value(src_name, source)
-        for index, (host, port) in enumerate(repos):
-            dst_name = "%s%s-d%d" % (OBJECT_PREFIX, token, index)
-            rule_name = "%s%s-r%d" % (RULE_PREFIX, token, index)
-            plane.set_object_type(dst_name, "fqdn")
-            record["objects"].append(dst_name)
-            plane.set_object_value(dst_name, host)
-            plane.set_rule("internet", rule_name)
-            record["rules"].append(rule_name)
-            plane.set_rule_description(
-                "internet", rule_name, "%s%d" % (EXPIRY_MARKER, int(expires_at)))
-            plane.set_rule_source("internet", rule_name, src_name)
-            plane.set_rule_destination("internet", rule_name, dst_name)
-            plane.set_rule_service("internet", rule_name, "tcp", port)
-            plane.set_rule_action("internet", rule_name, "allow")
-        for rule_name in record["rules"]:
-            plane.set_rule_enabled("internet", rule_name, True, confirm=True)
-    except Exception as exc:
-        _drop_policy(plane, record)
-        raise GrantError("installation grant could not be applied: %s" % exc) from None
-    return record
 
 
 @_locked

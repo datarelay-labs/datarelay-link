@@ -49,10 +49,6 @@ class WizardIO:
     def ask_secret(self, prompt: str = "") -> str:
         return self.ask(prompt)
 
-    def is_interactive(self) -> bool:
-        return True
-
-
 class TtyIO(WizardIO):
     def write(self, text: str) -> None:
         sys.stdout.write(text)

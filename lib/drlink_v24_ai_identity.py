@@ -133,24 +133,6 @@ def stage_ai_identity_oauth(
     return {"name": name, "principal_id": principal_id, "created": created, "staged": True}
 
 
-def discard_staged_ai_identity(plane: ControlPlane, name: str, *, only_if_unverified: bool = True) -> None:
-    """Remove staged AI Identity / OAuth rows without creating a configuration revision."""
-    row = plane.get_principal(name)
-    if row is None:
-        return
-    status = str(row["credential_status"] or "").lower()
-    if only_if_unverified and status in ("verified", "active"):
-        return
-    pid = row["id"]
-    with plane.batch():
-        plane.conn.execute("DELETE FROM ai_oauth_pending WHERE principal_id = ?", (pid,))
-        plane.conn.execute("DELETE FROM ai_oauth_codes WHERE principal_id = ?", (pid,))
-        plane.conn.execute("DELETE FROM ai_oauth_tokens WHERE principal_id = ?", (pid,))
-        plane.conn.execute("DELETE FROM ai_oauth_clients WHERE principal_id = ?", (pid,))
-        plane.conn.execute("DELETE FROM ai_sessions WHERE principal_id = ?", (pid,))
-        plane.conn.execute("DELETE FROM ai_principals WHERE id = ?", (pid,))
-
-
 def begin_authorization_code(
     plane: ControlPlane,
     name: str,
@@ -379,20 +361,3 @@ def verify_client_credentials(
     for k in ("access_token", "refresh_token", "code", "client_secret", "token"):
         result.pop(k, None)
     return result
-
-
-def identity_is_verified(plane: ControlPlane, name: str) -> bool:
-    row = plane.get_principal(name)
-    if row is None:
-        return False
-    return str(row["credential_status"] or "").lower() in ("verified", "active")
-
-
-def require_verified_identity(plane: ControlPlane, name: str) -> None:
-    if not identity_is_verified(plane, name):
-        raise ControlPlaneError(
-            "ERROR:\nAI Identity '%s' is not VERIFIED.\n\n"
-            "Authentication is required before AI Access authorization.\n\n"
-            "No changes were applied.\n\n"
-            "Use:\n  set ai-identity %s" % (name, name)
-        )

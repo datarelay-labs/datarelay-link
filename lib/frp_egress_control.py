@@ -919,15 +919,6 @@ def validate_wildcard_public_suffix(policy_host: str) -> None:
         raise EgressError(str(exc)) from exc
 
 
-def public_suffix_info() -> dict:
-    try:
-        _assert, _is_ps, meta, load = _load_psl_module()
-        load()
-        return meta()
-    except Exception as exc:
-        return {"error": str(exc)}
-
-
 def canonicalize_hostname(host: str, *, allow_wildcard: bool = True) -> tuple[str, str]:
     """Return (canonical_ascii_hostname, match_mode).
 
@@ -1516,27 +1507,6 @@ def load_egress_state(
     return state
 
 
-def require_egress_state(path: Optional[Path] = None, cfg: Optional[dict] = None) -> dict:
-    return load_egress_state(path=path, cfg=cfg)
-
-
-def initialize_egress_state(path: Optional[Path] = None, cfg: Optional[dict] = None) -> dict:
-    path = path or egress_control_path(cfg)
-    state = empty_egress_state()
-    if path.is_file():
-        return load_egress_state(path=path, cfg=cfg)
-    locks = _locks()
-    try:
-        with _control_state_mutation_lock(path):
-            with FileLock(egress_lock_path(path)):
-                if path.is_file():
-                    return load_egress_state(path=path, cfg=cfg, persist_migration=False)
-                atomic_write_json(path, state)
-    except locks.LockTimeout as exc:
-        raise EgressError("timed out waiting for control-state lock") from exc
-    return state
-
-
 def save_egress_state(state: dict, path: Optional[Path] = None, cfg: Optional[dict] = None) -> None:
     path = path or egress_control_path(cfg)
     validate_egress_state(state)
@@ -1649,31 +1619,6 @@ def require_profile_complete_for_enable(profile: dict) -> None:
     )
 
 
-def set_profile_metadata(
-    state: dict,
-    selector: str,
-    *,
-    name: Optional[str] = None,
-    description: Optional[str] = None,
-) -> tuple[str, dict]:
-    pid, profile = resolve_profile(state, selector)
-    if name is not None:
-        new_name = validate_profile_name(name)
-        for other_id, other in (state.get("egress_profiles") or {}).items():
-            if other_id == pid:
-                continue
-            if str(other.get("name") or "").lower() == new_name.lower():
-                raise EgressError("egress profile already exists: %s" % new_name)
-        profile["name"] = new_name
-    if description is not None:
-        desc = str(description)
-        if len(desc) > DESCRIPTION_MAX_LEN:
-            raise EgressError("description too long")
-        profile["description"] = desc
-    profile["updated_at"] = utc_now_iso()
-    return pid, profile
-
-
 def set_profile_enabled(state: dict, selector: str, enabled: bool) -> tuple[str, dict]:
     pid, profile = resolve_profile(state, selector)
     if enabled:
@@ -1776,63 +1721,6 @@ def add_destination(
     profile.setdefault("destinations", []).append(entry)
     profile["updated_at"] = utc_now_iso()
     return pid, profile, entry
-
-
-def remove_destination(state: dict, selector: str, dest_selector: str) -> tuple[str, dict, dict]:
-    pid, profile = resolve_profile(state, selector)
-    needle = str(dest_selector or "").strip()
-    if not needle:
-        raise EgressError("destination selector is required")
-    destinations = profile.get("destinations") or []
-    matches = []
-    # Accept id, host:port, or host
-    host_part = needle
-    port_part = None
-    if ":" in needle and not needle.startswith("*."):
-        # host:port — but wildcard hosts also contain no colon usually
-        try:
-            maybe_host, maybe_port = needle.rsplit(":", 1)
-            if maybe_port.isdigit():
-                host_part = maybe_host
-                port_part = int(maybe_port)
-        except ValueError:
-            pass
-    for idx, entry in enumerate(destinations):
-        if entry.get("id") == needle:
-            matches.append(idx)
-            continue
-        entry_host = str(entry.get("host") or "")
-        entry_port = int(entry.get("port"))
-        if port_part is not None:
-            try:
-                canon, _mode = canonicalize_hostname(host_part, allow_wildcard=True)
-            except EgressError:
-                continue
-            if entry_host == canon and entry_port == port_part:
-                matches.append(idx)
-        else:
-            if entry_host == needle.lower().rstrip(".") or entry.get("id") == needle:
-                matches.append(idx)
-    # Unique
-    matches = sorted(set(matches))
-    if not matches:
-        raise EgressError("destination not found: %s" % dest_selector)
-    if len(matches) > 1:
-        raise EgressError("ambiguous destination selector: %s" % dest_selector)
-    removed = destinations[matches[0]]
-    for rid, relay in (state.get("tcp_relays") or {}).items():
-        if (
-            isinstance(relay, dict)
-            and relay.get("profile_id") == pid
-            and relay.get("destination_id") == removed.get("id")
-        ):
-            raise EgressError(
-                "cannot remove destination while tcp relay %s references it"
-                % (relay.get("name") or rid)
-            )
-    removed = destinations.pop(matches[0])
-    profile["updated_at"] = utc_now_iso()
-    return pid, profile, removed
 
 
 def source_matches_cidr_list(source_ip: str, sources: list) -> Optional[dict]:
@@ -2371,47 +2259,6 @@ def compile_policy_snapshot(
     )
 
 
-def authorize_against_snapshot(
-    snapshot: Optional[PolicySnapshot],
-    *,
-    source_ip: str,
-    hostname: str,
-    port: int,
-    protocol: str,
-    method: Optional[str] = None,
-) -> dict:
-    if snapshot is None:
-        return authorize_request(
-            None,
-            source_ip=source_ip,
-            hostname=hostname,
-            port=port,
-            protocol=protocol,
-            method=method,
-            load_error=REASON_POLICY_MISSING,
-        )
-    if not snapshot.healthy:
-        return authorize_request(
-            None,
-            source_ip=source_ip,
-            hostname=hostname,
-            port=port,
-            protocol=protocol,
-            method=method,
-            load_error=snapshot.load_error or REASON_POLICY_UNHEALTHY,
-        )
-    result = authorize_request(
-        snapshot.state,
-        source_ip=source_ip,
-        hostname=hostname,
-        port=port,
-        protocol=protocol,
-        method=method,
-    )
-    result["policy_generation"] = snapshot.generation
-    return result
-
-
 class PolicyEngine:
     """Load → validate → compile → immutable snapshot → generation bump.
 
@@ -2437,18 +2284,6 @@ class PolicyEngine:
         with self._lock:
             return self._snapshot
 
-    def last_good(self) -> Optional[PolicySnapshot]:
-        with self._lock:
-            return self._last_good
-
-    def replace_from_state(self, state: dict) -> PolicySnapshot:
-        with self._lock:
-            self._generation += 1
-            snap = compile_policy_snapshot(state, generation=self._generation, healthy=True)
-            self._snapshot = snap
-            self._last_good = snap
-            return snap
-
     def mark_unhealthy(self, error: str) -> PolicySnapshot:
         with self._lock:
             self._generation += 1
@@ -2464,14 +2299,6 @@ class PolicyEngine:
             )
             self._snapshot = snap
             return snap
-
-    def load_from_path(self, path: Path, cfg: Optional[dict] = None) -> PolicySnapshot:
-        try:
-            state = load_egress_state(path=path, cfg=cfg)
-            return self.replace_from_state(state)
-        except Exception as exc:
-            return self.mark_unhealthy(str(exc))
-
 
 def export_profile(state: dict, selector: str) -> dict:
     """Export one profile as a portable document (no auto-enable on import)."""
@@ -2899,12 +2726,6 @@ def set_tcp_relay_enabled(state: dict, selector: str, enabled: bool) -> tuple[st
             )
     relay["enabled"] = bool(enabled)
     relay["updated_at"] = utc_now_iso()
-    return rid, relay
-
-
-def delete_tcp_relay(state: dict, selector: str) -> tuple[str, dict]:
-    rid, relay = resolve_tcp_relay(state, selector)
-    del state["tcp_relays"][rid]
     return rid, relay
 
 

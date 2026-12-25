@@ -128,18 +128,6 @@ frp_doctor_journal() {
   journalctl -u "$unit" -n 20 --no-pager -o cat 2>/dev/null | tail -n 20 || true
 }
 
-frp_doctor_port_listening() {
-  local port="$1"
-  local raw
-  command -v ss >/dev/null 2>&1 || return 2
-  raw="$(ss -H -lnt 2>/dev/null || ss -lnt 2>/dev/null)" || return 2
-  printf '%s\n' "$raw" | awk -v wanted="$port" '
-    $1 ~ /^(State|Netid)$/ { next }
-    { p=$4; gsub(/\]$/, "", p); sub(/^.*:/, "", p); if (p == wanted) found=1 }
-    END { exit(found ? 0 : 1) }
-  '
-}
-
 frp_doctor_clock_status() {
   local detail="" status="unknown"
   if command -v timedatectl >/dev/null 2>&1; then

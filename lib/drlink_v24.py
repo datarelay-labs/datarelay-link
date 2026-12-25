@@ -1853,26 +1853,6 @@ def _policy_effective_label(
     )
 
 
-def _ref_public_name(conn: sqlite3.Connection, kind: str, ref_id: str) -> str:
-    kind_l = str(kind or "").lower()
-    table = {
-        "object": "objects",
-        "group": "object_groups",
-        "service_object": "service_objects",
-        "service_group": "service_groups",
-        "permission_object": "permission_objects",
-        "permission_group": "permission_groups",
-    }.get(kind_l)
-    if not table:
-        return "%s:%s" % (kind_l or "?", ref_id)
-    row = conn.execute(
-        "SELECT name FROM %s WHERE id = ?" % table, (ref_id,)
-    ).fetchone()
-    if row is None:
-        return "%s:%s" % (kind_l, ref_id)
-    return str(row["name"] if isinstance(row, sqlite3.Row) else row[0])
-
-
 def _unresolvable_semantic(kind: str, ref_id: str, reason: str = "missing") -> str:
     """Fail-closed marker when referenced semantics cannot be expanded."""
     return "UNRESOLVABLE:%s:%s:%s" % (kind or "?", ref_id or "?", reason)
@@ -2509,12 +2489,6 @@ def _member_set_expanded(before: list[str], after: list[str]) -> bool:
     b = {str(x).strip().lower() for x in before}
     a = {str(x).strip().lower() for x in after}
     return not a.issubset(b)
-
-
-def _member_set_shrunk(before: list[str], after: list[str]) -> bool:
-    b = {str(x).strip().lower() for x in before}
-    a = {str(x).strip().lower() for x in after}
-    return not b.issubset(a)
 
 
 def _referenced_selector_impact_from_rules(
@@ -6894,10 +6868,6 @@ def authorize_ai_capability_v24(
 # ---------------------------------------------------------------------------
 
 
-def _server_reachable(plane_db) -> bool:
-    return detect_server_reachable(plane_db)
-
-
 def detect_server_reachable(plane_db=None, root: Optional[str] = None) -> bool:
     """Real Agent→Server reachability for Remote Service operations.
 
@@ -8817,7 +8787,7 @@ def failed_server_request(plane, name: str) -> str:
     row = plane.conn.execute(
         "SELECT detail FROM agent_remote_service_request_receipts WHERE status='FAILED' "
         "AND lower(substr(detail,1,length(?)+1))=lower(?)||':' ORDER BY rowid DESC LIMIT 1", (name, name)).fetchone()
-    return str(row["detail"]).partition(": ")[2] if row else ""
+    return str(row[0]).partition(": ")[2] if row else ""
 
 
 def retry_managed_remote_service_receipts(plane, *, root: Optional[str] = None) -> Optional[dict]:

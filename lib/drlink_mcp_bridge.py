@@ -468,22 +468,6 @@ def _server_argument_error(name: str, arguments: dict) -> Optional[str]:
     return None
 
 
-def _server_info():
-    return {
-        "name": MCP_SERVER_NAME,
-        "title": MCP_SERVER_TITLE,
-        "version": MCP_SERVER_VERSION,
-    }
-
-
-def _with_server_meta(result):
-    payload = dict(result) if isinstance(result, dict) else {"value": result}
-    meta = dict(payload.get("_meta") or {})
-    meta[SERVER_INFO_META] = _server_info()
-    payload["_meta"] = meta
-    return payload
-
-
 LOG = logging.getLogger("drlink.mcp_bridge")
 # Exception types whose message is safe to log (no caller-controlled secrets).
 _LOGGABLE_DETAIL_TYPES = (sqlite3.Error, OSError, TimeoutError)

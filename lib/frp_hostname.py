@@ -109,39 +109,6 @@ def normalize_public_hostname_change(
 RELAY_CONTROL_SUFFIX = "control.drlink.internal"
 
 
-def canonical_control_host(value: str) -> str:
-    """Return the Server control address: a canonical IP literal or DNS name."""
-    if not isinstance(value, str) or not value:
-        raise ValueError("control host must be a canonical address or DNS name")
-    try:
-        address = ipaddress.ip_address(value)
-    except ValueError:
-        if normalize_public_hostname(value) != value:
-            raise ValueError("control host must be a canonical DNS name") from None
-        return value
-    if (str(address) != value or address.is_unspecified or address.is_multicast
-            or getattr(address, "scope_id", None)):
-        raise ValueError("control host must be a canonical unicast address")
-    return value
-
-
-def relay_control_tls_name(lease_id: str, control_host: str) -> str:
-    """Exclusive TLS name of one private relay lane on the shared control port."""
-    if not isinstance(lease_id, str) or not re.fullmatch(r"[0-9a-f]{32}", lease_id):
-        raise ValueError("invalid relay lease identity")
-    host = canonical_control_host(control_host)
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        suffix = host
-    else:
-        suffix = RELAY_CONTROL_SUFFIX
-    name = "drlink-relay-" + lease_id + "." + suffix
-    if normalize_public_hostname(name) != name:
-        raise ValueError("invalid relay control TLS name")
-    return name
-
-
 WEB_ORIGIN_FIELDS = ("origin_host", "origin_tls_name", "origin_trust_ref")
 WEB_ORIGIN_CLI_FIELDS = dict(zip(WEB_ORIGIN_FIELDS, ("origin-host","origin-tls-name","origin-trust")))
 WEB_ORIGIN_BUNDLE_FIELDS = dict(zip(WEB_ORIGIN_FIELDS, ("originHost","originTlsName","originTrustRef")))

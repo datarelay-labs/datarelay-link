@@ -1421,11 +1421,6 @@ def concise_root(role):
     return root_command_overview(role, detailed=False)
 
 
-def domain_overview(role, detailed=False):
-    """Compatibility alias for root_command_overview."""
-    return root_command_overview(role, detailed=detailed)
-
-
 def root_command_overview(role, detailed=False):
     """Final public root command overview for help / '?'."""
     client, server = role_parts(role)

@@ -407,13 +407,6 @@ def pubkey_fingerprint(pem):
     return hashlib.sha256(pubkey_der(pem)).hexdigest()
 
 
-def fingerprint_display(fingerprint_hex):
-    text = str(fingerprint_hex or '').strip().lower()
-    if not text:
-        return ''
-    return 'sha256:' + text[:16]
-
-
 def validate_private_key(key_path):
     key_path = Path(key_path)
     if not key_path.is_file():

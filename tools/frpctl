@@ -447,25 +447,6 @@ frpctl_json_get() {
   python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2],""); print("" if v is None else v)' "$1" "$2"
 }
 
-frpctl_exec() {
-  local name="$1"
-  shift
-  local bin
-  bin="$(frpctl_find_cmd "$name")" || return 1
-  if [[ "${FRP_CTL_DRY_RUN:-}" == "1" ]]; then
-    if [[ $# -gt 0 ]]; then
-      printf 'DISPATCH %s' "$name"
-      printf ' %s' "$@"
-      printf '\n'
-    else
-      printf 'DISPATCH %s\n' "$name"
-    fi
-    python3 -c 'import json,sys; print("DISPATCH_ARGV\t"+json.dumps([sys.argv[1]]+sys.argv[2:], ensure_ascii=False))' "$name" "$@"
-    return 0
-  fi
-  exec "$bin" "$@"
-}
-
 # Direct and persistent-shell modes both return so stderr can be sanitized.
 frpctl_invoke() {
   frpctl_run "$@"
@@ -763,43 +744,6 @@ frpctl_control_plane_server_status() {
   frpctl_print_server_settings
 }
 
-frpctl_print_catalog_overview() {
-  local role="${1:-}"
-  local catalog_py catalog_dir=""
-  [[ -n "$role" ]] || role="$(frpctl_role_token)"
-  if ! catalog_py="$(frpctl_lib_candidate frp_cli_catalog.py)"; then
-    return 0
-  fi
-  catalog_dir="$(dirname "$catalog_py")"
-  python3 - "$catalog_dir" "$role" <<'PY' 2>/dev/null || true
-import sys
-sys.path.insert(0, sys.argv[1])
-import frp_cli_catalog as catalog
-
-role = sys.argv[2]
-by_category = {}
-for name, roles, category, summary in catalog.ROOTS:
-    if not catalog.role_allows(roles, role):
-        continue
-    if name == "client" and not catalog._root_has_commands("client", role):
-        continue
-    by_category.setdefault(category, []).append((name, summary))
-print("Command categories")
-print("==================")
-for category in catalog.CATEGORY_ORDER:
-    rows = by_category.get(category)
-    if not rows:
-        continue
-    print()
-    print(category)
-    for line in catalog._fmt_rows(rows):
-        print(line)
-print()
-print("Shortcuts")
-print("=========")
-PY
-}
-
 frpctl_catalog_py() {
   local path
   if path="$(frpctl_lib_candidate frp_cli_catalog.py)"; then
@@ -823,34 +767,6 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 sys.stdout.write(mod.render_guided_menu(role))
 PY
-}
-
-frpctl_menu_resolve_action() {
-  local role="$1" choice="$2"
-  local cat
-  cat="$(frpctl_catalog_py)" || return 1
-  python3 - "$cat" "$role" "$choice" <<'PY'
-import importlib.util, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-role = sys.argv[2]
-choice = sys.argv[3]
-spec = importlib.util.spec_from_file_location("frp_cli_catalog", str(path))
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-action = mod.guided_menu_action(role, choice)
-if not action:
-    raise SystemExit(1)
-print(action)
-PY
-}
-
-frpctl_print_client_menu() {
-  frpctl_render_nav_menu client
-}
-
-frpctl_print_server_menu() {
-  frpctl_render_nav_menu server
 }
 
 frpctl_render_nav_menu() {
@@ -2151,15 +2067,6 @@ frpctl_zt_run_rdp() {
   frpctl_zt_invoke_create_client --one-line --rdp --rdp-port "$rdp_port"
 }
 
-frpctl_zt_run_management() {
-  if [[ -z "${_FRP_ZT_CLIENT_NAME:-}" ]]; then
-    _FRP_ZT_CLIENT_NAME=""
-    _FRP_ZT_NOTE=""
-    frpctl_zt_prompt_client_identification || return $?
-  fi
-  frpctl_zt_invoke_create_client --one-line
-}
-
 frpctl_zt_service_payload() {
   # args: preset id name host port
   python3 - "$@" <<'PY'
@@ -2587,35 +2494,6 @@ frpctl_guided_bulk_enrollment() {
   case "$confirm" in
     y|Y|yes|YES) frpctl_run frp-enroll-bulk ${args[@]+"${args[@]}"} ;;
     *) echo "Cancelled." ;;
-  esac
-}
-
-frpctl_guided_enroll() {
-  local choice
-  echo
-  echo "Create enrollment"
-  echo "================="
-  echo
-  echo "1) Zero-touch SSH (recommended)"
-  echo "2) Manual Enrollment Code"
-  echo "3) Back"
-  echo
-  choice="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-  case "$choice" in
-    1)
-      frpctl_zt_preflight linux || return 1
-      _FRP_ZT_PLATFORM=linux; frpctl_zt_run_ssh
-      ;;
-    2)
-      frpctl_guided_manual_enrollment
-      ;;
-    3|"")
-      return 0
-      ;;
-    *)
-      echo "ERROR: select 1-3 (? for help, 0 to go back)" >&2
-      return 1
-      ;;
   esac
 }
 
@@ -4047,177 +3925,12 @@ PY
   printf '%s\n' show set unset test system menu help exit
 }
 
-frpctl_completable_commands() {
-  frpctl_completion_candidates ""
-}
-
-# Read-only hostname list from the local registry. Never prints secret fields.
-frpctl_registry_client_names() {
-  local cfg root
-  cfg="$(frpctl_path /etc/drlink/config.json)"
-  root="${FRP_CTL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-}}"
-  python3 - "$cfg" "$root" <<'PY' 2>/dev/null || true
-import json, sys
-from pathlib import Path
-cfg_path = Path(sys.argv[1])
-root = sys.argv[2]
-if not cfg_path.is_file():
-    raise SystemExit(0)
-try:
-    cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-except Exception:
-    raise SystemExit(0)
-if not isinstance(cfg, dict):
-    raise SystemExit(0)
-reg = Path(str(cfg.get('registry_file') or ''))
-if not str(reg):
-    raise SystemExit(0)
-if root and not str(reg).startswith(root):
-    reg = Path(root + str(reg))
-if not reg.is_file():
-    raise SystemExit(0)
-try:
-    state = json.loads(reg.read_text(encoding='utf-8'))
-except Exception:
-    raise SystemExit(0)
-if not isinstance(state, dict):
-    raise SystemExit(0)
-items = [
-    (str(mid), client)
-    for mid, client in (state.get('clients') or {}).items()
-    if isinstance(client, dict)
-]
-mids = [mid for mid, _client in items]
-
-def unique_short(mid, n=8):
-    text = str(mid)
-    length = min(n, len(text)) or 1
-    while length <= len(text):
-        prefix = text[:length]
-        if sum(1 for item in mids if item.startswith(prefix)) == 1:
-            return prefix
-        length += 1
-    return text
-
-names = []
-for mid, _client in items:
-    cid = unique_short(mid)
-    if cid and '\n' not in cid and '\r' not in cid:
-        names.append(cid)
-for name in sorted(set(names)):
-    print(name)
-PY
-}
-
-# Read-only service IDs for one client. Never prints secret fields.
-frpctl_registry_service_ids() {
-  local query="$1"
-  local cfg root
-  [[ -n "$query" ]] || return 0
-  cfg="$(frpctl_path /etc/drlink/config.json)"
-  root="${FRP_CTL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-}}"
-  python3 - "$cfg" "$root" "$query" <<'PY' 2>/dev/null || true
-import json, sys
-from pathlib import Path
-cfg_path = Path(sys.argv[1])
-root = sys.argv[2]
-query = sys.argv[3]
-if not cfg_path.is_file():
-    raise SystemExit(0)
-try:
-    cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-except Exception:
-    raise SystemExit(0)
-if not isinstance(cfg, dict):
-    raise SystemExit(0)
-reg = Path(str(cfg.get('registry_file') or ''))
-if not str(reg):
-    raise SystemExit(0)
-if root and not str(reg).startswith(root):
-    reg = Path(root + str(reg))
-if not reg.is_file():
-    raise SystemExit(0)
-try:
-    state = json.loads(reg.read_text(encoding='utf-8'))
-except Exception:
-    raise SystemExit(0)
-if not isinstance(state, dict):
-    raise SystemExit(0)
-matches = []
-for mid, client in (state.get('clients') or {}).items():
-    if not isinstance(client, dict):
-        continue
-    host = str(client.get('hostname') or '')
-    label = str(client.get('label') or '')
-    if host == query or label == query or mid == query or str(mid).startswith(query):
-        matches.append(client)
-if len(matches) != 1:
-    raise SystemExit(0)
-services = matches[0].get('services') or {}
-if not isinstance(services, dict):
-    raise SystemExit(0)
-for sid in sorted(services):
-    sid = str(sid)
-    if sid and '\n' not in sid and '\r' not in sid:
-        print(sid)
-PY
-}
-
 # Print matching completion candidates, one per line.
 # Preserve grammar order (e.g. zero-touch before enrollment). Deduplicate only.
 frpctl_completion_candidates() {
   local line="$1" extra
   extra="$(python3 -c 'import json,sys; print(json.dumps({"line":sys.argv[1]}))' "$line")"
   frpctl_grammar_call complete "$extra" | awk 'NF && !seen[$0]++'
-}
-
-frpctl_common_prefix() {
-  local prefix="$1"
-  shift || true
-  local s
-  [[ $# -gt 0 ]] || { printf '%s' "$prefix"; return 0; }
-  for s in "$@"; do
-    while [[ -n "$prefix" && "$s" != "$prefix"* ]]; do
-      prefix="${prefix%?}"
-    done
-  done
-  printf '%s' "$prefix"
-}
-
-frpctl_line_with_token() {
-  local line="$1"
-  local token="$2"
-  local add_space="${3:-1}"
-  local trailing=0 lastc i
-  local -a words=()
-  local new=""
-  if [[ -n "$line" ]]; then
-    lastc="${line: -1}"
-    if [[ "$lastc" == " " || "$lastc" == $'\t' ]]; then
-      trailing=1
-    fi
-  fi
-  if [[ -n "${line//[[:space:]]/}" ]]; then
-    IFS=$' \t' read -r -a words <<< "$line" || true
-  fi
-  if [[ ${#words[@]} -eq 0 || ( ${#words[@]} -eq 1 && "$trailing" == "0" ) ]]; then
-    new="$token"
-  elif [[ "$trailing" == "1" ]]; then
-    new="${line%"${line##*[![:space:]]}"}"
-    new="${new} ${token}"
-  else
-    new="${words[0]}"
-    if [[ ${#words[@]} -gt 1 ]]; then
-      for (( i=1; i<${#words[@]}-1; i++ )); do
-        new+=" ${words[i]}"
-      done
-      new+=" ${token}"
-    fi
-  fi
-  if [[ "$add_space" == "1" ]]; then
-    new+=" "
-  fi
-  printf '%s' "$new"
 }
 
 # Apply unique/common-prefix completion. Prints the resulting line.
@@ -4282,25 +3995,6 @@ frpctl_repl_disable_completion() {
     bind -r '\t' 2>/dev/null || true
   fi
   _FRP_CTL_BOUND_TAB=""
-}
-
-frpctl_edit_distance() {
-  python3 - "$1" "$2" <<'PY'
-import sys
-a, b = sys.argv[1], sys.argv[2]
-la, lb = len(a), len(b)
-if abs(la - lb) > 3:
-    print(99)
-    raise SystemExit(0)
-prev = list(range(lb + 1))
-for i, ca in enumerate(a, 1):
-    cur = [i]
-    for j, cb in enumerate(b, 1):
-        ins, delete, sub = cur[j - 1] + 1, prev[j] + 1, prev[j - 1] + (ca != cb)
-        cur.append(min(ins, delete, sub))
-    prev = cur
-print(prev[-1])
-PY
 }
 
 frpctl_suggest() {

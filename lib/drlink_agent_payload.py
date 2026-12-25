@@ -169,28 +169,3 @@ def verify_payload_match(source_lib: Path, dest_lib: Path) -> list[str]:
                 "%s source=%s installed=%s" % (name, source_hashes[name], dest_hashes[name])
             )
     return problems
-
-
-def verify_installed_lineage(libdir: Path, source_lib: Path | None = None) -> list[str]:
-    problems: list[str] = []
-    missing = _require_files(libdir, AGENT_LIB_FILES)
-    if missing:
-        return ["missing: %s" % ", ".join(missing)]
-    live = hash_lib_files(libdir, AGENT_LIB_FILES)
-    manifest_path = libdir / RUNTIME_MANIFEST_NAME
-    if manifest_path.is_file():
-        try:
-            recorded = json.loads(manifest_path.read_text(encoding="utf-8")).get("files") or {}
-        except json.JSONDecodeError:
-            recorded = {}
-        for name in AGENT_CRITICAL_LINEAGE_FILES:
-            expected = recorded.get(name)
-            if not expected:
-                problems.append("%s missing from runtime manifest" % name)
-            elif expected != live.get(name):
-                problems.append(
-                    "%s live=%s manifest=%s" % (name, live.get(name), expected)
-                )
-    if source_lib is not None:
-        problems.extend(verify_payload_match(source_lib, libdir))
-    return problems

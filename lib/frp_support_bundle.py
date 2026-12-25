@@ -266,14 +266,6 @@ def read_identity(path: Path) -> Dict[str, str]:
     return result
 
 
-def map_path(root: Path, abs_path: str) -> Path:
-    if abs_path.startswith("/"):
-        rel = abs_path[1:]
-    else:
-        rel = abs_path
-    return root / rel
-
-
 class BundleBuilder:
     def __init__(self, root: Path):
         self.root = root

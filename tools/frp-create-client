@@ -118,34 +118,6 @@ def installed_project_version():
     raise SystemExit('installed project version unavailable')
 
 
-def installed_release_channel():
-    env = str(os.environ.get('FRP_RELEASE_CHANNEL') or '').strip().lower()
-    if env in ('development', 'dev', 'main'):
-        return 'development'
-    if env in ('preview', 'rc', 'candidate', 'prerelease'):
-        return 'preview'
-    if env == 'stable':
-        return 'stable'
-    for candidate in (
-        remap('/etc/drlink/version'),
-        Path(__file__).resolve().parent.parent / 'VERSION',
-    ):
-        try:
-            text = Path(candidate).read_text(encoding='utf-8')
-        except OSError:
-            continue
-        for line in text.splitlines():
-            if line.startswith('RELEASE_CHANNEL='):
-                value = line.split('=', 1)[1].strip().lower()
-                if value in ('development', 'dev', 'main'):
-                    return 'development'
-                if value in ('preview', 'rc', 'candidate', 'prerelease'):
-                    return 'preview'
-                if value == 'stable':
-                    return 'stable'
-    return ''
-
-
 def installed_source_ref():
     """Install provenance ref (commit SHA or release tag), never PROJECT_VERSION."""
     env = str(os.environ.get('FRP_EXPECTED_SOURCE_REF') or '').strip()
@@ -809,26 +781,6 @@ def rdp_service(rdp_port):
         'preset': 'custom',
         'enabled': True,
     }
-
-
-def ps_single_quote(value):
-    return "'" + str(value).replace("'", "''") + "'"
-
-
-def derive_sha256sums_url(installer_url):
-    zt = load_zero_touch()
-    if zt is not None:
-        try:
-            return zt.sha256sums_url_for_installer(installer_url)
-        except ValueError:
-            return ''
-    url = str(installer_url or '').strip()
-    if '/artifacts/' in url:
-        return url.split('/artifacts/', 1)[0] + '/artifacts/SHA256SUMS'
-    suffix = '/dist/bootstrap-client.ps1'
-    if url.endswith(suffix):
-        return url[:-len(suffix)] + '/SHA256SUMS'
-    return ''
 
 
 def load_services_file(path):

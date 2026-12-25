@@ -536,29 +536,6 @@ def _validate_name(value: str, kind: str = "name") -> str:
     return text
 
 
-def _normalize_public_hostname(value: Optional[str]) -> Optional[str]:
-    """Validate and canonicalize a service-owned public DNS hostname.
-
-    This is an operator-provided DNS identity, never a URL, wildcard, IP
-    literal, or listener configuration. TLS remains end-to-end on the
-    existing allocated public port.
-    """
-    try:
-        from frp_hostname import normalize_public_hostname
-        return normalize_public_hostname(value)
-    except ValueError as exc:
-        raise ControlPlaneError(str(exc)) from exc
-
-
-def _normalize_stored_public_hostname(value: Optional[str]) -> Optional[str]:
-    """Validate persisted/server-returned hostname syntax without new-input policy."""
-    try:
-        from frp_hostname import normalize_stored_public_hostname
-        return normalize_stored_public_hostname(value)
-    except ValueError as exc:
-        raise ControlPlaneError(str(exc)) from exc
-
-
 def display_position(position: int) -> int:
     if position >= POSITION_STEP and position % 100 == 0:
         return position // 100
@@ -4032,21 +4009,6 @@ class ControlPlane:
 
         return self._mutate("unset service-preset %s" % name, "delete service preset", write)
 
-    def apply_preset_to_new_service(self, client_sel: str, service_name: str, preset_name: str) -> dict:
-        preset = self.conn.execute(
-            "SELECT * FROM service_presets WHERE name = ? COLLATE NOCASE", (preset_name,)
-        ).fetchone()
-        if preset is None:
-            raise ControlPlaneError("Service Preset not found: %s" % preset_name)
-        return self.set_published_service(
-            client_sel,
-            service_name,
-            service_type=preset["service_type"],
-            target_mode=preset["target_mode"],
-            target_port=preset["target_port"],
-            from_preset=preset["name"],
-        )
-
     # --- network policy ---------------------------------------------------
     def _get_rule(self, plane: str, name: str) -> Optional[sqlite3.Row]:
         return self.conn.execute(
@@ -4876,69 +4838,6 @@ class ControlPlane:
                 }
         return None
 
-    def format_remote_explain(self, result: dict) -> str:
-        lines = [
-            "Remote Access Policy Evaluation",
-            "",
-            "Source",
-            "------",
-            result["source_ip"],
-            "Matched:",
-        ]
-        if result["source_matches"]:
-            for name in result["source_matches"]:
-                lines.append("  %s" % name)
-        else:
-            lines.append("  (none)")
-        lines.extend(["", "Destination", "-----------", result["destination"], "Matched:"])
-        if result["destination_matches"]:
-            for name in result["destination_matches"]:
-                lines.append("  %s" % name)
-        else:
-            lines.append("  (none)")
-        lines.extend(["", "Service", "-------", "%s/%s" % (result["protocol"], result["port"]), "", "Rule Evaluation", "---------------"])
-        decided = False
-        for item in result["traces"]:
-            rule = item["rule"]
-            header = "#%s %s" % (rule["display_position"], rule["name"])
-            if not item["evaluated"]:
-                lines.append(header)
-                lines.append("  Not evaluated")
-                lines.append("")
-                continue
-            lines.append(header)
-            lines.append("  Source      %s" % ("MATCH" if item["source"] else "NO MATCH"))
-            lines.append("  Destination %s" % ("MATCH" if item["dest"] else "NO MATCH"))
-            lines.append("  Service     %s" % ("MATCH" if item["service"] else "NO MATCH"))
-            if item["source"] and item["dest"] and item["service"] and not decided:
-                lines.append("")
-                lines.append("FIRST COMPLETE MATCH")
-                lines.append("Action: %s" % rule["action"].upper())
-                decided = True
-            lines.append("")
-        pub = result.get("published")
-        lines.extend(["Published Service", "-----------------"])
-        if pub:
-            lines.append(pub["name"])
-            lines.append("Target Mode : %s" % pub["mode"])
-            if pub["mode"] == "SELF":
-                lines.append("Endpoint    : %s" % pub["endpoint"])
-            else:
-                lines.append("Via         : %s" % pub.get("via"))
-            lines.append("Public Port : %s" % pub.get("public_port"))
-        else:
-            lines.append("(none)")
-        lines.extend(
-            [
-                "",
-                "Final Result",
-                "------------",
-                result["action"] if not result["implicit"] else "implicit DENY",
-                "Reason: %s" % result["reason"],
-            ]
-        )
-        return "\n".join(lines) + "\n"
-
     @coherent_read
     def evaluate_internet_access(
         self,
@@ -5309,25 +5208,6 @@ class ControlPlane:
             return {"entity": {"type": "fixed-tcp", "id": existing["id"], "name": name}, "operation": "delete"}
 
         return self._mutate("unset fixed-tcp %s" % name, "delete fixed tcp", write)
-
-    def evaluate_fixed_tcp(self, name: str, source_ip: str) -> dict:
-        entry = self.conn.execute(
-            "SELECT * FROM fixed_tcp WHERE name = ? COLLATE NOCASE", (name,)
-        ).fetchone()
-        if entry is None:
-            raise ControlPlaneError("Fixed TCP entry not found: %s" % name)
-        dest = entry["dest_host"] or ""
-        if entry["destination_object_id"]:
-            vals = [
-                str(v).strip()
-                for v in self._object_values(entry["destination_object_id"])
-                if str(v or "").strip()
-            ]
-            if vals:
-                dest = vals[0]
-        port = int(entry["dest_port"] or 0)
-        policy = self.evaluate_internet_access(source_ip, dest, port, "tcp")
-        return {"entry": name, "source_ip": source_ip, "destination": dest, "port": port, "policy": policy}
 
     # --- AI principals / rules --------------------------------------------
     def get_principal(self, name: str) -> Optional[sqlite3.Row]:
@@ -7053,13 +6933,6 @@ class ControlPlane:
         self.commit_if_autonomous()
         return token
 
-    def revoke_agent_credential(self, client_id: str) -> None:
-        self.conn.execute(
-            "DELETE FROM system_meta WHERE key = ?",
-            (self._ai_agent_credential_key(client_id),),
-        )
-        self.commit_if_autonomous()
-
     def authenticate_agent(self, token: str) -> Optional[str]:
         digest = hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
         row = self.conn.execute(
@@ -8651,17 +8524,6 @@ class ControlPlane:
                 out["result"] = {}
         return out
 
-    def wait_ai_job(self, job_id: str, timeout: float) -> dict:
-        deadline = time.monotonic() + max(0.2, float(timeout))
-        while time.monotonic() < deadline:
-            job = self.get_ai_job(job_id)
-            if job and job.get("status") == "done":
-                return job
-            if job and job.get("status") in AI_TERMINAL_JOB_STATUSES:
-                return job
-            time.sleep(0.05)
-        return self.terminalize_ai_job(job_id, "timeout")
-
     def connected_clients(self) -> list[dict]:
         return [
             dict(r)
@@ -8794,25 +8656,6 @@ class ControlPlane:
 
         return self._mutate("set ai-access path", "set path", write)
 
-    def set_ai_rule_exec_timeout(self, rule: str, seconds: int) -> dict:
-        self.set_ai_rule(rule)
-        r = self._require_ai_rule(rule)
-        seconds = int(seconds)
-
-        def write():
-            self.conn.execute(
-                "UPDATE ai_access_rules SET exec_timeout = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (seconds, utc_now_iso(), r["id"]),
-            )
-            self.conn.execute(
-                "INSERT INTO ai_exec_constraints(rule_id, timeout_seconds) VALUES (?, ?) "
-                "ON CONFLICT(rule_id) DO UPDATE SET timeout_seconds = excluded.timeout_seconds",
-                (r["id"], seconds),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "exec-timeout"}
-
-        return self._mutate("set ai-access exec-timeout", "set exec timeout", write)
-
     def set_ai_rule_action(self, rule: str, action: str) -> dict:
         self.set_ai_rule(rule)
         r = self._require_ai_rule(rule)
@@ -8829,19 +8672,6 @@ class ControlPlane:
 
         return self._mutate("set ai-access action", "set action", write)
 
-    def set_ai_rule_description(self, rule: str, text: str) -> dict:
-        self.set_ai_rule(rule)
-        r = self._require_ai_rule(rule)
-
-        def write():
-            self.conn.execute(
-                "UPDATE ai_access_rules SET description = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (text, utc_now_iso(), r["id"]),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "description"}
-
-        return self._mutate("set ai-access description", "set description", write)
-
     def set_ai_rule_enabled(self, rule: str, enabled: bool) -> dict:
         r = self._require_ai_rule(rule)
 
@@ -8853,95 +8683,6 @@ class ControlPlane:
             return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "enable"}
 
         return self._mutate("set ai-access enabled", "enable AI rule", write)
-
-    def move_ai_rule(self, name: str, *, before: Optional[str] = None, after: Optional[str] = None) -> dict:
-        rule = self._require_ai_rule(name)
-        other = self._require_ai_rule(before or after)
-
-        def write():
-            rows = list(self.conn.execute("SELECT id FROM ai_access_rules ORDER BY position, name"))
-            ids = [r["id"] for r in rows]
-            ids.remove(rule["id"])
-            idx = ids.index(other["id"])
-            ids.insert(idx if before else idx + 1, rule["id"])
-            for i, rid in enumerate(ids, start=1):
-                self.conn.execute(
-                    "UPDATE ai_access_rules SET position = ?, updated_at = ? WHERE id = ?",
-                    (i * POSITION_STEP, utc_now_iso(), rid),
-                )
-            return {"entity": {"type": "ai-access", "id": rule["id"], "name": name}, "operation": "move"}
-
-        return self._mutate("set ai-access order", "move AI rule", write)
-
-    def unset_ai_rule_target(self, rule: str, kind: str, token: str) -> dict:
-        r = self._require_ai_rule(rule)
-        kind = "endpoint" if "endpoint" in kind else "client-group"
-        if kind == "endpoint":
-            obj = self.require_object(token)
-            tid = obj["id"]
-        else:
-            grp = self.conn.execute(
-                "SELECT id FROM client_groups WHERE name = ? COLLATE NOCASE", (token,)
-            ).fetchone()
-            if not grp:
-                raise ControlPlaneError("Client Group not found")
-            tid = grp["id"]
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM ai_rule_targets WHERE rule_id = ? AND target_kind = ? AND target_id = ?",
-                (r["id"], kind, tid),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "unset-target"}
-
-        return self._mutate("unset ai-access target", "unset target", write)
-
-    def unset_ai_rule_capability(self, rule: str, capability: str) -> dict:
-        r = self._require_ai_rule(rule)
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM ai_rule_capabilities WHERE rule_id = ? AND capability = ?",
-                (r["id"], capability),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "unset-capability"}
-
-        return self._mutate("unset ai-access capability", "unset capability", write)
-
-    def unset_ai_rule_path(self, rule: str, pattern: str) -> dict:
-        r = self._require_ai_rule(rule)
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM ai_path_scopes WHERE rule_id = ? AND pattern = ?",
-                (r["id"], pattern),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "unset-path"}
-
-        return self._mutate("unset ai-access path", "unset path", write)
-
-    def unset_ai_rule_exec_timeout(self, rule: str) -> dict:
-        r = self._require_ai_rule(rule)
-
-        def write():
-            self.conn.execute("UPDATE ai_access_rules SET exec_timeout = NULL WHERE id = ?", (r["id"],))
-            self.conn.execute("DELETE FROM ai_exec_constraints WHERE rule_id = ?", (r["id"],))
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "unset-timeout"}
-
-        return self._mutate("unset ai-access exec-timeout", "unset timeout", write)
-
-    def unset_ai_rule(self, name: str) -> dict:
-        r = self._require_ai_rule(name)
-
-        def write():
-            self.conn.execute("DELETE FROM ai_rule_targets WHERE rule_id = ?", (r["id"],))
-            self.conn.execute("DELETE FROM ai_rule_capabilities WHERE rule_id = ?", (r["id"],))
-            self.conn.execute("DELETE FROM ai_path_scopes WHERE rule_id = ?", (r["id"],))
-            self.conn.execute("DELETE FROM ai_exec_constraints WHERE rule_id = ?", (r["id"],))
-            self.conn.execute("DELETE FROM ai_access_rules WHERE id = ?", (r["id"],))
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": name}, "operation": "delete"}
-
-        return self._mutate("unset ai-access %s" % name, "delete AI rule", write)
 
     def _endpoint_in_client_group(self, endpoint_obj: sqlite3.Row, group_id: str) -> bool:
         ep = self.conn.execute(
@@ -9086,50 +8827,6 @@ class ControlPlane:
             "exec_timeout": row["exec_timeout"],
             "description": row["description"],
         }
-
-    def format_ai_explain(self, result: dict) -> str:
-        lines = [
-            "AI Access Policy Evaluation",
-            "",
-            "Principal : %s" % result["principal"],
-            "Endpoint  : %s" % result["endpoint"],
-            "Capability: %s" % result["capability"],
-        ]
-        if result.get("operand"):
-            lines.append("Operand   : %s" % result["operand"])
-        lines.extend(["", "Rule Evaluation", "---------------"])
-        decided = False
-        for item in result["traces"]:
-            rule = item["rule"]
-            header = "#%s %s" % (rule["display_position"], rule["name"])
-            if not item.get("evaluated"):
-                lines.append(header)
-                lines.append("  Not evaluated")
-                lines.append("")
-                continue
-            lines.append(header)
-            lines.append("  Principal   %s" % ("MATCH" if item.get("principal") else "NO MATCH"))
-            lines.append("  Target      %s" % ("MATCH" if item.get("target") else "NO MATCH"))
-            lines.append("  Capability  %s" % ("MATCH" if item.get("capability") else "NO MATCH"))
-            lines.append("  Constraint  %s" % ("MATCH" if item.get("constraint") else "NO MATCH"))
-            if item.get("principal") and item.get("target") and item.get("capability") and item.get("constraint") and not decided:
-                lines.append("")
-                lines.append("FIRST COMPLETE MATCH")
-                lines.append("Action: %s" % rule["action"].upper())
-                decided = True
-            lines.append("")
-        if result["capability"] == "exec" and result["action"] == "ALLOW":
-            lines.extend(
-                [
-                    "Note",
-                    "----",
-                    "exec can modify the target through shell/OS permissions.",
-                    "A true read-only AI role requires exec disabled.",
-                    "",
-                ]
-            )
-        lines.extend(["Final Result", "------------", result["action"], "Reason: %s" % result["reason"]])
-        return "\n".join(lines) + "\n"
 
     def record_ai_activity(
         self,
@@ -10258,113 +9955,6 @@ class ControlPlane:
 
     def list_revisions(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute("SELECT * FROM config_revisions ORDER BY revision DESC LIMIT 200")]
-
-    def upsert_enrollment_plan(
-        self,
-        name: str,
-        *,
-        platform: str = "linux",
-        client_groups: Optional[list] = None,
-        initial_services: Optional[list] = None,
-        description: str = "",
-    ) -> dict:
-        name = _validate_name(name, "Enrollment plan name")
-        platform = str(platform or "linux").strip().lower()
-        if platform not in ("linux", "windows", "macos"):
-            raise ControlPlaneError("enrollment plan platform must be linux|windows|macos")
-        client_groups = list(client_groups or [])
-        initial_services = list(initial_services or [])
-
-        def write():
-            now = utc_now_iso()
-            existing = self.conn.execute(
-                "SELECT * FROM enrollment_plans WHERE lower(name)=lower(?)", (name,)
-            ).fetchone()
-            payload_groups = json.dumps(client_groups, sort_keys=True)
-            payload_services = json.dumps(initial_services, sort_keys=True)
-            if existing:
-                if (
-                    existing["platform"] == platform
-                    and existing["client_groups_json"] == payload_groups
-                    and existing["initial_services_json"] == payload_services
-                    and (existing["description"] or "") == description
-                ):
-                    return {
-                        "entity": {"type": "enrollment-plan", "id": existing["id"], "name": name},
-                        "operation": "noop",
-                    }
-                self.conn.execute(
-                    "UPDATE enrollment_plans SET platform=?, client_groups_json=?, "
-                    "initial_services_json=?, description=?, updated_at=?, updated_revision=? "
-                    "WHERE id=?",
-                    (
-                        platform,
-                        payload_groups,
-                        payload_services,
-                        description,
-                        now,
-                        self._next_revision(),
-                        existing["id"],
-                    ),
-                )
-                return {
-                    "entity": {"type": "enrollment-plan", "id": existing["id"], "name": name},
-                    "operation": "update",
-                }
-            eid = _new_id("epl")
-            self.conn.execute(
-                "INSERT INTO enrollment_plans(id, name, platform, client_groups_json, "
-                "initial_services_json, description, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (eid, name, platform, payload_groups, payload_services, description, now, now),
-            )
-            return {"entity": {"type": "enrollment-plan", "id": eid, "name": name}, "operation": "create"}
-
-        return self._mutate("set enrollment-plan %s" % name, "upsert enrollment plan", write)
-
-    def delete_enrollment_plan(self, name: str) -> dict:
-        name = _validate_name(name, "Enrollment plan name")
-
-        def write():
-            row = self.conn.execute(
-                "SELECT id FROM enrollment_plans WHERE lower(name)=lower(?)", (name,)
-            ).fetchone()
-            if not row:
-                return {"entity": {"type": "enrollment-plan", "name": name}, "operation": "absent"}
-            self.conn.execute("DELETE FROM enrollment_plans WHERE id = ?", (row["id"],))
-            return {
-                "entity": {"type": "enrollment-plan", "id": row["id"], "name": name},
-                "operation": "delete",
-            }
-
-        return self._mutate("unset enrollment-plan %s" % name, "delete enrollment plan", write)
-
-    def _audit_bundle_attempt(self, plan, *, result: str, result_revision: int) -> None:
-        """Record non-secret ConfigurationBundle metadata (no raw bundle body)."""
-        try:
-            self._audit(
-                revision=int(result_revision),
-                action="system apply configuration",
-                entity_type="configuration-bundle",
-                entity_id=str(getattr(plan, "bundle_name", "") or ""),
-                operation=str(result),
-                after="bundle_hash=%s input=%s" % (
-                    getattr(plan, "bundle_hash", ""),
-                    getattr(plan, "input_path", ""),
-                ),
-                impact=json.dumps(
-                    {
-                        "bundle_hash": getattr(plan, "bundle_hash", ""),
-                        "input_path": getattr(plan, "input_path", ""),
-                        "base_revision": getattr(plan, "base_revision", None),
-                        "result": result,
-                    },
-                    sort_keys=True,
-                )[:2000],
-            )
-            self.commit_if_autonomous()
-        except Exception as exc:
-            LOG.warning("Configuration bundle audit write failed (%s)", type(exc).__name__)
 
     def list_audit(self, *, revision: Optional[int] = None, entity_type: Optional[str] = None, entity_id: Optional[str] = None, principal: Optional[str] = None) -> list[dict]:
         sql = "SELECT * FROM audit_events WHERE 1=1"

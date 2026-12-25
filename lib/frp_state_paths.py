@@ -332,16 +332,6 @@ def restore_rotated_prefixes() -> tuple[str, ...]:
     return tuple(prefixes)
 
 
-def restore_rotated_glob_patterns() -> tuple[str, ...]:
-    patterns: list[str] = []
-    for spec in iter_log_specs():
-        for rel in (spec.path, *spec.legacy_paths):
-            pattern = f"{Path(rel).name}.*"
-            if pattern not in patterns:
-                patterns.append(pattern)
-    return tuple(patterns)
-
-
 def allowed_rotated_rel(rel: str) -> bool:
     for prefix in restore_rotated_prefixes():
         if not rel.startswith(prefix):
@@ -375,7 +365,3 @@ def collect_present_rotated_files(root: Path) -> list[tuple[str, Path]]:
 
 def default_egress_conn_log_rel() -> str:
     return DEFAULT_EGRESS_CONN_LOG
-
-
-def egress_conn_log_candidates() -> tuple[str, ...]:
-    return (DEFAULT_EGRESS_CONN_LOG, LEGACY_EGRESS_CONN_LOG)

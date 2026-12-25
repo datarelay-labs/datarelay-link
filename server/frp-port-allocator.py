@@ -1815,13 +1815,6 @@ def cfg_public_hostname(cfg):
     return text
 
 
-def cfg_bootstrap_hostname(cfg):
-    value = cfg.get('bootstrap_hostname') or cfg.get('public_hostname')
-    if value is None:
-        return ''
-    return str(value).strip().lower()
-
-
 SHORT_URL_PATH_RE = re.compile(r'^/i/([^/]+)$')
 
 
@@ -3832,23 +3825,6 @@ class Allocator:
             finally:
                 active = False
                 checked = None
-
-    def consume_nonce(self, machine_id, nonce, now):
-        """Replay defense: a captured signed request cannot be reused.
-
-        Nonces are stored as machine_id:nonce -> expiry. Entries expire after
-        MGMT_NONCE_TTL seconds (900), which is longer than MAX_CLOCK_SKEW so a
-        request stays non-replayable for its entire accepted timestamp window.
-        Per-client count is capped; entries still inside the skew window are
-        never evicted — capacity exhaustion returns a transient error instead.
-
-        Callers that need check-then-commit around a registry mutation should
-        use check_nonce() + commit_nonce() instead.
-        """
-        error = self.check_nonce(machine_id, nonce, now)
-        if error:
-            return error
-        return self.commit_nonce(machine_id, nonce, now)
 
     @staticmethod
     def mgmt_status(client):

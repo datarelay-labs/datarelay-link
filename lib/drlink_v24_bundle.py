@@ -28,6 +28,7 @@ from drlink_control_plane import (
 from drlink_configuration_bundle import (
     BundleError,
     MAX_BUNDLE_BYTES,
+    NOT_UTF8,
     bundle_too_large_error,
     check_bundle_size,
     _load_yaml_reject_duplicate_keys,
@@ -245,10 +246,6 @@ def _normalize_member_list(value: Any, label: str) -> list[str]:
         return out
     _bundle_error("%s members must be a list or comma-separated string." % label)
     raise AssertionError("unreachable")
-
-
-def _normalize_set(values: list[str]) -> list[str]:
-    return sorted({v.lower(): v for v in values}.values(), key=lambda s: s.lower())
 
 
 def _validate_network_object_item(item: dict) -> dict:
@@ -3276,7 +3273,10 @@ def read_bundle_stdin_with_end(stdin_text: Optional[str] = None) -> str:
     size = 0
     while True:
         # Bounded read: a single unterminated line cannot exhaust memory.
-        line = sys.stdin.readline(MAX_BUNDLE_BYTES + 1)
+        try:
+            line = sys.stdin.readline(MAX_BUNDLE_BYTES + 1)
+        except UnicodeDecodeError as exc:
+            raise BundleError(NOT_UTF8) from exc
         if line == "":
             break
         if line.rstrip("\r\n") == ":end":

@@ -70,10 +70,6 @@ def is_rc_tag(value: Optional[str]) -> bool:
     return bool(value and RC_TAG.fullmatch(value or ""))
 
 
-def is_immutable_source_ref(value: Optional[str]) -> bool:
-    return is_full_sha(value) or is_stable_tag(value) or is_rc_tag(value)
-
-
 def short_sha(full: str) -> str:
     return full[:7].lower()
 
@@ -290,11 +286,6 @@ def validate_manifest_dict(
     return errs
 
 
-def load_and_validate_manifest(path: Path | str, **kwargs: Any) -> list[str]:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    return validate_manifest_dict(data, **kwargs)
-
-
 def sync_manifest_provenance(
     manifest: MutableMapping[str, Any],
     *,
@@ -320,19 +311,3 @@ def sync_manifest_provenance(
     features["mcp_included"] = bool(mcp_included)
     manifest["features"] = features
     return manifest
-
-
-def identity_from_kv(
-    kv: Mapping[str, str],
-    *,
-    tag_exists: Optional[bool] = None,
-    rc_number: Optional[int] = None,
-) -> dict[str, str]:
-    return derive_display_identity(
-        project_version=kv.get("PROJECT_VERSION") or kv.get("project_version") or "",
-        channel=kv.get("RELEASE_CHANNEL") or kv.get("channel"),
-        source_ref=kv.get("SOURCE_REF") or kv.get("source_ref"),
-        source_head=kv.get("SOURCE_HEAD") or kv.get("source_head"),
-        tag_exists=tag_exists,
-        rc_number=rc_number,
-    )

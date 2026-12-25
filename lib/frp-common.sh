@@ -324,16 +324,6 @@ frp_qualified_artifacts_py() {
   fi
 }
 
-frp_is_public_github_installer_url() {
-  local url="${1:-}"
-  case "$url" in
-    https://raw.githubusercontent.com/*/*/*/dist/bootstrap-client.sh) return 0 ;;
-    https://raw.githubusercontent.com/*/*/*/dist/bootstrap-client.ps1) return 0 ;;
-    https://github.com/fatedier/frp/*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 frp_server_local_agent_url() {
   local allocator="${1:-}" platform="${2:-linux}"
   python3 "$(frp_qualified_artifacts_py)" agent-url \
@@ -436,17 +426,6 @@ if (
     or port is not None and not (1 <= port <= 65535)
 ):
     raise SystemExit(1)
-PY
-}
-
-frp_url_has_source_ref() {
-  local url="${1:-}" ref="${2:-}"
-  python3 - "$url" "$ref" <<'PY'
-import sys
-from urllib.parse import unquote, urlsplit
-
-parts = [unquote(part) for part in urlsplit(sys.argv[1]).path.split("/") if part]
-raise SystemExit(0 if sys.argv[2] in parts else 1)
 PY
 }
 
@@ -696,40 +675,6 @@ if expected_channel:
         raise SystemExit(1)
 out_ref = expected_ref if expected_is_sha else git_ref
 sys.stdout.write("%s\t%s\t%s\n" % (project, channel, out_ref))
-PY
-}
-
-frp_release_manifest_path() {
-  if [[ -n "${FRP_RELEASE_MANIFEST:-}" && -f "${FRP_RELEASE_MANIFEST}" ]]; then
-    printf '%s' "$FRP_RELEASE_MANIFEST"
-    return 0
-  fi
-  if [[ -f "${_FRP_COMMON_DIR}/../release-manifest.json" ]]; then
-    printf '%s' "${_FRP_COMMON_DIR}/../release-manifest.json"
-    return 0
-  fi
-  if [[ -f /usr/local/lib/drlink/release-manifest.json ]]; then
-    printf '%s' /usr/local/lib/drlink/release-manifest.json
-    return 0
-  fi
-  return 1
-}
-
-frp_release_artifact_sha256() {
-  local name="${1:-bootstrap-client.sh}" path
-  path="$(frp_release_manifest_path)" || return 1
-  python3 - "$path" "$name" <<'PY'
-import json, sys
-path, name = sys.argv[1], sys.argv[2]
-try:
-    data = json.loads(open(path, encoding='utf-8').read())
-except Exception:
-    raise SystemExit(1)
-art = (data.get('artifacts') or {}).get(name) or {}
-digest = str(art.get('sha256') or '').strip().lower()
-if len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
-    raise SystemExit(1)
-print(digest)
 PY
 }
 
@@ -2226,18 +2171,6 @@ frp_transaction_has_required_python_package() {
   return 1
 }
 
-frp_print_missing_python_packages_error() {
-  local pkg
-  echo "ERROR: required server Python packages are missing:" >&2
-  for pkg in "${MISSING_PYTHON_PACKAGES[@]:-}"; do
-    echo "  ${pkg}" >&2
-  done
-  echo >&2
-  echo "AUTO_ACME / MCP public TLS requires distro package python3-acme" >&2
-  echo "(Ubuntu 24.04: 2.9.x; EL8 EPEL: 1.22.x+) plus python3-cryptography." >&2
-  echo "Install the packages manually and run the installer again." >&2
-}
-
 frp_print_optional_acme_python_warning() {
   local pkg
   echo "WARNING: optional AUTO_ACME Python packages are unavailable on this distro:" >&2
@@ -3276,21 +3209,30 @@ frp_acquire_host_role_directory_lock() {
     return 1
   fi
   if [[ -d "$lock_dir" ]]; then
-    local pid stale
+    local pid takeover
     pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
     if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || ps -p "$pid" >/dev/null 2>&1; then
       echo "ERROR: another Server or Agent installation/update holds ${lock_dir} (process ${pid:-unknown})." >&2
       echo "If no installation or update runs, remove that directory and try again." >&2
       return 1
     fi
-    # Its owner was killed. Only one of several waiting installers can move it away.
-    stale="${lock_dir}.stale.$$"
-    if ! mv "$lock_dir" "$stale" 2>/dev/null; then
+    # Its owner was killed. One of several waiting installers takes the lock over, and only if the
+    # dead owner is still named in it: the directory itself never goes away in between.
+    takeover="${lock_dir}.takeover"
+    if ! mkdir -m 700 "$takeover" 2>/dev/null; then
       echo "ERROR: another Server or Agent installation/update is already running." >&2
+      echo "If none runs, remove ${lock_dir} and ${takeover} and try again." >&2
       return 1
     fi
-    rm -f "$stale/pid"
-    rmdir "$stale" 2>/dev/null || true
+    if [[ "$(cat "$lock_dir/pid" 2>/dev/null || true)" == "$pid" ]] &&
+      printf '%s\n' "$$" >"$takeover/pid" && chmod 600 "$takeover/pid" && mv -f "$takeover/pid" "$lock_dir/pid"; then
+      rmdir "$takeover" 2>/dev/null || true
+      return 0
+    fi
+    rm -f "$takeover/pid"
+    rmdir "$takeover" 2>/dev/null || true
+    echo "ERROR: another Server or Agent installation/update is already running." >&2
+    return 1
   fi
   if ! mkdir -m 700 "$lock_dir" 2>/dev/null; then
     echo "ERROR: another Server or Agent installation/update is already running." >&2
