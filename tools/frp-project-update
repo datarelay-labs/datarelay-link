@@ -143,7 +143,7 @@ if [[ -n "$SOURCE" ]]; then
     bash "${SOURCE}/install-server.sh" "${source_args[@]}"
 fi
 
-tmp="$(frp_secure_mktemp_dir)"
+tmp="$(frp_secure_mktemp_dir)" || exit 1
 trap 'rm -rf "$tmp"' EXIT
 sums="${tmp}/SHA256SUMS"
 bundle="${tmp}/bootstrap-server.sh"

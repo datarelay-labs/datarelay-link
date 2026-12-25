@@ -31,14 +31,14 @@ the required long-running/two same-HEAD Full Real E2E gates.
 Mandatory failures found during WP2–4 remain required fixes, not invitations
 to expand feature scope. Release and production changes are not authorized.
 
-Recovery policy at source closure: reviewed withdrawal restore with readable
-quiescent current history; if current execution authority cannot be established
-or an interrupted UEI journal remains, fail closed with RECOVERY_REQUIRED.
-Preserve backups/journal/receipts for reviewed operator recovery; no automatic
-reconstruction or replay of unknown execution authority. Complete loss of
-current history is not an installed restore PASS. See Product Master and
-CLI Reference. Revisit this boundary only if mandatory integrated acceptance
-finds a gap in the approved product contract.
+Recovery policy: a restore never brings execution authority back that cannot be
+verified. When the current history is missing or unreadable, or an interrupted
+UEI journal remains, a plain restore fails closed with RECOVERY_REQUIRED and
+`system restore FILE withdraw-execution` is the way out: it waits until no
+earlier AI command can still run and restores with every approval, credential
+and AI rule withdrawn. Backups, journal and the earlier state are preserved. No
+automatic reconstruction or replay of unknown execution authority. (The audit of
+2026-12-25 found that a lost database could not be restored at all.)
 
 ## Current owner decision — integrated Native Runtime Architecture (NRA-0–6; expanded 2026-12-14 KST)
 

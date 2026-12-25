@@ -508,6 +508,37 @@ class RestoreSecurityImpactTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("broaden", (proc.stdout + proc.stderr).lower())
 
+    def test_a_rule_that_has_expired_since_does_not_reopen_unasked(self):
+        self._seed_ai_whitelist()
+        name = self.plane.conn.execute("SELECT name FROM ai_policy_rules WHERE enabled=1").fetchone()[0]
+        archive = self._backup("expiry")
+        self.plane.conn.execute("UPDATE ai_policy_rules SET expires_at='2020-01-01T00:00:00Z' WHERE name=?", (name,))
+        self.plane.conn.commit()
+        proc = run_tool(RESTORE, str(archive))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("broaden", (proc.stdout + proc.stderr).lower())
+
+    def test_expiry_host_group_members_and_job_limit_are_compared(self):
+        self._seed_ai_whitelist()
+        conn = self.plane.conn
+        rule = conn.execute("SELECT id FROM ai_policy_rules WHERE enabled=1").fetchone()[0]
+        now = "2026-01-01T00:00:00Z"
+        self.plane.upsert_client("a" * 32, label="one", hostname="one")
+        self.plane.upsert_client("b" * 32, label="two", hostname="two")
+        self.plane.set_client_group("team")
+        self.plane.set_client_group_member("team", "a" * 32)
+        group = conn.execute("SELECT id FROM client_groups WHERE name='team'").fetchone()[0]
+        conn.execute("UPDATE ai_policy_rules SET destination_ref_kind='managed-host-group', destination_ref_id=? WHERE id=?",
+                     (group, rule))
+        seen = [v24._enabled_rule_fingerprints(conn, "ai")]
+        for change in (lambda: self.plane.set_client_group_member("team", "b" * 32),
+                       lambda: conn.execute("UPDATE ai_policy_rules SET job_timeout_seconds=60 WHERE id=?", (rule,)),
+                       lambda: conn.execute("UPDATE ai_policy_rules SET expires_at='2099-01-01T00:00:00Z' WHERE id=?", (rule,)),
+                       lambda: conn.execute("UPDATE ai_policy_rules SET expires_at=? WHERE id=?", (now, rule))):
+            change()
+            seen.append(v24._enabled_rule_fingerprints(conn, "ai"))
+        self.assertEqual(len({tuple(state) for state in seen}), len(seen), seen)
+
     def test_ai_same_permission_object_semantics_change_requires_confirm(self):
         self._seed_ai_whitelist()
         archive = self._backup("ai-perm")

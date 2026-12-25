@@ -100,6 +100,8 @@ REGISTRY_BEFORE=""
 BACKUP_DIR=""
 BACKUP_RECEIPT_SHA=""
 CLIENT_RUNTIME_RESTART=1
+CLIENT_CONNECTED_BEFORE=0
+CLIENT_RESTART_CURSOR=""
 INSTALLED_NEW=0
 TMPDIR=""
 EXTRACTED_FRPC=""
@@ -111,7 +113,7 @@ PREVIOUS_FRPC_VERSION="unknown"
 cleanup() {
   if [[ -n "${FRP_UPDATE_HOST_ROLE_LOCK_FD:-}" ]]; then
     flock -u "$FRP_UPDATE_HOST_ROLE_LOCK_FD" 2>/dev/null || true
-    exec {FRP_UPDATE_HOST_ROLE_LOCK_FD}>&- 2>/dev/null || true
+    exec 7>&- 2>/dev/null || true
     unset FRP_UPDATE_HOST_ROLE_LOCK_FD
   fi
   if [[ -n "${FRP_UPDATE_HOST_ROLE_LOCK_DIR:-}" ]]; then
@@ -240,7 +242,8 @@ health_check_client() {
   fi
   if frp_is_darwin; then
     if declare -F frp_macos_launchd_running >/dev/null 2>&1 && frp_macos_launchd_running; then
-      return 0
+      client_connection_returned
+      return $?
     fi
     echo "ERROR: frpc is not active" >&2
     return 1
@@ -249,6 +252,31 @@ health_check_client() {
     echo "ERROR: frpc is not active" >&2
     return 1
   }
+  client_connection_returned
+}
+
+client_connected_within() {
+  # The service runs a supervisor, which stays active while frpc fails. Only the
+  # connection itself shows that the engine works.
+  if frp_is_darwin; then
+    FRP_PROXY_WAIT_MAX_ATTEMPTS="$(( $1 > 0 ? $1 / 3 : 1 ))" FRP_PROXY_WAIT_SLEEP_S="$(( $1 > 0 ? 3 : 0 ))" \
+      wait_for_proxies "--since-cursor=${CLIENT_RESTART_CURSOR:-}"
+  elif (( $1 > 0 )); then
+    frp_client_wait_connection_ready "$1"
+  else
+    frp_client_connection_ready
+  fi
+}
+
+client_connection_returned() {
+  if [[ "$CLIENT_CONNECTED_BEFORE" == 1 ]]; then
+    client_connected_within 60 && return 0
+    echo "ERROR: the Agent did not connect to the DRLink Server again." >&2
+    return 1
+  fi
+  client_connected_within 15 && return 0
+  echo "NOTE: the Agent is not connected to the DRLink Server. It was not connected before either," >&2
+  echo "so this does not show whether the engine works. Check with: sudo drlink show status" >&2
   return 0
 }
 
@@ -834,6 +862,7 @@ restart_frp_client_unit() {
     return 0
   fi
   if frp_is_darwin; then
+    CLIENT_RESTART_CURSOR="$(frp_client_journal_cursor || true)"
     frp_macos_launchd_kickstart
     return $?
   fi
@@ -872,7 +901,8 @@ if [[ "${FRP_UPDATE_HOOK_SKIP_SYSTEMD:-}" != "1" || \
   fi
   if command -v flock >/dev/null 2>&1 && \
      [[ "$_frp_update_force_directory_lock" != "1" ]]; then
-    exec {FRP_UPDATE_HOST_ROLE_LOCK_FD}>>"$_frp_update_host_role_lock"
+    FRP_UPDATE_HOST_ROLE_LOCK_FD=7 # numbered for the Bash 3.2 of macOS
+    exec 7>>"$_frp_update_host_role_lock"
     if ! flock -n "$FRP_UPDATE_HOST_ROLE_LOCK_FD"; then
       echo "ERROR: another Server or Agent installation/update/restore is already running." >&2
       exit 1
@@ -911,7 +941,7 @@ export FRP_TXN_ROLE
 CLIENT_LOCK_ACQUIRED=0
 release_update_locks() {
   if [[ -n "${FRP_ENGINE_WORKER_LOCK_FD:-}" ]]; then
-    exec {FRP_ENGINE_WORKER_LOCK_FD}>&- 2>/dev/null || true
+    exec 9>&- 2>/dev/null || true
     unset FRP_ENGINE_WORKER_LOCK_FD
   fi
   if [[ "$CLIENT_LOCK_ACQUIRED" == 1 ]]; then
@@ -964,7 +994,9 @@ if [[ "$UPDATE_ROLE" == client ]]; then
   # The Agent management lock alone does not exclude background projection.
   worker_lock="$(frp_client_path /etc/frp/client-software-upgrade.lock)"
   frp_require_safe_write_path "$worker_lock" || exit 1
-  exec {FRP_ENGINE_WORKER_LOCK_FD}>>"$worker_lock"
+  # Numbered: the Bash 3.2 of macOS cannot let the shell choose a descriptor.
+  FRP_ENGINE_WORKER_LOCK_FD=9
+  exec 9>>"$worker_lock"
   chmod 0600 "$worker_lock" || exit 1
   if ! python3 - "$FRP_ENGINE_WORKER_LOCK_FD" <<'PYWORKERLOCK'
 import fcntl, sys
@@ -1074,7 +1106,7 @@ echo
 echo "Checking prerequisites..."
 frp_checksum_for "$TARGET_VERSION" "$FRP_ARCH" >/dev/null
 
-TMPDIR="$(frp_secure_mktemp_dir)"
+TMPDIR="$(frp_secure_mktemp_dir)" || exit 1
 FRP_TXN_ENGINE_ROLE="$UPDATE_ROLE" FRP_TXN_PREVIOUS_CLIENT_VERSION="$PREVIOUS_FRPC_VERSION" \
 FRP_TXN_MUTATION_STARTED=false frp_txn_write "$TXN_OPERATION" stage "$PREVIOUS_VERSION" "$TARGET_VERSION" || exit 1
 
@@ -1116,6 +1148,10 @@ fi
 
 # The commit receipt must survive restart, a disconnected management session,
 # and failed rollback. A version on disk is not a successful live update.
+if [[ "$UPDATE_ROLE" == client && "$SKIP_SYSTEMD" != 1 && "$CLIENT_RUNTIME_RESTART" == 1 ]] &&
+    client_connected_within 0; then
+  CLIENT_CONNECTED_BEFORE=1
+fi
 echo "Restarting ${UPDATE_ROLE} runtime..."
 restart_frp_unit || fail_update SERVICE_START_FAILED
 

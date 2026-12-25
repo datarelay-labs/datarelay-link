@@ -8,6 +8,7 @@ import json
 import contextlib
 import os
 import shutil
+import signal
 import ssl
 import stat
 import subprocess
@@ -453,8 +454,11 @@ def assert_execution_restore_floor(root: Path, extracted: Path, *, withdraw=Fals
             if not isinstance(pending,dict):raise ValueError("invalid journal")
         except (OSError,ValueError) as exc:
             raise RestoreError("RECOVERY_REQUIRED: preserve unreadable Server maintenance journal") from exc
-        if "execution_recovery_epoch" in pending:
-            raise RestoreError("RECOVERY_REQUIRED: interrupted UEI restore; preserve journal and snapshots for reviewed recovery")
+        interrupted="execution_recovery_epoch" in pending
+        if interrupted and not withdraw:
+            raise RestoreError("RECOVERY_REQUIRED: interrupted UEI restore; complete it with: system restore <FILE> withdraw-execution")
+    else:
+        interrupted=False
     payload=extracted/"payload"
     try:
         cfg=json.loads((payload/"etc/drlink/config.json").read_text(encoding="utf-8"))
@@ -462,6 +466,15 @@ def assert_execution_restore_floor(root: Path, extracted: Path, *, withdraw=Fals
         incoming="server_execution_identity" in cfg
         with contextlib.closing(_open_sqlite_readonly(payload/CONTROL_DB_REL)) as conn:
             incoming=incoming or has_uei_execution_state(conn)
+        installed_floor=payload_floor_constant(root/"usr/local/lib/drlink/drlink_control_db.py")
+        # A missing or unreadable DB on an installed UEI-capable Server is unknown
+        # history, not proof of an unused execution identity. Only a restore that
+        # brings no execution authority at all is safe then.
+        if installed_floor>=1 and not _execution_history_readable(root):
+            if not withdraw:
+                raise RestoreError("RECOVERY_REQUIRED: current UEI execution history is missing or unreadable; "
+                                   "restore without any execution authority: system restore <FILE> withdraw-execution")
+            return True
         try:
             retained=server_execution_floor_required(root)
         except ConfigError:
@@ -471,13 +484,7 @@ def assert_execution_restore_floor(root: Path, extracted: Path, *, withdraw=Fals
                     or payload_floor_constant(root/"usr/local/lib/drlink/drlink_control_db.py")>=1):
                 raise
             retained=False
-        # A missing DB on an installed UEI-capable Server is unknown
-        # history, not proof of an unused execution identity.
-        installed_floor=payload_floor_constant(root/"usr/local/lib/drlink/drlink_control_db.py")
-        unknown_history=installed_floor>=1 and not (root/CONTROL_DB_REL).is_file()
-        if unknown_history:
-            raise RestoreError("RECOVERY_REQUIRED: current UEI execution history is missing; preserve evidence and recover on a reviewed isolated host")
-        needed=incoming or retained
+        needed=incoming or retained or interrupted
         if needed and not withdraw:
             if incoming:
                 raise RestoreError("UEI_SECURITY_FLOOR: backup contains negotiated or local execution authority; withdraw it with: system restore <FILE> withdraw-execution")
@@ -489,7 +496,30 @@ def assert_execution_restore_floor(root: Path, extracted: Path, *, withdraw=Fals
         raise RestoreError("UEI_SECURITY_FLOOR: execution recovery preflight unavailable") from exc
 
 
-def _assert_execution_quiescent(root: Path):
+def _execution_history_readable(root: Path) -> bool:
+    import sqlite3
+    db=root/CONTROL_DB_REL
+    if db.is_symlink():
+        raise RestoreError("RECOVERY_REQUIRED: unsafe control database path")
+    if not db.is_file():
+        return False
+    try:
+        with contextlib.closing(_open_sqlite_readonly(db)) as conn:
+            conn.execute("SELECT 1 FROM ai_jobs LIMIT 1").fetchone()
+        return True
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc) or "busy" in str(exc):
+            raise RestoreError("The current control database is busy; try again") from exc
+        return False
+    except sqlite3.DatabaseError:
+        return False
+
+
+# A short command ends within 30 seconds; a long one within the 8 seconds its last permission lasts.
+EXECUTION_ENDS_WITHOUT_SERVER_SECONDS = 40
+
+
+def _assert_execution_quiescent(root: Path, *, fenced=True):
     """No remote execution whose completion or hard deadline is uncertain.
     Caller holds the existing maintenance locks; the pending marker fences
     fresh admission before the final check. Never delete live reservations.
@@ -497,8 +527,14 @@ def _assert_execution_quiescent(root: Path):
     import sqlite3
     from drlink_control_db import utc_now_iso,ConnectionWriter
     db=root/CONTROL_DB_REL
-    if db.is_symlink() or not db.is_file():
-        raise RestoreError("RECOVERY_REQUIRED: UEI recovery requires readable current execution history")
+    if not _execution_history_readable(root):
+        # Nobody can say what runs. What was started before the marker ends by
+        # itself: no Agent goes on without a new permission of this Server.
+        if fenced:
+            print("The current execution history cannot be read. Waiting %d seconds until no earlier AI command can still run."
+                  % EXECUTION_ENDS_WITHOUT_SERVER_SECONDS)
+            time.sleep(0 if os.environ.get("FRP_DEPLOY_TEST_ROOT") else EXECUTION_ENDS_WITHOUT_SERVER_SECONDS)
+        return
     # Drain a pre-marker writer before checking. New claim/renew/admission
     # paths see the existing pending marker; do not hold this SQLite lock
     # across file replacement.
@@ -612,14 +648,15 @@ def _stop_recovery_mcp(root):
         result=subprocess.run(["systemctl","show",unit,"-p","ActiveState","-p","MainPID"],
             check=True,capture_output=True,text=True,timeout=5)
         return set(result.stdout.splitlines())
+    def ended(now):
+        return "MainPID=0" in now and bool({"ActiveState=inactive","ActiveState=failed"}&now)
     before=state()
-    if {"ActiveState=inactive","MainPID=0"}<=before:return False
-    if "ActiveState=active" not in before:
-        raise RestoreError("Native MCP owner state is uncertain")
+    if ended(before):return False
+    # A service that is starting again and again is stopped like a running one.
     subprocess.run(["systemctl","stop",unit],check=True,timeout=30)
-    if not {"ActiveState=inactive","MainPID=0"}<=state():
+    if not ended(state()):
         raise RestoreError("Native MCP owner did not quiesce")
-    return True
+    return "ActiveState=active" in before
 
 
 def apply_payload(root: Path, extracted: Path, allow_hook: bool = True, *, preserve_local_extension: bool = True,
@@ -1208,6 +1245,45 @@ def _write_txn(
         Path(name).unlink(missing_ok=True)
 
 
+def _interrupted_execution_recovery(root: Path) -> bool:
+    try:
+        marker = json.loads((root / "var/lib/drlink/server-update-pending.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(marker, dict) and "execution_recovery_epoch" in marker
+
+
+class _Interruption:
+    """Ctrl-C, a lost terminal or a stop request while files change is a failed restore: the earlier state returns."""
+
+    SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def __init__(self):
+        self._previous = {}
+
+    def start(self):
+        for number in self.SIGNALS:
+            self._previous[number] = signal.signal(number, self._interrupt)
+
+    def _interrupt(self, number, _frame):
+        self.ignore()
+        if number == signal.SIGHUP:  # writing to a terminal that is gone would end the return
+            with open(os.devnull, "r+b") as null:
+                for stream in (0, 1, 2):
+                    os.dup2(null.fileno(), stream)
+        raise RestoreError("interrupted (%s)" % signal.Signals(number).name)
+
+    def ignore(self):
+        if self._previous:
+            for number in self.SIGNALS:
+                signal.signal(number, signal.SIG_IGN)
+
+    def stop(self):
+        for number, handler in self._previous.items():
+            signal.signal(number, handler)
+        self._previous = {}
+
+
 def _clear_txn(root: Path) -> None:
     marker = root / "var/lib/drlink/server-update-pending.json"
     if marker.is_file():
@@ -1710,11 +1786,19 @@ def calculate_restore_access_security_impact(root: Path, extracted: Path) -> dic
     candidate_conn = _open_sqlite_readonly(candidate_path)
     if candidate_conn is None:
         raise RestoreError(f"backup is missing required file: {CONTROL_DB_REL}")
+    import sqlite3
+
+    if live_conn is not None:
+        try:
+            live_conn.execute("SELECT 1 FROM access_policies LIMIT 1").fetchone()
+        except sqlite3.DatabaseError as exc:
+            if "locked" in str(exc) or "busy" in str(exc):
+                raise RestoreError("The current control database is busy; try again") from exc
+            live_conn.close()
+            live_conn = None
     try:
         if live_conn is None:
-            # Fresh/missing live DB: treat as No Policy (ALLOW) for all families.
-            import sqlite3
-
+            # Missing or unreadable live DB: treat as No Policy (ALLOW) for all families.
             live_conn = sqlite3.connect(":memory:")
             live_conn.row_factory = sqlite3.Row
             with ConnectionWriter(live_conn).batch():
@@ -1883,18 +1967,19 @@ def main() -> int:
         manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
         assert_same_version_restore(root, manifest)
         timeout = float(os.environ.get("FRP_RESTORE_LOCK_TIMEOUT", "30"))
+        interruption = _Interruption()
         lock_cm = locks.acquire_maintenance_locks(root, timeout=timeout)
         lock_cm.__enter__()
         try:
             needs_withdrawal=assert_execution_restore_floor(root,candidate,withdraw=withdraw_execution)
             if needs_withdrawal:
                 from drlink_control_db import execution_maintenance_pending
-                if execution_maintenance_pending(root):
+                if execution_maintenance_pending(root) and not _interrupted_execution_recovery(root):
                     raise RestoreError("Existing Server maintenance marker; preserve evidence and resolve pending recovery before restoring")
                 if not _confirm_requested_restore(confirmed) and not _confirm_restore_from_stdin(
                     "Withdraw local execution approval, disable restored AI identities and Rules, and revoke their credentials? [y/N]"):
                     print("Cancelled. No changes were applied.");return 1
-                _assert_execution_quiescent(root)
+                _assert_execution_quiescent(root,fenced=False)
             # Recalculate against live authoritative state immediately before cutover.
             # Cancel / missing confirmation must not create snapshots or mutate state.
             gate = enforce_restore_access_security_impact(
@@ -1931,14 +2016,25 @@ def main() -> int:
                 if rollback is not None:
                     rollback_prepared=_prepare_withdrawn_execution_payload(rollback,Path(rollback_temp.name)/"withdrawn",generation)
                     rollback_recovery=(generation,rollback_prepared)
-            _write_txn(root, snapshot, rollback_kind=rollback_kind,
-                       execution_recovery_epoch=execution_recovery[0] if execution_recovery else None)
+            earlier_marker=_interrupted_execution_recovery(root)
+            interruption.start()
+            try:
+                _write_txn(root, snapshot, rollback_kind=rollback_kind,
+                           execution_recovery_epoch=execution_recovery[0] if execution_recovery else None)
+            except Exception:
+                interruption.ignore()
+                if not earlier_marker:_clear_txn(root)
+                raise
             if execution_recovery is not None:
                 try:
                     mcp_stopped=_stop_recovery_mcp(root)
                     _assert_execution_quiescent(root)
                 except Exception as exc:
-                    raise RestoreError("UEI recovery quiescence unconfirmed; pending marker retained, no payload applied") from exc
+                    # Nothing was applied, so nothing has to be recovered - unless an earlier restore left its marker.
+                    interruption.ignore()
+                    if not earlier_marker:_clear_txn(root)
+                    if mcp_stopped:subprocess.run(["systemctl","start","drlink-mcp-bridge.service"],check=False,timeout=40)
+                    raise RestoreError("UEI recovery quiescence unconfirmed; no changes were applied: %s" % exc) from exc
             try:
                 apply_payload(root, candidate, execution_recovery=execution_recovery)
                 post_restore_reconcile(
@@ -1953,6 +2049,7 @@ def main() -> int:
                 if external_before is not None:
                     frp_frontend.verify_external_ingress_after(root,external_before)
             except Exception as restore_exc:
+                interruption.ignore()
                 if rollback_kind == "VALIDATED" and rollback is not None:
                     try:
                         if execution_recovery is not None:
@@ -1995,8 +2092,10 @@ def main() -> int:
                     f"pre-restore state was corrupt (snapshot preserved at {snapshot}): "
                     f"{restore_exc}"
                 ) from restore_exc
+            interruption.ignore()
             _clear_txn(root)
         finally:
+            interruption.stop()
             lock_cm.__exit__(None, None, None)
         print("WARNING: the restored backup contained private keys, authentication tokens, and enrollment secrets.")
         print(f"Restore completed. Pre-restore snapshot: {snapshot} ({rollback_kind})")

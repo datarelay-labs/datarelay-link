@@ -2,14 +2,18 @@
 """F02: valid backup must restore even when live registry is corrupt."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -126,6 +130,7 @@ class CorruptCurrentRestoreTests(unittest.TestCase):
         self.env["FRP_RESTORE_READY_TIMEOUT"] = "0.1"
         self.env["FRP_RESTORE_READY_INTERVAL"] = "0.05"
         self.mod = load_restore()
+        self.handlers = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         seed_valid_tree(self.root, "good")
         # Install tools into test root path resolution via FRP_DEPLOY_TEST_ROOT.
         tools = self.root / "usr/local/sbin"
@@ -319,6 +324,88 @@ class CorruptCurrentRestoreTests(unittest.TestCase):
         self.assertNotEqual(failed.returncode,0)
         self.assertIn("previous state was restored",failed.stderr)
         inspect("before-failed-restore",generation)
+
+    def invoke(self, archive, *args):
+        """The whole command in this process. Without root only the ownership of the approval file is taken as given."""
+        import frp_server_config as config
+
+        def read(root):
+            path = Path(root) / "etc/drlink/config.json"
+            info = path.stat()
+            return path, json.loads(path.read_text()), (info.st_dev, info.st_ino, info.st_size,
+                                                        info.st_mtime_ns, info.st_ctime_ns)
+
+        out, err = io.StringIO(), io.StringIO()
+        reader = contextlib.nullcontext() if os.geteuid() == 0 else \
+            mock.patch.object(config, "_read_server_execution_config", read)
+        with mock.patch.dict(os.environ, self.env), reader, \
+                mock.patch.object(sys, "argv", ["frp-restore", *args, str(archive)]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.mod.main()
+        return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
+
+    def test_a_lost_or_damaged_database_is_restored_without_execution_authority(self):
+        archive = self._make_valid_backup()
+        db = self.root / "var/lib/drlink/drlink.db"
+        for damage in ("missing", "damaged"):
+            with self.subTest(damage=damage):
+                for path in db.parent.glob("drlink.db*"):
+                    path.unlink()
+                if damage == "damaged":
+                    db.write_bytes(b"not a database" * 100)
+                refused = self.invoke(archive, "--yes")
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("withdraw-execution", refused.stderr)
+                done = self.invoke(archive, "--yes", "--withdraw-execution")
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(self._client_label(), "good")
+                self.assertFalse((self.root / "var/lib/drlink/server-update-pending.json").exists())
+
+    def test_an_interrupted_withdrawal_is_completed_by_the_same_command(self):
+        archive = self._make_valid_backup()
+        marker = self.root / "var/lib/drlink/server-update-pending.json"
+        marker.write_text(json.dumps({"operation": "restore", "phase": "commit", "execution_recovery_epoch": "b" * 64}))
+        self.assertNotEqual(self.invoke(archive, "--yes").returncode, 0)
+        done = self.invoke(archive, "--yes", "--withdraw-execution")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_a_restore_that_changed_nothing_leaves_nothing_to_recover(self):
+        archive = self._make_valid_backup()
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(self.mod, "assert_execution_restore_floor", return_value=True), \
+                mock.patch.object(self.mod, "_stop_recovery_mcp", side_effect=self.mod.RestoreError("not stopped")), \
+                mock.patch.object(sys, "argv", ["frp-restore", "--yes", "--withdraw-execution", str(archive)]):
+            self.assertNotEqual(self.mod.main(), 0)
+        self.assertFalse((self.root / "var/lib/drlink/server-update-pending.json").exists())
+        self.assertEqual(self.invoke(archive, "--yes").returncode, 0)
+
+    def test_an_interrupted_restore_returns_to_the_earlier_state(self):
+        archive = self._make_valid_backup()
+        from drlink_control_plane import ControlPlane
+        plane = ControlPlane(str(self.root))
+        with plane.batch():
+            plane.conn.execute("UPDATE clients SET label='later' WHERE id='client-good'")
+        plane.close()
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=number), mock.patch.dict(os.environ, self.env), \
+                    mock.patch.object(self.mod, "restart_services", side_effect=[lambda *_a, **_k: None]) as restart, \
+                    mock.patch.object(self.mod.os, "dup2"), \
+                    mock.patch.object(sys, "argv", ["frp-restore", "--yes", str(archive)]):
+                interrupted = []
+
+                def stop_once(*_args, **_kwargs):
+                    if not interrupted:
+                        interrupted.append(self._client_label())
+                        os.kill(os.getpid(), number)
+                        time.sleep(1)
+
+                restart.side_effect = stop_once
+                self.assertNotEqual(self.mod.main(), 0)
+                self.assertEqual(interrupted, ["good"], "the files had been changed")
+                self.assertEqual(self._client_label(), "later")
+                self.assertFalse((self.root / "var/lib/drlink/server-update-pending.json").exists())
+                self.assertEqual(signal.getsignal(number), self.handlers[number])
 
     def test_valid_backup_corrupted_registry(self):
         archive = self._make_valid_backup()
