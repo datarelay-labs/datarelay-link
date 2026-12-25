@@ -102,7 +102,7 @@ def public_settings(settings) -> dict:
 
 # -- providers -------------------------------------------------------------
 class Provider:
-    """What issuing needs from a DNS provider. Another one implements these five."""
+    """What issuing needs from a DNS provider. Another one implements these six."""
 
     def zone(self, name) -> dict:
         """{"id", "name", "nameservers"} of the zone that holds ``name``."""
@@ -110,6 +110,10 @@ class Provider:
 
     def delegated(self, zone, name) -> str:
         """The name at which this zone hands ``name`` over to other servers; empty when it does not."""
+        raise NotImplementedError
+
+    def aliased(self, zone, name) -> bool:
+        """Whether the zone itself holds an alias at ``name``."""
         raise NotImplementedError
 
     def add(self, zone, name, value) -> str:
@@ -218,6 +222,9 @@ class Cloudflare(Provider):
             if self._records(zone, "NS", candidate):
                 return candidate
         return ""
+
+    def aliased(self, zone, name):
+        return bool(self._records(zone, "CNAME", name))
 
     def add(self, zone, name, value):
         body = {"type": "TXT", "name": name, "content": '"%s"' % value, "ttl": TTL, "comment": MARK}
@@ -336,6 +343,9 @@ class Solver:
     def place(self, domain) -> tuple:
         """(zone, name) for the challenge of ``domain``, after checking that this zone really answers for it."""
         name = self.locate(domain)
+        if not name.startswith(CHALLENGE) and not self.service.aliased(self.service.zone(domain), CHALLENGE + domain):
+            # The answer of ``*.domain``. It ends for this name as soon as a record of its own exists.
+            name = CHALLENGE + domain
         if not name.startswith(CHALLENGE):
             raise Dns01Error("%s%s is an alias of %s. This Server only writes names that begin with %s" % (
                 CHALLENGE, domain, name, CHALLENGE.rstrip(".")), "DNS_DELEGATED")

@@ -507,9 +507,15 @@ class Waiting(unittest.TestCase):
 
     def test_an_alias_of_the_challenge_name(self):
         self.assertEqual(dns01.challenge_name("a.org", lambda n: {"aliases": ["_acme-challenge.b.org"]}), "_acme-challenge.b.org")
-        solver = dns01.Solver("/x", {}, service=object(), locate=lambda d: "secret.b.org")
+        service = mock.Mock()
+        service.zone.return_value, service.delegated.return_value = self.ZONE, ""
+        solver = dns01.Solver("/x", {}, service=service, locate=lambda d: "secret.b.org")
         with self.assertRaisesRegex(dns01.Dns01Error, "only writes names that begin with"):
             solver.place("a.org")
+        # *.a.org CNAME secret.b.org answers for every name without records of its own, also for this one.
+        service.aliased.return_value = False
+        self.assertEqual(solver.place("a.org"), (self.ZONE, "_acme-challenge.a.org"))
+        service.aliased.assert_called_with(self.ZONE, "_acme-challenge.a.org")
 
 
 if __name__ == "__main__":

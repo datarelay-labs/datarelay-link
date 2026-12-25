@@ -233,6 +233,7 @@ def _frontend_http_user() -> str:
     if sys.platform=='linux' and hasattr(os,'pidfd_open'):
         owner=None
         try:
+            finish_frontend_update()
             owner=NativeSystemdFrontendIdentity()
             uid=owner.worker_uid()
             return pwd.getpwuid(uid).pw_name
@@ -2465,6 +2466,33 @@ def issue_private_ca_certificate(root, *, hostname: str, pki_dir: Optional[str |
 # Frontend reload / HTTPS health
 # ---------------------------------------------------------------------------
 
+def finish_frontend_update(timeout=15) -> bool:
+    """Restart the frontend when a package update has replaced the program that it runs.
+
+    The distribution restarts only its own nginx.service. The running program is no longer the
+    installed one, and a reload would keep it: no certificate or name could be taken over any more.
+    """
+    owner=NativeSystemdFrontendIdentity
+    pid,_invocation,cgroup=owner._unit()
+    if (os.readlink('/proc/%d/exe'%pid)!=str(owner.BINARY)+' (deleted)'
+            or not owner._root_master(pid) or not owner._cgroup_matches(pid,cgroup)):
+        return False
+    _validate_frontend_candidate(owner.CONFIG,owner.CONFIG.read_text(encoding='utf-8'))
+    _LOG.warning('nginx was updated: restarting %s',owner.UNIT)
+    subprocess.run(['systemctl','restart',owner.UNIT],check=True,
+                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+    deadline=time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        try:
+            pid=owner._unit()[0]
+            if (Path('/proc')/str(pid)/'task'/str(pid)/'children').read_text().split():
+                return True
+        except (OSError,ValueError,subprocess.SubprocessError) as exc:
+            _LOG.debug('frontend is starting: %s',exc)
+        time.sleep(.1)
+    raise ValueError('drlink-frontend.service did not start after the update of nginx')
+
+
 def reload_frontend(root: Optional[str | Path] = None) -> None:
     """Ordinary service reload with an independent new-worker receipt."""
     import frp_frontend
@@ -2474,6 +2502,8 @@ def reload_frontend(root: Optional[str | Path] = None) -> None:
             raise McpTlsError('installed frontend PID is missing',failure_class='PROXY_RELOAD_FAILED')
         return
     try:
+        if base==Path('/'):
+            finish_frontend_update()
         frp_frontend.reload_frontend_generation(base)
     except (OSError,ValueError,subprocess.SubprocessError) as exc:
         raise McpTlsError(str(exc),failure_class='PROXY_RELOAD_FAILED') from exc
@@ -2509,13 +2539,6 @@ def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostna
     meta = json.loads(active_meta.read_text()) if enabled and active_meta.is_file() else {}
     host = str(meta.get('hostname') or '')
     port = int(cfg.get('frp_control_public_port') or frontend.DEFAULT_FRONTEND_PORT)
-    service_sni_routes = {}
-    stream_module_path = ''
-    if (frontend.normalize_deployment_mode(cfg.get('deployment_mode')) == 'single443'
-            and cfg.get('remote_service_sni_enabled') is True):
-        service_sni_routes = frontend.service_sni_routes_from_db(str(base))
-        if service_sni_routes:
-            stream_module_path = frontend.find_stream_module_path()
     try:
         roles = frontend.external_reserved_roles(base)
         rendered = frontend.render_nginx_conf(
@@ -2536,8 +2559,6 @@ def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostna
             acme_http_hostname=acme_challenge_hostname or '',
             acme_http_preserve_hostname=host if meta.get('mode')==MODE_AUTO_ACME and acme_challenge_hostname else '',
             external_root=base, external_reserved_hosts=roles[0], external_reserved_ports=roles[1],
-            service_sni_routes=service_sni_routes,
-            stream_module_path=stream_module_path,
             service_idle_timeout_seconds=frontend.remote_service_idle_timeout_seconds(cfg),
         )
     except (OSError, ValueError) as exc:
@@ -2615,8 +2636,8 @@ def _management_path_answers(base, *, attempts=1):
     return reason
 
 
-def converge_service_sni_frontend(root):
-    """Apply committed legacy SNI intent through the ordinary frontend owner.
+def converge_frontend(root):
+    """Apply the committed frontend intent through the ordinary frontend owner.
 
     Hold the lifecycle lock through the worker-generation proof and exact
     compensation. Do not overwrite an interrupted or in-flight ACME route.
@@ -2627,7 +2648,7 @@ def converge_service_sni_frontend(root):
     with acquire_lifecycle_lock(base):
         receipt = _issuance_receipt_path(base)
         if receipt.exists() or receipt.is_symlink():
-            raise McpTlsError('TLS issuance recovery required before SNI refresh',
+            raise McpTlsError('TLS issuance recovery required before the frontend can change',
                               failure_class='TLS_ISSUANCE_RECOVERY_REQUIRED')
         answered = base == Path('/') and not _management_path_answers(base)
         snapshot = refresh_frontend_config(root)

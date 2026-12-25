@@ -122,6 +122,19 @@ class Move(Publications, unittest.TestCase):
             publication.start_move(self.plane, "agent1", "portal")
         self.assertEqual(publication.moving(self.plane), {})
 
+    def test_a_move_that_changed_during_the_check_is_not_finished(self):
+        """The check takes seconds. Whoever cancels meanwhile was told that the Port stays."""
+        publication.start_move(self.plane, "agent1", "portal", hostname="portal.example.com")
+        before = self.row()
+
+        def cancelled(*_args, **_kwargs):
+            publication.cancel_move(self.plane, "agent1", "portal")
+            return VERIFIED
+        with self.assertRaisesRegex(ControlPlaneError, "changed while"):
+            publication.finish_move(self.plane, "agent1", "portal", verify=cancelled)
+        self.assertEqual((self.row(), publication.moving(self.plane)), (before, {}))
+        self.assertIsNone(self.conn.execute("SELECT 1 FROM managed_remote_service_requests WHERE name='portal'").fetchone())
+
     def test_a_finishing_move_can_be_repeated_but_not_cancelled(self):
         publication.start_move(self.plane, "agent1", "portal")
         publication.finish_move(self.plane, "agent1", "portal")

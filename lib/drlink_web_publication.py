@@ -172,6 +172,9 @@ def finish_move(plane, client_id, name, *, verify=None) -> dict:
                 row["public_port"], record["hostname"], seen["detail"], "\n" + seen["advice"] if seen.get("advice") else ""))
 
         def write():
+            if moving(plane).get(row["id"]) != record:
+                raise ControlPlaneError("The move of Remote Service %s was changed while %s was verified.\n\n"
+                                        "No changes were applied." % (row["name"], record["hostname"]))
             plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?", (
                 json.dumps({**record, "state": "FINISHING"}, sort_keys=True), MIGRATION_KEY + row["id"]))
             return {"entity": {"type": "published-service", "id": row["id"], "name": row["name"]},

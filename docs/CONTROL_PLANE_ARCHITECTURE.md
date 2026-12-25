@@ -450,39 +450,17 @@ DNS resolves them and the service certificate covers the name. Unchanged stored
 aliases are preserved during synchronization; upgrade preflight warns about
 legacy localhost and `.local` rows without modifying them. Applications that
 set parent-domain cookies or redirect to a fixed origin still need their
-own base-URL configuration. In `single443` mode, shared-443 routing is disabled by default and requires
-`remote_service_sni_enabled: true` in the server config. It requires a DNS
-control hostname. When enabled, the frontend routes the assigned hostname on
-shared TCP/443 by exact TLS SNI to that
-service's allocated FRP port. The backend still terminates TLS and receives the
-original SNI and HTTP Host; certificates remain service-owned. Because TLS is
-opaque to the frontend on service routes, each service application must reject
-an HTTP Host that does not match its TLS authority when its own security model
-requires strict binding. The control hostnames terminate on the existing
-private/public TLS frontend and their HTTP Host must match TLS SNI. Unknown or
-absent SNI has no upstream and closes. The configured Control/MCP hostname
+own base-URL configuration. A Port service is reached by
+its hostname plus the allocated port in every deployment mode. TCP/443 serves the names of
+[web publishing](#web-publishing-by-hostname), which replaces the earlier `remote_service_sni_enabled` setting;
+that setting has no effect any more. The configured Control/MCP hostname
 must match a certificate SAN or CN exactly; wildcard certificates are not
 supported for that hostname. This constraint applies to the Control/MCP
-certificate validation path. Service routes use TLS passthrough: the frontend
-does not terminate or validate the service certificate; the backend owns that
-certificate and its validation policy. Service certificates remain
-backend-managed and are passed through unchanged. The shared stream idle timeout applies equally
-to the Control TLS upstream and Remote Service passthrough upstreams; active
-traffic resets the configured interval for both. The
-existing hostname-plus-allocated-port endpoint continues to work. In `direct`
-mode, only the hostname-plus-port endpoint is available.
+certificate validation path.
 
-Client address forwarding is deliberately separate from Remote Service TLS
-passthrough. The generated HTTP reverse-proxy locations set `X-Forwarded-For`
-and `X-Real-IP` from nginx's peer address; the MCP Bridge trusts forwarded
-addresses only from its loopback proxy peer. Shared-443 Remote Service traffic
-is opaque TLS, so nginx cannot add HTTP forwarding headers without terminating
-TLS and changing the existing certificate and trust boundary. PROXY protocol is
-not enabled on the stream listener or FRP service listeners by default; adding
-it requires compatible receivers at every hop and an explicit protocol
-negotiation/configuration change. This preserves existing FRP and backend
-compatibility. Consequently, a passthrough backend sees its FRP-side peer, not
-the original browser address, unless the application has a separate trusted
+The generated HTTP reverse-proxy locations set `X-Forwarded-For` and `X-Real-IP` from the visitor's address; the MCP
+Bridge trusts forwarded addresses only from its loopback proxy peer. A Port service receives the connection from the
+Agent and sees that address, not the original browser address, unless the application has a separate trusted
 client-address mechanism.
 
 Shared-443 stream connections, including Control connections, close after
@@ -520,7 +498,7 @@ that they are no longer allowed.
 published names keep serving and policy changes made with the CLI on the Server still apply.
 
 **What is verified.** The tables that the decision reads, their indexes and the references between them.
-A damaged history table is reported by management every hour and by `system doctor`; it does not close
+A damaged history table is reported by management every hour and by `system diagnostics`; it does not close
 published services.
 
 **Change order.** The Control DB commit comes first. The manager then prepares the private connection, the

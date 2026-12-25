@@ -66,12 +66,12 @@ pass "derived allocator URL from public host"
 # reset_env must clear FRP_ENROLLMENT_PUBLIC_HOST so prior cases cannot leak
 # (the observed FAIL used 203.0.113.10 from CASE B via that leak).
 reset_env
-export FRP_PUBLIC_IP='129.225.184.60'
+export FRP_PUBLIC_IP='203.0.113.60'
 export FRP_PUBLIC_HOSTNAME='remote.xdr.ooo'
 export FRP_SERVER_CONFIG="$WORKDIR/missing-config.json"
 load_existing_server_config
 resolve_server_settings
-[[ "$FRP_PUBLIC_HOST" == '129.225.184.60' ]] || fail "FQDN default keeps public_host as IP"
+[[ "$FRP_PUBLIC_HOST" == '203.0.113.60' ]] || fail "FQDN default keeps public_host as IP"
 [[ "$FRP_PUBLIC_HOSTNAME" == 'remote.xdr.ooo' ]] || fail "FQDN default keeps public_hostname"
 [[ "$FRP_ENROLLMENT_PUBLIC_HOST" == 'remote.xdr.ooo' ]] || fail "non-interactive enrollment prefers public hostname (got ${FRP_ENROLLMENT_PUBLIC_HOST:-})"
 [[ "$FRP_ALLOCATOR_PUBLIC_URL" == 'https://remote.xdr.ooo:6099/enroll' ]] || fail "allocator URL uses public hostname (got ${FRP_ALLOCATOR_PUBLIC_URL})"
@@ -79,15 +79,15 @@ pass "ALLOCATOR_SEPARATE_FROM_PUBLIC_HOSTNAME"
 
 # Explicit enrollment identity on public IP remains supported (operator override).
 reset_env
-export FRP_PUBLIC_IP='129.225.184.60'
+export FRP_PUBLIC_IP='203.0.113.60'
 export FRP_PUBLIC_HOSTNAME='remote.xdr.ooo'
-export FRP_ENROLLMENT_PUBLIC_HOST='129.225.184.60'
+export FRP_ENROLLMENT_PUBLIC_HOST='203.0.113.60'
 export FRP_SERVER_CONFIG="$WORKDIR/missing-config.json"
 load_existing_server_config
 resolve_server_settings
-[[ "$FRP_PUBLIC_HOST" == '129.225.184.60' ]] || fail "override keeps public_host as IP"
-[[ "$FRP_ENROLLMENT_PUBLIC_HOST" == '129.225.184.60' ]] || fail "override keeps enrollment on IP"
-[[ "$FRP_ALLOCATOR_PUBLIC_URL" == 'https://129.225.184.60:6099/enroll' ]] || fail "allocator URL stays on public IP when enrollment host is IP (got ${FRP_ALLOCATOR_PUBLIC_URL})"
+[[ "$FRP_PUBLIC_HOST" == '203.0.113.60' ]] || fail "override keeps public_host as IP"
+[[ "$FRP_ENROLLMENT_PUBLIC_HOST" == '203.0.113.60' ]] || fail "override keeps enrollment on IP"
+[[ "$FRP_ALLOCATOR_PUBLIC_URL" == 'https://203.0.113.60:6099/enroll' ]] || fail "allocator URL stays on public IP when enrollment host is IP (got ${FRP_ALLOCATOR_PUBLIC_URL})"
 pass "ALLOCATOR_ENROLLMENT_HOST_IP_OVERRIDE"
 
 # Bare hostname FRP_ALLOCATOR_PUBLIC_URL is normalized to the enrollment URL.
@@ -453,7 +453,7 @@ pass "legacy control_port maps to public and listen equally"
 # Domain-selected: persist public_url_host=DNS; allocator/installer hosts use DNS.
 DOMAIN_CFG="$WORKDIR/public-url-domain.json"
 reset_env
-export FRP_PUBLIC_IP='129.225.184.60'
+export FRP_PUBLIC_IP='203.0.113.60'
 export FRP_PUBLIC_HOSTNAME='remote.xdr.ooo'
 export FRP_ENROLLMENT_PUBLIC_HOST='remote.xdr.ooo'
 export FRP_SERVER_CONFIG="$DOMAIN_CFG"
@@ -468,7 +468,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 cfg = json.loads(Path(sys.argv[1]).read_text())
 assert cfg.get('public_url_host') == 'remote.xdr.ooo', cfg
-assert cfg.get('public_ip') == '129.225.184.60', cfg
+assert cfg.get('public_ip') == '203.0.113.60', cfg
 assert cfg.get('public_hostname') == 'remote.xdr.ooo', cfg
 assert urlparse(cfg['allocator_public_url']).hostname == 'remote.xdr.ooo', cfg
 assert 'remote.xdr.ooo' in cfg.get('client_installer_url', ''), cfg
@@ -490,24 +490,24 @@ pass "DOMAIN_PUBLIC_URL_IDENTITY_RELOAD"
 # IP-selected: persist public_url_host=IP even when public_hostname is configured.
 IP_CFG="$WORKDIR/public-url-ip.json"
 reset_env
-export FRP_PUBLIC_IP='129.225.184.60'
+export FRP_PUBLIC_IP='203.0.113.60'
 export FRP_PUBLIC_HOSTNAME='remote.xdr.ooo'
-export FRP_ENROLLMENT_PUBLIC_HOST='129.225.184.60'
+export FRP_ENROLLMENT_PUBLIC_HOST='203.0.113.60'
 export FRP_SERVER_CONFIG="$IP_CFG"
 load_existing_server_config
 resolve_server_settings
-[[ "$FRP_PUBLIC_URL_HOST" == '129.225.184.60' ]] || fail "IP identity FRP_PUBLIC_URL_HOST"
-[[ "$FRP_ALLOCATOR_PUBLIC_URL" == 'https://129.225.184.60:6099/enroll' ]] || fail "IP allocator URL"
+[[ "$FRP_PUBLIC_URL_HOST" == '203.0.113.60' ]] || fail "IP identity FRP_PUBLIC_URL_HOST"
+[[ "$FRP_ALLOCATOR_PUBLIC_URL" == 'https://203.0.113.60:6099/enroll' ]] || fail "IP allocator URL"
 write_server_config
 python3 - "$IP_CFG" <<'PY' || fail "IP public_url_host not persisted"
 import json, sys
 from pathlib import Path
 from urllib.parse import urlparse
 cfg = json.loads(Path(sys.argv[1]).read_text())
-assert cfg.get('public_url_host') == '129.225.184.60', cfg
+assert cfg.get('public_url_host') == '203.0.113.60', cfg
 assert cfg.get('public_hostname') == 'remote.xdr.ooo', cfg
-assert urlparse(cfg['allocator_public_url']).hostname == '129.225.184.60', cfg
-assert '129.225.184.60' in cfg.get('client_installer_url', ''), cfg
+assert urlparse(cfg['allocator_public_url']).hostname == '203.0.113.60', cfg
+assert '203.0.113.60' in cfg.get('client_installer_url', ''), cfg
 print('ok')
 PY
 pass "IP_PUBLIC_URL_IDENTITY_PERSISTED"
@@ -516,10 +516,10 @@ pass "IP_PUBLIC_URL_IDENTITY_PERSISTED"
 reset_env
 export FRP_SERVER_CONFIG="$IP_CFG"
 load_existing_server_config
-[[ "$EXISTING_PUBLIC_URL_HOST" == '129.225.184.60' ]] || fail "reload IP EXISTING_PUBLIC_URL_HOST"
+[[ "$EXISTING_PUBLIC_URL_HOST" == '203.0.113.60' ]] || fail "reload IP EXISTING_PUBLIC_URL_HOST"
 resolve_server_settings
-[[ "$FRP_PUBLIC_URL_HOST" == '129.225.184.60' ]] || fail "reinstall keeps IP public_url_host"
-[[ "$FRP_ALLOCATOR_PUBLIC_URL" == 'https://129.225.184.60:6099/enroll' ]] || fail "reinstall keeps IP allocator"
+[[ "$FRP_PUBLIC_URL_HOST" == '203.0.113.60' ]] || fail "reinstall keeps IP public_url_host"
+[[ "$FRP_ALLOCATOR_PUBLIC_URL" == 'https://203.0.113.60:6099/enroll' ]] || fail "reinstall keeps IP allocator"
 pass "IP_PUBLIC_URL_IDENTITY_RELOAD"
 
 # Zero-Touch short URL generation follows persisted public_url_host (no second bootstrap).

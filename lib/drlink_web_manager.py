@@ -316,7 +316,7 @@ ops = ["Login", "NewProxy", "NewUserConn"]
                 (line for line in current.splitlines() if line.startswith("# DRLINK_WEB_PUBLISHING=")), ""):
             if self.installed:
                 frontend.prepare_runtime()
-            tls.converge_service_sni_frontend(self.root)
+            tls.converge_frontend(self.root)
         used = {s["file"] for s in scopes}
         for old in (self.base / "certs").glob("*.pem"):
             if str(old) not in used:

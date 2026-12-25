@@ -687,7 +687,6 @@ class _BatchState:
     def __init__(self):
         self.mode = False
         self.results = []
-        self.sni_refresh_pending = False
 
 
 class RequestSpoolMaintenance:
@@ -834,7 +833,6 @@ class ControlPlane:
         )
         self._db_ident = self._db_file_ident()
         self._primary_batch_state = _BatchState()
-        self._sni_refresh_retry = threading.Event()
         self._public_revision_guard_consumed = False
         # Serialize threaded MCP Bridge access to the shared SQLite connection.
         self._db_lock = threading.RLock()
@@ -939,14 +937,6 @@ class ControlPlane:
     @_batch_results.setter
     def _batch_results(self, value):
         self._current_batch_state().results = value
-
-    @property
-    def _service_sni_refresh_pending(self):
-        return self._current_batch_state().sni_refresh_pending
-
-    @_service_sni_refresh_pending.setter
-    def _service_sni_refresh_pending(self, value):
-        self._current_batch_state().sni_refresh_pending = value
 
     @staticmethod
     def _close_quietly(conn) -> None:
@@ -1661,50 +1651,6 @@ class ControlPlane:
         if self._batch_mode:
             return
         self._commit_open_transaction()
-        self._flush_service_sni_refresh()
-
-    def _refresh_service_sni_routes(self) -> None:
-        """Regenerate the project-owned frontend after a committed route edit."""
-        if self._batch_mode or self.conn.in_transaction:
-            self._service_sni_refresh_pending = True
-            return
-        from frp_server_config import load_config
-        import frp_frontend
-        root = Path(self.root or '/')
-        config_path = root / 'etc/drlink/config.json'
-        frontend_path = root / 'etc/drlink/frontend.conf'
-        if not frontend_path.is_file() or not config_path.is_file():
-            return
-        config = load_config(config_path)
-        if frp_frontend.normalize_deployment_mode(config.get('deployment_mode')) != 'single443':
-            return
-        if config.get('remote_service_sni_enabled') is not True:
-            return
-        try:
-            import drlink_mcp_tls
-            drlink_mcp_tls.converge_service_sni_frontend(self.root or '/')
-        except Exception as exc:
-            raise ControlPlaneError(
-                'Remote Service state was saved, but the shared-443 hostname routes '
-                'could not be refreshed. Port-based endpoints remain available; '
-                'shared-443 access is not active.'
-            ) from exc
-
-    def _flush_service_sni_refresh(self) -> None:
-        if self._batch_mode or self.conn.in_transaction:
-            return
-        if not (self._service_sni_refresh_pending or self._sni_refresh_retry.is_set()):
-            return
-        self._service_sni_refresh_pending = False
-        self._sni_refresh_retry.clear()
-        try:
-            self._refresh_service_sni_routes()
-        except BaseException:
-            # A committed route refresh failure must remain retryable even
-            # after the request-local transaction context is discarded.
-            self._service_sni_refresh_pending = True
-            self._sni_refresh_retry.set()
-            raise
 
     @contextlib.contextmanager
     def batch(self, *, isolated: bool = False, transactional: bool = True):
@@ -1726,8 +1672,6 @@ class ControlPlane:
         Yields the active result list.
         """
         previous = (self._batch_mode, self._batch_results)
-        pending_sni_before = self._service_sni_refresh_pending
-        succeeded = False
         owns = bool(transactional and not self._batch_mode and self.conn is not None
                     and not self.conn.in_transaction)
         savepoint = None
@@ -1753,9 +1697,7 @@ class ControlPlane:
                 self._commit_with_generation(bool(configuration))
             elif savepoint:
                 self.conn.execute("RELEASE SAVEPOINT " + savepoint)
-            succeeded = True
         except BaseException:
-            self._service_sni_refresh_pending = pending_sni_before
             if owns:
                 self._rollback_open_transaction()
             elif savepoint:
@@ -1765,8 +1707,6 @@ class ControlPlane:
             raise
         finally:
             self._batch_mode, self._batch_results = previous
-            if succeeded and not self._batch_mode:
-                self._flush_service_sni_refresh()
 
     def _public_expected_revision(self) -> Optional[int]:
         """Return an operator-supplied direct-mutation revision precondition.
@@ -3794,10 +3734,8 @@ class ControlPlane:
         name = str(name or "").strip()
         if not name:
             raise ControlPlaneError("Published Service name is required")
-        refresh_sni = False
 
         def write():
-            nonlocal refresh_sni
             existing = self.conn.execute(
                 "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
                 (client["id"], name),
@@ -3846,17 +3784,6 @@ class ControlPlane:
                     raise ControlPlaneError(
                         "Public hostname %s is reserved for a server control endpoint or external ingress endpoint" % hostname
                     )
-            refresh_sni = bool(
-                (existing and existing["public_hostname"])
-                or hostname
-            ) and (
-                existing is None
-                or existing["public_hostname"] != hostname
-                or existing["service_type"] != stype
-                or bool(existing["released"])
-                or int(existing["enabled"]) != int(bool(en))
-                or int(existing["public_port"] or 0) != int(rport)
-            )
             if hostname:
                 conflict = self.conn.execute(
                     "SELECT name FROM published_services WHERE public_hostname=? COLLATE NOCASE "
@@ -3915,9 +3842,6 @@ class ControlPlane:
             return {"entity": {"type": "published-service", "id": sid, "name": name}, "operation": "set"}
 
         result = self._mutate("set published-service %s" % name, "set published service", write)
-        if refresh_sni:
-            self._service_sni_refresh_pending = True
-            self._flush_service_sni_refresh()
         return result
 
     def _allocate_port(self, client_id: str, service_name: str) -> int:
@@ -3931,10 +3855,8 @@ class ControlPlane:
 
     def unset_published_service(self, client_sel: str, name: str, *, release: bool = True) -> dict:
         client = self.require_client(client_sel)
-        refresh_sni = False
 
         def write():
-            nonlocal refresh_sni
             existing = self.conn.execute(
                 "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
                 (client["id"], name),
@@ -3943,7 +3865,6 @@ class ControlPlane:
                 raise ControlPlaneError("Published Service not found: %s" % name)
             if existing["publication_mode"] == "fqdn":
                 raise ControlPlaneError("Pending FQDN publication requires explicit web lifecycle handling")
-            refresh_sni = bool(existing["public_hostname"])
             if release:
                 from drlink_web_publication import assert_not_moving
                 assert_not_moving(self,owner_id=client["id"],publication_id=existing["id"])
@@ -3961,9 +3882,6 @@ class ControlPlane:
             return {"entity": {"type": "published-service", "id": existing["id"], "name": name}, "operation": "unset"}
 
         result = self._mutate("unset published-service %s" % name, "unset published service", write)
-        if refresh_sni:
-            self._service_sni_refresh_pending = True
-            self._flush_service_sni_refresh()
         return result
 
     def set_published_service_enabled(self, client_sel: str, name: str, enabled: bool) -> dict:
@@ -6370,9 +6288,37 @@ class ControlPlane:
     def approve_oauth_pending(
         self, pending_id: str, principal_name: Optional[str] = None, *, retain_for_browser: bool = True
     ) -> dict:
-        with self.batch():
-            return self._approve_oauth_pending_in_batch(
-                pending_id, principal_name, retain_for_browser=retain_for_browser)
+        def approve():
+            return self._approve_oauth_pending_in_batch(pending_id, principal_name, retain_for_browser=retain_for_browser)
+
+        if retain_for_browser:
+            return self._decide_oauth_pending(pending_id, "approve", principal_name, approve)
+        with self.batch():      # the sign-in of an identity that is verified already
+            before = self.conn.execute("SELECT client_id, principal_id FROM ai_oauth_pending WHERE id = ?", (pending_id,)).fetchone()
+            answer = approve()
+            self._audit(revision=self.current_revision() or None, action="oauth sign-in", entity_type="ai-identity",
+                        entity_id=before["principal_id"], operation="oauth-sign-in",
+                        after="application=%s request=%s" % (before["client_id"], pending_id))
+            return answer
+
+    def _decide_oauth_pending(self, pending_id: str, decision: str, named: Optional[str], decide: Callable[[], dict]) -> dict:
+        """Who let which application in, or kept it out, stays on record. An answer that is repeated is not a decision."""
+        before = self.conn.execute("SELECT status, client_id FROM ai_oauth_pending WHERE id = ?", (pending_id,)).fetchone()
+        if before is None or before["status"] != "pending":
+            with self.batch():
+                return decide()
+        answer = {}
+
+        def write():
+            answer.update(decide())
+            bound = self.conn.execute(
+                "SELECT i.id, i.name FROM ai_oauth_pending p JOIN ai_principals i ON i.id = p.principal_id WHERE p.id = ?",
+                (pending_id,)).fetchone()
+            return {"entity": {"type": "ai-identity", "id": bound["id"] if bound else "", "name": bound["name"] if bound else ""},
+                    "operation": "oauth-" + decision, "after": "application=%s request=%s" % (before["client_id"], pending_id)}
+
+        self._mutate("set ai-identity %s %s %s" % (named or "-", decision, pending_id), "OAuth request: %s" % decision, write)
+        return answer
 
     def _approve_oauth_pending_in_batch(
         self, pending_id: str, principal_name: Optional[str] = None, *, retain_for_browser: bool = True
@@ -6584,17 +6530,16 @@ class ControlPlane:
             self._expire_oauth_pending_row(row)
             raise OAuthRequestError("OAuth request expired", "expired")
         now = utc_now_iso()
-        with self.batch():
+
+        def deny():
             _transitions.transition(
                 self.conn, "ai_oauth_pending", pending_id, frm="pending", to="denied",
                 client_id=row["client_id"],
                 updates={"decision_at": now, "code_plain": ""})
-        return {
-            "status": "denied",
-            "redirect_uri": row["redirect_uri"],
-            "state": row["state"],
-            "completion_token": row["completion_token"],
-        }
+            return {"status": "denied", "redirect_uri": row["redirect_uri"], "state": row["state"],
+                    "completion_token": row["completion_token"]}
+
+        return self._decide_oauth_pending(pending_id, "deny", principal_name, deny)
 
     def complete_oauth_pending_browser(self, completion_token: str) -> dict:
         """Browser completion for manual consent. Token is unguessable and single-use."""
@@ -7381,7 +7326,6 @@ class ControlPlane:
         if (self._request_spool_maintenance is None or self._injected_conn
                 or self._read_only or self._batch_mode or self.conn.in_transaction
                 or getattr(self._tls, "conn", None) is not None
-                or self._service_sni_refresh_pending or self._sni_refresh_retry.is_set()
                 or type(limit) is not int):
             return False
         self._assert_request_db_identity()

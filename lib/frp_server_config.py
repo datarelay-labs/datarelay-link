@@ -1037,7 +1037,7 @@ def _reapply_config_egress_permissions(path):
 
 
 _REINSTALL_WEB_FIELDS=(
-    "publication_domain","remote_service_sni_enabled","remote_service_idle_timeout_seconds",
+    "publication_domain","remote_service_idle_timeout_seconds",
     "tcp_relay_port_start","tcp_relay_port_end","web_publishing",
 )
 
@@ -1047,12 +1047,11 @@ def preserve_reinstall_web_config(existing,candidate):
     from frp_frontend import remote_service_idle_timeout_seconds
     from frp_infrastructure_ports import assert_service_range_not_overlapping_tcp_relay_pool
     result=dict(candidate)
-    for key in _REINSTALL_WEB_FIELDS:
+    # The approval is of the local operator: a reinstallation neither grants nor withdraws it.
+    for key in _REINSTALL_WEB_FIELDS + ("server_execution_identity",):
         if key in existing:
             result[key]=existing[key]
     publication_domain(result)
-    if "remote_service_sni_enabled" in result and type(result["remote_service_sni_enabled"]) is not bool:
-        raise ConfigError("invalid retained Remote Service SNI setting")
     remote_service_idle_timeout_seconds(result)
     assert_service_range_not_overlapping_tcp_relay_pool(result)
     if type(result.get("web_publishing",False)) is not bool:

@@ -33,7 +33,6 @@ DEFAULT_BACKEND_CONTROL_PORT = 7000
 DEFAULT_ALLOCATOR_LISTEN_PORT = 6099
 DEFAULT_FRONTEND_PORT = 443
 DEFAULT_MCP_BRIDGE_PORT = 6103
-DEFAULT_SNI_HTTP_PORT = 6443
 DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS = 3600
 MIN_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS = 60
 MAX_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS = 86400
@@ -103,35 +102,6 @@ def find_stream_module_path():
         if Path(candidate).is_file() and b'ssl_preread' in Path(candidate).read_bytes():
             return candidate
     return ''
-
-
-def service_sni_routes_from_db(root):
-    """Read enabled HTTPS publication hostname→port routes from the Control DB."""
-    from drlink_control_db import db_path
-    from drlink_control_plane import ControlPlane
-
-    database = Path(db_path(root))
-    if not database.is_file():
-        return {}
-    plane = ControlPlane(str(root), read_only=True)
-    try:
-        return _legacy_service_sni_routes(plane)
-    finally:
-        plane.close()
-
-
-def _legacy_service_sni_routes(plane):
-    result={}
-    for row in plane.conn.execute(
-            "SELECT public_hostname, public_port FROM published_services "
-            "WHERE service_type='https' AND enabled=1 AND released=0 "
-            "AND public_hostname IS NOT NULL AND public_port IS NOT NULL "
-            "ORDER BY public_hostname COLLATE NOCASE"):
-        name=_require_host(row['public_hostname'],'legacy HTTPS hostname').lower()
-        if name in result:
-            raise ValueError('duplicate legacy HTTPS authority')
-        result[name]=_require_port(row['public_port'],'legacy HTTPS port')
-    return result
 
 
 def _web_ingress_name(value):
@@ -1705,10 +1675,8 @@ def render_nginx_conf(
     external_root=None,
     external_reserved_hosts=(),
     external_reserved_ports=(),
-    service_sni_routes=None,
     web_publishing=None,
     stream_module_path='',
-    sni_http_port=DEFAULT_SNI_HTTP_PORT,
     service_idle_timeout_seconds=DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS,
 ):
     host = _require_host(public_host, 'public_host')
@@ -1755,7 +1723,7 @@ def render_nginx_conf(
         ingress=external_ingress_plan(external_root,
             reserved_hosts=(host,mcp_host,challenge_host,preserve_host,*external_reserved_hosts),
             reserved_ports=(frontend_port,allocator_listen_port,control_listen_port,
-                            mcp_bridge_port,http_port,sni_http_port,*external_reserved_ports),
+                            mcp_bridge_port,http_port,*external_reserved_ports),
             frontend_port=frontend_port)
         entries=ingress['entries']
         external_digest=ingress['digest']
@@ -1767,25 +1735,14 @@ def render_nginx_conf(
     web_marker=''
     if web_publishing is not None:
         web_marker=_web_publishing_marker(web_publishing)+'\n'
-    routes = {}
-    for raw_name, raw_port in (service_sni_routes or {}).items():
-        route_name = _require_host(raw_name, 'service_sni_hostname').lower()
-        route_port = _require_port(raw_port, 'service_sni_port')
-        if route_name in routes:
-            raise ValueError('service SNI hostname is duplicated')
-        routes[route_name] = route_port
     external_names={entry['hostname'] for entry in entries}|(ingress['hosts'] if ingress else set())
     external_tls_names={e['hostname'] for e in ingress['tls']} if ingress else set()
-    external_backends=ingress['backend_ports'] if ingress else set()
-    if external_names & set(routes):
-        raise ValueError('external vhost conflicts with legacy service SNI')
-    if set(routes.values()) & external_backends:
-        raise ValueError('external backend port conflicts with legacy service SNI')
     if web_publishing is not None:
         # Agents' names are private to the relay, which every name not listed
         # here reaches. Workers need an account of their own: the relay trusts
         # the visitor address they report.
-        worker_directive='user %s;\n' % WEB_FRONTEND_ACCOUNT
+        # Agents, enrollment and MCP share these workers: many visitors must not use up the files.
+        worker_directive='user %s;\nworker_rlimit_nofile 32768;\n' % WEB_FRONTEND_ACCOUNT
         temp_root=WEB_FRONTEND_RUNTIME+'/tmp'
     stream_block = ''
     load_module = ''
@@ -1798,16 +1755,13 @@ def render_nginx_conf(
         stream_module_path=find_stream_module_path()
         if not stream_module_path:
             raise ValueError('web publishing needs the nginx stream module')
-    if routes or proxied:
+    if proxied:
         service_idle_timeout_seconds = remote_service_idle_timeout_seconds(
             {'remote_service_idle_timeout_seconds': service_idle_timeout_seconds}
         )
         module = _require_abs_path(stream_module_path, 'stream_module_path')
         if not Path(module).is_file():
-            raise ValueError('nginx stream module is unavailable for service SNI routing')
-        sni_http_port = _require_port(sni_http_port, 'sni_http_port')
-        if sni_http_port == frontend_port or sni_http_port in routes.values():
-            raise ValueError('service SNI internal port conflicts with a public listener')
+            raise ValueError('nginx stream module is unavailable for web publishing')
         # A name that already reaches management through the ordinary HTTPS
         # default keeps doing so once the shared port selects by SNI.
         from frp_pki import is_ip_address
@@ -1818,64 +1772,21 @@ def render_nginx_conf(
                 control_names.add(_require_host(alias,'control hostname alias'))
         if public_mcp:
             control_names.add(mcp_host.lower())
-        if set(routes).intersection(control_names):
-            raise ValueError('service SNI hostname conflicts with a control hostname')
-        if external_names & (set(routes)|control_names):
+        if external_names & control_names:
             raise ValueError('external vhost conflicts with shared TLS authority')
         control_names.update(external_tls_names)
-        route_lines = [
-            '        %s 127.0.0.1:%s;' % (name, port)
-            for name, port in sorted(routes.items())
-        ]
-        route_lines.extend(
-            '        %s 127.0.0.1:%s;' % (name, sni_http_port)
-            for name in sorted(control_names)
-        )
-        absent_sni=''
+        # The local hop carries the visitor's address, over Unix sockets
+        # only: no TCP listener accepts a client-supplied PROXY header.
+        management_socket='unix:'+WEB_FRONTEND_RUNTIME+'/management.sock'
+        names=['        %s %s;'%(name,management_socket) for name in sorted(control_names)]
         if is_ip_address(host):
-            # A client that connects by address sends no SNI. Only that empty
-            # name selects management; an unknown name is still closed.
-            absent_sni='        "" 127.0.0.1:%s;\n' % sni_http_port
+            # A client that connects by address sends no SNI. Only that empty name selects management.
+            names.append('        "" %s;'%management_socket)
         load_module = 'load_module %s;\n' % module
-        stream_block = '''\nstream {
-%s    # Empty default has no upstream; nginx closes unknown names. Absent SNI
-    # is closed too unless the control address is an IP literal.
-    map $ssl_preread_server_name $drlink_sni_upstream {
-        default "";
-%s%s
-    }
-    server {
-        listen %s;
-        ssl_preread on;
-        proxy_pass $drlink_sni_upstream;
-        proxy_connect_timeout 5s;
-        proxy_timeout %ss;
-    }
-}
-''' % (NGINX_STREAM_NAME_HASH,absent_sni,'\n'.join(route_lines), frontend_port, service_idle_timeout_seconds)
-        http_frontend_listen = '127.0.0.1:%s' % sni_http_port
-        if entries:
-            host_binding='        if ($host != $ssl_server_name) { return 421; }\n'
-        if proxied:
-            # Every local hop carries the visitor's address, over Unix sockets
-            # only: no TCP listener accepts a client-supplied PROXY header.
-            # Stock FRPS receives raw TLS after the second hop removes it.
-            management_socket='unix:'+WEB_FRONTEND_RUNTIME+'/management.sock'
-            relay_socket='unix:'+WEB_FRONTEND_RUNTIME+'/port-services.sock'
-            first=['        %s %s;'%(name,relay_socket) for name in sorted(routes)]
-            first.extend('        %s %s;'%(name,management_socket) for name in sorted(control_names))
-            if is_ip_address(host):
-                first.append('        "" %s;'%management_socket)
-            second=['        %s 127.0.0.1:%d;'%(name,port) for name,port in sorted(routes.items())]
-            shared_v6=('        listen [::]:%d ipv6only=on;\n'%frontend_port if web_publishing['ipv6'] else '')
-            stream_block = '''
+        stream_block = '''
 stream {
 %s    map $ssl_preread_server_name $drlink_sni_upstream {
         default unix:%s;
-%s
-    }
-    map $ssl_preread_server_name $drlink_relay_raw_upstream {
-        default "";
 %s
     }
     server {
@@ -1886,19 +1797,12 @@ stream {
         proxy_connect_timeout 5s;
         proxy_timeout %ss;
     }
-    server {
-        listen %s proxy_protocol;
-        ssl_preread on;
-        proxy_pass $drlink_relay_raw_upstream;
-        proxy_protocol off;
-        proxy_connect_timeout 5s;
-        proxy_timeout %ss;
-    }
 }
-''' % (NGINX_STREAM_NAME_HASH,WEB_RELAY_RUNTIME+'/tls.sock','\n'.join(first),'\n'.join(second),frontend_port,shared_v6,service_idle_timeout_seconds,
-       relay_socket,service_idle_timeout_seconds)
-            http_frontend_listen=management_socket
-            source_restore='        set_real_ip_from unix:;\n        real_ip_header proxy_protocol;\n'
+''' % (NGINX_STREAM_NAME_HASH,WEB_RELAY_RUNTIME+'/tls.sock','\n'.join(names),frontend_port,
+       '        listen [::]:%d ipv6only=on;\n'%frontend_port if web_publishing['ipv6'] else '',
+       service_idle_timeout_seconds)
+        http_frontend_listen=management_socket
+        source_restore='        set_real_ip_from unix:;\n        real_ip_header proxy_protocol;\n'
         host_binding = '''\
         # Control-plane TLS SNI and HTTP Host must select the same authority.
         if ($host != $ssl_server_name) {
@@ -1952,11 +1856,11 @@ stream {
     tls_listen_suffix='ssl proxy_protocol' if proxied else 'ssl'
     if ingress is not None and external_digest!='ABSENT':
         external_binding=('        if ($host != $ssl_server_name) { return 421; }\n'
-                          if routes or proxied else '')
+                          if proxied else '')
         external='\n    # DRLINK_EXTERNAL_VHOST_SHA256='+external_digest+'\n'+external_vhost_blocks(
             entries,http_frontend_listen,source_restore=source_restore,
             host_binding=external_binding,listen_suffix=tls_listen_suffix)
-        external+=_render_native_ingress(ingress,listen=http_frontend_listen if routes or proxied else None,
+        external+=_render_native_ingress(ingress,listen=http_frontend_listen if proxied else None,
             source_restore=source_restore,host_binding=external_binding,listen_suffix=tls_listen_suffix)
     host_binding=source_restore+host_binding
     control_host_binding=source_restore+control_host_binding
@@ -2317,7 +2221,6 @@ def main(argv=None):
     parser.add_argument('--external-health-verify', default='')
     parser.add_argument('--external-health-rollback', action='store_true')
     parser.add_argument('--reload-frontend', action='store_true')
-    parser.add_argument('--service-routes-root', default='')
     parser.add_argument('--prepare-runtime', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.prepare_runtime:
@@ -2375,7 +2278,6 @@ def main(argv=None):
     if missing:
         parser.error('missing required arguments: %s' % ', '.join(missing))
     roles = external_reserved_roles(args.external_root) if args.external_root is not None else ((), ())
-    routes = service_sni_routes_from_db(args.service_routes_root) if args.service_routes_root else {}
     write_nginx_conf(
         args.dest,
         public_host=args.public_host,
@@ -2395,8 +2297,6 @@ def main(argv=None):
         acme_http_port=args.acme_http_port,
         external_root=args.external_root,
         external_reserved_hosts=roles[0], external_reserved_ports=roles[1],
-        service_sni_routes=routes,
-        stream_module_path=find_stream_module_path() if routes else '',
     )
 
 

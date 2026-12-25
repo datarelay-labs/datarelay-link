@@ -84,7 +84,6 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertIn("PENDING_INGRESS", self.plane.format_published_service(OWNER_A,"portal"))
         with self.assertRaisesRegex(ControlPlaneError, "binding already uses"):
             reserve(OWNER_A,"duplicate")
-        self.assertEqual(frp_frontend.service_sni_routes_from_db(self.tmp),{})
         with self.assertRaises(ControlPlaneError):
             self.plane.set_published_service(OWNER_A,"portal",enabled=True)
         with self.assertRaises(sqlite3.IntegrityError):
@@ -157,28 +156,6 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(self.plane.current_revision(),before)
         row=self.plane.conn.execute("SELECT public_hostname FROM published_services WHERE name='portal'").fetchone()
         self.assertEqual(row[0],"original.example.com")
-
-    def test_autonomous_sni_refresh_failure_keeps_retry_for_set_and_unset(self):
-        config=Path(self.tmp,"etc/drlink/config.json")
-        config.write_text(json.dumps({"role":"server","deployment_mode":"single443",
-            "remote_service_sni_enabled":True}))
-        Path(self.tmp,"etc/drlink/frontend.conf").write_text("project-owned frontend")
-        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config",side_effect=ValueError("fixture")):
-            with self.assertRaisesRegex(ControlPlaneError,"state was saved"):
-                self._service(OWNER_A,"portal",public_hostname="portal.example.com")
-        self.assertTrue(self.plane._sni_refresh_retry.is_set())
-        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config",return_value=None) as refresh:
-            self.plane.commit_if_autonomous()
-            refresh.assert_called_once_with(self.tmp)
-        self.assertFalse(self.plane._sni_refresh_retry.is_set())
-        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config",side_effect=ValueError("fixture")):
-            with self.assertRaisesRegex(ControlPlaneError,"state was saved"):
-                self.plane.unset_published_service(OWNER_A,"portal")
-        self.assertTrue(self.plane._sni_refresh_retry.is_set())
-        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config",return_value=None) as refresh:
-            self.plane.commit_if_autonomous()
-            refresh.assert_called_once_with(self.tmp)
-        self.assertFalse(self.plane._sni_refresh_retry.is_set())
 
     def test_exact_filesystem_observation_does_not_hide_io_failure(self):
         from frp_control_locks import lstat_if_present,readlink_if_present
@@ -297,10 +274,6 @@ class HsiServiceHostnames(unittest.TestCase):
         ).fetchone()
         self.assertEqual(row["public_hostname"], "xn--bcher-kva.example")
         self.assertEqual(row["public_port"], 6000)
-        self.assertEqual(
-            frp_frontend.service_sni_routes_from_db(self.tmp),
-            {"xn--bcher-kva.example": 6000},
-        )
         shown = self.plane.format_published_service(OWNER_A, "portal")
         self.assertIn("Public Hostname  : xn--bcher-kva.example", shown)
         self.assertIn("Public Port      : 6000", shown)
@@ -438,66 +411,47 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertIn("rows preserved", result.stdout)
         self.assertEqual(db.stat().st_mtime_ns, before)
 
-    def test_shared443_sni_renderer_keeps_tls_passthrough_and_closes_unknown_hosts(self):
+    def test_the_removed_setting_opens_no_way_beside_web_publishing(self):
+        """TCP/443 reaches a service only where the visitor's address is known to the Rules."""
+        self._service(OWNER_A, "portal", public_hostname="portal.example.com", service_type="https")
+        Path(self.tmp, "etc/drlink/config.json").write_text(json.dumps({
+            "role": "server", "public_host": "control.example.com",
+            "deployment_mode": "single443", "remote_service_sni_enabled": True}))
+        Path(self.tmp, "etc/drlink/frontend.conf").write_text("prior frontend")
+        with mock.patch.object(drlink_mcp_tls.shutil, "which", return_value="/usr/sbin/nginx"), \
+                mock.patch.object(drlink_mcp_tls.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            drlink_mcp_tls.refresh_frontend_config(self.tmp)
+        generated = Path(self.tmp, "etc/drlink/frontend.conf").read_text()
+        self.assertIn("listen 443 ssl;", generated)
+        self.assertNotIn("portal.example.com", generated)
+        self.assertNotIn("stream {", generated)
+
+    def test_the_shared_port_selects_by_name_and_keeps_the_visitor(self):
         module = Path(self.tmp, "ngx_stream_module.so")
         module.write_bytes(b"test module path sentinel")
-        args = {
-            "public_host": "control.example.test",
-            "frontend_port": 443,
-            "allocator_listen_port": 6099,
-            "control_listen_port": 7000,
-            "ca_cert": "/etc/drlink/pki/ca.crt",
-            "server_cert": "/etc/drlink/pki/server.crt",
-            "server_key": "/etc/drlink/pki/server.key",
-        }
-        port_mode = frp_frontend.render_nginx_conf(**args)
-        self.assertIn("listen 443 ssl;", port_mode)
-        self.assertNotIn("ssl_preread on;", port_mode)
-        self.assertNotIn("proxy_protocol", port_mode)
-        shared = frp_frontend.render_nginx_conf(
-            **args,
-            service_sni_routes={"alpha.example.test": 6013, "beta.example.test": 6015},
-            stream_module_path=str(module),
-        )
-        self.assertIn("load_module %s;" % module, shared)
-        self.assertIn('listen 443;', shared)
-        self.assertIn('default "";', shared)
-        self.assertIn("alpha.example.test 127.0.0.1:6013;", shared)
-        self.assertIn("beta.example.test 127.0.0.1:6015;", shared)
-        self.assertIn("control.example.test 127.0.0.1:6443;", shared)
-        self.assertIn("listen 127.0.0.1:6443 ssl;", shared)
-        self.assertIn("ssl_preread on;", shared)
-        self.assertIn("if ($host != $ssl_server_name)", shared)
-        self.assertNotIn("proxy_protocol", shared)
-        self.assertIn("proxy_timeout 3600s;", shared)
-        configured = frp_frontend.render_nginx_conf(
-            **args,
-            service_sni_routes={"alpha.example.test": 6013},
-            stream_module_path=str(module),
-            service_idle_timeout_seconds=7200,
-        )
-        self.assertIn("proxy_timeout 7200s;", configured)
-
-    def test_legacy_and_external_sni_use_one_frontend_listener(self):
-        module=Path(self.tmp,"ngx_stream_module.so")
-        module.touch()
-        external=[{"hostname":"external.example.test","backend_port":19000,
-                   "certificate":"/etc/ssl/external.crt","private_key":"/etc/ssl/external.key"}]
-        args={"public_host":"control.example.test","frontend_port":443,
-              "allocator_listen_port":6099,"control_listen_port":7000,
-              "ca_cert":"/etc/drlink/pki/ca.crt","server_cert":"/etc/drlink/pki/server.crt",
-              "server_key":"/etc/drlink/pki/server.key","external_root":Path(self.tmp),
-              "stream_module_path":str(module),
-              "service_sni_routes":{"old.example.test":6013}}
-        with mock.patch.object(frp_frontend,"load_external_vhosts",return_value=external):
-            rendered=frp_frontend.render_nginx_conf(**args)
-            self.assertIn("external.example.test 127.0.0.1:6443;",rendered)
-            self.assertIn("old.example.test 127.0.0.1:6013;",rendered)
-            self.assertNotIn("listen 443 ssl;",rendered)
-            self.assertIn("proxy_pass http://127.0.0.1:19000;",rendered)
-            self.assertIn("if ($host != $ssl_server_name)",rendered)
-            with self.assertRaises(ValueError):
-                frp_frontend.render_nginx_conf(**dict(args,service_sni_routes={"external.example.test":6013}))
+        args = {"frontend_port": 443, "allocator_listen_port": 6099, "control_listen_port": 7000,
+                "ca_cert": "/etc/drlink/pki/ca.crt", "server_cert": "/etc/drlink/pki/server.crt",
+                "server_key": "/etc/drlink/pki/server.key", "stream_module_path": str(module),
+                "web_publishing": {"ipv6": False, "http": False, "http6": False, "scopes": []}}
+        text = frp_frontend.render_nginx_conf(public_host="control.example.test", service_idle_timeout_seconds=60, **args)
+        stream = text.split("stream {", 1)[1].split("http {", 1)[0]
+        self.assertIn("control.example.test unix:", stream)
+        self.assertNotIn('"" unix:', stream)
+        self.assertIn("proxy_protocol on;", stream)
+        self.assertIn("proxy_timeout 60s;", stream)
+        self.assertNotIn("127.0.0.1", stream)
+        # One worker serves visitors and Agents: it needs a file for each side of a connection.
+        import re
+        files = int(re.search(r"worker_rlimit_nofile (\d+);", text)[1])
+        self.assertGreaterEqual(files, 2 * int(re.search(r"worker_connections (\d+);", text)[1]))
+        unit = (Path(frp_frontend.__file__).parents[1] / "server/drlink-frontend.service").read_text()
+        self.assertGreaterEqual(int(re.search(r"^LimitNOFILE=(\d+)", unit, re.M)[1]), files)
+        # An address has no SNI, so management is reached without one.
+        text = frp_frontend.render_nginx_conf(public_host="192.0.2.10", **args)
+        self.assertIn('"" unix:', text)
+        self.assertIn('set $drlink_tls_authority "192.0.2.10";', text)
+        with self.assertRaisesRegex(ValueError, "stream module is unavailable"):
+            frp_frontend.render_nginx_conf(public_host="control.example.test", **{**args, "stream_module_path": "/missing.so"})
 
     def test_shared443_idle_timeout_has_a_bounded_optional_config(self):
         self.assertEqual(frp_frontend.remote_service_idle_timeout_seconds({}), 3600)
@@ -518,148 +472,6 @@ class HsiServiceHostnames(unittest.TestCase):
                 frp_frontend.remote_service_idle_timeout_seconds(
                     {"remote_service_idle_timeout_seconds": value}
                 )
-
-    def test_shared443_idle_timeout_is_shared_by_control_and_service_stream_routes(self):
-        module = Path(self.tmp, "ngx_stream_module.so")
-        module.write_bytes(b"test module path sentinel")
-        rendered = frp_frontend.render_nginx_conf(
-            public_host="control.example.test",
-            frontend_port=443,
-            allocator_listen_port=6099,
-            control_listen_port=7000,
-            ca_cert="/etc/drlink/pki/ca.crt",
-            server_cert="/etc/drlink/pki/server.crt",
-            server_key="/etc/drlink/pki/server.key",
-            service_sni_routes={"alpha.example.test": 6013},
-            stream_module_path=str(module),
-            service_idle_timeout_seconds=60,
-        )
-        stream = rendered.split("stream {", 1)[1]
-        self.assertIn("alpha.example.test 127.0.0.1:6013;", stream)
-        self.assertIn("control.example.test 127.0.0.1:6443;", stream)
-        # One proxy_timeout applies to every upstream in this shared TCP stream,
-        # including the Control TLS frontend and passthrough service routes.
-        self.assertEqual(stream.count("proxy_timeout 60s;"), 1)
-
-    def test_frontend_refresh_uses_configured_service_idle_timeout(self):
-        self._service(OWNER_A, "portal", public_hostname="portal.example.com")
-        config = Path(self.tmp, "etc/drlink/config.json")
-        config.write_text(json.dumps({
-            "role": "server", "public_host": "control.example.com",
-            "deployment_mode": "single443", "remote_service_sni_enabled": True,
-            "remote_service_idle_timeout_seconds": 7200,
-        }))
-        Path(self.tmp, "etc/drlink/frontend.conf").write_text("prior frontend")
-        module = Path(self.tmp, "ngx_stream_module.so")
-        module.write_bytes(b"test module path sentinel")
-        with mock.patch.object(frp_frontend, "find_stream_module_path", return_value=str(module)), \
-                mock.patch.object(drlink_mcp_tls.shutil, "which", return_value="/usr/sbin/nginx"), \
-                mock.patch.object(drlink_mcp_tls.subprocess, "run", return_value=mock.Mock(returncode=0)):
-            drlink_mcp_tls.refresh_frontend_config(self.tmp)
-        generated = Path(self.tmp, "etc/drlink/frontend.conf").read_text()
-        self.assertIn("proxy_timeout 7200s;", generated)
-
-                # The probe only sent its ClientHello; no application origin
-                # response or policy decision is fabricated.
-
-    def test_shared443_sni_rejects_module_and_hostname_conflicts(self):
-        args = {
-            "public_host": "control.example.test",
-            "frontend_port": 443,
-            "allocator_listen_port": 6099,
-            "control_listen_port": 7000,
-            "ca_cert": "/etc/drlink/pki/ca.crt",
-            "server_cert": "/etc/drlink/pki/server.crt",
-            "server_key": "/etc/drlink/pki/server.key",
-        }
-        with self.assertRaisesRegex(ValueError, "stream module is unavailable"):
-            frp_frontend.render_nginx_conf(
-                **args,
-                service_sni_routes={"alpha.example.test": 6013},
-                stream_module_path=str(Path(self.tmp, "missing.so")),
-            )
-        module = Path(self.tmp, "ngx_stream_module.so")
-        module.write_bytes(b"test module path sentinel")
-        with self.assertRaisesRegex(ValueError, "conflicts with a control hostname"):
-            frp_frontend.render_nginx_conf(
-                **args,
-                service_sni_routes={"CONTROL.example.test": 6013},
-                stream_module_path=str(module),
-            )
-        with self.assertRaisesRegex(ValueError, "duplicated"):
-            frp_frontend.render_nginx_conf(
-                **args,
-                service_sni_routes={"alpha.example.test": 6013, "ALPHA.example.test": 6014},
-                stream_module_path=str(module),
-            )
-        # An address has no SNI: the control plane is reached without one,
-        # and every name that is not reviewed is still refused.
-        text = frp_frontend.render_nginx_conf(
-            **{**args, "public_host": "192.0.2.10"},
-            service_sni_routes={"alpha.example.test": 6013},
-            stream_module_path=str(module),
-        )
-        self.assertIn("alpha.example.test 127.0.0.1:6013;", text)
-        self.assertIn('set $drlink_tls_authority "192.0.2.10";', text)
-
-    def test_shared443_sni_is_disabled_without_explicit_server_opt_in(self):
-        config = Path(self.tmp, "etc/drlink/config.json")
-        config.write_text(json.dumps({"role": "server", "deployment_mode": "single443"}))
-        Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
-        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config",return_value=None) as refresh:
-            self._service(OWNER_A, "portal", public_hostname="portal.example.com")
-        refresh.assert_not_called()
-
-    def test_shared443_sni_route_refresh_runs_after_committed_hostname_edit(self):
-        config = Path(self.tmp, "etc/drlink/config.json")
-        config.write_text(json.dumps({"role": "server", "deployment_mode": "single443", "remote_service_sni_enabled": True}))
-        Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
-        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config",return_value=None) as refresh:
-            self._service(OWNER_A, "portal", public_hostname="portal.example.com")
-        refresh.assert_called_once_with(self.tmp)
-
-    def test_shared443_sni_routes_refresh_once_after_outer_batch_commit(self):
-        config = Path(self.tmp, "etc/drlink/config.json")
-        config.write_text(json.dumps({"role": "server", "deployment_mode": "single443", "remote_service_sni_enabled": True}))
-        Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
-        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config",return_value=None) as refresh:
-            with self.plane.batch():
-                self._service(OWNER_A, "portal", public_hostname="portal-a.example.com")
-                self._service(OWNER_B, "portal", public_hostname="portal-b.example.com")
-                refresh.assert_not_called()
-            refresh.assert_called_once_with(self.tmp)
-            self.assertFalse(self.plane.conn.in_transaction)
-
-    def test_legacy_sni_service_type_change_refreshes_after_commit(self):
-        config = Path(self.tmp, "etc/drlink/config.json")
-        config.write_text(json.dumps({"role":"server", "deployment_mode":"single443",
-                                     "remote_service_sni_enabled":True}))
-        Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
-        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config", return_value=None) as refresh:
-            self._service(OWNER_A,"portal",public_hostname="portal.example.com")
-            refresh.reset_mock()
-            self._service(OWNER_A,"portal",service_type="tcp")
-            refresh.assert_called_once()
-            self.assertEqual(frp_frontend.service_sni_routes_from_db(self.tmp),{})
-            refresh.reset_mock()
-            self._service(OWNER_A,"portal",service_type="https")
-            refresh.assert_called_once()
-            self.assertIn("portal.example.com",frp_frontend.service_sni_routes_from_db(self.tmp))
-
-    def test_legacy_sni_commit_reloads_candidate(self):
-        root=Path(self.tmp)
-        (root/"etc/drlink/config.json").write_text(json.dumps({"role":"server", "deployment_mode":"single443",
-            "remote_service_sni_enabled":True}))
-        path=root/"etc/drlink/frontend.conf"
-        path.write_bytes(b"prior")
-        def refresh(*args,**kwargs):
-            self.assertFalse(self.plane.conn.in_transaction)
-            path.write_bytes(b"candidate")
-            return {"path":path,"previous":b"prior","candidate":b"candidate","port":443}
-        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config",side_effect=refresh), \
-                mock.patch.object(drlink_mcp_tls,"reload_frontend") as reload:
-            self._service(OWNER_A,"portal",public_hostname="portal.example.com")
-            reload.assert_called_once()
 
     def test_invalid_hostnames_are_rejected_without_mutation(self):
         for value in ("*.example.com", "example.com:443", "127.0.0.1", "a..example.com", "-bad.example.com"):

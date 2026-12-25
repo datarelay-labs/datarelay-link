@@ -428,8 +428,7 @@ try:
     cfg = json.load(open(sys.argv[1], encoding='utf-8'))
 except (OSError, ValueError):
     cfg = {}
-raise SystemExit(0 if cfg.get('remote_service_sni_enabled') is True
-                 or cfg.get('web_publishing') is True else 1)
+raise SystemExit(0 if cfg.get('web_publishing') is True else 1)
 PY
   then
     frp_offer_nginx_stream_module
@@ -1676,7 +1675,10 @@ if path == Path('/etc/drlink/config.json'):
     with acquire_lifecycle_lock(Path('/')):
         if path.is_file() and load_config(path)!=existing:
             raise ValueError("Server configuration changed during reinstall review")
-        atomic_write_config(path,cfg)
+        try:
+            atomic_write_config(path,cfg)
+        except ValueError as exc:
+            raise SystemExit("ERROR: %s" % exc)
     raise SystemExit(0)
 payload = json.dumps(cfg, indent=2, sort_keys=True) + '\n'
 path.parent.mkdir(parents=True, exist_ok=True)
@@ -1858,7 +1860,6 @@ PY
     --error-log stderr \
     --temp-root "$temp_root" \
     --external-root "$(frp_server_fs /)" \
-    --service-routes-root "$(frp_server_fs /)" \
     ${mcp_host:+--mcp-tls-hostname "$mcp_host"} \
     ${mcp_cert:+--mcp-tls-cert "$mcp_cert"} \
     ${mcp_key:+--mcp-tls-key "$mcp_key"} \
@@ -2915,7 +2916,7 @@ frp_server_main() {
   }
 
   write_server_config || {
-    frp_server_fail_after_mutation STAGING_FAILED "retained Server publication configuration is invalid or requires Relay retirement"
+    frp_server_fail_after_mutation STAGING_FAILED "the Server configuration cannot be taken over; the reason is above"
     return 1
   }
   pki_out="$(frp_ensure_server_pki)"

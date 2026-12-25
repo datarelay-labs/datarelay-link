@@ -19,6 +19,7 @@ ExecStartPre=/bin/sh -c 'g=drlink-egress; id "$g" >/dev/null 2>&1 || exit 0; get
 ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_frontend.py --prepare-runtime
 ExecStart=/usr/sbin/nginx -c /etc/drlink/frontend.conf
 ExecReload=/bin/kill -HUP $MAINPID
+LimitNOFILE=65536
 Restart=always
 RestartSec=1
 # Hardening below requires systemd 232+. The installer strips these lines on

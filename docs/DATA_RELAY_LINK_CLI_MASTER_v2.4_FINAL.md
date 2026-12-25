@@ -5445,14 +5445,9 @@ Optional unique HTTPS origin:
 set remote-service portal destination this-host service https hostname portal.example.net enabled
 ```
 
-Enter `hostname none` to clear an assignment. The hostname-plus-allocated-port
-endpoint remains available. In `single443` mode, shared-443 routing is disabled
-by default and requires `remote_service_sni_enabled: true` plus a DNS control
-hostname. When enabled, the project-owned frontend routes the assigned hostname
-on shared TCP/443 by exact TLS SNI, preserving
-end-to-end TLS to the Remote Service. DNS and the service certificate are
-operator-managed. Unknown or absent SNI closes without HTTP fallback. In
-`direct` mode the service uses its allocated public port. Applications that
+Enter `hostname none` to clear the hostname of a Port service. It is reached by that hostname plus its allocated port,
+and the backend terminates TLS. DNS and the certificate of the service are operator-managed. Names on TCP/443 are
+served by web publishing (section 32.1). Applications that
 set parent-domain cookies or redirect to a fixed origin still need their own
 base-URL configuration.
 

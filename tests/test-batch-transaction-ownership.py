@@ -85,39 +85,6 @@ class BatchTransactionOwnership(unittest.TestCase):
             a.result(timeout=10)
         self.assertFalse(self.plane._batch_mode)
 
-    def test_pending_refresh_is_request_local_and_rollback_discards_it(self):
-        from unittest import mock
-        import concurrent.futures
-
-        with mock.patch.object(self.plane, "_refresh_service_sni_routes") as refresh:
-            with self.assertRaises(Boom):
-                with self.plane.request_scope(), self.plane.batch():
-                    self.plane._service_sni_refresh_pending = True
-                    def other():
-                        with self.plane.request_scope():
-                            self.assertFalse(self.plane._service_sni_refresh_pending)
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                        pool.submit(other).result(timeout=5)
-                    raise Boom()
-            with self.plane.request_scope():
-                self.plane.commit_if_autonomous()
-                self.assertFalse(self.plane._service_sni_refresh_pending)
-            refresh.assert_not_called()
-
-    def test_committed_refresh_failure_is_retried_in_next_request(self):
-        from unittest import mock
-
-        with mock.patch.object(self.plane, "_refresh_service_sni_routes",
-                               side_effect=[Boom(), None]) as refresh:
-            with self.assertRaises(Boom):
-                with self.plane.request_scope(), self.plane.batch():
-                    self.plane._service_sni_refresh_pending = True
-            self.assertTrue(self.plane._sni_refresh_retry.is_set())
-            with self.plane.request_scope():
-                self.plane.commit_if_autonomous()
-            self.assertFalse(self.plane._sni_refresh_retry.is_set())
-            self.assertEqual(refresh.call_count, 2)
-
     def test_failure_inside_batch_leaves_nothing_behind(self):
         revisions = self._revision_count()
         with self.assertRaises(Boom):

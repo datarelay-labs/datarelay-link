@@ -147,7 +147,7 @@ python3 - "$CFG" <<'PYFIX' || fail "Web intent lost"
 import json,sys
 cfg=json.load(open(sys.argv[1]))
 assert cfg["publication_domain"]=="web.example.com"
-assert cfg["remote_service_sni_enabled"] is True
+assert "remote_service_sni_enabled" not in cfg  # replaced by web publishing
 assert cfg["remote_service_idle_timeout_seconds"]==900
 assert cfg["web_publishing"] is True
 PYFIX

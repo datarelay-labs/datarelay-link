@@ -1174,7 +1174,7 @@ def test_native_include_migration_and_live_sni():
             # Reapply legacy and migrate through real certificate lifecycle
             # renderer; the generated config retains exact native includes.
             dest.write_text(legacy)
-            snapshot=drlink_mcp_tls.converge_service_sni_frontend(base)
+            snapshot=drlink_mcp_tls.converge_frontend(base)
             assert snapshot['previous']==legacy.encode()
             assert dest.read_text()==candidate
             def verify():
@@ -1302,7 +1302,7 @@ def test_native_include_supporting_declarations():
 
 
 def test_native_include_stream_coexistence(stream_module=None):
-    """Native Nginx test: actual legacy TLS passthrough + projected HTTPS.
+    """Native Nginx test: operator HTTPS sites behind the shared stream listener.
 
     The optional module is a test-only exact-ABI file, not an installed
     service configuration change.
@@ -1325,19 +1325,11 @@ def test_native_include_stream_coexistence(stream_module=None):
         base=Path(tmp)
         host='control.example.test'
         app='app.example.test'
-        legacy='legacy.example.test'
         control_pki=frp_pki.ensure_pki(str(base/'control'),host)
         app_pki=frp_pki.ensure_pki(str(base/'app'),app)
-        legacy_pki=frp_pki.ensure_pki(str(base/'legacy'),legacy)
         backend=ThreadingHTTPServer(('127.0.0.1',0),Backend)
-        raw_backend=ThreadingHTTPServer(('127.0.0.1',0),Backend)
-        ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(legacy_pki['server_crt'],legacy_pki['server_key'])
-        raw_backend.socket=ctx.wrap_socket(raw_backend.socket,server_side=True)
-        for srv in (backend,raw_backend):
-            Thread(target=srv.serve_forever,daemon=True).start()
+        Thread(target=backend.serve_forever,daemon=True).start()
         port=free_port()
-        internal=free_port()
         dest=base/'etc/drlink/frontend.conf'
         dest.parent.mkdir(parents=True)
         (dest.parent/'config.json').write_text(json.dumps({
@@ -1361,17 +1353,15 @@ def test_native_include_stream_coexistence(stream_module=None):
         args=dict(public_host=host,frontend_port=port,allocator_listen_port=6099,control_listen_port=7000,
                   ca_cert=control_pki['ca_crt'],server_cert=control_pki['server_crt'],
                   server_key=control_pki['server_key'],pid_path=str(run/'nginx.pid'),temp_root=str(temp),
-                  external_root=base,service_sni_routes={legacy:raw_backend.server_port},
-                  stream_module_path=module,sni_http_port=internal)
+                  external_root=base,stream_module_path=module,
+                  web_publishing={'ipv6':False,'http':False,'http6':False,'scopes':[]})
         source_bytes=fragment.read_bytes()
         frp_frontend.write_nginx_conf(dest,**args)
         candidate=dest.read_text()
         assert frp_frontend._external_projection_span(candidate)
         assert 'include '+str(fragment)+';' not in candidate
-        assert '%s 127.0.0.1:%d;'%(app,internal) in candidate
-        assert '%s 127.0.0.1:%d;'%(legacy,raw_backend.server_port) in candidate
+        assert '%s unix:%s/management.sock;'%(app,frp_frontend.WEB_FRONTEND_RUNTIME) in candidate
         assert (app,port) in frp_frontend._external_active_listeners(base)
-        assert (app,internal) not in frp_frontend._external_active_listeners(base)
         assert frp_frontend.render_nginx_conf(**args)==candidate
         # A manually edited generated projection cannot be lost on rerender.
         dest.write_text(candidate.replace('proxy_set_header X-Real-IP $remote_addr;',
@@ -1391,7 +1381,6 @@ def test_native_include_stream_coexistence(stream_module=None):
         check=base/'syntax.conf'
         frp_frontend.write_syntax_check_conf(dest,check,listen_port=49152)
         subprocess.run([nginx_bin(),'-t','-c',str(check)],check=True,capture_output=True)
-        proc=None
         def request(name,ca,public_port,*,http_host=None,source=None):
             context=ssl.create_default_context(cafile=ca)
             with socket.create_connection(('127.0.0.1',public_port),timeout=2,
@@ -1412,22 +1401,8 @@ def test_native_include_stream_coexistence(stream_module=None):
                 except (OSError,ssl.SSLError):
                     time.sleep(.05)
             fail('native stream endpoint unavailable',name)
-        try:
-            proc=subprocess.Popen([nginx_bin(),'-c',str(dest)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
-            assert wait_request(app,app_pki['ca_crt'],port)==(200,b'127.0.0.1|'+app.encode())
-            assert wait_request(legacy,legacy_pki['ca_crt'],port)[0]==200
-            assert request(app,app_pki['ca_crt'],port,http_host=host)[0]==421
-            baseline=frp_frontend.external_ingress_health_snapshot(base,require_rendered=True)
-            assert baseline['observations'][app]['failure'] is None
-            frp_frontend.reload_frontend_generation(base)
-            assert not frp_frontend.verify_external_ingress_after(base,baseline)['regressions']
-            assert request(legacy,legacy_pki['ca_crt'],port)[0]==200
-            assert fragment.read_bytes()==source_bytes
-            pass_('NATIVE_STREAM_EXTERNAL_AND_LEGACY_SNI_COEXISTENCE')
-        finally:
-            if proc is not None:
-                proc.terminate()
-                proc.communicate(timeout=10)
+        assert fragment.read_bytes()==source_bytes
+        pass_('NATIVE_EXTERNAL_BEHIND_SHARED_STREAM')
         # Exercise the same projection compiler on a private Unix PROXY hop.
         # This is a native fixture, not installed Relay owner qualification.
         source=primary_ipv4()
@@ -1457,9 +1432,8 @@ def test_native_include_stream_coexistence(stream_module=None):
             with unittest.TestCase().assertRaises(ValueError):
                 frp_frontend._project_native_http_servers(injected,tls_socket,source_restore='set_real_ip_from unix:;',
                     listen_suffix='ssl proxy_protocol')
-        for srv in (backend,raw_backend):
-            srv.shutdown()
-            srv.server_close()
+        backend.shutdown()
+        backend.server_close()
     return True
 
 

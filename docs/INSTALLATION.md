@@ -104,12 +104,9 @@ continues to use its existing 30-second timeout.
 
 An HTTPS Remote Service hostname is a separate browser origin; keep the
 hostname unique and configure operator-owned DNS and a matching certificate on
-the service backend. In `single443` deployment, shared-443 routing is disabled
-by default and requires `remote_service_sni_enabled: true` in server config plus
-a DNS control hostname. When enabled, the project-owned frontend passes TLS through by exact SNI to the service's allocated FRP port. It does not
-rewrite cookies or terminate service TLS. The prior hostname-plus-port endpoint
-remains available, while `direct` mode continues to require its allocated
-port. Unknown or absent SNI is closed without plaintext fallback. Applications
+the service backend. A Port service is reached by its hostname plus the
+allocated port, and the Server does not rewrite cookies or terminate its TLS.
+Names on TCP/443 are served by web publishing in `single443` deployments. Applications
 that deliberately set a parent-domain cookie still share that cookie across
 sibling service hostnames, and applications with fixed redirects or origins
 must be configured with the assigned hostname.
@@ -117,8 +114,7 @@ For the Control/MCP TLS frontend, the certificate SAN or CN must match the
 configured Control hostname exactly; wildcard certificates are not supported
 for this certificate-validation path. This validation rule applies to the
 Control/MCP frontend certificate. Remote Service certificates are owned and
-terminated by their backends; shared-443 routing passes the service TLS stream
-through unchanged and does not validate or replace the backend certificate.
+terminated by their backends; the frontend does not validate or replace the certificate of a Port service.
 Shared-443 stream connections, including Control connections, use the same
 3,600-second idle timeout by default;
 operators may set `remote_service_idle_timeout_seconds` in server

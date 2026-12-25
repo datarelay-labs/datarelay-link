@@ -1295,13 +1295,13 @@ spec:
         with mock.patch.object(mcp_tls,'_render_current_frontend_config',return_value=('prior',443)), \
                 mock.patch.object(mcp_tls,'_validate_frontend_candidate'), \
                 mock.patch.object(mcp_tls,'reload_frontend') as reload:
-            mcp_tls.converge_service_sni_frontend(base)
+            mcp_tls.converge_frontend(base)
             reload.assert_called_once_with(base)
         with mock.patch.object(mcp_tls,'_render_current_frontend_config',return_value=('candidate',443)), \
                 mock.patch.object(mcp_tls,'_validate_frontend_candidate'), \
                 mock.patch.object(mcp_tls,'reload_frontend',side_effect=[mcp_tls.McpTlsError('injected reload failure'),None]) as reload:
             with self.assertRaisesRegex(mcp_tls.McpTlsError,'injected reload failure'):
-                mcp_tls.converge_service_sni_frontend(base)
+                mcp_tls.converge_frontend(base)
             self.assertEqual(path.read_bytes(),b'prior')
             self.assertEqual(reload.call_count,2)
 
@@ -1315,7 +1315,7 @@ spec:
         with mock.patch.object(mcp_tls,'refresh_frontend_config') as refresh, \
                 mock.patch.object(mcp_tls,'reload_frontend') as reload:
             with self.assertRaisesRegex(mcp_tls.McpTlsError,'issuance recovery required'):
-                mcp_tls.converge_service_sni_frontend(base)
+                mcp_tls.converge_frontend(base)
             refresh.assert_not_called()
             reload.assert_not_called()
         self.assertEqual(receipt.read_bytes(),b'interrupted')
@@ -1327,7 +1327,7 @@ spec:
                 mock.patch.object(mcp_tls,'_validate_frontend_candidate'), \
                 mock.patch.object(mcp_tls,'reload_frontend',side_effect=foreign) as reload:
             with self.assertRaises(mcp_tls.McpTlsError) as error:
-                mcp_tls.converge_service_sni_frontend(base)
+                mcp_tls.converge_frontend(base)
             self.assertEqual(error.exception.failure_class,'PROXY_ROLLBACK_FAILED')
             self.assertEqual(path.read_bytes(),b'foreign')
             reload.assert_called_once()
@@ -2154,14 +2154,35 @@ spec:
 class TestInstalledFrontendReloadAuthority(unittest.TestCase):
     def test_installed_reload_uses_service_even_if_pid_file_exists(self):
         import frp_frontend
-        with mock.patch.object(frp_frontend,'reload_frontend_generation') as reload, mock.patch.object(mcp_tls.os,'kill') as kill:
+        with mock.patch.object(mcp_tls,'finish_frontend_update') as update, \
+                mock.patch.object(frp_frontend,'reload_frontend_generation') as reload, mock.patch.object(mcp_tls.os,'kill') as kill:
             mcp_tls.reload_frontend('/')
+        update.assert_called_once_with()
         reload.assert_called_once_with(Path('/'))
         kill.assert_not_called()
 
+    def test_an_updated_nginx_is_started_before_the_next_change(self):
+        """The old program runs on after a package update; a reload would keep it."""
+        owner = mcp_tls.NativeSystemdFrontendIdentity
+        calls = []
+        with mock.patch.object(owner, "_unit", return_value=(os.getpid(), "a" * 32, "/system.slice/" + owner.UNIT)), \
+                mock.patch.object(owner, "_root_master", return_value=True), \
+                mock.patch.object(owner, "_cgroup_matches", return_value=True), \
+                mock.patch.object(owner, "CONFIG", Path(__file__)), \
+                mock.patch.object(mcp_tls, "_validate_frontend_candidate", side_effect=lambda *a: calls.append("checked")), \
+                mock.patch.object(mcp_tls.subprocess, "run", side_effect=lambda argv, **k: calls.append(argv)), \
+                mock.patch.object(Path, "read_text", return_value="4242\n"):
+            with mock.patch.object(mcp_tls.os, "readlink", return_value="/usr/sbin/nginx"):
+                self.assertFalse(mcp_tls.finish_frontend_update())
+            self.assertEqual(calls, [])
+            with mock.patch.object(mcp_tls.os, "readlink", return_value="/usr/sbin/nginx (deleted)"):
+                self.assertTrue(mcp_tls.finish_frontend_update())
+        self.assertEqual(calls, ["checked", ["systemctl", "restart", owner.UNIT]])
+
     def test_installed_service_failure_does_not_fall_back_to_raw_pid(self):
         import frp_frontend
-        with mock.patch.object(frp_frontend,'reload_frontend_generation',side_effect=OSError('unavailable')), mock.patch.object(mcp_tls.os,'kill') as kill:
+        with mock.patch.object(mcp_tls,'finish_frontend_update'), \
+                mock.patch.object(frp_frontend,'reload_frontend_generation',side_effect=OSError('unavailable')), mock.patch.object(mcp_tls.os,'kill') as kill:
             with self.assertRaises(mcp_tls.McpTlsError) as error:
                 mcp_tls.reload_frontend('/')
         self.assertEqual(error.exception.failure_class,'PROXY_RELOAD_FAILED')
