@@ -149,6 +149,19 @@ class Isolation(unittest.TestCase):
         self.assertEqual(self.s.config_hash,'')
         self.s._reconcile_needed=True;self.s._tick()
         self.assertIsNone(self.s._problem)
+    def test_a_full_disk_does_not_end_the_connections(self):
+        """The connection is the way in to make room again."""
+        import drlink_frpc_supervisor as supervisor
+        self.config.write_text(HEADER+proxy('a',6000));self.s._tick()
+        child=self.s.children['a'].process
+        with patch.object(supervisor,'private_write',side_effect=OSError(28,'No space left on device')), patch('builtins.print') as shown:
+            for _ in range(3):
+                self.s._next_status=0;self.s._tick()
+        self.assertEqual(shown.call_count,1)
+        self.assertIsNone(child.poll())
+        self.s._next_status=0;self.s._tick()
+        self.assertEqual(json.loads((self.s.directory/'status.json').read_text())['children']['a']['pid'],child.pid)
+
     def test_dead_child_restarts_only_after_backoff(self):
         self.apply(HEADER+proxy('a',6000)+proxy('b',6001))
         a=self.s.children['a'].process.pid

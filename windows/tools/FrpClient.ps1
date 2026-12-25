@@ -43,6 +43,7 @@ $ErrorActionPreference = 'Stop'
 # --- Canonical v2.4 public grammar ---
 $script:FrpUpdateMode = 'engine'
 $script:FrpUninstallApproved = $false
+$script:FrpAssumeYes = [bool]$Yes
 $normalized = $false
 $script:V24Destination = $null
 $script:V24Service = $null
@@ -65,8 +66,8 @@ foreach ($legacyNamed in @('Force','DownloadUrl','ExpectedSha256','Preset','Name
         exit 2
     }
 }
-if ($Yes -and -not ($cmdLower -eq 'system' -and $subLower -eq 'uninstall')) {
-    Write-Host 'ERROR: --yes is supported only for system uninstall.'
+if ($Yes -and -not (($cmdLower -eq 'system' -and $subLower -in @('uninstall','apply')) -or ($cmdLower -eq 'unset' -and $subLower -eq 'remote-service'))) {
+    Write-Host 'ERROR: --yes is supported only for system uninstall, system apply configuration and unset remote-service.'
     exit 2
 }
 if ($Check -and -not ($cmdLower -eq 'system' -and $subLower -eq 'update' -and $Id -in @('product','engine','check-engine'))) {
@@ -454,7 +455,7 @@ system
   system version
   system export configuration <FILE>
   system diff configuration <file|->
-  system apply configuration <file|->
+  system apply configuration <file|-> [--yes]
   system uninstall [--yes]
 
 menu
@@ -1418,18 +1419,13 @@ function Invoke-FrpClientSupportBundle {
             try {
                 $lines = New-Object System.Collections.Generic.List[string]
                 foreach ($line in Get-Content -LiteralPath $tomlPath -ErrorAction Stop) {
-                    $stripped = $line.Trim()
-                    $lower = $stripped.ToLowerInvariant()
-                    if ($lower.StartsWith('auth.token') -or ($lower.Contains('token') -and $lower.Contains('='))) {
-                        $key = ($line -split '=', 2)[0].TrimEnd()
-                        [void]$lines.Add(('{0} = "<redacted>"' -f $key))
-                        continue
-                    }
-                    if ($lower.Contains('begin') -and $lower.Contains('private key')) {
-                        [void]$lines.Add('# <private key omitted>')
-                        continue
-                    }
-                    [void]$lines.Add($line)
+                    # Only values known to be harmless are copied. What is added later is left out by itself.
+                    if ($line -match '^\s*(\[|$)') { [void]$lines.Add($line); continue }
+                    if ($line -notmatch '^\s*([A-Za-z0-9_.]+)\s*=') { [void]$lines.Add('# <line omitted>'); continue }
+                    $key = $Matches[1]
+                    if ($key -in @('serverAddr','serverPort','auth.method','loginFailExit','transport.protocol','name','type','localIP','localPort','remotePort') -or
+                        $key -like 'transport.tls.*' -or $key -like 'log.*' -or $key -like 'healthCheck.*') { [void]$lines.Add($line) }
+                    else { [void]$lines.Add(('{0} = "<redacted>"' -f $key)) }
                 }
                 $genDir = Join-Path $stage 'generated'
                 New-Item -ItemType Directory -Force -Path $genDir | Out-Null
@@ -1583,6 +1579,9 @@ switch ($Command) {
                     }
                     return (Invoke-FrpV24PendingWebChange -Name $Id -Fields $fields -Reviewed $reviewed -Connect)
                 }
+                if ($null -eq $script:V24Enabled -and $null -eq (Get-FrpV24RemoteRecord -Name $Id)) {
+                    throw "ERROR: a new Remote Service needs its state.`nMissing: enabled|disabled`n`nNo changes were applied."
+                }
                 $args = @{ Name = $Id }
                 $webFields = @($script:V24WebFields.Keys)
                 if ($webFields.Count -eq 1 -and $webFields[0] -eq 'hostname' -and $script:V24WebFields['hostname'] -ine 'auto') {
@@ -1714,6 +1713,10 @@ switch ($Command) {
             try { Assert-FrpEngineRecoveryReady } catch { Write-Host $_.Exception.Message; exit 1 }
             if (-not (Test-FrpIsEnrolled)) {
                 Write-Host 'ERROR: not enrolled; run install-client.ps1 -ZeroTouch first'
+                exit 1
+            }
+            if ((Get-FrpClientRuntimeIntent) -ceq 'paused') {
+                Write-Host 'ERROR: this Agent is paused, so its Remote Services stay closed. Start it with: drlink system resume'
                 exit 1
             }
             # The common restart path preflights launch before stopping the owned process.

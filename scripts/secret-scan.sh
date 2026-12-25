@@ -6,26 +6,36 @@ cd "$(dirname "$0")/.."
 
 fail() { echo "SECRET_SCAN=FAIL $1" >&2; exit 1; }
 
-if git grep -nE 'BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY' -- . >/dev/null; then
+# Whether git finds something. No answer from git is not the answer "nothing".
+git() {
+  local rc=0
+  command git "$@" || rc=$?
+  (( rc <= 1 )) || { echo "SECRET_SCAN=FAIL git $1 failed (exit $rc)" >&2; kill -TERM $$; exit 1; }
+  return "$rc"
+}
+
+if git grep -nE 'BEGIN (RSA |OPENSSH |EC |DSA |ENCRYPTED )?PRIVATE KEY' -- . >/dev/null; then
   fail "private key material is tracked"
 fi
 
 # Runtime artifacts must never be committed.
+tracked="$(git ls-files)"
+[[ -n "$tracked" ]] || fail "git lists no tracked file"
 while IFS= read -r path; do
-  case "$path" in
+  case "/$path" in
     */server_token|*/install_key|*/registry.json|*/access-info.txt|*/frpc.toml|*/frps.toml|*/client-state.json)
       fail "runtime secret/config is tracked: $path"
       ;;
   esac
-done < <(git ls-files)
+done <<<"$tracked"
 
 if git grep -nE 'INSTALL_KEY=' -- ':!tests/' ':!README.md' ':!scripts/secret-scan.sh' >/dev/null; then
   fail "INSTALL_KEY assignment found"
 fi
 
 # Known historical production addresses must not re-enter tracked source.
-if git grep -nF '221.139.249.110' -- ':!scripts/secret-scan.sh' >/dev/null; then
-  fail "forbidden production public IP 221.139.249.110 is tracked"
+if git grep -nF '221.139.249.''110' -- ':!scripts/secret-scan.sh' >/dev/null; then
+  fail "forbidden production public IP 221.139.249.x is tracked"
 fi
 if git grep -nF '10.39.163.128' -- ':!scripts/secret-scan.sh' >/dev/null; then
   fail "forbidden retired test address 10.39.163.128 is tracked"

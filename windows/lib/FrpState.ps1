@@ -27,6 +27,11 @@ function Initialize-FrpDirectories {
     }
 }
 
+# SYSTEM and Administrators. Windows translates the names of accounts, not their identifiers.
+function Get-FrpTrustedAccounts {
+    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) { New-Object System.Security.Principal.SecurityIdentifier($sid) }
+}
+
 function Restrict-FrpDirectoryAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -44,7 +49,7 @@ function Restrict-FrpDirectoryAcl {
             $prop = [System.Security.AccessControl.PropagationFlags]::None
             $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
             $type = [System.Security.AccessControl.AccessControlType]::Allow
-            foreach ($id in @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators')) {
+            foreach ($id in (Get-FrpTrustedAccounts)) {
                 $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($id, $rights, $inherit, $prop, $type)
                 $acl.AddAccessRule($rule)
             }
@@ -139,7 +144,7 @@ function Restrict-FrpFileAcl {
             }
             $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
             $type = [System.Security.AccessControl.AccessControlType]::Allow
-            foreach ($id in @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators')) {
+            foreach ($id in (Get-FrpTrustedAccounts)) {
                 $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($id, $rights, $type)
                 $acl.AddAccessRule($rule)
             }

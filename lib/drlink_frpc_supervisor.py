@@ -209,7 +209,7 @@ class Supervisor:
             self.selector.register(self._watch.fd, selectors.EVENT_READ, self._watch)
         self._fingerprint = None
         self._reconcile_needed = True
-        self._last_status = None
+        self._last_status = self._status_problem = None
         self._problem = None
         self._next_status = 0.0
         self._next_check = 0.0
@@ -265,10 +265,17 @@ class Supervisor:
         # preserves the existing fresh-status contract even during idle.
         state = {k: v for k, v in snap.items() if k != "updated"}
         now = time.monotonic()
-        if state != self._last_status or now >= self._next_status:
-            private_write(self.directory/'status.json',json.dumps(snap))
-            self._last_status = state
+        if (state != self._last_status and not self._status_problem) or now >= self._next_status:
             self._next_status = now + self.HEARTBEAT
+            try:
+                private_write(self.directory/'status.json',json.dumps(snap))
+            except OSError as exc:
+                # A full or read-only disk must not end the connections: they are the way in to repair it.
+                if str(exc) != self._status_problem:
+                    self._status_problem = str(exc)
+                    print('WARNING: the status of the connections cannot be stored: %s' % exc, flush=True)
+            else:
+                self._last_status, self._status_problem = state, None
         return snap
 
     def _tick(self):

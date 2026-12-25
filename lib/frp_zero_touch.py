@@ -1080,7 +1080,8 @@ def render_short_url_windows_bootstrap_script(
         '  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -ZeroTouch',
         '  $rc = $LASTEXITCODE',
         '  Remove-Item Env:FRP_BOOTSTRAP_TICKET -ErrorAction SilentlyContinue',
-        '  if ($rc -ne 0) { exit $rc }',
+        # exit would close the window of the administrator together with the reason above.
+        '  if ($rc -ne 0) { throw ("The installation did not finish (exit code {0}). The reason is above." -f $rc) }',
         windows_current_path_refresh(),
         '} finally {',
     ])

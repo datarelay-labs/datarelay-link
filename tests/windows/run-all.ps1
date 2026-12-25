@@ -9,6 +9,7 @@ $passed = 0
 $tests = @(
     'test-crypto.ps1',
     'test-native-ai-executor.ps1',
+    'test-ai-lanes.ps1',
     'test-legacy-upgrade-root.ps1',
     'test-token-decrypt.ps1',
     'test-canonical-sign.ps1',

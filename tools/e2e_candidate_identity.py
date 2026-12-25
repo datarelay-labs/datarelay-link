@@ -17,7 +17,7 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 # Keep aligned with scripts/check-release-attest-binding.py, with a
 # regression checking the same allowlist on each side.
 PROVENANCE_PATHS = frozenset({
-    "SHA256SUMS",
+    "SHA256SUMS", "SHA256SUMS.sig",
     "release-manifest.json",
     "dist/bootstrap-client.sh",
     "dist/bootstrap-server.sh",

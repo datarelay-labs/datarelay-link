@@ -52,6 +52,14 @@ SECRET_KEY_RE = re.compile(
 
 REDACTED = "<redacted>"
 
+# Every service of the product, on a Server or an Agent: status and journal are collected for those installed.
+PRODUCT_UNITS = (
+    "drlink-server", "drlink-allocator", "drlink-access", "drlink-egress", "drlink-tcp-egress", "drlink-frontend",
+    "drlink-relay", "drlink-web-authority", "drlink-web-manager", "drlink-mcp-bridge", "drlink-client", "drlink-web-client",
+    "drlink-lifecycle", "drlink-ai-agent",
+)
+
+
 
 def fail(message: str) -> "NoReturn":
     print("ERROR: %s" % message, file=sys.stderr)
@@ -441,21 +449,8 @@ class BundleBuilder:
 
     def _write_service_status(self) -> None:
         lines: List[str] = []
-        units = [
-            "drlink-server",
-            "drlink-allocator",
-            "drlink-access",
-            "drlink-egress",
-            "drlink-tcp-egress",
-            "drlink-frontend",
-            "drlink-relay",
-            "drlink-web-authority",
-            "drlink-web-manager",
-            "drlink-client",
-            "drlink-web-client",
-        ]
         if shutil.which("systemctl") and os.environ.get("FRP_SKIP_SYSTEMD") != "1":
-            for unit in units:
+            for unit in PRODUCT_UNITS:
                 unit_path = self.path("/etc/systemd/system/%s.service" % unit)
                 if not unit_path.is_file():
                     continue
@@ -473,7 +468,7 @@ class BundleBuilder:
             lines.append(redact_text(out.strip() or err.strip() or ("exit=%s" % rc)))
         else:
             lines.append("service status probes skipped (no usable systemd/launchd in this environment)")
-            for unit in units:
+            for unit in PRODUCT_UNITS:
                 unit_path = self.path("/etc/systemd/system/%s.service" % unit)
                 if unit_path.is_file():
                     lines.append("=== %s (unit file present; status probe skipped) ===" % unit)
@@ -781,22 +776,7 @@ class BundleBuilder:
     def _write_logs(self) -> None:
         lines: List[str] = []
         if shutil.which("journalctl") and os.environ.get("FRP_SKIP_SYSTEMD") != "1":
-            units = (
-                "drlink-server",
-                "drlink-allocator",
-                "drlink-access",
-                "drlink-egress",
-                "drlink-tcp-egress",
-                "drlink-client",
-                "drlink-web-client",
-                "drlink-frontend",
-                "drlink-relay",
-                "drlink-web-authority",
-                "drlink-web-manager",
-                "frps",
-                "frpc",
-            )
-            for unit in units:
+            for unit in PRODUCT_UNITS + ("frps", "frpc"):
                 unit_path = self.path("/etc/systemd/system/%s.service" % unit)
                 if unit not in ("frps", "frpc") and not unit_path.is_file():
                     continue

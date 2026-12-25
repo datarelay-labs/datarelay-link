@@ -434,48 +434,105 @@ function Save-FrpV24RuntimeBoundary {
     $log = Get-Item -LiteralPath (Get-FrpLogPath) -ErrorAction Stop
     $record = [ordered]@{
         pid = $ProcessId; process_ticks = $identity
-        log_offset = $(if ($LogOffset -ge 0) { $LogOffset } else { $log.Length }); log_created_ticks = $log.CreationTimeUtc.Ticks
+        log_offset = $(if ($LogOffset -ge 0) { $LogOffset } else { $log.Length }); log_head = (Get-FrpLogHead -Path $log.FullName)
         config_sha256 = (Get-FileHash -LiteralPath (Get-FrpTomlPath) -Algorithm SHA256).Hash
     }
     $path = Join-Path (Get-FrpStateDir) 'v24-runtime-boundary.json'
     [System.IO.File]::WriteAllText($path, ($record | ConvertTo-Json -Compress))
     Restrict-FrpFileAcl -Path $path
 }
-function Test-FrpV24RuntimeService {
-    param($Item, [string]$HostId)
+# What frpc itself has reported since it started. A file is read once: the worker goes on where it
+# stopped, also when frpc has moved the file away at the end of a day.
+$script:FrpRuntimeEvidence = $null
+$script:FrpRuntimeLines = New-Object System.Text.RegularExpressions.Regex(
+    '(?m)^[^\n]*(?:login (?:to )?server|session closed|control worker is closed|try to reconnect|try to connect to server|connect to server error|read from control stream closed|start proxy|stop proxy|proxy removed:)[^\n]*$',
+    [System.Text.RegularExpressions.RegexOptions]::Compiled)
+
+function Get-FrpLogHead {
+    # The first line has the time at which the file was begun. It names the file after a rotation too.
+    param([string]$Path)
+    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
     try {
-        if ($Item.enabled -eq $false -or $Item.pending_allocation -or $Item.pending_publication -or $Item.publication_conflict -or -not $Item.remote_port) { return $false }
+        $bytes = New-Object byte[] 160
+        $count = $stream.Read($bytes, 0, $bytes.Length)
+        return ([System.Text.Encoding]::UTF8.GetString($bytes, 0, $count) -split "`n")[0]
+    } finally { $stream.Dispose() }
+}
+
+function Read-FrpRuntimeLines {
+    # Complete lines from $Position on; returns the position after the last one.
+    param([string]$Path, [int64]$Position, [scriptblock]$Use)
+    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        [void]$stream.Seek($Position, 'Begin')
+        $buffer = New-Object byte[] 1048576
+        while ($true) {
+            $count = 0
+            while ($count -lt $buffer.Length) {
+                $read = $stream.Read($buffer, $count, $buffer.Length - $count)
+                if ($read -le 0) { break }
+                $count += $read
+            }
+            $end = [Array]::LastIndexOf($buffer, [byte]10, [Math]::Max(0, $count - 1), $count) + 1
+            if ($end -le 0) { if ($count -lt $buffer.Length) { return $Position }; $end = $count }
+            foreach ($match in $script:FrpRuntimeLines.Matches([System.Text.Encoding]::UTF8.GetString($buffer, 0, $end))) { & $Use $match.Value }
+            $Position += $end
+            if ($count -lt $buffer.Length) { return $Position }
+            [void]$stream.Seek($Position, 'Begin')
+        }
+    } finally { $stream.Dispose() }
+}
+
+function Get-FrpV24RuntimeEvidence {
+    <#
+    .SYNOPSIS
+      The connection and the proxies of the frpc that runs with the current configuration; $null when unknown.
+    #>
+    try {
         $boundary = Get-Content -LiteralPath (Join-Path (Get-FrpStateDir) 'v24-runtime-boundary.json') -Raw | ConvertFrom-Json
         $status = Get-FrpClientStatus
-        if (-not $status.Running -or [int]$status.Pid -ne [int]$boundary.pid) { return $false }
+        if (-not $status.Running -or [int]$status.Pid -ne [int]$boundary.pid) { return $null }
         $identity = Get-FrpRuntimeProcessIdentity -ProcessId ([int]$status.Pid)
-        if ($null -eq $identity -or $identity -ne $boundary.process_ticks) { return $false }
-        if ((Get-FileHash -LiteralPath (Get-FrpTomlPath) -Algorithm SHA256).Hash -ne $boundary.config_sha256) { return $false }
-        $log = Get-Item -LiteralPath (Get-FrpLogPath)
-        if ($log.Length -lt $boundary.log_offset) { return $false }
-        # Windows creation time identifies the file across rotation; Unix .NET
-        # may expose ctime here, which changes on append in cross-platform tests.
-        if ((Test-FrpIsWindowsHost) -and $log.CreationTimeUtc.Ticks -ne $boundary.log_created_ticks) { return $false }
-        # Read only bounded evidence written after this process's launch boundary.
-        # Rotation/truncation or an oversized epoch cannot establish continuity.
-        $length = $log.Length - [int64]$boundary.log_offset
-        if ($length -gt 8388608) { return $false }
-        $stream = [System.IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite')
-        try {
-            [void]$stream.Seek([int64]$boundary.log_offset, 'Begin')
-            $reader = New-Object System.IO.StreamReader($stream)
-            try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
-        } finally { $stream.Dispose() }
-        $connected = $false; $success = $false
-        $proxy = '[' + $HostId + '-' + [string]$Item.id + ']'
-        foreach ($line in ($text -split "`n")) {
-            if ($line -match 'login to server success') { $connected = $true; $success = $false }
-            elseif ($line -match 'login (to )?server failed|session closed|control worker is closed|try to reconnect|try to connect to server|connect to server error|read from control stream closed') { $connected = $false; $success = $false }
-            elseif ($connected -and $line.Contains($proxy) -and $line -match 'start proxy|stop proxy') { $success = $line -match 'start proxy success' }
-            elseif ($connected -and $line -match 'proxy removed:' -and $line.Contains($HostId + '-' + [string]$Item.id)) { $success = $false }
+        if ($null -eq $identity -or $identity -ne $boundary.process_ticks) { return $null }
+        if ((Get-FileHash -LiteralPath (Get-FrpTomlPath) -Algorithm SHA256).Hash -ne $boundary.config_sha256) { return $null }
+        $run = '{0}|{1}|{2}|{3}' -f $boundary.pid, $boundary.process_ticks, $boundary.config_sha256, $boundary.log_offset
+        $known = $script:FrpRuntimeEvidence
+        if ($null -eq $known -or $known.Run -cne $run) {
+            $known = @{ Run = $run; Head = [string]$boundary.log_head; Position = [int64]$boundary.log_offset; Connected = $false; Ready = @{} }
         }
-        return ($connected -and $success)
-    } catch { return $false }
+        $current = Get-FrpLogPath
+        $files = @(Get-ChildItem -LiteralPath (Split-Path -Parent $current) -File | Where-Object { $_.Name -like 'frpc.*log*' } |
+            Sort-Object @{Expression = { $_.FullName -eq $current }}, LastWriteTimeUtc)
+        $first = -1
+        for ($n = $files.Count - 1; $n -ge 0; $n--) {
+            if ($files[$n].Length -ge $known.Position -and (Get-FrpLogHead -Path $files[$n].FullName) -ceq $known.Head) { $first = $n; break }
+        }
+        if ($first -lt 0) { return $null }
+        $use = {
+            param($line)
+            if ($line -match 'login to server success') { $known.Connected = $true; $known.Ready = @{} }
+            elseif ($line -match 'login (to )?server failed|session closed|control worker is closed|try to reconnect|try to connect to server|connect to server error|read from control stream closed') { $known.Connected = $false; $known.Ready = @{} }
+            elseif ($line -match 'proxy removed:') { foreach ($name in @($known.Ready.Keys)) { if ($line.Contains($name)) { $known.Ready.Remove($name) } } }
+            elseif ($line -match 'start proxy|stop proxy') {
+                foreach ($name in [regex]::Matches($line, '\[([^\[\]]+)\]')) {
+                    if ($line -match 'start proxy success') { $known.Ready[$name.Groups[1].Value] = $true } else { $known.Ready.Remove($name.Groups[1].Value) }
+                }
+            }
+        }
+        for ($n = $first; $n -lt $files.Count; $n++) {
+            if ($n -ne $first) { $known.Head = Get-FrpLogHead -Path $files[$n].FullName; $known.Position = 0 }
+            $known.Position = Read-FrpRuntimeLines -Path $files[$n].FullName -Position $known.Position -Use $use
+        }
+        $script:FrpRuntimeEvidence = $known
+        return $known
+    } catch { return $null }
+}
+
+function Test-FrpV24RuntimeService {
+    param($Item, [string]$HostId)
+    if ($Item.enabled -eq $false -or $Item.pending_allocation -or $Item.pending_publication -or $Item.publication_conflict -or -not $Item.remote_port) { return $false }
+    $evidence = Get-FrpV24RuntimeEvidence
+    return ($null -ne $evidence -and $evidence.Connected -and $evidence.Ready.ContainsKey($HostId + '-' + [string]$Item.id))
 }
 $script:FrpTargetAnswered = @{}
 function Test-FrpV24Target {
@@ -1049,10 +1106,12 @@ function Update-FrpV24Runtime {
         # Unchanged configuration retains the common restart preflight.
         # Start-FrpClient records a boundary before spawning the new process;
         # status uses only that process's connection/proxy events and signed ACK.
-        try { Start-FrpClient -Force:$true | Out-Null } catch {
+        # With the same configuration a restart would only end the connections of the services that work.
+        # frpc itself tries again to connect and to publish.
+        if ($stoppedForChange -or $null -eq (Get-FrpV24RuntimeEvidence)) { try { Start-FrpClient -Force:$true | Out-Null } catch {
             if ($stoppedForChange) { throw ('ERROR: RECOVERY_REQUIRED: desired relay configuration committed; runtime not activated. ' + $_.Exception.Message) }
             throw
-        }
+        } }
         for ($attempt = 0; $attempt -lt 10; $attempt++) {
             try { if (Update-FrpV24RuntimeStatus) { break } }
             catch { if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw } }
@@ -1845,7 +1904,7 @@ function Invoke-FrpV24PendingWebChange {
         if (-not $current) { throw 'ERROR: no observed pending FQDN reservation to cancel' }
         if (-not $NoConfirm -and -not (Confirm-FrpV24Destructive -Prompt ('Delete Remote Service {0}? Visitors can then no longer reach {1}.' -f $Name,$current.public_hostname))) {
             if (-not $Quiet) { Write-Host 'Cancelled. No changes were applied.' }
-            return 0
+            return 1
         }
         if ((Get-FrpV24OriginFields -Record $current).Count) {
             if (-not (Test-FrpV24PositiveInteger $catalog.pendingWebOriginIntent) -or $catalog.pendingWebOriginIntent -ne 1) {
@@ -2156,7 +2215,12 @@ function Confirm-FrpV24Destructive {
     param([string]$Prompt)
     if ($env:FRP_WINDOWS_TEST_CONFIRM -eq 'yes') { return $true }
     if ($env:FRP_WINDOWS_TEST_CONFIRM -eq 'no') { return $false }
-    if ([Console]::IsInputRedirected) { return $false }
+    if ($script:FrpAssumeYes) { return $true }
+    if ([Console]::IsInputRedirected) {
+        Write-Host ('ERROR: this needs a confirmation: {0}' -f $Prompt)
+        Write-Host 'Add --yes to the command to give it without a console.'
+        return $false
+    }
     $answer = Read-Host ($Prompt + ' [y/N]')
     return ([string]$answer).Trim().ToLowerInvariant() -eq 'y'
 }
@@ -2183,7 +2247,7 @@ function Invoke-FrpV24UnsetRemoteService {
     if (-not $NoConfirm -and -not $reviewed) {
         if (-not (Confirm-FrpV24Destructive -Prompt ('Delete Remote Service {0}?' -f $Name))) {
             Write-Host 'Cancelled. No changes were applied.'
-            return 0
+            return 1
         }
     }
     $catalog=if ($reviewed) { $reviewed.Catalog } else { Get-FrpV24Catalog -RequireLive:$RequireServer }
@@ -3222,7 +3286,7 @@ function Invoke-FrpV24AgentBundleApply {
     }
     if (-not (Confirm-FrpV24Destructive -Prompt 'Apply this ConfigurationBundle?')) {
         Write-Host 'Cancelled. No changes were applied.'
-        return 0
+        return 1
     }
     $applied = New-Object System.Collections.ArrayList
     $webEffects = New-Object System.Collections.ArrayList

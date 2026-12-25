@@ -265,6 +265,15 @@ does not indicate that the TLS identity policy was relaxed or bypassed.
 
 If Encrypted ClientHello prevents required destination/SNI validation in a security path that depends on it, the connection must not silently bypass the check. The implementation may deny the affected connection unless another verified binding mechanism is available.
 
+The Egress refuses every TLS start with the ECH extension, also when a browser sends it only as a placeholder
+("GREASE"). The browser shows a closed connection although `test internet-access` allows the destination. The
+connection log then says `"tls_problem": "ECH present"`. Switch it off for browsers behind this Egress:
+
+| Browser | Policy |
+|---|---|
+| Chrome, Edge | `EncryptedClientHelloEnabled` = false |
+| Firefox | `DisableEncryptedClientHello` = true |
+
 ## 10. DNS resolution
 
 Destination DNS is resolved by the Data Relay Link server for policy/security decisions.

@@ -246,11 +246,13 @@ Recommended sequence:
    `FRP_DEPLOYMENT_MODE=single443` and `FRP_CONFIRM_MODE_SWITCH=yes`
    (or type `SWITCH` on a TTY).
 3. Re-enroll Agents using the selected mode's generated installer instructions:
-   create a fresh enrollment on the Server with `sudo drlink set enrollment zero-touch`,
+   create a code on the Server with `sudo drlink set enrollment manual`,
    then follow the Agent uninstall/reinstall lifecycle in [INSTALLATION.md](INSTALLATION.md).
    An existing Agent must explicitly confirm `sudo drlink system uninstall` before
    the generated first-time installer can run. Uninstall removes local enrollment
-   credentials and configuration; on Windows only the non-secret persistent machine
+   credentials and configuration, among them the key that identifies the Agent. A Zero-Touch command
+   never replaces the key of a Managed Host that exists; the code of a manual enrollment does. Do not
+   remove the Managed Host first: that releases its public ports. On Windows only the non-secret persistent machine
    binding remains outside the Agent root to support re-enrollment to the same
    Managed Host ID. It does not retire Server Managed Host records or reservations.
    Review and reapply the exported desired configuration through the new Agent's

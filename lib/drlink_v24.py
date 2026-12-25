@@ -6989,8 +6989,27 @@ def _managed_host_inventory_by_client_id(plane_db, client_id: str) -> Optional[d
     return None
 
 
-def _runtime_target_for_managed_host(inventory: dict) -> tuple[Optional[str], Optional[str]]:
+def _shares_address_with(plane_db, inventory, root=None) -> Optional[str]:
+    """Why the observed address of another Managed Host cannot lead to it from this Agent.
+
+    The Server knows a Managed Host by the address it connects from. Two hosts behind one
+    router have the same: there it is the router that answers, or something else behind it.
+    """
+    own_id = str(load_agent_identity(root or getattr(plane_db, "root", None)).get("machine_id") or "").strip()
+    if not own_id or not inventory or str(inventory.get("id") or "") == own_id:
+        return None
+    first = next((str(a).strip() for a in inventory.get("addresses") or [] if str(a or "").strip()), None)
+    own = _managed_host_inventory_by_client_id(plane_db, own_id) if first else None
+    if own is None or first not in [str(a).strip() for a in own.get("addresses") or []]:
+        return None
+    return ("Managed Host '%s' and this Agent reach the Server from the same address, %s, so it does not lead to that "
+            "host. Use a Network Object with its address in your own network as destination." % (inventory.get("name"), first))
+
+
+def _runtime_target_for_managed_host(inventory: dict, unreachable: Optional[str] = None) -> tuple[Optional[str], Optional[str]]:
     """Return (target_host, degraded_reason) from bound Managed Host inventory."""
+    if unreachable:
+        return None, unreachable
     if not inventory:
         return None, "Bound Managed Host destination is missing or invalid."
     trust = str(inventory.get("trust_status") or "").lower()
@@ -7034,7 +7053,7 @@ def _destination_dependency_status(
                 "Bound Managed Host destination (client_id=%s) is missing or invalid after reconnect."
                 % bound[:12]
             )
-        _target, reason = _runtime_target_for_managed_host(inventory)
+        _target, reason = _runtime_target_for_managed_host(inventory, _shares_address_with(plane_db, inventory, root))
         return reason
     dest = str(destination or "").strip()
     if not dest:
@@ -9748,7 +9767,8 @@ def set_remote_service_agent(
                     % destination_client_id[:12]
                 )
             else:
-                resolved, deg = _runtime_target_for_managed_host(bound_inventory)
+                resolved, deg = _runtime_target_for_managed_host(
+                    bound_inventory, _shares_address_with(plane_db, bound_inventory, root))
                 relay = True
                 target_mode = "routed"
                 if resolved:

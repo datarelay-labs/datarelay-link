@@ -36,6 +36,7 @@ RC_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$")
 PROVENANCE_PATHS = frozenset(
     {
         "SHA256SUMS",
+        "SHA256SUMS.sig",
         "release-manifest.json",
         "dist/bootstrap-client.sh",
         "dist/bootstrap-server.sh",

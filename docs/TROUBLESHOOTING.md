@@ -287,8 +287,10 @@ Distinguish product failure from environment prerequisites before weakening prod
 
 ## Zero-Touch re-enrollment
 
-If this machine was enrolled before, retire its previous Managed Host on the Server
-with `sudo drlink unset managed-host <HOST>` before issuing a new one-time command.
+If this machine was enrolled before, enroll it with a code from `sudo drlink set enrollment manual`:
+it keeps the Managed Host with its Remote Services and public ports. A Zero-Touch command never replaces
+the key of a Managed Host that exists. To start over instead, retire the Managed Host on the Server with
+`sudo drlink unset managed-host <HOST>`, which releases its ports, and then issue a new one-time command.
 The Server intentionally returns the same invalid-ticket error for every cause;
 this hint does not identify the cause.
 

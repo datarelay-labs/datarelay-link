@@ -74,6 +74,20 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 - An interrupted change of the MCP certificate is completed or undone by the next attempt instead of blocking all later
   ones. MCP certificates of the private CA name their CA, as strict clients require; older ones are replaced by themselves.
 - An expired certificate of an operator's own site on the shared port is a warning and stops no other change.
+- The setting `remote_service_sni_enabled` is gone. TCP/443 leads to a service only through web publishing, where Remote
+  Access rules see the visitor's address. A Port service keeps its hostname with its port.
+- The frontend goes on working after the distribution has updated nginx: the next change of a certificate or a published
+  name restarts `drlink-frontend` once. Published names can use more connections at a time.
+- A paused Agent stays paused through an update, a new proxy setting and `system restart`; only `system resume` starts it.
+- A full or read-only disk of an Agent no longer ends its Remote Service connections.
+- Reinstalling a Server or changing its deployment mode works after `system execution configure`.
+- On Windows, setup works in every display language and leaves the window open when it fails; AI commands run beside the
+  supervision of the connection, two at a time.
+- `system diagnostics` and the support bundle include the services for AI commands and published hostnames of an Agent.
+- A Remote Service whose destination is another Managed Host behind the same router as the Agent is DEGRADED with the
+  reason; use a Network Object with the address in the local network instead.
+- The automatic wildcard certificate works with the wildcard CNAME record that the Server recommends.
+- The Internet Access connection log names the reason when a browser is refused because of Encrypted ClientHello.
 - A Server installation with the shared HTTPS port refuses to take over any running `nginx.service`, whatever its package.
 
 ### Planned — UEI P0 (owner 2026-12-16)

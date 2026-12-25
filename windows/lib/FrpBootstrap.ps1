@@ -1038,7 +1038,7 @@ function Invoke-FrpEnrollServices {
         $err = [string]$data.error
         $lowered = $err.ToLowerInvariant()
         if ($lowered -match 'revoked' -or $lowered -match 'does not have a management identity' -or $lowered -match 'unknown client identity') {
-            throw ("ERROR: this client's management identity has been revoked. Create a new Enrollment Code on the server, then re-enroll this client. [{0}]" -f $err)
+            throw ("ERROR: this client's management identity has been revoked. On the Server remove the host (sudo drlink unset managed-host <HOST>), create a new enrollment command, and run it on this client. [{0}]" -f $err)
         }
         throw ("ERROR: allocator rejected the change: {0}" -f $err)
     }

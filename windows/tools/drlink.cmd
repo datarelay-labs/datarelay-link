@@ -21,8 +21,12 @@ if not "%5"=="" goto extra_arguments
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0FrpClient.ps1" system diff configuration -Property:-
 exit /b %errorlevel%
 :stdin_apply
+if /I "%~5"=="--yes" if "%6"=="" goto stdin_apply_yes
 if not "%5"=="" goto extra_arguments
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0FrpClient.ps1" system apply configuration -Property:-
+exit /b %errorlevel%
+:stdin_apply_yes
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0FrpClient.ps1" system apply configuration -Property:- -Yes
 exit /b %errorlevel%
 :extra_arguments
 echo ERROR: unexpected extra arguments.

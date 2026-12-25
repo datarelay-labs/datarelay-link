@@ -31,8 +31,21 @@ try {
     Add-Content -LiteralPath (Get-FrpTomlPath) -Value '# changed config'
     Assert-FrpTrue (-not (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent')) 'changed config invalidates generation'
     Save-FrpV24RuntimeBoundary -ProcessId 42
+    Assert-FrpTrue ($null -ne (Get-FrpV24RuntimeEvidence)) 'a process that has just started is known, not unknown'
     Add-Content -LiteralPath $log -Value 'login to server success, get run id [final]'
     Add-Content -LiteralPath $log -Value '[agent-ssh] start proxy success'
+    # frpc moves the file away at the end of a day and goes on in a new one, or writes a very long one.
+    foreach ($cached in $true, $false) {
+        Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'connected before the rotation'
+        Move-Item -LiteralPath $log -Destination (Join-Path (Split-Path -Parent $log) ('frpc.2026-12-24-{0}.log' -f $cached))
+        Set-Content -LiteralPath $log -Value ('2026-12-25 00:00:01 [W] connect to local service error ' + $cached)
+        if (-not $cached) { $script:FrpRuntimeEvidence = $null }
+        Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'a rotated log leaves the connection verified'
+    }
+    [System.IO.File]::AppendAllText($log, (('x' * 99) + "`n") * 100000)
+    Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'the length of the log does not matter'
+    Add-Content -LiteralPath $log -Value '[other-agent-ssh] start proxy error: port already used'
+    Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'another proxy with a similar name is another proxy'
     function Read-FrpClientState { return [pscustomobject]@{host_id='agent'} }
     function ConvertTo-FrpV24RemoteMap { return $map }
     function Save-FrpV24ServiceMap { param($Map) $script:Saved = $Map }

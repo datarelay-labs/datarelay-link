@@ -2117,6 +2117,9 @@ def emit_conn_log(event: dict, path: Optional[Path] = None, cfg: Optional[dict] 
         observed_sni = event.get("observed_sni")
         if observed_sni is not None:
             record["observed_sni"] = str(observed_sni)[:253]
+        # Why the TLS start was refused: a fixed text, never a part of it.
+        if event.get("tls_problem"):
+            record["tls_problem"] = str(event["tls_problem"])[:80]
         # Drop None keys for compact logs.
         record = {k: v for k, v in record.items() if v is not None}
         line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"

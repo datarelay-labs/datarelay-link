@@ -17,6 +17,7 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 python3 - "$ROOT" <<'PY'
+import ipaddress
 import os
 import re
 import sys
@@ -68,11 +69,28 @@ LAB_ALLOW_IPV4 = {
 TEST_ONLY_LAB_IPV4 = {
     "221.139.249.113",  # established Real E2E server fixture (env-overridable)
     "221.139.249.114",
+    "221.139.249.108",  # native proxy lane of the harness
+    "221.139.249.112",  # the server that the harness refuses to touch
     # The retired .110 lab address remains forbidden by secret-scan and must
     # never appear as a literal anywhere in the tracked tree.
 }
 
+# Tests of address checks need addresses that count as public. These belong to nobody here:
+# public resolvers, example.com, and the placeholder that everyone uses.
+TEST_ONLY_EXAMPLES = tuple(ipaddress.ip_network(n) for n in (
+    "8.8.4.4/32", "8.8.8.0/24", "1.1.1.1/32", "9.9.9.9/32", "1.2.3.4/32",
+    "93.184.215.0/24", "93.184.216.0/23", "2606:2800:220:1::/64",
+))
+SPECIAL_NETS = tuple(ipaddress.ip_network(n) for n in ("100.64.0.0/10", "198.18.0.0/15", "192.0.0.0/24"))
+
+
+def is_test_example(rel: str, ip) -> bool:
+    return rel.startswith("tests/") and any(ip in net for net in TEST_ONLY_EXAMPLES)
+
+
 def is_doc_or_nonpublic(ip: str) -> bool:
+    if any(ipaddress.ip_address(ip) in net for net in SPECIAL_NETS):
+        return True
     parts = [int(x) for x in ip.split(".")]
     a, b = parts[0], parts[1]
     if ip.startswith("192.0.2.") or ip.startswith("198.51.100.") or ip.startswith("203.0.113."):
@@ -119,7 +137,13 @@ def expand(patterns):
     out = []
     for pat in patterns:
         if "*" in pat or "?" in pat or "[" in pat:
-            out.extend(sorted(root.glob(pat)))
+            # Path.glob does not know {a,b}. A pattern without any file would be a check that never runs.
+            head, brace, rest = pat.partition("{")
+            names, _, tail = rest.partition("}")
+            found = [p for name in (names.split(",") if brace else [""]) for p in root.glob(head + name + tail)]
+            if not found:
+                raise SystemExit("PUBLIC_METADATA_SCAN=FAIL no file matches %s" % pat)
+            out.extend(sorted(found))
         else:
             p = root / pat
             if p.is_file():
@@ -141,8 +165,8 @@ seen = set()
 for path in expand(HARD_GLOBS) + expand(SOFT_GLOBS):
     if not path.is_file():
         continue
-    if any(part in SKIP_DIR_NAMES for part in path.parts):
-        continue
+    if any(part in SKIP_DIR_NAMES for part in path.parts) or path == root / "scripts/check-public-metadata.sh":
+        continue        # this file lists what is allowed
     # Skip generated binary-ish or large checksums noise where needed
     if path.suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".gz", ".tgz", ".zip"}:
         continue
@@ -176,7 +200,10 @@ for path in targets:
     bucket = classify_path(path)
     for m in ipv4_re.finditer(text):
         ip = m.group(0)
-        if is_doc_or_nonpublic(ip):
+        try:
+            if is_doc_or_nonpublic(ip) or is_test_example(rel, ipaddress.ip_address(ip)):
+                continue
+        except ValueError:      # 01.2.3.4 is no address
             continue
         if ip in LAB_ALLOW_IPV4:
             live_ip_lab.append(f"{rel}:{ip}")
@@ -194,8 +221,11 @@ for path in targets:
         lit = m.group(0)
         if any(lit.lower().startswith(p) or lit.lower() == p.rstrip(":") for p in DOC_IPV6_PREFIXES):
             continue
-        # Ignore git SHAs mistaken via loose pattern by requiring >=2 colons.
-        if lit.count(":") < 2:
+        try:
+            address = ipaddress.ip_address(lit)
+        except ValueError:      # a time, an owner:group:mode, a fragment
+            continue
+        if not address.is_global or address.is_reserved or is_test_example(rel, address):
             continue
         ipv6_publicish.append(f"{rel}:{lit}")
     if bucket == "hard":

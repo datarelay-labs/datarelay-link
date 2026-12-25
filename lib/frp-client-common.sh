@@ -5560,7 +5560,9 @@ frp_client_activate_linux_runtime_units() {
   # AI worker health. Start it first and fail closed if it cannot run.
   frp_client_activate_lifecycle_unit || return 1
   frp_client_activate_ai_agent_unit || return 1
-  if [[ "$restart_client" == "1" ]]; then
+  if [[ "$restart_client" == "1" ]] && frp_client_is_paused; then
+    echo "This Agent stays paused. The new version starts with: sudo drlink system resume"
+  elif [[ "$restart_client" == "1" ]]; then
     frp_client_systemctl enable drlink-client || return 1
     frp_client_systemctl restart drlink-client || return 1
     _frp_client_relay_restarted=1
@@ -5808,6 +5810,17 @@ set_lifecycle_intent(sys.argv[2], root=sys.argv[1])
 PY
 }
 
+frp_client_is_paused() {
+  local root lib_dir
+  root="$(frp_client_mgmt_origin_root)"
+  lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  PYTHONPATH="${lib_dir}${PYTHONPATH:+:$PYTHONPATH}" python3 - "$root" <<'PY' 2>/dev/null
+import sys
+from drlink_agent_lifecycle import load_lifecycle_intent
+sys.exit(0 if load_lifecycle_intent(sys.argv[1]) == "paused" else 1)
+PY
+}
+
 frp_client_best_effort_lifecycle_disconnect() {
   local root lib_dir
   frp_client_hook_log lifecycle_disconnect
@@ -5909,6 +5922,10 @@ PY
 
 frp_client_restart_runtime_cmd() {
   # Restart local relay runtime only; do not change autostart enablement.
+  if frp_client_is_paused; then
+    echo "ERROR: this Agent is paused, so its Remote Services stay closed. Start it with: sudo drlink system resume" >&2
+    return 1
+  fi
   frp_client_hook_log restart-runtime
   if [[ "${FRP_CLIENT_HOOK_RESTART_FAIL:-}" == "1" ]]; then
     FRP_CLIENT_HOOK_RESTART_FAIL=0
@@ -6066,6 +6083,10 @@ frp_client_proxy_activate() {
     [[ -n "$name" ]] && names+=("$name")
   done < <(python3 "$py" names --dir "$dir" --state "$state")
   frp_regenerate_toml_from_state "$token" || return 1
+  if frp_client_is_paused; then
+    echo "This Agent is paused. The setting is stored and takes effect with: sudo drlink system resume" >&2
+    return 0
+  fi
   frp_client_restart_runtime_cmd >/dev/null || return 1
   # Bash 3.2 / <=4.3 + set -u: an empty "${names[@]}" is an unbound variable.
   frp_client_wait_proxies ${names[@]+"${names[@]}"} || return 1

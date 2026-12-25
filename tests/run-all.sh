@@ -559,6 +559,8 @@ python3 tests/test-remote-access-identity.py
 python3 tests/test-ai-permission-names.py
 python3 tests/test-slow-connections.py
 python3 tests/test-recovery-details.py
+python3 tests/test-agent-service-state.py
+python3 tests/test-repository-scans.py
 python3 tests/test-install-precautions.py
 python3 tests/test-allocator-ca-single-certificate.py
 python3 tests/test-mcp-certificate-age.py

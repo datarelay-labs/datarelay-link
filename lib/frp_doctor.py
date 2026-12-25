@@ -2121,6 +2121,16 @@ def check_web_publishing(report, paths, cfg):
             'names': 'published names from outside'}[topic], redact(text), todo, 'runtime')
 
 
+def check_agent_side_services(report, paths, facts, intent):
+    """The services beside the connection of a Linux Agent: AI commands and published hostnames."""
+    if paths.is_file('/etc/systemd/system/drlink-ai-agent.service'):
+        check_unit(report, facts, 'drlink-ai-agent', 'ai_agent_service', 'drlink-ai-agent.service')
+    # Without published hostnames the Agent keeps this one switched off.
+    web = (facts.get('units') or {}).get('drlink-web-client') or {}
+    if web.get('enabled') == 'enabled' and intent != 'paused':
+        check_unit(report, facts, 'drlink-web-client', 'web_client_service', 'drlink-web-client.service')
+
+
 def check_unit(report, facts, unit, check_id, label):
     systemd_usable = bool(facts.get('systemd_usable'))
     units = facts.get('units') or {}
@@ -2859,7 +2869,16 @@ def check_egress_control(report, paths, facts, cfg):
         try:
             effective_tcp = json.loads(paths.p(tcp_effective).read_text(encoding='utf-8'))
             healthy_tcp = bool(effective_tcp.get('healthy'))
-            if healthy_tcp:
+            failed_tcp = effective_tcp.get('failed') or []
+            if healthy_tcp and failed_tcp:
+                report.add(
+                    'EGRESS_TCP_EFFECTIVE', FAIL,
+                    'Fixed TCP relays without their port: %d' % len(failed_tcp),
+                    '; '.join('%s: %s' % (f.get('listen'), f.get('error')) for f in failed_tcp),
+                    'End the program that uses the port (ss -ltnp), or give the Service Object another listen port',
+                    'runtime',
+                )
+            elif healthy_tcp:
                 report.add(
                     'EGRESS_TCP_EFFECTIVE', PASS,
                     'Fixed TCP relay effective runtime is healthy',
@@ -4013,6 +4032,8 @@ def check_client(report, paths, facts, skip_network):
                 'agent_lifecycle_service',
                 'drlink-lifecycle.service',
             )
+    if not _facts_is_darwin(facts):
+        check_agent_side_services(report, paths, facts, intent)
 
     alloc_url = ''
     frp_host = ''

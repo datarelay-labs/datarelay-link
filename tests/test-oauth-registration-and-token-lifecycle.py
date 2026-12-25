@@ -60,6 +60,23 @@ class Base(unittest.TestCase):
     def works(self, issued):
         return self.plane.authenticate_oauth_token(issued["access_token"], RESOURCE) is not None
 
+    def test_a_decision_about_an_application_is_on_record(self):
+        client = self.register()["client_id"]
+        for decide, decision in ((self.plane.approve_oauth_pending, "approve"),
+                                 (lambda request, name: self.plane.deny_oauth_pending(request, principal_name=name), "deny")):
+            with self.subTest(decision=decision):
+                request, revision = self.pending(client), self.plane.current_revision()
+                decide(request["id"], "ops")
+                self.assertEqual(self.plane.current_revision(), revision + 1)
+                found = [dict(r) for r in self.plane.conn.execute("SELECT * FROM audit_events WHERE operation=?", ("oauth-" + decision,))]
+                self.assertEqual(len(found), 1)
+                self.assertEqual((found[0]["revision"], found[0]["action"]),
+                                 (revision + 1, "set ai-identity ops %s %s" % (decision, request["id"])))
+                self.assertIn(client, found[0]["after_summary"])
+                self.assertNotIn(request["completion_token"], json.dumps(found))
+                decide(request["id"], "ops")       # the same answer again
+                self.assertEqual(self.plane.current_revision(), revision + 1)
+
     def count(self, table):
         return self.plane.conn.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
 

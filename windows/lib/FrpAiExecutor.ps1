@@ -719,6 +719,12 @@ function Invoke-FrpNativeAiWorkerStep {
             [string]$job.claim_token -notmatch '^atk_[A-Za-z0-9_-]+$' -or
             [string]$job.attempt_id -notmatch '^att_[0-9a-f]+$') { throw 'Malformed signed AI job' }
         $current = Get-FrpAiExecutorProfile
+        if ($null -ne $script:FrpAiTurn) {
+            $shared = $script:FrpAiTurn
+            $script:FrpAiTurn = $null
+            $shared.Holder = -1
+            $null = $shared.Turn.Release()
+        }
         $result = Invoke-FrpNativeAiJob -Job $job -Profile $current
         # Never run the job again on completion failure. The Server owns its
         # attempt/claim token and terminal recovery state.
@@ -755,6 +761,94 @@ function Get-FrpBusyRetryMilliseconds {
 function Test-FrpClaimAgainSoon {
     param([string]$Result, [int]$Refused)
     return ($Result -eq 'SERVER_BUSY' -or ($Result -eq 'TRANSPORT_FAILED' -and $Refused -lt 4))
+}
+
+# AI commands run beside the worker, two at a time: one that takes long must not hold up the
+# supervision of the connection, the heartbeat, or a short request that comes after it. Only one
+# lane has the turn to ask the Server; it passes the turn on when it starts a command.
+$script:FrpAiLanes = 2
+$script:FrpAiTurn = $null
+
+function Invoke-FrpAiLane {
+    <#
+    .SYNOPSIS
+      Claims and runs AI commands until $Shared.Stop. The last result of any lane is in $Shared.Ai.
+    #>
+    param([Parameter(Mandatory = $true)][hashtable]$Shared, [int]$Number)
+    $retry = 5
+    $backoff = $retry
+    $refused = 0
+    while (-not $Shared.Stop) {
+        if ($null -eq $script:FrpAiTurn) {
+            if (-not $Shared.Turn.Wait(500)) { continue }
+            $script:FrpAiTurn = $Shared
+            $Shared.Holder = $Number
+        }
+        $last = (Invoke-FrpLifecycleWorkerCycle -AiDue).Ai
+        $Shared.Ai = $last
+        $soon = Test-FrpClaimAgainSoon -Result $last -Refused $refused
+        if ($soon) { $refused++ } elseif ($last -ne 'TRANSPORT_FAILED') { $refused = 0 }
+        if ($soon) {
+            $wait = Get-FrpBusyRetryMilliseconds -Refused $refused
+        } elseif ($last -eq 'CLAIM_OK') {
+            $backoff = $retry
+            $wait = 250
+        } elseif ($last -in @('LOCAL_PROFILE_UNAVAILABLE','NOT_ENROLLED')) {
+            $backoff = $retry
+            $wait = 30000
+        } else {
+            $wait = $backoff * 1000
+            $backoff = [Math]::Min(60, $backoff * 2)
+        }
+        $until = [DateTimeOffset]::UtcNow.AddMilliseconds($wait)
+        while (-not $Shared.Stop -and [DateTimeOffset]::UtcNow -lt $until) { Start-Sleep -Milliseconds 50 }
+    }
+}
+
+function New-FrpAiLanes {
+    param([Parameter(Mandatory = $true)][string[]]$Modules)
+    # The type is shared by the whole process, so it is made once, before any lane needs it.
+    if (Test-FrpIsWindowsHost) {
+        try { Initialize-FrpNativeAiCommand } catch { Write-Verbose $_.Exception.Message }
+    }
+    $turn = New-Object System.Threading.SemaphoreSlim(1, 1)
+    return @{ Modules = $Modules; Lanes = @{}
+        Shared = [hashtable]::Synchronized(@{ Stop = $false; Ai = 'NOT_TESTED'; Turn = $turn; Holder = -1 }) }
+}
+
+function Update-FrpAiLanes {
+    <#
+    .SYNOPSIS
+      Starts the lanes that do not run and returns the last result.
+    #>
+    param([Parameter(Mandatory = $true)][hashtable]$Set)
+    for ($number = 0; $number -lt $script:FrpAiLanes; $number++) {
+        $lane = $Set.Lanes[$number]
+        if ($null -ne $lane) {
+            if (-not $lane.Handle.IsCompleted) { continue }
+            $Set.Shared.Ai = 'WORKER_FAILED'
+            if ($Set.Shared.Holder -eq $number) { $Set.Shared.Holder = -1; $null = $Set.Shared.Turn.Release() }
+            $lane.Shell.Dispose()
+        }
+        $shell = [PowerShell]::Create()
+        $null = $shell.AddScript({
+            param($Modules, $Shared, $Number)
+            $ErrorActionPreference = 'Stop'
+            foreach ($module in $Modules) { . $module }
+            Invoke-FrpAiLane -Shared $Shared -Number $Number
+        }).AddArgument($Set.Modules).AddArgument($Set.Shared).AddArgument($number)
+        $Set.Lanes[$number] = @{ Shell = $shell; Handle = $shell.BeginInvoke() }
+    }
+    return $Set.Shared.Ai
+}
+
+function Stop-FrpAiLanes {
+    param([Parameter(Mandatory = $true)][hashtable]$Set)
+    $Set.Shared.Stop = $true
+    foreach ($lane in @($Set.Lanes.Values)) {
+        if (-not $lane.Handle.AsyncWaitHandle.WaitOne(40000)) { $lane.Shell.Stop() }
+        $lane.Shell.Dispose()
+    }
 }
 
 function Invoke-FrpLifecycleWorkerCycle {
