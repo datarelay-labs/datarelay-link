@@ -270,7 +270,11 @@ def validate_config(config):
             proxy_port = int(proxy.get("port"))
         except (TypeError, ValueError):
             proxy_port = 0
-        if not proxy_host or any(c in proxy_host for c in "/:@?# \t\r\n") or not 1 <= proxy_port <= 65535:
+        try:
+            ipv6 = ipaddress.ip_address(proxy_host).version == 6
+        except ValueError:
+            ipv6 = False
+        if not proxy_host or not ipv6 and any(c in proxy_host for c in "/:@?# \t\r\n") or not 1 <= proxy_port <= 65535:
             raise TransportError("customer proxy endpoint is invalid")
         if ("username" in proxy) != ("password" in proxy):
             raise TransportError("customer proxy credentials are incomplete")

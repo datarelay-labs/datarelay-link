@@ -266,7 +266,12 @@ frp_u_stop_owned_frpc() {
         exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
         if [[ "$exe" == "$canonical" || "$exe" == "${canonical} (deleted)" ]]; then
           kill -9 "$pid" 2>/dev/null || true
-          if kill -0 "$pid" 2>/dev/null; then
+          # Its entry stays until the kernel and its parent are done with it. A zombie has no program.
+          for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            [[ -n "$(readlink "/proc/${pid}/exe" 2>/dev/null || true)" ]] || break
+            sleep 0.25
+          done
+          if [[ -n "$(readlink "/proc/${pid}/exe" 2>/dev/null || true)" ]]; then
             echo "ERROR: failed to stop project-owned frpc pid ${pid}" >&2
             echo "FAILURE_CLASS=OWNED_PROCESS_STOP_FAILED" >&2
             return 1

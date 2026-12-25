@@ -159,6 +159,36 @@ class SoftwareRollbackTest(unittest.TestCase):
         (self.fx.snap / "rollback-point.json").unlink()
         self.assert_refused_without_change("rollback point")
 
+    def test_an_update_that_was_undone_does_not_hide_the_rollback_point(self):
+        failed = self.fx.backups / "project-update-20261222T000000Z"
+        failed.mkdir()
+        frp_install_txn.snapshot(self.fx.root, failed)
+        self.assertEqual(self.plan()["return_ref"], OLD_HEAD)
+        pending = self.fx.root / rb.PENDING_REL
+        write(pending, "{}")
+        self.assert_refused_without_change("unfinished update")
+        pending.unlink()
+        # The release of that newer snapshot is not the installed one: it was installed and not completed.
+        write(failed / "files/etc/drlink/version", version_text(OLD_HEAD, "2.4.0"))
+        self.assert_refused_without_change("not sealed")
+
+    def test_the_agent_packages_return_with_their_release(self):
+        dest = self.fx.root / rb.packages.INSTALLED_ARTIFACT_ROOT.lstrip("/")
+        write(dest / "manifest.json", "new")
+        result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
+        self.assertIn("Agent packages", result["packages_warning"])
+        self.fx.cleanup()
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.record()
+        dest = self.fx.root / rb.packages.INSTALLED_ARTIFACT_ROOT.lstrip("/")
+        write(dest / "manifest.json", "new")
+        write(rb.packages.previous_dir(dest, self.fx.snap) / "manifest.json", "old")
+        result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
+        self.assertNotIn("packages_warning", result)
+        self.assertEqual((dest / "manifest.json").read_text(), "old")
+        self.assertEqual([p.name for p in dest.parent.iterdir()], [dest.name])
+
     def test_refuses_tampered_snapshot_file(self):
         (self.fx.snap / "files" / SW_REL).write_text("tampered\n")
         self.assert_refused_without_change("integrity")
@@ -319,13 +349,20 @@ class SoftwareRollbackTest(unittest.TestCase):
         self.assertTrue(result["next_action"])
 
     # -- operator command ----------------------------------------------------
-    def run_cli(self, argv, stdin_text=""):
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(sys, "stdin", io.StringIO(stdin_text)), \
+    def run_cli(self, argv, stdin_text="", terminal=True):
+        out, err, answer = io.StringIO(), io.StringIO(), io.StringIO(stdin_text)
+        answer.isatty = lambda: terminal
+        with mock.patch.object(sys, "stdin", answer), \
                 mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
             code = rb.main(["--root", str(self.fx.root), "--backups", str(self.fx.backups),
                             ] + argv)
         return code, out.getvalue(), err.getvalue()
+
+    def test_cli_takes_no_answer_from_a_pipe(self):
+        code, out, err = self.run_cli([], stdin_text="y\n", terminal=False)
+        self.assertEqual(code, rb.EXIT_REFUSED)
+        self.assertIn("terminal only", err)
+        self.assertNotIn("SOFTWARE_ROLLBACK=PASS", out)
 
     def test_cli_check_prints_plan_and_changes_nothing(self):
         before = digest(self.fx.root)

@@ -116,15 +116,16 @@ def registry_lock_path(root, registry_rel="var/lib/drlink/runtime/client-invento
 def state_dir_lock_paths(state_dir):
     """Lifecycle / control-state / registry lock files inside a state directory.
 
-    state_dir is the directory that holds registry.json (production:
-    /var/lib/drlink). For that directory the three paths are the same inodes
+    state_dir is the directory that holds the client inventory (production:
+    /var/lib/drlink/runtime). The three paths are the same inodes
     acquire_control_locks() derives from the deploy root, so writers that only
-    know their configured state paths still exclude backup and restore.
+    know their configured state paths still exclude updates, backup and restore.
     """
     state_dir = Path(state_dir).resolve()
+    base = state_dir.parent if state_dir.name == "runtime" else state_dir
     return (
-        state_dir / Path(LIFECYCLE_LOCK_REL).name,
-        state_dir / Path(CONTROL_STATE_LOCK_REL).name,
+        base / Path(LIFECYCLE_LOCK_REL).name,
+        base / Path(CONTROL_STATE_LOCK_REL).name,
         state_dir / "registry.lock",
     )
 

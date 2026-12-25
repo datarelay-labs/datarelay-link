@@ -256,14 +256,14 @@ frp_doctor_collect_facts() {
     else
       frpc_a=inactive
     fi
-    frpc_e=enabled
+    frpc_e="$(frp_macos_job_enabled "$FRP_MACOS_LAUNCHD_LABEL")"
     if type frp_macos_lifecycle_running >/dev/null 2>&1; then
       if frp_macos_lifecycle_running; then
         lifecycle_a=active
       else
         lifecycle_a=inactive
       fi
-      lifecycle_e=enabled
+      lifecycle_e="$(frp_macos_job_enabled "$FRP_MACOS_LIFECYCLE_LABEL")"
     fi
   fi
 

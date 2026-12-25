@@ -420,7 +420,8 @@ def load_build_provenance(source_root):
     }
 
 
-def _atomic_replace_dir(staging, dest):
+def _atomic_replace_dir(staging, dest, keep=None):
+    """Put ``staging`` in the place of ``dest``; ``keep`` is where the replaced directory stays."""
     dest = Path(dest)
     staging = Path(staging)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -437,7 +438,30 @@ def _atomic_replace_dir(staging, dest):
             backup.rename(dest)
         raise
     if backup is not None and backup.exists():
-        shutil.rmtree(backup, ignore_errors=True)
+        if keep is not None:
+            shutil.rmtree(keep, ignore_errors=True)
+            backup.rename(keep)
+        else:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+# The packages that a release handed out, for the release that a rollback returns to.
+KEPT_SETS = 2
+
+
+def previous_dir(dest, snapshot):
+    """Where the packages stay that the update with this snapshot replaced."""
+    dest = Path(dest)
+    return dest.with_name("%s.before-%s" % (dest.name, Path(snapshot).name))
+
+
+def restore_previous(dest, snapshot):
+    """Bring the packages back that this update replaced. False when it did not replace any."""
+    kept = previous_dir(dest, snapshot)
+    if not kept.is_dir():
+        return False
+    _atomic_replace_dir(kept, dest)
+    return True
 
 
 def parse_sha256sums(root):
@@ -647,7 +671,7 @@ def _populate_artifact_staging(
     return manifest
 
 
-def install_artifacts(source_root, dest_root, agent_linux=None, agent_windows=None):
+def install_artifacts(source_root, dest_root, agent_linux=None, agent_windows=None, snapshot=None):
     dest = Path(dest_root)
     dest.parent.mkdir(parents=True, exist_ok=True)
     staging = dest.parent / (".%s.staging.%s" % (dest.name, os.getpid()))
@@ -665,9 +689,13 @@ def install_artifacts(source_root, dest_root, agent_linux=None, agent_windows=No
                 "No changes were applied.\n",
                 "ARTIFACT_INSTALL_FAILED",
             )
-        _atomic_replace_dir(staging, dest)
+        _atomic_replace_dir(staging, dest, previous_dir(dest, snapshot) if snapshot else None)
         swapped = True
-        return verify_tree(dest)
+        manifest = verify_tree(dest)
+        kept = sorted(dest.parent.glob(dest.name + ".before-*"), key=lambda p: p.stat().st_ctime_ns)
+        for old in kept[:-KEPT_SETS]:
+            shutil.rmtree(old, ignore_errors=True)
+        return manifest
     finally:
         if not swapped and staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -705,6 +733,11 @@ def main(argv=None):
     p_install.add_argument("--dest", required=True)
     p_install.add_argument("--agent-linux", required=True)
     p_install.add_argument("--agent-windows", required=True)
+    p_install.add_argument("--snapshot", default=None)
+
+    p_restore = sub.add_parser("restore-previous")
+    p_restore.add_argument("--dest", required=True)
+    p_restore.add_argument("--snapshot", required=True)
 
     p_lookup = sub.add_parser("lookup")
     p_lookup.add_argument("--root", required=True)
@@ -750,9 +783,12 @@ def main(argv=None):
     try:
         if args.cmd == "install":
             manifest = install_artifacts(
-                args.source, args.dest, args.agent_linux, args.agent_windows
+                args.source, args.dest, args.agent_linux, args.agent_windows, args.snapshot
             )
             sys.stdout.write(json.dumps({"status": "ok", "count": len(manifest["artifacts"])}) + "\n")
+            return 0
+        if args.cmd == "restore-previous":
+            restore_previous(args.dest, args.snapshot)
             return 0
         if args.cmd == "lookup":
             item = lookup_installed(

@@ -382,7 +382,7 @@ frp_verify_release_signature() {
     echo "Release signature        : not checked (this version carries no release key)"
     return 0
   fi
-  curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 \
+  curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 3600 --speed-limit 1024 --speed-time 60 \
     --max-filesize 1024 -o "$work/SHA256SUMS.sig" "$url" || {
     echo "ERROR: the signature of this release is unavailable; nothing was changed." >&2
     return 1
@@ -1300,10 +1300,12 @@ frp_atomic_install() {
   local dir tmp
   frp_require_safe_write_path "$dest" || return 1
   dir="$(dirname "$dest")"
-  mkdir -p "$dir"
-  tmp="$(mktemp "${dir}/.frp-install.XXXXXX")"
-  cp "$src" "$tmp"
-  chmod "$mode" "$tmp"
+  mkdir -p "$dir" && tmp="$(mktemp "${dir}/.frp-install.XXXXXX")" || return 1
+  if ! cp "$src" "$tmp" || ! cmp -s "$src" "$tmp" || ! chmod "$mode" "$tmp"; then
+    echo "ERROR: ${dest} could not be written" >&2
+    rm -f "$tmp"
+    return 1
+  fi
   if [[ ${EUID} -eq 0 ]]; then
     chown root:root "$tmp" 2>/dev/null || true
   fi
@@ -1378,8 +1380,8 @@ frp_write_version_file() {
       fi
     fi
   fi
-  tmp="$(mktemp "${dir}/.version.XXXXXX")"
-  {
+  tmp="$(mktemp "${dir}/.version.XXXXXX")" || return 1
+  if ! {
     printf 'PROJECT_VERSION=%s\n' "${PROJECT_VERSION}"
     printf 'FRP_VERSION=%s\n' "${FRP_VERSION}"
     printf 'RELEASE_CHANNEL=%s\n' "${channel}"
@@ -1390,8 +1392,11 @@ frp_write_version_file() {
     if [[ -n "$bundle" ]]; then
       printf 'BUNDLE_SHA256=%s\n' "$bundle"
     fi
-  } >"$tmp"
-  chmod 0644 "$tmp"
+  } >"$tmp" || ! chmod 0644 "$tmp"; then
+    echo "ERROR: ${dest} could not be written" >&2
+    rm -f "$tmp"
+    return 1
+  fi
   if [[ ${EUID} -eq 0 ]]; then
     chown root:root "$tmp" 2>/dev/null || true
   fi
@@ -1774,10 +1779,10 @@ frp_write_compatible_systemd_unit() {
   local src="$1" dest="$2"
   local tmp
   if frp_systemd_supports_service_hardening && [[ -z "${_FRP_COMPAT_PYTHON_BIN:-}" ]]; then
-    install -m 0644 "$src" "$dest"
-    return 0
+    install -m 0644 "$src" "$dest" && cmp -s "$src" "$dest"
+    return
   fi
-  tmp="$(mktemp)"
+  tmp="$(mktemp)" || return 1
   if frp_systemd_supports_service_hardening; then
     cp "$src" "$tmp"
   else
@@ -1795,7 +1800,10 @@ text = re.sub(r'(?m)^(ExecStart(?:Pre)?=-?|Environment=DRLINK_PYTHON=)/usr/bin/p
 path.write_text(text)
 PY
   fi
-  install -m 0644 "$tmp" "$dest"
+  if ! install -m 0644 "$tmp" "$dest" || ! cmp -s "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
   rm -f "$tmp"
 }
 
@@ -2259,6 +2267,11 @@ frp_ensure_rpm_acme_package_repos() {
     *) return 0 ;;
   esac
   bin="$(frp_package_manager_bin "$pm")" || return 0
+  if [[ "${FRP_NO_EXTRA_REPOSITORIES:-}" == "1" ]]; then
+    echo "The EPEL repository is not added (FRP_NO_EXTRA_REPOSITORIES=1); python3-acme has to come from a repository of yours."
+    return 0
+  fi
+  rpm -q epel-release >/dev/null 2>&1 || echo "Adding the EPEL package repository for python3-acme (FRP_NO_EXTRA_REPOSITORIES=1 leaves it out)."
   if [[ "$id" == amzn || "$id" == amazon || "$id" == amazonlinux || "$id" == amazonlinux2 ]]; then
     if frp_command_exists amazon-linux-extras; then
       frp_install_package_manager_command amazon-linux-extras enable epel >/dev/null 2>&1 || true
@@ -2266,7 +2279,8 @@ frp_ensure_rpm_acme_package_repos() {
     fi
   fi
   if ! rpm -q epel-release >/dev/null 2>&1; then
-    frp_install_package_manager_command "$bin" install -y epel-release >/dev/null 2>&1 || true
+    frp_install_package_manager_command "$bin" install -y epel-release >/dev/null 2>&1 ||
+      echo "WARNING: the EPEL repository could not be added ($bin install epel-release)" >&2
   fi
 }
 
@@ -2609,10 +2623,12 @@ frp_atomic_write() {
   local dir tmp
   frp_require_safe_write_path "$dest" || return 1
   dir="$(dirname "$dest")"
-  mkdir -p "$dir"
-  tmp="$(mktemp "${dir}/.frp-write.XXXXXX")"
-  cat >"$tmp"
-  chmod "$mode" "$tmp"
+  mkdir -p "$dir" && tmp="$(mktemp "${dir}/.frp-write.XXXXXX")" || return 1
+  if ! cat >"$tmp" || ! chmod "$mode" "$tmp"; then
+    echo "ERROR: ${dest} could not be written" >&2
+    rm -f "$tmp"
+    return 1
+  fi
   if [[ ${EUID} -eq 0 ]]; then
     chown root:root "$tmp" 2>/dev/null || true
   fi
@@ -3099,7 +3115,9 @@ frp_audit_emit() {
     [[ -f "${here}/frp_audit.py" ]] && py="${here}/frp_audit.py"
   fi
   [[ -n "$py" && -f "$py" ]] || return 0
-  python3 "$py" emit --event "$event" 2>/dev/null || true
+  # A fixture tree keeps its own log. The program says on stderr why a record is missing.
+  FRP_DEPLOY_TEST_ROOT="${FRP_ROLE_TEST_ROOT:-${FRP_SERVER_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}}}}}" \
+    python3 "$py" emit --event "$event" || true
 }
 
 frp_role_fs() {
@@ -3258,10 +3276,21 @@ frp_acquire_host_role_directory_lock() {
     return 1
   fi
   if [[ -d "$lock_dir" ]]; then
-    local pid
+    local pid stale
     pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
-    echo "ERROR: shared host-role directory lock exists (owner PID ${pid:-unknown}); inspect and clear it only after confirming no lifecycle operation is active." >&2
-    return 1
+    if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || ps -p "$pid" >/dev/null 2>&1; then
+      echo "ERROR: another Server or Agent installation/update holds ${lock_dir} (process ${pid:-unknown})." >&2
+      echo "If no installation or update runs, remove that directory and try again." >&2
+      return 1
+    fi
+    # Its owner was killed. Only one of several waiting installers can move it away.
+    stale="${lock_dir}.stale.$$"
+    if ! mv "$lock_dir" "$stale" 2>/dev/null; then
+      echo "ERROR: another Server or Agent installation/update is already running." >&2
+      return 1
+    fi
+    rm -f "$stale/pid"
+    rmdir "$stale" 2>/dev/null || true
   fi
   if ! mkdir -m 700 "$lock_dir" 2>/dev/null; then
     echo "ERROR: another Server or Agent installation/update is already running." >&2

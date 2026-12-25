@@ -277,35 +277,22 @@ frp_pki_dir() {
 }
 
 frp_server_install_manifest_files() {
-  local lib_dir="$1" sbin_dir="$2" bin_dir="$3" rel mode src dest_rel dest_dir dest_path
+  local lib_dir="$1" sbin_dir="$2" bin_dir="$3" rel mode src dest_path rows
+  rows="$(frp_server_upgrade_destinations "$BASE_DIR")" && [[ -n "$rows" ]] || return 1
   while IFS=: read -r rel mode src; do
     case "$rel" in
-      usr/local/lib/drlink/*)
-        dest_rel="${rel#usr/local/lib/drlink/}"
-        dest_path="${lib_dir}/${dest_rel}"
-        dest_dir="$(dirname "$dest_path")"
-        mkdir -p "$dest_dir"
-        install -m "$mode" "$BASE_DIR/$src" "$dest_path"
-        ;;
-      usr/local/sbin/*)
-        dest_rel="${rel#usr/local/sbin/}"
-        dest_path="${sbin_dir}/${dest_rel}"
-        mkdir -p "$(dirname "$dest_path")"
-        install -m "$mode" "$BASE_DIR/$src" "$dest_path"
-        ;;
-      usr/local/bin/*)
-        dest_rel="${rel#usr/local/bin/}"
-        dest_path="${bin_dir}/${dest_rel}"
-        mkdir -p "$(dirname "$dest_path")"
-        install -m "$mode" "$BASE_DIR/$src" "$dest_path"
-        ;;
-      usr/bin/*)
-        dest_path="$(frp_server_fs "/$rel")"
-        mkdir -p "$(dirname "$dest_path")"
-        install -m "$mode" "$BASE_DIR/$src" "$dest_path"
-        ;;
+      usr/local/lib/drlink/*) dest_path="${lib_dir}/${rel#usr/local/lib/drlink/}" ;;
+      usr/local/sbin/*) dest_path="${sbin_dir}/${rel#usr/local/sbin/}" ;;
+      usr/local/bin/*) dest_path="${bin_dir}/${rel#usr/local/bin/}" ;;
+      usr/bin/*) dest_path="$(frp_server_fs "/$rel")" ;;
+      *) continue ;;
     esac
-  done < <(frp_server_upgrade_destinations "$BASE_DIR")
+    if ! mkdir -p "$(dirname "$dest_path")" || ! install -m "$mode" "$BASE_DIR/$src" "$dest_path" ||
+        ! cmp -s "$BASE_DIR/$src" "$dest_path"; then
+      echo "ERROR: ${dest_path} could not be installed" >&2
+      return 1
+    fi
+  done <<<"$rows"
 }
 
 frp_normalize_deployment_mode() {
@@ -864,6 +851,21 @@ frp_wait_unit_active() {
   done
 }
 
+frp_wait_unit_steady() {
+  # A program that ends right after its start is "active" for a moment and "active" again after systemd's restart.
+  local unit="$1" pid
+  frp_wait_unit_active "$unit" || return 1
+  pid="$(frp_server_systemctl show -p MainPID --value "$unit" 2>/dev/null || true)"
+  frp_server_sleep 3
+  if frp_server_systemctl is-active --quiet "$unit" &&
+      [[ "$(frp_server_systemctl show -p MainPID --value "$unit" 2>/dev/null || true)" == "$pid" ]]; then
+    return 0
+  fi
+  echo "ERROR: ${unit} started and ended again" >&2
+  frp_print_unit_diagnostics "$unit"
+  return 1
+}
+
 frp_wait_allocator_ready() {
   local port="${1:-${FRP_ALLOCATOR_LISTEN_PORT:-${FRP_ALLOCATOR_PORT:-6099}}}"
   local timeout interval start now url announced=0 ca
@@ -879,7 +881,7 @@ frp_wait_allocator_ready() {
       frp_print_unit_diagnostics drlink-allocator
       return 1
     fi
-    if frp_server_curl -fsS --cacert "$ca" "$url" >/dev/null 2>&1; then
+    if frp_server_curl -fsS --connect-timeout 2 --max-time 5 --cacert "$ca" "$url" >/dev/null 2>&1; then
       return 0
     fi
     now="$(date +%s)"
@@ -1120,7 +1122,7 @@ resolve_server_settings() {
   if [[ -n "${FRP_PUBLIC_HOSTNAME+x}" ]]; then
     public_hostname_explicit=1
   fi
-  FRP_PUBLIC_HOSTNAME="${FRP_PUBLIC_HOSTNAME:-${EXISTING_PUBLIC_HOSTNAME:-}}"
+  FRP_PUBLIC_HOSTNAME="${FRP_PUBLIC_HOSTNAME-${EXISTING_PUBLIC_HOSTNAME:-}}"
   FRP_BOOTSTRAP_HOSTNAME="${FRP_BOOTSTRAP_HOSTNAME:-${EXISTING_BOOTSTRAP_HOSTNAME:-}}"
   FRP_INTERNAL_IP="${FRP_INTERNAL_IP:-}"
   FRP_PORT_START="${FRP_PORT_START:-${EXISTING_PORT_START:-}}"
@@ -1233,6 +1235,14 @@ resolve_server_settings() {
   # When a Public DNS hostname is configured, establish which public identity
   # Enrollment HTTPS / bootstrap URLs use. Control identity stays on the IP.
   # Choice is made once at install and persisted as public_url_host.
+  # A new address or name takes the place of the stored one it replaces.
+  if [[ -n "${EXISTING_PUBLIC_URL_HOST:-}" ]]; then
+    if [[ "$EXISTING_PUBLIC_URL_HOST" == "${EXISTING_PUBLIC_IP:-}" ]]; then
+      EXISTING_PUBLIC_URL_HOST="$FRP_PUBLIC_HOST"
+    elif [[ "$EXISTING_PUBLIC_URL_HOST" == "${EXISTING_PUBLIC_HOSTNAME:-}" ]]; then
+      EXISTING_PUBLIC_URL_HOST="${FRP_PUBLIC_HOSTNAME:-$FRP_PUBLIC_HOST}"
+    fi
+  fi
   FRP_ENROLLMENT_PUBLIC_HOST="${FRP_ENROLLMENT_PUBLIC_HOST:-${EXISTING_PUBLIC_URL_HOST:-}}"
   if [[ -z "${FRP_ENROLLMENT_PUBLIC_HOST}" ]]; then
     if [[ -n "${FRP_PUBLIC_HOSTNAME}" ]]; then
@@ -1411,6 +1421,14 @@ resolve_server_settings() {
     fi
   elif [[ -n "${EXISTING_ALLOCATOR_URL:-}" ]]; then
     FRP_ALLOCATOR_PUBLIC_URL="$EXISTING_ALLOCATOR_URL"
+    if [[ "$EXISTING_ALLOCATOR_URL" != "$derived_url" ]] &&
+        { [[ -n "${EXISTING_PUBLIC_IP:-}" && "$FRP_PUBLIC_IP" != "$EXISTING_PUBLIC_IP" ]] ||
+          [[ "$FRP_PUBLIC_HOSTNAME" != "${EXISTING_PUBLIC_HOSTNAME:-}" ]] ||
+          [[ "$user_alloc_public" == "1" && "$FRP_ALLOCATOR_PUBLIC_PORT" != "${EXISTING_ALLOCATOR_PUBLIC_PORT:-}" ]]; }; then
+      FRP_ALLOCATOR_PUBLIC_URL="$derived_url"
+      echo "Enrollment URL changes from ${EXISTING_ALLOCATOR_URL} to ${derived_url}."
+      echo "Agents that were installed with the old address keep it: it must still reach this Server, or enroll them again."
+    fi
   else
     # Public IP/hostname + allocator port + /enroll already determine the URL.
     # Do not re-ask for information the installer already knows.
@@ -1504,7 +1522,7 @@ PY
     echo "ERROR: missing frp_infrastructure_ports.py for Fixed TCP pool validation" >&2
     exit 1
   }
-  python3 - "$_infra_ports" "$FRP_PORT_START" "$FRP_PORT_END" "$(frp_server_config_path)" <<'PY' || exit 1
+  FRP_TCP_RELAY_PORTS="$(python3 - "$_infra_ports" "$FRP_PORT_START" "$FRP_PORT_END" "$(frp_server_config_path)" "$FRP_EGRESS_LISTEN_PORT" <<'PY'
 import importlib.util, json, sys
 from pathlib import Path
 
@@ -1516,7 +1534,7 @@ if cfg_path.is_file():
     try:
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
-            for key in ("tcp_relay_port_start", "tcp_relay_port_end"):
+            for key in ("tcp_relay_port_start", "tcp_relay_port_end", "access_plugin_addr"):
                 if key in raw:
                     cfg[key] = raw[key]
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
@@ -1529,10 +1547,20 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 try:
     mod.assert_service_range_not_overlapping_tcp_relay_pool(cfg)
+    first, last = mod.tcp_relay_port_range(cfg)
+    egress = int(sys.argv[5])
+    if first <= egress <= last:
+        raise RuntimeError("Internet Access listen port %d is in the Fixed TCP range %d-%d" % (egress, first, last))
+    if egress in (mod.cfg_access_plugin_port(cfg), mod.MCP_BRIDGE_PORT):
+        raise RuntimeError("Internet Access listen port %d is used by another service of this product" % egress)
 except Exception as exc:
     sys.stderr.write("ERROR: %s\n" % exc)
     raise SystemExit(1)
+print(first, last)
 PY
+)" || exit 1
+  FRP_TCP_RELAY_PORT_START="${FRP_TCP_RELAY_PORTS% *}"
+  FRP_TCP_RELAY_PORT_END="${FRP_TCP_RELAY_PORTS#* }"
   if frp_mode_is_single443; then
     if (( 10#$FRP_CONTROL_LISTEN_PORT == 10#$FRP_CONTROL_PUBLIC_PORT )); then
       echo "ERROR: Relay Engine control backend port cannot be the public frontend port ${FRP_CONTROL_PUBLIC_PORT}" >&2
@@ -1730,7 +1758,7 @@ transport.tls.force = false
 
 allowPorts = [
   { start = ${FRP_PORT_START}, end = ${FRP_PORT_END} },
-  { start = ${FRP_TCP_RELAY_PORT_START:-6200}, end = ${FRP_TCP_RELAY_PORT_END:-6299} }
+  { start = ${FRP_TCP_RELAY_PORT_START}, end = ${FRP_TCP_RELAY_PORT_END} }
 ]
 
 [[httpPlugins]]
@@ -1751,7 +1779,7 @@ transport.tls.force = true
 
 allowPorts = [
   { start = ${FRP_PORT_START}, end = ${FRP_PORT_END} },
-  { start = ${FRP_TCP_RELAY_PORT_START:-6200}, end = ${FRP_TCP_RELAY_PORT_END:-6299} }
+  { start = ${FRP_TCP_RELAY_PORT_START}, end = ${FRP_TCP_RELAY_PORT_END} }
 ]
 
 [[httpPlugins]]
@@ -2062,6 +2090,7 @@ frp_server_fail_after_mutation() {
     frp_server_end_tmp
     return 1
   fi
+  frp_restore_previous_artifacts "${FRP_INSTALL_SNAPSHOT:-}"
   frp_emit_failure_class "$class"
   frp_txn_clear server
   frp_server_end_tmp
@@ -2190,6 +2219,10 @@ Public inbound:
   TCP/${FRP_CONTROL_PUBLIC_PORT}  HTTPS allocator + Relay Engine control over WSS
   TCP/${FRP_PORT_START}-${FRP_PORT_END}  published services (1:1)
 
+From the internal hosts that use Internet Access, only when it is used:
+  TCP/${FRP_EGRESS_LISTEN_PORT}  Internet Access proxy
+  TCP/${FRP_TCP_RELAY_PORT_START}-${FRP_TCP_RELAY_PORT_END}  Fixed TCP Service Objects
+
 Do not expose the allocator backend (TCP/${FRP_ALLOCATOR_LISTEN_PORT}) or
 the Relay Engine control backend (TCP/${FRP_CONTROL_LISTEN_PORT}) on the public interface.
 
@@ -2247,6 +2280,11 @@ Remote Services
 
   Forward to:
     same TCP port numbers on this Data Relay Link server (1:1)
+
+
+Internet Access (only when it is used, from the internal hosts that use it)
+    TCP ${FRP_EGRESS_LISTEN_PORT}  proxy
+    TCP ${FRP_TCP_RELAY_PORT_START}-${FRP_TCP_RELAY_PORT_END}  Fixed TCP Service Objects
 
 EOF2
   if [[ -z "${FRP_INTERNAL_IP:-}" ]]; then
@@ -2509,6 +2547,18 @@ frp_server_note_runtime_generation() {
   frp_file_sha256 "$src" >"$stamp"
 }
 
+frp_server_mcp_runtime_digest() {
+  # What a running drlink-mcp-bridge has loaded: its unit and the files it is made of.
+  local lib_dir="$1" helper
+  {
+    frp_file_sha256 "$(frp_server_fs /etc/systemd/system/drlink-mcp-bridge.service)"
+    for helper in "${FRP_MCP_BRIDGE_RUNTIME_HELPERS[@]}"; do
+      printf '\n%s ' "$helper"
+      frp_file_sha256 "${lib_dir}/${helper}"
+    done
+  } | sha256sum
+}
+
 frp_server_restart_unit() {
   local unit="$1"
   if frp_server_skip_systemd; then
@@ -2545,7 +2595,7 @@ frp_server_health_frps() {
   if frp_server_skip_systemd; then
     return 0
   fi
-  frp_wait_unit_active drlink-server
+  frp_wait_unit_steady drlink-server
 }
 
 frp_server_health_allocator() {
@@ -2612,8 +2662,7 @@ frp_server_health_egress() {
   if frp_server_skip_systemd; then
     return 0
   fi
-  frp_wait_unit_active drlink-egress || return 1
-  return 0
+  frp_wait_unit_steady drlink-egress
 }
 
 frp_server_health_tcp_egress() {
@@ -2625,8 +2674,7 @@ frp_server_health_tcp_egress() {
   if frp_server_skip_systemd; then
     return 0
   fi
-  frp_wait_unit_active drlink-tcp-egress || return 1
-  return 0
+  frp_wait_unit_steady drlink-tcp-egress
 }
 
 frp_server_install_frp_binary() {
@@ -2805,6 +2853,8 @@ frp_server_main() {
   local policy_module_rel hash_policy_modules_before=()
   local access_helper_rel egress_helper_rel
   local hash_access_helpers_before=() hash_egress_helpers_before=()
+  local mcp_runtime_before need_mcp_restart=0
+  mcp_runtime_before="$(frp_server_mcp_runtime_digest "$lib_dir")"
   hash_frps_before="$(frp_file_sha256 "$(frp_server_fs /usr/local/bin/frps)")"
   hash_toml_before="$(frp_file_sha256 "$frps_toml")"
   hash_unit_frps_before="$(frp_file_sha256 "$unit_frps")"
@@ -2868,15 +2918,11 @@ frp_server_main() {
   frp_txn_write install commit "${previous_project}" "${PROJECT_VERSION}" || return 1
 
   if ! frp_server_install_qualified_artifacts; then
-    frp_server_rollback_snapshot
-    frp_txn_clear server
-    frp_server_end_tmp
+    frp_server_fail_after_mutation STAGING_FAILED "the Agent packages could not be installed."
     return 1
   fi
   if ! frp_server_install_frp_binary; then
-    frp_server_rollback_snapshot
-    frp_txn_clear server
-    frp_server_end_tmp
+    frp_server_fail_after_mutation STAGING_FAILED "the Relay Engine could not be installed."
     return 1
   fi
 
@@ -3080,33 +3126,19 @@ PY
   # Obsolete access-control / service-profiles / egress-control JSON stores are
   # not created. Canonical authority is drlink.db only.
 
-  frp_server_install_manifest_files "$lib_dir" "$sbin_dir" "$bin_dir"
-  frp_write_compatible_systemd_unit "$BASE_DIR/server/drlink-server.service" "$unit_frps"
-  frp_write_compatible_systemd_unit \
-    "$BASE_DIR/server/drlink-allocator.service" \
-    "$unit_alloc"
-  local web_unit
-  for web_unit in "${FRP_WEB_UNITS[@]}" drlink-web-lane@.service; do
-    frp_write_compatible_systemd_unit "$BASE_DIR/server/$web_unit" "$(frp_server_fs "/etc/systemd/system/$web_unit")"
+  local unit_file
+  if ! frp_server_install_manifest_files "$lib_dir" "$sbin_dir" "$bin_dir"; then
+    frp_server_fail_after_mutation STAGING_FAILED "product files could not be installed; the previous ones were restored."
+    return 1
+  fi
+  for unit_file in drlink-server.service drlink-allocator.service "${FRP_WEB_UNITS[@]}" drlink-web-lane@.service \
+      drlink-access.service drlink-egress.service drlink-tcp-egress.service drlink-mcp-bridge.service \
+      drlink-mcp-tls-renew.service drlink-mcp-tls-renew.timer; do
+    if ! frp_write_compatible_systemd_unit "$BASE_DIR/server/$unit_file" "$(frp_server_fs "/etc/systemd/system/$unit_file")"; then
+      frp_server_fail_after_mutation STAGING_FAILED "$unit_file could not be installed; the previous files were restored."
+      return 1
+    fi
   done
-  frp_write_compatible_systemd_unit \
-    "$BASE_DIR/server/drlink-access.service" \
-    "$unit_access"
-  frp_write_compatible_systemd_unit \
-    "$BASE_DIR/server/drlink-egress.service" \
-    "$unit_egress"
-  frp_write_compatible_systemd_unit \
-    "$BASE_DIR/server/drlink-tcp-egress.service" \
-    "$unit_tcp_egress"
-  frp_write_compatible_systemd_unit \
-    "$BASE_DIR/server/drlink-mcp-bridge.service" \
-    "$unit_mcp_bridge"
-  frp_write_compatible_systemd_unit \
-    "$BASE_DIR/server/drlink-mcp-tls-renew.service" \
-    "$(frp_server_fs /etc/systemd/system/drlink-mcp-tls-renew.service)"
-  frp_write_compatible_systemd_unit \
-    "$BASE_DIR/server/drlink-mcp-tls-renew.timer" \
-    "$(frp_server_fs /etc/systemd/system/drlink-mcp-tls-renew.timer)"
   if frp_mode_is_single443; then
     local frontend_candidate
     frontend_candidate="$(mktemp)"
@@ -3299,7 +3331,12 @@ PY
       return 1
     fi
   fi
-  if ! frp_server_restart_unit drlink-mcp-bridge; then
+  if [[ "$existing_install" != "1" || "${FRP_MODE_SWITCH:-0}" == "1" ||
+        "$(frp_server_mcp_runtime_digest "$lib_dir")" != "$mcp_runtime_before" ]] ||
+      { ! frp_server_skip_systemd && ! frp_server_systemctl is-active --quiet drlink-mcp-bridge; }; then
+    need_mcp_restart=1
+  fi
+  if [[ "$need_mcp_restart" == "1" ]] && ! frp_server_restart_unit drlink-mcp-bridge; then
     frp_server_fail_after_mutation SERVICE_START_FAILED "drlink-mcp-bridge failed to start; installation is not complete."
     return 1
   fi
@@ -3402,7 +3439,7 @@ EOF2
   elif [[ "${PKI_ACTION:-}" == "generated" ]]; then
     echo "Generated a new allocator private CA and server certificate."
   fi
-  if [[ "$existing_install" == "1" && "$need_frps_restart" != "1" && "$need_alloc_restart" != "1" && "$need_frontend_restart" != "1" ]]; then
+  if [[ "$existing_install" == "1" && "${need_frps_restart}${need_alloc_restart}${need_access_restart}${need_egress_restart}${need_tcp_egress_restart}${need_frontend_restart}${need_mcp_restart}" == "0000000" ]]; then
     echo "Runtime services were not restarted (project files only)."
   fi
   frp_print_nat_summary
@@ -3433,7 +3470,7 @@ frp_server_usage() {
   cat <<'EOF'
 Usage:
   sudo ./install-server.sh
-  sudo ./install-server.sh --upgrade [--check|--dry-run] [--source DIR]
+  sudo ./install-server.sh --upgrade [--check|--dry-run] [--source DIR]   (--check changes nothing)
   ./install-server.sh --help
 
 Options:
@@ -3465,7 +3502,11 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       esac
     done
     frp_server_apply_project_upgrade "$FRP_SERVER_UPGRADE_SOURCE" "$FRP_SERVER_UPGRADE_CHECK" || exit $?
+  elif [[ $# -gt 0 ]]; then
+    echo "ERROR: unknown option: $1" >&2
+    frp_server_usage >&2
+    exit 2
   else
-    frp_server_main "$@" || exit $?
+    frp_server_main || exit $?
   fi
 fi

@@ -506,7 +506,8 @@ def _execution_history_readable(root: Path) -> bool:
     try:
         with contextlib.closing(_open_sqlite_readonly(db)) as conn:
             conn.execute("SELECT 1 FROM ai_jobs LIMIT 1").fetchone()
-        return True
+            # One readable row says nothing about the other pages that the checks after this one read.
+            return conn.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
     except sqlite3.OperationalError as exc:
         if "locked" in str(exc) or "busy" in str(exc):
             raise RestoreError("The current control database is busy; try again") from exc

@@ -24,10 +24,12 @@ import sys
 import time
 from pathlib import Path
 
+import drlink_qualified_artifacts as packages
 import frp_install_txn as txn
 
 MACHINE_ID_PATH = Path("/etc/machine-id")
 POINT_NAME = "rollback-point.json"
+PENDING_REL = "var/lib/drlink/server-update-pending.json"
 POINT_SCHEMA = 1
 SNAPSHOT_PREFIX = "project-update-"
 VERSION_REL = "etc/drlink/version"
@@ -128,11 +130,23 @@ def record_point(root, snapshot) -> dict:
     return point
 
 
-def _newest_snapshot(backups: Path) -> Path:
+def _rollback_snapshot(root: Path, backups: Path) -> Path:
+    """The snapshot of the update that installed the current release.
+
+    A later update that failed and was undone leaves a newer snapshot without a rollback point.
+    """
     candidates = sorted(p for p in backups.glob(SNAPSHOT_PREFIX + "*") if p.is_dir()) \
         if backups.is_dir() else []
     if not candidates:
         raise RollbackRefused("no rollback point: no upgrade snapshot exists in %s" % backups)
+    if (root / PENDING_REL).exists():
+        raise RollbackRefused("an unfinished update has to be recovered first (%s)" % PENDING_REL)
+    current = _release(root / VERSION_REL)
+    for snapshot in reversed(candidates):
+        if (snapshot / POINT_NAME).exists():
+            return snapshot
+        if _release(snapshot / "files" / VERSION_REL) != current:
+            return snapshot  # an update that changed the release and was not completed
     return candidates[-1]
 
 
@@ -175,7 +189,7 @@ def _verify_integrity(snapshot: Path, point: dict) -> dict:
 def rollback_plan(root, backups) -> dict:
     """Read-only pre-check. Raises RollbackRefused when anything is unconfirmed."""
     root, backups = Path(root), Path(backups)
-    snapshot = _newest_snapshot(backups)
+    snapshot = _rollback_snapshot(root, backups)
     point = _load_point(snapshot)
     machine = _machine_id()
     if not machine or point.get("machine_id") != machine:
@@ -334,9 +348,21 @@ def _apply_locked(root: Path, backups: Path, plan: dict, skip_services) -> dict:
                                     "or contact the operator; do not retry the rollback." % safety)}
         shutil.rmtree(safety, ignore_errors=True)
         return {"status": "RECOVERED", "plan": plan, "failure": failure}
+    try:
+        packages_back = packages.restore_previous(
+            root / packages.INSTALLED_ARTIFACT_ROOT.lstrip("/"), snapshot)
+    except OSError as exc:
+        packages_back = False
+        failure = " (%s)" % exc
+    else:
+        failure = ""
     point = dict(plan["point"], state="consumed",
                  consumed_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     result = {"status": "ROLLED_BACK", "plan": plan}
+    if not packages_back:
+        result["packages_warning"] = (
+            "the Agent packages on this Server are still those of the release that was left%s; "
+            "install the returned release again before you enroll or update Agents" % failure)
     try:
         _atomic_json(snapshot / POINT_NAME, point)
     except OSError as exc:
@@ -407,6 +433,10 @@ def main(argv=None) -> int:
         print("STATE_MUTATION=NO")
         return EXIT_OK
     if not args.yes:
+        if not sys.stdin or not sys.stdin.isatty():
+            print("ERROR: a software rollback asks in a terminal only. Nothing was changed.", file=sys.stderr)
+            print("STATE_MUTATION=NO")
+            return EXIT_REFUSED
         sys.stdout.write("Return to %s and restart the affected services? [y/N]: " % plan["return_ref"])
         sys.stdout.flush()
         answer = sys.stdin.readline().strip().lower()
@@ -419,8 +449,9 @@ def main(argv=None) -> int:
     if status == "ROLLED_BACK":
         print("SOFTWARE_ROLLBACK=PASS")
         print("RETURNED_TO=%s" % plan["return_ref"])
-        if result.get("warning"):
-            print("WARNING=%s" % result["warning"])
+        for key in ("warning", "packages_warning"):
+            if result.get(key):
+                print("WARNING=%s" % result[key])
         return EXIT_OK
     if status == "REFUSED":
         print("SOFTWARE_ROLLBACK=REFUSED")

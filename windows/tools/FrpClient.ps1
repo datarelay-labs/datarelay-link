@@ -842,6 +842,7 @@ function Invoke-FrpClientUpdate {
             # Secure executable paths before reading/copying existing files or
             # persisting provenance. Do not undo this hardening on rollback.
             Protect-FrpExecutionTree
+            if (Repair-FrpAllocatorCaFile) { Write-Host 'Allocator CA: kept only the certificate of this Server.' }
             $snapshot = New-FrpProjectUpdateSnapshot -SrcRoot $src
             if ($env:FRP_WINDOWS_BOOTSTRAP_PATH) {
                 # Prior-stable bridge: verify the complete outer bootstrap
@@ -1187,6 +1188,10 @@ function Get-FrpClientDoctorReport {
             [void]$lines.Add(("MISS {0}" -f $p))
             $issues++
         }
+    }
+    if ((Get-FrpCaCertificateCount) -gt 1) {
+        [void]$lines.Add('WARN The CA file holds more than one certificate, and the Agent trusts them all. Run drlink system update product, which keeps only the one of this Server.')
+        $issues++
     }
     if (Test-Path -LiteralPath (Get-FrpFrpcPath)) {
         [void]$lines.Add(("OK  {0}" -f (Get-FrpFrpcPath)))

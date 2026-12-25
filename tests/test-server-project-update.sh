@@ -327,8 +327,8 @@ PRE_CA_BEFORE="$(sha "$PRE_EGRESS/etc/drlink/pki/ca.crt")"
 run_local "$PRE_EGRESS" >"$WORKDIR/pre-egress.out"
 grep -q 'Server project update completed successfully' "$WORKDIR/pre-egress.out" ||
   fail "pre-egress success report"
-[[ -f "$PRE_EGRESS/var/lib/drlink/egress-control.json" ]] ||
-  fail "pre-egress did not create egress-control.json"
+[[ ! -e "$PRE_EGRESS/var/lib/drlink/egress-control.json" ]] ||
+  fail "the update created the abolished egress-control.json"
 python3 - "$PRE_EGRESS/etc/drlink/config.json" <<'PY'
 import json, sys
 from pathlib import Path

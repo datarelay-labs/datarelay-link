@@ -331,7 +331,16 @@ frp_install_qualified_artifacts_from() {
   frp_infer_expected_source_from_release_manifest "$source"
   python3 "$py" install \
     --source "$source" --dest "$dest" \
-    --agent-linux "$agent_linux" --agent-windows "$agent_windows"
+    --agent-linux "$agent_linux" --agent-windows "$agent_windows" \
+    ${FRP_INSTALL_SNAPSHOT:+--snapshot "$FRP_INSTALL_SNAPSHOT"}
+}
+
+frp_restore_previous_artifacts() {
+  # The Agent packages that this update or installation replaced, if it came that far.
+  local snapshot="$1" py="${BASE_DIR:-}/lib/drlink_qualified_artifacts.py"
+  [[ -n "$snapshot" && -f "$py" ]] || return 0
+  python3 "$py" restore-previous --dest "$(frp_server_fs /usr/local/share/drlink/artifacts)" --snapshot "$snapshot" ||
+    echo "WARNING: the previous Agent packages could not be restored; install this release again before enrolling Agents." >&2
 }
 
 frp_server_upgrade_is_single443() {
@@ -510,16 +519,27 @@ frp_server_upgrade_acquire_db_guard() {
   # Lifecycle flock does not cover authenticated Agent SQLite writers. Hold
   # the existing DB writer lock only while installing files/checking state;
   # WAL readers keep working, and migrations run after this guard releases.
+  # The allocator writes enrollment files under its registry lock, which it takes before the DB lock.
   local db ready read_fd write_fd
   db="$(frp_server_fs /var/lib/drlink/drlink.db)"
   [[ -f "$db" ]] || return 0
   coproc FRP_UPGRADE_DB_GUARD {
     python3 -c '
-import select, sqlite3, sys
+import fcntl, select, sqlite3, sys, time
 from pathlib import Path
 from urllib.parse import quote
 conn = None
 try:
+    lock = open(sys.argv[2], "a") if Path(sys.argv[2]).parent.is_dir() else None
+    deadline = time.monotonic() + 8
+    while lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                raise RuntimeError("an enrollment is still running")
+            time.sleep(0.05)
     conn = sqlite3.connect("file:" + quote(str(Path(sys.argv[1]).resolve())) + "?mode=rw",
                            uri=True, timeout=8, isolation_level=None)
     conn.execute("BEGIN IMMEDIATE")
@@ -535,7 +555,7 @@ finally:
         if conn.in_transaction:
             conn.rollback()
         conn.close()
-' "$db"
+' "$db" "$(frp_server_fs /var/lib/drlink/runtime)/registry.lock"
   }
   _FRP_UPGRADE_DB_GUARD_PID="$FRP_UPGRADE_DB_GUARD_PID"
   read_fd="${FRP_UPGRADE_DB_GUARD[0]}"
@@ -543,7 +563,7 @@ finally:
   # Keep a stable descriptor even after Bash removes the coprocess array.
   exec {_FRP_UPGRADE_DB_GUARD_WRITE_FD}>&"$write_fd"
   exec {write_fd}>&-
-  if ! read -r -t 10 ready <&"$read_fd" || [[ "$ready" != "READY" ]]; then
+  if ! read -r -t 20 ready <&"$read_fd" || [[ "$ready" != "READY" ]]; then
     exec {read_fd}<&-
     frp_server_upgrade_release_db_guard || true
     echo "ERROR: could not serialize protected server state before file install" >&2
@@ -586,17 +606,14 @@ frp_server_upgrade_preserved_digest() {
     "$(frp_server_fs /var/lib/drlink/bootstrap)"
     "$(frp_server_fs /var/lib/drlink/nginx-ownership)"
   )
-  local manifest_mod=""
+  local manifest_mod="" protected=""
   if [[ -n "${BASE_DIR:-}" && -f "$BASE_DIR/lib/frp_project_files.py" ]]; then
     manifest_mod="$BASE_DIR/lib/frp_project_files.py"
   elif [[ -f "$(frp_server_fs /usr/local/lib/drlink/frp_project_files.py)" ]]; then
     manifest_mod="$(frp_server_fs /usr/local/lib/drlink/frp_project_files.py)"
   fi
   if [[ -n "$manifest_mod" ]]; then
-    while IFS= read -r rel; do
-      [[ -n "$rel" ]] || continue
-      paths+=("$(frp_server_fs "/$rel")")
-    done < <(python3 - "$manifest_mod" <<'PY'
+    protected="$(python3 - "$manifest_mod" <<'PY'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("frp_project_files", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
@@ -604,7 +621,10 @@ spec.loader.exec_module(mod)
 for rel in mod.protected_exact():
     print(rel)
 PY
-)
+)" && [[ -n "$protected" ]] || return 1
+    while IFS= read -r rel; do
+      paths+=("$(frp_server_fs "/$rel")")
+    done <<<"$protected"
   else
     paths+=(
       "$(frp_server_fs /var/lib/drlink/registry.json)"
@@ -714,20 +734,24 @@ frp_server_report_identity() {
 }
 
 frp_server_upgrade_stage() {
-  local source="$1" staged="$2" rel mode src
+  local source="$1" staged="$2" rel mode src rows
   if [[ "$staged" != /?* ]]; then
     echo "ERROR: the update has no directory to prepare the files in; nothing was changed." >&2
     return 1
   fi
   mkdir -p "$staged" || return 1
+  rows="$(frp_server_upgrade_destinations "$source")" && [[ -n "$rows" ]] || {
+    echo "ERROR: the list of product files could not be read; nothing was changed." >&2
+    return 1
+  }
   while IFS=: read -r rel mode src; do
     [[ -f "${source}/${src}" ]] || {
       echo "ERROR: update source is missing ${src}" >&2
       return 1
     }
     mkdir -p "$(dirname "${staged}/${rel}")" || return 1
-    install -m "$mode" "${source}/${src}" "${staged}/${rel}" || return 1
-  done < <(frp_server_upgrade_destinations "$source")
+    install -m "$mode" "${source}/${src}" "${staged}/${rel}" && cmp -s "${source}/${src}" "${staged}/${rel}" || return 1
+  done <<<"$rows"
 }
 
 frp_server_upgrade_check_execution_floor() {
@@ -847,7 +871,8 @@ frp_server_upgrade_post_mutation_guard() {
 }
 
 frp_server_upgrade_install_staged() {
-  local staged="$1" rel mode src count=0
+  local staged="$1" rel mode src rows count=0
+  rows="$(frp_server_upgrade_destinations)" && [[ -n "$rows" ]] || return 1
   while IFS=: read -r rel mode src; do
     frp_atomic_install "${staged}/${rel}" "$(frp_server_fs "/${rel}")" "$mode" || return 1
     count=$((count + 1))
@@ -855,7 +880,7 @@ frp_server_upgrade_install_staged() {
       echo "ERROR: simulated project file install failure" >&2
       return 1
     fi
-  done < <(frp_server_upgrade_destinations)
+  done <<<"$rows"
 }
 
 frp_server_upgrade_verify_restored() {
@@ -1086,7 +1111,7 @@ frp_server_upgrade_verify_rollback_health() {
   # that generation directly instead of calling canonical drlink-* helpers.
   if [[ -f "$(frp_server_fs /etc/systemd/system/frp-access-plugin.service)" && \
         ! -f "$(frp_server_fs /etc/systemd/system/drlink-access.service)" ]]; then
-    frp_wait_unit_active frps || return 1
+    frp_wait_unit_steady frps || return 1
     frp_server_upgrade_health_legacy_allocator || return 1
     frp_server_upgrade_health_legacy_access || return 1
     if frp_server_upgrade_legacy_single443; then
@@ -1109,7 +1134,7 @@ frp_server_upgrade_verify_rollback_health() {
       frp_server_health_tcp_egress || return 1
     fi
   elif [[ -f "$(frp_server_fs /etc/systemd/system/drlink-tcp-egress.service)" ]]; then
-    frp_wait_unit_active drlink-tcp-egress || return 1
+    frp_wait_unit_steady drlink-tcp-egress || return 1
   fi
   if frp_server_upgrade_is_single443; then
     frp_server_health_frontend || return 1
@@ -1304,6 +1329,7 @@ frp_server_upgrade_rollback() {
     _FRP_UPGRADE_IN_ROLLBACK=0
     return 1
   fi
+  frp_restore_previous_artifacts "$snapshot"
   frp_txn_clear server
   echo "LIVE_PROJECT_FILES_RESTORED=YES"
   echo "PENDING_MARKER_CLEARED=YES"
@@ -1376,30 +1402,14 @@ frp_server_upgrade_ensure_egress_account() {
 
 
 frp_server_upgrade_ensure_egress() {
-  # Bootstrap Controlled Egress state/unit on upgrades from pre-egress installs.
+  # Bring settings and units of Internet Access to this release.
   local egress_file cfg_file unit_file
   egress_file="$(frp_server_fs /var/lib/drlink/egress-control.json)"
   cfg_file="$(frp_server_fs /etc/drlink/config.json)"
   unit_file="$(frp_server_fs /etc/systemd/system/drlink-egress.service)"
-  if [[ ! -f "$egress_file" ]]; then
-    local mod=""
-    if [[ -n "${BASE_DIR:-}" && -f "$BASE_DIR/lib/frp_egress_control.py" ]]; then
-      mod="$BASE_DIR/lib/frp_egress_control.py"
-    else
-      mod="$(frp_server_fs /usr/local/lib/drlink/frp_egress_control.py)"
-    fi
-    python3 - "$egress_file" "$mod" <<'PY' || return 1
-import importlib.util, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-spec = importlib.util.spec_from_file_location("frp_egress_control", sys.argv[2])
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-mod.save_egress_state(mod.empty_egress_state(), path=path)
-PY
-    chmod 600 "$egress_file"
-  else
-    # Persist v1/v2 → current schema on upgrade so Fixed TCP / doctor see schema v3.
+  # The policy of a 2.4 Server is in SQLite. Only the file of an older release is brought to the current
+  # schema, for the migration that reads it.
+  if [[ -f "$egress_file" && ! -f "$(frp_server_fs /var/lib/drlink/drlink.db)" ]]; then
     local mod=""
     if [[ -n "${BASE_DIR:-}" && -f "$BASE_DIR/lib/frp_egress_control.py" ]]; then
       mod="$BASE_DIR/lib/frp_egress_control.py"
@@ -1490,6 +1500,15 @@ PY
     frp_server_record_action "enable drlink-tcp-egress"
   fi
   return 0
+}
+
+frp_server_upgrade_ensure_server_cert() {
+  # Certificates of earlier versions do not name their CA, and new clients refuse them.
+  # Broken material is the business of system diagnostics, not a reason to refuse the update.
+  local modules="${BASE_DIR:-}/lib"
+  [[ -f "$modules/frp_pki.py" ]] || modules="$(frp_server_fs /usr/local/lib/drlink)"
+  python3 "$modules/frp_pki.py" renew-incomplete --pki-dir "$(frp_server_fs /etc/drlink/pki)" ||
+    echo "SERVER_CERTIFICATE=unchanged (see system diagnostics)"
 }
 
 frp_server_upgrade_ensure_fixed_pool() {
@@ -2026,7 +2045,10 @@ frp_server_apply_project_upgrade() {
   trap 'if [[ "${_FRP_UPGRADE_ERRTRACE_WAS}" != "1" ]]; then set +E; fi; trap - ERR; frp_server_upgrade_release_locks; rm -rf "'"$staged"'"' RETURN
 
   frp_server_upgrade_acquire_db_guard || return 1
-  preserved_before="$(frp_server_upgrade_preserved_digest)"
+  preserved_before="$(frp_server_upgrade_preserved_digest)" && [[ -n "$preserved_before" ]] || {
+    echo "ERROR: the protected server state could not be read; nothing was changed." >&2
+    return 1
+  }
 
   FRP_TXN_RELEASE_CHANNEL="$target_channel" \
   FRP_TXN_SOURCE_REF="$target_ref" \
@@ -2098,15 +2120,27 @@ frp_server_apply_project_upgrade() {
   if printf '%s\n' "$fixed_pool_out" | grep -q 'FIXED_POOL_MIGRATION=changed'; then
     restart_frps=1
   fi
+  local server_cert_out=""
+  server_cert_out="$(frp_server_upgrade_ensure_server_cert)"
+  printf '%s\n' "$server_cert_out"
+  if [[ "$server_cert_out" == *SERVER_CERTIFICATE=renewed* ]]; then
+    restart_alloc=1
+    if frp_server_upgrade_is_single443; then restart_frontend=1; fi
+  fi
   # Controlled Egress / control-plane bootstrap may intentionally add keys to
   # config.json and create protected state (egress-control.json / drlink.db).
-  # The Fixed TCP migration extends only frps's declared allowed pool.
+  # The Fixed TCP migration extends only frps's declared allowed pool, and the
+  # Server certificate may have been issued again under the same CA.
   # Re-baseline after those deliberate migration steps.
   if ! frp_server_upgrade_acquire_db_guard; then
     frp_server_upgrade_rollback "$snapshot"
     return 1
   fi
-  preserved_before="$(frp_server_upgrade_preserved_digest)"
+  preserved_before="$(frp_server_upgrade_preserved_digest)" && [[ -n "$preserved_before" ]] || {
+    frp_server_upgrade_rollback "$snapshot"
+    frp_emit_failure_class STATE_PRESERVATION_FAILED
+    return 1
+  }
   if ! frp_server_upgrade_post_mutation_guard; then
     frp_server_upgrade_rollback "$snapshot"
     frp_emit_failure_class FILE_COMMIT_FAILED
@@ -2175,7 +2209,7 @@ frp_server_apply_project_upgrade() {
     if declare -F frp_server_health_tcp_egress >/dev/null 2>&1; then
       frp_server_health_tcp_egress || { frp_server_upgrade_rollback "$snapshot"; return 1; }
     elif ! frp_server_skip_systemd; then
-      frp_wait_unit_active drlink-tcp-egress || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+      frp_wait_unit_steady drlink-tcp-egress || { frp_server_upgrade_rollback "$snapshot"; return 1; }
     fi
   fi
   if [[ "$restart_alloc" == "1" ]]; then

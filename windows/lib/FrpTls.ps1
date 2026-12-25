@@ -47,6 +47,48 @@ function Get-FrpCertificateDerSha256 {
     return Get-FrpSha256Hex -Bytes $der
 }
 
+function Save-FrpCaCertificate {
+    # Only the certificate that was checked: whatever else the file holds would be trusted as well.
+    param(
+        [Parameter(Mandatory = $true)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $tmpOut = Join-Path $dir ("allocator-ca.crt." + [guid]::NewGuid().ToString('N') + '.tmp')
+    $pem = "-----BEGIN CERTIFICATE-----`n"
+    $b64 = [Convert]::ToBase64String($Certificate.RawData)
+    for ($i = 0; $i -lt $b64.Length; $i += 64) {
+        $len = [Math]::Min(64, $b64.Length - $i)
+        $pem += $b64.Substring($i, $len) + "`n"
+    }
+    $pem += "-----END CERTIFICATE-----`n"
+    [System.IO.File]::WriteAllText($tmpOut, $pem)
+    Move-Item -LiteralPath $tmpOut -Destination $Path -Force
+}
+
+function Get-FrpCaCertificateCount {
+    param([string]$Path = (Get-FrpAllocatorCaPath))
+    if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+    return [regex]::Matches([System.IO.File]::ReadAllText($Path), '-----BEGIN ').Count
+}
+
+function Repair-FrpAllocatorCaFile {
+    # Earlier versions stored all that was in the file next to the certificate they checked,
+    # which is the first one. The connection program trusts every certificate of the file.
+    param([string]$Path = (Get-FrpAllocatorCaPath))
+    if ((Get-FrpCaCertificateCount -Path $Path) -le 1) { return $false }
+    $first = [regex]::Match([System.IO.File]::ReadAllText($Path), '-----BEGIN CERTIFICATE-----([^-]+)-----END CERTIFICATE-----')
+    if (-not $first.Success) { throw 'ERROR: allocator CA is not a valid X.509 certificate' }
+    $raw = [Convert]::FromBase64String(($first.Groups[1].Value -replace '\s', ''))
+    $certificate = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$raw)
+    try { Save-FrpCaCertificate -Certificate $certificate -Path $Path }
+    finally { $certificate.Dispose() }
+    return $true
+}
+
 function Get-FrpCaCertificate {
     <#
     .SYNOPSIS
@@ -67,10 +109,11 @@ function Get-FrpCaCertificate {
             if ($actual -ne $expected) {
                 throw 'ERROR: CA fingerprint mismatch'
             }
-            return $DestinationPath
         } finally {
             $existing.Dispose()
         }
+        Repair-FrpAllocatorCaFile -Path $DestinationPath | Out-Null
+        return $DestinationPath
     }
 
     $origin = Get-FrpAllocatorOrigin -AllocatorUrl $AllocatorUrl
@@ -139,21 +182,7 @@ function Get-FrpCaCertificate {
         if ($actual -ne $expected) {
             throw 'ERROR: CA fingerprint mismatch'
         }
-        $dir = Split-Path -Parent $DestinationPath
-        if (-not (Test-Path -LiteralPath $dir)) {
-            New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        }
-        $tmpOut = Join-Path $dir ("allocator-ca.crt." + [guid]::NewGuid().ToString('N') + '.tmp')
-        # Only the certificate that was checked: whatever else the file holds would be trusted as well.
-        $pem = "-----BEGIN CERTIFICATE-----`n"
-        $b64 = [Convert]::ToBase64String($cert.RawData)
-        for ($i = 0; $i -lt $b64.Length; $i += 64) {
-            $len = [Math]::Min(64, $b64.Length - $i)
-            $pem += $b64.Substring($i, $len) + "`n"
-        }
-        $pem += "-----END CERTIFICATE-----`n"
-        [System.IO.File]::WriteAllText($tmpOut, $pem)
-        Move-Item -LiteralPath $tmpOut -Destination $DestinationPath -Force
+        Save-FrpCaCertificate -Certificate $cert -Path $DestinationPath
         return $DestinationPath
     } finally {
         if ($cert) { $cert.Dispose() }

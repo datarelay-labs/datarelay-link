@@ -1037,7 +1037,7 @@ frp_client_main() {
       frp_emit_failure_class DOWNLOAD_FAILED
       exit 1
     fi
-    if ! frp_allocator_curl -fL --proto '=https' --tlsv1.2 --retry 3 -o "$ARCHIVE" "$URL"; then
+    if ! frp_allocator_curl -fL --max-time 3600 --speed-limit 1024 --speed-time 60 --proto '=https' --tlsv1.2 --retry 3 -o "$ARCHIVE" "$URL"; then
       frp_qualified_artifact_missing "$(frp_os)" "$FRP_ARCH"
       frp_emit_failure_class DOWNLOAD_FAILED
       exit 1
@@ -1252,6 +1252,11 @@ if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" == "1" ]]; then
         ;;
     esac
   done
+  if [[ "${FRP_CLIENT_UPGRADE:-}" != "1" && ( "${FRP_CLIENT_UPDATE_CHECK:-}" == "1" || -n "${FRP_CLIENT_UPDATE_SOURCE:-}" ) ]]; then
+    echo "ERROR: --check and --source belong to --upgrade" >&2
+    frp_client_installer_usage >&2
+    exit 2
+  fi
   if [[ "${FRP_CLIENT_UPGRADE:-}" == "1" ]]; then
     frp_client_upgrade_from_this_tree
     exit $?

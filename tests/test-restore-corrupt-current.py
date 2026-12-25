@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import signal
 import subprocess
 import sys
@@ -347,10 +348,20 @@ class CorruptCurrentRestoreTests(unittest.TestCase):
     def test_a_lost_or_damaged_database_is_restored_without_execution_authority(self):
         archive = self._make_valid_backup()
         db = self.root / "var/lib/drlink/drlink.db"
-        for damage in ("missing", "damaged"):
+        for damage in ("partly", "missing", "damaged"):
             with self.subTest(damage=damage):
-                for path in db.parent.glob("drlink.db*"):
-                    path.unlink()
+                if damage == "partly":
+                    # It opens and the first job can be read; another table cannot.
+                    with contextlib.closing(sqlite3.connect(str(db))) as conn:
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        size = conn.execute("PRAGMA page_size").fetchone()[0]
+                        page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='clients'").fetchone()[0]
+                    with open(db, "r+b") as fh:
+                        fh.seek((page - 1) * size)
+                        fh.write(b"\xff" * size)
+                else:
+                    for path in db.parent.glob("drlink.db*"):
+                        path.unlink()
                 if damage == "damaged":
                     db.write_bytes(b"not a database" * 100)
                 refused = self.invoke(archive, "--yes")

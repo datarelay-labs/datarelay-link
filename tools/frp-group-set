@@ -63,6 +63,13 @@ def parse_registry(state):
     return state
 
 
+def refuse_revision_precondition():
+    """This command changes no configuration revision, so the revision cannot protect it."""
+    if os.environ.get('DRLINK_EXPECTED_REVISION', '').strip():
+        fail('DRLINK_EXPECTED_REVISION does not protect this command. Run it without the variable. '
+             'No changes were applied.')
+
+
 def read_registry():
     """Read-only load used for confirmation previews (no lock held)."""
     path = registry_path()
@@ -76,6 +83,7 @@ def read_registry():
 
 
 def mutate_registry(callback):
+    refuse_revision_precondition()
     path = registry_path()
     if not path.exists():
         fail('registry.json is missing (authoritative registry state required)')

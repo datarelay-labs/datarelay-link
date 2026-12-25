@@ -29,9 +29,22 @@ frp_macos_lifecycle_plist_path() {
 }
 
 frp_macos_brew_prefix() {
-  local prefix="" brew_bin=""
+  local prefix="" brew_bin="" candidate
   if [[ -n "${FRP_MACOS_PREFIX:-}" ]]; then
     printf '%s' "$FRP_MACOS_PREFIX"
+    return 0
+  fi
+  # Every later command has to find what the installation wrote, whatever its PATH is.
+  local root="${FRP_CLIENT_TEST_ROOT:-${FRP_CTL_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-}}}}"
+  prefix="$(cat "${root}$(frp_macos_state_root)/cli-prefix" 2>/dev/null || true)"
+  if [[ "$prefix" != /* ]]; then
+    prefix=""
+    for candidate in /usr/local /opt/homebrew; do
+      [[ ! -f "${root}${candidate}/bin/frp-client" ]] || prefix="$candidate"
+    done
+  fi
+  if [[ -n "$prefix" ]]; then
+    printf '%s' "$prefix"
     return 0
   fi
   if frp_command_exists brew; then
@@ -345,6 +358,8 @@ frp_macos_launchd_install() {
   local dest
   dest="$(frp_macos_fs /etc/systemd/system/drlink-client.service)"
   frp_macos_rotate_logs
+  frp_macos_brew_prefix >"$(frp_macos_fs /etc/drlink)/cli-prefix.new" &&
+    mv -f "$(frp_macos_fs /etc/drlink)/cli-prefix.new" "$(frp_macos_fs /etc/drlink)/cli-prefix" || return 1
   frp_require_safe_write_path "$dest" && frp_macos_render_plist "$dest"
 }
 
@@ -461,6 +476,18 @@ frp_macos_lifecycle_running() {
   local pid
   pid="$(frp_macos_lifecycle_pid || true)"
   [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+}
+
+frp_macos_job_enabled() {
+  # enabled, disabled, or unknown: launchctl keeps this apart from whether the job runs.
+  local state
+  state="$(frp_invoke launchctl print-disabled system 2>/dev/null |
+    awk -v label="$1" 'index($0, "\"" label "\"") {
+      if ($0 ~ /=>[[:space:]]*(true|disabled)([[:space:]]|$)/) print "disabled"
+      else if ($0 ~ /=>[[:space:]]*(false|enabled)([[:space:]]|$)/) print "enabled"
+      exit
+    }')"
+  printf '%s' "${state:-unknown}"
 }
 
 frp_macos_launchd_set_enabled() {

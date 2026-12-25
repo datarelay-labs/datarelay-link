@@ -174,7 +174,7 @@ if grep -nE '^[[:space:]]*sleep[[:space:]]+2[[:space:]]*$' "$ROOT/install-server
   fail "install-server.sh still has a fixed sleep 2"
 fi
 grep -q 'frp_wait_allocator_ready' "$ROOT/install-server.sh" || fail "missing wait helper"
-grep -q 'frp_wait_unit_active drlink-server' "$ROOT/install-server.sh" || fail "missing frps active wait"
+grep -q 'frp_wait_unit_steady drlink-server' "$ROOT/install-server.sh" || fail "missing frps active wait"
 pass "NO_FIXED_TWO_SECOND_ASSUMPTION"
 
 echo

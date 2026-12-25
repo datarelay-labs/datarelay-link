@@ -16,6 +16,7 @@ from typing import Any, Iterable, Optional, Set
 # Outside default published service pool 6000-6098; adjacent to access plugin 6101.
 DEFAULT_EGRESS_LISTEN_PORT = 6102
 DEFAULT_ACCESS_PLUGIN_ADDR = "127.0.0.1:6101"
+MCP_BRIDGE_PORT = 6103  # drlink-mcp-bridge.service
 DEFAULT_PORT_START = 6000
 DEFAULT_PORT_END = 6098
 # Fixed TCP Egress relay listeners (dedicated pool; never published client ports).

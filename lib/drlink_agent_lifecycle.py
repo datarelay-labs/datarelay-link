@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import platform
+import shutil
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -29,13 +30,15 @@ def lifecycle_state_path(root: Optional[str] = None) -> Path:
     return Path("/var/lib/drlink/agent-lifecycle.json")
 
 def load_lifecycle_intent(root: Optional[str] = None) -> str:
+    """"running", "paused", or "unknown" for a record that exists and cannot be read."""
     path = lifecycle_state_path(root)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        intent = json.loads(path.read_text(encoding="utf-8"))["intent"]
+    except FileNotFoundError:
         return "running"
-    intent = str(data.get("intent") or "").strip().lower()
-    return intent if intent in VALID_INTENTS else "running"
+    except (OSError, ValueError, KeyError, TypeError):
+        return "unknown"
+    return intent if intent in VALID_INTENTS else "unknown"
 
 
 def set_lifecycle_intent(intent: str, root: Optional[str] = None) -> Path:
@@ -50,7 +53,10 @@ def set_lifecycle_intent(intent: str, root: Optional[str] = None) -> Path:
         "intent": value,
         "updated_at": int(time.time()),
     }
-    tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(payload, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
     return path
@@ -111,8 +117,13 @@ def disconnect_once(root: Optional[str] = None) -> dict:
 
 
 def reconcile_once(root: Optional[str] = None) -> dict:
-    if load_lifecycle_intent(root) == "paused":
+    intent = load_lifecycle_intent(root)
+    if intent == "paused":
         return {"status": "PAUSED", "updated": 0}
+    if intent == "unknown":
+        _say("the record of a pause cannot be read (%s); nothing is started. Write it anew with: "
+             "sudo drlink system resume, or: sudo drlink system pause" % lifecycle_state_path(root))
+        return {"status": "DEFERRED", "updated": 0, "reason": "unreadable lifecycle record"}
     # Unix software upgrades restart this worker before their protected-state
     # verification. A stable, shared lock keeps that restart from writing a
     # runtime projection inside the upgrade's byte-preservation window.
@@ -136,6 +147,36 @@ def reconcile_once(root: Optional[str] = None) -> dict:
             if os.path.lexists(lock.with_name(name)):
                 return {"status": "DEFERRED", "updated": 0, "reason": reason}
         return _reconcile_once(root)
+
+
+REPEAT_SECONDS = 600
+_said: dict = {}
+
+
+def _say(problem: str) -> None:
+    """One line in the journal for a problem, and again only when it lasts."""
+    now = time.monotonic()
+    if now - _said.get(problem, float("-inf")) >= REPEAT_SECONDS:
+        _said.clear()
+        _said[problem] = now
+        logging.getLogger(__name__).warning("%s", problem)
+
+
+def rotate_macos_logs() -> None:
+    """launchd bounds no log. Copy and cut, because frpc keeps the file open."""
+    state = os.environ.get("FRP_MACOS_STATE_ROOT") or "/Library/Application Support/drlink"
+    limit = int(os.environ.get("FRP_MACOS_LOG_MAX_BYTES") or 5242880)
+    keep = int(os.environ.get("FRP_MACOS_LOG_KEEP") or 3)
+    for name in ("frpc.out.log", "frpc.err.log"):
+        path = Path(state) / "logs" / name
+        if limit <= 0 or keep <= 0 or not path.is_file() or path.stat().st_size <= limit:
+            continue
+        for number in range(keep - 1, 0, -1):
+            older = path.with_name("%s.%d" % (name, number))
+            if older.exists():
+                os.replace(older, path.with_name("%s.%d" % (name, number + 1)))
+        shutil.copy2(path, path.with_name(name + ".1"))
+        os.truncate(path, 0)
 
 
 def follow_web_connection(heartbeat, root: Optional[str] = None) -> None:
@@ -229,6 +270,8 @@ def _worker_loop(root: Optional[str] = None) -> int:
         try:
             result = reconcile_once(root)
             publish_runtime_metrics()
+            if platform.system() == "Darwin":
+                rotate_macos_logs()
             status = str(result.get("status") or "").upper()
             if status in ("OFFLINE", "DEGRADED", "DEFERRED"):
                 time.sleep(backoff)
@@ -239,7 +282,8 @@ def _worker_loop(root: Optional[str] = None) -> int:
                 time.sleep(min(idle, 10) if _web_names else idle)
         except KeyboardInterrupt:
             return 0
-        except Exception:
+        except Exception as exc:
+            _say("the Agent could not be brought up to date: %s: %s" % (type(exc).__name__, exc))
             publish_runtime_metrics()
             time.sleep(backoff)
             backoff = min(MAX_RETRY_SECONDS, max(retry, backoff * 2))

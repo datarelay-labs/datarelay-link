@@ -51,6 +51,13 @@ def _load(name, rel):
     raise RuntimeError('%s is unavailable' % rel)
 
 
+def refuse_revision_precondition():
+    """This command changes no configuration revision, so the revision cannot protect it."""
+    if os.environ.get('DRLINK_EXPECTED_REVISION', '').strip():
+        fail('DRLINK_EXPECTED_REVISION does not protect this command. Run it without the variable. '
+             'No changes were applied.')
+
+
 def usage():
     print(
         'Usage:\n'
@@ -122,6 +129,7 @@ def _print_outside(cfg):
 def main(argv):
     if len(argv) < 2:
         usage()
+    refuse_revision_precondition()
     key = argv[0]
     if key == 'web-publishing':
         return set_web_publishing(argv)
@@ -131,10 +139,12 @@ def main(argv):
     normalized = ('bootstrap-hostname' if key.startswith('bootstrap') else
                   key if key in ('managed-job-timeout-cap', 'publication-domain') else 'hostname')
     action = argv[1]
-    unset = action in ('--unset', 'unset', '')
+    unset = action in ('--unset', 'unset')
     hostname = ''
     timeout_cap = None
     if not unset:
+        if not action.strip():
+            fail('the value is empty; to remove it, use unset. No changes were applied.')
         if action.startswith('-'):
             usage()
         if normalized == 'managed-job-timeout-cap':

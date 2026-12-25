@@ -244,8 +244,7 @@ def main(argv=None):
     if args.action == "emit":
         if not args.event:
             raise SystemExit("ERROR: --event is required")
-        emit(args.event, actor=args.actor)
-        return 0
+        return 0 if emit(args.event, actor=args.actor) else 1
     path = audit_path()
     if not path.is_file():
         sys.stdout.write("(no audit log)\n")

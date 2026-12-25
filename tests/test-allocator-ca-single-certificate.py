@@ -57,11 +57,17 @@ class SingleCertificate(unittest.TestCase):
         self.assert_only_the_server(self.installed)
 
     def test_an_installed_file_with_more_is_reduced_by_the_next_update(self):
-        shutil.copy(self.dir / "joined.crt", self.installed)
-        done = self.shell("frp_bootstrap_allocator_ca https://server.example.test:443", FRP_ALLOCATOR_CA_SHA256=self.pin,
-                          FRP_ALLOCATOR_CA_FILE="")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assert_only_the_server(self.installed)
+        # Both the product update of an enrolled Agent and an installer that runs again.
+        for command in ("frp_client_upgrade_migrate_allocator_ca",
+                        "frp_bootstrap_allocator_ca https://server.example.test:443"):
+            with self.subTest(command=command):
+                shutil.copy(self.dir / "joined.crt", self.installed)
+                done = self.shell(command, FRP_ALLOCATOR_CA_SHA256=self.pin, FRP_ALLOCATOR_CA_FILE="")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assert_only_the_server(self.installed)
+        before = self.installed.stat()
+        self.assertEqual(self.shell("frp_client_upgrade_migrate_allocator_ca").returncode, 0)
+        self.assertEqual(self.installed.stat().st_mtime_ns, before.st_mtime_ns)
 
     def test_the_one_line_command_trusts_only_the_checked_certificate(self):
         script = zt._private_ca_pin_shell("https://server.example.test:443", self.pin)
@@ -77,8 +83,8 @@ class SingleCertificate(unittest.TestCase):
 
     def test_windows_writes_the_checked_certificate_and_not_the_download(self):
         source = (ROOT / "windows/lib/FrpTls.ps1").read_text(encoding="utf-8-sig")
-        body = source[source.index("function Get-FrpCaCertificate"):source.index("function Test-FrpDnsNameMatchesHostname")]
-        self.assertIn("ToBase64String($cert.RawData)", body)
+        body = source[source.index("function Save-FrpCaCertificate"):source.index("function Test-FrpDnsNameMatchesHostname")]
+        self.assertIn("ToBase64String($Certificate.RawData)", body)
         self.assertNotIn("WriteAllBytes", body)
 
 

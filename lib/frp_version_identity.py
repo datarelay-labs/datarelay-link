@@ -132,9 +132,11 @@ def derive_display_identity(
             n = int(rc_tag_match.group(2))
         if n is None and rc_ver_match:
             n = int(rc_ver_match.group("n"))
-        if n is None:
-            n = 1
-        display = "%s-rc.%d" % (core, n)
+        if n is not None:
+            display = "%s-rc.%d" % (core, n)
+        else:
+            # Which candidate it is, nobody said: the commit does.
+            display = "%s-rc" % core + ("+g%s" % short_sha(head) if is_full_sha(head) else "")
     else:
         sha = head if is_full_sha(head) else (ref if is_full_sha(ref) else "")
         if sha:

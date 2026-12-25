@@ -361,8 +361,18 @@ def _locked(func):
     return wrapper
 
 
+KEEP_CLOSED_SECONDS = 7 * 86400
+KEEP_CLOSED_RECORDS = 200
+
+
 def _write_store(store_path, data: dict) -> None:
     path = Path(store_path)
+    # The audit log keeps the history. Here closed grants only cost every later look-up.
+    closed = sorted((int(record.get("closed_at") or 0), ident) for ident, record in data["grants"].items()
+                    if record.get("status") != STATUS_ACTIVE)
+    for number, (moment, ident) in enumerate(reversed(closed)):
+        if number >= KEEP_CLOSED_RECORDS or moment < _now(None) - KEEP_CLOSED_SECONDS:
+            del data["grants"][ident]
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:

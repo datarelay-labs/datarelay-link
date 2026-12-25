@@ -100,6 +100,22 @@ def is_v24_runtime_projection(
     return False
 
 
+INVENTORY_RECOVERY = "Restore it from a backup: sudo drlink system restore <PATH>"
+
+
+def _has_clients(db_file: Path) -> bool:
+    if not db_file.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            return conn.execute("SELECT 1 FROM clients LIMIT 1").fetchone() is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False  # the caller opens the same database and reports its state
+
+
 def load_authoritative_registry(
     root: Optional[str] = None,
     cfg: Optional[dict] = None,
@@ -117,11 +133,14 @@ def load_authoritative_registry(
     candidates.extend(
         [
             base / "var/lib/drlink/runtime/client-inventory.json",
-            base / "var/lib/drlink/registry.json",
         ]
     )
+    # The file of 2.3 counts only until its hosts are in the control database: later it is old.
+    legacy = base / "var/lib/drlink/registry.json"
+    legacy_counts = not _has_clients(base / "var/lib/drlink/drlink.db")
+    if legacy_counts:
+        candidates.append(legacy)
     seen: set[str] = set()
-    last_error = None
     for path in candidates:
         key = str(path)
         if key in seen:
@@ -132,18 +151,13 @@ def load_authoritative_registry(
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            last_error = "registry unreadable at %s: %s" % (path, exc)
-            continue
+            return None, None, "registry unreadable at %s: %s. %s" % (path, exc, INVENTORY_RECOVERY)
         if not isinstance(data, dict):
-            last_error = "registry is not an object at %s" % path
-            continue
+            return None, None, "registry is not an object at %s. %s" % (path, INVENTORY_RECOVERY)
         if "clients" not in data or not isinstance(data.get("clients"), dict):
-            last_error = "registry missing clients object at %s" % path
-            continue
+            return None, None, "registry missing clients object at %s. %s" % (path, INVENTORY_RECOVERY)
         return data, path, None
-    if last_error:
-        return None, None, last_error
-    return None, None, "authoritative registry not found"
+    return None, None, "authoritative registry not found" + ("" if legacy_counts else ". " + INVENTORY_RECOVERY)
 
 
 def registry_endpoint_owners(registry: dict) -> dict[int, dict]:

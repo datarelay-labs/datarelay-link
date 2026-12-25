@@ -307,7 +307,7 @@ webServer.password = %s
                 return "REMOVED"
             from drlink_agent_lifecycle import load_lifecycle_intent
 
-            if load_lifecycle_intent(None if self.installed else str(self.root)) == "paused":
+            if load_lifecycle_intent(None if self.installed else str(self.root)) != "running":
                 return "PAUSED"
             state, left = self.state(), self.certificate_ends()
             renew = left is None or left < RENEW_BEFORE_SECONDS
