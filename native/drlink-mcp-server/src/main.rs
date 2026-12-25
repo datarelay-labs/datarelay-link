@@ -1095,6 +1095,16 @@ async fn agent_request(
     }
 }
 
+/// The answer of a full lane: nothing was sent to the authority, so the caller may repeat it.
+fn busy_response(id: &Value) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(rpc_error(id, -32001, "busy", Some(json!({"retryable":true,"retry_after_ms":1000})))),
+    )
+        .into_response()
+}
+
 async fn mcp(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1164,6 +1174,9 @@ async fn mcp(
         return unauthorized_response(&state, &id);
     };
     let auth = control_call(&state, json!({"op":"authenticate","bearer":token})).await;
+    if matches!(auth, Err(ref error) if error == control_transport::BUSY) {
+        return busy_response(&id);
+    }
     if auth.is_err() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1249,9 +1262,7 @@ async fn mcp(
                 Ok(reply) if reply.get("kind").and_then(Value::as_str) == Some("unauthorized") => {
                     return unauthorized_response(&state, &id)
                 }
-                Err(error) if error == control_transport::BUSY => {
-                    Some(rpc_error(&id,-32001,"busy",Some(json!({"retryable":true,"retry_after_ms":1000}))))
-                }
+                Err(error) if error == control_transport::BUSY => return busy_response(&id),
                 Ok(reply) if reply.get("kind").and_then(Value::as_str) == Some("busy") => {
                     Some(rpc_error(
                         &id,

@@ -421,6 +421,8 @@ in the existing dev-drlink nra-canonical-performance.A7ZG2K directory.
 1. Integration stabilization and performance: consolidated CI fixes, actual
    MCP stage profiling and safe contention/CPU improvements, with the existing
    500 ms standalone and 550 ms mixed ceilings and unchanged security gates.
+   (Since 2026-12-25 the MCP limits of 2.4 are in docs/performance/MCP_ACCEPTANCE.md;
+   the limits named in this record are those of its time.)
 2. Native platform and install lifecycle: actual supported Linux/ARM/macOS/
    Windows and Rocky 8 install, upgrade and rollback. ABI alone is not acceptance.
 3. Integrated load and endurance: actual policy-valid Egress origin with MCP
