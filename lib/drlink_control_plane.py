@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import hashlib
 import hmac
 import itertools
@@ -116,6 +117,28 @@ class OAuthScopeError(ControlPlaneError):
     """OAuth request exceeds the server/client scope contract."""
 
     oauth_error = "invalid_scope"
+
+
+def _audit_row(row) -> str:
+    """The fields of a stored row for the audit; never a credential or its hash."""
+    left_out = ("id", "row_version", "created_at", "updated_at")
+    return ", ".join("%s=%s" % (key, row[key]) for key in row.keys()
+                     if key not in left_out and row[key] not in (None, "")
+                     and not re.search("hash|secret|token|credential", key))[:400]
+
+
+def _unreadable_for_now(exc: BaseException, job_id) -> bool:
+    """An error of this moment (too many open files, an I/O error) does not say that a result is lost."""
+    if not isinstance(exc, OSError) or exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR):
+        return False
+    LOG.warning("AI_RESULT_SPOOL_UNREADABLE job_id=%s errno=%s", job_id, exc.errno)
+    return True
+
+
+class PublicUrlUnavailableError(ControlPlaneError):
+    """The public MCP address cannot be read now. It is neither missing nor another one."""
+
+    oauth_error = "temporarily_unavailable"
 
 
 class CimdUnavailableError(ControlPlaneError):
@@ -1785,6 +1808,7 @@ class ControlPlane:
                 entity_type=str(entity.get("type") or "control"),
                 entity_id=str(entity.get("id") or entity.get("name") or ""),
                 operation=str((result.get("operation") if isinstance(result, dict) else None) or command),
+                before=str((result.get("before") if isinstance(result, dict) else None) or ""),
                 after=str((result.get("after") if isinstance(result, dict) else None) or summary),
             )
             if owns:
@@ -1877,10 +1901,12 @@ class ControlPlane:
                 current = self.current_revision()
                 if current != public_expected_revision:
                     raise ConcurrencyError(REVISION_CONFLICT % (public_expected_revision, current))
+            # The configuration before this change: system revision and system diff show all of it.
+            before = "revision %d" % self.current_revision()
             if expected:
                 for table, entity_id, version in expected.get("rows") or ():
                     row = self.conn.execute(
-                        "SELECT row_version FROM %s WHERE id = ?" % table, (entity_id,)
+                        "SELECT * FROM %s WHERE id = ?" % table, (entity_id,)
                     ).fetchone()
                     if row is None:
                         raise ControlPlaneError("Object changed while you were editing it.\nNo changes were applied.\nReview current state and retry.")
@@ -1890,6 +1916,7 @@ class ControlPlane:
                             "No changes were applied.\n"
                             "Review current state and retry."
                         )
+                    before += "; " + _audit_row(row)
             result = writer()
             rev = self._write_revision(command, summary, snapshot={"summary": summary})
             if isinstance(result, dict):
@@ -1901,6 +1928,7 @@ class ControlPlane:
                     entity_type=str(entity.get("type") or "control"),
                     entity_id=str(entity.get("id") or entity.get("name") or ""),
                     operation=str(result.get("operation") or command),
+                    before=before,
                     after=str(result.get("after") or summary),
                     impact=json.dumps(impact or {}, sort_keys=True)[:2000],
                 )
@@ -1911,6 +1939,7 @@ class ControlPlane:
                     entity_type="control",
                     entity_id="",
                     operation=command,
+                    before=before,
                     after=summary,
                     impact=json.dumps(impact or {}, sort_keys=True)[:2000],
                 )
@@ -7565,6 +7594,14 @@ class ControlPlane:
         grant['continuation']={'job_id':row['id'],'attempt_id':row['attempt_id'],'grant_digest':digest(envelope)}
         return grant
 
+    def ai_job_execution(self, job_id) -> Optional[dict]:
+        """The account, rule and operand that a job was granted; None for one without an account."""
+        row = self.conn.execute("SELECT payload_json FROM ai_jobs WHERE id=?", (job_id,)).fetchone()
+        try:
+            return json.loads(row[0])["authz"]["execution"] if row else None
+        except (KeyError, TypeError, ValueError):
+            return None
+
     def enqueue_uei_job(self, *, principal_id, endpoint_object_id, client_id, capability, arguments, correlation_id=None):
         with self.batch():
             grant = self._uei_job_authority(principal_id,endpoint_object_id,client_id,capability,arguments)
@@ -8047,7 +8084,9 @@ class ControlPlane:
                     )
                     expires_at = expires.replace(microsecond=0).isoformat().replace("+00:00", "Z")
                     state = "available" if expires > datetime.now(timezone.utc) else "output_expired"
-            except (OSError, UnicodeError, ValueError, TypeError, ControlPlaneError):
+            except (OSError, UnicodeError, ValueError, TypeError, ControlPlaneError) as exc:
+                if _unreadable_for_now(exc, row["id"]):
+                    continue
                 state = "output_lost"
             with self.batch():
                 marked = self.conn.execute(
@@ -8089,7 +8128,9 @@ class ControlPlane:
                             str(row["output_sha256"] or ""))
                         if valid:
                             self._fsync_directory(directory)
-                except (OSError, ControlPlaneError):
+                except (OSError, ControlPlaneError) as exc:
+                    if _unreadable_for_now(exc, row["id"]):
+                        continue
                     valid = False
             if valid:
                 if not final.exists() and stage is not None:
@@ -8350,6 +8391,8 @@ class ControlPlane:
                 if not isinstance(data, dict):
                     raise ControlPlaneError("AI job output is invalid JSON")
             except (OSError, UnicodeError, ValueError, TypeError, ControlPlaneError) as exc:
+                if _unreadable_for_now(exc, job_id):
+                    raise ControlPlaneError("AI job output cannot be read now. It is kept; try again.") from exc
                 with self.batch():
                     marked = self.conn.execute(
                         "UPDATE ai_jobs SET output_state='output_lost',"
@@ -9099,6 +9142,7 @@ class ControlPlane:
         duration_ms: Optional[int] = None,
         operand: Optional[str] = None,
         correlation_id: Optional[str] = None,
+        outcome: Optional[str] = None,
     ) -> None:
         if getattr(_HOUSEKEEPING, "active", False) and result != "DENY":
             return
@@ -9106,6 +9150,11 @@ class ControlPlane:
         summary = str(operand or "")
         if len(summary) > 200:
             summary = summary[:197] + "..."
+        if outcome:
+            summary = (summary + " [%s]" % outcome).lstrip()
+        host = self.conn.execute(
+            "SELECT e.client_id FROM objects o JOIN managed_endpoints e ON e.object_id=o.id "
+            "WHERE o.name=? COLLATE NOCASE", (endpoint,)).fetchone()
         # A fresh install has no config_revisions row yet (OAuth identity creation/approval and
         # `set mcp-server ...` do not write one) and current_revision() is 0 there.  audit_events.revision
         # REFERENCES config_revisions(revision), so revision 0 would violate the foreign key and the first
@@ -9116,7 +9165,7 @@ class ControlPlane:
             utc_now_iso(),
             p["id"] if p else None,
             principal,
-            None,
+            host[0] if host else None,
             endpoint,
             capability,
             rule or "",
@@ -9194,7 +9243,7 @@ class ControlPlane:
                     [
                         row["timestamp"],
                         "Principal : %s" % row["principal_name"],
-                        "Endpoint  : %s" % row["endpoint_name"],
+                        "Endpoint  : %s%s" % (row["endpoint_name"], " (%s)" % row["endpoint_id"] if row["endpoint_id"] else ""),
                         "Tool      : %s" % row["capability"],
                         "Path      : %s" % (row["operand_summary"] or "-"),
                         "Rule      : %s" % (row["matched_rule"] or "-"),
@@ -9496,10 +9545,11 @@ class ControlPlane:
             tls_state = mcp_tls.load_state(self)
             host = str(tls_state.get("hostname") or "").strip()
             if host and tls_state.get("mode"):
-                return "https://%s/mcp" % host
+                port = str(data.get("frp_control_public_port") or "443")
+                return "https://%s%s/mcp" % (host, "" if port in ("443", "443.0") else ":" + port)
         except Exception as exc:
             LOG.warning("MCP TLS intent unavailable while deriving public URL (%s)", type(exc).__name__)
-            return "Unable to determine (TLS state unavailable)"
+            raise PublicUrlUnavailableError("The MCP TLS state cannot be read now. Try again.") from exc
         override = (os.environ.get("DRLINK_MCP_PUBLIC_URL") or "").strip().rstrip("/")
         if override:
             return override if override.endswith("/mcp") else override + "/mcp"
@@ -9546,7 +9596,10 @@ class ControlPlane:
     def mcp_endpoint_status(self) -> dict:
         st = self.status()
         cfg = self._read_server_config()
-        public_url = self.mcp_public_url(cfg)
+        try:
+            public_url, known = self.mcp_public_url(cfg), True
+        except PublicUrlUnavailableError:
+            public_url, known = "Unable to determine (TLS state unavailable)", False
         bind = "127.0.0.1:6103"
         backend = self._mcp_backend_state(bind) if st.get("mcp_configured") else "Not configured"
         frontend_conf = None
@@ -9586,7 +9639,7 @@ class ControlPlane:
             "authentication": " / ".join(modes) or "Not configured",
             "auth_model": MCP_AUTH_MODEL,
             "frontend_routed": routed,
-            "remote_ready": bool(routed and public_url != "Not configured" and backend in ("Healthy", self.MCP_UNCHECKED)),
+            "remote_ready": bool(known and routed and public_url != "Not configured" and backend in ("Healthy", self.MCP_UNCHECKED)),
         }
 
     def _native_mcp_runtime_settings(self) -> dict | None:
@@ -9835,8 +9888,8 @@ class ControlPlane:
         lines.append("1 Endpoint / TLS          : %s; reachability and certificate only" % endpoint)
         lines.append("2 OAuth / AI Identity     : not checked here; query: show ai-identities")
         lines.append("3 AI Access rules         : evaluated on every call; query: show ai-access")
-        if readiness == "Not ready":
-            lines.append("4 Local execution approval: NOT APPROVED (%s)" % status.get("reason"))
+        if readiness == "Not ready" or (readiness in ("Disabled", "Unknown") and not accounts):
+            lines.append("4 Local execution approval: NOT APPROVED (%s)" % (status.get("reason") or readiness))
             lines.append("5 Command execution       : NOT EXECUTABLE until a local execution account is approved")
             lines.append("Next action               : system execution configure")
         elif readiness == "Configured":
@@ -10332,10 +10385,35 @@ class ControlPlane:
         return [dict(r) for r in self.conn.execute(sql, args)]
 
 
+def _linked_part(raw: str) -> str:
+    """'/var/run -> /run' for the first link on the way to this path; empty when there is none."""
+    current = Path("/")
+    for part in [p for p in Path(raw).parts if p not in ("/", "")]:
+        current = current / part
+        if current.is_symlink():
+            return "%s -> %s" % (current, os.path.realpath(str(current)))
+    return ""
+
+
+def path_refusal(operand: str) -> str:
+    """Why a file of this host is not opened under this path."""
+    from urllib.parse import unquote
+
+    raw = str(operand or "")
+    if unquote(raw) != raw:
+        return "path contains an encoded character (%XX); name the file as it is on the host"
+    link = _linked_part(raw) if raw.startswith("/") and "\x00" not in raw else ""
+    if link:
+        return ("path goes through a link (%s); use the real path in the request and in the AI Access Rule" % link)
+    return "path is outside allowed scope"
+
+
 def _decoded_absolute_path(operand: str) -> Optional[str]:
     from urllib.parse import unquote
 
-    raw = unquote(unquote(str(operand or "")))
+    raw = str(operand or "")
+    if unquote(raw) != raw:
+        return None  # the file of the decoded name is another file than the one that was named
     if not raw or "\x00" in raw:
         return None
     if not raw.startswith("/"):
@@ -10542,10 +10620,10 @@ def windows_path_allowed(operand: str, patterns: list[str]) -> bool:
 def validate_safe_path(operand: str, patterns: list[str], *, must_exist: bool = False) -> Path:
     raw = _decoded_absolute_path(operand)
     if not raw:
-        raise ControlPlaneError("path must be absolute")
+        raise ControlPlaneError("path must be absolute" if "%" not in str(operand) else path_refusal(operand))
     walked = _walk_no_symlink(raw)
     if walked is None:
-        raise ControlPlaneError("path is outside allowed scope")
+        raise ControlPlaneError(path_refusal(raw))
     if not path_allowed(str(walked), patterns):
         raise ControlPlaneError("path is outside allowed scope")
     if must_exist and not walked.exists():

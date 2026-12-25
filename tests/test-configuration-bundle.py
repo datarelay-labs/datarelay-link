@@ -333,7 +333,7 @@ class ConfigurationBundleTests(unittest.TestCase):
         self.assertEqual(result["status"], "APPLIED")
         self.assertIsNotNone(self.plane.get_object("cli-obj"))
 
-    def test_cancelled_apply_returns_zero_and_preserves_state(self):
+    def test_declined_apply_reports_that_nothing_was_applied(self):
         raw = _public_bundle("cancelled-obj", "198.51.100.44")
         path = Path(self.tmp) / "cancelled.yaml"
         path.write_text(raw, encoding="utf-8")
@@ -344,7 +344,7 @@ class ConfigurationBundleTests(unittest.TestCase):
                 root=self.tmp,
                 plane=self.plane,
             )
-        self.assertEqual(rc, 0, err.getvalue() or out.getvalue())
+        self.assertEqual(rc, 1, err.getvalue() or out.getvalue())
         self.assertIn("Cancelled", out.getvalue())
         self.assertIsNone(self.plane.get_object("cancelled-obj"))
 

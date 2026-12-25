@@ -65,7 +65,7 @@ class CompletionInventoryTests(unittest.TestCase):
             "permission-group": ["members"],
             "permission-object": ["permissions"],
             "internet-access": ["mode", "source", "destination", "service", "expires", "enabled", "disabled"],
-            "ai-access": ["source", "destination", "permission", "paths", "accounts", "default-account", "execution", "expires", "enabled", "disabled"],
+            "ai-access": ["source", "destination", "permission", "paths", "accounts", "default-account", "execution", "job-timeout", "expires", "enabled", "disabled"],
             "remote-service": ["destination", "service", "hostname", "publication", "application", "public-scheme", "tls",
                                "origin-host", "origin-tls-name", "origin-trust", "enabled", "disabled"],
         }.items():

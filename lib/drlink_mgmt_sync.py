@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import socketserver
 import ssl
 import sys
@@ -509,8 +510,8 @@ def use_live_mgmt_path(root: Optional[str] = None) -> bool:
 
 
 def mgmt_insecure_tls_enabled() -> bool:
-    """True only when the explicit lab/test TLS override is set."""
-    return str(os.environ.get("DRLINK_MGMT_INSECURE") or "").strip().lower() in _INSECURE_FLAGS
+    """True only when the explicit lab/test TLS override is set, in a test root."""
+    return bool(os.environ.get("DRLINK_TEST_ROOT")) and str(os.environ.get("DRLINK_MGMT_INSECURE") or "").strip().lower() in _INSECURE_FLAGS
 
 
 def allocator_ca_path(root: Optional[str] = None) -> Optional[Path]:
@@ -965,14 +966,17 @@ def _request_json(
     *,
     root: Optional[str] = None,
     timeout: float = 8.0,
+    changes: Optional[bool] = None,
 ) -> dict:
     parsed_url = urlparse(url)
+    # A question can be a POST as well. What went wrong with one has changed nothing.
+    mutating = method.upper() != "GET" if changes is None else changes
     path = parsed_url.path
     uei_claim = (method.upper() == 'POST' and path == '/v1/ai-jobs/claim'
                  and isinstance(body,dict) and 'execution' in body)
     if uei_claim and not _load_response_mac(root):
         raise MgmtSyncError('Account-bound execution requires an enrolled response key')
-    pending_web_write = method.upper() != "GET" and (path == "/v1/web-publications" or path.startswith("/v1/web-publications/"))
+    pending_web_write = mutating and (path == "/v1/web-publications" or path.startswith("/v1/web-publications/"))
     epoch_port_write = method.upper() != "GET" and isinstance(body,dict) and "expected_server_epoch" in body and (
         path == "/v1/remote-services" or path.startswith("/v1/remote-services/"))
     if pending_web_write or epoch_port_write:
@@ -1047,7 +1051,7 @@ def _request_json(
                 "ERROR:\nDRLink Server management is temporarily busy.\n\n"
                 "Retry the operation shortly. No changes were applied."
             ) from exc
-        if method.upper() == "GET" and code in (502, 503, 504):
+        if not mutating and code in (502, 503, 504):
             raise MgmtUnavailableError(
                 "ERROR:\nDRLink Server management is temporarily unavailable (%s).\n\n"
                 "Retry after the Server management service recovers.\n\nNo changes were applied." % code
@@ -1057,7 +1061,7 @@ def _request_json(
             % (code, (parsed_error or detail).strip() or exc.reason)
         ) from exc
     except Exception as exc:
-        if method.upper() != "GET":
+        if mutating:
             raise MgmtNoAnswerError(
                 "ERROR:\nDRLink Server management response was not received.\n\n"
                 "The Server may have applied the requested change before the response was lost.\n"
@@ -1068,7 +1072,6 @@ def _request_json(
             "ERROR:\nDRLink Server management path is unreachable.\n\n%s\n\nNo changes were applied."
             % exc
         ) from exc
-    mutating = method.upper() != "GET"
     if not raw:
         if native_https:
             session.close()
@@ -1216,7 +1219,8 @@ def preview_web_name_on_server(catalog, *, root=None, name, hostname="auto"):
     if type(catalog.get("pendingWebNames")) is not int or catalog["pendingWebNames"] != 1:
         return None
     result = _request_json("POST", _pending_web_base(root, catalog["pendingWebPublicationEpoch"])+"/v1/web-publications",
-                           {"protocol_version":1,"preview":{"name":name,"hostname":hostname}}, root=root, timeout=25.0)
+                           {"protocol_version":1,"preview":{"name":name,"hostname":hostname}}, root=root, timeout=25.0,
+                           changes=False)
     if (not isinstance(result.get("hostname"),str) or result.get("hostname_intent") not in ("auto","explicit")
             or not isinstance(result.get("dns"),dict)):
         raise MgmtSyncError("Invalid hostname preview from the Server")
@@ -3507,7 +3511,7 @@ def resume_deferred_ai_claim(plane, auth, limit, expired, execution=None):
     except ControlPlaneError as exc:
         return 400, {"error": str(exc)}
     except Exception as exc:
-        return 500, {"error": str(exc)}
+        return 500, _internal_error(exc)
 
 
 def server_complete_ai_job(plane, auth: MgmtAuthContext, body: dict) -> dict:
@@ -3846,7 +3850,7 @@ class _MgmtHandler(BaseHTTPRequestHandler):
         try:
             self._dispatch("GET", b"")
         except Exception as exc:
-            self._send(500, {"error": str(exc)})
+            self._send(500, _internal_error(exc))
 
     def do_POST(self):  # noqa: N802
         try:
@@ -3854,14 +3858,14 @@ class _MgmtHandler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length) if length > 0 else b"{}"
             self._dispatch("POST", raw)
         except Exception as exc:
-            self._send(500, {"error": str(exc)})
+            self._send(500, _internal_error(exc))
 
     def do_DELETE(self):  # noqa: N802
         try:
             length = int(self.headers.get("Content-Length") or "0")
             self._dispatch("DELETE", self.rfile.read(length) if length else b"")
         except Exception as exc:
-            self._send(500, {"error": str(exc)})
+            self._send(500, _internal_error(exc))
 
 
 def start_mgmt_server(
@@ -4059,6 +4063,13 @@ def _purge_expired_install_grants(plane) -> None:
         _LOG.warning("install grant purge failed (%s)", type(exc).__name__)
 
 
+def _internal_error(exc: BaseException) -> dict:
+    """An unexpected error belongs into the log of the Server; the Agent gets the reference to it."""
+    reference = secrets.token_hex(4)
+    _LOG.error("management request failed (reference %s)", reference, exc_info=exc)
+    return {"error": "Internal error on the Server (reference %s). The log of the Server has the details." % reference}
+
+
 def handle_allocator_http(
     plane,
     method: str,
@@ -4193,5 +4204,5 @@ def handle_allocator_http(
     except json.JSONDecodeError:
         return 400, {"error": "invalid JSON"}
     except Exception as exc:
-        return 500, {"error": str(exc)}
+        return 500, _internal_error(exc)
     return None

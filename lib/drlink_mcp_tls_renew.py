@@ -30,6 +30,8 @@ def main() -> int:
     try:
         result = mcp_tls.renew_if_due(plane, root, reload=True)
         reason = "renewed" if result.get("renewed") else result.get("reason") or "skipped"
+        if result.get("failure_class"):
+            reason += " (%s%s)" % (result["failure_class"], ": " + result["detail"] if result.get("detail") else "")
         sys.stdout.write("MCP TLS renewal: %s\n" % reason)
         web=mcp_tls.renew_remote_service_acme_if_due(plane)
         sys.stdout.write("Remote Service ACME renewal: renewed=%d failed=%d deferred=%d\n" %

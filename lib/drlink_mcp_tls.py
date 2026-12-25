@@ -1586,7 +1586,7 @@ def stop_wildcard_renewal(root) -> dict:
                 try:
                     dns01.remove_left_records(root,dns01.provider(settings))
                 except dns01.Dns01Error as exc:
-                    left=str(exc)
+                    left="%s; remove at the provider: %s" % (exc,", ".join(dns01.forget_left_records(root)) or "-")
             dns01.remove_settings(root)
             with acquire_lifecycle_lock(_root(root)),_remote_certificate_registry_lock(root):
                 kept=None
@@ -3856,6 +3856,32 @@ def import_user_certificate(
         raise McpTlsError(str(exc), failure_class="TLS_LOCK_TIMEOUT") from exc
 
 
+def _record_refused_renewal(plane, root, before, now, failure_class) -> None:
+    """A renewal that was refused before its attempt began has not recorded anything itself."""
+    try:
+        with acquire_lifecycle_lock(root):
+            state = load_state(plane)
+            if state != before:
+                return
+            state["last_failure_class"] = failure_class
+            state["last_failure_at"] = now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            save_state(plane, state)
+            _audit(plane, "renewal_failed", hostname=state.get("hostname") or "", mode=state.get("mode") or "",
+                   result="failed", failure_class=failure_class)
+    except LockTimeout:
+        _LOG.warning("MCP TLS renewal was refused (%s); another operation holds the state", failure_class)
+
+
+def mcp_url(host, root) -> str:
+    """The public address of the MCP service under its own hostname."""
+    from frp_server_config import load_config
+    try:
+        port = int(load_config(Path(root) / "etc/drlink/config.json").get("frp_control_public_port") or 443)
+    except (OSError, ValueError, TypeError):  # a ConfigError is a ValueError
+        port = 443
+    return "https://%s%s/mcp" % (host, "" if port == 443 else ":%d" % port)
+
+
 def renew_if_due(
     plane,
     root=None,
@@ -3936,6 +3962,8 @@ def renew_if_due(
     except McpTlsError as exc:
         # The attempt owner records its outcome before releasing lifecycle.
         # A busy/superseded attempt must not write stale backoff or cert state.
+        if exc.failure_class not in ("TLS_LOCK_TIMEOUT", "TLS_ISSUANCE_SUPERSEDED"):
+            _record_refused_renewal(plane, root, state, now, exc.failure_class)
         return {"renewed": False, "reason": "failed", "failure_class": exc.failure_class, "detail": str(exc),
                 "state": load_state(plane)}
 
@@ -4056,7 +4084,7 @@ def status_view(plane, root=None) -> dict:
         not deployment_mode or deployment_mode in ("single443", "enterprise", "enterprisesingle443")
     )
     if host and frontend_available:
-        url = "https://%s/mcp" % host
+        url = mcp_url(host, root)
     elif deployment_mode is None:
         url = "Unable to determine (deployment mode unavailable)"
     elif host:

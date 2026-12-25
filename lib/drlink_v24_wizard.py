@@ -2672,6 +2672,8 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
                 "Enabled      : %s" % ("YES" if enabled else "NO"),
                 "Hostname     : %s" % (hostname or "-"),
                 "Apply        : queued for owning Agent; no access policy change",
+                *(v24.remote_service_retarget_notice(plane, name, destination=destination, service=service,
+                                                     client_id=client["id"]) or "").splitlines(),
             ], offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=False) in ("tcp","http","https"))
             if action == "web":
                 return _reviewed_web_wizard(plane,io,name,client=client,initial=session.draft)

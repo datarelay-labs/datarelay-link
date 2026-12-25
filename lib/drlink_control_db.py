@@ -1800,41 +1800,47 @@ def initialize(conn: sqlite3.Connection) -> None:
             setattr(conn, _AI_JOBS_SCHEMA_MARK, cookie)
         return
     if found == 0:
-        execute_schema_script(conn, SCHEMA_SQL)
-        ensure_v2_schema(conn)
-        ensure_agent_lifecycle_schema(conn)
-        now = utc_now_iso()
+        # One commit from the first table to the version: an interrupted or a second opener finds all or nothing.
         with ConnectionWriter(conn).batch():
-            conn.execute(
-                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-                (1, "initial_control_plane", now),
-            )
-            conn.execute(
-                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-                (2, "v24_canonical_objects_policy", now),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
-                ("schema_version", str(SCHEMA_VERSION)),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
-                ("created_at", now),
-            )
-            for plane, status in (
-                ("remote", "active"),
-                ("internet", "active"),
-                ("ai", "not_configured"),
-            ):
-                conn.execute(
-                    "INSERT OR REPLACE INTO runtime_generations"
-                    "(plane, db_revision, generation, status, artifact_path, activated_at, error) "
-                    "VALUES (?, 0, 0, ?, '', ?, '')",
-                    (plane, status, now),
-                )
-            integrity_check(conn)
-        ensure_ai_auth_schema(conn)
-        return
+            found = current_schema_version(conn)
+            if found == 0:
+                execute_schema_script(conn, SCHEMA_SQL)
+                ensure_v2_schema(conn)
+                ensure_agent_lifecycle_schema(conn)
+                now = utc_now_iso()
+                with ConnectionWriter(conn).batch():
+                    conn.execute(
+                        "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                        (1, "initial_control_plane", now),
+                    )
+                    conn.execute(
+                        "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                        (2, "v24_canonical_objects_policy", now),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
+                        ("schema_version", str(SCHEMA_VERSION)),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
+                        ("created_at", now),
+                    )
+                    for plane, status in (
+                        ("remote", "active"),
+                        ("internet", "active"),
+                        ("ai", "not_configured"),
+                    ):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO runtime_generations"
+                            "(plane, db_revision, generation, status, artifact_path, activated_at, error) "
+                            "VALUES (?, 0, 0, ?, '', ?, '')",
+                            (plane, status, now),
+                        )
+                    integrity_check(conn)
+                ensure_ai_auth_schema(conn)
+        if found == 0:
+            return
+        return initialize(conn)
     if found == 1:
         ensure_v2_schema(conn)
         ensure_agent_lifecycle_schema(conn)

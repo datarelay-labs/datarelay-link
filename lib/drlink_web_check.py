@@ -30,6 +30,10 @@ NOT_ALLOWED, SERVICE_FAILED = "NOT_ALLOWED", "SERVICE_FAILED"
 NOT_CHECKED = "NOT_CHECKED"
 VISITORS = "var/log/drlink-web/connections.jsonl"
 TIMEOUT = 5.0
+# A service that sends its answer byte by byte must not hold up the check of all other names.
+ANSWER_SECONDS = 15.0
+# How long the visit of an allowed visitor speaks for a name that this Server may not visit itself.
+VISITOR_SECONDS = 86400
 # How soon a name is looked at again once it is verified, and at most until then.
 AGAIN, SOON = 300.0, 30.0
 STALE = 3 * AGAIN
@@ -45,8 +49,12 @@ _REPLIES = {        # what the relay itself answers; anything else came from the
 def _exchange(sock, hostname) -> tuple:
     sock.sendall(("GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: DataRelay-Link-check\r\nAccept: */*\r\nConnection: close\r\n\r\n"
                   % hostname).encode())
-    data = b""
+    data, until = b"", time.monotonic() + ANSWER_SECONDS
     while len(data) < 65536:
+        left = until - time.monotonic()
+        if left <= 0:
+            return SERVICE_FAILED, "The service did not finish its answer within %d seconds" % ANSWER_SECONDS
+        sock.settimeout(min(TIMEOUT, left))
         part = sock.recv(16384)
         if not part:
             break
@@ -190,12 +198,19 @@ def check(root, entry, lookup, *, fingerprint=None, since=0, ready=None, go=visi
         if seen["state"] == UNREACHABLE and address not in own:
             # Many routers do not lead a host back to its own public address. The
             # Agents already reach this Server there, so its own door is tested.
-            seen = go("127.0.0.1", name, **options)
+            elsewhere, seen = seen, go("127.0.0.1", name, **options)
+            if entry["scheme"] == "http" and seen["state"] == VERIFIED:
+                # Agents come through the HTTPS port. That says nothing about port 80.
+                if visitor_seen(root, name, max(since, began - VISITOR_SECONDS)).get("decision") != "ALLOW":
+                    seen = {"state": UNREACHABLE, "detail": "%s from this Server itself; whether port 80 is open from "
+                                                            "outside could not be confirmed" % elsewhere["detail"]}
         if entry["tls_mode"] == "passthrough" and seen["state"] in (TLS_FAILED, SERVICE_FAILED) and visitor_seen(
                 root, name, began - 1).get("reason") == "SOURCE_NOT_ALLOWED":
             seen = {"state": NOT_ALLOWED, "detail": _REPLIES[b"Access is not permitted\n"][1]}
-        if seen["state"] == NOT_ALLOWED and visitor_seen(root, name, since).get("decision") == "ALLOW":
-            seen = {**seen, "state": VERIFIED, "detail": "An allowed visitor has used the name"}
+        if seen["state"] == NOT_ALLOWED and visitor_seen(
+                root, name, max(since, began - VISITOR_SECONDS)).get("decision") == "ALLOW":
+            seen = {**seen, "state": VERIFIED, "detail": "An allowed visitor has used the name within the last day; "
+                                                         "this Server itself may not visit it"}
         if seen["state"] != VERIFIED:
             break
     return {**result, **seen}
@@ -214,7 +229,8 @@ def advise(result, entry, config) -> str:
             return "The target itself serves this name; give it a certificate for %s" % name
         return "Check: system certificate remote-service status"
     if state == UNREACHABLE:
-        return "Open this port on the way to this Server"
+        return "Open this port on the way to this Server" + (
+            "; a visit from outside confirms it" if entry["scheme"] == "http" else "")
     if state == SERVICE_FAILED:
         return "Check the service on the Agent"
     return ""

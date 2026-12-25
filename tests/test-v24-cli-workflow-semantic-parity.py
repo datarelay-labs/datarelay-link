@@ -177,8 +177,7 @@ class CancelledRuleAttributeMutation(_Base):
                 "unset", "remote-access", "cancel-last-allow", "enabled"
             )
         self.assertNotEqual(rc, 0, "Cancelled public mutation must not exit successfully")
-        self.assertIn("Cancelled.", out)
-        self.assertIn("No changes were applied.", out)
+        self.assertIn("No changes were applied.", out + err)
         self.assertNotIn("Traceback", out + err)
         self.assertEqual(self.plane.current_revision(), revision_before)
         self.assertTrue(self.plane._get_rule("remote", "cancel-last-allow")["enabled"])

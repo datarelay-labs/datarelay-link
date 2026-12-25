@@ -57,7 +57,7 @@ frpctl_lib_candidate() { printf '%s/%s' "$LIB" "$1"; }
         output=[]
         io=wizard.ScriptedIO(['c'],out=output)
         with mock.patch.object(wizard,'_io',return_value=io), mock.patch.object(wizard.v24,'get_service_object',return_value=None):
-            self.assertEqual(wizard.run_service_object_wizard(mock.Mock(),'cancelled-probe'),0)
+            self.assertEqual(wizard.run_service_object_wizard(mock.MagicMock(),'cancelled-probe'),0)
         message='\n'.join(output)
         self.assertIn('destination service port',message)
         self.assertIn('public port from the Fixed TCP pool',message)

@@ -281,7 +281,7 @@ class PublicCommandInventory(unittest.TestCase):
                                 for value in values:
                                     self.assertIn(str(value), rendered)
                         checked += 1
-        self.assertEqual(checked, 45)
+        self.assertEqual(checked, 46)
 
     def test_question_help_exposes_every_positional_argument_stage(self):
         sample = {
@@ -450,7 +450,7 @@ class PublicCommandInventory(unittest.TestCase):
                                 )
                                 for value in values:
                                     self.assertIn(value, enum, (line, field))
-        self.assertEqual(checked, 45)
+        self.assertEqual(checked, 46)
 
     def test_quoted_paths_with_spaces_remain_one_argument_and_bad_quotes_fail_closed(self):
         cases = (

@@ -669,6 +669,32 @@ class SharedRateLimiter:
         return over
 
 
+def _command_text(arguments: dict) -> str:
+    """The command of a call as one line; files and other operations have none."""
+    command = arguments.get("command")
+    if command is None and isinstance(arguments.get("argv"), list):
+        command = " ".join(shlex.quote(str(part)) for part in arguments["argv"])
+    return " ".join(str(command or "").split())
+
+
+def _audit_operand(account, uid, operand, command: str) -> str:
+    """Who did what where, in one form for the Server and for Managed Hosts."""
+    who = "account=%s" % account if account else ""
+    if account and uid is not None:
+        who += " uid=%s" % uid
+    return " ".join(part for part in (who, str(operand or ""), command and "command: " + command) if part)
+
+
+def _outcome(payload: dict) -> str:
+    """What the audit keeps of a result: the exit status and the size of a file, never the content."""
+    parts = []
+    if payload.get("exit_status") is not None:
+        parts.append("exit %s" % payload["exit_status"])
+    if isinstance(payload.get("bytes"), int):
+        parts.append("%d bytes" % payload["bytes"])
+    return ", ".join(parts)
+
+
 class MCPBridge:
     def __init__(self, root: Optional[str] = None, plane: Optional[ControlPlane] = None, *,
                  auto_agents: bool = False, native_server_runtime=None):
@@ -985,6 +1011,7 @@ class MCPBridge:
         target = v24.SERVER_SELF_TARGET
         started = time.monotonic()
         decision = None
+        correlation_id = None
         operand = ""
         payload = None
         failure = "Native full-control operation denied"
@@ -1055,6 +1082,13 @@ class MCPBridge:
                 raise full.FullControlDenied("AI Access: " + decision["reason_code"] + hint)
             account = accounts[decision["account"]]
             patterns = list(decision["patterns"])
+            if name in command_tools or name == "server_job_input" or operation in ("write_file", "upload_file", "delete_file"):
+                # As for a Managed Host: what is not on record is not started.
+                correlation_id = _new_correlation_id()
+                self.plane.record_ai_activity(
+                    principal=principal["name"], endpoint=target, capability=name, result="DISPATCHING",
+                    rule=self._rule_name(decision), correlation_id=correlation_id,
+                    operand=_audit_operand(account.name, account.uid, operand, _command_text(arguments)))
             if capability == "exec":
                 operand = operand if operand is not None else full.default_cwd(account)
                 # Initial working directory authorization is not a sandbox for
@@ -1096,12 +1130,19 @@ class MCPBridge:
         audit_operand = operand or ""
         if decision and decision.get("account"):
             selected = accounts[decision["account"]]
-            audit_operand = "account=%s uid=%s %s" % (selected.name, selected.uid, audit_operand)
-        self.plane.record_ai_activity(
-            principal=principal["name"], endpoint=target, capability=name, result=result,
-            rule=self._rule_name(decision), operand=audit_operand or None,
-            duration_ms=int((time.monotonic() - started) * 1000),
-        )
+            audit_operand = _audit_operand(selected.name, selected.uid, operand, _command_text(arguments))
+        try:
+            self.plane.record_ai_activity(
+                principal=principal["name"], endpoint=target, capability=name, result=result,
+                rule=self._rule_name(decision), operand=audit_operand or None, correlation_id=correlation_id,
+                duration_ms=int((time.monotonic() - started) * 1000), outcome=_outcome(payload or {}),
+            )
+        except Exception as exc:
+            if result != "ALLOW" or correlation_id is None:
+                raise
+            # It has run, and the intent is on record: the caller keeps the job and its result.
+            _log_internal_error(exc, tool=name, correlation_id=correlation_id, what="completion audit write failed")
+            payload = dict(payload, audit_status="failed", retryable=False)
         if result != "ALLOW":
             return _text_result(result + ": " + failure, is_error=True)
         return _structured_result(payload)
@@ -1190,6 +1231,7 @@ class MCPBridge:
         if "run_as" in arguments:
             return _text_result("DENY: execution account selection is unavailable on the restricted Server executor", is_error=True)
         target = v24.SERVER_SELF_TARGET
+        correlation_id = None
         start = time.monotonic()
         local_actions = {
             "server_read_file": ("read_file", "read_file"),
@@ -1249,23 +1291,38 @@ class MCPBridge:
                         request["path"] = arguments.get("path")
                         if name == "server_write_file":
                             request["content"] = arguments.get("content")
+                    if name != "server_read_file":
+                        correlation_id = _new_correlation_id()
+                        self.plane.record_ai_activity(
+                            principal=principal["name"], endpoint=target, capability=name, result="DISPATCHING",
+                            rule=self._rule_name(decision), operand=operand or None, correlation_id=correlation_id)
                     try:
                         payload = execute_as_unprivileged_user(request)
                         result = "ALLOW"
-                    except (ExecutorDenied, OSError, ValueError, TypeError):
-                        reason = "Server-local executor denied or could not complete operation"
+                    except ExecutorDenied as exc:
+                        reason = "Server-local executor: %s" % exc
+                    except (OSError, ValueError, TypeError):
+                        reason = "Server-local executor could not complete the operation"
             else:
                 reason = ("AI Access path scope denied" if decision.get("path_ok") is False and decision.get("matched_rules")
                           else "AI Access implicit DENY")
-        self.plane.record_ai_activity(
-            principal=principal["name"],
-            endpoint=target,
-            capability=name,
-            result=result,
-            rule=self._rule_name(decision),
-            operand=operand or None,
-            duration_ms=int((time.monotonic() - start) * 1000),
-        )
+        try:
+            self.plane.record_ai_activity(
+                principal=principal["name"],
+                endpoint=target,
+                capability=name,
+                result=result,
+                rule=self._rule_name(decision),
+                operand=operand or None,
+                duration_ms=int((time.monotonic() - start) * 1000),
+                correlation_id=correlation_id,
+                outcome=_outcome(payload or {}),
+            )
+        except Exception as exc:
+            if result != "ALLOW" or correlation_id is None:
+                raise
+            _log_internal_error(exc, tool=name, correlation_id=correlation_id, what="completion audit write failed")
+            payload = dict(payload, audit_status="failed", retryable=False)
         if result != "ALLOW":
             return _text_result("DENY: " + reason, is_error=True)
         return _structured_result(payload)
@@ -1385,13 +1442,14 @@ class MCPBridge:
         try:
             with self._dispatch_slot('exec'):
                 with self._lock, self.plane.batch():
-                    self.plane._uei_job_authority(principal['id'],target['id'],client['id'],'exec',args)
+                    grant = self.plane._uei_job_authority(principal['id'],target['id'],client['id'],'exec',args)
                     if not self._reserve_managed_job(job_id,principal['id'],client['id'],timeout,locked=True):
                         raise ControlPlaneError('Managed Host long-job concurrency quota reached')
                     self.plane.enqueue_uei_job(principal_id=principal['id'],endpoint_object_id=target['id'],
                         client_id=client['id'],capability='exec',arguments=args,correlation_id=correlation_id)
                     self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
-                        capability='exec',result='DISPATCHING',operand='job_start',correlation_id=correlation_id)
+                        capability='exec',result='DISPATCHING',correlation_id=correlation_id,
+                        operand=_audit_operand(grant['account'],grant['identity']['uid'],grant['operand'],command))
         except ControlPlaneError as exc:
             return self._uei_refusal(principal,target,client,'exec',exc)
         # Queue admission is not proof of a running process; do not wait for
@@ -1744,7 +1802,7 @@ class MCPBridge:
             return _text_result("DENY: unknown capability", is_error=True)
         if name == "list_hosts":
             hosts = []
-            decision = None
+            rules = []
             for obj in self.plane.list_objects():
                 if obj["type"] != "managed_endpoint":
                     continue
@@ -1753,6 +1811,8 @@ class MCPBridge:
                     decision = self._authorize(principal, obj["name"], cap)
                     if decision["action"] == "ALLOW":
                         allowed = True
+                        if self._rule_name(decision) not in rules:
+                            rules.append(self._rule_name(decision))
                         break
                 if allowed:
                     client = None
@@ -1774,7 +1834,7 @@ class MCPBridge:
                 endpoint="*",
                 capability="list_hosts",
                 result="ALLOW" if hosts else "DENY",
-                rule=self._rule_name(decision),
+                rule=", ".join(str(rule) for rule in rules if rule),
             )
             return _structured_result({"hosts": hosts}, text=json.dumps(hosts, indent=2))
         endpoint = str(arguments.get("endpoint") or arguments.get("host") or "")
@@ -1976,6 +2036,7 @@ class MCPBridge:
                     operand=operand,
                     duration_ms=duration_ms,
                     correlation_id=correlation_id,
+                    outcome=_outcome(payload),
                 )
             except Exception as exc:
                 # The command has run: a failed completion write never replaces its result.
@@ -2022,6 +2083,7 @@ class MCPBridge:
     def _call_uei_operation(self, principal, target, client, capability, arguments, started):
         """Reuse existing dispatch admission, durable queue, result and audit lifecycle."""
         operand = arguments.get('cwd') if capability=='exec' else arguments.get('path')
+        operand = _audit_operand(arguments.get('run_as'),None,operand,_command_text(arguments))
         with self._dispatch_slot(capability):
             correlation_id = _new_correlation_id()
             self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
@@ -2036,10 +2098,13 @@ class MCPBridge:
                 return self._uei_refusal(principal,target,client,capability,exc)
             result = payload.get('result') or 'ALLOW'
             safe = dict(payload)
+            grant = self.plane.ai_job_execution(job_id)
+            if grant:
+                operand = _audit_operand(grant['account'],grant['identity']['uid'],grant['operand'],_command_text(arguments))
             try:
                 self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
                     capability=capability,result=result,operand=operand,correlation_id=correlation_id,
-                    duration_ms=int((time.monotonic()-started)*1000))
+                    outcome=_outcome(payload),duration_ms=int((time.monotonic()-started)*1000))
             except Exception as exc:
                 _log_internal_error(exc,tool=capability,correlation_id=correlation_id,job_id=job_id,
                                     what='completion audit write failed')

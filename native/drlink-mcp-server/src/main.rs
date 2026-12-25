@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -50,6 +51,17 @@ fn rpc_error(id: &Value, code: i64, message: &str, data: Option<Value>) -> Value
         error["data"] = data;
     }
     json!({"jsonrpc":"2.0", "id":id, "error":error})
+}
+
+/// Set once when the service is told to stop.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Every limit counts one minute at most, so that is when a refused caller may come again.
+async fn tell_when(mut response: Response) -> Response {
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        response.headers_mut().entry(header::RETRY_AFTER).or_insert(HeaderValue::from_static("60"));
+    }
+    response
 }
 
 fn server_info() -> Value {
@@ -1231,7 +1243,9 @@ async fn mcp(
                 json!({"protocolVersion":negotiated,"capabilities":{"tools":{}},"serverInfo":server_info(),"instructions":INSTRUCTIONS}),
             ))
         }
-        "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+        // A notification has no answer, not even that it is unknown. A cancelled call goes on
+        // to its own time limit; server_job_stop and job_stop end a command.
+        name if name.starts_with("notifications/") => return StatusCode::ACCEPTED.into_response(),
         "ping" => Some(if id.is_null() {
             json!({})
         } else {
@@ -1269,7 +1283,17 @@ async fn mcp(
                 )
                     .into_response();
             };
-            let arguments = args.get("arguments").cloned().unwrap_or(json!({}));
+            let arguments = match args.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::Object(given)) => Value::Object(given.clone()),
+                Some(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(rpc_error(&id, -32602, "arguments must be an object", None)),
+                    )
+                        .into_response()
+                }
+            };
             match control_call(
                 &state,
                 json!({"op":"call_tool","bearer":token,"name":name,"arguments":arguments}),
@@ -1304,7 +1328,14 @@ async fn mcp(
                         ),
                     ))
                 }
-                _ => {
+                // The control plane has answered, so it is there; it did not accept the call.
+                Ok(reply) => Some(rpc_error(
+                    &id,
+                    -32602,
+                    "invalid params",
+                    Some(json!({"reason":reply.get("kind")})),
+                )),
+                Err(_) => {
                     return (
                         StatusCode::SERVICE_UNAVAILABLE,
                         Json(rpc_error(&id, -32603, "control plane unavailable", None)),
@@ -1512,6 +1543,10 @@ async fn run_server() {
         }
     };
     let child_pid = child.id().unwrap_or(0);
+    tokio::spawn(async {
+        shutdown_signal().await;
+        STOPPING.store(true, Ordering::SeqCst);
+    });
     if let Err(error) = drop_privileges() {
         eprintln!("DRLink MCP startup failed: {error}");
         terminate_child(child).await;
@@ -1534,6 +1569,11 @@ async fn run_server() {
             Err(_) => "local control adapter could not be monitored".to_string(),
         }),
     };
+    // A stop reaches the control adapter as well. That it ends, or no longer proves itself, is then right.
+    if server_result.is_err() && !STOPPING.load(Ordering::SeqCst) {
+        sleep(Duration::from_millis(300)).await; // both get the signal; the other one may be faster
+    }
+    let server_result = if STOPPING.load(Ordering::SeqCst) { Ok(()) } else { server_result };
     if let Err(error) = server_result {
         eprintln!("DRLink MCP server failed: {error}");
         terminate_child(child).await;
@@ -1623,6 +1663,7 @@ async fn serve(listener: TcpListener, socket: PathBuf, public_base: String) -> R
             }),
         )
         .layer(DefaultBodyLimit::max(2_000_000))
+        .layer(axum::middleware::map_response(tell_when))
         .with_state(state);
     axum::Server::from_tcp(
         listener

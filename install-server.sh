@@ -1995,20 +1995,7 @@ frp_acquire_server_lock() {
     chmod 600 "$lock" 2>/dev/null || true
     return 0
   fi
-  # A PID check followed by recursive deletion is racy: another lifecycle
-  # process can replace the directory between the check and removal. Fail
-  # closed and require operator review of any existing portable lock.
-  if [[ -d "${lock}.dir" ]]; then
-    pid="$(cat "${lock}.dir/pid" 2>/dev/null || true)"
-    echo "ERROR: shared host-role directory lock exists (owner PID ${pid:-unknown}); inspect and clear it only after confirming no lifecycle operation is active." >&2
-    return 1
-  fi
-  if ! mkdir "${lock}.dir" 2>/dev/null; then
-    echo "ERROR: another server install or lifecycle operation is already running." >&2
-    return 1
-  fi
-  printf '%s\n' "$$" >"${lock}.dir/pid"
-  return 0
+  frp_acquire_host_role_directory_lock "$lock"
 }
 
 frp_release_server_lock() {

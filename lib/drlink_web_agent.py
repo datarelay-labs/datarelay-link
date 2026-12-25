@@ -17,6 +17,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -123,7 +124,9 @@ class Launchd:
                 self.run("dscl", ".", "-create", record, key, str(value))
 
     def running(self):
-        return self.run("launchctl", "print", "system/" + self.label, check=False)
+        shown = subprocess.run(["launchctl", "print", "system/" + self.label], capture_output=True, text=True, check=False)
+        # A job that ends again and again is loaded as well; only its state tells that it runs.
+        return shown.returncode == 0 and re.search(r"^\s*state = running\s*$", shown.stdout, re.M) is not None
 
     def start(self):
         import plistlib
@@ -348,13 +351,20 @@ webServer.password = %s
                      **{k: connection[k] for k in ("identity", "server_host", "server_port", "tls_name")}}
             # An empty digest marks an update that frpc may not have been told of.
             unfinished = bool(previous) and previous["digest"] == ""
-            if previous and not restart:
-                self._write("state.json", json.dumps({**previous, "digest": ""}), 0o600)
+            # A restart gets a new admin port: it is on record before frpc uses it.
+            self._write("state.json", json.dumps({**(previous if previous and not restart else state), "digest": ""}), 0o600)
             reload = self._write("frpc.toml", self.config(connection, state)) or unfinished
             if restart:
                 self.service.start()
             elif reload:
-                self.admin(state, "/api/reload")
+                try:
+                    self.admin(state, "/api/reload")
+                except OSError:
+                    # Nothing, or another program, answers at the recorded port.
+                    state["admin_port"] = self._free_port()
+                    self._write("state.json", json.dumps({**state, "digest": ""}), 0o600)
+                    self._write("frpc.toml", self.config(connection, state))
+                    self.service.start()
             self._write("state.json", json.dumps({**state, "digest": connection["digest"]}), 0o600)
             return "UPDATED"
 

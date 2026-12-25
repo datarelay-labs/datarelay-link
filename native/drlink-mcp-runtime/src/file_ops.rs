@@ -20,6 +20,11 @@ pub const CHANGED: i32 = -5;
 pub const HARD_LINK: i32 = -6;
 pub const UNSAFE_OVERWRITE: i32 = -7;
 pub const OWNER: i32 = -8;
+pub const NO_SPACE: i32 = -9;
+pub const READ_ONLY: i32 = -10;
+pub const NAME_TOO_LONG: i32 = -11;
+pub const IO_FAILED: i32 = -12;
+const EXISTS: i32 = -13; // only between the steps of a write
 
 type Result<T> = std::result::Result<T, i32>;
 
@@ -29,11 +34,53 @@ const SEARCH: libc::c_int = libc::O_PATH;
 const SEARCH: libc::c_int = libc::O_SEARCH;
 
 fn err() -> i32 {
-    if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-        MISSING
-    } else {
-        DENIED
+    code(&io::Error::last_os_error())
+}
+/// What kept the operation from being done, as far as somebody can act on it.
+fn code(error: &io::Error) -> i32 {
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => MISSING,
+        Some(libc::ENOSPC) | Some(libc::EDQUOT) | Some(libc::EFBIG) => NO_SPACE,
+        Some(libc::EROFS) => READ_ONLY,
+        Some(libc::ENAMETOOLONG) => NAME_TOO_LONG,
+        Some(libc::EIO) => IO_FAILED,
+        Some(libc::EEXIST) => EXISTS,
+        _ => DENIED,
     }
+}
+/// The name of the new file until it takes the place of the old one: short for every target.
+fn new_name(leaf: &CString) -> Result<CString> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    leaf.as_bytes().hash(&mut hasher);
+    name(format!(".drlink-ai-{:016x}.tmp", hasher.finish()).as_bytes())
+}
+/// Opens the new file. One that a killed write left behind goes; a write at work holds its lock.
+fn create_new(parent: RawFd, leaf: &CString) -> Result<OwnedFd> {
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+    let new = match open_at(parent, leaf, flags, 0o600) {
+        Err(EXISTS) => {
+            let left = open_at(parent, leaf, libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0)?;
+            let st = info(left.as_raw_fd())?;
+            if !regular(&st) || st.st_nlink != 1 || st.st_uid != unsafe { libc::geteuid() } {
+                return Err(UNSAFE_OVERWRITE);
+            }
+            if unsafe { libc::flock(left.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+                return Err(CHANGED);
+            }
+            check_entry(parent, leaf, Some(&st), true)?;
+            if unsafe { libc::unlinkat(parent, leaf.as_ptr(), 0) } < 0 {
+                return Err(err());
+            }
+            open_at(parent, leaf, flags, 0o600)
+        }
+        opened => opened,
+    }
+    .map_err(|failed| if failed == EXISTS { CHANGED } else { failed })?;
+    if unsafe { libc::flock(new.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+        return Err(CHANGED);
+    }
+    Ok(new)
 }
 fn name(raw: &[u8]) -> Result<CString> {
     CString::new(raw).map_err(|_| DENIED)
@@ -222,7 +269,7 @@ pub fn operate(op: u8, path: &[u8], input: &[u8]) -> Result<Output> {
             File::from(opened)
                 .take((MAX_BYTES + 1) as u64)
                 .read_to_end(&mut output.data)
-                .map_err(|_| DENIED)?;
+                .map_err(|error| code(&error))?;
             output.truncated = output.data.len() > MAX_BYTES;
             output.data.truncate(MAX_BYTES);
         }
@@ -234,13 +281,8 @@ pub fn operate(op: u8, path: &[u8], input: &[u8]) -> Result<Output> {
                 Err(code) => return Err(code),
             };
             still_parent(&parts, fd)?;
-            let tmp = name(&[b".drlink-ai-".as_slice(), leaf.as_bytes(), b".tmp"].concat())?;
-            let new = open_at(
-                fd,
-                &tmp,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
-                0o600,
-            )?;
+            let tmp = new_name(leaf)?;
+            let new = create_new(fd, &tmp)?;
             let mut cleanup = Temp {
                 parent: fd,
                 leaf: &tmp,
@@ -250,8 +292,8 @@ pub fn operate(op: u8, path: &[u8], input: &[u8]) -> Result<Output> {
             let mut file = File::from(new);
             let written = info(file.as_raw_fd())?;
             cleanup.identity = Some(written);
-            file.write_all(input).map_err(|_| DENIED)?;
-            file.sync_all().map_err(|_| DENIED)?;
+            file.write_all(input).map_err(|error| code(&error))?;
+            file.sync_all().map_err(|error| code(&error))?;
             still_parent(&parts, fd)?;
             check_entry(fd, leaf, previous.as_ref(), true)?;
             check_entry(fd, &tmp, Some(&written), true)?;
@@ -269,7 +311,7 @@ pub fn operate(op: u8, path: &[u8], input: &[u8]) -> Result<Output> {
                 keep_acl(fd, leaf, raw)?;
             }
             if unsafe { libc::renameat(fd, tmp.as_ptr(), fd, leaf.as_ptr()) } < 0 {
-                return Err(DENIED);
+                return Err(err());
             }
             cleanup.owned = false;
         }

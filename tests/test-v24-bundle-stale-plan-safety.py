@@ -508,7 +508,7 @@ class BundleStalePlanSafety(unittest.TestCase):
 """,
         )
         self.assertFalse(plan.no_change)
-        self.assertEqual(plan.security_impact, [])
+        self.assertEqual(len(plan.security_impact), 1)  # one of two blocking Rules ends
 
         # Concurrent writer disables deny2 with confirmation → deny1 is now last blocker.
         v24.set_access_rule(

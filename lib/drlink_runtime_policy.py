@@ -450,6 +450,8 @@ def authorize_remote(
         result["reason"] = evaluation.get("reason") or "REMOTE_ACCESS_ALLOW"
     else:
         result["reason"] = evaluation.get("reason") or REASON_POLICY_DENY
+    winner = evaluation.get("winner")
+    result["rule"] = winner.get("name") if isinstance(winner, dict) else winner
     result["evaluation"] = {
         "winner": evaluation.get("winner"),
         "implicit": evaluation.get("implicit"),

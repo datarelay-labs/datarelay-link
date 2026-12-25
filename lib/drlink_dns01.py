@@ -264,20 +264,41 @@ def records_left(root) -> bool:
     return _path(root, PENDING).exists()
 
 
-def remove_left_records(root, service) -> int:
-    """Remove what this Server made and did not remove. The caller holds the issuance lock."""
+def forget_left_records(root) -> list:
+    """Names of the records that stay in DNS, when the token that could remove them goes away."""
+    names = sorted({item["name"] for item in _pending(root)})
+    _path(root, PENDING).unlink(missing_ok=True)
+    return names
+
+
+def remove_left_records(root, service, zone=None) -> int:
+    """Remove what this Server made and did not remove. The caller holds the issuance lock.
+
+    With ``zone``, the zone of the work at hand, records left in other zones only give a warning.
+    """
     left = _pending(root)
     removed = 0
+    kept = []
     while left:
         item = left[0]
-        for record in service.find(item["zone"], item["name"]):
+        try:
+            records = service.find(item["zone"], item["name"])
+        except Dns01Error as exc:
+            # The token may belong to another zone by now. That zone's old record must not stop the new one.
+            if zone is None or item["zone"].get("name") == zone:
+                raise
+            LOG.warning("the DNS record %s in the zone %s could not be removed (%s); it is of no use to anyone, "
+                        "remove it at the provider", item["name"], item["zone"].get("name"), exc)
+            kept.append(item)
+            records = []
+        for record in records:
             # Its content is this Server's own random value; nothing else can match.
             if record["value"] == item["value"]:
                 service.remove(item["zone"], record["id"])
                 removed += 1
         left = left[1:]
-        if left:
-            _write(_path(root, PENDING), left)
+        if kept + left:
+            _write(_path(root, PENDING), kept + left)
         else:
             _path(root, PENDING).unlink(missing_ok=True)
     return removed
@@ -317,17 +338,24 @@ def wait_until_visible(zone, name, value, *, seconds=PROPAGATION_SECONDS, ask=No
     if not servers:
         raise Dns01Error("the name servers of %s cannot be found" % zone["name"], "DNS_NOT_VISIBLE")
     while True:
-        missing = []
+        missing, silent = [], {}
         for server in servers:
             try:
                 if value not in ask(server):
                     missing.append(server)
-            except dns.DnsError:
-                missing.append(server)
-        if not missing:
+            except dns.DnsError as exc:
+                silent[server] = str(exc)
+        if not missing and not silent:
             return
         if clock() >= until:
-            raise Dns01Error("the TXT record is not visible at %s after %d seconds" % (", ".join(missing), seconds), "DNS_NOT_VISIBLE")
+            told = []
+            if missing:
+                told.append("the TXT record is not visible at %s after %d seconds" % (", ".join(missing), seconds))
+            if silent:
+                told.append("no answer from %s" % ", ".join("%s (%s)" % item for item in silent.items()))
+            if len(silent) == len(servers):
+                told.append("this Server has to reach the name servers of the domain on port 53 (UDP and TCP)")
+            raise Dns01Error("; ".join(told), "DNS_NOT_VISIBLE")
         sleep(3)
 
 
@@ -336,9 +364,10 @@ class Solver:
 
     def __init__(self, root, settings, *, service=None, wait=wait_until_visible, locate=challenge_name):
         self.root, self.service, self.wait, self.locate = root, service or provider(settings), wait, locate
+        self.zone = None  # the name of the zone this run works in
 
-    def recover(self) -> int:
-        return remove_left_records(self.root, self.service)
+    def recover(self, zone=None) -> int:
+        return remove_left_records(self.root, self.service, zone or self.zone)
 
     def place(self, domain) -> tuple:
         """(zone, name) for the challenge of ``domain``, after checking that this zone really answers for it."""
@@ -358,6 +387,7 @@ class Solver:
 
     def show(self, domain, value):
         zone, name = self.place(domain)
+        self.zone = zone["name"]
         item = {"zone": zone, "name": name, "value": value}
         # Written down before it exists: a process that stops now leaves a trace.
         _write(_path(self.root, PENDING), _pending(self.root) + [item])
@@ -365,14 +395,14 @@ class Solver:
         self.wait(zone, name, value)
 
     def clear(self) -> None:
-        remove_left_records(self.root, self.service)
+        remove_left_records(self.root, self.service, self.zone)
 
 
 def check(root, settings, domain, *, service=None, locate=challenge_name) -> dict:
     """Prove that the token can do its work, by making and removing one TXT record."""
     solver = Solver(root, settings, service=service, wait=lambda *a: None, locate=locate)
-    solver.recover()
     zone, name = solver.place(domain)
+    solver.recover(zone["name"])
     value = "drlink-permission-check-" + secrets.token_urlsafe(24)
     try:
         solver.show(domain, value)

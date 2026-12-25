@@ -43,7 +43,7 @@ def legacy_service_plane():
         if "FROM agent_object_catalog" in sql:
             return iter(())
         if "FROM agent_remote_services" in sql:
-            return mock.Mock(fetchone=mock.Mock(return_value=(1,)))
+            return mock.Mock(fetchone=mock.Mock(return_value=None if "delete_pending=0" in sql else (1,)))
         raise AssertionError("Unexpected fixture SQL: %s" % sql)
     plane.conn.execute.side_effect = execute
     return plane

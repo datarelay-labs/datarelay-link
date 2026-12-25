@@ -11,6 +11,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import socket
 import signal
 import socketserver
@@ -393,6 +394,7 @@ def serve_control_socket(path: str, root: str | None = None, *,
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
+            request = None
             try:
                 peer_pid,peer_uid = _peer_identity(self.request)
                 if peer_uid not in allowed_uids:
@@ -421,11 +423,16 @@ def serve_control_socket(path: str, root: str | None = None, *,
                         with scope():
                             response = _dispatch(bridge, request)
                 encoded = json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"
-                if len(encoded) <= MAX_ANSWER_FRAME:
-                    self.request.settimeout(FRAME_TIMEOUT)
-                    self.wfile.write(encoded)
-            except Exception:
-                return
+                if len(encoded) > MAX_ANSWER_FRAME:
+                    raise ValueError("answer of %d bytes is over the limit" % len(encoded))
+                self.request.settimeout(FRAME_TIMEOUT)
+                self.wfile.write(encoded)
+            except Exception as exc:
+                # The listener answers a closed connection with "unavailable"; the reason is only known here.
+                known = request.get("op") if isinstance(request, dict) else None
+                bridge_module._log_internal_error(
+                    exc, tool="-", what="control operation %s failed" % (
+                        known if isinstance(known, str) and re.fullmatch("[a-z_]{1,40}", known) else "unknown"))
 
     socket_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
     server = BoundedControlServer(str(socket_path), Handler)

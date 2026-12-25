@@ -91,6 +91,8 @@ class Account:
     def launch_options(self) -> dict:
         if self.approved_identity is not None:
             identity = _local_account_identity(self.name)
+            if identity_digest(identity) != self.approved_identity:
+                identity = _local_account_identity(self.name, earlier=True)
             if (identity_digest(identity) != self.approved_identity or
                     identity['uid'] != self.uid or identity['gid'] != self.gid or
                     identity['home'] != self.home or
@@ -152,13 +154,26 @@ def _local_account_source():
     return result
 
 
-def _home_identity(path: str) -> list:
-    """Home directory lifecycle evidence: device, inode, owner and inode generation.
+def _mount_source(path: str):
+    """Type and source of the file system that holds a path, as the mount table names them."""
+    best, found = "", None
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as table:
+        for line in table:
+            left, _, right = line.partition(" - ")
+            point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), left.split()[4])
+            if (path == point or path.startswith(point.rstrip("/") + "/")) and len(point) >= len(best):
+                best, found = point, right.split()[:2]
+    return found
+
+
+def _home_identity(path: str, *, earlier: bool = False) -> list:
+    """Home directory lifecycle evidence: inode, owner and inode generation.
 
     The inode generation (FS_IOC_GETVERSION) changes when a freed inode number is reused,
     so deleting an account with its home and recreating it cannot look identical even if
     the allocator hands back the same inode number. Filesystems without the ioctl record
-    None, which still binds device, inode and owner.
+    None and bind the source of their mount instead. A device number is no evidence: it can
+    be another one after a restart. ``earlier`` gives the form with it, for approvals made before.
     """
     info = os.stat(path)
     generation = None
@@ -172,7 +187,10 @@ def _home_identity(path: str) -> list:
             os.close(fd)
     except (ImportError, OSError, struct.error):
         generation = None
-    return [info.st_dev, info.st_ino, info.st_uid, generation]
+    if earlier:
+        return [info.st_dev, info.st_ino, info.st_uid, generation]
+    return [None if generation is not None else _mount_source(os.path.realpath(path)),
+            info.st_ino, info.st_uid, generation]
 
 
 def _account_evidence(name: str, passwd_text: str, group_text: str, nss_text: str,
@@ -215,7 +233,7 @@ def _account_evidence(name: str, passwd_text: str, group_text: str, nss_text: st
                             "nss": sorted(nss), "home": home_identity})
 
 
-def _local_account_identity(name: str) -> dict:
+def _local_account_identity(name: str, *, earlier: bool = False) -> dict:
     """Resolve actual local POSIX identity under one observed account-source snapshot."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}[$]?", name):
         raise FullControlDenied("Invalid execution account name")
@@ -243,7 +261,7 @@ def _local_account_identity(name: str) -> dict:
         with open('/etc/nsswitch.conf', encoding='utf-8') as source:
             nss_text = source.read()
         evidence = _account_evidence(name, passwd_text, group_text, nss_text,
-                                     _home_identity(entry.pw_dir))
+                                     _home_identity(entry.pw_dir, earlier=earlier))
     except (KeyError, OSError, ValueError, UnicodeError) as exc:
         raise FullControlDenied("Local execution account identity unavailable") from exc
     after = _local_account_source()
@@ -1624,10 +1642,8 @@ class NativeServerRuntime:
             raise FullControlDenied("Invalid native command argv")
         timeout=_integer(args.get("timeout_seconds"),3600,86400)
         wait_ms=_integer(args.get("wait_ms"),1000,5000)
-        if timeout<=2:
-            raise FullControlDenied("Native process timeout must include startup and stop budget")
         now=time.monotonic()
-        deadline=now+timeout
+        deadline=now+timeout+2  # start and stop take their own time, not that of the command
         identifier="sj_"+secrets.token_hex(16)
         binding["job_id"]=identifier
         self._supervisor_call("reap_expired")

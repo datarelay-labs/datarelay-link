@@ -393,7 +393,6 @@ _CONNECTION_DISPLAY_NOTE = (
     "standard-port hints are not application verification. "
     "INGRESS_READY means that visitors reach the name, UNVERIFIED that the Server serves it but that this was not "
     "confirmed from outside, PENDING_INGRESS that the Server does not serve it yet. "
-    "LEGACY_FENCED blocks new connections; existing streams may still be draining. "
     "Status does not verify target application availability.\n"
 )
 
@@ -1252,7 +1251,9 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     "Remote Service '%s' could not be verified: Server management access was refused. "
                     "Run 'system diagnostics' on this Agent." % rest[1]))
         if not row or row["delete_pending"]:
-            raise ControlPlaneError(v24.cli_error("Remote Service '%s' was not found." % rest[1]))
+            refused = v24.failed_server_request(plane, rest[1])
+            raise ControlPlaneError(v24.cli_error("Remote Service '%s' was not found.%s" % (
+                rest[1], "\nA request of the Server for it failed here: %s" % refused if refused else "")))
         endpoint = _agent_connection_display(plane, row)
         runtime_level = _agent_runtime_level(plane)
         management_verified = (
@@ -1277,6 +1278,9 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         )
         if endpoint.startswith("ssh "):
             sys.stdout.write("Replace <username> with your SSH login name.\n")
+        refused = v24.failed_server_request(plane, row["name"])
+        if refused:
+            sys.stdout.write("Last failed request of the Server: %s\n" % refused)
         if row['enabled'] and effective_status == 'HEALTHY':
             sys.stdout.write(
                 "Verification: Current Agent/FRP proxy verified. "
@@ -1293,7 +1297,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "prove a published Remote Service.\n"
                 "Next action:\n"
                 "  system diagnostics\n"
-                "  Verify this Agent is enrolled in Server: show managed-hosts\n"
+                "  On the Server, verify that this Agent is enrolled: show managed-hosts\n"
                 "Then verify:\n"
                 "  show remote-service %s\n" % row['name']
             )
@@ -1679,6 +1683,9 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
 def _confirmed(question: str) -> bool:
     """Ask before a change. Without an answer nothing is changed, and that is said."""
     from drlink_control_cli import _confirm_from_stdin, _stdin_is_interactive
+    from drlink_v24_bundle import _confirm_requested
+    if _confirm_requested(False):
+        return True
     if not _stdin_is_interactive():
         sys.stderr.write("ERROR: This command requires confirmation.\n"
                          "Run interactively and answer y, or add --yes.\nNo changes were applied.\n")
@@ -1870,6 +1877,11 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         hostname_arg = None
         if "hostname" in kv:
             hostname_arg = "" if kv["hostname"].casefold() == "none" else kv["hostname"]
+        notice = v24.remote_service_retarget_notice(
+            plane, name, destination=kv.get("destination"), service=kv.get("service"),
+            client_id=plane.require_client(host)["id"])
+        if notice and not _confirmed(notice + "\nChange it? [y/N]:"):
+            return 1
         result = v24.queue_managed_remote_service(
             plane, host, name, destination=kv.get("destination"), service=kv.get("service"), enabled=enabled,
             **({"public_hostname": hostname_arg} if "hostname" in kv else {}))
@@ -2254,6 +2266,10 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         enabled = None
         if "enabled" in kv:
             enabled = str(kv["enabled"]).lower() in ("yes", "true", "1", "enabled")
+        notice = v24.remote_service_retarget_notice(
+            plane, name, destination=kv.get("destination"), service=kv.get("service"))
+        if notice and not _confirmed(notice + "\nChange it? [y/N]:"):
+            return 1
         _agent_operation_progress("Updating Remote Service; checking Server connectivity and local runtime...")
         with _agent_operation_wait_progress("Updating Remote Service"):
             reachable = v24.detect_server_reachable(plane, plane.root)

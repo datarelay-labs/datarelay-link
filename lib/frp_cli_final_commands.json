@@ -965,7 +965,7 @@
     "roles": "any",
     "category": "System",
     "summary": "Run read-only health diagnostics",
-    "detail": "On the Server also: system diagnostics mcp (AI connections) and system diagnostics control-plane (stored state).",
+    "detail": "",
     "examples": [
       "system diagnostics",
       "system diagnostics runtime"
@@ -1704,12 +1704,12 @@
       "execution": [
         "host-default"
       ],
-      "expires": null,
-      "enabled": false,
-      "disabled": false,
       "job-timeout": [
         "inherit"
-      ]
+      ],
+      "expires": null,
+      "enabled": false,
+      "disabled": false
     }
   },
   {

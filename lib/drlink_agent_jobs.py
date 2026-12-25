@@ -943,7 +943,7 @@ class JobSupervisor:
             with open(jdir/'stdout','xb') as out,open(jdir/'stderr','xb') as err:
                 os.fchmod(out.fileno(),0o600);os.fchmod(err.fileno(),0o600)
                 options=account.launch_options()
-                remaining=min(execution_timeout,authority_deadline-time.monotonic())
+                remaining=authority_deadline-time.monotonic()
                 if remaining<=2 or time.monotonic()>=launch_deadline or not authority_check():
                     raise JobError('forbidden','Native execution authority expired or revoked')
                 # A fixed OS ceiling is independent of Agent connectivity. The
@@ -951,7 +951,8 @@ class JobSupervisor:
                 # Renewable authority is checked separately; it never
                 # extends this OS ceiling or the absolute monotonic bound.
                 unit=self._native_unit(meta)
-                runtime_limit=max(.001,remaining-2)
+                runtime_limit=min(execution_timeout,remaining-2)
+                remaining=min(execution_timeout+2,remaining)
                 # All output paths and the irreversible submission boundary
                 # must survive before any systemd request can be issued.
                 try:
@@ -1221,10 +1222,11 @@ class JobSupervisor:
                 ) from exc
         self._stdin_open[key] = False
 
-    def _finalize(self, meta: dict, state: str, *, exit_status=None, sig=None, reason=None) -> dict:
+    def _finalize(self, meta: dict, state: str, *, exit_status=None, sig=None, reason=None,
+                  end_group: bool = True) -> dict:
         key = meta["job_key"]
         pgid = meta.get("pgid")
-        if pgid:
+        if pgid and end_group:
             _signal_group(pgid, signal.SIGKILL)
         self._close_stdin(key)
         proc = self._procs.get(key)
@@ -1745,7 +1747,8 @@ class JobSupervisor:
                     self._finalize(meta, "DONE", exit_status=code)
                     completed.append(key)
                 else:
-                    self._finalize(meta, "UNKNOWN", reason="agent_restart_unconfirmed")
+                    # A process of that number that started later is another program: it gets no signal.
+                    self._finalize(meta, "UNKNOWN", reason="agent_restart_unconfirmed", end_group=token is None)
                     unknown.append(key)
         return {"adopted": sorted(adopted), "unknown": sorted(unknown), "completed": sorted(completed)}
 

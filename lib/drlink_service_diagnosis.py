@@ -119,7 +119,7 @@ def remote_service_stages(
         stages.append(
             Stage("Tunnel/Agent", FAILED, OBSERVED,
                   "Server management identity could not be verified",
-                  "system diagnostics; show managed-hosts")
+                  "system diagnostics; on the Server: show managed-hosts")
         )
     elif effective_status != "HEALTHY":
         stages.append(

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import binascii
 import errno
+import itertools
 import json
 import locale
 import logging
@@ -28,7 +29,7 @@ from typing import Optional
 
 from datetime import datetime, timezone, timedelta
 
-from drlink_control_plane import ControlPlaneError, path_allowed, validate_safe_path
+from drlink_control_plane import ControlPlaneError, path_allowed, path_refusal, validate_safe_path
 from drlink_agent_jobs import JOB_OPERATIONS, JobError, SystemdOwnerWatchdog, default_supervisor
 from drlink_mcp_runtime import capture_process, open_native_file_ops
 
@@ -52,6 +53,8 @@ def _deadline_passed(deadline_at: Optional[str]) -> bool:
 MAX_STDOUT_BYTES = 64 * 1024
 MAX_STDERR_BYTES = 16 * 1024
 MAX_FILE_BYTES = 1024 * 1024
+# How long the result of a finished command is offered to a Server that does not answer.
+COMPLETION_RETRY_SECONDS = 60.0
 MAX_PROCESS_LIST_BYTES = 2 * MAX_FILE_BYTES
 MAX_PROCESS_LIST_LINES = 200
 DEFAULT_EXEC_TIMEOUT = 30
@@ -116,7 +119,7 @@ def prepare_native_file_path(action, path, patterns):
     if action in ("write_file", "upload_file"):
         raw = Path(path)
         if not path_allowed(str(raw), patterns):
-            raise ControlPlaneError("path is outside allowed scope")
+            raise ControlPlaneError(path_refusal(str(raw)))
         dest_dir = Path(os.path.realpath(str(raw.parent)))
         target = dest_dir / raw.name
         # Recheck the actual lexical target, not a differently decoded alias.
@@ -162,7 +165,9 @@ def native_file_result(action, path, payload, status, data, truncated):
         reason = {-3:"file too large",-4:"not a regular file",
                   -5:"file or directory changed while validating operation",
                   -6:"hard-linked file denied",-7:"unsafe overwrite denied",
-                  -8:FILE_OWNER_ERROR}.get(
+                  -8:FILE_OWNER_ERROR,-9:"no space is left for the file (disk or quota)",
+                  -10:"the file system is read-only",-11:"the file name is too long",
+                  -12:"the disk reported an input/output error"}.get(
                       status,"file cannot be opened safely")
         raise ControlPlaneError(reason)
     if action in ("read_file","download_file"):
@@ -216,7 +221,7 @@ def write_file(path: str, content: bytes, patterns: list[str]) -> dict:
     # parent, before the filesystem is touched in any way. A directory scope
     # never authorizes a file the scope itself does not cover.
     if not path_allowed(str(raw), patterns):
-        raise ControlPlaneError("path is outside allowed scope")
+        raise ControlPlaneError(path_refusal(str(raw)))
     dest_dir = Path(os.path.realpath(str(raw.parent)))
     if not path_allowed(str(dest_dir / raw.name), patterns):
         raise ControlPlaneError("path is outside allowed scope")
@@ -645,6 +650,7 @@ class AgentLoop:
         self.wait_ms = max(0, min(int(chosen or 0), AI_AGENT_CLAIM_WAIT_MS))
         self._claim_hold_ms = None  # hold of the last account-bound claim
         self._unapproved_reported = None  # when the Server last accepted "no approval"
+        self._reported_claim = None  # the last failure in the journal, and when
         self._refused = 0  # claims in a row that a busy Server refused
 
     def _claim(self) -> list:
@@ -757,7 +763,7 @@ class AgentLoop:
         """Retry connectivity faults, never credentials, policy, or job state."""
         import urllib.error
         if isinstance(exc, urllib.error.HTTPError):
-            return False
+            return exc.code >= 500  # a gateway or the Server that restarts, not an answer about the job
         if isinstance(exc, (OSError, TimeoutError, ConnectionError)):
             return True
         # The signed management client wraps URL/network failures in its
@@ -768,8 +774,8 @@ class AgentLoop:
                 return False
             if isinstance(exc, mgmt.MgmtSyncError):
                 cause = getattr(exc, "__cause__", None)
-                return (isinstance(cause, (OSError, urllib.error.URLError))
-                        and not isinstance(cause, urllib.error.HTTPError))
+                return (cause.code >= 500 if isinstance(cause, urllib.error.HTTPError)
+                        else isinstance(cause, (OSError, urllib.error.URLError)))
         except ImportError:
             return False
         return False
@@ -782,7 +788,8 @@ class AgentLoop:
         Rejected/terminal outcomes are not retried; the server continues to
         enforce the job deadline and exactly-once execution state.
         """
-        for attempt in range(3):
+        give_up = time.monotonic() + COMPLETION_RETRY_SECONDS
+        for attempt in itertools.count():
             try:
                 self._complete(
                     job_id, result,
@@ -790,7 +797,7 @@ class AgentLoop:
                 )
                 return
             except Exception as exc:
-                if (attempt == 2 or self.stop_event.is_set()
+                if (time.monotonic() >= give_up or self.stop_event.is_set()
                         or _deadline_passed(deadline_at)
                         or not self._transient_completion_failure(exc)):
                     # Do not log result bodies, commands, tokens or sensitive
@@ -799,7 +806,7 @@ class AgentLoop:
                     print("WARNING: AI completion unacknowledged (%s)" %
                           type(exc).__name__, file=sys.stderr)
                     return
-                if self.stop_event.wait(0.2 * (attempt + 1)):
+                if self.stop_event.wait(min(0.2 * 2 ** attempt, 5.0)):
                     return
 
     def _execute_account_bound_operation(self,job):
@@ -1125,14 +1132,29 @@ class AgentLoop:
             try:
                 found = int(self.run_once() or 0)
                 self._refused = 0
+                self._reported_claim = None
             except Exception as exc:
                 found = 0
                 failed = True
                 self._refused = self._refused + 1 if self._refused_as_busy(exc) else 0
+                self._report_failed_claim(exc)
             publish_runtime_metrics()
             delay = self._next_delay(found, failed, time.monotonic() - started)
             if delay > 0:
                 self.stop_event.wait(delay)
+
+    def _report_failed_claim(self, exc) -> None:
+        """One line in the journal when claims start to fail or fail for another reason, then one every ten minutes."""
+        reason = type(exc).__name__
+        if isinstance(exc, ControlPlaneError):
+            text = str(exc).strip()
+            reason += ": " + (text[6:].strip() if text.startswith("ERROR:") else text).splitlines()[0][:200]
+        now = time.monotonic()
+        known = self._reported_claim
+        if known is not None and known[0] == reason and now - known[1] < 600:
+            return
+        self._reported_claim = (reason, now)
+        print("WARNING: no AI work can be taken from the Server (%s)" % reason, file=sys.stderr, flush=True)
 
     @staticmethod
     def _refused_as_busy(exc) -> bool:

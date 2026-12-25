@@ -439,8 +439,9 @@ ops = ["Login", "NewProxy", "NewUserConn"]
     def handle(self, message) -> dict:
         op = message.get("op")
         if op == "sync":
+            stamp = self._stamp()  # as in tick(): from before, so that a change stored meanwhile is seen
             result = self.reconcile()
-            self.stamp = self._stamp()
+            self.stamp = stamp
             return result
         if op == "certificate":
             return self.certificate(message.get("owner"), message.get("csr"))
@@ -484,6 +485,10 @@ def prerequisites(root, cfg):
 
     if frontend.normalize_deployment_mode(cfg.get("deployment_mode")) != "single443":
         raise WebManagerError("web publishing requires the single443 deployment mode")
+    port = str(cfg.get("frp_control_public_port") or "443")
+    if port != "443":
+        raise WebManagerError("web publishing requires the public port 443; this Server uses %s. Browsers open a "
+                              "published name on 443" % port)
     if not frontend.find_stream_module_path():
         raise WebManagerError("no nginx stream module that reads TLS server names is installed "
                               "(Debian/Ubuntu: libnginx-mod-stream; RHEL family: nginx-mod-stream, "

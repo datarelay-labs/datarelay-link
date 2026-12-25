@@ -1339,8 +1339,8 @@ def emit_conn_log(event: dict, path: Optional[Path] = None, cfg: Optional[dict] 
 
 
 CONN_LOG_FIELDS = (
-    "client_id", "client_label", "service_id", "public_port", "source_ip", "access_mode", "access_list_id",
-    "access_list_name", "matched_entry_id", "matched_entry_name", "decision", "reason", "proxy_name",
+    "client_id", "client_label", "service_id", "public_port", "source_ip", "destination", "rule",
+    "policy_generation", "decision", "reason", "proxy_name",
 )
 
 

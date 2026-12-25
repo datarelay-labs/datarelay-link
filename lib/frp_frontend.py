@@ -1323,15 +1323,27 @@ def return_external_intent(root,payload):
         doc=json.loads(path.read_text(encoding='utf-8'))
         if not isinstance(doc,dict) or doc.get('schema_version')!=2:
             return False
-        kept=path.with_name(path.name+'.newer-release')
-        os.replace(path,kept)
-        if doc.get('vhosts'):
+        def store(target,write):
             fd,name=tempfile.mkstemp(prefix='.external-ingress-',dir=str(path.parent))
-            with os.fdopen(fd,'w',encoding='utf-8') as handle:
+            try:
+                with os.fdopen(fd,'w',encoding='utf-8') as handle:
+                    write(handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if not durable_replace(name,target):
+                    raise OSError('external ingress intent durability unconfirmed')
+            finally:
+                if os.path.exists(name):
+                    os.unlink(name)
+        # The copy first: at no moment is there no document, which would mean that there are no hosts.
+        store(path.with_name(path.name+'.newer-release'),lambda handle:handle.write(path.read_text(encoding='utf-8')))
+        if doc.get('vhosts'):
+            def older_form(handle):
                 json.dump({'schema_version':1,'vhosts':doc['vhosts']},handle,sort_keys=True,indent=2)
                 handle.write('\n')
-            if not durable_replace(name,path):
-                raise OSError('external ingress intent durability unconfirmed')
+            store(path,older_form)
+        else:
+            path.unlink()
     return True
 
 
@@ -1985,7 +1997,7 @@ http {
         allocator_block,
         control_mcp,
         public_mcp_server,
-        external+(NGINX_HTTP_NAME_HASH+web_http if web_http else ''),
+        external+NGINX_HTTP_NAME_HASH+web_http,
         stream_block,
     )
 

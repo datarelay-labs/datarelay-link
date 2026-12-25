@@ -267,8 +267,12 @@ class Supervisor:
         now = time.monotonic()
         if (state != self._last_status and not self._status_problem) or now >= self._next_status:
             self._next_status = now + self.HEARTBEAT
+            path = self.directory/'status.json'
             try:
-                private_write(self.directory/'status.json',json.dumps(snap))
+                if state == self._last_status and not self._status_problem and path.exists():
+                    os.utime(path)  # still the same: only its age changes, and that needs no write to the disk
+                else:
+                    private_write(path,json.dumps(snap))
             except OSError as exc:
                 # A full or read-only disk must not end the connections: they are the way in to repair it.
                 if str(exc) != self._status_problem:
@@ -367,8 +371,8 @@ def live_status(config, invocation):
         for p in (path,path.parent):
             st=p.lstat()
             if p.is_symlink() or st.st_uid!=os.geteuid() or st.st_mode&0o077:return None
-        s=json.loads(path.read_text())
-        if s['invocation']!=invocation or not invocation or not 0<=time.time()-s['updated']<3:return None
+        s=json.loads(path.read_text());updated=max(s['updated'],path.stat().st_mtime)
+        if s['invocation']!=invocation or not invocation or not 0<=time.time()-updated<3:return None
         if not s['start'] or process_start(s['pid'])!=s['start']:return None
         if s['config_hash']!=digest(config.read_text()):return None
         expected=set(split_config(config.read_text()))

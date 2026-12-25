@@ -2215,18 +2215,8 @@ def _rotate_conn_log_locked(path: Path, fd: int) -> None:
     up on a rotated-away inode and having to queue again. Copying into a temp
     generation first means an interrupted rotation cannot lose the log.
     """
+    tmp = Path("%s.rot.%d.tmp" % (path, os.getpid()))
     try:
-        for idx in range(CONN_LOG_KEEP, 0, -1):
-            src = Path("%s.%d" % (path, idx))
-            dst = Path("%s.%d" % (path, idx + 1))
-            if idx == CONN_LOG_KEEP and src.is_file():
-                try:
-                    src.unlink()
-                except OSError:
-                    pass
-            elif src.is_file():
-                os.replace(src, dst)
-        tmp = Path("%s.rot.%d.tmp" % (path, os.getpid()))
         out = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with open(str(path), "rb") as src_file:
@@ -2237,6 +2227,17 @@ def _rotate_conn_log_locked(path: Path, fd: int) -> None:
                     _write_all(out, chunk)
         finally:
             os.close(out)
+        # The copy is complete. Only now do the older generations move, and the oldest goes.
+        for idx in range(CONN_LOG_KEEP, 0, -1):
+            src = Path("%s.%d" % (path, idx))
+            dst = Path("%s.%d" % (path, idx + 1))
+            if idx == CONN_LOG_KEEP and src.is_file():
+                try:
+                    src.unlink()
+                except OSError:
+                    pass
+            elif src.is_file():
+                os.replace(src, dst)
         os.replace(tmp, Path("%s.1" % path))
         os.ftruncate(fd, 0)
         try:
@@ -2245,6 +2246,11 @@ def _rotate_conn_log_locked(path: Path, fd: int) -> None:
             pass
     except OSError as exc:
         _note_conn_log_failure(path, "rotation failed: " + type(exc).__name__)
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError as left:
+            _note_conn_log_failure(path, "a partial copy stays: " + type(left).__name__)
         return
 
 

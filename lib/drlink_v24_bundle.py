@@ -939,7 +939,8 @@ def _rule_matches_desired(plane: ControlPlane, family: str, existing, desired: d
         if str(view["permission"] or "").lower() != str(desired.get("permission") or "").lower():
             return False
         if "paths" in desired:
-            if not _group_members_equal(list(view.get("paths") or []), list(desired.get("paths") or [])):
+            # Unlike names, paths that differ only in letter case are different paths.
+            if set(view.get("paths") or []) != set(desired.get("paths") or []):
                 return False
         if "execution" in desired and desired["execution"] != view["execution"]:
             return False
@@ -1427,7 +1428,10 @@ def _reject_markdown_prose(text: str) -> None:
             "ERROR:\nConfiguration input is not valid ConfigurationBundle YAML.\n\n"
             "No changes were applied."
         )
-    if stripped.startswith("```") or stripped.startswith("# ") or stripped.lower().startswith("here"):
+    # A comment in front is ordinary YAML. A Markdown title looks the same; what follows it does not.
+    while stripped.startswith("#"):
+        stripped = stripped.partition("\n")[2].lstrip()
+    if stripped.startswith("```") or stripped.lower().startswith("here"):
         raise BundleError(
             "ERROR:\nConfiguration input is not valid ConfigurationBundle YAML.\n\n"
             "Unexpected content before the Bundle.\n\n"
@@ -1769,7 +1773,7 @@ def prepare_v24_plan(
                 if _group_members_equal(members, item.get("members") or []):
                     changes.append({"op": "NO_CHANGE", "kind": "network-group", "name": name})
                     continue
-            changes.append({"op": "SET", "kind": "network-group", "name": name, "item": item})
+            changes.append({"op": "SET", "new": not existing, "kind": "network-group", "name": name, "item": item})
         for item in sos:
             name = item["name"]
             existing = v24.get_service_object(plane, name)
@@ -1808,7 +1812,7 @@ def prepare_v24_plan(
                 if _group_members_equal(members, item.get("members") or []):
                     changes.append({"op": "NO_CHANGE", "kind": "service-group", "name": name})
                     continue
-            changes.append({"op": "SET", "kind": "service-group", "name": name, "item": item})
+            changes.append({"op": "SET", "new": not existing, "kind": "service-group", "name": name, "item": item})
         for item in pos:
             name = item["name"]
             if item.get("state") == "absent":
@@ -1826,7 +1830,7 @@ def prepare_v24_plan(
                 if _group_members_equal(perms, item.get("permissions") or []):
                     changes.append({"op": "NO_CHANGE", "kind": "permission-object", "name": name})
                     continue
-            changes.append({"op": "SET", "kind": "permission-object", "name": name, "item": item})
+            changes.append({"op": "SET", "new": not existing, "kind": "permission-object", "name": name, "item": item})
         for item in pgs:
             name = item["name"]
             if item.get("state") == "absent":
@@ -1844,7 +1848,7 @@ def prepare_v24_plan(
                 if _group_members_equal(members, item.get("members") or []):
                     changes.append({"op": "NO_CHANGE", "kind": "permission-group", "name": name})
                     continue
-            changes.append({"op": "SET", "kind": "permission-group", "name": name, "item": item})
+            changes.append({"op": "SET", "new": not existing, "kind": "permission-group", "name": name, "item": item})
 
         for family, key in (
             ("remote", "remoteAccess"),
@@ -1856,6 +1860,12 @@ def prepare_v24_plan(
             raw_section = body.get(key)
             if isinstance(raw_section, dict) and isinstance(raw_section.get("rules"), list):
                 raw_section = dict(raw_section)
+                if not allow_legacy_hostname_restore:
+                    for rule in raw_section["rules"]:
+                        # Only a rollback takes a binding away; a file that does it by accident widens who may be used.
+                        if isinstance(rule, dict) and "execution" in rule and rule["execution"] is None:
+                            _bundle_error("Rule '%s': execution must be a binding. Leave it out to keep the present one."
+                                          % rule.get("name"))
                 raw_section["rules"] = [
                     _materialize_existing_access_rule_patch(plane, family, rule)
                     for rule in raw_section["rules"]
@@ -1863,11 +1873,25 @@ def prepare_v24_plan(
             section = _validate_access_section(raw_section, key=key, family=family)
             validated_body[key] = section
             if section.get("state") == "absent":
+                table, where = ("ai_policy_rules", "") if family == "ai" else ("policy_rules", " WHERE plane = '%s'" % family)
+                present = v24.get_access_policy(plane, family)
+                if (present["mode"] is None and str(present["enforcement"]) == "enabled"
+                        and not plane.conn.execute("SELECT 1 FROM %s%s" % (table, where)).fetchone()):
+                    changes.append({"op": "NO_CHANGE", "kind": "%s-access" % family, "name": "policy"})
+                    continue
                 changes.append({"op": "RESET", "kind": "%s-access" % family, "name": "policy", "item": section})
                 continue
             mode = section.get("mode")
             enforcement = section.get("enforcement")
             rules = section.get("rules")
+            present = v24.get_access_policy(plane, family)
+            if enforcement is not None and mode is None and present["mode"] is None:
+                _bundle_error("%s.enforcement needs a policy, and none is configured yet.\n\nAdd %s.mode." % (key, key))
+            # Only a rollback goes back to another mode: the policy starts anew with what the revision had.
+            replaced = bool(allow_legacy_hostname_restore and mode and present["mode"]
+                            and str(mode).lower() != str(present["mode"]).lower())
+            if replaced:
+                changes.append({"op": "RESET", "kind": "%s-access" % family, "name": "policy", "item": section})
             if mode is not None or enforcement is not None:
                 changes.append(
                     {
@@ -1935,8 +1959,12 @@ def prepare_v24_plan(
                                     "or create it before applying the Rule." % svc
                                 )
                     if rule.get("state") == "absent":
+                        stored = (plane.conn.execute("SELECT 1 FROM ai_policy_rules WHERE name = ? COLLATE NOCASE",
+                                                     (rule.get("name"),)).fetchone()
+                                  if family == "ai" else plane._get_rule(family, rule.get("name")))
                         changes.append(
-                            {"op": "DELETE", "kind": "%s-access-rule" % family, "name": rule.get("name"), "item": rule}
+                            {"op": "DELETE" if stored and not replaced else "NO_CHANGE",
+                             "kind": "%s-access-rule" % family, "name": rule.get("name"), "item": rule}
                         )
                     else:
                         if family == "ai":
@@ -1950,7 +1978,7 @@ def prepare_v24_plan(
                             bool(existing_rule["enabled"]) if existing_rule is not None else None
                         )
                         _materialize_enabled(rule, existing_enabled)
-                        if existing_rule and _rule_matches_desired(plane, family, existing_rule, rule):
+                        if existing_rule and not replaced and _rule_matches_desired(plane, family, existing_rule, rule):
                             changes.append(
                                 {"op": "NO_CHANGE", "kind": "%s-access-rule" % family, "name": rule.get("name")}
                             )
@@ -1958,6 +1986,7 @@ def prepare_v24_plan(
                             changes.append(
                                 {
                                     "op": "SET",
+                                    "new": existing_rule is None or replaced,
                                     "kind": "%s-access-rule" % family,
                                     "name": rule.get("name"),
                                     "item": rule,
@@ -2058,11 +2087,19 @@ def prepare_v24_plan(
                 item = dict(item)
                 item["publicHostname"] = hostname
             changes.append({
-                "op": "SET", "kind": "remote-service", "name": name, "item": item,
+                "op": "SET", "new": existing is None, "kind": "remote-service", "name": name, "item": item,
                 "allow_legacy_hostname_restore": allow_legacy_hostname_restore,
             })
 
     mutating = [c for c in changes if c.get("op") != "NO_CHANGE"]
+    if not allow_legacy_hostname_restore:
+        from drlink_v24_cli import _NAME_TABLES, _refuse_name_in_other_case
+        freed = {(c["kind"], str(c["name"]).casefold()) for c in mutating if c["op"] == "DELETE"}
+        for c in mutating:
+            resource = c["kind"][:-len("-rule")] if c["kind"].endswith("-access-rule") else c["kind"]
+            if c["op"] != "DELETE" and resource in _NAME_TABLES and c["name"] != "policy" \
+                    and (c["kind"], str(c["name"]).casefold()) not in freed:
+                _refuse_name_in_other_case(plane, resource, str(c["name"]))
     if context == "agent" and (rollback_web_baseline is not None
             or any(c["kind"]=="pending-web-publication" for c in changes)):
         for c in mutating:
@@ -2117,7 +2154,8 @@ def format_v24_plan(plan: V24Plan) -> str:
         lines.append("  NO CHANGE")
     else:
         for c in plan.mutating_changes:
-            lines.append("  %s %s %s" % (c["op"], c["kind"], c.get("name") or ""))
+            op = c["op"] if c["op"] != "SET" or "new" not in c else "CREATE" if c["new"] else "UPDATE"
+            lines.append("  %s %s %s" % (op, c["kind"], c.get("name") or ""))
             if c["kind"] == "pending-web-publication" and c["op"] == "SET":
                 item = c["item"]
                 lines.append("    %s %s -> %s/%s (published by hostname)" %
@@ -2518,8 +2556,8 @@ def apply_v24_plan(
             # Pending reservations have no local FRP generation or active route.
             # Do not restart/activate a working Agent for a pending-only Bundle.
             plane._agent_mgmt_side_effects = []
-    except Exception as exc:
-        msg = str(exc)
+    except BaseException as exc:  # an interrupt leaves the Server as it was, too
+        msg = str(exc) or type(exc).__name__
         if is_agent and getattr(plane, "_agent_mgmt_side_effects", None):
             # A later conflict/confirmation is not proof that earlier writes
             # were untouched. Only an empty effect journal proves that no
