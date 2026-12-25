@@ -717,7 +717,7 @@ frp_client_upgrade_from_this_tree() {
 frp_client_redeem_setup() {
   # Uses the variables of frp_client_main; sets ENROLL_ID and ENROLL_SECRET.
   echo "Completing one-time setup ..."
-  frp_redeem_bootstrap_ticket "$ALLOCATOR_URL" "$MACHINE_ID" "$HOSTNAME_VALUE" \
+  frp_redeem_bootstrap_locator "$ALLOCATOR_URL" "$MACHINE_ID" "$HOSTNAME_VALUE" \
     "$SERVICES_FILE" ENROLL_ID ENROLL_SECRET || return 1
   FRP_ZERO_TOUCH_COMPLETE=1
   FRP_SERVICES_JSON="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1],encoding="utf-8"))))' "$SERVICES_FILE")"
@@ -876,7 +876,7 @@ frp_client_main() {
   chmod 600 "$SERVICES_FILE" "$ALLOCATED_FILE" "$ENROLL_META_FILE"
   _frp_client_enroll_tmp_cleanup() {
     rm -rf "$_FRP_CLIENT_ENROLL_TMPDIR" "$SERVICES_FILE" "$ALLOCATED_FILE" "$ENROLL_META_FILE"
-    unset FRP_TOKEN ENROLL_SECRET FRP_ENROLLMENT_CODE TOKEN_CIPHERTEXT FRP_BOOTSTRAP_TICKET FRP_BOOTSTRAP_LOCATOR FRP_CLIENT_OPERATION_ID
+    unset FRP_TOKEN ENROLL_SECRET FRP_ENROLLMENT_CODE TOKEN_CIPHERTEXT FRP_BOOTSTRAP_LOCATOR FRP_CLIENT_OPERATION_ID
   }
   # Sourced callers (tests, frpctl wrappers) already own EXIT. Replacing or
   # chaining that trap leaks test allocators or SIGSEGVs bash on restore.

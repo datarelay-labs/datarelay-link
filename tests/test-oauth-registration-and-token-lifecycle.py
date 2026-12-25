@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import drlink_control_plane as cp  # noqa: E402
 import drlink_mcp_control as control  # noqa: E402
 from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 
 RESOURCE = "https://mcp.example.test/mcp"
 REDIRECT = "https://app.example.test/callback"

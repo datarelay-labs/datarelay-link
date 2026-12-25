@@ -482,7 +482,7 @@ def validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp):
 
 def entry_script(alloc_mod, cfg, platform, locator, customer_proxy=''):
     """The script this Server will answer the entry command with, which carries its digest."""
-    script = alloc_mod.render_bootstrap_script(cfg, platform, None, entry_locator=locator, customer_proxy=customer_proxy)
+    script = alloc_mod.render_bootstrap_script(cfg, platform, locator, customer_proxy=customer_proxy)
     return script or ('# a test tree without artifacts\n' if _test_root() else '')
 
 
@@ -1148,7 +1148,7 @@ def main(argv=None):
         bootstrap_dir = enroll_dir.parent / 'bootstrap'
 
     try:
-        ticket, _enroll_record, ticket_record = alloc_mod.issue_bootstrap_ticket(
+        _enroll_record, ticket_record = alloc_mod.issue_bootstrap_ticket(
             enroll_dir,
             bootstrap_dir,
             services,

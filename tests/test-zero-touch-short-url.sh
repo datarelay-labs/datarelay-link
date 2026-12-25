@@ -234,7 +234,7 @@ pass "URL_LOG_REDACTION"
 # Public locator is never a credential; direct legacy redemption must fail.
 python3 - "$TICKET" "$ORIGIN" <<'PYREDEEM'
 import json,ssl,sys,urllib.request,urllib.error
-req=urllib.request.Request(sys.argv[2]+'/bootstrap/redeem',data=json.dumps({
+req=urllib.request.Request(sys.argv[2]+'/bootstrap/entry/redeem',data=json.dumps({
     'ticket':sys.argv[1],'machine_id':'machine-a','hostname':'host-a'}).encode(),
     headers={'Content-Type':'application/json'})
 try:

@@ -804,32 +804,6 @@ def _safe_names(names):
     return sorted(out, key=str.lower)
 
 
-def missing_client_help(usage_lines, names=None, tip="Press Tab after \"show client \" to select a client."):
-    """Enter-submitted incomplete client target. Tab must not call this."""
-    parts = ["Missing client.", ""]
-    available = _safe_names(names)
-    if available:
-        parts.append("Available HOST IDs:")
-        for name in available:
-            parts.append("  %s" % name)
-        parts.append("")
-    parts.append("Usage:")
-    for line in usage_lines:
-        parts.append("  %s" % line)
-    parts.extend(
-        [
-            "",
-            "Also accepted:",
-            "  unique label",
-            "  unique hostname",
-            "",
-            "Tip:",
-            "  %s" % tip,
-        ]
-    )
-    return {"status": "incomplete", "message": "\n".join(parts)}
-
-
 def help_text(tokens, role):
     tokens = [t for t in tokens if t and t != "help"]
     rejected = reject_obsolete_surface(["help"] + tokens, role)

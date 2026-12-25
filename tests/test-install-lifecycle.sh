@@ -491,7 +491,7 @@ PY
 grep -q 'Deployment mode   : single443' "$WORKDIR/s443.out" || fail "s443 summary mode"
 grep -Fq 'enroll(?:/preflight)?' "$S443/etc/drlink/frontend.conf" \
   || fail "s443 enrollment/preflight allowlist"
-grep -Fq 'bootstrap/redeem' "$S443/etc/drlink/frontend.conf" \
+grep -Fq 'bootstrap/(?:entry/' "$S443/etc/drlink/frontend.conf" \
   || fail "s443 bootstrap allowlist"
 grep -Fq 'healthz' "$S443/etc/drlink/frontend.conf" \
   || fail "s443 health allowlist"

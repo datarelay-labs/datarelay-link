@@ -12,7 +12,7 @@ if (-not $script:FrpWindowsSrcRoot) {
 
 function Clear-FrpSecretEnv {
     foreach ($name in @(
-            'FRP_BOOTSTRAP_TICKET', 'FRP_ENROLL_SECRET', 'FRP_ENROLLMENT_SECRET',
+            'FRP_ENROLL_SECRET', 'FRP_ENROLLMENT_SECRET',
             'FRP_TOKEN', 'FRP_SERVER_TOKEN', 'MGMT_ENROLL_SECRET'
         )) {
         if (Test-Path "Env:$name") {
@@ -683,46 +683,6 @@ function Invoke-FrpEntryRegistration {
     return @{EnrollmentId=$parts[0]; EnrollmentSecret=$parts[1]; Services=@($result.services)}
 }
 
-function Invoke-FrpBootstrapRedeem {
-    param(
-        [Parameter(Mandatory = $true)][string]$AllocatorUrl,
-        [Parameter(Mandatory = $true)][string]$Ticket,
-        [Parameter(Mandatory = $true)][string]$MachineId,
-        [Parameter(Mandatory = $true)][string]$Hostname
-    )
-    $origin = Get-FrpAllocatorOrigin -AllocatorUrl $AllocatorUrl
-    $url = "$origin/bootstrap/redeem"
-    $payload = [ordered]@{
-        ticket     = $Ticket
-        machine_id = $MachineId
-        hostname   = $Hostname
-    }
-    # Compact JSON (no spaces) matching Linux client
-    $body = Get-FrpCanonicalJson -Object $payload
-    $respText = Invoke-FrpHttpsJson -Method POST -Url $url -Body $body
-    $data = ConvertFrom-FrpJson -Json $respText
-    if ($data.error) {
-        $cls = [string]$data.error_class
-        if (-not $cls) { $cls = 'BOOTSTRAP_REDEEM_FAILED' }
-        throw ("ERROR: {0} [{1}]" -f [string]$data.error, $cls)
-    }
-    $code = [string]$data.enrollment_code
-    if (-not $code -or -not $code.Contains('.')) {
-        throw 'ERROR: bootstrap response is missing enrollment data'
-    }
-    $parts = $code.Split('.', 2)
-    if (-not (Test-FrpObjectHasProperty -Object $data -Name 'services') -or $null -eq $data.services) {
-        throw 'ERROR: bootstrap response is missing services'
-    }
-    # An empty list is valid: it is a management-only ticket.
-    $services = @($data.services)
-    return @{
-        EnrollmentId     = $parts[0]
-        EnrollmentSecret = $parts[1]
-        Services         = $services
-    }
-}
-
 function Invoke-FrpEnroll {
     param(
         [Parameter(Mandatory = $true)][string]$AllocatorUrl,
@@ -1051,33 +1011,27 @@ function Invoke-FrpAgentLifecycle {
 function New-FrpZeroTouchEnrollment {
     <# Use the one-time command: identity, authorized services and the enrollment that belongs to it. #>
     param(
-        [string]$AllocatorUrl, [string]$BootstrapLocator, [string]$BootstrapTicket,
+        [string]$AllocatorUrl, [string]$BootstrapLocator,
         [string]$MachineId, [string]$Hostname, [string]$ServicesJson
     )
-    if ($BootstrapLocator) {
-        $publicPem = $null
-        if (Test-Path -LiteralPath (Get-FrpIdentityKeyPath)) {
-            try {
-                $privatePem = Read-FrpIdentityKey
-                $publicPem = Get-FrpPublicKeyPem -PrivatePem $privatePem
-            } catch {
-                Write-Host 'The management identity of an unfinished setup cannot be read; creating a new one.'
-                $publicPem = $null
-            }
+    $publicPem = $null
+    if (Test-Path -LiteralPath (Get-FrpIdentityKeyPath)) {
+        try {
+            $privatePem = Read-FrpIdentityKey
+            $publicPem = Get-FrpPublicKeyPem -PrivatePem $privatePem
+        } catch {
+            Write-Host 'The management identity of an unfinished setup cannot be read; creating a new one.'
+            $publicPem = $null
         }
-        if (-not $publicPem) {
-            $id = New-FrpEcdsaIdentity
-            $privatePem = $id.PrivatePem
-            $publicPem = $id.PublicPem
-            Save-FrpIdentityKey -PrivatePem $privatePem | Out-Null
-        }
-        Save-FrpIdentityPublic -PublicPem $publicPem | Out-Null
-        $redeem = Invoke-FrpEntryRegistration -AllocatorUrl $AllocatorUrl -Locator $BootstrapLocator -MachineId $MachineId -Hostname $Hostname -PrivatePem $privatePem -PublicPem $publicPem
-    } else {
-        Write-Host 'Redeeming bootstrap ticket...'
-        $redeem = Invoke-FrpBootstrapRedeem -AllocatorUrl $AllocatorUrl -Ticket $BootstrapTicket `
-            -MachineId $MachineId -Hostname $Hostname
     }
+    if (-not $publicPem) {
+        $id = New-FrpEcdsaIdentity
+        $privatePem = $id.PrivatePem
+        $publicPem = $id.PublicPem
+        Save-FrpIdentityKey -PrivatePem $privatePem | Out-Null
+    }
+    Save-FrpIdentityPublic -PublicPem $publicPem | Out-Null
+    $redeem = Invoke-FrpEntryRegistration -AllocatorUrl $AllocatorUrl -Locator $BootstrapLocator -MachineId $MachineId -Hostname $Hostname -PrivatePem $privatePem -PublicPem $publicPem
 
     # Ticket redeem is authoritative and the allocator enforces that
     # scope at /enroll. Local input (-ServicesJson / FRP_SERVICES_JSON)
@@ -1087,14 +1041,6 @@ function New-FrpZeroTouchEnrollment {
     $services = @($redeem.Services)
     if (-not [string]::IsNullOrWhiteSpace($ServicesJson)) {
         Write-Host 'NOTE: local service input is ignored; the setup command defines the authorized services.'
-    }
-
-    if (-not $BootstrapLocator) {
-        Write-Host 'Generating management identity...'
-        $id = New-FrpEcdsaIdentity
-        Save-FrpIdentityKey -PrivatePem $id.PrivatePem | Out-Null
-        Save-FrpIdentityPublic -PublicPem $id.PublicPem | Out-Null
-        $publicPem = $id.PublicPem
     }
 
     return @{
@@ -1131,14 +1077,14 @@ function Test-FrpPendingEnrollIsForAnotherServer {
 function Invoke-FrpZeroTouch {
     <#
     .NOTES
-      AllocatorUrl / CaSha256 / BootstrapTicket are intentionally NOT
+      AllocatorUrl / CaSha256 / BootstrapLocator are intentionally NOT
       [Parameter(Mandatory)]: PowerShell's mandatory-parameter binder rejects
       an explicit empty string, but a Finding A crash-safe resume (see
       Test-FrpPendingEnrollMatches below) legitimately needs to call this
-      with CaSha256/BootstrapTicket omitted or blank (the CA is already
+      with CaSha256/BootstrapLocator omitted or blank (the CA is already
       pinned to disk and the Bootstrap Ticket must not be re-supplied /
       re-used). Presence is validated explicitly in the body instead, with a
-      resume-aware exception for CaSha256/BootstrapTicket.
+      resume-aware exception for CaSha256/BootstrapLocator.
 
       Platform / ServicesJson are accepted for installer CLI
       compatibility but do not select services: the Bootstrap Ticket defines
@@ -1153,7 +1099,6 @@ function Invoke-FrpZeroTouch {
     param(
         [string]$AllocatorUrl,
         [string]$CaSha256,
-        [string]$BootstrapTicket,
         [string]$BootstrapLocator = $env:FRP_BOOTSTRAP_LOCATOR,
         [string]$Platform = 'windows',
         [string]$ServicesJson,
@@ -1189,7 +1134,7 @@ function Invoke-FrpZeroTouch {
 
         # Finding A: Zero-Touch lost-response recovery. Compute the machine
         # id before requiring CA/ticket args (it is deterministic and
-        # independent of them) so a lost /bootstrap/redeem or /enroll
+        # independent of them) so a lost /bootstrap/entry/redeem or /enroll
         # response can be recovered by resuming from a local crash-safe
         # pending-enrollment transaction instead of re-redeeming a
         # single-use Bootstrap Ticket.
@@ -1206,7 +1151,7 @@ function Invoke-FrpZeroTouch {
 
         $resumePending = $false
         $pending = $null
-        $newCommand = -not ([string]::IsNullOrWhiteSpace($BootstrapTicket) -and [string]::IsNullOrWhiteSpace($BootstrapLocator))
+        $newCommand = -not [string]::IsNullOrWhiteSpace($BootstrapLocator)
         if (Test-FrpPendingEnrollMatches -MachineId $machineId) {
             $pendingUrl = [string](Get-FrpPendingEnrollRaw).allocator_url
             if ($newCommand -and (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl $pendingUrl -AllocatorUrl $AllocatorUrl -CaSha256 $CaSha256)) {
@@ -1230,7 +1175,7 @@ function Invoke-FrpZeroTouch {
             if ([string]::IsNullOrWhiteSpace($CaSha256)) {
                 throw 'ERROR: zero-touch setup requires FRP_ALLOCATOR_CA_SHA256 / -CaSha256'
             }
-            if ([string]::IsNullOrWhiteSpace($BootstrapTicket) -and [string]::IsNullOrWhiteSpace($BootstrapLocator)) {
+            if ([string]::IsNullOrWhiteSpace($BootstrapLocator)) {
                 throw 'ERROR: Bootstrap locator is missing'
             }
         }
@@ -1275,7 +1220,7 @@ function Invoke-FrpZeroTouch {
             $publicPem = [System.IO.File]::ReadAllText((Get-FrpIdentityPubPath))
         } else {
             $new = New-FrpZeroTouchEnrollment -AllocatorUrl $AllocatorUrl -BootstrapLocator $BootstrapLocator `
-                -BootstrapTicket $BootstrapTicket -MachineId $machineId -Hostname $Hostname -ServicesJson $ServicesJson
+                -MachineId $machineId -Hostname $Hostname -ServicesJson $ServicesJson
             $services = @($new.Services)
             $publicPem = $new.PublicPem
             $enrollmentId = $new.EnrollmentId
@@ -1322,7 +1267,7 @@ function Invoke-FrpZeroTouch {
                 # new command used; the old record stays until the new one replaces it.
                 Write-Host 'The unfinished setup is no longer valid; continuing with the new command.'
                 $new = New-FrpZeroTouchEnrollment -AllocatorUrl $AllocatorUrl -BootstrapLocator $BootstrapLocator `
-                    -BootstrapTicket $BootstrapTicket -MachineId $machineId -Hostname $Hostname -ServicesJson $ServicesJson
+                    -MachineId $machineId -Hostname $Hostname -ServicesJson $ServicesJson
                 $services = @($new.Services)
                 $publicPem = $new.PublicPem
                 $enrollmentId = $new.EnrollmentId

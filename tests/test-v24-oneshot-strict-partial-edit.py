@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_plane import ControlPlane, ControlPlaneError
 import drlink_control_cli as cli
 import drlink_mgmt_sync as mgmt
+import product_fixtures  # noqa: E402,F401
 import drlink_v24 as v24
 import frp_cli_catalog as catalog
 import frp_mgmt_auth as MGMT

@@ -71,7 +71,7 @@ class EntryCommand(unittest.TestCase):
 class BootstrapScript(unittest.TestCase):
     def render(self, **kw):
         return zt.render_short_url_bootstrap_script(
-            "https://%s" % AUTHORITY, CA, None, INSTALLER,
+            "https://%s" % AUTHORITY, CA, INSTALLER,
             entry_locator=LOCATOR, ca_pem=CA_PEM, **kw)
 
     def test_script_without_proxy_mentions_no_proxy(self):
@@ -98,12 +98,12 @@ class BootstrapScript(unittest.TestCase):
 
     def test_windows_script_carries_the_same_setting(self):
         script = zt.render_short_url_windows_bootstrap_script(
-            "https://%s" % AUTHORITY, CA, None, INSTALLER,
+            "https://%s" % AUTHORITY, CA, INSTALLER,
             entry_locator=LOCATOR, ca_pem=CA_PEM, customer_proxy=PROXY)
         self.assertIn(PROXY, script)
         self.assertIn("DRLINK_CUSTOMER_PROXY", script)
         plain = zt.render_short_url_windows_bootstrap_script(
-            "https://%s" % AUTHORITY, CA, None, INSTALLER,
+            "https://%s" % AUTHORITY, CA, INSTALLER,
             entry_locator=LOCATOR, ca_pem=CA_PEM)
         self.assertNotIn("DRLINK_CUSTOMER_PROXY", plain)
         self.assertNotIn("WebProxy", plain)
@@ -231,7 +231,7 @@ class ProxyLogin(unittest.TestCase):
 
     def test_windows_asks_too_and_puts_everything_back(self):
         script = zt.render_short_url_windows_bootstrap_script(
-            "https://%s" % AUTHORITY, CA, None, INSTALLER,
+            "https://%s" % AUTHORITY, CA, INSTALLER,
             entry_locator=LOCATOR, ca_pem=CA_PEM, customer_proxy=PROXY)
         self.assertIn("Read-Host 'Proxy password' -AsSecureString", script)
         self.assertNotIn("-x ", script)
@@ -268,7 +268,7 @@ class ServerRecord(unittest.TestCase):
         bootstrap = root / "bootstrap"
         enrollments.mkdir()
         bootstrap.mkdir()
-        _raw, _enroll, record = self.MOD._allocate_and_persist_bootstrap_ticket_pair(
+        _enroll, record = self.MOD._allocate_and_persist_bootstrap_ticket_pair(
             enrollments, bootstrap, [], 600, label="ap-1", entry_platform="linux", **kw)
         return record, bootstrap
 
@@ -289,7 +289,7 @@ class ServerRecord(unittest.TestCase):
         import types
         seen = {}
 
-        def fake_render(platform, credential, *, entry_locator=None, customer_proxy=None):
+        def fake_render(platform, entry_locator, *, customer_proxy=None):
             seen.update(platform=platform, locator=entry_locator, proxy=customer_proxy)
             return "script"
 

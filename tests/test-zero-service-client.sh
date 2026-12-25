@@ -34,13 +34,21 @@ a = mod.Allocator(str(cfg))
 assert mod.RP is not None, 'canonical runtime policy module missing'
 assert mod.RP.root_from_cfg(a.cfg) == str(work / 'control-root'), 'fixture escaped its temporary control-plane root'
 mod.port_is_available = lambda port: True
-ticket, enrollment, _ = a.issue_bootstrap_ticket([], 600, 'inventory', 'zero-node')
-code, redeemed = a.redeem_bootstrap(json.dumps({
-    'ticket': ticket, 'machine_id': 'machine-zero', 'hostname': 'zero-host'
-}).encode())
-assert code == 200 and redeemed['services'] == []
+enrollment, ticket = a.issue_bootstrap_ticket([], 600, 'inventory', 'zero-node', entry_platform='linux')
 key, pub = work / 'identity.key', work / 'identity.pub'
 mod.MGMT.generate_keypair(key, pub)
+
+
+def claim(action, nonce):
+    payload = {'locator': ticket['_entry_locator'], 'machine_id': 'machine-zero', 'hostname': 'zero-host',
+               'public_key': pub.read_text(), 'nonce': nonce, 'timestamp': int(time.time())}
+    return dict(payload, signature=mod.MGMT.sign_message(key, mod.ZT.entry_claim_message(action, payload)))
+
+
+code, accepted = a.request_entry_registration(claim('request', mod.MGMT.new_nonce()))
+assert code == 200, accepted
+code, redeemed = a.redeem_entry_registration(claim('redeem', accepted['challenge']))
+assert code == 200 and redeemed['services'] == [], redeemed
 
 
 def enroll_hmac(services):
@@ -57,7 +65,8 @@ def enroll_hmac(services):
         (ts + '\n' + body.decode()).encode(),
         hashlib.sha256,
     ).hexdigest()
-    return a.enroll(enrollment['id'], ts, sig, body)
+    proof = mod.MGMT.sign_message(key, mod.ZT.entry_enroll_message(enrollment['id'], ts, body))
+    return a.enroll(enrollment['id'], ts, sig, body, {'X-Entry-Key-Proof': proof})
 
 
 ssh_spec = [{

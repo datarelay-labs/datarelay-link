@@ -30,6 +30,7 @@ from drlink_control_plane import (  # noqa: E402
 )
 from drlink_mcp_bridge import MCPBridge  # noqa: E402
 import drlink_mgmt_sync as mgmt  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 import ai_rule_fixtures  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 import frp_mgmt_auth as MGMT  # noqa: E402

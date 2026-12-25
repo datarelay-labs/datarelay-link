@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import drlink_mcp_full_control as full
 from drlink_control_plane import path_allowed
+import product_fixtures  # noqa: E402,F401
 
 
 class FullControlRuntimeTests(unittest.TestCase):

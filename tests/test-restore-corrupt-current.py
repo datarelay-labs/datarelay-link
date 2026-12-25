@@ -102,6 +102,7 @@ def seed_valid_tree(root: Path, marker: str) -> None:
     os.environ.setdefault("DRLINK_SKIP_ACTIVATION", "1")
     sys.path.insert(0, str(ROOT / "lib"))
     from drlink_control_plane import ControlPlane
+    import product_fixtures  # noqa: E402,F401
     import drlink_upgrade_reconcile as UR
     import drlink_v24 as v24
 
@@ -150,6 +151,7 @@ class CorruptCurrentRestoreTests(unittest.TestCase):
         # canonical forensic membership even when legacy registry clients={}.
         sys.path.insert(0, str(ROOT / "lib"))
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_upgrade_reconcile as UR
 
         plane = ControlPlane(str(self.root))
@@ -178,6 +180,7 @@ class CorruptCurrentRestoreTests(unittest.TestCase):
     def _client_label(self) -> str:
         sys.path.insert(0, str(ROOT / "lib"))
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
 
         plane = ControlPlane(str(self.root))
         try:
@@ -193,6 +196,7 @@ class CorruptCurrentRestoreTests(unittest.TestCase):
         # Mutate live DB after backup.
         sys.path.insert(0, str(ROOT / "lib"))
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
 
         plane = ControlPlane(str(self.root))
         try:
@@ -221,6 +225,7 @@ class CorruptCurrentRestoreTests(unittest.TestCase):
         """The public DR path must not rewind the optimistic concurrency token."""
         archive = self._make_valid_backup()
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
 
         plane = ControlPlane(str(self.root))
         try:
@@ -245,6 +250,7 @@ class CorruptCurrentRestoreTests(unittest.TestCase):
     def test_uei_reviewed_restore_and_rollback_never_restore_execution_authority(self):
         from frp_server_config import persist_server_execution_approval,load_server_execution_record
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         from drlink_control_db import ControlPlaneError,has_uei_execution_state,uei_recovery_epoch
         import drlink_v24 as v24
         original=persist_server_execution_approval(self.root,expected_generation=None)
@@ -394,6 +400,7 @@ class CorruptCurrentRestoreTests(unittest.TestCase):
     def test_an_interrupted_restore_returns_to_the_earlier_state(self):
         archive = self._make_valid_backup()
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         plane = ControlPlane(str(self.root))
         with plane.batch():
             plane.conn.execute("UPDATE clients SET label='later' WHERE id='client-good'")

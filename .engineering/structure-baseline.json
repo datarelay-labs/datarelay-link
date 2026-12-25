@@ -348,14 +348,14 @@
   "S6:lib/drlink_mgmt_sync.py:server_delete_remote_service:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 3269,
+   "line": 3257,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/drlink_mgmt_sync.py:server_upsert_remote_service:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 3129,
+   "line": 3117,
    "rule": "S6",
    "step": "3"
   },
@@ -1062,7 +1062,7 @@
   "S6:lib/frp_enrollment_lifecycle.py:_rollback_staged:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 364,
+   "line": 383,
    "rule": "S6",
    "step": "3"
   },
@@ -1076,14 +1076,14 @@
   "S6:lib/frp_enrollment_lifecycle.py:reconcile_stale_tombstones:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 409,
+   "line": 428,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_enrollment_lifecycle.py:reconcile_stale_tombstones:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 418,
+   "line": 437,
    "rule": "S6",
    "step": "3"
   },
@@ -1405,91 +1405,70 @@
   "S6:server/frp-port-allocator.py:FileLock.__exit__:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 643,
+   "line": 636,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-port-allocator.py:FileLock.__exit__:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 647,
+   "line": 640,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-port-allocator.py:_persist_bootstrap_ticket_pair:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1549,
+   "line": 1200,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-port-allocator.py:_persist_bootstrap_ticket_pair:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1555,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-port-allocator.py:bootstrap_wrap_secret:0": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 1070,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-port-allocator.py:bootstrap_wrap_secret:1": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 1082,
-   "rule": "S6",
-   "step": "3"
-  },
-  "S6:server/frp-port-allocator.py:bootstrap_wrap_secret:2": {
-   "cause": "failure swallowed; caller cannot tell success from failure",
-   "detail": "exception swallowed or reports success",
-   "line": 1086,
+   "line": 1206,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-port-allocator.py:claim_entry_locator:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 878,
+   "line": 867,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-port-allocator.py:make_handler.Handler.setup:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 5054,
+   "line": 4402,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-port-allocator.py:read_project_version:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 776,
+   "line": 769,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-port-allocator.py:read_project_version:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 785,
+   "line": 778,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-port-allocator.py:rollback_paths_or_raise:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 805,
+   "line": 798,
    "rule": "S6",
    "step": "3"
   },
   "S6:server/frp-port-allocator.py:valid_local_ip:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2135,
+   "line": 1752,
    "rule": "S6",
    "step": "3"
   },
@@ -1636,7 +1615,7 @@
   "S6:tools/frp-restore:acquire_host_role_lock:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1406,
+   "line": 1411,
    "rule": "S6",
    "step": "3"
   },

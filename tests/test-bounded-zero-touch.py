@@ -49,11 +49,11 @@ class BoundedZeroTouchTests(unittest.TestCase):
         if n == 1:
             return [
                 self.alloc.issue_bootstrap_ticket(
-                    self.enroll, self.boot, [], ttl, "", label=rows[0]["label"], cfg=self.cfg
+                    self.enroll, self.boot, [], ttl, "", label=rows[0]["label"], cfg=self.cfg, entry_platform="linux"
                 )
             ]
         _batch, issued = self.alloc.issue_bootstrap_ticket_batch(
-            self.enroll, self.boot, rows, ttl, cfg=self.cfg
+            self.enroll, self.boot, rows, ttl, cfg=self.cfg, entry_platform="linux"
         )
         return issued
 
@@ -69,17 +69,16 @@ class BoundedZeroTouchTests(unittest.TestCase):
     def test_issue_10_unique_and_ceiling(self):
         issued = self._issue(10)
         self.assertEqual(len(issued), 10)
-        tickets = [t[0] for t in issued]
+        tickets = [t[1]["_entry_locator"] for t in issued]
         self.assertEqual(len(set(tickets)), 10)
-        ids = [t[2]["id"] for t in issued]
+        ids = [t[1]["id"] for t in issued]
         self.assertEqual(len(set(ids)), 10)
-        # raw secret not persisted
+        # raw locator not persisted
         for path in self.boot.glob("*.json"):
             data = json.loads(path.read_text())
-            self.assertIn("secret_hash", data)
+            self.assertRegex(data["entry_locator_hash"], "^[0-9a-f]{64}$")
             text = path.read_text()
-            self.assertNotIn(tickets[0].split(".")[-1], text)
-            self.assertNotIn("bt1.", text)
+            self.assertFalse([t for t in tickets if t in text])
         active = self.alloc.count_active_unused_bootstrap_tickets(self.boot)
         self.assertEqual(active, 10)
         with self.assertRaises(self.alloc.ZeroTouchCapacityError) as ctx:
@@ -97,14 +96,14 @@ class BoundedZeroTouchTests(unittest.TestCase):
     def test_expired_and_revoked_release_capacity(self):
         issued = self._issue(2, ttl=3600, label_prefix="e")
         # expire one by rewriting expires_at
-        tid = issued[0][2]["id"]
+        tid = issued[0][1]["id"]
         path = self.boot / (tid + ".json")
         rec = json.loads(path.read_text())
         rec["expires_at"] = int(time.time()) - 10
         path.write_text(json.dumps(rec))
         self.assertEqual(self.alloc.count_active_unused_bootstrap_tickets(self.boot), 1)
         # revoke other
-        tid2 = issued[1][2]["id"]
+        tid2 = issued[1][1]["id"]
         path2 = self.boot / (tid2 + ".json")
         rec2 = json.loads(path2.read_text())
         rec2["revoked_at"] = "2020-01-01T00:00:00Z"
@@ -120,6 +119,7 @@ class BoundedZeroTouchTests(unittest.TestCase):
             [{"services": [], "note": "", "label": "b%s" % i} for i in range(3)],
             3600,
             cfg=self.cfg,
+            entry_platform="linux",
             batch_id="batchdeadbeef00",
         )
         self.assertEqual(batch_id, "batchdeadbeef00")
@@ -134,9 +134,10 @@ class BoundedZeroTouchTests(unittest.TestCase):
             [{"services": [], "note": "", "label": "revoke-failure"}],
             3600,
             cfg=self.cfg,
+            entry_platform="linux",
             batch_id="batch-write-denied",
         )
-        ticket_path = self.boot / (issued[0][2]["id"] + ".json")
+        ticket_path = self.boot / (issued[0][1]["id"] + ".json")
         with mock.patch.object(self.alloc, "atomic_write_json",
                                side_effect=PermissionError("injected ticket write denial")):
             with self.assertRaisesRegex(RuntimeError, "refusing to report batch revocation success"):
@@ -160,12 +161,13 @@ class BoundedZeroTouchTests(unittest.TestCase):
             [{"services": [], "note": "", "label": "damaged"}, {"services": [], "note": "", "label": "revoke-me"}],
             3600,
             cfg=self.cfg,
+            entry_platform="linux",
             batch_id="batch-corrupt",
         )
-        (self.boot / (issued[0][2]["id"] + ".json")).write_text("{malformed", encoding="utf-8")
-        with self.assertRaisesRegex(RuntimeError, "1 ticket.* were revoked.*" + issued[0][2]["id"]):
+        (self.boot / (issued[0][1]["id"] + ".json")).write_text("{malformed", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "1 ticket.* were revoked.*" + issued[0][1]["id"]):
             self.alloc.revoke_bootstrap_tickets_by_batch(self.boot, "batch-corrupt")
-        kept = json.loads((self.boot / (issued[1][2]["id"] + ".json")).read_text(encoding="utf-8"))
+        kept = json.loads((self.boot / (issued[1][1]["id"] + ".json")).read_text(encoding="utf-8"))
         self.assertTrue(kept["revoked_at"])
 
     def test_ticket_directory_scan_failure_blocks_capacity_and_revocation(self):
@@ -175,6 +177,7 @@ class BoundedZeroTouchTests(unittest.TestCase):
             [{"services": [], "note": "", "label": "scan-failure"}],
             3600,
             cfg=self.cfg,
+            entry_platform="linux",
             batch_id="batch-scan-denied",
         )
         original_glob = Path.glob
@@ -201,7 +204,7 @@ class BoundedZeroTouchTests(unittest.TestCase):
                     for i in range(6)
                 ]
                 _b, issued = self.alloc.issue_bootstrap_ticket_batch(
-                    self.enroll, self.boot, rows, 3600, cfg=self.cfg
+                    self.enroll, self.boot, rows, 3600, cfg=self.cfg, entry_platform="linux"
                 )
                 issued_counts.append(len(issued))
             except Exception as exc:

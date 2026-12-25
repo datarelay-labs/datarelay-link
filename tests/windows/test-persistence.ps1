@@ -23,7 +23,7 @@ try {
     Assert-FrpTrue (Test-FrpIsEnrolled) 'enrolled after state+identity+toml'
 
     $rc = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' `
-        -CaSha256 ('0' * 64) -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload
+        -CaSha256 ('0' * 64) -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload
     Assert-FrpEqual 2 $rc 'refuse re-ticket when enrolled'
 
     $mid2 = Get-FrpOrCreateClientId

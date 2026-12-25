@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_cli import dispatch
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 from drlink_mcp_bridge import MCPBridge, TOOL_DEFS
 import ai_rule_fixtures
 import drlink_v24 as v24

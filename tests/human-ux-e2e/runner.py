@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 HUX_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(HUX_DIR.parent))  # product_fixtures
 sys.path.insert(0, str(HUX_DIR))
 
 # Make "human_ux_e2e" importable for docs/examples while keeping the on-disk

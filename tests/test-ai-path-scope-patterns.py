@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_control_cli as cli
 import drlink_control_plane as cp
+import product_fixtures  # noqa: E402,F401
 import ai_rule_fixtures
 import drlink_v24 as v24
 import drlink_v24_bundle as bundle

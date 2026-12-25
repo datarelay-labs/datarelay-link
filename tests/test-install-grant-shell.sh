@@ -68,10 +68,10 @@ def open_install_grant_on_server(*, root=None, repositories=None, lifetime_sec=N
             "repositories": list(repositories),
             "proxy_url": "http://127.0.0.1:%s" % os.environ.get("IG_PORT", "18080")}
 
-def open_bootstrap_install_grant_on_server(*, root=None, ticket, machine_id, os_family=None):
+def open_entry_install_grant_on_server(*, root=None, locator, machine_id, hostname, key_path, os_family=None):
     _log("bootstrap " + machine_id + " " + str(os_family))
-    if ticket != "fixture-ticket-secret":
-        raise MgmtSyncError("invalid test bootstrap ticket")
+    if locator != "A3xK9mP2" or not os.path.isfile(key_path) or not hostname:
+        raise MgmtSyncError("invalid test bootstrap claim")
     return {"grant_id": "ig_stub", "session_secret": "one-time-session-secret",
             "management_url": "https://server.example.test:443",
             "repositories": ["archive.ubuntu.com:80"]}
@@ -206,16 +206,17 @@ grep -qx "__SERVER_DEFAULTS__ -- $WORKDIR/fake-dnf install -y epel-release" "$EP
 pass "Amazon Linux extras and EPEL packages use the Server grant"
 eval "$ORIGINAL_INSTALL_GRANT_RUN"
 
-# 7. Zero-Touch bootstrap uses the one-time ticket authority before enrollment.
+# 7. Zero-Touch bootstrap uses the registered key of the one-time command before enrollment.
 : >"$CALLS"
 DRLINK_CUSTOMER_PROXY="http://zt-proxy.example.test:8080" \
 MACHINE_ID="aabbccddeeff00112233445566778899" \
-FRP_BOOTSTRAP_TICKET="fixture-ticket-secret" \
+FRP_BOOTSTRAP_LOCATOR=A3xK9mP2 \
   frp_client_install_grant_run __SERVER_DEFAULTS__ -- /bin/true
 grep -qx 'bootstrap aabbccddeeff00112233445566778899 ubuntu' "$CALLS" \
   || fail "pre-enrollment bootstrap grant path was not used"
-grep -qx 'close ig_stub' "$CALLS" || fail "bootstrap grant was not closed"
-pass "bootstrap install grant is bound to the existing one-time ticket"
+# Nothing is enrolled yet, so this host cannot sign a close: the Server ends the grant with the enrollment.
+! grep -q '^close' "$CALLS" || fail "an unenrolled host tried to close its grant"
+pass "bootstrap install grant is asked for with the key of the one-time command"
 
 # 8. Server-local artifact fetches use a management-only tunnel, with no grant
 # credential and no redirect following; the only configured target is DRLink.

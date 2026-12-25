@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane
 import drlink_mgmt_sync as mgmt
+import product_fixtures  # noqa: E402,F401
 import drlink_runtime_policy as RP
 import drlink_upgrade_reconcile as UR
 import drlink_v24 as v24

@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import frp_cli_catalog as catalog
 import drlink_v24 as v24
 from drlink_control_plane import ControlPlane, ControlPlaneError
+import product_fixtures  # noqa: E402,F401
 
 
 class PermissionDependencyRecovery(unittest.TestCase):

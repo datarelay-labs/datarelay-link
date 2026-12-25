@@ -205,12 +205,31 @@ def _validate_zero_touch_pair(ticket_rec, enroll_rec, ticket_path, enroll_path, 
     return None
 
 
-def short_handle_index_for_record(bootstrap_dir, ticket_rec):
-    """Handle alias path. Lives under bootstrap/handles so *.json counts stay one ticket."""
-    digest = str((ticket_rec or {}).get('short_handle_hash') or '').strip().lower()
-    if len(digest) != 64 or any(ch not in '0123456789abcdef' for ch in digest):
-        return None
-    return Path(bootstrap_dir) / 'handles' / (digest[:16] + '.json')
+def routing_index_for_record(bootstrap_dir, ticket_rec):
+    """The routing record of a ticket: its locator, or the handle of a ticket from an earlier version.
+
+    Both live in a directory of their own, so *.json counts stay one per ticket.
+    """
+    for field, directory, length in (('entry_locator_hash', 'entry-locators', 64), ('short_handle_hash', 'handles', 16)):
+        digest = str((ticket_rec or {}).get(field) or '').strip().lower()
+        if len(digest) == 64 and not any(ch not in '0123456789abcdef' for ch in digest):
+            return Path(bootstrap_dir) / directory / (digest[:length] + '.json')
+    return None
+
+
+def remove_unused_bootstrap_files(bootstrap_dir, now):
+    """Remove expired locators whose ticket is gone, and the key that only earlier versions used."""
+    bootstrap_dir = Path(bootstrap_dir)
+    (bootstrap_dir / 'bt1-wrap.key').unlink(missing_ok=True)
+    removed = 0
+    for path in (bootstrap_dir / 'entry-locators').glob('*.json'):
+        rec = _load_json(path)
+        if not isinstance(rec, dict) or type(rec.get('expires_at')) is not int or rec['expires_at'] > now:
+            continue
+        if not (bootstrap_dir / ('%s.json' % rec.get('ticket_id'))).exists():
+            path.unlink(missing_ok=True)
+            removed += 1
+    return removed
 
 
 def collect_logical_enrollments(enrollments_dir, bootstrap_dir, now=None):
@@ -252,7 +271,7 @@ def collect_logical_enrollments(enrollments_dir, bootstrap_dir, now=None):
             'state': state,
             'terminal_at': terminal_at,
             'ticket_path': ticket_path,
-            'handle_index_path': short_handle_index_for_record(bootstrap_dir, ticket_rec),
+            'routing_index_path': routing_index_for_record(bootstrap_dir, ticket_rec),
             'enroll_path': enroll_path if enroll_path and enroll_path.is_file() else None,
             'ticket_record': ticket_rec,
             'enroll_record': enroll_rec,
@@ -380,8 +399,8 @@ def _delete_targets(row):
         targets.append(row['enroll_path'])
     if row.get('ticket_path'):
         targets.append(row['ticket_path'])
-    if row.get('handle_index_path'):
-        targets.append(row['handle_index_path'])
+    if row.get('routing_index_path'):
+        targets.append(row['routing_index_path'])
     try:
         for path in targets:
             staged.append(_stage_delete(path))
@@ -580,6 +599,7 @@ def run_retention_cleanup_locked(
     del registry_file  # retained for call-site symmetry with the locking wrapper
     now = int(now if now is not None else time.time())
     reconcile_stale_tombstones(enrollments_dir, bootstrap_dir)
+    remove_unused_bootstrap_files(bootstrap_dir, now)
     rows = collect_logical_enrollments(enrollments_dir, bootstrap_dir, now)
     eligible = [row for row in rows if is_retention_eligible(row, now, retention_days)]
     purged = 0

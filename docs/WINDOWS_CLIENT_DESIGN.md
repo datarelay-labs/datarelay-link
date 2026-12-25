@@ -15,7 +15,7 @@ Windows does **not** fork enrollment. It reuses:
 
 | Area | Contract |
 | --- | --- |
-| Bootstrap | `POST /bootstrap/redeem` accepts internal `bt1.<id>.<secret>` only. The eight-character root-path locator authorizes first signed claim; the separate enrollment code is released after key binding and signed challenge |
+| Bootstrap | `POST /bootstrap/entry/request` and `/bootstrap/entry/redeem`. The eight-character root-path locator authorizes first signed claim; the separate enrollment code is released after key binding and signed challenge |
 | Enroll | `POST /enroll` — enrollment HMAC or mgmt ECDSA |
 | CA | `GET /ca.crt` — DER SHA-256 pin via `FRP_ALLOCATOR_CA_SHA256` |
 | Token | OpenSSL `Salted__` + PBKDF2-HMAC-SHA256 (200000) + AES-256-CBC |

@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import drlink_rule_expiry as rx  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 
 T0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
 HOST = "host-ai"

@@ -40,7 +40,7 @@ id drlink-egress >/dev/null 2>&1 ||
 failed=0
 for name in web-relay-dataplane mcp-server-full-control v24-managed-host-long-jobs v24-real-managed-host-executor \
     execution-approval-migration restore-corrupt-current umcp-rust-server approval-account-drift \
-    egress-runtime-permissions native-runtime-package-selection; do
+    egress-runtime-permissions egress-runtime-no-list-permission native-runtime-package-selection; do
   echo "=== test-$name (root) ==="
   python3 "tests/test-$name.py" -v >"$work/log" 2>&1 && rc=0 || rc=$?
   skipped="$(grep -E '\.\.\. skipped ' "$work/log" || true)"

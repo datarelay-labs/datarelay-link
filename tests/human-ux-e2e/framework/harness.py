@@ -97,6 +97,7 @@ def _write_agent_tree(root: Path, *, machine_id: str, hostname: str) -> tuple[st
 def create_server_only(*, public_hostname: str = "remote.xdr.ooo") -> DualRoleHarness:
     import drlink_v24 as v24
     from drlink_control_plane import ControlPlane
+    import product_fixtures  # noqa: E402,F401
 
     server_tmp = Path(tempfile.mkdtemp(prefix="hux-srv-"))
     agent_tmp = Path(tempfile.mkdtemp(prefix="hux-agt-unused-"))
@@ -149,6 +150,7 @@ def create_dual_with_mgmt(*, public_hostname: str = "remote.xdr.ooo", hostname: 
     import drlink_v24 as v24
     import drlink_mgmt_sync as mgmt
     from drlink_control_plane import ControlPlane
+    import product_fixtures  # noqa: E402,F401
 
     server_tmp = Path(tempfile.mkdtemp(prefix="hux-dual-srv-"))
     agent_tmp = Path(tempfile.mkdtemp(prefix="hux-dual-agt-"))

@@ -29,6 +29,7 @@ import drlink_mgmt_sync as mgmt  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 import drlink_v24_wizard as wizard  # noqa: E402
 from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 
 OLD, OTHER, WINDOWS = "a" * 32, "b" * 32, "c" * 32
 

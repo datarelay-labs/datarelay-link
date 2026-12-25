@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 import drlink_install_grant as IG  # noqa: E402
 import drlink_runtime_policy as RP  # noqa: E402
 import drlink_v24 as v24  # noqa: E402

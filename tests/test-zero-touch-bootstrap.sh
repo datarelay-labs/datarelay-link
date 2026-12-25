@@ -760,7 +760,6 @@ run_zero_touch() (
   export FRP_ALLOCATOR_URL="https://127.0.0.1:${ALLOC_PORT}/enroll"
   export FRP_ALLOCATOR_CA_SHA256="$LIVE_CA_FP"
   export FRP_BOOTSTRAP_LOCATOR="$ticket"
-  unset FRP_BOOTSTRAP_TICKET
   export FRP_ZERO_TOUCH=1
   export FRP_SSH_PORT="$LISTEN_PORT"
   export FRP_CLIENT_SOURCED=1
@@ -981,7 +980,6 @@ export FRP_SKIP_DOWNLOAD=1 FRP_SKIP_SYSTEMD=1 FRP_CLIENT_SOURCED=1
 export FRP_TEST_HOSTNAME='zt-host'
 export FRP_ALLOCATOR_URL="https://127.0.0.1:${ALLOC_PORT}/enroll"
 export FRP_ALLOCATOR_CA_SHA256="$LIVE_CA_FP"
-unset FRP_BOOTSTRAP_TICKET
 . "$ROOT/install-client.sh"
 
 # SSH port closed fails before redeem.
@@ -1192,7 +1190,7 @@ python3 - "$ROOT/lib/frp-client-common.sh" <<'PY' || fail "ticket hint branch sc
 from pathlib import Path
 import sys
 text = Path(sys.argv[1]).read_text(encoding='utf-8')
-start = text.index('    case "$error_class" in', text.index('frp_redeem_bootstrap_ticket()'))
+start = text.index('    case "$error_class" in', text.index('frp_redeem_bootstrap_locator()'))
 end = text.index('    esac', start)
 case = text[start:end]
 invalid = case.split('      BOOTSTRAP_TICKET_INVALID)', 1)[1]
@@ -1208,18 +1206,18 @@ python3 - "$ROOT/lib/frp-client-common.sh" <<'PY' || fail "redeem https source"
 from pathlib import Path
 import re, sys
 text = Path(sys.argv[1]).read_text(encoding='utf-8')
-idx = text.find('frp_redeem_bootstrap_ticket()')
+idx = text.find('frp_redeem_bootstrap_locator()')
 if idx < 0:
     raise SystemExit('missing redeem helper')
 end = text.find('\nfrp_', idx + 10)
 # next top-level after redeem may be enroll
 fn = text[idx:]
-if 'frp_allocator_curl' not in fn.split('frp_enroll_services', 1)[0]:
+if 'frp_allocator_curl' not in text[text.index('frp_entry_registration_response() {'):idx]:
     raise SystemExit('redeem does not use verified helper')
 chunk = fn.split('frp_enroll_services', 1)[0]
 if '--insecure' in chunk or re.search(r'(^|[\s])-k([\s]|$)', chunk):
     raise SystemExit('redeem uses insecure curl')
-if '/bootstrap/redeem' not in chunk:
+if '/bootstrap/entry/redeem' not in text or 'frp_entry_registration_response' not in chunk:
     raise SystemExit('redeem missing endpoint')
 print('ok')
 PY

@@ -112,16 +112,15 @@ class ZeroTouchCommandSecurityTests(unittest.TestCase):
         self.assertIn("FRP_ALLOCATOR_CA_SHA256", cmd)
 
     def test_short_url_bootstrap_script_keeps_checksum_gate(self):
-        ticket = "bt1." + ("e" * 16) + "." + ("f" * 64)
         script = zt.render_short_url_bootstrap_script(
             "https://203.0.113.10:6099/enroll",
             "ab" * 32,
-            ticket,
             "https://example.test/dist/bootstrap-client.sh",
+            entry_locator="A3xK9mP2", ca_pem="public CA",
         )
         self.assertIn("SHA256", script)
         self.assertIn("mismatch", script)
-        self.assertIn("FRP_BOOTSTRAP_TICKET=", script)
+        self.assertIn("FRP_BOOTSTRAP_LOCATOR=", script)
         self.assertNotIn("zt1.", script)
 
 

@@ -24,6 +24,7 @@ import drlink_v24 as v24  # noqa: E402
 import drlink_v24_ai_identity as identity  # noqa: E402
 import frp_doctor  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 
 
 class AcceptTests(unittest.TestCase):

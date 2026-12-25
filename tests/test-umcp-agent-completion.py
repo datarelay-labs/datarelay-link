@@ -10,6 +10,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import drlink_control_plane as cp
+import product_fixtures  # noqa: E402,F401
 from drlink_control_db import ControlPlaneError
 from drlink_mcp_bridge import MCPBridge
 from drlink_mcp_control import _dispatch

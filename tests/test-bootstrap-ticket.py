@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Bootstrap ticket issue/redeem tests. Isolated fixtures only."""
-import base64
 import hashlib
 import hmac
 import io
@@ -34,11 +33,11 @@ spec.loader.exec_module(MOD)
 FAILED = 0
 
 
-def record_id(ticket):
-    parsed = MOD.parse_bootstrap_ticket(ticket)
-    if not parsed:
-        raise AssertionError('unparsed ticket %r' % (ticket,))
-    return parsed[0]
+RECORD_IDS = {}
+
+
+def record_id(locator):
+    return RECORD_IDS[locator]
 
 
 def pass_(name):
@@ -54,6 +53,7 @@ def fail(name, detail=''):
 class Env:
     def __init__(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.key_lock = threading.Lock()
         self.root = Path(self.tmp.name)
         self.registry = self.root / 'registry.json'
         self.token = self.root / 'server_token'
@@ -95,13 +95,17 @@ class Env:
         }])
 
     def issue(self, ttl=600, note='fixture', services=None):
+        """One Linux command: its locator and the two records behind it."""
         services = services if services is not None else self.ssh_services()
         # Keep capacity available for multi-issue unit tests.
         try:
-            return self.allocator.issue_bootstrap_ticket(services, ttl, note)
+            enroll, record = self.allocator.issue_bootstrap_ticket(services, ttl, note, entry_platform='linux')
         except MOD.ZeroTouchCapacityError:
             self._force_release_capacity()
-            return self.allocator.issue_bootstrap_ticket(services, ttl, note)
+            enroll, record = self.allocator.issue_bootstrap_ticket(services, ttl, note, entry_platform='linux')
+        locator = record['_entry_locator']
+        RECORD_IDS[locator] = record['id']
+        return locator, enroll, record
 
     def _force_release_capacity(self):
         now_iso = MOD.utc_now_iso()
@@ -115,72 +119,61 @@ class Env:
             rec['revoked_at'] = now_iso
             path.write_text(json.dumps(rec, indent=2) + '\n')
 
-    def redeem(self, ticket, machine_id='machine-a', hostname='host-a'):
-        body = json.dumps({
-            'ticket': ticket,
-            'machine_id': machine_id,
-            'hostname': hostname,
-        }, separators=(',', ':')).encode()
-        return self.allocator.redeem_bootstrap(body)
+    def identity(self, machine_id):
+        """The management key of one machine; its public part in canonical form."""
+        name = hashlib.sha256(machine_id.encode()).hexdigest()[:16]
+        key, pub = self.root / (name + '.key'), self.root / (name + '.pub')
+        with self.key_lock:
+            if not key.exists():
+                MOD.MGMT.generate_keypair(key, pub)
+        return key, pub.read_text()
+
+    def claim(self, action, locator, machine_id, hostname, nonce):
+        key, pem = self.identity(machine_id)
+        payload = {'locator': locator, 'machine_id': machine_id, 'hostname': hostname, 'public_key': pem,
+                   'nonce': nonce, 'timestamp': int(time.time())}
+        payload['signature'] = MOD.MGMT.sign_message(key, MOD.ZT.entry_claim_message(action, payload))
+        return payload
+
+    def redeem(self, locator, machine_id='machine-a', hostname='host-a'):
+        """What the installer does with a command: register the key, then ask for the enrollment."""
+        code, answer = self.allocator.request_entry_registration(
+            self.claim('request', locator, machine_id, hostname, MOD.MGMT.new_nonce()))
+        if code != 200:
+            return code, answer
+        return self.allocator.redeem_entry_registration(
+            self.claim('redeem', locator, machine_id, hostname, answer['challenge']))
+
+    def enroll(self, enroll, payload, identity=None):
+        """Send one enrollment request with the proof of the machine's key; identity=False sends none."""
+        payload = dict(payload)
+        headers = {}
+        if identity is not False:
+            key, pem = identity or self.identity(payload['machine_id'])
+            payload.update(mgmt_pubkey=pem, mgmt_alg=MOD.MGMT.MGMT_ALG)
+        body = json.dumps(payload, separators=(',', ':')).encode()
+        ts = str(int(time.time()))
+        if identity is not False:
+            headers['X-Entry-Key-Proof'] = MOD.MGMT.sign_message(key, MOD.ZT.entry_enroll_message(enroll['id'], ts, body))
+        sig = hmac.new(enroll['secret'].encode(), (ts + '\n' + body.decode()).encode(), hashlib.sha256).hexdigest()
+        return self.allocator.enroll(enroll['id'], ts, sig, body, headers)
 
 
-def test_issue_hashed_and_entropy():
+def test_issue_stores_no_credential():
     env = Env()
     try:
-        ticket, enroll, record = env.issue()
-        parsed = MOD.parse_bootstrap_ticket(ticket)
-        if not parsed:
-            fail('ticket format', ticket)
-            return
-        ticket_id, secret = parsed
-        if len(secret) != 64:
-            fail('ticket entropy', len(secret))
-            return
-        handle = str(record.get('_short_handle') or '')
-        if not MOD.COMPACT_CREDENTIAL_RE.fullmatch(handle):
-            fail('short handle format', handle)
-            return
-        try:
-            raw_entropy = base64.urlsafe_b64decode(handle + '==')
-        except Exception as exc:
-            fail('short handle encoding', exc)
-            return
-        if len(raw_entropy) != 16:
-            fail('short handle entropy', len(raw_entropy))
-            return
-        path = env.allocator.bootstrap_path(ticket_id)
+        locator, enroll, record = env.issue()
+        path = env.allocator.bootstrap_path(record['id'])
         stored = json.loads(path.read_text())
         raw = json.dumps(stored)
-        if ticket in raw or secret in raw or handle in raw or '_short_handle' in stored:
-            fail('raw credential stored', raw)
+        if locator in raw or enroll['secret'] in raw or any(key.startswith('_') for key in stored):
+            fail('raw locator or secret stored', raw)
             return
-        if stored.get('id') != ticket_id:
-            fail('ticket id mismatch')
-            return
-        if stored.get('secret_hash') != MOD.hash_bootstrap_secret(secret):
-            fail('secret hash mismatch')
-            return
-        if stored.get('short_handle_hash') != MOD.hash_bootstrap_secret(handle):
-            fail('short handle hash mismatch')
-            return
-        wrapped = stored.get('bt1_wrapped')
-        if (
-            not isinstance(wrapped, dict)
-            or wrapped.get('v') != 2
-            or not wrapped.get('salt')
-            or len(str(wrapped.get('mac') or '')) != 64
-        ):
-            fail('missing authenticated bt1 wrap', wrapped)
-            return
-        recovered = MOD.unwrap_bootstrap_ticket(wrapped, env.token.read_text().strip())
-        if recovered != ticket or not MOD.bootstrap_wrap_matches_record(recovered, stored):
-            fail('bt1 wrap did not recover')
+        if stored.get('entry_locator_hash') != hashlib.sha256(locator.encode()).hexdigest():
+            fail('locator hash mismatch')
             return
         if MOD.count_active_unused_bootstrap_tickets(env.allocator.bootstrap_dir) != 1:
-            fail('handle index changed active ticket count')
-            return
-        if 'secret' in stored:
-            fail('secret field in ticket record')
+            fail('locator index changed active ticket count')
             return
         enroll_path = env.allocator.enrollment_path(enroll['id'])
         enroll_stored = json.loads(enroll_path.read_text())
@@ -199,7 +192,6 @@ def test_issue_hashed_and_entropy():
             fail('ticket mode', mode)
             return
         pass_('BOOTSTRAP_TICKET_HASHED_AT_REST')
-        pass_('BOOTSTRAP_TICKET_ENTROPY')
         pass_('SERVER_CREATION_NO_PORT_RESERVATION')
     finally:
         env.cleanup()
@@ -231,7 +223,7 @@ def test_redeem_bind_and_retry():
             fail('retry enrollment changed')
             return
         code3, result3 = env.redeem(ticket, 'machine-b')
-        if code3 != 409 or result3.get('error_class') != 'BOOTSTRAP_TICKET_BOUND':
+        if code3 != 403 or result3.get('error_class') != 'BOOTSTRAP_TICKET_INVALID':
             fail('second machine', '%s %s' % (code3, result3))
             return
         pass_('BOOTSTRAP_TICKET_FIRST_MACHINE_BINDING')
@@ -254,7 +246,7 @@ def test_expired_and_invalid():
         en['expires_at'] = rec['expires_at']
         enroll_path.write_text(json.dumps(en, indent=2) + '\n')
         code, result = env.redeem(ticket)
-        if code != 410 or result.get('error_class') != 'BOOTSTRAP_TICKET_EXPIRED':
+        if code != 403 or result.get('error_class') != 'BOOTSTRAP_TICKET_INVALID':
             fail('expired', '%s %s' % (code, result))
             return
         state = env.allocator.load_registry()
@@ -265,20 +257,8 @@ def test_expired_and_invalid():
         pass_('UNUSED_TICKET_NO_RESERVATION')
 
         good, _e, _r = env.issue()
-        cases = [
-            'not-a-ticket',
-            'bt1.deadbeefdeadbeef.00',
-            'bt1.' + ('a' * 16) + '.' + ('b' * 63),
-            'bt1.' + ('a' * 16) + '.' + ('b' * 65),
-            'bt1.' + ('z' * 16) + '.' + ('0' * 64),
-            'bt1.' + record_id(good) + '.' + ('0' * 64),
-            'x' * 200,
-            '',
-            'A' * 21,
-            'A' * 23,
-            'A' * 21 + '=',
-            'abcd+efghijklmnopqr',
-        ]
+        other = 'A' if good[0] != 'A' else 'B'
+        cases = ['', good[:-1], good + 'A', other + good[1:], good + '/', 'bt1.' + 'a' * 16 + '.' + 'b' * 64, 'A' * 22]
         for raw in cases:
             code, result = env.redeem(raw)
             if code not in (400, 403) or result.get('error_class') not in (
@@ -291,55 +271,28 @@ def test_expired_and_invalid():
         env.cleanup()
 
 
-def test_malformed_json_no_bind():
+def test_malformed_claims_do_not_bind():
     env = Env()
     try:
-        ticket, _e, _r = env.issue()
-        code, result = env.allocator.redeem_bootstrap(b'{not-json')
-        if code != 400:
-            fail('malformed json code', result)
-            return
-        record = json.loads(env.allocator.bootstrap_path(record_id(ticket)).read_text())
-        if record.get('bound_machine_id'):
-            fail('malformed json bound ticket')
-            return
-        pass_('MALFORMED_JSON_NO_BIND')
-    finally:
-        env.cleanup()
-
-
-def test_machine_id_rejected():
-    env = Env()
-    try:
-        ticket, _e, _r = env.issue()
-        for mid in ('../etc/passwd', 'a/b', 'x' * 200, 'has\nnewline'):
-            body = json.dumps({
-                'ticket': ticket,
-                'machine_id': mid,
-                'hostname': 'h',
-            }).encode()
-            code, result = env.allocator.redeem_bootstrap(body)
-            if code != 400:
-                fail('machine_id %r' % mid, '%s %s' % (code, result))
+        locator, _e, _r = env.issue()
+        good = env.claim('request', locator, 'machine-a', 'host-a', MOD.MGMT.new_nonce())
+        cases = [None, [], 'x', {}, dict(good, extra=1), dict(good, signature='x'), dict(good, machine_id='machine-b'),
+                 dict(good, timestamp=good['timestamp'] - 3600), {k: v for k, v in good.items() if k != 'nonce'}]
+        cases += [env.claim('request', locator, mid, 'h', MOD.MGMT.new_nonce())
+                  for mid in ('../etc/passwd', 'a/b', 'x' * 200, 'has\nnewline')]
+        for payload in cases:
+            code, result = env.allocator.request_entry_registration(payload)
+            if code != 403 or result.get('error_class') != 'BOOTSTRAP_TICKET_INVALID':
+                fail('malformed claim', '%s %s %s' % (payload, code, result))
                 return
-        record = json.loads(env.allocator.bootstrap_path(record_id(ticket)).read_text())
-        if record.get('bound_machine_id'):
-            fail('bad machine_id bound ticket')
+        record = json.loads(env.allocator.bootstrap_path(record_id(locator)).read_text())
+        if record.get('bound_machine_id') or record['entry_approval'].get('candidates'):
+            fail('malformed claim bound the ticket', record)
             return
+        pass_('MALFORMED_CLAIM_NO_BIND')
         pass_('MACHINE_ID_VALIDATION')
     finally:
         env.cleanup()
-
-
-def test_compare_digest_present():
-    text = (ROOT / 'server' / 'frp-port-allocator.py').read_text(encoding='utf-8')
-    if 'hmac.compare_digest' not in text:
-        fail('compare_digest missing')
-        return
-    if 'hash_bootstrap_secret' not in text:
-        fail('hash helper missing')
-        return
-    pass_('CONSTANT_TIME_SECRET_CHECK')
 
 
 def test_bind_race():
@@ -360,7 +313,7 @@ def test_bind_race():
             if len(ok) != 1 or len(bad) != 1:
                 fail('bind race counts', results)
                 return
-            if bad[0][0] != 409 or bad[0][1].get('error_class') != 'BOOTSTRAP_TICKET_BOUND':
+            if bad[0][0] != 403 or bad[0][1].get('error_class') != 'BOOTSTRAP_TICKET_INVALID':
                 fail('bind race reject', bad[0])
                 return
             bound = json.loads(env.allocator.bootstrap_path(record_id(ticket)).read_text())
@@ -430,26 +383,14 @@ def test_enroll_reuses_existing_and_note():
             fail('redeem before enroll', result)
             return
 
-        key1 = env.root / 'machine-a.key'
-        pub1 = env.root / 'machine-a.pub'
-        MOD.MGMT.generate_keypair(key1, pub1)
-        pub1_pem = pub1.read_text()
+        pub1_pem = env.identity('machine-a')[1]
         body_obj = {
             'machine_id': 'machine-a',
             'hostname': 'host-a',
             'services': env.ssh_services(),
-            'mgmt_pubkey': pub1_pem,
-            'mgmt_alg': MOD.MGMT.MGMT_ALG,
             'operation_id': '1234567890abcdef1234567890abcdef',
         }
-        body = json.dumps(body_obj, separators=(',', ':')).encode()
-        ts = str(int(time.time()))
-        sig = hmac.new(
-            enroll['secret'].encode(),
-            (ts + '\n' + body.decode()).encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        ecode, eresult = env.allocator.enroll(enroll['id'], ts, sig, body)
+        ecode, eresult = env.enroll(enroll, body_obj)
         if ecode != 200:
             fail('enroll after redeem', eresult)
             return
@@ -463,7 +404,7 @@ def test_enroll_reuses_existing_and_note():
         # Exact lost-response recovery keeps the same management identity and
         # request semantics, so the already-consumed code may replay once or
         # many times without reallocating authority/state.
-        ecode2, eresult2 = env.allocator.enroll(enroll['id'], ts, sig, body)
+        ecode2, eresult2 = env.enroll(enroll, body_obj)
         if ecode2 != 200:
             fail('enroll retry', eresult2)
             return
@@ -481,20 +422,7 @@ def test_enroll_reuses_existing_and_note():
 
         # Same machine/key/services but a *new* install/apply operation is not
         # the original lost response and must not reuse the consumed code.
-        new_operation_obj = dict(body_obj)
-        new_operation_obj['operation_id'] = '2' * 32
-        new_operation_body = json.dumps(
-            new_operation_obj, separators=(',', ':')
-        ).encode()
-        ts_op = str(int(time.time()))
-        new_operation_sig = hmac.new(
-            enroll['secret'].encode(),
-            (ts_op + '\n' + new_operation_body.decode()).encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        ocode, oresult = env.allocator.enroll(
-            enroll['id'], ts_op, new_operation_sig, new_operation_body
-        )
+        ocode, oresult = env.enroll(enroll, dict(body_obj, operation_id='2' * 32))
         if ocode != 403 or 'already used' not in str(oresult.get('error') or ''):
             fail('consumed code accepted for a new operation', oresult)
             return
@@ -503,39 +431,13 @@ def test_enroll_reuses_existing_and_note():
         # Public uninstall removes the local management identity. A reinstall
         # therefore either presents no identity yet or a newly generated key;
         # neither may reuse the consumed Enrollment Code.
-        no_key_obj = dict(body_obj)
-        no_key_obj.pop('mgmt_pubkey', None)
-        no_key_obj.pop('mgmt_alg', None)
-        no_key_body = json.dumps(no_key_obj, separators=(',', ':')).encode()
-        ts2 = str(int(time.time()))
-        no_key_sig = hmac.new(
-            enroll['secret'].encode(),
-            (ts2 + '\n' + no_key_body.decode()).encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        ncode, nresult = env.allocator.enroll(
-            enroll['id'], ts2, no_key_sig, no_key_body
-        )
-        if ncode != 403 or 'already used' not in str(nresult.get('error') or ''):
+        ncode, nresult = env.enroll(enroll, body_obj, identity=False)
+        if ncode != 403 or 'key proof required' not in str(nresult.get('error') or ''):
             fail('consumed code accepted without identity after uninstall', nresult)
             return
 
-        key2 = env.root / 'machine-a-reinstall.key'
-        pub2 = env.root / 'machine-a-reinstall.pub'
-        MOD.MGMT.generate_keypair(key2, pub2)
-        new_key_obj = dict(body_obj)
-        new_key_obj['mgmt_pubkey'] = pub2.read_text()
-        new_key_body = json.dumps(new_key_obj, separators=(',', ':')).encode()
-        ts3 = str(int(time.time()))
-        new_key_sig = hmac.new(
-            enroll['secret'].encode(),
-            (ts3 + '\n' + new_key_body.decode()).encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        rcode, rresult = env.allocator.enroll(
-            enroll['id'], ts3, new_key_sig, new_key_body
-        )
-        if rcode != 403 or 'already used' not in str(rresult.get('error') or ''):
+        rcode, rresult = env.enroll(enroll, body_obj, identity=env.identity('machine-a-reinstall'))
+        if rcode != 403 or 'key proof required' not in str(rresult.get('error') or ''):
             fail('consumed code accepted with replacement identity after uninstall', rresult)
             return
 
@@ -569,23 +471,13 @@ def test_redeem_retry_before_and_after_enroll():
         pass_('REDEEM_RETRY_BEFORE_ENROLL=PASS')
 
         code_other, result_other = env.redeem(ticket, 'machine-b')
-        if code_other != 409 or result_other.get('error_class') != 'BOOTSTRAP_TICKET_BOUND':
+        if code_other != 403 or result_other.get('error_class') != 'BOOTSTRAP_TICKET_INVALID':
             fail('second machine before enroll', '%s %s' % (code_other, result_other))
             return
         pass_('SECOND_MACHINE_REJECTED=PASS')
 
-        body = json.dumps({
-            'machine_id': 'machine-a',
-            'hostname': 'host-a',
-            'services': env.ssh_services(),
-        }, separators=(',', ':')).encode()
-        ts = str(int(time.time()))
-        sig = hmac.new(
-            enroll['secret'].encode(),
-            (ts + '\n' + body.decode()).encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        ecode, eresult = env.allocator.enroll(enroll['id'], ts, sig, body)
+        request = {'machine_id': 'machine-a', 'hostname': 'host-a', 'services': env.ssh_services()}
+        ecode, eresult = env.enroll(enroll, request)
         if ecode != 200:
             fail('enroll for ticket completion', eresult)
             return
@@ -596,11 +488,10 @@ def test_redeem_retry_before_and_after_enroll():
             return
 
         code3, result3 = env.redeem(ticket, 'machine-a')
-        if code3 != 409 or result3.get('error_class') != 'BOOTSTRAP_TICKET_USED':
+        if code3 != 403 or result3.get('error_class') != 'BOOTSTRAP_TICKET_INVALID':
             fail('post-success redeem', '%s %s' % (code3, result3))
             return
         pass_('REDEEM_AFTER_SUCCESS_REJECTED=PASS')
-        pass_('BOOTSTRAP_TICKET_USED')
     finally:
         env.cleanup()
 
@@ -621,18 +512,8 @@ def test_bootstrap_completion_fail_closed():
             raise OSError('injected bootstrap save failure')
 
         env.allocator.save_bootstrap = boom
-        body = json.dumps({
-            'machine_id': 'machine-fail',
-            'hostname': 'host-fail',
-            'services': env.ssh_services(),
-        }, separators=(',', ':')).encode()
-        ts = str(int(time.time()))
-        sig = hmac.new(
-            enroll['secret'].encode(),
-            (ts + '\n' + body.decode()).encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        ecode, eresult = env.allocator.enroll(enroll['id'], ts, sig, body)
+        request = {'machine_id': 'machine-fail', 'hostname': 'host-fail', 'services': env.ssh_services()}
+        ecode, eresult = env.enroll(enroll, request)
         env.allocator.save_bootstrap = original
         if ecode == 200:
             fail('enroll succeeded despite bootstrap save failure', eresult)
@@ -646,20 +527,9 @@ def test_bootstrap_completion_fail_closed():
             fail('committed registry generation missing after ticket completion failure')
             return
 
-        # Same-machine redemption remains recoverable while the durable
+        # The machine repeats its enrollment request while the durable
         # transaction journal owns the pending ticket completion.
-        code2, _result2 = env.redeem(ticket, 'machine-fail')
-        if code2 != 200:
-            fail('ticket not reusable after failed enroll', code2)
-            return
-        env.allocator.save_bootstrap = original
-        ts2 = str(int(time.time()))
-        sig2 = hmac.new(
-            enroll['secret'].encode(),
-            (ts2 + '\n' + body.decode()).encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        ecode2, eresult2 = env.allocator.enroll(enroll['id'], ts2, sig2, body)
+        ecode2, eresult2 = env.enroll(enroll, request)
         if ecode2 != 200:
             fail('retry enroll after injected failure', eresult2)
             return
@@ -679,25 +549,8 @@ def test_bootstrap_completion_fail_closed():
         env.cleanup()
 
 
-def _enroll_as(
-    env, enroll, machine_id, services, hostname='host-a', mgmt_pubkey=None
-):
-    payload = {
-        'machine_id': machine_id,
-        'hostname': hostname,
-        'services': services,
-    }
-    if mgmt_pubkey:
-        payload['mgmt_pubkey'] = mgmt_pubkey
-        payload['mgmt_alg'] = MOD.MGMT.MGMT_ALG
-    body = json.dumps(payload, separators=(',', ':')).encode()
-    ts = str(int(time.time()))
-    sig = hmac.new(
-        enroll['secret'].encode(),
-        (ts + '\n' + body.decode()).encode(),
-        hashlib.sha256,
-    ).hexdigest()
-    return env.allocator.enroll(enroll['id'], ts, sig, body)
+def _enroll_as(env, enroll, machine_id, services, hostname='host-a'):
+    return env.enroll(enroll, {'machine_id': machine_id, 'hostname': hostname, 'services': services})
 
 
 def test_enroll_enforces_ticket_scope():
@@ -751,13 +604,8 @@ def test_enroll_enforces_ticket_scope():
         # The exact authorized set enrolls, and an exact lost-response replay
         # (same machine, same request, same management identity) still recovers
         # the committed response.
-        scope_key = env.root / 'machine-ssh.key'
-        scope_pub = env.root / 'machine-ssh.pub'
-        MOD.MGMT.generate_keypair(scope_key, scope_pub)
-        scope_pub_pem = scope_pub.read_text()
         code, result = _enroll_as(
             env, enroll, 'machine-ssh', env.ssh_services(),
-            mgmt_pubkey=scope_pub_pem,
         )
         if code != 200:
             fail('authorized services rejected', '%s %s' % (code, result))
@@ -765,7 +613,6 @@ def test_enroll_enforces_ticket_scope():
         allocated = result.get('services')
         code, replay = _enroll_as(
             env, enroll, 'machine-ssh', env.ssh_services(),
-            mgmt_pubkey=scope_pub_pem,
         )
         if code != 200 or replay.get('services') != allocated:
             fail('exact replay rejected', '%s %s' % (code, replay))
@@ -827,7 +674,8 @@ def test_manual_enrollment_without_scope_unrestricted():
         env.cleanup()
 
 
-def test_obsolete_unwrapped_ticket_is_rejected():
+def test_ticket_of_an_earlier_version_is_unusable():
+    """Its record stays until retention, and neither its secret nor its handle opens anything."""
     env = Env()
     try:
         ticket_id = 'abcdef0123456789'
@@ -849,7 +697,8 @@ def test_obsolete_unwrapped_ticket_is_rejected():
         record = {
             'schema': 1,
             'id': ticket_id,
-            'secret_hash': MOD.hash_bootstrap_secret(secret),
+            'secret_hash': hashlib.sha256(secret.encode()).hexdigest(),
+            'short_handle_hash': hashlib.sha256(b'A' * 22).hexdigest(),
             'enrollment_id': enrollment_id,
             'created_at': MOD.utc_now_iso(),
             'expires_at': now + 600,
@@ -862,100 +711,15 @@ def test_obsolete_unwrapped_ticket_is_rejected():
         }
         env.allocator.save_enrollment(env.allocator.enrollment_path(enrollment_id), enroll)
         env.allocator.save_bootstrap(env.allocator.bootstrap_path(ticket_id), record)
-        if env.allocator.short_url_bootstrap_available(raw):
-            fail('obsolete raw short URL accepted')
-            return
-        code, result = env.redeem(raw, 'machine-legacy')
-        if code != 403:
-            fail('obsolete unwrapped ticket accepted', '%s %s' % (code, result))
-            return
-        pass_('OBSOLETE_UNWRAPPED_TICKET_REJECTED')
-    finally:
-        env.cleanup()
-
-
-def test_compact_collision_does_not_overwrite():
-    env = Env()
-    original = MOD.generate_compact_bootstrap_credential
-    forced = 'A' * 22
-    calls = {'n': 0}
-
-    def generator():
-        calls['n'] += 1
-        if calls['n'] == 1:
-            return forced
-        return original()
-
-    MOD.generate_compact_bootstrap_credential = generator
-    try:
-        occupied = MOD.compact_bootstrap_record_id(forced)
-        path = MOD.short_handle_index_path(env.allocator.bootstrap_dir, occupied)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('{"ticket_id":"%s","handle_hash":"%s","keep":true}\n' % (
-            occupied, MOD.hash_bootstrap_secret(forced),
-        ))
-        before = path.read_text()
-        ticket, _enroll, record = env.issue()
-        handle = str(record.get('_short_handle') or '')
-        if handle == forced or ticket == forced:
-            fail('collision reused forced credential', handle)
-            return
-        if path.read_text() != before:
-            fail('collision overwrote existing handle index')
-            return
-        if not path.exists() or not env.allocator.bootstrap_path(record['id']).is_file():
-            fail('collision missing new ticket file')
-            return
-        pass_('COMPACT_ID_COLLISION_DOES_NOT_OVERWRITE')
-    finally:
-        MOD.generate_compact_bootstrap_credential = original
-        env.cleanup()
-
-
-def test_get_does_not_consume_compact():
-    env = Env()
-    try:
-        ticket, _enroll, record = env.issue()
-        handle = str(record.get('_short_handle') or '')
-        path = env.allocator.bootstrap_path(record['id'])
-        before = path.read_text()
-        if env.allocator.short_url_bootstrap_available(ticket):
-            fail('internal bt1 accepted as public /i/ URL')
-            return
-        if not env.allocator.short_url_bootstrap_available(handle):
-            fail('compact get unavailable')
-            return
-        after = json.loads(path.read_text())
-        if path.read_text() != before:
-            fail('get mutated ticket')
-            return
-        if after.get('bound_machine_id') or after.get('completed_at'):
-            fail('get bound or consumed ticket', after)
-            return
-        if env.allocator.short_url_bootstrap_available('B' * 22):
-            fail('unknown compact accepted')
-            return
-        code, result = env.redeem('B' * 22)
-        if code != 403:
-            fail('unknown compact redeem', '%s %s' % (code, result))
-            return
-        code_bt1, _result_bt1 = env.redeem(ticket, 'machine-handle')
-        if code_bt1 != 200:
-            fail('bt1 redeem after handle get', code_bt1)
-            return
-        mismatch = 'C' * 22
-        mismatch_id = MOD.compact_bootstrap_record_id(mismatch)
-        index = MOD.short_handle_index_path(env.allocator.bootstrap_dir, mismatch_id)
-        index.parent.mkdir(parents=True, exist_ok=True)
-        index.write_text(json.dumps({
-            'ticket_id': record['id'],
-            'handle_hash': '0' * 64,
-        }) + '\n')
-        if env.allocator.short_url_bootstrap_available(mismatch):
-            fail('verifier mismatch accepted')
-            return
-        pass_('COMPACT_GET_DOES_NOT_CONSUME')
-        pass_('COMPACT_UNKNOWN_AND_MISMATCH_FAIL_CLOSED')
+        for presented in (raw, 'A' * 22, ticket_id[:8]):
+            if env.allocator.build_entry_script(presented) is not None:
+                fail('a script was served for %r' % presented)
+                return
+            code, result = env.redeem(presented, 'machine-legacy')
+            if code != 403:
+                fail('an old ticket was accepted', '%s %s' % (code, result))
+                return
+        pass_('OLD_TICKET_REJECTED')
     finally:
         env.cleanup()
 
@@ -994,8 +758,8 @@ def test_compact_redaction_and_command_length():
     win_script = zt.render_short_url_windows_bootstrap_script(
         'https://203.0.113.10/enroll',
         'ab' * 32,
-        compact,
         'https://example.test/artifacts/agent/bootstrap-client.ps1',
+        entry_locator=locator, ca_pem='public CA',
     )
     samples = [
         doctor.redact('FRP_BOOTSTRAP_TICKET=%s' % compact),
@@ -1019,7 +783,7 @@ def test_compact_redaction_and_command_length():
         json.dumps(audit._redact({'message': "$env:FRP_BOOTSTRAP_TICKET = '%s'" % compact})),
     ]
     for sample in samples:
-        if compact in sample:
+        if compact in sample or (sample is samples[7] and locator in sample):
             fail('compact leaked', sample)
             return
     plain = audit._redact({'note': 'status ok', 'label': 'web01'})
@@ -1030,12 +794,8 @@ def test_compact_redaction_and_command_length():
     try:
         ticket, _enroll, record = issue_env.issue(note='customer-note')
         stored = json.loads(issue_env.allocator.bootstrap_path(record['id']).read_text())
-        handle = str(record.get('_short_handle') or '')
-        if handle and handle in json.dumps(stored):
-            fail('raw short handle persisted')
-            return
         if ticket in json.dumps(stored):
-            fail('raw bt1 persisted')
+            fail('raw locator persisted')
             return
     finally:
         issue_env.cleanup()
@@ -1045,7 +805,7 @@ def test_compact_redaction_and_command_length():
         'ticket_id': record.get('id'),
         'message': 'enrollment created',
     }
-    if ticket in json.dumps(record) or ticket in json.dumps(emitted):
+    if ticket in json.dumps(emitted):
         fail('naked credential emitted in non-secret record', emitted)
         return
     redacted = audit._redact(emitted)
@@ -1064,18 +824,10 @@ def test_compact_redaction_and_command_length():
 def test_shell_safety_floor():
     alphabet = set('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-')
     unsafe = set(" \t\n;|&$" + chr(96) + "'\"\\<>()*?[]{}~!")
-    for _ in range(10000):
-        token = MOD.generate_compact_bootstrap_credential()
-        if len(token) != 22 or (set(token) - alphabet):
-            fail('credential alphabet', token)
-            return
-        if len(base64.urlsafe_b64decode(token + '==')) != 16:
-            fail('credential entropy bytes', token)
-            return
     spec = importlib.util.spec_from_file_location('frp_zero_touch', ROOT / 'lib' / 'frp_zero_touch.py')
     zt = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(zt)
-    for _ in range(100):
+    for _ in range(1000):
         locator=zt.new_bootstrap_locator()
         if len(locator)!=8 or set(locator)-alphabet:
             fail('locator alphabet',locator)
@@ -1087,276 +839,47 @@ def test_shell_safety_floor():
     pass_('SHELL_SAFETY_COMPACT_FAIL_CLOSED')
 
 
-def test_windows_renderer_frozen_and_launcher():
-    env = Env()
-    inputs = {
-        'allocator_url': 'https://remote.xdr.ooo/enroll',
-        'allocator_ca_sha256': 'ab' * 32,
-        'installer_url': 'https://remote.xdr.ooo/bootstrap-client.ps1',
-    }
-    original = MOD.windows_renderer_inputs_from_cfg
-    MOD.windows_renderer_inputs_from_cfg = lambda cfg: dict(inputs)
-    try:
-        ticket, _enroll, record = env.issue()
-        handle = str(record.get('_short_handle') or '')
-        path = env.allocator.bootstrap_path(record['id'])
-        stored = json.loads(path.read_text())
-        renderer = stored.get('windows_renderer') or {}
-        if renderer.get('version') != 1:
-            fail('renderer version', renderer)
-            return
-        if handle in json.dumps(stored) or ticket in json.dumps(stored):
-            fail('raw credential in frozen record')
-            return
-        script = env.allocator.build_short_url_script(handle, 'windows')
-        if not script:
-            fail('frozen stage1 missing')
-            return
-        digest = hashlib.sha256(script.encode('utf-8')).hexdigest()
-        if digest != renderer.get('stage1_sha256'):
-            fail('stage1 digest mismatch', digest)
-            return
-        env.allocator.cfg['allocator_public_url'] = 'https://evil.example/enroll'
-        env.allocator.cfg['windows_client_installer_url'] = 'https://evil.example/x.ps1'
-        again = env.allocator.build_short_url_script(handle, 'windows')
-        if again != script:
-            fail('config mutation changed stage1')
-            return
-        stored['windows_renderer']['version'] = 99
-        path.write_text(json.dumps(stored, indent=2) + '\n')
-        if env.allocator.build_short_url_script(handle, 'windows') is not None:
-            fail('unknown renderer version served a script')
-            return
-        zt_spec = importlib.util.spec_from_file_location(
-            'frp_zero_touch_launcher', ROOT / 'lib' / 'frp_zero_touch.py'
-        )
-        zt = importlib.util.module_from_spec(zt_spec)
-        zt_spec.loader.exec_module(zt)
-        command = zt.render_entry_command('remote.xdr.ooo','A3xK9mP2','windows',digest='0'*64)
-        if (entry_command.parse(command) or {}).get('platform')!='windows':
-            fail('Windows entry fields',command)
-            return
-        if handle in script or ticket not in script:
-            fail('windows stage1 credential', 'handle leaked' if handle in script else 'bt1 missing')
-            return
-        ca = env.root / 'ca.crt'
-        ca.write_text('not-a-cert\n')
-        env.allocator.cfg['tls_ca_cert'] = str(ca)
-        env.allocator.cfg['allocator_public_url'] = inputs['allocator_url']
-        # Server-local qualification is required even for legacy ticket replay.
-        # Use a real isolated artifact manifest and digest, not a URL override.
-        env.allocator.cfg['client_installer_url'] = 'https://ignored.example/obsolete.sh'
-        artifact_root = env.root / 'artifacts'
-        artifact = artifact_root / 'agent/bootstrap-client.sh'
-        artifact.parent.mkdir(parents=True)
-        artifact.write_text('#!/bin/bash\nexit 0\n')
-        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
-        head = 'a' * 40
-        (artifact_root / 'manifest.json').write_text(json.dumps({
-            'drlink_version': MOD.QA.DRLINK_VERSION,
-            'frp_version': MOD.QA.FRP_VERSION,
-            'qualification_status': 'PASS',
-            'source_head': head, 'immutable_source_ref': head,
-            'channel': 'development',
-            'artifacts': [{'artifact_type': 'agent-installer', 'platform': 'linux',
-                           'architecture': 'any', 'relative_path': 'agent/bootstrap-client.sh',
-                           'sha256': digest, 'source_head': head}],
-        }))
-        original_fp = MOD.PKI.fingerprint_from_cert_file
-        previous_root = os.environ.get('DRLINK_ARTIFACT_ROOT')
-        MOD.PKI.fingerprint_from_cert_file = lambda path: 'cd' * 32
-        os.environ['DRLINK_ARTIFACT_ROOT'] = str(artifact_root)
-        try:
-            linux = env.allocator.build_short_url_script(handle, 'linux')
-            if not linux or digest not in linux or 'ignored.example' in linux:
-                fail('legacy ticket must use verified Server-local installer')
-                return
-            artifact.write_text('corrupt fixture')
-            if env.allocator.build_short_url_script(handle, 'linux') is not None:
-                fail('corrupt qualified artifact served stage1')
-                return
-        finally:
-            MOD.PKI.fingerprint_from_cert_file = original_fp
-            if previous_root is None:
-                os.environ.pop('DRLINK_ARTIFACT_ROOT', None)
-            else:
-                os.environ['DRLINK_ARTIFACT_ROOT'] = previous_root
-        if not linux or "FRP_BOOTSTRAP_TICKET='%s'" % ticket not in linux:
-            fail('linux stage1 missing direct ticket environment')
-            return
-        if 'zt1.' in linux or 'PACKAGE=' in linux:
-            fail('obsolete package in stage1')
-            return
-        code, result = env.redeem(handle, 'machine-win')
-        if code != 403:
-            fail('handle redeem must reject', '%s %s' % (code, result))
-            return
-        code_bt1, result_bt1 = env.redeem(ticket, 'machine-win')
-        if code_bt1 != 200:
-            fail('internal bt1 redeem', '%s %s' % (code_bt1, result_bt1))
-            return
-        code2, result2 = env.redeem(ticket, 'machine-other')
-        if code2 != 409:
-            fail('bt1 second machine', '%s %s' % (code2, result2))
-            return
-        stored['bt1_wrapped']['ct'] = 'AAAA'
-        path.write_text(json.dumps(stored, indent=2) + '\n')
-        if env.allocator.build_short_url_script(handle, 'windows') is not None:
-            fail('corrupt wrap served a script')
-            return
-        if env.allocator.build_short_url_script(handle, 'linux') is not None:
-            fail('corrupt wrap served linux stage1')
-            return
-        pass_('LEGACY_WINDOWS_RENDERER_FROZEN')
-    finally:
-        MOD.windows_renderer_inputs_from_cfg = original
-        env.cleanup()
-
-
-def test_handle_index_removed_with_retention():
+def test_routing_index_removed_with_retention():
     env = Env()
     try:
-        _ticket, enroll, record = env.issue()
-        handle = str(record.get('_short_handle') or '')
-        index = MOD.short_handle_index_path(
-            env.allocator.bootstrap_dir,
-            MOD.hash_bootstrap_secret(handle)[:16],
-        )
-        if index is None or not index.is_file():
-            fail('handle index missing before purge')
-            return
-        if MOD.count_active_unused_bootstrap_tickets(env.allocator.bootstrap_dir) != 1:
-            fail('handle index double-counted')
-            return
-        revoked_at = int(time.time()) - (3 * 86400)
-        for path in (
-            env.allocator.bootstrap_path(record['id']),
-            env.allocator.enrollment_path(enroll['id']),
-        ):
+        elc = MOD.ELC
+        base = env.allocator.bootstrap_dir
+        now = int(time.time())
+        def purge():
+            elc.run_retention_cleanup_locked(env.allocator.enrollments_dir, base, env.allocator.registry_file, 1, now=now)
+        kept, _enroll, _record = env.issue()
+        locator, enroll, record = env.issue()
+        index = MOD.entry_locator_index_path(base, locator)
+        old = base / 'handles' / (hashlib.sha256(b'old').hexdigest()[:16] + '.json')
+        old.parent.mkdir(exist_ok=True)
+        old.write_text('{}')
+        for path in (env.allocator.bootstrap_path(record['id']), env.allocator.enrollment_path(enroll['id'])):
             rec = json.loads(path.read_text())
-            rec['revoked_at'] = revoked_at
-            path.write_text(json.dumps(rec) + '\n')
-        elc_spec = importlib.util.spec_from_file_location(
-            'frp_enrollment_lifecycle', ROOT / 'lib' / 'frp_enrollment_lifecycle.py'
-        )
-        elc = importlib.util.module_from_spec(elc_spec)
-        elc_spec.loader.exec_module(elc)
-        elc.run_retention_cleanup_locked(
-            env.allocator.enrollments_dir,
-            env.allocator.bootstrap_dir,
-            env.allocator.registry_file,
-            1,
-            now=int(time.time()),
-        )
-        if index.exists() or env.allocator.bootstrap_path(record['id']).exists():
-            fail('retention left ticket or handle index')
+            rec['revoked_at'] = now - 3 * 86400
+            path.write_text(json.dumps(rec))
+        # a ticket of an earlier version, whose handle goes with it
+        legacy_ticket, legacy_enroll = 'ab' * 8, 'cd' * 8
+        common = {'created_at': MOD.utc_now_iso(), 'expires_at': now - 5 * 86400, 'revoked_at': now - 4 * 86400}
+        env.allocator.save_bootstrap(env.allocator.bootstrap_path(legacy_ticket), dict(
+            common, id=legacy_ticket, enrollment_id=legacy_enroll, short_handle_hash=hashlib.sha256(b'old').hexdigest()))
+        env.allocator.save_enrollment(env.allocator.enrollment_path(legacy_enroll), dict(common, id=legacy_enroll, secret='00' * 32))
+        # a locator that lost its ticket before this version, and the key nothing reads any more
+        orphan = base / 'entry-locators' / ('0' * 64 + '.json')
+        orphan.write_text(json.dumps({'schema': 1, 'ticket_id': 'ef' * 8, 'platform': 'linux', 'expires_at': now - 1}))
+        key = base / 'bt1-wrap.key'
+        key.write_text('old')
+        purge()
+        left = [str(p) for p in (index, old, orphan, key, env.allocator.bootstrap_path(record['id']),
+                                 env.allocator.enrollment_path(enroll['id']), env.allocator.bootstrap_path(legacy_ticket)) if p.exists()]
+        if left:
+            fail('retention left files', left)
             return
-        if env.allocator.enrollment_path(enroll['id']).exists():
-            fail('retention left enrollment')
+        if not MOD.entry_locator_index_path(base, kept).is_file() or env.redeem(kept)[0] != 200:
+            fail('retention removed the locator of a live command')
             return
-        pass_('HANDLE_INDEX_RETENTION_PURGE')
+        pass_('ROUTING_INDEX_RETENTION_PURGE')
     finally:
         env.cleanup()
-
-
-def test_wrap_without_optional_cryptography():
-    """Issue and recover bt1 when the optional ACME cryptography package is absent."""
-    import builtins
-    real_import = builtins.__import__
-
-    def guarded(name, globals=None, locals=None, fromlist=(), level=0):
-        if str(name).split('.', 1)[0] == 'cryptography':
-            raise ImportError('simulated optional cryptography unavailable')
-        return real_import(name, globals, locals, fromlist, level)
-
-    env = Env()
-    try:
-        builtins.__import__ = guarded
-        ticket, _enroll, _record = env.issue()
-        stored = json.loads(env.allocator.bootstrap_path(record_id(ticket)).read_text())
-        recovered = MOD.unwrap_bootstrap_ticket(
-            stored.get('bt1_wrapped'), env.token.read_text().strip()
-        )
-        if recovered != ticket:
-            fail('openssl wrap without cryptography', recovered)
-            return
-        key_dir = env.root / 'notoken-bootstrap'
-        key_dir.mkdir()
-        secret = MOD.bootstrap_wrap_secret({}, key_dir, create=True)
-        key_path = key_dir / MOD.BOOTSTRAP_WRAP_KEY_NAME
-        if (
-            not secret
-            or not key_path.is_file()
-            or key_path.name.startswith('.')
-            or key_path not in key_dir.rglob('*')
-        ):
-            fail('wrap key missing from backup glob', key_path)
-            return
-        if oct(key_path.stat().st_mode & 0o777) != '0o600':
-            fail('wrap key mode', oct(key_path.stat().st_mode & 0o777))
-            return
-        blob = MOD.wrap_bootstrap_ticket(ticket, secret)
-        if MOD.unwrap_bootstrap_ticket(blob, secret) != ticket:
-            fail('dedicated wrap key roundtrip')
-            return
-        if MOD.unwrap_bootstrap_ticket(blob, 'wrong-secret') is not None:
-            fail('wrong wrap secret accepted')
-            return
-        tampered = dict(blob)
-        tampered['mac'] = '0' * 64
-        if MOD.unwrap_bootstrap_ticket(tampered, secret) is not None:
-            fail('tampered wrap mac accepted')
-            return
-        tampered = dict(blob)
-        tampered['ct'] = 'AAAA'
-        if MOD.unwrap_bootstrap_ticket(tampered, secret) is not None:
-            fail('tampered wrap ciphertext accepted')
-            return
-        bundle_spec = importlib.util.spec_from_file_location(
-            'frp_support_bundle', ROOT / 'lib' / 'frp_support_bundle.py'
-        )
-        bundle = importlib.util.module_from_spec(bundle_spec)
-        bundle_spec.loader.exec_module(bundle)
-        if not bundle.is_forbidden_source(key_path):
-            fail('support bundle would copy wrap key', key_path.name)
-            return
-        pass_('OPENSSL_WRAP_WITHOUT_CRYPTOGRAPHY')
-    finally:
-        builtins.__import__ = real_import
-        env.cleanup()
-
-
-def test_unreadable_configured_wrap_token_fails_closed():
-    """A configured but unreadable token must not silently switch key material."""
-    with tempfile.TemporaryDirectory(prefix='drlink-wrap-token-unreadable-') as tmp:
-        root = Path(tmp)
-        token = root / 'server_token'
-        token.write_text('configured-secret\n', encoding='utf-8')
-        bootstrap = root / 'bootstrap'
-        bootstrap.mkdir()
-        key_path = bootstrap / MOD.BOOTSTRAP_WRAP_KEY_NAME
-        read_text = Path.read_text
-
-        def deny_configured_token(path, *args, **kwargs):
-            if path == token:
-                raise PermissionError('fixture token read denial')
-            return read_text(path, *args, **kwargs)
-
-        Path.read_text = deny_configured_token
-        try:
-            try:
-                MOD.bootstrap_wrap_secret({'token_file': str(token)}, bootstrap, create=True)
-            except PermissionError:
-                pass_('UNREADABLE_CONFIGURED_WRAP_TOKEN_DENIED')
-            else:
-                fail('UNREADABLE_CONFIGURED_WRAP_TOKEN_DENIED', 'secret fallback was silently selected')
-                return
-        finally:
-            Path.read_text = read_text
-        if key_path.exists():
-            fail('UNREADABLE_CONFIGURED_WRAP_TOKEN_NO_FALLBACK_KEY', str(key_path))
-            return
-        pass_('UNREADABLE_CONFIGURED_WRAP_TOKEN_NO_FALLBACK_KEY')
 
 
 def test_secret_directory_mode_failure_blocks_use():
@@ -1475,51 +998,6 @@ def test_ticket_completion_read_failure_log_excludes_path_and_raw_error():
         env.cleanup()
 
 
-def test_wrap_key_short_write_is_completed_and_write_failure_removes_partial_key():
-    with tempfile.TemporaryDirectory() as tmp:
-        bootstrap = Path(tmp) / 'bootstrap'
-        original_write = os.write
-        key_path = bootstrap / MOD.BOOTSTRAP_WRAP_KEY_NAME
-        calls = 0
-
-        def short_write(fd, data):
-            return original_write(fd, data[:1])
-
-        os.write = short_write
-        try:
-            secret = MOD.bootstrap_wrap_secret(bootstrap_dir=bootstrap, create=True)
-            stored = MOD.bootstrap_wrap_secret(bootstrap_dir=bootstrap, create=False)
-            if stored != secret or len(stored) != 64:
-                fail('wrap key short write was not completed', 'stored key did not match generated key')
-                return
-            pass_('WRAP_KEY_SHORT_WRITE_COMPLETED')
-        finally:
-            os.write = original_write
-        key_path.unlink()
-
-        def fail_after_partial(fd, data):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                return original_write(fd, data[:1])
-            raise OSError('fixture wrap-key write failure')
-
-        os.write = fail_after_partial
-        try:
-            try:
-                MOD.bootstrap_wrap_secret(bootstrap_dir=bootstrap, create=True)
-            except OSError:
-                if key_path.exists():
-                    fail('partial wrap key remained after write failure')
-                    return
-                pass_('WRAP_KEY_WRITE_FAILURE_REMOVES_PARTIAL_KEY')
-            else:
-                fail('wrap key write failure was not propagated')
-                return
-        finally:
-            os.write = original_write
-
-
 def test_secret_directory_symlink_is_rejected_without_changing_target():
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / 'outside'
@@ -1561,7 +1039,7 @@ def test_ticket_persistence_reports_incomplete_compensation():
     Path.unlink = fail_enrollment_unlink
     try:
         try:
-            env.allocator.issue_bootstrap_ticket(env.ssh_services(), 600)
+            env.allocator.issue_bootstrap_ticket(env.ssh_services(), 600, entry_platform='linux')
         except Exception as exc:
             if 'ROLLBACK_INCOMPLETE' not in str(exc) or 'PermissionError' not in str(exc):
                 fail('incomplete ticket rollback was hidden', str(exc))
@@ -1619,66 +1097,22 @@ def test_batch_ticket_issue_blocks_insecure_enrollment_directory():
         env.cleanup()
 
 
-def test_batch_ticket_issue_blocks_insecure_handle_index_directory():
-    env = Env()
-    original_fchmod = os.fchmod
-    chmod_calls = 0
-
-    def fail_handle_index_fchmod(fd, mode):
-        nonlocal chmod_calls
-        chmod_calls += 1
-        if chmod_calls == 3:
-            raise PermissionError('injected handle-index chmod failure')
-        return original_fchmod(fd, mode)
-
-    os.fchmod = fail_handle_index_fchmod
-    try:
-        try:
-            MOD.issue_bootstrap_ticket_batch(
-                env.enrollments,
-                env.allocator.bootstrap_dir,
-                [{'services': env.ssh_services()}],
-                600,
-                cfg=json.loads(env.cfg.read_text(encoding='utf-8')),
-            )
-        except PermissionError:
-            leftovers = list(env.enrollments.glob('*.json')) + list(env.allocator.bootstrap_dir.rglob('*.json'))
-            if leftovers:
-                fail('batch issuance left credential/index files after mode failure', str(leftovers))
-                return
-            pass_('BATCH_TICKET_ISSUE_BLOCKS_INSECURE_HANDLE_INDEX_DIRECTORY')
-        else:
-            fail('batch issuance accepted insecure handle-index directory')
-    finally:
-        os.fchmod = original_fchmod
-        env.cleanup()
-
-
 def main():
-    test_issue_hashed_and_entropy()
-    test_unreadable_configured_wrap_token_fails_closed()
+    test_issue_stores_no_credential()
     test_secret_directory_mode_failure_blocks_use()
     test_allocator_startup_enforces_private_enrollment_directory()
     test_retention_cleanup_failure_is_logged_without_changing_best_effort_result()
     test_ticket_completion_read_failure_log_excludes_path_and_raw_error()
-    test_wrap_key_short_write_is_completed_and_write_failure_removes_partial_key()
     test_secret_directory_symlink_is_rejected_without_changing_target()
     test_ticket_persistence_reports_incomplete_compensation()
     test_batch_ticket_issue_blocks_insecure_enrollment_directory()
-    test_batch_ticket_issue_blocks_insecure_handle_index_directory()
-    test_wrap_without_optional_cryptography()
-    test_obsolete_unwrapped_ticket_is_rejected()
-    test_compact_collision_does_not_overwrite()
-    test_get_does_not_consume_compact()
+    test_ticket_of_an_earlier_version_is_unusable()
     test_compact_redaction_and_command_length()
     test_shell_safety_floor()
-    test_windows_renderer_frozen_and_launcher()
-    test_handle_index_removed_with_retention()
+    test_routing_index_removed_with_retention()
     test_redeem_bind_and_retry()
     test_expired_and_invalid()
-    test_malformed_json_no_bind()
-    test_machine_id_rejected()
-    test_compare_digest_present()
+    test_malformed_claims_do_not_bind()
     test_bind_race()
     test_create_race()
     test_cleanup_expired()

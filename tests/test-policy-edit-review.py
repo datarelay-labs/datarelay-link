@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import drlink_v24 as v24  # noqa: E402
 import drlink_v24_cli as cli  # noqa: E402
 from drlink_control_plane import ConcurrencyError, ConfirmationRequired, ControlPlane, ControlPlaneError  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 
 
 class Base(unittest.TestCase):

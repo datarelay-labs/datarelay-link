@@ -31,7 +31,7 @@ class EntryApproval(unittest.TestCase):
         self.addCleanup(self.env.cleanup)
         self.a = self.env.allocator
         self.now = int(time.time())
-        self.raw, self.enrollment, self.ticket = self.a.issue_bootstrap_ticket(
+        self.enrollment, self.ticket = self.a.issue_bootstrap_ticket(
             self.env.ssh_services(), 600, entry_platform="linux")
         self.locator = self.ticket["_entry_locator"]
         self.key, self.pub, self.fp = self.identity("agent")
@@ -126,7 +126,6 @@ class EntryApproval(unittest.TestCase):
         self.assertEqual(call("/" + self.locator + "?platform=windows")[0], 404)
         status, script = call("/" + self.locator)
         self.assertEqual(status, 200, script)
-        self.assertIsNone(self.raw)
         self.assertNotIn(b"bt1.",script)
         self.assertNotIn(self.enrollment["secret"].encode(), script)
         self.assertIn(b"FRP_BOOTSTRAP_LOCATOR=", script)
@@ -177,7 +176,7 @@ class EntryApproval(unittest.TestCase):
             locator = entry["locator"]
             self.assertEqual(self.a._entry_active_ticket(locator)[0]["entry_approval"]["platform"],platform)
         # Windows entry is selected by issuance rather than query/user agent.
-        _, _, win = self.a.issue_bootstrap_ticket(self.env.ssh_services(), 600, entry_platform="windows")
+        _, win = self.a.issue_bootstrap_ticket(self.env.ssh_services(), 600, entry_platform="windows")
         status, script = call("/" + win["_entry_locator"])
         self.assertEqual(status, 200, script)
         self.assertIn(b"FRP_BOOTSTRAP_LOCATOR", script)
@@ -264,7 +263,7 @@ frp_entry_claim_payload request "$TEST_LOCATOR" machine-a host-a '' "$TEST_CLAIM
         threading.Thread(target=http.serve_forever, daemon=True).start()
         self.addCleanup(http.server_close)
         self.addCleanup(http.shutdown)
-        _, enrollment, ticket = self.a.issue_bootstrap_ticket([], 600, entry_platform="linux")
+        enrollment, ticket = self.a.issue_bootstrap_ticket([], 600, entry_platform="linux")
         client = self.env.root / "client"
         (client/"etc/frp").mkdir(parents=True)
         (client/"usr/local/bin").mkdir(parents=True)
@@ -326,7 +325,7 @@ frp_entry_claim_payload request "$TEST_LOCATOR" machine-a host-a '' "$TEST_CLAIM
         threading.Thread(target=http.serve_forever,daemon=True).start()
         self.addCleanup(http.server_close)
         self.addCleanup(http.shutdown)
-        _,_,ticket=self.a.issue_bootstrap_ticket([],600,entry_platform="windows")
+        _,ticket=self.a.issue_bootstrap_ticket([],600,entry_platform="windows")
         client=self.env.root/"windows-client"
         env=dict(os.environ, FRP_WINDOWS_ROOT=str(client), FRP_ALLOCATOR_CA_FILE=str(pki["ca_crt"]),
                  FRP_BOOTSTRAP_LOCATOR=ticket["_entry_locator"],
@@ -427,7 +426,7 @@ exit $rc
         headers = {"X-Entry-Key-Proof": MOD.MGMT.sign_message(self.other_key, MOD.ZT.entry_enroll_message(eid, ts, raw))}
         status, result = self.a.enroll(eid, ts, MOD.hmac_hex(secret, ts + "\n" + raw.decode()), raw, headers=headers)
         self.assertEqual(status, 200, result)
-        _, _, ticket = self.a.issue_bootstrap_ticket([], 600, entry_platform="linux")
+        _, ticket = self.a.issue_bootstrap_ticket([], 600, entry_platform="linux")
         self.locator = ticket["_entry_locator"]
         self.assertEqual(self.request()[0], 403)
         self.assertEqual(self.request(self.other_key, self.other_pub, "machine-a")[0], 200)
@@ -440,17 +439,16 @@ exit $rc
             self.assertEqual(sorted([a.result()[0], b.result()[0]]), [200, 403])
 
     def test_locator_and_retired_handle_cannot_redeem(self):
-        self.assertIsNone(self.raw)
         stored,_=self.a.load_bootstrap(self.ticket["id"])
         for name in ("_short_handle","short_handle_hash","bt1_wrapped","secret_hash","windows_renderer"):
             self.assertNotIn(name,stored)
         self.assertFalse((Path(self.a.bootstrap_dir)/"handles").exists())
-        handle="A"*22
-        self.assertFalse(self.a.short_url_bootstrap_available(handle))
-        self.assertIsNone(self.a._credential_for_stage1(handle))
-        for credential in ("bt1."+self.ticket["id"]+"."+"a"*64,handle,self.locator):
-            body=json.dumps({"ticket":credential,"machine_id":"machine-a","hostname":"host-a"}).encode()
-            self.assertEqual(self.a.redeem_bootstrap(body)[0],403)
+        for presented in ("bt1."+self.ticket["id"]+"."+"a"*64,"A"*22,"i/"+self.locator):
+            self.assertIsNone(self.a.build_entry_script(presented))
+        # The locator alone, without a signed claim, opens nothing.
+        body={"ticket":self.locator,"machine_id":"machine-a","hostname":"host-a"}
+        self.assertEqual(self.a.request_entry_registration(body)[0],403)
+        self.assertEqual(self.a.redeem_entry_registration(body)[0],403)
 
     def test_enroll_requires_approved_key_and_signed_body(self):
         code, pending = self.request()

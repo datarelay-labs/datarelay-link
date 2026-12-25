@@ -412,6 +412,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
 
     def setUp(self):
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_v24 as v24
 
         self.tmp = tempfile.TemporaryDirectory(prefix="drlink-fixed-tcp-sqlite-")
@@ -551,6 +552,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
         """A healthy commit between cache reload and pinning must not mislabel audit."""
         from unittest import mock
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_v24 as v24
 
         before = self.cache.engine.snapshot().generation
@@ -633,6 +635,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
     def test_fixed_tcp_session_revocation_uses_private_policy_snapshot(self):
         """A live Fixed TCP session must fail closed after a policy revocation."""
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_v24 as v24
 
         session = {
@@ -686,6 +689,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
 
     def test_native_fixed_tcp_revalidation_requires_actual_candidate_policy(self):
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_v24 as v24
 
         session = {"session_id": "native-candidate", "relay_id": self.relay_id,
@@ -718,6 +722,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
         from datetime import datetime, timedelta, timezone
         from unittest import mock
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_rule_expiry as rx
         import drlink_v24 as v24
 

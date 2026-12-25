@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_configuration_bundle import BundleError
 from drlink_control_db import ControlPlaneError
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_v24 as v24
 import drlink_v24_ai_identity as ai_id
 import frp_cli_catalog as catalog

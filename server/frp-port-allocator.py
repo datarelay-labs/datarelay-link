@@ -4,7 +4,6 @@ if sys.version_info < (3, 7):
     sys.stderr.write('ERROR: python 3.7 or newer is required\n')
     raise SystemExit(1)
 import argparse
-import base64
 import copy
 import fcntl
 import hashlib
@@ -28,7 +27,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 LOCK = threading.Lock()
 MAX_CLOCK_SKEW = 300
@@ -52,14 +51,8 @@ INVENTORY_SETTLE_NS = 100_000_000
 NONCE_RE = re.compile(r'^[0-9a-f]{64}$')
 NONCE_LINE_RE = re.compile(rb'([0-9A-Za-z._-]{1,128}:[0-9a-f]{64}) ([0-9]{10,12})')
 ENROLL_OPERATION_ID_RE = re.compile(r'^[0-9a-f]{32}$')
-BOOTSTRAP_TICKET_PREFIX = 'bt1'
 BOOTSTRAP_ID_HEX_LEN = 16
-BOOTSTRAP_SECRET_HEX_LEN = 64
-BOOTSTRAP_TICKET_MAX_LEN = 160
-COMPACT_CREDENTIAL_BYTES = 16
-COMPACT_CREDENTIAL_RE = re.compile(r'^[A-Za-z0-9_-]{22}$')
 BOOTSTRAP_ALLOCATE_ATTEMPTS = 8
-BOOTSTRAP_DUMMY_HASH = '0' * 64
 HEX_RE = re.compile(r'^[0-9a-f]+$')
 MACHINE_ID_MAX_LEN = 128
 # Bounded Zero-Touch issuance (server-enforced; not CLI-only).
@@ -821,16 +814,12 @@ def unlink_quiet(path):
         _note_best_effort_failure('file removal', exc)
 
 
-def hash_bootstrap_secret(secret):
-    return hashlib.sha256(secret.encode('ascii')).hexdigest()
-
-
 class BootstrapPathExists(Exception):
     """Derived ticket or enrollment path is already occupied."""
 
 
 def entry_locator_index_path(bootstrap_dir, locator):
-    """Separate routing namespace: never look up a locator as a bt1 secret."""
+    """Where the routing record of a locator is; the locator itself is not stored."""
     if ZT is None or not ZT.is_bootstrap_locator(locator):
         return None
     digest = hashlib.sha256(locator.encode('ascii')).hexdigest()
@@ -906,274 +895,6 @@ def resolve_entry_locator(bootstrap_dir, request_target, *, now=None):
     return record if _valid_entry_locator_record(record, now) else None
 
 
-def generate_compact_bootstrap_credential():
-    """128-bit CSPRNG capability, unpadded base64url (22 chars)."""
-    token = base64.urlsafe_b64encode(
-        secrets.token_bytes(COMPACT_CREDENTIAL_BYTES)
-    ).decode('ascii').rstrip('=')
-    if not COMPACT_CREDENTIAL_RE.fullmatch(token):
-        raise RuntimeError('compact bootstrap credential encoding failed')
-    return token
-
-
-def compact_bootstrap_record_id(credential):
-    return hash_bootstrap_secret(credential)[:BOOTSTRAP_ID_HEX_LEN]
-
-
-def short_handle_index_path(bootstrap_dir, handle_id):
-    text = str(handle_id or '').lower()
-    if len(text) != BOOTSTRAP_ID_HEX_LEN or not HEX_RE.fullmatch(text):
-        return None
-    return Path(bootstrap_dir) / 'handles' / (text + '.json')
-
-
-def _b64url_encode(raw):
-    return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
-
-
-def _b64url_decode(text):
-    raw = str(text or '')
-    pad = '=' * ((4 - (len(raw) % 4)) % 4)
-    return base64.urlsafe_b64decode(raw + pad)
-
-
-BOOTSTRAP_WRAP_VERSION = 2
-BOOTSTRAP_WRAP_AAD = b'bt1-wrap-v2'
-BOOTSTRAP_WRAP_KDF_DOMAIN = b'drlink-bt1-wrap-v2'
-BOOTSTRAP_WRAP_ENC_INFO = b'bt1-enc'
-BOOTSTRAP_WRAP_MAC_INFO = b'bt1-mac'
-BOOTSTRAP_WRAP_KEY_NAME = 'bt1-wrap.key'
-
-
-def _bootstrap_wrap_keys(secret, salt):
-    """Domain-separated AES and HMAC keys. PBKDF2 and HMAC are stdlib; AES is OpenSSL."""
-    material = str(secret or '').encode('utf-8')
-    if not material or not isinstance(salt, (bytes, bytearray)) or len(salt) != 16:
-        raise ValueError('bootstrap wrap secret is unavailable')
-    prk = hashlib.pbkdf2_hmac(
-        'sha256',
-        material,
-        BOOTSTRAP_WRAP_KDF_DOMAIN + bytes(salt),
-        MGMT.OPENSSL_PBKDF2_ITER,
-        dklen=32,
-    )
-    enc_key = hmac.new(prk, BOOTSTRAP_WRAP_ENC_INFO, hashlib.sha256).digest()
-    mac_key = hmac.new(prk, BOOTSTRAP_WRAP_MAC_INFO, hashlib.sha256).digest()
-    return enc_key, mac_key
-
-
-def wrap_bootstrap_ticket(raw_ticket, secret):
-    """Encrypt a raw bt1 credential. The JSON value is not the plaintext ticket.
-
-    Encrypt-then-MAC: OpenSSL AES-256-CBC via the management helper, then
-    HMAC-SHA256. The MAC is checked before decrypt.
-    """
-    salt = secrets.token_bytes(16)
-    iv = secrets.token_bytes(16)
-    enc_key, mac_key = _bootstrap_wrap_keys(secret, salt)
-    ciphertext = MGMT._aes256_cbc(str(raw_ticket).encode('utf-8'), enc_key, iv, True)
-    mac = hmac.new(
-        mac_key, BOOTSTRAP_WRAP_AAD + salt + iv + ciphertext, hashlib.sha256
-    ).hexdigest()
-    return {
-        'v': BOOTSTRAP_WRAP_VERSION,
-        'salt': _b64url_encode(salt),
-        'iv': _b64url_encode(iv),
-        'ct': _b64url_encode(ciphertext),
-        'mac': mac,
-    }
-
-
-def unwrap_bootstrap_ticket(blob, secret):
-    """Return the raw bt1 credential, or None when the wrap is unusable."""
-    if not isinstance(blob, dict):
-        return None
-    try:
-        if int(blob.get('v') or 0) != BOOTSTRAP_WRAP_VERSION:
-            return None
-        salt = _b64url_decode(blob.get('salt'))
-        iv = _b64url_decode(blob.get('iv'))
-        ciphertext = _b64url_decode(blob.get('ct'))
-        mac = str(blob.get('mac') or '').strip().lower()
-        if (
-            len(salt) != 16
-            or len(iv) != 16
-            or not ciphertext
-            or len(mac) != 64
-            or not HEX_RE.fullmatch(mac)
-        ):
-            return None
-        enc_key, mac_key = _bootstrap_wrap_keys(secret, salt)
-        expected = hmac.new(
-            mac_key, BOOTSTRAP_WRAP_AAD + salt + iv + ciphertext, hashlib.sha256
-        ).hexdigest()
-        if not hmac.compare_digest(expected, mac):
-            return None
-        return MGMT._aes256_cbc(ciphertext, enc_key, iv, False).decode('utf-8')
-    except Exception:
-        return None
-
-
-def bootstrap_wrap_matches_record(raw_ticket, record):
-    parsed = parse_bootstrap_ticket(raw_ticket)
-    if not parsed or not isinstance(record, dict):
-        return False
-    ticket_id, secret = parsed
-    if ticket_id != str(record.get('id') or '').strip().lower():
-        return False
-    stored = str(record.get('secret_hash') or '')
-    if len(stored) != 64 or not HEX_RE.fullmatch(stored):
-        return False
-    return hmac.compare_digest(hash_bootstrap_secret(secret), stored)
-
-
-def _read_text_secret(path):
-    try:
-        return Path(path).read_text(encoding='utf-8').strip()
-    except FileNotFoundError:
-        return ''
-
-
-def bootstrap_wrap_secret(cfg=None, bootstrap_dir=None, create=False):
-    """Secret used to encrypt recoverable bt1 material.
-
-    Prefer the server token. When a caller has no token, use a 0600 key file
-    outside the ticket JSON so issuance can still recover the credential.
-    """
-    if isinstance(cfg, dict):
-        token_path = str(cfg.get('token_file') or '').strip()
-        if token_path:
-            secret = _read_text_secret(token_path)
-            if secret:
-                return secret
-    if bootstrap_dir is None and isinstance(cfg, dict):
-        bootstrap_dir = cfg.get('bootstrap_dir')
-    if not bootstrap_dir:
-        return ''
-    key_path = Path(bootstrap_dir) / BOOTSTRAP_WRAP_KEY_NAME
-    ensure_secret_dir(key_path.parent, 0o700)
-    secret = _read_text_secret(key_path)
-    if secret or not create:
-        return secret
-    secret = secrets.token_hex(32)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    try:
-        fd = os.open(str(key_path), flags, 0o600)
-    except FileExistsError:
-        return _read_text_secret(key_path)
-    try:
-        payload = (secret + '\n').encode('ascii')
-        offset = 0
-        while offset < len(payload):
-            try:
-                written = os.write(fd, payload[offset:])
-            except InterruptedError:
-                continue
-            if written <= 0:
-                raise OSError('bootstrap wrap-key write made no progress')
-            offset += written
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-    except Exception as exc:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            key_path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as cleanup_exc:
-            raise RuntimeError(
-                'BOOTSTRAP_WRAP_KEY_ROLLBACK_INCOMPLETE: write_error=%s cleanup_error=%s' %
-                (type(exc).__name__, type(cleanup_exc).__name__)
-            ) from None
-        raise
-    return secret
-
-
-def windows_renderer_inputs_from_cfg(cfg):
-    """Non-secret Windows stage-1 inputs. None when the host cannot render yet."""
-    if not isinstance(cfg, dict) or ZT is None or PKI is None:
-        return None
-    allocator = str(cfg.get('allocator_public_url') or '').strip()
-    try:
-        installer = QA.agent_installer_url(allocator, 'windows') if QA else ''
-    except Exception:
-        return None
-    ca_path = str(cfg.get('tls_ca_cert') or '').strip()
-    if not allocator.lower().startswith('https://') or not installer.lower().startswith('https://'):
-        return None
-    try:
-        if not ca_path or not Path(ca_path).is_file():
-            return None
-        ca_fp = PKI.fingerprint_from_cert_file(ca_path)
-    except OSError:
-        return None
-    except Exception:
-        return None
-    if not ca_fp or len(str(ca_fp)) != 64:
-        return None
-    return {
-        'allocator_url': allocator,
-        'allocator_ca_sha256': str(ca_fp).strip().lower(),
-        'installer_url': installer,
-    }
-
-
-def load_presented_bootstrap(bootstrap_dir, raw, read_record):
-    """Resolve a presented bt1 secret or a short-URL handle for GET /i/.
-
-    Returns (ticket_id, record, path, matched). A 22-char handle is lookup
-    only. /bootstrap/redeem must not treat it as the bt1 secret.
-    """
-    text = raw.strip() if isinstance(raw, str) else ''
-    parsed = parse_bootstrap_ticket(text)
-    if parsed:
-        ticket_id, secret = parsed
-        provided = hash_bootstrap_secret(secret)
-        record, path = read_record(ticket_id)
-        stored = BOOTSTRAP_DUMMY_HASH
-        if isinstance(record, dict):
-            candidate = str(record.get('secret_hash') or '')
-            if HEX_RE.fullmatch(candidate) and len(candidate) == 64:
-                stored = candidate
-        matched = bool(isinstance(record, dict) and hmac.compare_digest(provided, stored))
-        return ticket_id, record if matched else None, path, matched
-    if COMPACT_CREDENTIAL_RE.fullmatch(text):
-        provided = hash_bootstrap_secret(text)
-        stored = BOOTSTRAP_DUMMY_HASH
-        ticket_id = ''
-        index_path = short_handle_index_path(bootstrap_dir, provided[:BOOTSTRAP_ID_HEX_LEN])
-        index = None
-        if index_path is not None and index_path.is_file():
-            try:
-                index = load_json(index_path)
-            except Exception:
-                index = None
-        if isinstance(index, dict):
-            candidate = str(index.get('handle_hash') or '')
-            if HEX_RE.fullmatch(candidate) and len(candidate) == 64:
-                stored = candidate
-            ticket_id = str(index.get('ticket_id') or '')
-        handle_ok = hmac.compare_digest(provided, stored)
-        record, path = (None, None)
-        if handle_ok and ticket_id:
-            record, path = read_record(ticket_id)
-        record_hash = ''
-        if isinstance(record, dict):
-            record_hash = str(record.get('short_handle_hash') or '')
-        record_ok = bool(
-            HEX_RE.fullmatch(record_hash)
-            and len(record_hash) == 64
-            and hmac.compare_digest(provided, record_hash)
-        )
-        matched = bool(handle_ok and record_ok)
-        return ticket_id, record if matched else None, path, matched
-    hmac.compare_digest(BOOTSTRAP_DUMMY_HASH, BOOTSTRAP_DUMMY_HASH)
-    return '', None, None, False
 
 
 class ZeroTouchCapacityError(RuntimeError):
@@ -1331,32 +1052,6 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
     return revoked
 
 
-def parse_bootstrap_ticket(raw):
-    """Return (ticket_id, secret) for a bt1 credential, or None.
-
-    The 22-char short-URL handle is not a bt1 secret. Resolve it with
-    load_presented_bootstrap. Never raises on malformed input.
-    """
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        return None
-    ticket = raw.strip()
-    if not ticket or len(ticket) > BOOTSTRAP_TICKET_MAX_LEN:
-        return None
-    parts = ticket.split('.')
-    if len(parts) != 3:
-        return None
-    prefix, ticket_id, secret = parts
-    if prefix != BOOTSTRAP_TICKET_PREFIX:
-        return None
-    if len(ticket_id) != BOOTSTRAP_ID_HEX_LEN or len(secret) != BOOTSTRAP_SECRET_HEX_LEN:
-        return None
-    if not HEX_RE.fullmatch(ticket_id) or not HEX_RE.fullmatch(secret):
-        return None
-    return ticket_id.lower(), secret.lower()
-
-
 def bootstrap_dir_from_cfg(cfg):
     configured = str((cfg or {}).get('bootstrap_dir') or '').strip()
     if configured:
@@ -1408,8 +1103,8 @@ def cleanup_expired_bootstrap_tickets(
     Active / in-retention terminal records are preserved. keep_id is accepted
     for call-site compatibility and is unused (cleanup never targets active rows).
 
-    already_locked=True when the caller already holds registry.lock (e.g.
-    /bootstrap/redeem). Retention must not reacquire the flock in that case.
+    already_locked=True when the caller already holds registry.lock. Retention
+    must not reacquire the flock in that case.
 
     cfg carries the retention policy. Without it there is nothing to enforce, so
     cleanup is skipped rather than run against a substituted default.
@@ -1441,14 +1136,8 @@ def enrollment_state_dir(enrollments_dir, cfg=None):
     return Path(enrollments_dir).resolve().parent
 
 
-def _prepare_bootstrap_ticket_pair(
-    services, ttl, note='', label='', batch_id='', windows_inputs=None, wrap_secret='', entry_platform=None
-):
-    """Build enrollment+ticket records, bt1 secret, and display-once short handle.
-
-    The persisted ticket keeps the 256-bit bt1 verifier. The 22-char handle is
-    short-URL-only and is not written except as a hash plus a non-secret index.
-    """
+def _prepare_bootstrap_ticket_pair(services, ttl, note='', label='', batch_id=''):
+    """Build the enrollment and ticket records. The ticket holds no credential: its locator only routes."""
     services = normalize_services(services)
     ttl = normalize_zero_touch_ttl(ttl)
     note = str(note or '')
@@ -1457,22 +1146,6 @@ def _prepare_bootstrap_ticket_pair(
     enrollment_id = secrets.token_hex(8)
     enroll_secret = secrets.token_hex(32)
     ticket_id = secrets.token_hex(8)
-    raw_ticket = None
-    legacy_fields = {}
-    if entry_platform is None:
-        # Historical compatibility fixtures and existing lifecycle readers.
-        # New public issuance never creates a legacy credential or handle.
-        ticket_secret = secrets.token_hex(32)
-        raw_ticket = '%s.%s.%s' % (BOOTSTRAP_TICKET_PREFIX, ticket_id, ticket_secret)
-        short_handle = generate_compact_bootstrap_credential()
-        if not str(wrap_secret or '').strip():
-            raise RuntimeError('bootstrap ticket wrap secret is unavailable')
-        legacy_fields = {
-            'secret_hash': hash_bootstrap_secret(ticket_secret),
-            'short_handle_hash': hash_bootstrap_secret(short_handle),
-            'bt1_wrapped': wrap_bootstrap_ticket(raw_ticket, wrap_secret),
-            '_short_handle': short_handle,
-        }
     now = int(time.time())
     expires_at = now + ttl
     enroll_record = {
@@ -1492,7 +1165,6 @@ def _prepare_bootstrap_ticket_pair(
     ticket_record = {
         'schema': 1,
         'id': ticket_id,
-        **legacy_fields,
         'enrollment_id': enrollment_id,
         'created_at': utc_now_iso(),
         'expires_at': expires_at,
@@ -1505,21 +1177,7 @@ def _prepare_bootstrap_ticket_pair(
     }
     if batch_id:
         ticket_record['batch_id'] = batch_id
-    if entry_platform is None and windows_inputs and ZT is not None:
-        script = ZT.render_short_url_windows_bootstrap_script(
-            windows_inputs['allocator_url'],
-            windows_inputs['allocator_ca_sha256'],
-            raw_ticket,
-            windows_inputs['installer_url'],
-        )
-        ticket_record['windows_renderer'] = {
-            'version': 1,
-            'allocator_url': windows_inputs['allocator_url'],
-            'allocator_ca_sha256': windows_inputs['allocator_ca_sha256'],
-            'installer_url': windows_inputs['installer_url'],
-            'stage1_sha256': hashlib.sha256(script.encode('utf-8')).hexdigest(),
-        }
-    return raw_ticket, enroll_record, ticket_record
+    return enroll_record, ticket_record
 
 
 def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record, ticket_record):
@@ -1531,17 +1189,10 @@ def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record
     }
     enroll_path = enrollment_file_path(enrollments_dir, enroll_record['id'])
     ticket_path = bootstrap_file_path(bootstrap_dir, public_ticket['id'])
-    handle_hash = str(public_ticket.get('short_handle_hash') or '')
-    index_path = None
-    if HEX_RE.fullmatch(handle_hash) and len(handle_hash) == 64:
-        index_path = short_handle_index_path(bootstrap_dir, handle_hash[:BOOTSTRAP_ID_HEX_LEN])
-    if enroll_path is None or ticket_path is None or (
-            index_path is None and 'entry_approval' not in public_ticket):
+    if enroll_path is None or ticket_path is None or 'entry_approval' not in public_ticket:
         raise RuntimeError('failed to allocate bootstrap ticket paths')
-    if enroll_path.exists() or ticket_path.exists() or (index_path is not None and index_path.exists()):
+    if enroll_path.exists() or ticket_path.exists():
         raise BootstrapPathExists('bootstrap ticket path already exists')
-    if index_path is not None:
-        ensure_secret_dir(index_path.parent, 0o700)
     try:
         atomic_write_json(enroll_path, enroll_record, mode=0o600)
         try:
@@ -1554,14 +1205,8 @@ def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record
             os.chmod(str(ticket_path), 0o600)
         except OSError:
             pass
-        if index_path is not None:
-            atomic_write_json(
-                index_path,
-                {'ticket_id': public_ticket['id'], 'handle_hash': handle_hash},
-                mode=0o600,
-            )
     except Exception as exc:
-        rollback_paths_or_raise((index_path, ticket_path, enroll_path), exc)
+        rollback_paths_or_raise((ticket_path, enroll_path), exc)
         raise
     return enroll_path, ticket_path
 
@@ -1574,52 +1219,44 @@ def _allocate_and_persist_bootstrap_ticket_pair(
     note='',
     label='',
     batch_id='',
-    windows_inputs=None,
-    wrap_secret='',
-    entry_platform=None,
+    *,
+    entry_platform,
     entry_proxy='',
 ):
-    """Persist one pair, retrying when the ticket or handle path already exists."""
+    """Persist one pair, retrying when a path already exists."""
     # Owner-approved, credential-free customer proxy for this enrollment only.
     if entry_proxy and ZT is None:
         raise ValueError('customer proxy requires the Zero-Touch module')
     customer_proxy = ZT.entry_proxy(entry_proxy) if ZT is not None else ''
     last = None
     for _attempt in range(BOOTSTRAP_ALLOCATE_ATTEMPTS):
-        raw_ticket, enroll_record, ticket_record = _prepare_bootstrap_ticket_pair(
+        enroll_record, ticket_record = _prepare_bootstrap_ticket_pair(
             services,
             ttl,
             note=note,
             label=label,
             batch_id=batch_id,
-            windows_inputs=windows_inputs,
-            wrap_secret=wrap_secret,
-            entry_platform=entry_platform,
         )
-        locator_path = None
-        if entry_platform is not None:
-            # Issuance authorizes one first-claim Agent for the scoped enrollment.
-            locator = claim_entry_locator(bootstrap_dir, ticket_record['id'],
-                                          entry_platform, ticket_record['expires_at'])
-            locator_path = entry_locator_index_path(bootstrap_dir, locator)
-            ticket_record['entry_approval'] = {'platform': entry_platform, 'authorization': 'first-claim',
-                                               'candidates': {}, 'customer_proxy': customer_proxy}
-            ticket_record['entry_locator_hash'] = hashlib.sha256(locator.encode('ascii')).hexdigest()
-            ticket_record['_entry_locator'] = locator
-            enroll_record['entry_ticket_id'] = ticket_record['id']
+        # Issuance authorizes one first-claim Agent for the scoped enrollment.
+        locator = claim_entry_locator(bootstrap_dir, ticket_record['id'],
+                                      entry_platform, ticket_record['expires_at'])
+        locator_path = entry_locator_index_path(bootstrap_dir, locator)
+        ticket_record['entry_approval'] = {'platform': entry_platform, 'authorization': 'first-claim',
+                                           'candidates': {}, 'customer_proxy': customer_proxy}
+        ticket_record['entry_locator_hash'] = hashlib.sha256(locator.encode('ascii')).hexdigest()
+        ticket_record['_entry_locator'] = locator
+        enroll_record['entry_ticket_id'] = ticket_record['id']
         try:
             _persist_bootstrap_ticket_pair(
                 enrollments_dir, bootstrap_dir, enroll_record, ticket_record
             )
-            return raw_ticket, enroll_record, ticket_record
+            return enroll_record, ticket_record
         except BootstrapPathExists as exc:
-            if locator_path is not None:
-                rollback_paths_or_raise((locator_path,), exc)
+            rollback_paths_or_raise((locator_path,), exc)
             last = exc
             continue
         except Exception as exc:
-            if locator_path is not None:
-                rollback_paths_or_raise((locator_path,), exc)
+            rollback_paths_or_raise((locator_path,), exc)
             raise
     raise RuntimeError('failed to allocate a unique bootstrap ticket') from last
 
@@ -1635,10 +1272,10 @@ def issue_bootstrap_ticket(
     *,
     batch_id='',
     requested_count=1,
-    entry_platform=None,
+    entry_platform,
     entry_proxy='',
 ):
-    """Create a hashed bootstrap ticket plus a normal enrollment record.
+    """Create a bootstrap ticket plus a normal enrollment record; returns (enrollment, ticket).
 
     Does not allocate a public port. Caller must have already validated
     `services` with normalize_services(); re-normalizing here keeps the ticket
@@ -1670,8 +1307,6 @@ def issue_bootstrap_ticket(
         or CLOCKS.DEFAULT_TIMEOUT_SEC
     )
     now = int(time.time())
-    windows_inputs = windows_renderer_inputs_from_cfg(cfg) if entry_platform is None else None
-    wrap_secret = bootstrap_wrap_secret(cfg, bootstrap_dir, create=True) if entry_platform is None else ''
     with CLOCKS.acquire_state_dir_control_locks(state_dir, timeout=lock_timeout):
         cleanup_expired_bootstrap_tickets(
             bootstrap_dir, now, cfg=cleanup_cfg, force=True, already_locked=True
@@ -1687,8 +1322,6 @@ def issue_bootstrap_ticket(
             note=note,
             label=label,
             batch_id=batch_id,
-            windows_inputs=windows_inputs,
-            wrap_secret=wrap_secret,
             entry_platform=entry_platform,
             entry_proxy=entry_proxy,
         )
@@ -1702,7 +1335,7 @@ def issue_bootstrap_ticket_batch(
     cfg=None,
     *,
     batch_id=None,
-    entry_platform=None,
+    entry_platform,
 ):
     """Issue N unique single-use tickets under one capacity reservation.
 
@@ -1729,8 +1362,6 @@ def issue_bootstrap_ticket_batch(
         or CLOCKS.DEFAULT_TIMEOUT_SEC
     )
     now = int(time.time())
-    windows_inputs = windows_renderer_inputs_from_cfg(cfg) if entry_platform is None else None
-    wrap_secret = bootstrap_wrap_secret(cfg, bootstrap_dir, create=True) if entry_platform is None else ''
     issued = []
     created_paths = []
     with CLOCKS.acquire_state_dir_control_locks(state_dir, timeout=lock_timeout):
@@ -1740,7 +1371,7 @@ def issue_bootstrap_ticket_batch(
         assert_zero_touch_issuance_capacity(bootstrap_dir, count, now=now)
         try:
             for row in rows:
-                raw_ticket, enroll_record, ticket_record = (
+                enroll_record, ticket_record = (
                     _allocate_and_persist_bootstrap_ticket_pair(
                         enrollments_dir,
                         bootstrap_dir,
@@ -1749,24 +1380,18 @@ def issue_bootstrap_ticket_batch(
                         note=row.get('note') or '',
                         label=row.get('label') or '',
                         batch_id=batch_id,
-                        windows_inputs=windows_inputs,
-                        wrap_secret=wrap_secret,
                         entry_platform=entry_platform,
                     )
                 )
                 enroll_path = enrollment_file_path(enrollments_dir, enroll_record['id'])
                 ticket_path = bootstrap_file_path(bootstrap_dir, ticket_record['id'])
-                handle_hash = str(ticket_record.get('short_handle_hash') or '')
-                index_path = short_handle_index_path(
-                    bootstrap_dir, handle_hash[:BOOTSTRAP_ID_HEX_LEN]
-                )
                 locator_path = entry_locator_index_path(bootstrap_dir, ticket_record.get('_entry_locator'))
-                created_paths.append((enroll_path, ticket_path, index_path, locator_path))
-                issued.append((raw_ticket, enroll_record, ticket_record))
+                created_paths.append((enroll_path, ticket_path, locator_path))
+                issued.append((enroll_record, ticket_record))
         except Exception as exc:
             rollback_paths = []
-            for enroll_path, ticket_path, index_path, locator_path in created_paths:
-                rollback_paths.extend((locator_path, index_path, ticket_path, enroll_path))
+            for enroll_path, ticket_path, locator_path in created_paths:
+                rollback_paths.extend((locator_path, ticket_path, enroll_path))
             rollback_paths_or_raise(rollback_paths, exc)
             raise
     return batch_id, issued
@@ -1805,10 +1430,7 @@ def cfg_public_hostname(cfg):
     return text
 
 
-SHORT_URL_PATH_RE = re.compile(r'^/i/([^/]+)$')
-
-
-def render_bootstrap_script(cfg, platform, credential, *, entry_locator=None, customer_proxy=''):
+def render_bootstrap_script(cfg, platform, entry_locator, *, customer_proxy=''):
     """The script this Server answers with; None when it cannot be served. An entry command carries its digest."""
     allocator = str(cfg.get('allocator_public_url') or '').strip()
     try:
@@ -1831,14 +1453,11 @@ def render_bootstrap_script(cfg, platform, credential, *, entry_locator=None, cu
     if not ca_fp:
         return None
     try:
-        entry_kwargs = ({'entry_locator': entry_locator,
-                         'ca_pem': Path(ca_path).read_text(encoding='ascii')}
-                        if entry_locator is not None else {})
+        ca_pem = Path(ca_path).read_text(encoding='ascii')
         if platform == 'windows':
             return ZT.render_short_url_windows_bootstrap_script(
-                allocator, ca_fp, credential, installer,
-                customer_proxy=customer_proxy, **entry_kwargs
-            )
+                allocator, ca_fp, installer, entry_locator=entry_locator, ca_pem=ca_pem,
+                customer_proxy=customer_proxy)
         provenance = None
         # Public DNS aliases can differ from the allocator's pinned-IP
         # origin. Carry the locally verified candidate identity in stage 1
@@ -1858,10 +1477,8 @@ def render_bootstrap_script(cfg, platform, credential, *, entry_locator=None, cu
             except QA.ArtifactError:
                 return None
         return ZT.render_short_url_bootstrap_script(
-            allocator, ca_fp, credential, installer,
-            qualified_provenance=provenance, customer_proxy=customer_proxy,
-            **entry_kwargs,
-        )
+            allocator, ca_fp, installer, entry_locator=entry_locator, ca_pem=ca_pem,
+            qualified_provenance=provenance, customer_proxy=customer_proxy)
     except (ValueError, OSError):
         return None
 
@@ -2915,7 +2532,7 @@ class Allocator:
             already_locked=already_locked,
         )
 
-    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform=None, entry_proxy=''):
+    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform, entry_proxy=''):
         ensure_secret_dir(self.bootstrap_dir, 0o700)
         return issue_bootstrap_ticket(
             self.enrollments_dir,
@@ -2931,7 +2548,7 @@ class Allocator:
             entry_proxy=entry_proxy,
         )
 
-    def issue_bootstrap_ticket_batch(self, rows, ttl, *, batch_id=None, entry_platform=None):
+    def issue_bootstrap_ticket_batch(self, rows, ttl, *, batch_id=None, entry_platform):
         ensure_secret_dir(self.bootstrap_dir, 0o700)
         return issue_bootstrap_ticket_batch(
             self.enrollments_dir,
@@ -3137,72 +2754,6 @@ class Allocator:
         except Exception:
             return False
 
-    def short_url_bootstrap_available(self, raw_ticket):
-        """Return True only for a short handle when GET /i/<handle> is valid.
-
-        Read-only: never binds machine ID, never sets completed_at, never
-        mutates enrollment/bootstrap records.
-        """
-        if ZT is None or not ZT.COMPACT_CREDENTIAL_RE.fullmatch(str(raw_ticket or '')):
-            return False
-        _ticket_id, record, _path, matched = load_presented_bootstrap(
-            self.bootstrap_dir,
-            raw_ticket if isinstance(raw_ticket, str) else '',
-            self.load_bootstrap,
-        )
-        if not matched or not isinstance(record, dict):
-            return False
-        now = int(time.time())
-        try:
-            expires_at = int(record.get('expires_at', 0))
-        except (TypeError, ValueError):
-            expires_at = 0
-        if now > expires_at:
-            return False
-        if record.get('revoked_at') or record.get('completed_at') or 'entry_approval' in record:
-            return False
-        return True
-
-    def _credential_for_stage1(self, presented):
-        """Internal bt1 embedded in a served stage-1 script.
-
-        The short handle resolves only a valid wrapped internal bt1.
-        Legacy plaintext/raw-ticket short-URL compatibility is not supported.
-        """
-        if ZT is None or not ZT.COMPACT_CREDENTIAL_RE.fullmatch(str(presented or '')):
-            return None
-        _ticket_id, record, _path, matched = load_presented_bootstrap(
-            self.bootstrap_dir,
-            presented if isinstance(presented, str) else '',
-            self.load_bootstrap,
-        )
-        if not matched or not isinstance(record, dict):
-            return None
-        if 'entry_approval' in record or not isinstance(record.get('bt1_wrapped'), dict):
-            return None
-        raw = unwrap_bootstrap_ticket(
-            record['bt1_wrapped'],
-            bootstrap_wrap_secret(
-                {'token_file': getattr(self, 'token_file', '')},
-                self.bootstrap_dir,
-                create=False,
-            ),
-        )
-        return raw if bootstrap_wrap_matches_record(raw, record) else None
-
-    def build_short_url_script(self, raw_ticket, platform='linux'):
-        """Build the generic short-URL bootstrap script, or None on failure."""
-        if ZT is None or PKI is None:
-            return None
-        credential = self._credential_for_stage1(raw_ticket)
-        if not credential:
-            return None
-        if platform == 'windows':
-            frozen = self._frozen_windows_stage1(raw_ticket, credential)
-            if frozen is not False:
-                return frozen
-        return self._render_bootstrap_script(platform, credential)
-
     def build_entry_script(self, locator):
         if ZT is None or not ZT.is_bootstrap_locator(locator):
             return None
@@ -3211,59 +2762,20 @@ class Allocator:
             return None
         approval = record['entry_approval']
         return self._render_bootstrap_script(
-            approval['platform'], None, entry_locator=locator,
+            approval['platform'], locator,
             customer_proxy=approval.get('customer_proxy') or '')
 
-    def _render_bootstrap_script(self, platform, credential, *, entry_locator=None, customer_proxy=''):
+    def _render_bootstrap_script(self, platform, entry_locator, *, customer_proxy=''):
         self.reload_cfg_if_changed()
-        return render_bootstrap_script(self.cfg, platform, credential, entry_locator=entry_locator,
-                                       customer_proxy=customer_proxy)
-
-    def _frozen_windows_stage1(self, raw_ticket, credential):
-        """Replay a frozen Windows stage-1 script.
-
-        Returns the verified script, None to fail closed, or False when the
-        record has no frozen renderer and the dynamic path may be used.
-        The script embeds the recovered internal bt1, not the short handle.
-        """
-        _ticket_id, record, _path, matched = load_presented_bootstrap(
-            self.bootstrap_dir,
-            raw_ticket if isinstance(raw_ticket, str) else '',
-            self.load_bootstrap,
-        )
-        if not matched or not isinstance(record, dict):
-            return None
-        renderer = record.get('windows_renderer')
-        if not isinstance(renderer, dict):
-            return False
-        try:
-            version = int(renderer.get('version') or 0)
-        except (TypeError, ValueError):
-            return None
-        if version != 1 or ZT is None or not credential:
-            return None
-        try:
-            script = ZT.render_short_url_windows_bootstrap_script(
-                str(renderer.get('allocator_url') or ''),
-                str(renderer.get('allocator_ca_sha256') or ''),
-                credential,
-                str(renderer.get('installer_url') or ''),
-            )
-        except ValueError:
-            return None
-        digest = hashlib.sha256(script.encode('utf-8')).hexdigest()
-        stored = str(renderer.get('stage1_sha256') or '')
-        if len(stored) != 64 or not hmac.compare_digest(digest, stored.lower()):
-            return None
-        return script
+        return render_bootstrap_script(self.cfg, platform, entry_locator, customer_proxy=customer_proxy)
 
     def open_bootstrap_install_grant(self, body, *, peer_host, plane):
         """Issue installer authority before enrollment from one live Zero-Touch command.
 
-        Its ticket is checked and bound to this machine but not consumed; a
-        command with a locator needs the signed claim of the key that registered
-        with it. The grant scope comes only from Server configuration for the OS
-        family; caller-provided repositories are deliberately ignored.
+        The command is checked but not consumed; the request needs the signed
+        claim of the key that registered with it. The grant scope comes only from
+        Server configuration for the OS family; caller-provided repositories are
+        deliberately ignored.
         """
         if INSTALL_GRANT is None or MGMT_SYNC is None:
             return 503, api_error('installation grants are unavailable', 'SERVER_MUTATION_FAILED')
@@ -3271,23 +2783,11 @@ class Allocator:
             payload = json.loads(body.decode('utf-8'))
             if not isinstance(payload, dict):
                 raise ValueError('invalid JSON')
-            claim = {key: value for key, value in payload.items() if key != 'os_family'} if 'locator' in payload else None
-            parsed = parse_bootstrap_ticket(str(payload.get('ticket') or ''))
-            if not parsed and claim is None:
+            claim = {key: value for key, value in payload.items() if key != 'os_family'}
+            try:
+                machine_id, _hostname, _pem, fingerprint = self._entry_claim_identity('install-grant', claim)
+            except (ValueError, TypeError, KeyError, RuntimeError):
                 return self._invalid_ticket_response()
-            raw_machine_id = str(payload.get('machine_id') or '').strip()
-            if claim is not None:
-                try:
-                    machine_id, _hostname, _pem, fingerprint = self._entry_claim_identity('install-grant', claim)
-                except (ValueError, TypeError, KeyError, RuntimeError):
-                    return self._invalid_ticket_response()
-            elif MID is not None:
-                machine_id = MID.validate_machine_id(raw_machine_id, required=True)
-            else:
-                machine_id = raw_machine_id
-                if (not machine_id or len(machine_id) > MACHINE_ID_MAX_LEN or
-                        any(c in machine_id for c in '\r\n/\\')):
-                    raise ValueError('invalid machine_id')
             family = str(payload.get('os_family') or '').strip().lower()
             configured = self.cfg.get('install_repository_allowlist')
             allowlist = (configured if isinstance(configured, dict)
@@ -3306,27 +2806,15 @@ class Allocator:
         try:
             with LOCK:
                 with self.registry_lock():
-                    if claim is not None:
-                        record, path = self._entry_active_ticket(claim['locator'])
-                        if record is None:
-                            return self._invalid_ticket_response()
-                        approval = record['entry_approval']
-                        candidate = (approval.get('candidates') or {}).get(fingerprint)
-                        if (approval.get('approved') != {'machine_id': machine_id, 'fingerprint': fingerprint} or
-                                not isinstance(candidate, dict) or candidate.get('challenge') != claim['nonce']):
-                            return self._invalid_ticket_response()
-                        ticket_id = record['id']
-                    else:
-                        ticket_id, ticket_secret = parsed
-                        self.cleanup_expired_bootstrap_tickets(
-                            keep_id=ticket_id, force=True, already_locked=True
-                        )
-                        record, path = self.load_bootstrap(ticket_id)
-                        if not bootstrap_wrap_matches_record(
-                                'bt1.%s.%s' % (ticket_id, ticket_secret), record):
-                            return self._invalid_ticket_response()
-                        if 'entry_approval' in record or not isinstance(record.get('bt1_wrapped'), dict):
-                            return self._invalid_ticket_response()
+                    record, path = self._entry_active_ticket(claim['locator'])
+                    if record is None:
+                        return self._invalid_ticket_response()
+                    approval = record['entry_approval']
+                    candidate = (approval.get('candidates') or {}).get(fingerprint)
+                    if (approval.get('approved') != {'machine_id': machine_id, 'fingerprint': fingerprint} or
+                            not isinstance(candidate, dict) or candidate.get('challenge') != claim['nonce']):
+                        return self._invalid_ticket_response()
+                    ticket_id = record['id']
                     holder_id = 'bootstrap:' + hashlib.sha256(
                         (ticket_id + ':' + machine_id).encode('utf-8')
                     ).hexdigest()
@@ -3363,9 +2851,6 @@ class Allocator:
                     if enrollment_bound and enrollment_bound != machine_id:
                         return 409, api_error('enrollment authority is bound to another machine',
                                               'BOOTSTRAP_TICKET_BOUND')
-                    if not bound and claim is None:
-                        record['bound_machine_id'] = machine_id
-                        self.save_bootstrap(path, record)
                     store = INSTALL_GRANT.store_path_for(plane)
                     INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store, now=now)
                     grant = INSTALL_GRANT.open_grant(
@@ -3394,143 +2879,6 @@ class Allocator:
         except (INSTALL_GRANT.GrantError, OSError, RegistrySchemaError, ValueError) as exc:
             return 500, api_error(str(exc) or 'installation grant could not be opened',
                                   'SERVER_MUTATION_FAILED')
-
-    def redeem_bootstrap(self, body):
-        """Bind a bootstrap ticket to the first machine and return enrollment data."""
-        try:
-            payload = json.loads(body.decode())
-        except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
-            return 400, api_error('invalid JSON', 'ZERO_TOUCH_INPUT_INVALID')
-        if not isinstance(payload, dict):
-            return 400, api_error('invalid JSON', 'ZERO_TOUCH_INPUT_INVALID')
-
-        raw_ticket = payload.get('ticket')
-        if raw_ticket is None:
-            raw_ticket = payload.get('bootstrap_ticket')
-        presented = raw_ticket if isinstance(raw_ticket, str) else ''
-        machine_id = str(payload.get('machine_id', '') or '').strip()
-        hostname = str(payload.get('hostname', '') or '').strip()
-        if MID is not None:
-            try:
-                machine_id = MID.validate_machine_id(machine_id, required=True)
-            except MID.MachineIdError as exc:
-                code = 'ZERO_TOUCH_INPUT_INVALID'
-                return 400, api_error(str(exc), code)
-        else:
-            if not machine_id:
-                return 400, api_error('machine_id is required', 'ZERO_TOUCH_INPUT_INVALID')
-            if len(machine_id) > MACHINE_ID_MAX_LEN or any(c in machine_id for c in '\r\n/\\'):
-                return 400, api_error('invalid machine_id', 'ZERO_TOUCH_INPUT_INVALID')
-        try:
-            hostname = CREG.validate_hostname(hostname)
-        except ValueError:
-            return 400, api_error('invalid hostname', 'ZERO_TOUCH_INPUT_INVALID')
-
-        parsed = parse_bootstrap_ticket(presented)
-        if not parsed:
-            hmac.compare_digest(BOOTSTRAP_DUMMY_HASH, BOOTSTRAP_DUMMY_HASH)
-        try:
-            with LOCK:
-                with self.registry_lock():
-                    ticket_id = parsed[0] if parsed else ''
-                    # Retention must not reacquire registry.lock (nested flock deadlock).
-                    self.cleanup_expired_bootstrap_tickets(
-                        keep_id=ticket_id, force=True, already_locked=True
-                    )
-                    record = None
-                    path = None
-                    stored_hash = BOOTSTRAP_DUMMY_HASH
-                    provided_hash = BOOTSTRAP_DUMMY_HASH
-                    if parsed:
-                        ticket_id, ticket_secret = parsed
-                        provided_hash = hash_bootstrap_secret(ticket_secret)
-                        record, path = self.load_bootstrap(ticket_id)
-                        if isinstance(record, dict):
-                            candidate = str(record.get('secret_hash') or '')
-                            if HEX_RE.fullmatch(candidate) and len(candidate) == 64:
-                                stored_hash = candidate
-                    if not parsed or not hmac.compare_digest(provided_hash, stored_hash):
-                        return self._invalid_ticket_response()
-                    if not isinstance(record, dict):
-                        return self._invalid_ticket_response()
-                    # Only records issued with the current protected short-handle
-                    # flow are redeemable. Old unwrapped records are unsupported.
-                    if 'entry_approval' in record or not isinstance(record.get('bt1_wrapped'), dict):
-                        return self._invalid_ticket_response()
-
-                    now = int(time.time())
-                    try:
-                        expires_at = int(record.get('expires_at', 0))
-                    except (TypeError, ValueError):
-                        expires_at = 0
-                    if now > expires_at:
-                        return 410, api_error(
-                            'bootstrap ticket has expired',
-                            'BOOTSTRAP_TICKET_EXPIRED',
-                        )
-
-                    if record.get('revoked_at'):
-                        return 403, api_error(
-                            'bootstrap ticket has been revoked',
-                            'BOOTSTRAP_TICKET_REVOKED',
-                        )
-
-                    if record.get('completed_at'):
-                        return 409, api_error(
-                            'bootstrap ticket has already completed enrollment',
-                            'BOOTSTRAP_TICKET_USED',
-                        )
-
-                    bound = record.get('bound_machine_id')
-                    if bound and bound != machine_id:
-                        return 409, api_error(
-                            'bootstrap ticket is bound to another machine',
-                            'BOOTSTRAP_TICKET_BOUND',
-                        )
-
-                    enrollment_id = str(record.get('enrollment_id') or '')
-                    enroll_record, enroll_path = self.load_enrollment(enrollment_id)
-                    if not enroll_record:
-                        return self._invalid_ticket_response()
-                    try:
-                        enroll_expires = int(enroll_record.get('expires_at', 0))
-                    except (TypeError, ValueError):
-                        enroll_expires = 0
-                    if now > enroll_expires:
-                        return 410, api_error(
-                            'bootstrap ticket has expired',
-                            'BOOTSTRAP_TICKET_EXPIRED',
-                        )
-
-                    try:
-                        services = normalize_services(record.get('services'))
-                    except ServiceValidationError:
-                        return self._invalid_ticket_response()
-
-                    if not bound:
-                        record['bound_machine_id'] = machine_id
-                        self.save_bootstrap(path, record)
-
-                    enroll_secret = str(enroll_record.get('secret') or '')
-                    if not enroll_secret:
-                        return self._invalid_ticket_response()
-                    enrollment_code = '%s.%s' % (
-                        str(enroll_record.get('id') or enrollment_id),
-                        enroll_secret,
-                    )
-                    return 200, {
-                        'enrollment_code': enrollment_code,
-                        'services': services,
-                        'note': str(record.get('note') or ''),
-                    }
-        except RegistrySchemaError:
-            return 500, api_error(
-                'registry schema is invalid', 'REGISTRY_INVALID'
-            )
-        except OSError:
-            return 500, api_error(
-                'failed to persist bootstrap ticket', 'SERVER_MUTATION_FAILED'
-            )
 
     def complete_bootstrap_for_enrollment(self, enrollment_id, machine_id):
         """Mark the matching bootstrap ticket completed/consumed after enrollment.
@@ -5269,23 +4617,6 @@ def make_handler(allocator):
             parsed = urlparse(self.path)
             return parsed.path or '/'
 
-        def _short_url_platform(self):
-            parsed = urlparse(self.path)
-            requested = (
-                parse_qs(parsed.query, keep_blank_values=True)
-                .get('platform', [''])[0]
-                .strip()
-                .lower()
-            )
-            if requested == 'windows':
-                return 'windows'
-            if requested == 'linux':
-                return 'linux'
-            user_agent = str(self.headers.get('User-Agent') or '')
-            if 'powershell' in user_agent.lower():
-                return 'windows'
-            return 'linux'
-
         def _handle_entry_get(self, path):
             if ZT is None or not ZT.BOOTSTRAP_LOCATOR_RE.fullmatch(path[1:]):
                 return False
@@ -5299,33 +4630,6 @@ def make_handler(allocator):
                 self._send_bootstrap_headers(404, 'text/plain; charset=utf-8', 'bootstrap unavailable\n')
                 return True
             self._send_bootstrap_headers(200, 'text/plain; charset=utf-8', script)
-            return True
-
-        def _handle_short_url_get(self, path):
-            match = SHORT_URL_PATH_RE.match(path)
-            if not match:
-                return False
-            raw_ticket = match.group(1)
-            # Safe uniform failure for invalid/expired/revoked/completed tickets.
-            unavailable = 'bootstrap unavailable\n'
-            if not allocator.short_url_bootstrap_available(raw_ticket):
-                self._send_bootstrap_headers(
-                    404, 'text/plain; charset=utf-8', unavailable
-                )
-                return True
-            platform = self._short_url_platform()
-            script = allocator.build_short_url_script(raw_ticket, platform)
-            if not script:
-                self._send_bootstrap_headers(
-                    503, 'text/plain; charset=utf-8', unavailable
-                )
-                return True
-            content_type = (
-                'text/plain; charset=utf-8'
-                if platform == 'windows'
-                else 'text/x-shellscript; charset=utf-8'
-            )
-            self._send_bootstrap_headers(200, content_type, script)
             return True
 
         def _handle_artifact_get(self, path):
@@ -5430,8 +4734,6 @@ def make_handler(allocator):
                     return
                 path = self._request_path()
                 if self._handle_entry_get(path):
-                    return
-                if self._handle_short_url_get(path):
                     return
                 if self._handle_artifact_get(path):
                     return
@@ -5733,10 +5035,6 @@ def make_handler(allocator):
                                    else allocator.redeem_entry_registration)
                         code, result = handler(payload)
                         self._send_bootstrap_headers(code, 'application/json', json.dumps(result))
-                        return
-                    if path == '/bootstrap/redeem':
-                        code, result = allocator.redeem_bootstrap(body)
-                        self.send_json(code, result)
                         return
                     if path == '/bootstrap/install-grant':
                         source = CREG.request_source_ip(self.client_address[0], self.headers)

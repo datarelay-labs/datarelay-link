@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_v24 as v24  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 from drlink_v24_wizard import (  # noqa: E402
     ScriptedIO,
     WizardCancelled,
@@ -103,6 +104,11 @@ class UnchangedApplyWritesNoRevision(WizardFixture):
             run_network_object_wizard, "net-a", ["198.51.100.77", "1"])
         self.assertEqual(delta, 1)
         self.assertEqual(self.plane.get_object("net-a") is not None, True)
+
+    def test_ipv6_objects_can_be_made(self):
+        for name, kind, value in (("v6-host", "1", "2001:db8::10"), ("v6-net", "2", "2001:db8:1::/48")):
+            _c, text, delta = self.run_wizard(run_network_object_wizard, name, [kind, value, "1"])
+            self.assertEqual((delta, {o["name"]: o["value"] for o in v24.list_network_objects(self.plane)}.get(name)), (1, value), text)
 
     def test_a_wrong_address_is_refused_before_the_review(self):
         _c, text, delta = self.run_wizard(

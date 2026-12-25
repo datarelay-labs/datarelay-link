@@ -131,6 +131,7 @@ class Fixture:
 
     def _start(self, stack):
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_v24 as v24
         run, root = self.run, self.root
         native = ROOT / "lib/native" / run.TARGET

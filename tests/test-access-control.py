@@ -166,6 +166,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         self.config_path.write_text(json.dumps({"deployment_mode": "direct"}) + "\n", encoding="utf-8")
         sys.path.insert(0, str(ROOT / "lib"))
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_runtime_policy as RP
         self.RP = RP
         self.plane = ControlPlane(str(self.root))
@@ -298,6 +299,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
 
         import drlink_v24 as v24
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
 
         mode_plane = ControlPlane(str(self.root))
         try:
@@ -462,6 +464,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         from http.client import HTTPConnection
         import drlink_v24 as v24
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         mode_plane=ControlPlane(str(self.root))
         try:
             v24.ensure_policy_mode(mode_plane,"remote","whitelist",oneshot=True)
@@ -530,8 +533,10 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         from unittest import mock
 
         import drlink_control_plane as control_plane
+        import product_fixtures  # noqa: E402,F401
         import drlink_v24 as v24
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
 
         mode_plane = ControlPlane(str(self.root))
         try:
@@ -630,6 +635,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
 
         import drlink_v24 as v24
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
 
         mode_plane = ControlPlane(str(self.root))
         try:

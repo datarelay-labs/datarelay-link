@@ -735,8 +735,6 @@ frp_export_drlink_env_aliases() {
   if [[ -n "$v" ]]; then export FRP_ALLOCATOR_URL="$v"; fi
   v="${DRLINK_ALLOCATOR_CA_SHA256:-}"
   if [[ -n "$v" ]]; then export FRP_ALLOCATOR_CA_SHA256="$v"; fi
-  v="${DRLINK_BOOTSTRAP_TICKET:-}"
-  if [[ -n "$v" ]]; then export FRP_BOOTSTRAP_TICKET="$v"; fi
   v="${DRLINK_SSH_USER:-}"
   if [[ -n "$v" ]]; then export FRP_SSH_USER="$v"; fi
   v="${DRLINK_ZERO_TOUCH:-}"

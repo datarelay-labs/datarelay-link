@@ -435,6 +435,7 @@ python3 tests/test-execution-approval-record.py
 python3 tests/test-uei-account-roles.py
 python3 tests/test-mcp-tls-renewal-schedule.py
 python3 tests/test-software-rollback.py
+python3 tests/test-retired-program-files.py
 python3 tests/test-software-rollback-cli.py
 ./tests/test-software-rollback-wrapper.sh
 python3 tests/test-native-public-consent.py

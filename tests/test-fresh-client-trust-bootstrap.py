@@ -262,7 +262,7 @@ def main():
         script = zt.render_short_url_bootstrap_script(
             origin + "/enroll",
             hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest(),
-            None, installer_url, entry_locator=TICKET, ca_pem=ca_pem,
+            installer_url, entry_locator=TICKET, ca_pem=ca_pem,
         )
         if "--insecure" in script or "curl -k" in script:
             raise SystemExit("stage-1 script disables TLS verification")

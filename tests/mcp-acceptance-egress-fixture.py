@@ -88,6 +88,7 @@ def origin_handler(expected, counts, lock):
 def policy(root, kind, port):
     """One allowed name for each gateway; the other name stays denied."""
     from drlink_control_plane import ControlPlane
+    import product_fixtures  # noqa: E402,F401
     import drlink_v24 as v24
     plane = ControlPlane(str(root))
     try:

@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import drlink_control_cli as cli  # noqa: E402
 import drlink_v24_cli as v24cli  # noqa: E402
 from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 from drlink_v24_ai_identity import DEFAULT_RESOURCE  # noqa: E402
 
 _loader = SourceFileLoader("frp_restore_return", str(ROOT / "tools/frp-restore"))

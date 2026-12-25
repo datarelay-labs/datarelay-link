@@ -1988,7 +1988,7 @@ class McpTlsLifecycleTests(unittest.TestCase):
         # management hostname. Keep allocator public routes on both TLS SNI
         # blocks while FRP WSS remains private-CA/control-host only.
         self.assertEqual(conf.count("enroll(?:/preflight)?"), 2)
-        self.assertEqual(conf.count("bootstrap/redeem"), 2)
+        self.assertEqual(conf.count("bootstrap/(?:entry/(?:request|redeem)|install-grant)"), 2)
         self.assertEqual(conf.count('location = "/~!frp"'), 1)
         self.assertIn("return 404;", conf)
 

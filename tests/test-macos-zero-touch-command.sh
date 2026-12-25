@@ -7,7 +7,7 @@ export FRP_CLIENT_SOURCED=1
 
 export FRP_ALLOCATOR_URL='https://example.test/enroll'
 export FRP_ALLOCATOR_CA_SHA256="$(printf 'a%.0s' {1..64})"
-export FRP_BOOTSTRAP_TICKET="bt1.$(printf 'b%.0s' {1..16}).$(printf 'c%.0s' {1..64})"
+export FRP_BOOTSTRAP_LOCATOR=A3xK9mP2
 export FRP_ZERO_TOUCH=1
 frp_zero_touch_require_inputs
 [[ "$FRP_ALLOCATOR_URL" == https://example.test/enroll ]]

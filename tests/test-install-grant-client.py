@@ -73,9 +73,7 @@ class ClientGrantCalls(unittest.TestCase):
         with mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None), \
              mock.patch.object(mgmt.AGENT_PROXY, "build_opener", return_value=opener), \
              mock.patch.object(mgmt, "_tls_context", return_value=object()):
-            grant = mgmt.open_bootstrap_install_grant_on_server(
-                root="/tmp/none", ticket="bt1.ticket.secret", machine_id="a" * 32,
-                os_family="ubuntu")
+            grant = mgmt._bootstrap_install_grant("/tmp/none", {"locator": "A3xK9mP2"}, "ubuntu")
         self.assertEqual(opener.request.full_url, self.base + "/bootstrap/install-grant")
         self.assertEqual(opener.request.get_method(), "POST")
         self.assertEqual(grant["session_secret"], "one-time-session-secret")
@@ -100,9 +98,7 @@ class ClientGrantCalls(unittest.TestCase):
              mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None), \
              mock.patch.object(mgmt.AGENT_PROXY, "build_opener", return_value=opener) as build, \
              mock.patch.object(mgmt, "_tls_context", return_value=object()):
-            mgmt.open_bootstrap_install_grant_on_server(
-                root="/tmp/none", ticket="bt1.ticket.secret", machine_id="a" * 32,
-                os_family="ubuntu")
+            mgmt._bootstrap_install_grant("/tmp/none", {"locator": "A3xK9mP2"}, "ubuntu")
         proxy = build.call_args.args[0]
         self.assertEqual((proxy.host, proxy.port), ("zt-proxy.example.test", 8080))
 

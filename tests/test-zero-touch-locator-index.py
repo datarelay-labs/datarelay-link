@@ -75,9 +75,6 @@ class LocatorIndex(unittest.TestCase):
             path.write_text(raw)
             self.assertIsNone(allocator.resolve_entry_locator(self.root, "/A3xK9mP2", now=100))
 
-    def test_locator_never_redeemable(self):
-        self.assertIsNone(allocator.parse_bootstrap_ticket("A3xK9mP2"))
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

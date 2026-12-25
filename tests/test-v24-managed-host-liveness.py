@@ -26,6 +26,7 @@ from drlink_control_plane import (  # noqa: E402
     ControlPlane,
     ControlPlaneError,
 )
+import product_fixtures  # noqa: E402,F401
 from drlink_mcp_bridge import MCPBridge  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 import drlink_v24_cli as cli  # noqa: E402

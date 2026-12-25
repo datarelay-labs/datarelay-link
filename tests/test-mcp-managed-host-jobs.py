@@ -33,6 +33,7 @@ import drlink_agent_jobs as job_runtime  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 from drlink_agent_jobs import JobSupervisor  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 from drlink_mcp_bridge import MCPBridge, TOOL_DEFS  # noqa: E402
 
 JOB_TOOLS = ("job_start", "job_poll", "job_input", "job_stop")

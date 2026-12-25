@@ -16,7 +16,11 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   records its platform, so the advice for AI approval fits the host. AI operations do not run on macOS.
 - A path rule of AI Access is one exact path or a directory followed by `/**`. Other wildcards are refused.
 - The one-line Zero-Touch command checks the key of the Server and the digest of the script before
-  anything runs. Commands issued before the update lack these checks; issue new ones.
+  anything runs. Commands issued before the update lack these checks; issue new ones. The long tickets and `/i/` links
+  of version 2.3 are not accepted any more.
+- The update removes program files of the earlier version that this version no longer has. Returning to the earlier
+  version brings them back.
+- `system restore` refuses a backup in which a BLACKLIST rule has lost what it blocks, and names such rules of a WHITELIST.
 - The product update compares Agents, Remote Services, web names, access rules and AI commands with
   their state before the update, and returns to the earlier version when they do not come back.
 - `system backup [FILE] encrypted` protects a backup with a passphrase.

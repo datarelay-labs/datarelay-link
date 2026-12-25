@@ -31,12 +31,6 @@ except ImportError:  # pragma: no cover - loaded by path without lib/ on sys.pat
     else:
         AGENT_PROXY = None
 
-BOOTSTRAP_TICKET_RE = re.compile(
-    r'^bt1\.[0-9a-f]{16}\.[0-9a-f]{64}$',
-    re.IGNORECASE,
-)
-# 128-bit CSPRNG capability, unpadded base64url. Must match allocator parsing.
-COMPACT_CREDENTIAL_RE = re.compile(r'^[A-Za-z0-9_-]{22}$')
 DNS_HOSTNAME_RE = re.compile(
     r'^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$'
 )
@@ -46,9 +40,7 @@ BT1_TOKEN_RE = re.compile(r'bt1\.[0-9a-f]{16}\.[0-9a-f]{32,}', re.IGNORECASE)
 BOOTSTRAP_ENV_RE = re.compile(r'(FRP_BOOTSTRAP_(?:TICKET|LOCATOR)\s*=\s*)\S+', re.IGNORECASE)
 
 
-# Entry locators are routing indices, never accepted by the existing
-# high-entropy enrollment credential parser.  Do not connect these helpers
-# to the old /i/ handler, which returns a redeemable credential.
+# Entry locators are routing indices, never a credential.
 BOOTSTRAP_LOCATOR_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-'
 BOOTSTRAP_LOCATOR_RE = re.compile(r'[A-Za-z0-9_-]{8}')
 # /enroll is an existing allocator endpoint (POST).
@@ -246,13 +238,6 @@ def entry_enroll_message(enrollment_id, timestamp, body):
         body = body.encode('utf-8')
     return ('drlink-entry-enroll-v1\n%s\n%s\n%s' % (
         enrollment_id, timestamp, hashlib.sha256(body).hexdigest())).encode('ascii')
-
-
-def accepted_bootstrap_credential(ticket):
-    text = str(ticket or '').strip()
-    return bool(
-        BOOTSTRAP_TICKET_RE.fullmatch(text) or COMPACT_CREDENTIAL_RE.fullmatch(text)
-    )
 
 
 def shell_quote(value):
@@ -682,9 +667,8 @@ def _pinned_or_stock_curl_line(url_var, dest_var, pin_private_ca):
     ) % (url_var, dest_var, stock)
 
 
-def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installer_url,
-                                     qualified_provenance=None, *, entry_locator=None, ca_pem=None,
-                                     customer_proxy=None):
+def render_short_url_bootstrap_script(allocator_url, ca_sha256, installer_url, *, entry_locator, ca_pem,
+                                     qualified_provenance=None, customer_proxy=None):
     """Return the short-URL bootstrap using direct, validated installer env.
 
     Downloads installer + SHA256SUMS, verifies the exact expected hash, then
@@ -694,12 +678,8 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
     ca = str(ca_sha256 or '').strip().lower()
     if not allocator.startswith('https://') or not re.fullmatch(r'[0-9a-f]{64}', ca):
         raise ValueError('allocator URL and pinned CA fingerprint are required')
-    entry = entry_locator is not None
-    if entry:
-        if ticket or not is_bootstrap_locator(entry_locator) or not ca_pem:
-            raise ValueError('secret-free entry locator and public CA required')
-    elif not BOOTSTRAP_TICKET_RE.fullmatch(str(ticket or '')):
-        raise ValueError('internal bootstrap ticket required for stage-1')
+    if not is_bootstrap_locator(entry_locator) or not ca_pem:
+        raise ValueError('secret-free entry locator and public CA required')
     installer = str(installer_url or '').strip()
     if not installer.lower().startswith('https://'):
         raise ValueError('installer URL must be HTTPS')
@@ -747,26 +727,22 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
         'EXPECTED_NAMES=%s' % shell_quote(names_csv),
         'FRP_ALLOCATOR_URL=%s' % shell_quote(allocator),
         'FRP_ALLOCATOR_CA_SHA256=%s' % shell_quote(ca),
-        ('FRP_BOOTSTRAP_LOCATOR=%s' % shell_quote(entry_locator) if entry else
-         'FRP_BOOTSTRAP_TICKET=%s' % shell_quote(ticket)),
-        ('unset FRP_BOOTSTRAP_TICKET; export FRP_ALLOCATOR_URL FRP_ALLOCATOR_CA_SHA256 FRP_BOOTSTRAP_LOCATOR'
-         if entry else 'export FRP_ALLOCATOR_URL FRP_ALLOCATOR_CA_SHA256 FRP_BOOTSTRAP_TICKET'),
+        'FRP_BOOTSTRAP_LOCATOR=%s' % shell_quote(entry_locator),
+        'export FRP_ALLOCATOR_URL FRP_ALLOCATOR_CA_SHA256 FRP_BOOTSTRAP_LOCATOR',
         'export FRP_ZERO_TOUCH=1',
         'WORKDIR="$(mktemp -d /tmp/drlink-bootstrap.XXXXXX)"',
         'cleanup() { rm -rf "$WORKDIR"; }',
         'trap cleanup EXIT',
         'umask 077',
         *([_entry_posix_proxy(proxy_endpoint, allocator)] if proxy_endpoint else []),
-        *([
-            _entry_posix_runtime_setup(),
-            'entry_ensure_openssl',
-            'FRP_ALLOCATOR_CA_FILE="$WORKDIR/allocator-ca.crt"',
-            'printf %s %s > "$FRP_ALLOCATOR_CA_FILE"' % ('%s', shell_quote(ca_pem)),
-            'openssl x509 -in "$FRP_ALLOCATOR_CA_FILE" -outform DER -out "$WORKDIR/ca.der"',
-            '''CA_GOT="$(openssl dgst -sha256 "$WORKDIR/ca.der" | awk '{print tolower($NF)}')"''',
-            '[[ "$CA_GOT" == "$FRP_ALLOCATOR_CA_SHA256" ]] || { echo "ERROR: CA fingerprint mismatch" >&2; exit 1; }',
-            'export FRP_ALLOCATOR_CA_FILE',
-        ] if entry else []),
+        _entry_posix_runtime_setup(),
+        'entry_ensure_openssl',
+        'FRP_ALLOCATOR_CA_FILE="$WORKDIR/allocator-ca.crt"',
+        'printf %s %s > "$FRP_ALLOCATOR_CA_FILE"' % ('%s', shell_quote(ca_pem)),
+        'openssl x509 -in "$FRP_ALLOCATOR_CA_FILE" -outform DER -out "$WORKDIR/ca.der"',
+        '''CA_GOT="$(openssl dgst -sha256 "$WORKDIR/ca.der" | awk '{print tolower($NF)}')"''',
+        '[[ "$CA_GOT" == "$FRP_ALLOCATOR_CA_SHA256" ]] || { echo "ERROR: CA fingerprint mismatch" >&2; exit 1; }',
+        'export FRP_ALLOCATOR_CA_FILE',
         'SUMS_FILE="$WORKDIR/SHA256SUMS"',
         'INSTALLER_FILE="$WORKDIR/bootstrap-client.sh"',
         _pinned_or_stock_curl_line('SUMS_URL', 'SUMS_FILE', same_https_origin(sums_url, allocator_url)),
@@ -787,20 +763,18 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, ticket, installe
         '  exit 1',
         'fi',
         *provenance_lines,
-        *(['entry_ensure_python'] if entry else []),
+        'entry_ensure_python',
         'chmod 0700 "$INSTALLER_FILE"',
         '# Same-origin artifacts use FRP_ALLOCATOR_CA_FILE when the fresh-client',
         '# command supplied it. A distinct public installer origin uses stock OS trust.',
         '# The installer then pins this CA by fingerprint before enrollment.',
-        _qualified_linux_shell(installer, allocator_url, '', '$INSTALLER_FILE', '$WORKDIR', entry=entry),
+        _qualified_linux_shell(installer, allocator_url, '', '$INSTALLER_FILE', '$WORKDIR', entry=True),
         'FRP_INSTALLER_URL="$INSTALLER_URL" FRP_BUNDLE_FILE="$INSTALLER_FILE" bash "$INSTALLER_FILE"',
         '',
     ]
-    if entry:
-        # Bash reads the complete compound command before executing it.
-        # An incomplete HTTP response cannot run an otherwise valid prefix.
-        return '#!/bin/bash\n{\n' + '\n'.join(lines[1:]) + '\n}\n'
-    return '\n'.join(lines)
+    # Bash reads the complete compound command before executing it.
+    # An incomplete HTTP response cannot run an otherwise valid prefix.
+    return '#!/bin/bash\n{\n' + '\n'.join(lines[1:]) + '\n}\n'
 
 
 def _entry_windows_download_client(private_ca_origin, installer_url):
@@ -946,25 +920,19 @@ def windows_current_path_refresh():
 
 
 def render_short_url_windows_bootstrap_script(
-    allocator_url, ca_sha256, ticket, installer_url, *, entry_locator=None, ca_pem=None,
-    customer_proxy=None
+    allocator_url, ca_sha256, installer_url, *, entry_locator, ca_pem, customer_proxy=None
 ):
     """Return a PowerShell bootstrap that verifies the installer before -File."""
     allocator = str(allocator_url or '').strip()
     ca = str(ca_sha256 or '').strip().lower()
-    ticket = str(ticket or '').strip()
     installer = str(installer_url or '').strip()
     if not allocator.lower().startswith('https://'):
         raise ValueError('allocator URL must be HTTPS')
     if len(ca) != 64 or any(ch not in '0123456789abcdef' for ch in ca):
         raise ValueError('invalid CA fingerprint')
     proxy_endpoint = entry_proxy(customer_proxy)
-    entry = entry_locator is not None
-    if entry:
-        if ticket or not is_bootstrap_locator(entry_locator) or not ca_pem:
-            raise ValueError('secret-free entry locator and public CA required')
-    elif not accepted_bootstrap_credential(ticket):
-        raise ValueError('invalid bootstrap ticket')
+    if not is_bootstrap_locator(entry_locator) or not ca_pem:
+        raise ValueError('secret-free entry locator and public CA required')
     if not installer.lower().startswith('https://'):
         raise ValueError('installer URL must be HTTPS')
     sums_url = sha256sums_url_for_installer(installer)
@@ -982,11 +950,9 @@ def render_short_url_windows_bootstrap_script(
             "$savedProxyEnv = @{}",
             "foreach ($name in @('DRLINK_CUSTOMER_PROXY','HTTP_PROXY','HTTPS_PROXY','NO_PROXY')) { $savedProxyEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }",
         ] if proxy_endpoint else []),
-        *([
-            "$savedBootstrapEnv = @{}",
-            "foreach ($name in @('FRP_ALLOCATOR_URL','FRP_ALLOCATOR_CA_SHA256','FRP_ALLOCATOR_CA_FILE','FRP_BOOTSTRAP_TICKET','FRP_BOOTSTRAP_LOCATOR','FRP_ZERO_TOUCH','FRP_PLATFORM','FRP_EXPECTED_SOURCE_HEAD','FRP_EXPECTED_SOURCE_REF','FRP_RELEASE_CHANNEL','FRP_BUNDLE_SHA256','PSModulePath')) { $savedBootstrapEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }",
-            "$savedSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol",
-        ] if entry else []),
+        "$savedBootstrapEnv = @{}",
+        "foreach ($name in @('FRP_ALLOCATOR_URL','FRP_ALLOCATOR_CA_SHA256','FRP_ALLOCATOR_CA_FILE','FRP_BOOTSTRAP_LOCATOR','FRP_ZERO_TOUCH','FRP_PLATFORM','FRP_EXPECTED_SOURCE_HEAD','FRP_EXPECTED_SOURCE_REF','FRP_RELEASE_CHANNEL','FRP_BUNDLE_SHA256','PSModulePath')) { $savedBootstrapEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }",
+        "$savedSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol",
         "$dir = Join-Path $env:TEMP ('frp-bs-' + [guid]::NewGuid().ToString('N'))",
         'New-Item -ItemType Directory -Force -Path $dir | Out-Null',
         'try {',
@@ -995,50 +961,16 @@ def render_short_url_windows_bootstrap_script(
         "  $sums = Join-Path $dir 'SHA256SUMS'",
         "  $installer = Join-Path $dir 'bootstrap-client.ps1'",
     ]
-    if entry or private_ca_origin:
-        lines.extend(["  $ca = Join-Path $dir 'ca.crt'"])
-        if entry:
-            lines.append('  [IO.File]::WriteAllText($ca,%s)' % powershell_quote(ca_pem))
-        else:
-            lines.extend([
-                "  $curl = Get-Command curl.exe -ErrorAction Stop",
-                '  & $curl.Source --fail --silent --show-error --max-time 30 --proto =https --insecure -o $ca %s'
-                % powershell_quote(ca_crt_url(allocator)),
-                '  if ($LASTEXITCODE -ne 0) { throw "ca.crt download failed" }',
-            ])
-        lines.extend([
-            '  $caCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ca)',
-            '  $fp = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($caCert.RawData)) -replace \'-\',\'\'',
-            '  if ($fp.ToLowerInvariant() -ne %s) { throw "CA fingerprint mismatch" }'
-            % powershell_quote(ca),
-        ])
-        if entry:
-            lines.append('  $env:FRP_ALLOCATOR_CA_FILE = $ca')
-    if private_ca_origin and not entry:
-        installer_host = (urlparse(installer).hostname or '').lower()
-        lines.extend([
-            '  $script:drlinkCaCert = $caCert',
-            '  $script:drlinkCaThumb = $caCert.Thumbprint',
-            '  $script:drlinkPinHost = %s' % powershell_quote(installer_host),
-            '  $oldCertCallback = [Net.ServicePointManager]::ServerCertificateValidationCallback',
-            '  [Net.ServicePointManager]::ServerCertificateValidationCallback = {',
-            '    param($snd,$cert,$chain,$pol)',
-            '    if (-not $snd -or -not $snd.RequestUri -or $snd.RequestUri.Host.ToLowerInvariant() -ne $script:drlinkPinHost) { return $false }',
-            # The only permissible OS trust error is the expected untrusted
-            # private CA. A matching CA signature NEVER overrides hostname
-            # mismatch or a missing peer certificate.
-            '    if (([int]$pol -band 3) -ne 0 -or $null -eq $cert -or $null -eq $chain) { return $false }',
-            '    $leaf = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $cert',
-            '    $chain.ChainPolicy.ExtraStore.Add($script:drlinkCaCert) | Out-Null',
-            '    $chain.ChainPolicy.VerificationFlags = [System.Security.Cryptography.X509Certificates.X509VerificationFlags]::AllowUnknownCertificateAuthority',
-            '    $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck',
-            '    if (-not $chain.Build($leaf)) { return $false }',
-            '    $rootEl = $chain.ChainElements[$chain.ChainElements.Count-1].Certificate',
-            '    return ($rootEl.Thumbprint -eq $script:drlinkCaThumb)',
-            '  }',
-        ])
-    if entry:
-        lines.append("  $artifactOrigin = %s" % powershell_quote(installer))
+    lines.extend([
+        "  $ca = Join-Path $dir 'ca.crt'",
+        '  [IO.File]::WriteAllText($ca,%s)' % powershell_quote(ca_pem),
+        '  $caCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ca)',
+        '  $fp = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($caCert.RawData)) -replace \'-\',\'\'',
+        '  if ($fp.ToLowerInvariant() -ne %s) { throw "CA fingerprint mismatch" }'
+        % powershell_quote(ca),
+        '  $env:FRP_ALLOCATOR_CA_FILE = $ca',
+        "  $artifactOrigin = %s" % powershell_quote(installer),
+    ])
     lines.append(_entry_windows_download_client(private_ca_origin, installer))
     lines.extend([
         '  $wc.DownloadFile(%s, $sums)' % powershell_quote(sums_url),
@@ -1056,42 +988,31 @@ def render_short_url_windows_bootstrap_script(
         _qualified_windows_shell(installer, allocator, '$got', '$want'),
         '  $env:FRP_ALLOCATOR_URL = %s' % powershell_quote(allocator),
         '  $env:FRP_ALLOCATOR_CA_SHA256 = %s' % powershell_quote(ca),
-        ('  $env:FRP_BOOTSTRAP_LOCATOR = %s' % powershell_quote(entry_locator) if entry else
-         '  $env:FRP_BOOTSTRAP_TICKET = %s' % powershell_quote(ticket)),
-        *(['  Remove-Item Env:FRP_BOOTSTRAP_TICKET -ErrorAction SilentlyContinue'] if entry else []),
+        '  $env:FRP_BOOTSTRAP_LOCATOR = %s' % powershell_quote(entry_locator),
         "  $env:FRP_ZERO_TOUCH = '1'",
         "  $env:FRP_PLATFORM = 'windows'",
-        *(["  [Environment]::SetEnvironmentVariable('PSModulePath', $null, 'Process')"] if entry else []),
+        "  [Environment]::SetEnvironmentVariable('PSModulePath', $null, 'Process')",
         '  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -ZeroTouch',
         '  $rc = $LASTEXITCODE',
-        '  Remove-Item Env:FRP_BOOTSTRAP_TICKET -ErrorAction SilentlyContinue',
         # exit would close the window of the administrator together with the reason above.
         '  if ($rc -ne 0) { throw ("The installation did not finish (exit code {0}). The reason is above." -f $rc) }',
         windows_current_path_refresh(),
         '} finally {',
     ])
-    if private_ca_origin and not entry:
-        lines.append(
-            '  [Net.ServicePointManager]::ServerCertificateValidationCallback = $oldCertCallback'
-        )
     lines.extend([
         *([
             "  foreach ($name in $savedProxyEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedProxyEnv[$name], 'Process') }",
             '  [Net.WebRequest]::DefaultWebProxy = $savedWebProxy',
             '  $proxyLogin = $null',
         ] if proxy_endpoint else []),
-        *([
-            "  foreach ($name in $savedBootstrapEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedBootstrapEnv[$name], 'Process') }",
-            "  [Net.ServicePointManager]::SecurityProtocol = $savedSecurityProtocol",
-            "  if ($caCert) { $caCert.Dispose() }",
-        ] if entry else []),
+        "  foreach ($name in $savedBootstrapEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedBootstrapEnv[$name], 'Process') }",
+        "  [Net.ServicePointManager]::SecurityProtocol = $savedSecurityProtocol",
+        "  if ($caCert) { $caCert.Dispose() }",
         '  Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue',
         '}',
         '',
     ])
-    if entry:
-        return '& {\n' + '\n'.join(lines[1:]) + '\n}\n'
-    return '\n'.join(lines)
+    return '& {\n' + '\n'.join(lines[1:]) + '\n}\n'
 
 def redact_text(text):
     """Redact internal bootstrap tickets and /i/<handle> path segments."""

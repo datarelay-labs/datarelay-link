@@ -31,6 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_v24 as v24
 
 TARGET = "x86_64-unknown-linux-gnu"
@@ -143,7 +144,7 @@ def authenticated_machine_ids(root, management_path):
 def launch_signed_fixtures(root, roots, record, env, stack, names, groups, hold_ms, report,
                            management_path="allocator_tls"):
     # Separate processes allow MCP, management and Agent CPU accounting.
-    management_code = '''
+    management_code = 'import sys\nsys.path.append(%r)\nimport product_fixtures' % str(Path(__file__).resolve().parent) + '''
 import json, signal, sys, threading
 from pathlib import Path
 from drlink_control_plane import ControlPlane

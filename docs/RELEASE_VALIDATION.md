@@ -345,8 +345,9 @@ captured_at=<offset-aware ISO-8601 timestamp>
 evidence_refs=<one or more retained owner/UI evidence references>
 ```
 
-Missing, stale, machine-only, loopback/raw-IP, endpoint-mismatched, or incomplete evidence blocks
-qualification before the destructive multi-host matrix begins. The production qualification derives
+Missing, stale, machine-only, loopback/raw-IP, endpoint-mismatched, or incomplete evidence is
+recorded as `BLOCKED` before the multi-host matrix begins, and the qualification cannot end as PASS. The
+independent functional tests continue (see [E2E_EXECUTION_PROCEDURE.md](E2E_EXECUTION_PROCEDURE.md)). The production qualification derives
 `PUBLIC_MCP_ENDPOINT=https://<public name of the mcp-server host in the inventory>/mcp` only after the release-target DNS/IP/alias
 check passes (it compares names and addresses and opens no connection), stores that exact endpoint in both PASS summaries and the combined qualification
 evidence package, and requires the owner/UI evidence `mcp_endpoint` to match it exactly. Stable

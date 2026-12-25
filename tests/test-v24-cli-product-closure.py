@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_db import ControlPlaneError
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_control_cli as cli
 import drlink_v24 as v24
 from drlink_v24_bundle import apply_v24_plan, prepare_v24_plan

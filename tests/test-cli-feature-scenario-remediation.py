@@ -26,6 +26,7 @@ LIB = ROOT / "lib"
 sys.path.insert(0, str(LIB))
 
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_control_cli as cli
 import drlink_v24 as v24
 import frp_ctl_grammar as grammar

@@ -40,7 +40,7 @@ Issuance grants one automatic first-claim registration; share the short command 
 ### What zero-touch does
 
 1. Fetches `/ca.crt` with a **one-shot** TLS exception, then pins DER SHA-256 (`FRP_ALLOCATOR_CA_SHA256`). Later calls use the pinned CA only — **no permanent global TLS bypass**.
-2. Redeems the bootstrap ticket (`POST /bootstrap/redeem`).
+2. Registers its key for the one-time command (`POST /bootstrap/entry/request`, then `/bootstrap/entry/redeem`).
 3. Generates an ECDSA P-256 management identity (DPAPI-wrapped private key on Windows).
 4. Enrolls (`POST /enroll`) with enrollment HMAC + public key.
 5. Decrypts the FRP token (OpenSSL `Salted__` + PBKDF2-HMAC-SHA256 iter 200000 + AES-256-CBC).

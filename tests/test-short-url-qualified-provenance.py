@@ -17,15 +17,15 @@ class AliasProvenance(unittest.TestCase):
                           sha256='b' * 64, channel='development')
         provenance.update(overrides)
         return render_short_url_bootstrap_script(
-            'https://192.0.2.10:6099/enroll', 'c' * 64, 'bt1.' + 'a' * 16 + '.' + 'b' * 64,
+            'https://192.0.2.10:6099/enroll', 'c' * 64,
             'https://bootstrap.example.com/artifacts/agent/bootstrap-client.sh',
-            qualified_provenance=provenance)
+            entry_locator='A3xK9mP2', ca_pem='public CA', qualified_provenance=provenance)
 
     def run_binding(self, digest, requested=None):
         script = self.script()
         # Execute the renderer's identity gate as Bash, without downloads or
         # installation. The native install remains an independent E2E gate.
-        binding = script.split('# Bind public-hostname aliases', 1)[1].split('chmod 0700', 1)[0]
+        binding = script.split('# Bind public-hostname aliases', 1)[1].split('\nentry_ensure_python\n', 1)[0]
         binding = '\n'.join(binding.splitlines()[1:])
         return subprocess.run(['bash', '-c', 'GOT=' + digest + '\n' + binding +
                                '\npython3 -c \'import os,json; print(json.dumps(dict(os.environ)))\''],

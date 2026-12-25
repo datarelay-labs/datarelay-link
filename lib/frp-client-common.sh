@@ -2677,11 +2677,11 @@ wait_for_proxies() {
 }
 
 frp_zero_touch_active() {
-  [[ "${FRP_ZERO_TOUCH:-}" == "1" ]] || [[ -n "${FRP_BOOTSTRAP_LOCATOR:-}${FRP_BOOTSTRAP_TICKET:-}" ]]
+  [[ "${FRP_ZERO_TOUCH:-}" == "1" ]] || [[ -n "${FRP_BOOTSTRAP_LOCATOR:-}" ]]
 }
 
 frp_zero_touch_require_inputs() {
-  if [[ -z "${FRP_BOOTSTRAP_LOCATOR:-}${FRP_BOOTSTRAP_TICKET:-}" ]]; then
+  if [[ -z "${FRP_BOOTSTRAP_LOCATOR:-}" ]]; then
     echo "ERROR: zero-touch setup requires a Bootstrap locator." >&2
     echo "Paste the full one-line command from the Data Relay Link server." >&2
     echo "Setup could not continue because required bootstrap data is missing." >&2
@@ -2721,7 +2721,7 @@ PYTEST
 # Crash-safe pending enrollment transaction (Finding A: Zero-Touch lost-
 # response recovery).
 #
-# If the HTTPS response from /bootstrap/redeem or /enroll is lost, or the
+# If the HTTPS response from /bootstrap/entry/redeem or /enroll is lost, or the
 # client process crashes/is killed after the server has committed but before
 # local state (client-state.json + frpc.toml + management identity) is
 # written, the Enrollment Code/Secret and the exact request that was
@@ -2737,7 +2737,7 @@ PYTEST
 # honors FRP_CLIENT_TEST_ROOT in tests) and is cleared only after local state
 # has been committed successfully. It never weakens ticket single-use
 # semantics: the pending file only lets the client skip the (now consumed)
-# /bootstrap/redeem call and replay the already-authorized /enroll exactly,
+# registration call and replay the already-authorized /enroll exactly,
 # which the allocator independently recognizes as an idempotent replay of a
 # used Enrollment Code (frp-port-allocator.py _used_enrollment_idempotent_replay).
 frp_pending_enroll_exists_for() {
@@ -3046,14 +3046,14 @@ PYRESP
     --data-binary @"$request_file" "$origin/bootstrap/entry/redeem"
 }
 
-frp_redeem_bootstrap_ticket() {
+frp_redeem_bootstrap_locator() {
   local allocator_url="$1" machine_id="$2" hostname_value="$3"
   local services_file="$4" enroll_id_var="$5" enroll_secret_var="$6"
-  local origin redeem_url req_dir req_file resp_file curl_err response
+  local origin req_dir req_file resp_file response
   local parsed_id parsed_secret error_class error_msg
 
   frp_client_hook_log bootstrap_redeem
-  if [[ -z "${FRP_BOOTSTRAP_LOCATOR:-}${FRP_BOOTSTRAP_TICKET:-}" ]]; then
+  if [[ -z "${FRP_BOOTSTRAP_LOCATOR:-}" ]]; then
     echo "ERROR: bootstrap locator is missing." >&2
     frp_emit_failure_class ZERO_TOUCH_INPUT_INVALID
     return 1
@@ -3063,47 +3063,15 @@ frp_redeem_bootstrap_ticket() {
     frp_emit_failure_class BOOTSTRAP_REDEEM_FAILED
     return 1
   }
-  redeem_url="${origin}/bootstrap/redeem"
   req_dir="$(frp_secure_mktemp_dir)" || return 1
   req_file="${req_dir}/redeem.json"
   resp_file="${req_dir}/redeem-resp.json"
-  curl_err="${req_dir}/curl.err"
   chmod 700 "$req_dir"
 
-  if [[ -n "${FRP_BOOTSTRAP_LOCATOR:-}" ]]; then
-    if ! response="$(frp_entry_registration_response "$origin" "$FRP_BOOTSTRAP_LOCATOR" "$machine_id" "$hostname_value" "$req_file")"; then
-      rm -rf "$req_dir"
-      frp_emit_failure_class BOOTSTRAP_REDEEM_FAILED
-      return 1
-    fi
-  else
-  MACHINE_ID="$machine_id" HOSTNAME_VALUE="$hostname_value" \
-    FRP_BOOTSTRAP_TICKET="${FRP_BOOTSTRAP_TICKET}" python3 - "$req_file" <<'PY'
-import json, os, sys
-from pathlib import Path
-ticket = os.environ.get('FRP_BOOTSTRAP_TICKET', '')
-payload = {
-    'ticket': ticket,
-    'machine_id': os.environ.get('MACHINE_ID', ''),
-    'hostname': os.environ.get('HOSTNAME_VALUE', ''),
-}
-path = Path(sys.argv[1])
-path.write_text(json.dumps(payload, separators=(',', ':')) + '\n', encoding='utf-8')
-path.chmod(0o600)
-PY
-
-  if ! response="$(frp_allocator_curl \
-    -X POST \
-    -H 'Content-Type: application/json' \
-    --data-binary @"$req_file" \
-    "$redeem_url" 2>"$curl_err")"; then
-    frp_explain_allocator_curl_error "$curl_err"
+  if ! response="$(frp_entry_registration_response "$origin" "$FRP_BOOTSTRAP_LOCATOR" "$machine_id" "$hostname_value" "$req_file")"; then
     rm -rf "$req_dir"
-    unset FRP_BOOTSTRAP_TICKET
     frp_emit_failure_class BOOTSTRAP_REDEEM_FAILED
     return 1
-  fi
-  unset FRP_BOOTSTRAP_TICKET
   fi
   rm -f "$req_file"
   printf '%s\n' "$response" >"$resp_file"
@@ -5936,7 +5904,7 @@ frp_client_install_grant_open() {
   fi
   config="$(mktemp "${TMPDIR:-/tmp}/drlink-install-grant.XXXXXX")" || return 1
   chmod 600 "$config" || { rm -f "$config"; return 1; }
-  if ! MACHINE_ID="${MACHINE_ID:-}" FRP_BOOTSTRAP_TICKET="${FRP_BOOTSTRAP_TICKET:-}" \
+  if ! MACHINE_ID="${MACHINE_ID:-}" \
       ENTRY_LOCATOR="$locator" ENTRY_KEY="$key" ENTRY_HOSTNAME="$name" \
       "$python" - "$module" "$config" "$@" <<'PY'
 import importlib.util
@@ -5960,13 +5928,6 @@ try:
         grant = module.open_entry_install_grant_on_server(
             locator=os.environ["ENTRY_LOCATOR"], machine_id=os.environ["MACHINE_ID"],
             hostname=os.environ["ENTRY_HOSTNAME"], key_path=os.environ["ENTRY_KEY"],
-            os_family=module._install_os_family(),
-        )
-    elif os.environ.get("FRP_BOOTSTRAP_TICKET"):
-        grant = module.open_bootstrap_install_grant_on_server(
-            ticket=os.environ["FRP_BOOTSTRAP_TICKET"],
-            machine_id=os.environ.get("MACHINE_ID") or
-                       open("/etc/frp/client-id", encoding="utf-8").read().strip(),
             os_family=module._install_os_family(),
         )
     else:

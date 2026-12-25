@@ -14,7 +14,6 @@
 param(
     [string]$AllocatorUrl = $env:FRP_ALLOCATOR_URL,
     [string]$CaSha256 = $env:FRP_ALLOCATOR_CA_SHA256,
-    [string]$BootstrapTicket = $env:FRP_BOOTSTRAP_TICKET,
     [string]$BootstrapLocator = $env:FRP_BOOTSTRAP_LOCATOR,
     [switch]$ZeroTouch,
     [string]$Platform = 'windows',
@@ -88,7 +87,7 @@ foreach ($mod in @(
 try { Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue | Out-Null } catch { }
 
 if ($Upgrade) {
-    if ($ZeroTouch -or $BootstrapTicket -or $BootstrapLocator) {
+    if ($ZeroTouch -or $BootstrapLocator) {
         Write-Host 'ERROR: -Upgrade does not enroll or accept a Bootstrap Ticket.'
         exit 2
     }
@@ -166,14 +165,14 @@ try {
             Write-Host 'ERROR: -CaSha256 / FRP_ALLOCATOR_CA_SHA256 is required'
             exit 1
         }
-        if (-not $BootstrapTicket -and -not $BootstrapLocator) {
+        if (-not $BootstrapLocator) {
             Write-Host 'ERROR: Bootstrap locator is required'
             exit 1
         }
     }
 
     $rc = Invoke-FrpZeroTouch -AllocatorUrl $AllocatorUrl -CaSha256 $CaSha256 `
-        -BootstrapTicket $BootstrapTicket -BootstrapLocator $BootstrapLocator -Platform $Platform -ServicesJson $ServicesJson `
+        -BootstrapLocator $BootstrapLocator -Platform $Platform -ServicesJson $ServicesJson `
         -Hostname $Hostname -SkipStart:$SkipStart -SkipDownload:$SkipDownload
     exit [int]$rc
 } finally {

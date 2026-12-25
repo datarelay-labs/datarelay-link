@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_db import ensure_ai_jobs_safety_schema  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 from drlink_mcp_bridge import MCPBridge  # noqa: E402
 import ai_rule_fixtures  # noqa: E402
 import drlink_v24 as v24  # noqa: E402

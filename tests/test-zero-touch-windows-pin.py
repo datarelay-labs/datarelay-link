@@ -30,8 +30,7 @@ class WindowsPinnedCaCommandTests(unittest.TestCase):
         allocator = 'https://allocator.example.test/enroll'
         installer = 'https://downloads.example.test/dist/bootstrap-client.ps1'
         rendered = zt.render_short_url_windows_bootstrap_script(
-            allocator, 'a' * 64, 'A' * 22, installer
-        )
+            allocator, 'a' * 64, installer, entry_locator='A3xK9mP2', ca_pem='public CA')
         self.assertIn('DataRelayLinkBootstrap.EntryDownloadV1', rendered)
         self.assertIn("$null, 'https://downloads.example.test'", rendered)
         self.assertNotIn('New-Object Net.WebClient', rendered)
@@ -83,44 +82,16 @@ class WindowsPinnedCaCommandTests(unittest.TestCase):
                 'Write-Output SENTINEL_EXECUTED;'], capture_output=True, text=True)
             self.assertNotEqual(mismatched.returncode, 0)
             self.assertNotIn('SENTINEL_EXECUTED', mismatched.stdout)
-        for rendered in (zt.render_short_url_windows_bootstrap_script(origin + '/enroll', 'a'*64, 'A'*22, installer),):
+        for rendered in (zt.render_short_url_windows_bootstrap_script(origin + '/enroll', 'a'*64, installer, entry_locator='A3xK9mP2', ca_pem='public CA'),):
             self.assertLess(rendered.index('qualified Windows bootstrap provenance mismatch'), rendered.index('& powershell.exe'))
 
 
 
 
-    def test_short_stage1_pins_private_allocator_before_download(self):
-        allocator = "https://203.0.113.10:6099/enroll"
-        script = zt.render_short_url_windows_bootstrap_script(
-            allocator,
-            "ab" * 32,
-            "bt1." + ("b" * 16) + "." + ("c" * 64),
-            "https://203.0.113.10:6099/artifacts/agent/bootstrap-client.ps1",
-        )
-        self.assertIn("https://203.0.113.10:6099/ca.crt", script)
-        self.assertIn("CA fingerprint mismatch", script)
-        self.assertIn("ServerCertificateValidationCallback", script)
-        self.assertEqual(script.count("--insecure"), 1)
-        self.assertLess(
-            script.index("ServerCertificateValidationCallback"),
-            script.index("DownloadFile"),
-        )
-        self.assertIn("AllowUnknownCertificateAuthority", script)
-        self.assertIn("203.0.113.10", script)
-
-        public_script = zt.render_short_url_windows_bootstrap_script(
-            allocator,
-            "ab" * 32,
-            "bt1." + ("d" * 16) + "." + ("e" * 64),
-            "https://downloads.example.test/bootstrap-client.ps1",
-        )
-        self.assertNotIn("--insecure", public_script)
-        self.assertNotIn("ServicePointManager]::ServerCertificateValidationCallback =", public_script)
-
     @unittest.skipUnless(shutil.which('pwsh') and shutil.which('openssl'),
                          'isolated PowerShell and OpenSSL are required')
     def test_pinned_private_ca_rejects_hostname_mismatch_without_losing_ca_trust(self):
-        """Execute the actual generated TLS callback against a valid wrong-SAN leaf."""
+        """Execute the certificate check of the actual stage script against a valid wrong-SAN leaf."""
         with tempfile.TemporaryDirectory(prefix='drlink-zt-hostname-') as tmp:
             d = Path(tmp)
             def openssl(*args):
@@ -142,28 +113,25 @@ class WindowsPinnedCaCommandTests(unittest.TestCase):
                     '-CAkey','ca.key','-CAcreateserial','-out','leaf.crt',
                     '-days','1','-extfile','leaf.ext')
             script = zt.render_short_url_windows_bootstrap_script(
-                'https://127.0.0.1/enroll', 'a'*64,
-                'bt1.'+'b'*16+'.'+'c'*64,
-                'https://127.0.0.1/artifacts/agent/bootstrap-client.ps1')
-            start = script.index('  [Net.ServicePointManager]::ServerCertificateValidationCallback = {')
-            end = script.index('  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1',start)
-            callback = script[start:end]
-            test = ("$ErrorActionPreference='Stop'\n"
-                "$script:drlinkCaCert = New-Object Security.Cryptography.X509Certificates.X509Certificate2('%s')\n"
-                "$script:drlinkCaThumb = $script:drlinkCaCert.Thumbprint\n"
-                "$script:drlinkPinHost = '127.0.0.1'\n%s\n"
-                "$leaf = New-Object Security.Cryptography.X509Certificates.X509Certificate2('%s')\n"
-                "$sender = [pscustomobject]@{RequestUri=[uri]'https://127.0.0.1/artifacts/agent/bootstrap-client.ps1'}\n"
+                'https://127.0.0.1/enroll', 'a'*64, 'https://127.0.0.1/artifacts/agent/bootstrap-client.ps1',
+                entry_locator='A3xK9mP2', ca_pem='public CA')
+            start = script.index("    Add-Type -TypeDefinition @'"); end = script.index("  $wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1", start)
+            end = script.rindex("  }", start, end)
+            test = ("$ErrorActionPreference='Stop'\n%s\n"
+                "$certificate = 'Security.Cryptography.X509Certificates.X509Certificate2'\n"
+                "$ca = New-Object $certificate('%s'); $leaf = New-Object $certificate('%s')\n"
+                "$wc = New-Object DataRelayLinkBootstrap.EntryDownloadV1($ca, 'https://127.0.0.1')\n"
+                "$check = $wc.GetType().GetMethod('Validate', [Reflection.BindingFlags]'Instance,NonPublic')\n"
                 "foreach($case in @(@('name_mismatch',2,$false),@('cert_missing',1,$false),"
                 "@('name_and_chain',6,$false),@('only_private_ca_chain',4,$true))){\n"
-                " $chain=New-Object Security.Cryptography.X509Certificates.X509Chain;"
-                " $result=[bool][Net.ServicePointManager]::ServerCertificateValidationCallback.Invoke($sender,$leaf,$chain,[Net.Security.SslPolicyErrors]$case[1]);"
+                " $presented = if ($case[1] -eq 1) { $null } else { $leaf.PSObject.BaseObject }\n"
+                " $result=[bool]$check.Invoke($wc, [object[]]@($null,$presented,$null,[Net.Security.SslPolicyErrors]$case[1]));"
                 " if($result -ne $case[2]){throw ('TLS_CASE_FAIL '+$case[0]+' '+$result)};"
                 " Write-Output ('TLS_CASE_PASS '+$case[0]);"
-                "}\n") % (str(d/'ca.crt'),callback,str(d/'leaf.crt'))
+                "}\n") % (script[start:end], d/'ca.crt', d/'leaf.crt')
             (d/'test.ps1').write_text(test)
             proc = subprocess.run(['pwsh','-NoProfile','-File',str(d/'test.ps1')],
-                     capture_output=True,text=True,timeout=25)
+                     capture_output=True,text=True,timeout=30)
             self.assertEqual(proc.returncode,0,proc.stdout+proc.stderr)
             for case in ('name_mismatch','cert_missing','name_and_chain','only_private_ca_chain'):
                 self.assertIn('TLS_CASE_PASS '+case,proc.stdout)
@@ -332,7 +300,7 @@ class WindowsPinnedCaCommandTests(unittest.TestCase):
                         paths.clear()
                         stage = root/'entry.ps1'
                         stage.write_text(zt.render_short_url_windows_bootstrap_script(
-                            origin+'/enroll', digest, None, origin+'/fixture/bootstrap-client.ps1',
+                            origin+'/enroll', digest, origin+'/fixture/bootstrap-client.ps1',
                             entry_locator='A3xK9mP2', ca_pem=pem), encoding='ascii')
                         proc = subprocess.run([parent, '-NoProfile', '-NonInteractive',
                             '-ExecutionPolicy', 'Bypass', '-File', str(wrapper)],
@@ -383,7 +351,7 @@ Write-Output PATH_REFRESH_IDEMPOTENT=PASS
         command=zt.render_entry_command("remote.xdr.ooo","A3xK9mP2","windows",digest="0"*64)
         self.assertEqual(entry_command.parse(command)["platform"],"windows")
         stage=zt.render_short_url_windows_bootstrap_script(
-            "https://192.0.2.20/enroll","ab"*32,None,
+            "https://192.0.2.20/enroll","ab"*32,
             "https://192.0.2.20/artifacts/agent/bootstrap-client.ps1",
             entry_locator="A3xK9mP2",ca_pem="fixture certificate")
         self.assertLess(stage.index("CA fingerprint mismatch"),stage.index("DownloadFile"))

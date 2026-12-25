@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Finding A - Zero-Touch lost-response recovery.
 #
-# If the HTTPS response from /bootstrap/redeem or /enroll is lost, or the
+# If the HTTPS response from /bootstrap/entry/redeem or /enroll is lost, or the
 # client crashes after the allocator commits but before local state
 # (client-state.json + frpc.toml + management identity) is written, the
 # client must be able to resume from a local crash-safe pending-enrollment
@@ -181,12 +181,11 @@ run_client() {
     : >"$FRP_CLIENT_HOOK_LOG"
     if [[ -n "$ticket" ]]; then
       export FRP_BOOTSTRAP_LOCATOR="$ticket"
-      unset FRP_BOOTSTRAP_TICKET
       export FRP_ZERO_TOUCH=1
       # Enrollment recovery does not depend on a local SSH login account.
       export FRP_SSH_PORT="$SSH_PROBE_PORT"
     else
-      unset FRP_BOOTSTRAP_TICKET FRP_BOOTSTRAP_LOCATOR FRP_ZERO_TOUCH FRP_SSH_PORT 2>/dev/null || true
+      unset FRP_BOOTSTRAP_LOCATOR FRP_ZERO_TOUCH FRP_SSH_PORT 2>/dev/null || true
     fi
     for kv in "$@"; do
       export "$kv"
@@ -204,7 +203,7 @@ run_client() {
 pending_path() { printf '%s' "$1/etc/frp/enroll-pending.json"; }
 
 # ---------------------------------------------------------------------------
-# 1. "redeemed" phase resume: /bootstrap/redeem succeeds and is persisted,
+# 1. "redeemed" phase resume: /bootstrap/entry/redeem succeeds and is persisted,
 #    but the /enroll response is lost (simulated: FRP_CLIENT_HOOK_ENROLL_FAIL
 #    short-circuits before any network call reaches the allocator). Resuming
 #    with no ticket must exact-replay /enroll using the persisted secret and
@@ -270,7 +269,7 @@ pass "TICKET_SINGLE_USE_PRESERVED_AFTER_RECOVERY"
 #    reservation, but the client crashes before client-state.json is
 #    written (simulated: FRP_CLIENT_HOOK_CRASH_AFTER_ENROLL). Resuming must
 #    reuse the cached response and finish the local commit WITHOUT another
-#    /enroll (or /bootstrap/redeem) round trip.
+#    /enroll (or /bootstrap/entry/redeem) round trip.
 # ---------------------------------------------------------------------------
 issue_ticket customer-enrolled >"$WORKDIR/t2-create.out"
 T2_TICKET="$(extract_bootstrap_ticket "$WORKDIR/t2-create.out")"

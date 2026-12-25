@@ -38,7 +38,6 @@ cli = importlib.util.module_from_spec(_spec)
 sys.modules[_loader.name] = cli
 _loader.exec_module(cli)
 HOST = "remote.xdr.ooo"
-TICKET = "bt1." + ("a" * 16) + "." + ("b" * 64)
 HANDLE = "x" * 22
 HASH = "c" * 64
 
@@ -76,10 +75,9 @@ class CompactZeroTouchContract(unittest.TestCase):
                          'native shasum/awk unavailable')
     def test_macos_stage1_installer_sha256_without_gnu_sha256sum(self):
         """Stock macOS has shasum, not the GNU sha256sum command."""
-        ticket = 'bt1.' + ('a' * 16) + '.' + ('b' * 64)
         script = zt.render_short_url_bootstrap_script(
-            'https://192.0.2.20:6099/enroll', 'c' * 64, ticket,
-            'https://192.0.2.20:6099/artifacts/agent/bootstrap-client.sh',
+            'https://192.0.2.20:6099/enroll', 'c' * 64,
+            'https://192.0.2.20:6099/artifacts/agent/bootstrap-client.sh', entry_locator='A3xK9mP2', ca_pem='public CA',
         )
         self.assertIn('shasum -a 256 "$INSTALLER_FILE"', script)
         self.assertIn('if [[ "$GOT" != "$WANT" ]]; then', script)
@@ -154,12 +152,12 @@ class CompactZeroTouchContract(unittest.TestCase):
         origin = "https://192.0.2.20:6099"
         for platform in ("linux","macos","windows"):
             if platform == "windows":
-                script = zt.render_short_url_windows_bootstrap_script(origin+"/enroll", HASH, None,
+                script = zt.render_short_url_windows_bootstrap_script(origin+"/enroll", HASH,
                     origin+"/fixture/bootstrap-client.ps1", entry_locator="A3xK9mP2", ca_pem=ca)
                 self.assertLess(script.index("CA fingerprint mismatch"),script.index(".DownloadFile"))
                 self.assertLess(script.index("Get-FileHash"),script.index("-File $installer"))
             else:
-                script = zt.render_short_url_bootstrap_script(origin+"/enroll", HASH, None,
+                script = zt.render_short_url_bootstrap_script(origin+"/enroll", HASH,
                     origin+"/fixture/bootstrap-client.sh", entry_locator="A3xK9mP2", ca_pem=ca)
                 # A helper definition is not a download. Check the actual
                 # artifact retrieval and runtime preparation invocation order.

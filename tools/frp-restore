@@ -937,7 +937,7 @@ def validate_staged_control_db(db_path: Path, manifest_path: Path | None = None)
     if lib_dir not in sys.path:
         sys.path.insert(0, lib_dir)
     try:
-        from drlink_control_db import SCHEMA_VERSION, SchemaTooNewError, integrity_check
+        from drlink_control_db import SCHEMA_VERSION, SchemaTooNewError, integrity_check, unresolved_references
         from drlink_control_plane import BACKUP_FORMAT, BACKUP_REQUIRED_TABLES, ControlPlaneError
         import sqlite3
     except Exception as exc:
@@ -989,6 +989,11 @@ def validate_staged_control_db(db_path: Path, manifest_path: Path | None = None)
                 "backup schema %s is newer than this binary (supports %s)"
                 % (found_schema, SCHEMA_VERSION)
             )
+        for ref in unresolved_references(conn) if found_schema == SCHEMA_VERSION else ():
+            text = "rule or group %(rule)s has a %(part)s that no longer exists" % ref
+            if ref["widens"]:
+                raise RestoreError("backup database would let through what a BLACKLIST rule stops: " + text)
+            print("WARNING: in the backup, " + text, file=sys.stderr)
         try:
             db_revision = int(
                 conn.execute(

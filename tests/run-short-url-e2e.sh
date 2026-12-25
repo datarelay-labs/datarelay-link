@@ -118,13 +118,13 @@ import urllib.error
 import urllib.request
 
 UPSTREAM = 'https://127.0.0.1:6099'
-ALLOW = re.compile(r'^/(i/[^/?#]+|ca\.crt|healthz|bootstrap/redeem|enroll)$')
+ALLOW = re.compile(r'^/([A-Za-z0-9_-]{8}|ca\.crt|healthz|bootstrap/entry/(?:request|redeem)|enroll|artifacts/.*)$')
 CTX = ssl._create_unverified_context()
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         msg = fmt % args
-        msg = re.sub(r'(/i/)[^/?\s#]+', r'\1<redacted>', msg)
+        msg = re.sub(r' /[A-Za-z0-9_-]{8}(?=[ ?])', ' /<redacted>', msg)
         print(msg, flush=True)
 
     def _proxy(self, method):
@@ -138,7 +138,7 @@ class H(BaseHTTPRequestHandler):
         length = int(self.headers.get('Content-Length') or 0)
         body = self.rfile.read(length) if length > 0 else None
         req = urllib.request.Request(UPSTREAM + self.path, data=body, method=method)
-        for key in ('Content-Type', 'X-Enrollment-ID', 'X-Timestamp', 'X-Signature', 'X-Mgmt-Auth'):
+        for key in ('Content-Type', 'X-Enrollment-ID', 'X-Timestamp', 'X-Signature', 'X-Entry-Key-Proof', 'X-Mgmt-Auth'):
             if key in self.headers:
                 req.add_header(key, self.headers[key])
         try:
@@ -329,23 +329,11 @@ payload="$(printf '%s\\n' '1' "$CLIENT_LABEL" 'short-url-e2e' '' '1' '22' | base
 ssh_server "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
   >"$CREATE_OUT" 2>&1 || { cat "$CREATE_OUT"; fail "create enrollment"; }
 
-CMD="$(python3 - "$CREATE_OUT" <<'PY'
-import re, sys
-from pathlib import Path
-text = Path(sys.argv[1]).read_text()
-m = re.search(
-    r"^\(drlink_bootstrap=\$\(curl -fsSL https://[^ '\n]+/i/(?:bt1\.[0-9a-f]+\.[0-9a-f]+|[A-Za-z0-9_-]{22})\) && printf '[^'\n]+' \"\$drlink_bootstrap\" \| sudo bash\)$",
-    text,
-    re.M,
-)
-if not m:
-    raise SystemExit('missing short URL command in:\n' + text)
-print(m.group(0))
-PY
-)"
+CMD="$(python3 "$ROOT/tests/lib/entry_command.py" "$CREATE_OUT" --authority "$BOOTSTRAP_HOST" --platform linux --command)" \
+  || fail "missing Zero-Touch entry command"
 note "SHORT_URL_COMMAND_HOST=$BOOTSTRAP_HOST"
-# Do not log the opaque ticket. Keep only the command shape.
-note "SHORT_URL_COMMAND=curl -fsSL https://${BOOTSTRAP_HOST}/i/<redacted>|sudo bash"
+# Do not log the locator. Keep only the command shape.
+note "SHORT_URL_COMMAND=curl -fsS https://${BOOTSTRAP_HOST}/<redacted>"
 [[ "$CMD" == *"$BOOTSTRAP_HOST"* ]] || fail "command host mismatch"
 if [[ "$CMD" == *zt1.* ]]; then
   fail "short URL path unexpectedly used zt1"
@@ -432,13 +420,12 @@ pass "REBOOT_RECONNECT"
 BAD_HOST="untrusted-bootstrap.invalid"
 # Removing an explicit bootstrap host must never silently revert to the
 # historical multi-kilobyte zt1 launcher. A verified public TLS endpoint may
-# still produce a compact /i/ link; otherwise fail before ticket issuance.
+# still produce an entry command; otherwise fail before ticket issuance.
 ssh_server "sudo /usr/local/bin/drlink unset server bootstrap-hostname" >/dev/null
 DEFAULT_OUT="$OUT_DIR/default-after-unset.out"
 default_payload="$(printf '%s\n' '1' "${CLIENT_LABEL}-default" 'compact-default-check' '' '1' '22' | base64 -w0 2>/dev/null || printf '%s\n' '1' "${CLIENT_LABEL}-default" 'compact-default-check' '' '1' '22' | base64)"
 if ssh_server "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$default_payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" >"$DEFAULT_OUT" 2>&1; then
-  grep -q 'https://' "$DEFAULT_OUT" || fail "default lacks HTTPS URL"
-  grep -q '/i/' "$DEFAULT_OUT" || fail "default lacks short URL"
+  python3 "$ROOT/tests/lib/entry_command.py" "$DEFAULT_OUT" --platform linux >/dev/null || fail "default lacks an entry command"
   if grep -q 'zt1\.' "$DEFAULT_OUT"; then
     fail "default silently printed a long zt1 package"
   fi
@@ -449,7 +436,7 @@ fi
 pass "DEFAULT_NO_SILENT_LONG_AFTER_UNSET"
 
 # Demonstrate short URL to bogus host fails under stock trust (no -k).
-if curl -fsSL --proto '=https' --tlsv1.2 "https://${BAD_HOST}/i/bt1.deadbeefdeadbeef.$(printf 'a%.0s' {1..64})" 2>"$OUT_DIR/bad-cert.err"; then
+if curl -fsSL --proto '=https' --tlsv1.2 "https://${BAD_HOST}/A3xK9mP2" 2>"$OUT_DIR/bad-cert.err"; then
   fail "untrusted host unexpectedly succeeded"
 fi
 grep -qiE 'Could not resolve|SSL|certificate|not known' "$OUT_DIR/bad-cert.err" \

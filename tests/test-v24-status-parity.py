@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_plane import ControlPlane
 import drlink_control_cli as cli
 import drlink_mgmt_sync as mgmt
+import product_fixtures  # noqa: E402,F401
 import drlink_upgrade_reconcile as UR
 import drlink_v24 as v24
 import frp_mgmt_auth as MGMT
@@ -1450,6 +1451,7 @@ class StatusParityTests(unittest.TestCase):
         real_set = v24.set_remote_service_agent
         real_sync = v24.sync_agent_catalog_from_server
         real_dependency = v24._service_dependency_status
+        real_proof = v24._agent_runtime_live_verified
         # The race fixture has no real listener; model a reachable target.
         with mock.patch.dict(os.environ, {"FRP_SKIP_SYSTEMD": "1",
                                          "DRLINK_SERVER_REACHABLE": "1"}), \
@@ -1488,9 +1490,18 @@ class StatusParityTests(unittest.TestCase):
                     self.assertNotIn('name = "agent-a-%s"' % proxy,
                                      Path(self.agent_tmp, "etc/frp/frpc.toml").read_text())
 
-                    armed = False
+                    armed = proving = False
                     replay_fetches = 0
                     edits = []
+
+                    def proof(plane, *, root=None):
+                        # Asks for dependencies too, before synchronize takes its snapshot.
+                        nonlocal proving
+                        proving = True
+                        try:
+                            return real_proof(plane, root=root)
+                        finally:
+                            proving = False
 
                     def reenable():
                         with mock.patch.object(v24, "sync_agent_catalog_from_server",
@@ -1503,7 +1514,7 @@ class StatusParityTests(unittest.TestCase):
                     def dependency(plane, svc):
                         nonlocal armed
                         result = real_dependency(plane, svc)
-                        if svc == service:
+                        if svc == service and not proving:
                             armed = True  # synchronize has already snapshotted DISABLED
                             if phase == 0:
                                 reenable()
@@ -1519,6 +1530,7 @@ class StatusParityTests(unittest.TestCase):
                         return result
 
                     with mock.patch.object(v24, "_service_dependency_status", side_effect=dependency), \
+                            mock.patch.object(v24, "_agent_runtime_live_verified", side_effect=proof), \
                             mock.patch.object(v24, "sync_agent_catalog_from_server", side_effect=catalog):
                         result = v24.synchronize_agent_remote_services(self.agent, root=self.agent_tmp)
                     self.assertEqual(len(edits), 1, result)

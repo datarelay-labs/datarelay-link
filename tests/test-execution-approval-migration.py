@@ -16,6 +16,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -30,6 +31,7 @@ class ExecutionApprovalMigrationTests(unittest.TestCase):
     def setUp(self):
         from drlink_control_cli import dispatch
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         self.dispatch = dispatch
         self.temp = tempfile.TemporaryDirectory(prefix="uei-migration-")
         self.addCleanup(self.temp.cleanup)
@@ -47,7 +49,7 @@ class ExecutionApprovalMigrationTests(unittest.TestCase):
                  "host-info,process-read,file-read,file-write,file-upload,file-download,command-exec")
         for name in ("approved-id", "revoked-id", "disabled-id", "stranger-id"):
             self.plane.set_ai_principal(name, enabled=True)
-            self.cli("set", "ai-identity", name, "rotate", "--yes")
+            self.cli("set", "ai-identity", name, "rotate")
         for name in ("approved", "revoked", "disabled"):
             self.cli("set", "ai-access", name + "-rule", "source", name + "-id", "destination",
                      "server:self", "permission", "fixture-all", "paths", str(self.work) + "/**", "enabled")
@@ -57,7 +59,8 @@ class ExecutionApprovalMigrationTests(unittest.TestCase):
 
     def cli(self, *args):
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.dict(os.environ, {"DRLINK_CONFIRM": "yes"}):
             result = self.dispatch(list(args), root=str(self.root))
         self.assertEqual(result, 0, out.getvalue() + err.getvalue())
 

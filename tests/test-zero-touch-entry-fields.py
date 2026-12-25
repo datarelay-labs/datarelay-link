@@ -51,7 +51,6 @@ class EntryFields(unittest.TestCase):
 
     def test_locator_not_credential(self):
         self.assertTrue(zt.is_bootstrap_locator("A3xK9mP2"))
-        self.assertFalse(zt.accepted_bootstrap_credential("A3xK9mP2"))
         for value in ("", "abcde", "A3xK9m", "abcdefg", "abcdefghi", "ZT000000", "enroll", "ENROLL", "a/bcde",
                       "abcde?", "x" * 22, " abcde", "abcde\n"):
             with self.subTest(value=value):

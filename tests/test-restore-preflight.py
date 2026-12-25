@@ -320,6 +320,34 @@ def main() -> int:
             print("RESTORE_PREFLIGHT_BROKEN_REFERENCE=FAIL", file=sys.stderr)
             return 1
 
+        # A Remote Access rule whose source is gone: no foreign key covers it. A WHITELIST
+        # only gets narrower; a BLACKLIST would let that source through, so it is refused.
+        for mode, refused in (("whitelist", False), ("blacklist", True)):
+            dangling = staging / ("dangling-%s-payload" % mode)
+            shutil.copytree(payload, dangling)
+            now = "2026-01-01T00:00:00Z"
+            with contextlib.closing(sqlite3.connect(str(dangling / "var/lib/drlink/drlink.db"))) as conn:
+                conn.execute("INSERT OR REPLACE INTO access_policies(plane,mode,enforcement,updated_at) "
+                             "VALUES ('remote',?,'enabled',?)", (mode, now))
+                conn.execute("INSERT INTO policy_rules(id,plane,name,position,action,enabled,created_at,updated_at) "
+                             "VALUES ('r1','remote','block-office',1,'deny',1,?,?)", (now, now))
+                conn.execute("INSERT INTO rule_sources VALUES ('r1','object','gone')")
+                conn.commit()
+            stage = staging / ("dangling-%s-stage" % mode)
+            stage.mkdir()
+            notes = io.StringIO()
+            error = ""
+            try:
+                with contextlib.redirect_stderr(notes):
+                    mod.validate_to_temp(build_archive(stage, dangling))
+            except mod.RestoreError as exc:
+                error = str(exc)
+            seen = error if refused else notes.getvalue()
+            if bool(error) != refused or "block-office has a source that no longer exists" not in seen:
+                print("dangling rule source in a %s: %r %r" % (mode, error, notes.getvalue()), file=sys.stderr)
+                return 1
+        print("RESTORE_PREFLIGHT_DANGLING_RULE_SOURCE=PASS")
+
         # Contradictory legacy JSON must not fail validation (non-authoritative).
         legacy = staging / "legacy-payload"
         shutil.copytree(payload, legacy)
