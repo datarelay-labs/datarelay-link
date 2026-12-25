@@ -589,6 +589,7 @@ python3 tests/test-v24-upgrade-policy-preservation.py
 python3 tests/test-v24-whitelist-last-rule-outage-safety.py
 python3 tests/test-v24-empty-state-cli.py
 python3 tests/test-human-ux-framework-unit.py
+bash tests/run-human-ux-e2e.sh
 ./tests/test-agent-runtime-payload.sh
 # Every newly added deterministic functional regression is executed by the
 # full suite; orphan coverage must remain a hard gate, not an

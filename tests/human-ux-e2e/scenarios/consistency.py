@@ -242,9 +242,9 @@ def hux_cons_007(env: ScenarioEnv) -> None:
         expected_port=42022,
     )
     raise_if_findings(findings)
-    # Source contract for optional username
-    src = (env.repo / "lib" / "frp-client-common.sh").read_text(encoding="utf-8")
-    expect_contains(src, "or '<username>'")
+    from drlink_v24_cli import _connection_display
+
+    expect_true(_connection_display("remote.xdr.ooo", 42022, "ssh") + "\n" == sample, "the product prints another hint")
 
 
 @scenario(
