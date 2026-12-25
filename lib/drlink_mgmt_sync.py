@@ -1558,6 +1558,10 @@ def renew_uei_running_job_on_server(*, root=None, request):
     return receipt
 
 
+# A file tool returns up to 1 MiB, as Base64 in the signed completion. The frontend has the same limit.
+AI_JOB_COMPLETION_MAX_BYTES = 1536 * 1024
+
+
 def complete_ai_job_on_server(
     *,
     root: Optional[str] = None,

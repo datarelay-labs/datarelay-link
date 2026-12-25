@@ -10,6 +10,8 @@ use tokio::{
 };
 
 const MAX_FRAME: usize = 2 * 1024 * 1024;
+// A file of 1 MiB as Base64, once as structured content and once as text.
+const MAX_ANSWER_FRAME: usize = 4 * 1024 * 1024;
 pub const BUSY: &str = "control transport busy";
 const UNAVAILABLE: &str = "control plane unavailable";
 
@@ -97,10 +99,10 @@ async fn exchange(socket: PathBuf, request: Value, expected_pid: Option<u32>) ->
     // Execution time belongs to the authoritative policy/job timeout (which
     // can be long). Do not timeout/replay a potentially dispatched action.
     let mut line = Vec::new();
-    BufReader::new(stream).take((MAX_FRAME + 1) as u64)
+    BufReader::new(stream).take((MAX_ANSWER_FRAME + 1) as u64)
         .read_until(b'\n', &mut line).await
         .map_err(|_| "control plane read failed".to_string())?;
-    if line.len() > MAX_FRAME || line.last() != Some(&b'\n') {
+    if line.len() > MAX_ANSWER_FRAME || line.last() != Some(&b'\n') {
         return Err("invalid control plane response".to_string());
     }
     let reply: Value = serde_json::from_slice(&line)

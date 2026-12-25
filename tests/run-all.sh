@@ -554,6 +554,7 @@ python3 tests/test-v24-ai-job-safety.py
 python3 tests/test-mcp-job-timeout-race.py
 python3 tests/test-request-batch-isolation.py
 python3 tests/test-mcp-overload-answer.py
+python3 tests/test-file-size-limit-transport.py
 python3 tests/test-mcp-acceptance-contract.py
 python3 tests/test-mcp-startup-config.py
 python3 tests/test-v24-managed-host-liveness.py

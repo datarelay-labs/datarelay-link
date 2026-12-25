@@ -26,6 +26,8 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   the MCP server answers `busy` with a retry time instead of `control plane unavailable`. Update the Agents to get this.
 - An AI command that ran out of time is answered with `TIMEOUT` again. Earlier versions could answer
   `internal error` for every such command from a moment of overlapping requests until the MCP service was restarted.
+- AI file tools read files up to their limit of 1 MiB. Files larger than about 770 KB ended in a time-out or in
+  `control plane unavailable`.
 - Connections refused without a decision under overload are recorded, one line per port, source and
   reason every 10 seconds.
 

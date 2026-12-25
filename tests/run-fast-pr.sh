@@ -185,6 +185,7 @@ python3 tests/test-execution-exceptions.py
 python3 tests/test-restored-ai-identity-return.py
 python3 tests/test-request-batch-isolation.py
 python3 tests/test-mcp-overload-answer.py
+python3 tests/test-file-size-limit-transport.py
 python3 tests/test-mcp-acceptance-contract.py
 python3 tests/test-oauth-registration-and-token-lifecycle.py
 bash tests/test-release-signature.sh

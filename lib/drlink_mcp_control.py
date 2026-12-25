@@ -30,7 +30,8 @@ from drlink_control_plane import (  # noqa: E402
     ai_job_spool_retention_seconds,
 )
 
-MAX_FRAME = 2 * 1024 * 1024
+MAX_FRAME = 2 * 1024 * 1024  # a request
+MAX_ANSWER_FRAME = 4 * 1024 * 1024  # a file of 1 MiB as Base64, once as structured content and once as text
 #: sysexits EX_CONFIG; the systemd unit does not restart the service on it.
 EXIT_CONFIG = 78
 # Mirrors the sum of the Rust transport lane capacities. No unbounded queue.
@@ -420,7 +421,7 @@ def serve_control_socket(path: str, root: str | None = None, *,
                         with scope():
                             response = _dispatch(bridge, request)
                 encoded = json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"
-                if len(encoded) <= MAX_FRAME:
+                if len(encoded) <= MAX_ANSWER_FRAME:
                     self.request.settimeout(FRAME_TIMEOUT)
                     self.wfile.write(encoded)
             except Exception:

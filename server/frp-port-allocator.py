@@ -5710,7 +5710,7 @@ def make_handler(allocator):
                     return
                 length = self._content_length(required=True)
                 # AI job completion may carry bounded file payloads (content_b64).
-                max_len = 1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536
+                max_len = MGMT_SYNC.AI_JOB_COMPLETION_MAX_BYTES if path == '/v1/ai-jobs/complete' else 65536
                 if length is None or length <= 0 or length > max_len:
                     self._reject_request_body(
                         400, {'error': 'invalid request body length'}, length

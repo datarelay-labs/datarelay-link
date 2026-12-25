@@ -2075,7 +2075,7 @@ http {
 
 
 def _allocator_https_proxy_location(directive, allocator_listen_port, ca_cert, *,
-                                   redact_access=False, tunnel=False):
+                                   redact_access=False, tunnel=False, body=None):
     """Loopback HTTPS proxy with the same TLS and trusted-source headers.
 
     directive is a full nginx location matcher, for example
@@ -2110,7 +2110,7 @@ def _allocator_https_proxy_location(directive, allocator_listen_port, ca_cert, *
             proxy_buffering off;
             # Stream bounded management bodies; workers cannot spool into
             # the installer's root-private nginx temporary directory.
-            proxy_request_buffering off;
+            proxy_request_buffering off;%s
         }''' % (
         directive,
         'access_log off;' if redact_access else '',
@@ -2118,6 +2118,7 @@ def _allocator_https_proxy_location(directive, allocator_listen_port, ca_cert, *
         tunnel_headers,
         ca_cert,
         ALLOCATOR_BACKEND_TLS_NAME,
+        '\n            client_max_body_size %s;' % body if body else '',
     )
 
 
@@ -2127,7 +2128,7 @@ def allocator_proxy_locations(allocator_listen_port, ca_cert):
     # separately so /v1/profiles and other allocator internals do not match.
     management = (
         'location ~ ^/v1/(?:catalog|remote-services-status|remote-services|agent-lifecycle|'
-        'ai-jobs/claim|ai-jobs/complete|install-grant(?:/close)?|remote-services/[^/]+|web-publications(?:/[^/]+)?|web-connection)$'
+        'ai-jobs/claim|install-grant(?:/close)?|remote-services/[^/]+|web-publications(?:/[^/]+)?|web-connection)$'
     )
     return (
         # Stock Nginx rejects authority-form CONNECT before location routing.
@@ -2148,6 +2149,10 @@ def allocator_proxy_locations(allocator_listen_port, ca_cert):
         )
         + _allocator_https_proxy_location(
             'location = /enroll/compensate', allocator_listen_port, ca_cert,
+        )
+        + _allocator_https_proxy_location(
+            # The result of a file tool; the size is AI_JOB_COMPLETION_MAX_BYTES of the allocator.
+            'location = /v1/ai-jobs/complete', allocator_listen_port, ca_cert, body='1536k',
         )
         + _allocator_https_proxy_location(management, allocator_listen_port, ca_cert)
     )

@@ -40,7 +40,7 @@ python3 tests/run-mcp-acceptance.py --address ... --output soak.json --soak 3600
 ```
 
 Phases of a run: initial, normal, sustained (30 callers without a pause), 30 calls to one host, overload (200
-callers), recovery, one command at a time, commands that run for two seconds, files of 1 MB. The soak replaces the
+callers), recovery, one command at a time, commands that run for two seconds, files of 1 MiB. The soak replaces the
 phases by one hour of the mixed load with a wave every five seconds, and fails when a service ends, writes an internal
 error, or keeps growing in memory or descriptors.
 

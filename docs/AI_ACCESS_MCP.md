@@ -333,7 +333,8 @@ not a permission.
 | `command-exec` | `exec` for a short command; `job_start`, then `job_poll`, `job_input`, `job_stop` | `server_exec` (shell), `server_run` and `server_git` (argument list), then `server_job_poll`, `server_job_input`, `server_job_stop` |
 
 A command that outlasts the wait time of its call goes on as a job: poll it with the returned `job_id`. The tool
-descriptions give the size and time limits.
+descriptions give the size and time limits. A file tool reads or writes a file of at most 1 MiB; a larger file is refused
+with `file too large`.
 
 ## 9. Secrets
 

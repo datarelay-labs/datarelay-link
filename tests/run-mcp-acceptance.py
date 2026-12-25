@@ -47,7 +47,7 @@ CONTRACT = json.loads((ROOT / "tests/mcp-performance-acceptance.json").read_text
 PROTOCOL = "2026-07-28"
 CLIENT_TIMEOUT = 60.0
 LIGHT_BYTES = 1024
-LARGE_BYTES = 1000 * 1000
+LARGE_BYTES = 1024 * 1024  # the largest file that a tool reads
 SLOW_SECONDS = 2
 REFUSED = ("refused_busy", "refused_rate")
 SOURCE_LIMIT_PER_MINUTE = 120
@@ -198,6 +198,8 @@ class Fixture:
         return proc
 
     def _stop(self, name):
+        if name in self.report.get("processes_at_the_end", {}):
+            return  # stopped by the measurement itself; that is its end
         proc = self.processes[name]
         alive = proc.poll() is None
         if alive:
