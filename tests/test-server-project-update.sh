@@ -801,7 +801,6 @@ run_verified() {
   shift
   # Working-tree source is channel=dev; explicit expected channel must match.
   env FRP_SERVER_TEST_ROOT="$tree" FRP_BUNDLE_SHA256="$OCI_CANDIDATE_SHA" \
-    FRP_AUDIT_LOG="$tree/var/log/drlink/audit.jsonl" \
     FRP_RELEASE_CHANNEL="$TREE_CHANNEL" \
     "$UPDATE" --source "$ROOT" "$@"
 }

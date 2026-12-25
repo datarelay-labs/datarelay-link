@@ -777,6 +777,9 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             # framing never reaches authorization.
             log_path=self.plugin.ACL.conn_log_path(self.cache.cfg)
             self.assertTrue(log_path.is_relative_to(self.root))
+            deadline=time.monotonic()+5  # the answer goes out before its record is written
+            while len(log_path.read_text().splitlines())<3 and time.monotonic()<deadline:
+                time.sleep(0.02)
             events=[json.loads(line) for line in log_path.read_text().splitlines()]
             self.assertEqual([e["decision"] for e in events],
                 [self.RP.DECISION_ALLOW,self.RP.DECISION_DENY,self.RP.DECISION_DENY])
