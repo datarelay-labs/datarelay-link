@@ -69,7 +69,7 @@ try {
         } finally { [Console]::InputEncoding=$savedEncoding }
         $expired=Job 'write_file' @{path=$path;content='late'}
         $expired.deadline_at=[DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o')
-        Assert-FrpEqual 'DENY' (Invoke-FrpNativeAiJob $expired $profile).result 'expired job rejected'
+        Assert-FrpTrue ((Invoke-FrpNativeAiJob $expired $profile).error -like 'EXPIRED:*') 'expired job rejected'
         Assert-FrpTrue (-not (Test-Path -LiteralPath (Join-Path $dir 'sample.txt'))) 'expired job has no effect'
         Write-FrpTestPass 'native AI Windows filesystem and execution'
     } else { Write-Host 'NATIVE_OS_TESTS=NOT_RUN (non-Windows compile/path checks only)' }

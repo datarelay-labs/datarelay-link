@@ -28,6 +28,68 @@ frp_client_source_lib() {
 
 frp_client_source_lib
 
+frp_state_add_payload() {
+  python3 - "$CANDIDATE_FILE" "$1" "$(frp_health_check_py)" <<'PY'
+import importlib.util, json, re, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+raw = json.loads(sys.argv[2])
+spec = importlib.util.spec_from_file_location('frp_health_check', sys.argv[3])
+HC = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(HC)
+state = json.loads(path.read_text(encoding='utf-8'))
+services = state.setdefault('services', {})
+sid = str(raw.get('id', '')).strip().lower()
+if not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,31}', sid or ''):
+    raise SystemExit('ERROR: invalid service id; use [a-z0-9][a-z0-9._-]{0,31}')
+if sid in services:
+    raise SystemExit(
+        f'ERROR: duplicate service id: {sid}\n\n'
+        'A service with this ID already exists.\n'
+        'Service IDs are lowercase and case-insensitive.'
+    )
+protocol = str(raw.get('protocol', 'tcp') or 'tcp').strip().lower()
+if protocol != 'tcp':
+    raise SystemExit('ERROR: only tcp services are supported')
+preset = str(raw.get('preset', 'custom') or 'custom').strip().lower()
+if preset not in ('ssh', 'http', 'https', 'custom'):
+    raise SystemExit('ERROR: invalid service preset')
+name = str(raw.get('name', '') or sid).strip() or sid
+if len(name) > 64 or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in name):
+    raise SystemExit('ERROR: invalid service display name')
+local_ip = str(raw.get('local_ip', '')).strip()
+if (not local_ip or len(local_ip) > 253
+        or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in local_ip)
+        or any(c in local_ip for c in ' /\\;|&$`\'"<>')):
+    raise SystemExit('ERROR: invalid target host')
+try:
+    local_port = int(str(raw.get('local_port', '')).strip())
+except Exception:
+    raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
+if local_port < 1 or local_port > 65535:
+    raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
+if len(services) >= 32:
+    raise SystemExit('ERROR: too many services')
+item = {
+    'id': sid,
+    'name': name,
+    'protocol': 'tcp',
+    'local_ip': local_ip,
+    'local_port': local_port,
+    'preset': preset,
+    'enabled': True,
+}
+if 'ssh_user' in raw:
+    raise SystemExit('ERROR: ssh_user is no longer supported')
+try:
+    HC.copy_health_check(raw, item)
+except HC.HealthCheckError as exc:
+    raise SystemExit('ERROR: %s' % exc)
+services[sid] = item
+path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+PY
+}
+
 frp_require_root() {
   if [[ ${EUID} -ne 0 && -z "${FRP_CLIENT_TEST_ROOT:-}" ]]; then
     echo "ERROR: run as root, e.g. sudo drlink" >&2
@@ -206,6 +268,21 @@ PY
   fi
 }
 
+frp_client_list() {
+  local path
+  path="$(frp_client_state_path)"
+  # list is read-only: do not contact the allocator or mutate local state.
+  # Use `frp-client sync` (or apply) to reconcile released services.
+  frp_load_client_state "$path"
+  if [[ -f "$(frp_client_draft_path)" ]] \
+    && ! frp_state_has_no_diff "$path" "$(frp_client_draft_path)"; then
+    echo "Legacy local service draft : PRESENT"
+    echo "Current Remote Service inventory follows. Reconcile with: system synchronize"
+    echo
+  fi
+  frp_print_state_services "$path"
+}
+
 frp_client_info() {
   local path tmp server
   path="$(frp_client_state_path)"
@@ -223,6 +300,170 @@ frp_client_info() {
   fi
   cat "$tmp"
   rm -f "$tmp"
+}
+
+frp_client_sync() {
+  # Explicit mutation: reconcile local services and management metadata.
+  frp_load_client_state "$(frp_client_state_path)"
+  frp_acquire_client_lock || return 1
+  trap 'frp_release_client_lock' EXIT
+  frp_pending_validate || return 1
+  if [[ -f "$(frp_client_pending_path)" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: retry the original pending Apply before synchronization." >&2
+    return 1
+  fi
+  if ! frp_client_reconcile_released_services 1; then
+    return 1
+  fi
+  echo "Agent synchronization complete."
+}
+
+frp_select_service_id() {
+  python3 - "$CANDIDATE_FILE" "$1" <<'PY'
+import json, sys
+from pathlib import Path
+state = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+services = list((state.get('services') or {}).items())
+try:
+    idx = int(sys.argv[2])
+except Exception:
+    raise SystemExit('ERROR: invalid service number')
+if idx < 1 or idx > len(services):
+    raise SystemExit('ERROR: service number out of range')
+print(services[idx-1][0])
+PY
+}
+
+menu_add_service() {
+  local payload=""
+  frp_ux_prompt_new_service payload
+  if [[ -z "$payload" ]]; then
+    return 0
+  fi
+  if [[ "$payload" == "__FRP_USE_SERVICE_PROFILE__" ]]; then
+    local selector sid name
+    echo
+    echo "Use a Service Profile"
+    echo "====================="
+    echo
+    echo "Enter the Service Profile name or PROFILE ID from the server."
+    echo "Example: e2e240-closure-http"
+    echo
+    selector="$(read_tty "Service Profile: " "")"
+    [[ -n "$selector" ]] || {
+      echo "ERROR: Service Profile is required" >&2
+      return 0
+    }
+    sid="$(read_tty "Service ID (blank = profile default): " "")"
+    name="$(read_tty "Display name (blank = profile default): " "")"
+    frp_client_add_service_from_profile "$selector" "$sid" "$name" || return 0
+    return 0
+  fi
+  if ! frp_state_add_payload "$payload"; then
+    return 0
+  fi
+}
+
+menu_edit_service() {
+  local choice sid name host port
+  echo
+  echo "Current Remote Services:"
+  echo
+  frp_print_state_services "$CANDIDATE_FILE"
+  frp_read_step choice "Edit service number: " "" frp_ux_service_number_help || return 0
+  if ! sid="$(frp_select_service_id "$choice")"; then
+    return 0
+  fi
+  echo "Service ID ${sid} cannot be changed."
+  echo "The Service ID plus this machine's identity keeps the public port stable."
+  echo "To use a different ID, add a new service and disable this one."
+  echo
+  local meta old_name old_host old_port preset
+  meta="$(python3 - "$CANDIDATE_FILE" "$sid" <<'PY'
+import json,sys
+from pathlib import Path
+item=json.loads(Path(sys.argv[1]).read_text())['services'][sys.argv[2]]
+print(item.get('name',''))
+print(item.get('local_ip',''))
+print(item.get('local_port',''))
+print(item.get('preset','custom'))
+PY
+)"
+  old_name="$(printf '%s\n' "$meta" | sed -n '1p')"
+  old_host="$(printf '%s\n' "$meta" | sed -n '2p')"
+  old_port="$(printf '%s\n' "$meta" | sed -n '3p')"
+  preset="$(printf '%s\n' "$meta" | sed -n '4p')"
+  echo "Display name"
+  echo "  Label shown in status and connection information."
+  echo
+  frp_read_step name "Display name [${old_name}]: " "$old_name" frp_ux_display_name_help || return 0
+  frp_ux_target_host_help
+  frp_read_step host "Target host [${old_host}]: " "$old_host" frp_ux_target_host_help || return 0
+  frp_ux_target_port_help "$preset"
+  port="$(read_tty "Target port [${old_port}]: " "$old_port")"
+  maybe_warn_connectivity "$host" "$port" "TCP"
+  if ! python3 - "$CANDIDATE_FILE" "$sid" "$name" "$host" "$port" <<'PY'
+import json, re, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+sid, name, host, port = sys.argv[2:6]
+state = json.loads(path.read_text(encoding='utf-8'))
+item = state['services'][sid]
+if len(name) > 64 or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in name):
+    raise SystemExit('ERROR: invalid service display name')
+if (not host or len(host) > 253
+        or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in host)
+        or any(c in host for c in ' /\\;|&$`\'"<>')):
+    raise SystemExit('ERROR: invalid target host')
+try:
+    local_port = int(port)
+except Exception:
+    raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
+if local_port < 1 or local_port > 65535:
+    raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
+item['name'] = name.strip() or sid
+item['local_ip'] = host
+item['local_port'] = local_port
+path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+PY
+  then
+    return 0
+  fi
+}
+
+menu_enable_disable() {
+  local choice sid
+  echo
+  echo "Current Remote Services:"
+  echo
+  frp_print_state_services "$CANDIDATE_FILE"
+  frp_read_step choice "Service number: " "" frp_ux_service_number_help || return 0
+  if ! sid="$(frp_select_service_id "$choice")"; then
+    return 0
+  fi
+  if ! python3 - "$CANDIDATE_FILE" "$sid" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+sid = sys.argv[2]
+state = json.loads(path.read_text(encoding='utf-8'))
+item = state['services'][sid]
+currently = item.get('enabled', True) is not False
+if currently:
+    item['enabled'] = False
+    print(f"Service {sid} will be disabled.")
+    print('The server-side public port reservation will remain.')
+    remaining = sum(1 for rec in state['services'].values() if rec.get('enabled', True) is not False)
+    if remaining == 0:
+        print('Management-only mode: no enabled services remain after apply.')
+else:
+    item['enabled'] = True
+    print(f"Service {sid} will be re-enabled.")
+path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+PY
+  then
+    return 0
+  fi
 }
 
 frp_apply_candidate() (
@@ -519,7 +760,6 @@ PY
       unset FRP_ENROLLMENT_CODE
       rm -rf "$work"
       unset enroll_secret FRP_CLIENT_OPERATION_ID || true
-      frp_pending_clear || return 1
       frp_emit_failure_class MANAGEMENT_IDENTITY
       return 1
     fi
@@ -932,8 +1172,448 @@ PYCOMP
   return 1
 }
 
+frp_client_interactive() {
+  local current
+  current="$(frp_client_state_path)"
+  frp_load_client_state "$current"
+  frp_acquire_client_lock || exit 1
+  CANDIDATE_FILE="$(mktemp)"
+  trap 'rm -f "$CANDIDATE_FILE"; unset FRP_ENROLLMENT_CODE FRP_CLIENT_OPERATION_ID; frp_release_client_lock' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  frp_pending_validate || return 1
+  if [[ -f "$(frp_client_pending_path)" ]]; then
+    frp_pending_extract_candidate "$CANDIDATE_FILE" || return 1
+  else
+    frp_copy_state "$current" "$CANDIDATE_FILE"
+  fi
+
+  local choice
+  while true; do
+    python3 - "$CANDIDATE_FILE" <<'PY'
+import json,sys
+from pathlib import Path
+data=json.loads(Path(sys.argv[1]).read_text())
+print()
+print('Data Relay Link Agent Management')
+print('=====================')
+print()
+print(f"Agent Host: {data.get('hostname','')}")
+print(f"Server: {data.get('frp_server','')}")
+print()
+print('Values in [brackets] are defaults. Press Enter to accept.')
+print('After enrollment, ordinary changes use this Agent identity.')
+print('An Enrollment Code is only needed to establish or recover that identity.')
+print()
+print('Current Remote Services:')
+print()
+PY
+    frp_print_state_services "$CANDIDATE_FILE"
+    if ! frp_state_has_no_diff "$(frp_client_state_path)" "$CANDIDATE_FILE"; then
+      echo
+      frp_state_diff "$(frp_client_state_path)" "$CANDIDATE_FILE" || true
+      echo
+    fi
+    echo "Actions:"
+    echo
+    echo "1) Add service"
+    echo "2) Edit service"
+    echo "3) Enable / disable service"
+    echo "4) Show connection info"
+    echo "5) Status"
+    echo "6) Apply pending changes"
+    echo "7) Discard pending changes"
+    echo "8) Exit"
+    echo
+    echo "? Help"
+    echo
+    if [[ "${FRP_CLIENT_TEST_MENU:-}" == "1" ]]; then
+      return 0
+    fi
+    frp_read_menu_choice choice "Select: " || return 0
+    local _frp_nav_rc=0
+    frp_menu_nav top "Agent menu" 8 "$choice" || _frp_nav_rc=$?
+    case "$_frp_nav_rc" in
+      10|11) continue ;;
+    esac
+    if [[ -e "$(frp_client_pending_path)" || -L "$(frp_client_pending_path)" ]]; then
+      case "$choice" in
+        1|2|3|7)
+          echo "ERROR: RECOVERY_REQUIRED: retry the original pending Apply before editing or discarding." >&2
+          continue ;;
+      esac
+    fi
+    case "$choice" in
+      1) menu_add_service ;;
+      2) menu_edit_service ;;
+      3) menu_enable_disable ;;
+      4) echo; frp_client_info ;;
+      5) echo; frp_client_status ;;
+      6)
+        if [[ -f "$(frp_client_pending_path)" ]]; then
+          frp_pending_extract_candidate "$CANDIDATE_FILE" || continue
+        fi
+        frp_apply_candidate || true
+        ;;
+      7)
+        frp_copy_state "$(frp_client_state_path)" "$CANDIDATE_FILE"
+        echo "Pending changes discarded."
+        ;;
+      8)
+        echo "Exit."
+        return 0
+        ;;
+      *) frp_menu_invalid top 8 8 ;;
+    esac
+  done
+}
+
 frp_client_draft_path() {
   printf '%s' "$(frp_client_path /var/lib/drlink/client-draft.json)"
+}
+
+frp_client_ensure_pending() {
+  frp_pending_validate || return 1
+  if [[ -f "$(frp_client_pending_path)" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: retry the original pending Apply before editing the draft." >&2
+    return 1
+  fi
+  local pending current
+  pending="$(frp_client_draft_path)"
+  current="$(frp_client_state_path)"
+  mkdir -p "$(dirname "$pending")"
+  if [[ ! -f "$pending" ]]; then
+    frp_copy_state "$current" "$pending"
+  fi
+  CANDIDATE_FILE="$pending"
+}
+
+frp_client_set_service_field() {
+  local sid="$1" prop="$2" value="$3"
+  frp_client_ensure_pending || return 1
+  python3 - "$CANDIDATE_FILE" "$sid" "$prop" "$value" "$(frp_health_check_py)" <<'PY'
+import importlib.util, json, re, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+sid, prop, value = sys.argv[2:5]
+spec = importlib.util.spec_from_file_location('frp_health_check', sys.argv[5])
+HC = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(HC)
+state = json.loads(path.read_text(encoding='utf-8'))
+item = (state.get('services') or {}).get(sid)
+if not isinstance(item, dict):
+    raise SystemExit('ERROR: unknown service: %s' % sid)
+if prop == 'name':
+    if len(value) > 64 or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value):
+        raise SystemExit('ERROR: invalid service display name')
+    item['name'] = value.strip() or sid
+elif prop == 'target-host':
+    if (not value or len(value) > 253
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)
+            or any(c in value for c in ' /\\;|&$`\'"<>')):
+        raise SystemExit('ERROR: invalid target host')
+    item['local_ip'] = value
+elif prop == 'target-port':
+    try:
+        port = int(value)
+    except Exception:
+        raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
+    if port < 1 or port > 65535:
+        raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
+    item['local_port'] = port
+elif prop in HC.SERVICE_HEALTH_PROPS:
+    try:
+        HC.apply_health_property(item, prop, value)
+    except HC.HealthCheckError as exc:
+        raise SystemExit('ERROR: %s' % exc)
+else:
+    raise SystemExit('ERROR: unknown service property')
+path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+print('Pending service %s %s updated. Run apply to make it live.' % (sid, prop))
+PY
+}
+
+frp_client_set_service_enabled() {
+  local sid="$1" enable="$2"
+  frp_client_ensure_pending || return 1
+  python3 - "$CANDIDATE_FILE" "$sid" "$enable" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+sid, enable = sys.argv[2], sys.argv[3] == '1'
+state = json.loads(path.read_text(encoding='utf-8'))
+item = (state.get('services') or {}).get(sid)
+if not isinstance(item, dict):
+    raise SystemExit('ERROR: unknown service: %s' % sid)
+currently = item.get('enabled', True) is not False
+if enable:
+    item['enabled'] = True
+    print('Service %s will be enabled. Run apply to make it live.' % sid)
+elif currently:
+    item['enabled'] = False
+    print('Service %s will be disabled. The public reservation remains until release service.' % sid)
+    remaining = sum(1 for rec in state['services'].values() if rec.get('enabled', True) is not False)
+    if remaining == 0:
+        print('Management-only mode: no enabled services remain after apply.')
+else:
+    print('Service %s is already disabled in the pending state.' % sid)
+path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+PY
+}
+
+frp_client_resolve_profile_json() {
+  local selector="$1"
+  python3 - "$selector" <<'PY'
+import importlib.util
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import quote, urlparse
+
+selector = sys.argv[1].strip()
+root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "") or os.environ.get("FRP_CLIENT_TEST_ROOT", "")
+
+
+def load_module(name, filename):
+    candidates = []
+    lib = os.environ.get("FRP_CLIENT_LIB", "")
+    if lib:
+        base = Path(lib).resolve().parent
+        candidates.append(base / filename)
+        candidates.append(base.parent / "lib" / filename)
+    if root:
+        candidates.append(Path(root) / "usr/local/lib/drlink" / filename)
+    candidates.append(Path("/usr/local/lib/drlink") / filename)
+    # Source checkout when tools/frp-client is used directly.
+    candidates.append(Path(__file__).resolve().parent.parent / "lib" / filename if False else Path("."))
+    here = Path(sys.argv[0]).resolve() if sys.argv[0] else Path.cwd()
+    # When invoked as `python3 -`, argv0 is '-'; fall back to CWD heuristics via env.
+    src = os.environ.get("FRP_SOURCE_ROOT", "")
+    if src:
+        candidates.insert(0, Path(src) / "lib" / filename)
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location(name, str(path))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise SystemExit("ERROR: missing %s" % filename)
+
+
+PROF = load_module("frp_service_profiles", "frp_service_profiles.py")
+
+
+def rooted(path):
+    path = Path(path)
+    if root and str(path).startswith("/"):
+        return Path(root + str(path))
+    return path
+
+
+cfg_path = rooted("/etc/drlink/config.json")
+cfg = None
+if cfg_path.is_file():
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+profiles_path = PROF.service_profiles_path(cfg)
+if profiles_path.is_file():
+    state = PROF.load_profiles_state(path=profiles_path, cfg=cfg)
+    _pid, profile = PROF.resolve_profile(state, selector)
+    print(json.dumps(PROF.public_profile_view(profile)))
+    raise SystemExit(0)
+
+state_path = rooted("/etc/frp/client-state.json")
+if not state_path.is_file():
+    raise SystemExit("ERROR: profile store not found locally and client-state.json is missing")
+client_state = json.loads(state_path.read_text(encoding="utf-8"))
+allocator_url = str(client_state.get("allocator_url") or "").strip()
+machine_id = str(client_state.get("machine_id") or "").strip()
+if not allocator_url or not machine_id:
+    raise SystemExit("ERROR: client-state is missing allocator_url or machine_id")
+
+MGMT = load_module("frp_mgmt_auth", "frp_mgmt_auth.py")
+key_path = rooted("/etc/frp/client-identity.key")
+if not key_path.is_file():
+    raise SystemExit("ERROR: management identity is missing; re-enroll this client")
+
+body = b""
+ts = int(time.time())
+nonce = MGMT.new_nonce()
+message = MGMT.signed_message(machine_id, body, ts, nonce)
+signature = MGMT.sign_message(str(key_path), message)
+parsed = urlparse(allocator_url)
+if parsed.scheme != "https" or not parsed.netloc:
+    raise SystemExit("ERROR: invalid allocator_url")
+fetch_url = "%s://%s/v1/profiles/%s" % (parsed.scheme, parsed.netloc, quote(selector, safe=""))
+
+req = urllib.request.Request(fetch_url, method="GET")
+req.add_header("X-Mgmt-Auth", "1")
+req.add_header("X-Timestamp", str(ts))
+req.add_header("X-Mgmt-Nonce", nonce)
+req.add_header("X-Mgmt-Signature", signature)
+req.add_header("X-Machine-Id", machine_id)
+
+ctx = ssl.create_default_context()
+ca = os.environ.get("FRP_ALLOCATOR_CA", "")
+ca_path = Path(ca) if ca else rooted("/etc/drlink/allocator-ca.crt")
+if ca_path.is_file():
+    ctx.load_verify_locations(cafile=str(ca_path))
+try:
+    with urllib.request.urlopen(req, context=ctx, timeout=20) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+except urllib.error.HTTPError as exc:
+    detail = exc.read().decode("utf-8", errors="replace")
+    raise SystemExit("ERROR: profile fetch failed: HTTP %s %s" % (exc.code, detail)) from exc
+except Exception as exc:
+    raise SystemExit("ERROR: profile fetch failed: %s" % exc) from exc
+if not isinstance(payload, dict) or not payload.get("id"):
+    raise SystemExit("ERROR: allocator returned an invalid profile")
+print(json.dumps(payload))
+PY
+}
+
+frp_client_add_service_from_profile() {
+  local selector="$1" sid="$2" name="$3"
+  local profile_json payload
+  export FRP_SOURCE_ROOT="${FRP_SOURCE_ROOT:-}"
+  if [[ -z "${FRP_SOURCE_ROOT}" ]]; then
+    local here
+    here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -f "$here/../lib/frp_service_profiles.py" ]]; then
+      export FRP_SOURCE_ROOT="$(cd "$here/.." && pwd)"
+    fi
+  fi
+  profile_json="$(frp_client_resolve_profile_json "$selector")" || return $?
+  frp_client_ensure_pending || return 1
+  payload="$(PROFILE_JSON="$profile_json" FRP_SOURCE_ROOT="${FRP_SOURCE_ROOT:-}" python3 - "$sid" "$name" <<'PY'
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+
+def load_prof():
+    candidates = []
+    src = os.environ.get("FRP_SOURCE_ROOT", "")
+    if src:
+        candidates.append(Path(src) / "lib" / "frp_service_profiles.py")
+    lib = os.environ.get("FRP_CLIENT_LIB", "")
+    if lib:
+        base = Path(lib).resolve().parent
+        candidates.append(base / "frp_service_profiles.py")
+        candidates.append(base.parent / "lib" / "frp_service_profiles.py")
+    root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "") or os.environ.get("FRP_CLIENT_TEST_ROOT", "")
+    if root:
+        candidates.append(Path(root) / "usr/local/lib/drlink/frp_service_profiles.py")
+    candidates.append(Path("/usr/local/lib/drlink/frp_service_profiles.py"))
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("frp_service_profiles", str(path))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise SystemExit("ERROR: missing frp_service_profiles.py")
+
+PROF = load_prof()
+profile = json.loads(os.environ["PROFILE_JSON"])
+payload = PROF.profile_to_service_payload(profile, service_id=sys.argv[1], name=sys.argv[2])
+print(json.dumps(payload))
+PY
+)" || return $?
+  frp_state_add_payload "$payload"
+  sid="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$payload")"
+  python3 - "$payload" "$selector" <<'PY' 2>/dev/null || true
+import importlib.util, json, os, sys
+from pathlib import Path
+payload = json.loads(sys.argv[1])
+selector = sys.argv[2]
+candidates = []
+src = os.environ.get("FRP_SOURCE_ROOT", "")
+if src:
+    candidates.append(Path(src) / "lib" / "frp_audit.py")
+root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
+if root:
+    candidates.append(Path(root) / "usr/local/lib/drlink/frp_audit.py")
+candidates.append(Path("/usr/local/lib/drlink/frp_audit.py"))
+for path in candidates:
+    if path.is_file():
+        spec = importlib.util.spec_from_file_location("frp_audit", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.try_emit(
+            "profile.applied_to_draft",
+            profile_id=selector,
+            details={"service_id": payload.get("id"), "preset": payload.get("preset")},
+        )
+        break
+PY
+  echo "Pending service ${sid} added from profile ${selector}. Run apply to make it live."
+}
+
+frp_client_add_service_cli() {
+  local preset="custom" sid="" name="" host="127.0.0.1" port="" profile=""
+  if [[ $# -eq 0 ]]; then
+    if [[ -n "${FRP_CTL_TEST_INPUT:-}" || -n "${FRP_CLIENT_TEST_INPUT+x}" || -t 0 ]]; then
+      # Allow drlink FRP_CTL_TEST_INPUT to drive client prompts.
+      if [[ -n "${FRP_CTL_TEST_INPUT:-}" && -z "${FRP_CLIENT_TEST_INPUT+x}" ]]; then
+        export FRP_CLIENT_TEST_INPUT="${FRP_CTL_TEST_INPUT}"
+      fi
+      frp_client_ensure_pending || return 1
+      menu_add_service
+      return $?
+    fi
+    echo "ERROR: set service requires an interactive session." >&2
+    echo "Run: sudo drlink" >&2
+    echo "Then: set service" >&2
+    echo "Use the current Remote Service workflow through sudo drlink." >&2
+    return 2
+  fi
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --profile) profile="$2"; shift 2 ;;
+      --preset) preset="$2"; shift 2 ;;
+      --id) sid="$2"; shift 2 ;;
+      --name) name="$2"; shift 2 ;;
+      --target-host) host="$2"; shift 2 ;;
+      --target-port) port="$2"; shift 2 ;;
+      *)
+        echo "ERROR: unknown add service option: $1" >&2
+        return 2
+        ;;
+    esac
+  done
+  if [[ -n "$profile" ]]; then
+    if [[ "$preset" != "custom" || -n "$port" ]]; then
+      echo "ERROR: when using --profile, do not also set --preset/--target-port" >&2
+      return 2
+    fi
+    # host default is 127.0.0.1; allow it without treating as conflict unless explicitly needed
+    frp_client_add_service_from_profile "$profile" "$sid" "$name"
+    return $?
+  fi
+  case "$preset" in
+    ssh) sid="${sid:-ssh}"; name="${name:-SSH}"; port="${port:-22}" ;;
+    http) sid="${sid:-http}"; name="${name:-HTTP}"; port="${port:-80}" ;;
+    https) sid="${sid:-https}"; name="${name:-HTTPS}"; port="${port:-443}" ;;
+    custom)
+      [[ -n "$sid" ]] || { echo "ERROR: --id is required for custom services" >&2; return 2; }
+      name="${name:-$sid}"
+      [[ -n "$port" ]] || { echo "ERROR: --target-port is required" >&2; return 2; }
+      ;;
+    *) echo "ERROR: preset must be ssh, http, https, or custom" >&2; return 2 ;;
+  esac
+  frp_client_ensure_pending || return 1
+  local payload
+  payload="$(python3 -c 'import json,sys; print(json.dumps({
+    "id": sys.argv[1], "name": sys.argv[2], "preset": sys.argv[3],
+    "protocol": "tcp", "local_ip": sys.argv[4], "local_port": int(sys.argv[5]),
+  }))' "$sid" "$name" "$preset" "$host" "$port")"
+  frp_state_add_payload "$payload"
+  echo "Pending service ${sid} added. Run apply to make it live."
 }
 
 frp_client_apply_pending() {
@@ -971,12 +1651,26 @@ frp_client_apply_pending() {
   rm -f "$pending"
 }
 
+frp_client_discard_pending() {
+  local pending
+  pending="$(frp_client_draft_path)"
+  frp_acquire_client_lock || return 1
+  trap 'frp_release_client_lock' EXIT
+  frp_pending_validate || return 1
+  if [[ -f "$(frp_client_pending_path)" ]]; then
+    echo "ERROR: RECOVERY_REQUIRED: preserve the original pending Apply; discard is unsafe." >&2
+    return 1
+  fi
+  rm -f "$pending"
+  echo "Pending service changes discarded."
+}
+
 frp_client_cmd_main() {
   local cmd="${1:-}"
   case "$cmd" in
-    '')
-      echo "This is an internal program of the Agent. Run: sudo drlink" >&2
-      exit 2
+    '' )
+      frp_require_root
+      frp_client_interactive
       ;;
     status)
       frp_require_root
@@ -985,6 +1679,14 @@ frp_client_cmd_main() {
     info)
       frp_require_root
       frp_client_info
+      ;;
+    list)
+      frp_require_root
+      frp_client_list
+      ;;
+    sync|reconcile)
+      frp_require_root
+      frp_client_sync
       ;;
     apply)
       frp_require_root
@@ -1006,9 +1708,48 @@ frp_client_cmd_main() {
       shift
       frp_client_update_cmd "$@"
       ;;
+    add-service)
+      frp_require_root
+      shift
+      frp_acquire_client_lock || exit 1
+      trap 'frp_release_client_lock' EXIT
+      frp_load_client_state "$(frp_client_state_path)"
+      frp_client_add_service_cli "$@"
+      ;;
+    set-service)
+      frp_require_root
+      shift
+      [[ $# -ge 3 ]] || { echo "ERROR: usage: frp-client set-service <id> <property> <value>" >&2; exit 2; }
+      frp_acquire_client_lock || exit 1
+      trap 'frp_release_client_lock' EXIT
+      frp_load_client_state "$(frp_client_state_path)"
+      frp_client_set_service_field "$1" "$2" "$3"
+      ;;
+    enable-service)
+      frp_require_root
+      shift
+      [[ $# -ge 1 ]] || { echo "ERROR: usage: frp-client enable-service <id>" >&2; exit 2; }
+      frp_acquire_client_lock || exit 1
+      trap 'frp_release_client_lock' EXIT
+      frp_load_client_state "$(frp_client_state_path)"
+      frp_client_set_service_enabled "$1" 1
+      ;;
+    disable-service)
+      frp_require_root
+      shift
+      [[ $# -ge 1 ]] || { echo "ERROR: usage: frp-client disable-service <id>" >&2; exit 2; }
+      frp_acquire_client_lock || exit 1
+      trap 'frp_release_client_lock' EXIT
+      frp_load_client_state "$(frp_client_state_path)"
+      frp_client_set_service_enabled "$1" 0
+      ;;
     apply-pending)
       frp_require_root
       frp_client_apply_pending
+      ;;
+    discard-pending)
+      frp_require_root
+      frp_client_discard_pending
       ;;
     pause)
       frp_require_root
@@ -1036,17 +1777,28 @@ frp_client_cmd_main() {
       ;;
     -h|--help|help)
       cat <<'EOF'
-This is an internal program of the Agent: status, info, update, pause, resume, restart, autostart, proxy.
+Usage: frp-client [status|info|list|sync|update]
 
-`apply-pending` finishes a change that an older release had started and could not finish. It needs an
-Enrollment Code only when the Server has withdrawn the identity of this Agent.
+  (no args)   Interactive service management menu
+  status      Show local client and service status (read-only)
+  info        Show connection information (read-only)
+  list        List configured services (read-only)
+  sync        Reconcile local services against server releases
+  update      Upgrade Data Relay Link management tools without re-enrolling
 
-Run: sudo drlink
+An Enrollment Code is required only to enroll this client or to
+recover its management identity. Ordinary later changes are
+authorized by the local client identity and do not require a
+new Enrollment Code. A software update does not require an
+Enrollment Code. Read-only commands (status/info/list) do not
+contact the allocator. Use sync (or apply) to reconcile releases.
+
+For everyday use, prefer: sudo drlink
 EOF
       ;;
     *)
       echo "ERROR: unknown command: $cmd" >&2
-      echo "Run: sudo drlink" >&2
+      echo "Usage: frp-client [status|info|list|sync|update]" >&2
       exit 2
       ;;
   esac

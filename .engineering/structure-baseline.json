@@ -159,7 +159,7 @@
   "S6:lib/drlink_mcp_bridge.py:MCPBridge._await_job_result:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 2252,
+   "line": 2256,
    "rule": "S6",
    "step": "3"
   },
@@ -327,7 +327,7 @@
   "S6:lib/drlink_mcp_tls.py:import_user_certificate:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 3820,
+   "line": 3822,
    "rule": "S6",
    "step": "3"
   },
@@ -656,7 +656,7 @@
   "S6:lib/drlink_v24_wizard.py:run_ai_access_wizard:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 1550,
+   "line": 1551,
    "rule": "S6",
    "step": "3"
   },
@@ -719,14 +719,14 @@
   "S6:lib/frp_client_registry.py:atomic_write_json:0": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 866,
+   "line": 842,
    "rule": "S6",
    "step": "3"
   },
   "S6:lib/frp_client_registry.py:atomic_write_json:1": {
    "cause": "failure swallowed; caller cannot tell success from failure",
    "detail": "exception swallowed or reports success",
-   "line": 870,
+   "line": 846,
    "rule": "S6",
    "step": "3"
   },

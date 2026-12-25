@@ -12,6 +12,8 @@ mkdir -p "$TREE/etc/frp" "$TREE/etc/drlink" "$TREE/usr/local/lib/drlink"
 cp "$ROOT/lib/frp-client-common.sh" "$TREE/usr/local/lib/drlink/frp-client-common.sh"
 cp "$ROOT/lib/frp-common.sh" "$TREE/usr/local/lib/drlink/frp-common.sh"
 cp "$ROOT/lib/frp_health_check.py" "$TREE/usr/local/lib/drlink/frp_health_check.py"
+cp "$ROOT/lib/drlink_agent_proxy.py" "$TREE/usr/local/lib/drlink/drlink_agent_proxy.py"
+cp "$ROOT/lib/drlink_install_transport.py" "$TREE/usr/local/lib/drlink/drlink_install_transport.py"
 if [[ -f "$ROOT/lib/frp-macos.sh" ]]; then
   cp "$ROOT/lib/frp-macos.sh" "$TREE/usr/local/lib/drlink/frp-macos.sh"
 fi

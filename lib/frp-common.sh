@@ -1729,11 +1729,11 @@ frp_write_compatible_systemd_unit() {
   fi
   tmp="$(mktemp)" || return 1
   if frp_systemd_supports_service_hardening; then
-    cp "$src" "$tmp"
+    cp "$src" "$tmp" && cmp -s "$src" "$tmp" || { rm -f "$tmp"; return 1; }
   else
     # Without AmbientCapabilities the capability is given to the program file.
     grep -vE '^(NoNewPrivileges|ProtectSystem|ReadWritePaths|ReadOnlyPaths|CapabilityBoundingSet)=' "$src" |
-      sed 's#^AmbientCapabilities=CAP_NET_BIND_SERVICE$#ExecStartPre=/usr/sbin/setcap cap_net_bind_service=+ep /usr/local/bin/frps#' >"$tmp"
+      sed 's#^AmbientCapabilities=CAP_NET_BIND_SERVICE$#ExecStartPre=/usr/sbin/setcap cap_net_bind_service=+ep /usr/local/bin/frps#' >"$tmp" && [[ "$(tail -n1 "$tmp")" == "$(tail -n1 "$src")" ]] || { rm -f "$tmp"; return 1; }
   fi
   if [[ -n "${_FRP_COMPAT_PYTHON_BIN:-}" ]]; then
     python3 - "$tmp" "$_FRP_COMPAT_PYTHON_BIN" <<'PY' || { rm -f "$tmp"; return 1; }

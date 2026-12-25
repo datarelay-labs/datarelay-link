@@ -767,7 +767,7 @@ function Invoke-FrpEnroll {
         $rejection = New-Object System.InvalidOperationException(("ERROR: allocator rejected enrollment: {0}" -f [string]$data.error))
         # Refused for good: the same request cannot succeed later (a wrong clock can be set right).
         $rejection.Data['FrpEnrollRejected'] = (
-            @('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'ENROLLMENT_CODE_USED', 'ENROLLMENT_CODE_BOUND') -contains [string]$data.error_class -and
+            @('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'ENROLLMENT_CODE_USED', 'ENROLLMENT_CODE_BOUND', 'REVOKED') -contains [string]$data.error_class -and
             [string]$data.error -notmatch 'timestamp')
         throw $rejection
     }

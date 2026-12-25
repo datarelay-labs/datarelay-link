@@ -775,14 +775,19 @@ frp_server_upgrade_validate_staged() {
   if frp_server_upgrade_is_single443; then
     extra+=(--single443)
   fi
+  local shell_files python_files
+  if ! shell_files="$(python3 "$(_frp_project_files_py)" validate-list --kind bash --staged "$staged" "${extra[@]}")" ||
+      ! python_files="$(python3 "$(_frp_project_files_py)" validate-list --kind python --staged "$staged" "${extra[@]}")" ||
+      [[ -z "$shell_files" || -z "$python_files" ]]; then
+    echo "ERROR: the list of files to check is not available" >&2
+    return 1
+  fi
   while IFS= read -r file; do
     [[ -n "$file" ]] || continue
     bash -n "$file" || return 1
-  done < <(python3 "$(_frp_project_files_py)" validate-list --kind bash --staged "$staged" "${extra[@]}")
-  mapfile -t _frp_py_files < <(python3 "$(_frp_project_files_py)" validate-list --kind python --staged "$staged" "${extra[@]}")
-  if [[ "${#_frp_py_files[@]}" -gt 0 ]]; then
-    python3 -m py_compile "${_frp_py_files[@]}" || return 1
-  fi
+  done <<<"$shell_files"
+  mapfile -t _frp_py_files <<<"$python_files"
+  python3 -m py_compile "${_frp_py_files[@]}" || return 1
   find "$staged" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
   if [[ "${FRP_SERVER_UPGRADE_HOOK_FAIL:-}" == "validate" ]]; then
     echo "ERROR: simulated staged update validation failure" >&2

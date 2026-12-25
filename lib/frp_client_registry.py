@@ -414,56 +414,32 @@ def format_candidate_table(matches):
 
 
 def resolve_client(state, query):
-    """Resolve a client selector with CLIENT ID precedence.
+    """Find the one Host that ``query`` names: its ID, its label, its hostname, or the first 8 or more characters of its ID.
 
-    Priority:
-      1. exact CLIENT ID (machine_id)
-      2. unique CLIENT ID prefix
-      3. exact unique label
-      4. exact unique hostname
-
-    Labels and hostnames must never shadow an actual CLIENT ID or unique
-    CLIENT ID prefix (critical for destructive commands).
+    A label comes before a hostname. A name that is also the beginning of the ID
+    of another Host is refused with both, because the caller may remove a Host.
     """
     query = '' if query is None else str(query).strip()
     if not query:
         raise ClientLookupError('client identifier is required')
     clients = sorted_clients(state)
+    for item in clients:
+        if item[0] == query:
+            return item
 
-    exact_mid = [item for item in clients if item[0] == query]
-    if len(exact_mid) == 1:
-        return exact_mid[0]
-    if len(exact_mid) > 1:
-        raise ClientLookupError('multiple clients matched', exact_mid)
+    def named(field):
+        return [item for item in clients
+                if str(item[1].get(field) or '').strip().lower() == query.lower()]
 
-    prefix_matches = [
-        item for item in clients
-        if item[0].startswith(query)
-    ]
-    if len(prefix_matches) == 1:
-        return prefix_matches[0]
-    if len(prefix_matches) > 1:
-        raise ClientLookupError('multiple clients matched', prefix_matches)
-
-    label_matches = [
-        item for item in clients
-        if str(item[1].get('label') or '').strip().lower() == query.lower()
-    ]
-    if len(label_matches) == 1:
-        return label_matches[0]
-    if len(label_matches) > 1:
-        raise ClientLookupError('multiple clients matched', label_matches)
-
-    host_matches = [
-        item for item in clients
-        if str(item[1].get('hostname') or '').strip().lower() == query.lower()
-    ]
-    if len(host_matches) == 1:
-        return host_matches[0]
-    if len(host_matches) > 1:
-        raise ClientLookupError('multiple clients matched', host_matches)
-
-    raise ClientLookupError('client not found')
+    matches = named('label') or named('hostname')
+    if len(query) >= 8:
+        known = [item[0] for item in matches]
+        matches += [item for item in clients if item[0].startswith(query) and item[0] not in known]
+    if len(matches) > 1:
+        raise ClientLookupError('multiple clients matched', matches)
+    if not matches:
+        raise ClientLookupError('client not found')
+    return matches[0]
 
 
 def find_client_id_by_label(state, label, exclude_id=None):
@@ -486,7 +462,7 @@ def resolve_client_or_exit(state, query):
         if exc.matches:
             sys.stderr.write('ERROR: multiple Managed Hosts matched.\n\n')
             sys.stderr.write(format_candidate_table(exc.matches).replace('CLIENT ID', 'HOST ID', 1))
-            sys.stderr.write('\nUse a longer Host ID prefix.\n')
+            sys.stderr.write('\nUse the complete Host ID.\n')
         elif str(exc) == 'client not found':
             shown = sanitize_display(query, 128)
             sys.stderr.write('ERROR: Managed Host not found: %s\n' % shown)

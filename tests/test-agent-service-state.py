@@ -93,7 +93,7 @@ class Diagnostics(unittest.TestCase):
 
     def test_the_support_bundle_collects_every_installed_service(self):
         shipped = {p.stem for d in ("client", "server") for p in (ROOT / d).glob("*.service") if "@" not in p.name}
-        self.assertEqual(shipped - set(frp_support_bundle.PRODUCT_UNITS), {"drlink-mcp-tls-renew"})
+        self.assertEqual(shipped - set(frp_support_bundle.PRODUCT_UNITS), set())
 
 
 class WindowsSetup(unittest.TestCase):

@@ -48,7 +48,7 @@ def main() -> int:
     if REPO.fullmatch(a.repository) is None or WORKSTREAM.fullmatch(a.workstream) is None or SHA.fullmatch(a.head) is None:
         print("OWNER_NOTIFICATION=RETRY_PENDING reason=identity")
         return 3
-    if not a.summary.strip() or len(a.summary) > 1000 or "\x00" in a.summary:
+    if not a.summary.strip() or len(a.summary) > 1000 or "\\x00" in a.summary:
         print("OWNER_NOTIFICATION=RETRY_PENDING reason=summary")
         return 3
     try:
@@ -65,7 +65,7 @@ def main() -> int:
     if not trusted(HELPER) or not trusted(SUDO):
         print("OWNER_NOTIFICATION=RETRY_PENDING reason=trusted_helper")
         return 3
-    msg = f"Repository: {a.repository}\nWorkstream: {a.workstream}\nHEAD: {a.head}\n{a.summary.strip()}"
+    msg = f"Repository: {a.repository}\\nWorkstream: {a.workstream}\\nHEAD: {a.head}\\n{a.summary.strip()}"
     notify_type = "COMPLETE" if a.status == "COMPLETE" else "ERROR"
     try:
         cp = subprocess.run([str(SUDO), "-n", str(HELPER), notify_type, msg], cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20, shell=False)

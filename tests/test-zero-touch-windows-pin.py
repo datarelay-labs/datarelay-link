@@ -173,7 +173,7 @@ class WindowsPinnedCaCommandTests(unittest.TestCase):
         import frp_pki
         lib = ROOT / 'windows/lib'
         source = (lib / 'FrpTls.ps1').read_text()
-        body = source[source.index('function Get-FrpCaCertificate'):source.index('function Test-FrpDnsNameMatchesHostname')]
+        body = source.split('function Get-FrpCaCertificate', 1)[1].split('\nfunction ', 1)[0]
         self.assertNotIn('ServicePointManager', body)
         with tempfile.TemporaryDirectory(prefix='drlink-ca-') as tmp:
             root = Path(tmp)
@@ -202,11 +202,11 @@ class WindowsPinnedCaCommandTests(unittest.TestCase):
 
             def fetch(fingerprint):
                 (root / 't.ps1').write_text(
-                    "$ErrorActionPreference='Stop'\n. '%s'\n. '%s'\n"
+                    "$ErrorActionPreference='Stop'\n. '%s'\n. '%s'\n. '%s'\n"
                     "function Read-FrpCustomerProxy { $null }\nfunction Set-FrpRequestCustomerProxy { param($Request) }\n"
                     "Get-FrpCaCertificate -AllocatorUrl '%s/enroll' -ExpectedSha256 '%s' -DestinationPath '%s'\n"
                     "try { [Net.HttpWebRequest]::Create('%s/ca.crt').GetResponse(); 'PROCESS_TRUSTS_ANY' } catch { 'PROCESS_STRICT' }\n"
-                    % (lib / 'FrpCrypto.ps1', lib / 'FrpTls.ps1', origin, fingerprint, root / 'ca.out', origin))
+                    % (lib / 'FrpPaths.ps1', lib / 'FrpCrypto.ps1', lib / 'FrpTls.ps1', origin, fingerprint, root / 'ca.out', origin))
                 return subprocess.run(['pwsh', '-NoProfile', '-File', str(root / 't.ps1')],
                                       capture_output=True, text=True, timeout=60)
             wrong = fetch('0' * 64)

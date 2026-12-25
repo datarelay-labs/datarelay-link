@@ -83,7 +83,7 @@ class SingleCertificate(unittest.TestCase):
 
     def test_windows_writes_the_checked_certificate_and_not_the_download(self):
         source = (ROOT / "windows/lib/FrpTls.ps1").read_text(encoding="utf-8-sig")
-        body = source[source.index("function Save-FrpCaCertificate"):source.index("function Test-FrpDnsNameMatchesHostname")]
+        body = source.split("function Save-FrpCaCertificate", 1)[1].split("\nfunction ", 1)[0]
         self.assertIn("ToBase64String($Certificate.RawData)", body)
         self.assertNotIn("WriteAllBytes", body)
 

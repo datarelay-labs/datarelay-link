@@ -386,10 +386,10 @@ import json, sys
 from pathlib import Path
 pending, enrollments, what = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 data = json.loads(pending.read_text())
-if what == 'expire':
+if what in ('expire', 'revoke'):
     path = enrollments / (data['enroll_id'] + '.json')
     record = json.loads(path.read_text())
-    record['expires_at'] = 1
+    record.update({'expires_at': 1} if what == 'expire' else {'revoked_at': '2026-01-01T00:00:00Z'})
     path.write_text(json.dumps(record))
     path.chmod(0o600)
 else:
@@ -398,13 +398,13 @@ else:
     pending.chmod(0o600)
 PY
 }
-for reason in expire other-server; do
+for reason in expire revoke other-server; do
   STALE_TREE="$WORKDIR/client-stale-$reason"
   STALE_MACHINE="$(printf '%s' "$reason" | sha256sum | cut -c1-32)"
   stale_setup "$STALE_TREE" "$STALE_MACHINE" "stale-$reason"
   change_pending "$STALE_TREE" "$reason"
   before="$(sha256sum "$(pending_path "$STALE_TREE")")"
-  if [[ "$reason" == expire ]]; then
+  if [[ "$reason" != other-server ]]; then
     # The old command again: refused, and nothing is lost or half replaced.
     if run_client "$STALE_TREE" "$(extract_bootstrap_ticket "$WORKDIR/stale-$reason-create.out")" "$STALE_MACHINE" \
         "$WORKDIR/stale-$reason-old.out"; then

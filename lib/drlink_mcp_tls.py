@@ -1570,7 +1570,9 @@ def clear_left_dns_records(root) -> int:
         return 0
     try:
         with acquire_tls_issuance_lock(_root(root)):
-            return _dns01_step(lambda: dns01.remove_left_records(root,dns01.provider(settings)))
+            solver=dns01.Solver(root,settings)
+            name=_automatic_wildcard(root)
+            return _dns01_step(lambda: solver.recover_for(name[2:]) if name else solver.recover())
     except LockTimeout:
         return 0        # they belong to the run that is working now
 
@@ -2299,7 +2301,7 @@ def issue_acme_certificate(
         ensure_http01_publish_permissions(root)
     else:
         # What a stopped run left behind goes first, whatever happens next.
-        _dns01_step(solver.recover)
+        _dns01_step(lambda: solver.recover_for(host[2:] if wildcard else host))
     account_key = _load_or_create_account_key(root)
     try:
         acme_client = _acme_client(root, directory_url, account_key)

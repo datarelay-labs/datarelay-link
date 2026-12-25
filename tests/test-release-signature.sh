@@ -49,7 +49,7 @@ grep -q 'not checked (this version carries no release key)' "$WORK/out" || fail 
 pass NO_KEY_IS_SAID
 
 # The updater asks before it looks at the checksums, and the signing script makes what it accepts.
-awk '/^frp_verify_release_signature /{a=NR} /frp_sha256sum_entry "\$sums"/{b=NR} /exec bash "\$bundle"/{c=NR} END{exit !(a && a<b && b<c)}' \
+awk '/^frp_verify_release_signature /{a=NR} /frp_sha256sum_entry "\$sums"/{b=NR} /^  bash "\$bundle"/{c=NR} END{exit !(a && a<b && b<c)}' \
   "$ROOT/tools/frp-project-update" || fail "updater order"
 mkdir "$WORK/repo" "$WORK/repo/scripts" "$WORK/repo/lib"
 cp "$ROOT/scripts/sign-release.sh" "$WORK/repo/scripts/"; cp "$WORK/SHA256SUMS" "$WORK/repo/"

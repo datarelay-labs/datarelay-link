@@ -358,6 +358,17 @@ class Wildcard(Publications, unittest.TestCase):
         self.assertEqual(tls.clear_left_dns_records(self.root), 0)
         self.assertFalse(dns01.records_left(self.root))
 
+    def test_a_record_left_in_a_zone_out_of_reach_does_not_stop_the_new_certificate(self):
+        old = {"id": "z9", "name": "earlier.example", "nameservers": []}
+        dns01._write(self.root / dns01.PENDING, [{"zone": old, "name": "_acme-challenge.earlier.example", "value": "v" * 40}])
+        self.cloud.fail = lambda _method, path, no: no(403, 9109, "Invalid access token") if "/z9/" in path else None
+        code, text = self.cli("set", "cloudflare")
+        self.assertEqual(code, 0, text)
+        self.assertIsNotNone(self.serves("x." + DOMAIN), text)
+        self.assertEqual(self.cloud.values(), [])
+        self.assertEqual(tls.clear_left_dns_records(self.root), 0)
+        self.assertTrue(dns01.records_left(self.root), "the record that is left stays on the list")
+
     def test_two_at_the_same_time(self):
         self.cli("set", "cloudflare")
         inside, most, lock = [0], [0], threading.Lock()

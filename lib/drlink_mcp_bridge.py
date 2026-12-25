@@ -1037,6 +1037,10 @@ class MCPBridge:
             def validate_operand(account_name, patterns, value):
                 try:
                     account = accounts[account_name]
+                    if job_context is not None:
+                        # The command may have removed or renamed the folder that it started in.
+                        return (full.remote_path_allowed(value, patterns) and any(
+                            value == root or value.startswith(root.rstrip("/") + "/") for root in account.roots))
                     if capability == "exec":
                         full.allowed_cwd(value if value is not None else full.default_cwd(account),
                                          patterns, account)
@@ -1078,8 +1082,8 @@ class MCPBridge:
                 # Initial working directory authorization is not a sandbox for
                 # a general shell. Full-control grants the selected account's
                 # real OS authority; both fact and user are explicit in tools.
-                canonical_cwd = full.allowed_cwd(operand, patterns, account)
                 if name in command_tools:
+                    canonical_cwd = full.allowed_cwd(operand, patterns, account)
                     options = dict(arguments)
                     options["cwd"] = canonical_cwd
                     options.pop("run_as", None)

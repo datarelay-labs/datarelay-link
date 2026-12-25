@@ -812,35 +812,32 @@ def _source_frpctl(script: str, lines):
 class FrpctlWizardPrompts(unittest.TestCase):
     """Bash Wizards (guided create flows) follow the same ?/0 contract as the menus."""
 
-    FLOW = "frpctl_guided_service_profile_create demo"
+    FLOW = """
+_FRP_ZT_CLIENT_NAME=test-host
+_FRP_ZT_PLATFORM=linux
+frpctl_zt_invoke_create_client() { echo "INVOKED"; }
+frpctl_zt_run_services
+"""
 
     def test_choice_step_question_mark_shows_step_help_and_stays(self):
         rc, out = _source_frpctl(self.FLOW, ["?", "0"])
-        self.assertIn("Input help", out)
-        self.assertIn("Current step: Preset", out)
-        self.assertEqual(out.count("Select [1]"), 0, out)  # label is the step name, not the raw prompt
+        self.assertIn("Menu help", out)
+        self.assertIn("You stay on this step.", out)
         self.assertIn("Cancelled.", out)
         self.assertNotIn("INVOKED", out)
         self.assertEqual(rc, 0, out)
 
     def test_choice_step_rejects_unknown_input_instead_of_silent_default(self):
         rc, out = _source_frpctl(self.FLOW, ["9", "0"])
-        self.assertIn("ERROR: select 1-4 (? for help, 0 to cancel)", out)
+        self.assertIn("ERROR: select 1-6 (? for help, 0 to go back)", out)
         self.assertNotIn("INVOKED", out)
-        self.assertNotIn("Review", out)  # never proceeded with an invented preset
+        self.assertNotIn("Added", out)  # never proceeded with an invented preset
         self.assertEqual(rc, 0, out)
 
     def test_text_step_help_names_the_step_and_zero_cancels(self):
-        rc, out = _source_frpctl(self.FLOW, ["1", "?", "0"])
-        self.assertIn("Current step: Target host", out)
-        self.assertIn("Cancelled.", out)
-        self.assertNotIn("INVOKED", out)
-        self.assertEqual(rc, 0, out)
-
-    def test_confirm_step_help_explains_yes_no_and_zero_cancels(self):
-        rc, out = _source_frpctl(self.FLOW, ["1", "", "22", "?", "0"])
-        self.assertIn("Current step: Create profile?", out)
-        self.assertIn("y or n", out)
+        rc, out = _source_frpctl(self.FLOW, ["1", "?", "0", "0"])
+        self.assertIn("Input help", out)
+        self.assertIn("Current step: Service ID", out)
         self.assertIn("Cancelled.", out)
         self.assertNotIn("INVOKED", out)
         self.assertEqual(rc, 0, out)

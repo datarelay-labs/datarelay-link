@@ -678,6 +678,21 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
             self.assertTrue(result.get("isError"), (name, result))
             self.assertIn("AI Access", result["content"][0]["text"])
 
+    def test_a_job_that_removed_its_own_start_folder_can_still_be_read(self):
+        self.authorize()
+        folder = self.root / "job-start"
+        folder.mkdir()
+        response = self.bridge.call_tool(self.principal, "server_run", {
+            "cwd": str(folder), "argv": [sys.executable, "-c", "import os; os.rmdir(os.getcwd()); print('GONE')"],
+            "wait_ms": 0,
+        })
+        self.assertFalse(response.get("isError"), response)
+        job = response["structuredContent"]["job_id"]
+        result = self.bridge.call_tool(self.principal, "server_job_poll", {"job_id": job, "wait_ms": 5000})
+        self.assertFalse(folder.exists())
+        self.assertFalse(result.get("isError"), result)
+        self.assertIn("GONE", result["structuredContent"]["stdout"]["text"])
+
     @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
                          "native Server owner fixture requires Linux root")
     def test_uei_common_native_server_bridge(self):

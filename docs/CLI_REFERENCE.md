@@ -872,7 +872,6 @@ answers with yes. Inherited environment variables never do. `system restore`,
 | 4 | `system update rollback` only: the recovery failed as well; the output names the actual state |
 
 Leaving a wizard or a menu without a change ends with 0.
-| 3, 4 | Only `system update rollback`: the return failed; 3 = the present release was recovered, 4 = it was not |
 
 ## 18. Obsolete intermediate grammar
 

@@ -2241,6 +2241,9 @@ def main(argv=None):
     if args.reload_frontend:
         if args.external_root is None:
             parser.error('--external-root is required for frontend reload')
+        if Path(args.external_root).resolve() == Path('/'):
+            from drlink_mcp_tls import finish_frontend_update
+            finish_frontend_update()
         reload_frontend_generation(args.external_root)
         return
     if args.external_intent_digest or args.external_health_snapshot or args.external_health_verify:
@@ -2290,6 +2293,10 @@ def main(argv=None):
     if missing:
         parser.error('missing required arguments: %s' % ', '.join(missing))
     roles = external_reserved_roles(args.external_root) if args.external_root is not None else ((), ())
+    idle = DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS
+    config = Path(args.external_root or '/nonexistent') / 'etc/drlink/config.json'
+    if config.is_file():
+        idle = remote_service_idle_timeout_seconds(json.loads(config.read_text(encoding='utf-8')))
     write_nginx_conf(
         args.dest,
         public_host=args.public_host,
@@ -2309,6 +2316,7 @@ def main(argv=None):
         acme_http_port=args.acme_http_port,
         external_root=args.external_root,
         external_reserved_hosts=roles[0], external_reserved_ports=roles[1],
+        service_idle_timeout_seconds=idle,
     )
 
 

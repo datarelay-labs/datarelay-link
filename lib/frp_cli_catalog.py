@@ -833,8 +833,6 @@ def find(tokens, role=None, include_aliases=False):
                     examples=(("set managed-host ubuntu-prod remote-service https",
                                "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled")
                               if setting else ("unset managed-host ubuntu-prod remote-service https",)))
-    if best is not None and best["path"] == ("set", "ai-identity") and len(tokens) >= 4 and tokens[3] in ("rotate", "revoke"):
-        best = dict(best, destructive=True, risk="outage", confirmation="y_n")
     if best is not None and best["path"] == ("set", "managed-host") and len(tokens) >= 4 and tokens[3] == "group":
         # Asks only when AI Access Rules use the group: they cover the host afterwards.
         best = dict(best, confirmation="y_n")
@@ -861,9 +859,10 @@ def find(tokens, role=None, include_aliases=False):
         if action in AI_IDENTITY_ACTIONS:
             destructive, risk, operands, detail = AI_IDENTITY_ACTIONS[action]
             args = (_arg("<IDENTITY>", "ai-principals"), _arg(action), *operands)
-            best = dict(best, destructive=destructive, risk=risk, confirmation="none",
+            asks = action in ("rotate", "revoke")
+            best = dict(best, destructive=destructive, risk=risk, confirmation="y_n" if asks else "none",
                         summary="Manage AI Identity: %s" % action, args=args, tail=None,
-                        detail=detail + " The explicit command is the operator decision.",
+                        detail=detail + ("" if asks else " The explicit command is the operator decision."),
                         examples=("set ai-identity example-ai " + action + "".join(" " + a["name"] for a in operands),))
     return best
 

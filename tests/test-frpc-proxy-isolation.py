@@ -77,6 +77,7 @@ class Isolation(unittest.TestCase):
         private_write(status,json.dumps(snap));self.assertIsNotNone(live_status(self.config,'a'*32))
         for key,value in [('updated',time.time()-5),('config_hash','wrong'),('start','wrong')]:
             bad=dict(snap);bad[key]=value;private_write(status,json.dumps(bad))
+            if key=='updated':os.utime(status,(value,value))
             self.assertIsNone(live_status(self.config,'a'*32))
         private_write(status,json.dumps(snap));status.chmod(0o644)
         self.assertIsNone(live_status(self.config,'a'*32));status.chmod(0o600)
@@ -120,7 +121,11 @@ class Isolation(unittest.TestCase):
                 self.assertEqual(write.call_count,2)
                 self.s._next_status=0
                 self.s._publish()
-                self.assertEqual(write.call_count,3)
+                self.assertEqual(write.call_count,2)
+                status=self.s.directory/'status.json'
+                os.utime(status,(1,1));self.s._next_status=0;self.s._publish()
+                self.assertEqual(write.call_count,2)
+                self.assertLess(time.time()-status.stat().st_mtime,3)
 
     def test_lost_watch_fallback_and_invalid_config_fail_closed(self):
         self.apply(HEADER+proxy('a',6000))
@@ -153,7 +158,7 @@ class Isolation(unittest.TestCase):
         """The connection is the way in to make room again."""
         import drlink_frpc_supervisor as supervisor
         self.config.write_text(HEADER+proxy('a',6000));self.s._tick()
-        child=self.s.children['a'].process
+        child=self.s.children['a'].process;self.s._last_status=None
         with patch.object(supervisor,'private_write',side_effect=OSError(28,'No space left on device')), patch('builtins.print') as shown:
             for _ in range(3):
                 self.s._next_status=0;self.s._tick()

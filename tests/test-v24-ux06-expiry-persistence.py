@@ -52,7 +52,8 @@ class ExpiryPersistence(unittest.TestCase):
 
     def _rule(self, name, expires=None):
         v24.set_ai_access_rule(self.plane, name, mode="whitelist", source="ops", destination=HOST,
-                               permission="run", enabled=True, oneshot=True, expires=expires)
+                               permission="run", enabled=True, oneshot=True, expires=expires,
+                               confirm=True)  # a longer life widens access
 
     def test_restart_keeps_the_absolute_time_and_does_not_re_resolve_the_duration(self):
         with mock.patch.object(rx, "utcnow", return_value=T0):

@@ -87,7 +87,7 @@ if missing:
 # Nested lib paths must not be flattened by basename() during install.
 if "basename \"$rel\"" in install_server or 'basename "$rel"' in install_server:
     raise SystemExit("install-server.sh still flattens manifest destinations with basename")
-if 'dest_rel="${rel#usr/local/lib/drlink/}"' not in install_server:
+if 'dest_path="${lib_dir}/${rel#usr/local/lib/drlink/}"' not in install_server:
     raise SystemExit("install-server.sh missing nested lib destination handling")
 print("PARITY_OK")
 PY

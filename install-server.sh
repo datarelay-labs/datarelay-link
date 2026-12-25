@@ -1859,8 +1859,10 @@ bin_path = sys.argv[3]
 text = text.replace('ExecStart=/usr/sbin/nginx', 'ExecStart=' + bin_path)
 Path(sys.argv[2]).write_text(text, encoding='utf-8')
 PY
-  frp_write_compatible_systemd_unit "$unit" "$dest"
+  local rc=$?
+  [[ "$rc" -ne 0 ]] || frp_write_compatible_systemd_unit "$unit" "$dest" || rc=1
   rm -f "$unit"
+  return "$rc"
 }
 
 frp_frontend_validate_config() {
@@ -3075,7 +3077,10 @@ PY
       return 1
     fi
     rm -f "$frontend_candidate"
-    write_frontend_unit "$unit_frontend"
+    if ! write_frontend_unit "$unit_frontend"; then
+      frp_server_fail_after_mutation STAGING_FAILED "drlink-frontend.service could not be installed; the previous files were restored."
+      return 1
+    fi
   else
     if ! frp_server_stop_frontend; then
       frp_server_fail_after_mutation SERVICE_START_FAILED "drlink-frontend still runs and keeps its port; the previous configuration was restored."

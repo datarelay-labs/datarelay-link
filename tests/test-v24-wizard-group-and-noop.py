@@ -95,14 +95,20 @@ class NetworkGroupWizardOffersObjectsOnly(WizardFixture):
 class UnchangedApplyWritesNoRevision(WizardFixture):
     def test_unchanged_network_object(self):
         _c, _t, delta = self.run_wizard(
-            run_network_object_wizard, "net-a", ["1", "198.51.100.1", "1"])
+            run_network_object_wizard, "net-a", ["198.51.100.1", "1"])
         self.assertEqual(delta, 0)
 
     def test_changed_network_object_is_one_revision(self):
         _c, _t, delta = self.run_wizard(
-            run_network_object_wizard, "net-a", ["1", "198.51.100.77", "1"])
+            run_network_object_wizard, "net-a", ["198.51.100.77", "1"])
         self.assertEqual(delta, 1)
         self.assertEqual(self.plane.get_object("net-a") is not None, True)
+
+    def test_a_wrong_address_is_refused_before_the_review(self):
+        _c, text, delta = self.run_wizard(
+            run_network_object_wizard, "net-a", ["198.51.100.300", "198.51.100.78", "1"])
+        self.assertEqual(delta, 1)
+        self.assertIn("Invalid IP address", text)
 
     def test_unchanged_network_group(self):
         a = self.index_of(run_network_group_wizard, "grp-net", "net-a")

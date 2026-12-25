@@ -206,9 +206,10 @@ class NativeFileOpsTests(_TempTree):
         target=self.scope/"file"
         temp=self.scope/".drlink-ai-file.tmp"
         temp.write_bytes(b"foreign temporary")
+        # What an interrupted write left behind neither blocks the next one nor is touched by it.
         code,_,_=self.native.operate(2,target,b"content")
-        self.assertNotEqual(code,0)
-        self.assertFalse(target.exists())
+        self.assertEqual(code,0)
+        self.assertEqual(target.read_bytes(),b"content")
         self.assertEqual(temp.read_bytes(),b"foreign temporary")
 
     def test_native_file_receipts_and_exact_limits(self):

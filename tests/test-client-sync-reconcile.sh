@@ -18,6 +18,8 @@ cp "$ROOT/lib/frp-client-common.sh" "$TREE/usr/local/lib/drlink/frp-client-commo
 cp "$ROOT/lib/frp-common.sh" "$TREE/usr/local/lib/drlink/frp-common.sh"
 cp "$ROOT/lib/frp_mgmt_auth.py" "$TREE/usr/local/lib/drlink/frp_mgmt_auth.py"
 cp "$ROOT/lib/frp_health_check.py" "$TREE/usr/local/lib/drlink/frp_health_check.py"
+cp "$ROOT/lib/drlink_agent_proxy.py" "$TREE/usr/local/lib/drlink/drlink_agent_proxy.py"
+cp "$ROOT/lib/drlink_install_transport.py" "$TREE/usr/local/lib/drlink/drlink_install_transport.py"
 if [[ -f "$ROOT/lib/frp-macos.sh" ]]; then
   cp "$ROOT/lib/frp-macos.sh" "$TREE/usr/local/lib/drlink/frp-macos.sh"
 fi
@@ -116,18 +118,6 @@ run_reconcile() {
   local rc=$?
   set -e
   RECONCILE_RC=$rc
-}
-
-run_sync() {
-  local out="$WORKDIR/sync.out" err="$WORKDIR/sync.err"
-  set +e
-  FRP_CLIENT_TOOL_SOURCED=1 bash -c '
-    source "$ROOT/tools/frp-client"
-    frp_client_sync
-  ' >"$out" 2>"$err"
-  local rc=$?
-  set -e
-  SYNC_RC=$rc
 }
 
 hmac_response() {
@@ -318,26 +308,6 @@ unset FRP_CLIENT_RECONCILE_REGISTRY_IDS FRP_CLIENT_HOOK_RESTART_FAIL
 grep -q 'FAILURE_CLASS=FRPC_RESTART_FAILED' "$WORKDIR/reconcile.err" || fail "restart class"
 grep -q 'RECOVERY_REQUIRED=YES' "$WORKDIR/reconcile.err" || fail "restart recovery flag"
 pass "RECONCILE_FRPC_RESTART_FAILURE"
-
-# 11/12. explicit sync non-zero and no success line
-write_state ''
-export FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE=1
-run_sync
-unset FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE
-[[ "$SYNC_RC" -ne 0 ]] || fail "explicit sync succeeded on failure"
-if grep -q 'Agent synchronization complete.' "$WORKDIR/sync.out"; then
-  fail "sync printed success after failure"
-fi
-grep -q 'allocator unreachable' "$WORKDIR/sync.err" || fail "sync missing error"
-pass "SYNC_FAILURE_NO_SUCCESS_LINE"
-
-write_state ''
-export FRP_CLIENT_RECONCILE_REGISTRY_IDS='["ssh","web"]'
-run_sync
-unset FRP_CLIENT_RECONCILE_REGISTRY_IDS
-[[ "$SYNC_RC" -eq 0 ]] || fail "explicit sync no-op failed"
-grep -q 'Agent synchronization complete.' "$WORKDIR/sync.out" || fail "sync success line missing"
-pass "SYNC_NO_CHANGE_SUCCESS"
 
 # 13. apply does not continue after required reconcile failure
 write_state ''

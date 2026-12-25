@@ -178,7 +178,7 @@ class RegistrationTests(Base):
             clock[0] += seconds
             raise TimeoutError
 
-        with mock.patch.object(self.plane, "_cimd_resolve_validated_ips", return_value=["1.1.1.1", "1.1.1.2", "1.1.1.3", "1.1.1.4"]), \
+        with mock.patch.object(self.plane, "_cimd_resolve_validated_ips", return_value=["8.8.8.8", "8.8.4.4", "1.1.1.1", "9.9.9.9"]), \
                 mock.patch.object(self.plane, "_cimd_https_get_pinned", side_effect=slow), \
                 mock.patch.object(cp.time, "monotonic", side_effect=lambda: clock[0]):
             with self.assertRaises(cp.CimdUnavailableError):

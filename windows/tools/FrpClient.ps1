@@ -1302,6 +1302,9 @@ function Get-FrpClientDoctorReport {
         } elseif ($receipt.Valid -and $receipt.Lifecycle -in @('SYNC_FAILED','INTEGRITY_FAILED','AUTH_OR_REQUEST_REJECTED','TRANSPORT_FAILED','WORKER_FAILED')) {
             [void]$lines.Add(('Management sync   : FAIL ({0}); run system synchronize and inspect the specific error.' -f $receipt.Lifecycle))
             $issues++
+        } elseif ($receipt.Valid -and $receipt.Lifecycle -eq 'SERVER_BUSY') {
+            [void]$lines.Add('Management sync   : WAITING (the Server is busy; the Agent asks again by itself)')
+            $issues++
         } else {
             [void]$lines.Add('Management sync   : NOT VERIFIED (no successful recent receipt)')
         }

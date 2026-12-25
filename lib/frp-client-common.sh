@@ -4090,7 +4090,7 @@ if d.get('error'):
     if 'timestamp' in str(d.get('error')):
         print('Set the time of this host (NTP), then run the same command again.', file=sys.stderr)
         raise SystemExit(4)
-    if d.get('error_class') in ('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'ENROLLMENT_CODE_USED', 'ENROLLMENT_CODE_BOUND'):
+    if d.get('error_class') in ('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'ENROLLMENT_CODE_USED', 'ENROLLMENT_CODE_BOUND', 'REVOKED'):
         raise SystemExit(3)
     raise SystemExit(1)
 received=d.pop('response_hmac',None)
@@ -6826,7 +6826,7 @@ frp_client_require_server_compatible_for_upgrade() {
   local state allocator_url origin health resp server_ver candidate_ver ca
   state="$(frp_client_state_path)"
   [[ -f "$state" ]] || return 0
-  allocator_url="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("allocator_url") or "")' "$state" 2>/dev/null || true)"
+  allocator_url="$(frp_client_update_server_url "$state")"
   [[ -n "$allocator_url" ]] || return 0
   origin="$(frp_allocator_origin_url "$allocator_url" 2>/dev/null)" || return 0
   health="${origin}/healthz"
@@ -6838,7 +6838,8 @@ frp_client_require_server_compatible_for_upgrade() {
   if [[ -f "$ca" ]]; then
     # The same way that management takes, a saved customer proxy included.
     resp="$(_FRP_SERVER_ARTIFACT_ORIGIN="$origin" _FRP_SERVER_ARTIFACT_CA="$ca" \
-      frp_client_server_artifact_curl --silent --show-error --fail --max-time 15 "$health" 2>&1)" || {
+      frp_client_server_artifact_curl --proto '=https' --proto-redir '=https' --silent --show-error \
+      --fail --max-time 15 "$health" 2>&1)" || {
       echo "WARNING: the version of the Server could not be read (${resp##*$'\n'})." >&2
       echo "An Agent must not be newer than its Server: update the Server first." >&2
       return 0
@@ -7908,15 +7909,12 @@ frp_verify_client_update_artifact() {
   return 0
 }
 
-frp_client_server_local_update_origin() {
-  local state allocator_url origin ca
-  state="$(frp_client_state_path)"
-  [[ -f "$state" ]] || return 1
+frp_client_update_server_url() {
   # Product update must resolve its download origin before apply-time state
   # migration runs. Treat only explicit WSS transport as single-443 evidence;
   # Direct/TCP on port 443 is intentionally ambiguous and remains unchanged.
   # This is read-only so "system update product --check" never mutates state.
-  allocator_url="$(python3 - "$state" <<'PY' 2>/dev/null || true
+  python3 - "$1" <<'PY' 2>/dev/null || true
 import json
 import sys
 from urllib.parse import urlparse, urlunparse
@@ -7957,7 +7955,13 @@ if (
 
 print(url)
 PY
-)"
+}
+
+frp_client_server_local_update_origin() {
+  local state allocator_url origin ca
+  state="$(frp_client_state_path)"
+  [[ -f "$state" ]] || return 1
+  allocator_url="$(frp_client_update_server_url "$state")"
   [[ -n "$allocator_url" ]] || return 1
   origin="$(frp_allocator_origin_url "$allocator_url" 2>/dev/null)" || return 1
   ca="$(frp_allocator_ca_path)"

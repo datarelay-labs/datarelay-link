@@ -5,6 +5,7 @@ What it says is checked and applied by drlink_v24_bundle.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Optional
 

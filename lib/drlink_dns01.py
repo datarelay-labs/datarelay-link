@@ -369,6 +369,14 @@ class Solver:
     def recover(self, zone=None) -> int:
         return remove_left_records(self.root, self.service, zone or self.zone)
 
+    def recover_for(self, domain) -> int:
+        """As ``recover``, for work on ``domain``: a record left in another zone does not stop it."""
+        try:
+            zone = self.service.zone(domain)["name"]
+        except Dns01Error:
+            zone = None
+        return self.recover(zone)
+
     def place(self, domain) -> tuple:
         """(zone, name) for the challenge of ``domain``, after checking that this zone really answers for it."""
         name = self.locate(domain)

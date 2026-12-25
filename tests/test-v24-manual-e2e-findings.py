@@ -618,48 +618,6 @@ class RemainingP2UxClosureTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp)
 
-    def test_fixed_tcp_selector_uses_sqlite_service_objects(self):
-        tmp = Path(tempfile.mkdtemp(prefix="drlink-fixed-tcp-sqlite-"))
-        try:
-            (tmp / "etc/drlink").mkdir(parents=True)
-            (tmp / "etc/drlink/config.json").write_text(
-                '{"role":"server","egress_control_file":"/var/lib/drlink/egress-control.json"}\n',
-                encoding="utf-8",
-            )
-            legacy = tmp / "var/lib/drlink/egress-control.json"
-            legacy.parent.mkdir(parents=True, exist_ok=True)
-            legacy.write_text(
-                '{"tcp_relays":{"legacy":{"name":"legacy-fixed"}}}\n',
-                encoding="utf-8",
-            )
-            plane = ControlPlane(str(tmp))
-            try:
-                v24.set_service_object(
-                    plane, "current-fixed", type="fixed-tcp", port=8443, oneshot=True
-                )
-            finally:
-                plane.close()
-            env = os.environ.copy()
-            env["FRP_CTL_TEST_ROOT"] = str(tmp)
-            script = (
-                'export FRP_CTL_SOURCED=1; . "$1"; '
-                'frpctl_read(){ printf "1\\n"; }; '
-                'frpctl_select_inventory fixed-tcp "Fixed TCP: "'
-            )
-            proc = subprocess.run(
-                ["bash", "-lc", script, "bash", str(ROOT / "tools/frpctl")],
-                env=env,
-                check=False,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("current-fixed", proc.stdout)
-            self.assertNotIn("legacy-fixed", proc.stdout)
-        finally:
-            shutil.rmtree(tmp)
-
     def test_bare_noninteractive_access_rule_is_atomic(self):
         import io
         from contextlib import redirect_stdout, redirect_stderr

@@ -1809,6 +1809,9 @@ def calculate_restore_access_security_impact(root: Path, extracted: Path) -> dic
     if live_conn is not None:
         try:
             live_conn.execute("SELECT 1 FROM access_policies LIMIT 1").fetchone()
+            # One readable row says nothing about the other pages that the comparison reads.
+            if live_conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("damaged")
         except sqlite3.DatabaseError as exc:
             if "locked" in str(exc) or "busy" in str(exc):
                 raise RestoreError("The current control database is busy; try again") from exc

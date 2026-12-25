@@ -389,6 +389,7 @@ if ! env \
   FRP_UPDATE_TEST_CURL_LOG="$PAIRED_LOG" \
   FRP_UPDATE_TEST_ARCHIVE="$WORKDIR/paired-server-frp.tar.gz" \
   FRP_UPDATE_TEST_ARCHIVE_SHA="$PAIRED_SHA" \
+  FRP_SHA256_AMD64="$PAIRED_SHA" \
   FRP_UPDATE_TEST_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
   PATH="$WORKDIR/paired-curl-bin:$PATH" \
   "$UPDATE" --role client >"$WORKDIR/paired-client-update.out" 2>&1; then
@@ -418,6 +419,7 @@ auth.method = "token"
 auth.token = "paired-client-token-fixture"
 EOF
 PAIRED_TCP_LOG="$WORKDIR/paired-tcp-curl.log"
+# A Server that publishes another package with a matching checksum list is refused.
 if env \
   FRP_UPDATE_TEST_HARNESS=1 \
   FRP_UPDATE_TEST_MARKER="$MARKER" \
@@ -428,6 +430,25 @@ if env \
   FRP_UPDATE_TEST_CURL_LOG="$PAIRED_TCP_LOG" \
   FRP_UPDATE_TEST_ARCHIVE="$WORKDIR/paired-server-frp.tar.gz" \
   FRP_UPDATE_TEST_ARCHIVE_SHA="$PAIRED_SHA" \
+  FRP_UPDATE_TEST_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
+  PATH="$WORKDIR/paired-curl-bin:$PATH" \
+  "$UPDATE" --role client >"$WORKDIR/paired-other-update.out" 2>&1; then
+  fail "a package other than the tested one was installed from the paired Server"
+fi
+grep -q 'FAILURE_CLASS=INTEGRITY_FAILED' "$WORKDIR/paired-other-update.out" || fail "other package: failure class"
+[[ "$("$PAIRED_TCP/usr/local/bin/frpc" --version)" == *"0.70.0"* ]] || fail "other package: the installed program changed"
+pass "AGENT_FRP_UPDATE_REFUSES_A_PACKAGE_THAT_IS_NOT_THE_TESTED_ONE"
+if env \
+  FRP_UPDATE_TEST_HARNESS=1 \
+  FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$PAIRED_TCP" \
+  FRP_CLIENT_TEST_ROOT="$PAIRED_TCP" \
+  FRP_UPDATE_ROOT="$PAIRED_TCP" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
+  FRP_UPDATE_TEST_CURL_LOG="$PAIRED_TCP_LOG" \
+  FRP_UPDATE_TEST_ARCHIVE="$WORKDIR/paired-server-frp.tar.gz" \
+  FRP_UPDATE_TEST_ARCHIVE_SHA="$PAIRED_SHA" \
+  FRP_SHA256_AMD64="$PAIRED_SHA" \
   FRP_UPDATE_TEST_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
   PATH="$WORKDIR/paired-curl-bin:$PATH" \
   "$UPDATE" --role client >"$WORKDIR/paired-tcp-update.out" 2>&1; then
@@ -1205,6 +1226,7 @@ env FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_TEST_MARKER="$MARKER" \
   IEAP_TEST_URL_LOG="$L_URL_LOG" IEAP_TEST_FRP_FIXTURE="$FRP_FIXTURE" \
   IEAP_TEST_FRP_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
   IEAP_TEST_ADAPTER="$WORKDIR/install-transport-adapter-shim" \
+  FRP_SHA256_AMD64="$(sha256sum "$FRP_FIXTURE" | cut -d" " -f1)" \
   bash -c 'source "$1/lib/frp-client-common.sh"; \
     frp_client_install_grant_python() { printf "%s\n" "$IEAP_TEST_ADAPTER"; }; \
     source "$1/tools/frp-update" --role client' _ "$ROOT" \

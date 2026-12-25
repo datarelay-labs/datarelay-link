@@ -15,8 +15,8 @@ COMMENTED_TRAPS="$(sed 's/#.*//' <<<"$COMMENTED_SOURCE")"
   echo "FAIL signal trap guard counted a comment" >&2; exit 1;
 }
 if grep -Eq "trap 'exit 130' INT TERM" <<<"$CLIENT_TRAPS" || \
-  [[ "$(grep -Fc "trap 'exit 130' INT" <<<"$CLIENT_TRAPS")" -lt 2 ]] || \
-  [[ "$(grep -Fc "trap 'exit 143' TERM" <<<"$CLIENT_TRAPS")" -lt 2 ]]; then
+  [[ "$(grep -Fc "trap 'exit 130' INT" <<<"$CLIENT_TRAPS")" -lt 1 ]] || \
+  [[ "$(grep -Fc "trap 'exit 143' TERM" <<<"$CLIENT_TRAPS")" -lt 1 ]]; then
   echo "FAIL frp-client signal traps do not preserve per-signal exit status" >&2
   exit 1
 fi

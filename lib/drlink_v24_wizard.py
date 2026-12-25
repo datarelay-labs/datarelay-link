@@ -844,7 +844,7 @@ def run_network_object_wizard(plane: ControlPlane, name: str) -> int:
         while True:
             if existing:
                 # The type of a stored object never changes; another type needs another object.
-                typ = session.before["type"]
+                typ = session.before["type"].lower()
                 _emit(io, "Type: %s (fixed)" % typ.upper())
             else:
                 typ = _ask_choice(io, "Network Object type", ["ip", "cidr", "fqdn"])
@@ -1107,6 +1107,7 @@ def run_permission_object_wizard(plane: ControlPlane, name: str) -> int:
     existing = v24.get_permission_object(plane, name)
     session = WizardSession("permission-object", name, "edit" if existing else "create")
     current = sorted(v24.expand_permissions(plane, name)) if existing else []
+    reviewed = _reviewed(plane, "permission_objects", name)
     try:
         while True:
             _show_current(io, "permissions", current)
@@ -1734,6 +1735,10 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                 "Enabled     : %s" % ("YES" if enabled else "NO"),
                 "Async Job cap: %s" % ("%s seconds" % job_timeout_seconds if job_timeout_seconds is not None else "inherit global cap"),
             ]
+            # An execution account that the new permission does not need is not kept unseen.
+            clear_execution = execution is None and bool(previous_execution)
+            if clear_execution:
+                review_lines.append("Accounts    : - (removed; this Permission runs no command)")
             if execution is not None:
                 if execution=={"mode":"host-default"}:
                     session.draft["Execution"]="host-default"
@@ -1774,6 +1779,7 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                     permission=permission,
                     paths=paths,
                     execution=execution,
+                    clear_execution=clear_execution,
                     job_timeout_seconds=job_timeout_seconds,
                     enabled=enabled,
                     oneshot=True,

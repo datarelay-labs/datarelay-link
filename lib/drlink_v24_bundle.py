@@ -2157,6 +2157,9 @@ def format_v24_plan(plan: V24Plan) -> str:
                 lines.append("    %s %s -> %s/%s (published by hostname)" %
                              (item["publicScheme"], item.get("publicHostname", "auto"),
                               item["destination"], item["service"]))
+        for c in plan.changes:
+            if c.get("op") == "NO_CHANGE":
+                lines.append("  NO CHANGE %s %s" % (c["kind"], c.get("name") or ""))
     if plan.security_impact:
         lines.extend(["", "Security impact:"])
         for item in plan.security_impact:
@@ -2585,8 +2588,8 @@ def _finalize_agent_bundle_runtime(plane: ControlPlane, plan: V24Plan, checkpoin
 
     try:
         applied = runtime.apply_agent_runtime(plane, root=plane.root)
-    except Exception as exc:
-        applied = {"ok":False,"error":str(exc)}
+    except (Exception, KeyboardInterrupt) as exc:  # an interrupt goes back on both sides, too
+        applied = {"ok":False,"error":str(exc) or "interrupted"}
     if applied.get("skipped") or applied.get("ok"):
         runtime.mark_runtime_status(plane, ok=True, generation=int(applied.get("generation") or 0))
         v24._push_agent_remote_service_status(plane, root=plane.root)

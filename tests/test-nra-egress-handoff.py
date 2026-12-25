@@ -505,7 +505,7 @@ class HandoffTests(unittest.TestCase):
                                    native_broker=broker)
         # Isolated fixture injects policy and DNS/connector; no real destination
         # validation is bypassed in product code. Kernel peers are real.
-        state.dns.resolve_validated = lambda host: ["127.0.0.1"]
+        state.dns.resolve_validated = lambda host, source: ["127.0.0.1"]
         state.connect_fn = lambda *args: upstream
         allowed = {"decision": tcp.EG.DECISION_ALLOW, "hostname": "fixed.test",
                    "port": port, "profile_id": "profile", "policy_generation": 42,

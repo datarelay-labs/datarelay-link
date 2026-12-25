@@ -157,7 +157,8 @@ cat >"$SERVER/etc/frp/frps.toml" <<EOF
 bindPort = 7000
 auth.token = "$SECRET_TOKEN"
 EOF
-cat >"$SERVER/var/lib/drlink/registry.json" <<EOF
+mkdir -p "$SERVER/var/lib/drlink/runtime"
+cat >"$SERVER/var/lib/drlink/runtime/client-inventory.json" <<EOF
 {
   "schema_version": 2,
   "clients": {

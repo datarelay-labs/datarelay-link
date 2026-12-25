@@ -90,7 +90,7 @@ def test_display_and_match():
     if gid != 'grp_aaaaaaaa':
         fail('group resolve case-insensitive', gid)
     pass_('CASE_INSENSITIVE_SHORTCUTS')
-    # CLIENT ID / prefix must win over label or hostname collisions.
+    # A name that is also the beginning of another ID names no single Host.
     collision = {
         'schema_version': 2,
         'clients': {
@@ -104,9 +104,12 @@ def test_display_and_match():
             },
         },
     }
-    mid, client = creg.resolve_client(collision, 'abcdef12')
-    if mid != 'abcdef1200112233':
-        fail('CLIENT ID prefix must win over label', mid)
+    try:
+        creg.resolve_client(collision, 'abcdef12')
+        fail('a name and an ID of two Hosts matched')
+    except creg.ClientLookupError as exc:
+        if len(exc.matches) != 2:
+            fail('candidates of a name and an ID', exc.matches)
     host_collision = {
         'schema_version': 2,
         'clients': {
@@ -120,9 +123,23 @@ def test_display_and_match():
             },
         },
     }
-    mid, client = creg.resolve_client(host_collision, '11223344')
-    if mid != '1122334455667788':
-        fail('CLIENT ID prefix must win over hostname', mid)
+    try:
+        creg.resolve_client(host_collision, '11223344')
+        fail('a name and an ID of two Hosts matched')
+    except creg.ClientLookupError as exc:
+        if len(exc.matches) != 2:
+            fail('candidates of a name and an ID', exc.matches)
+    short = {'schema_version': 2, 'clients': {
+        'db11111111111111': {'hostname': 'web', 'label': 'web-server'},
+        'f022222222222222': {'hostname': 'database', 'label': 'db'},
+    }}
+    if creg.resolve_client(short, 'db')[0] != 'f022222222222222':
+        fail('a short name must not select a Host by the beginning of its ID')
+    try:
+        creg.resolve_client(short, 'f022')
+        fail('fewer than 8 characters of an ID must not select a Host')
+    except creg.ClientLookupError:
+        pass
     ids = ['abcdabcd11112222', 'abcdabcd99998888', '24cd7856aabbccdd']
     if creg.unique_short_id('24cd7856aabbccdd', ids) != '24cd7856':
         fail('unique short id')

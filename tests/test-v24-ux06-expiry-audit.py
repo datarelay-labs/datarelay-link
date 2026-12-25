@@ -41,7 +41,8 @@ class ExpiryAudit(unittest.TestCase):
 
     def _rule(self, name, expires=None):
         v24.set_ai_access_rule(self.plane, name, mode="whitelist", source="ops", destination=HOST,
-                               permission="run", enabled=True, oneshot=True, expires=expires)
+                               permission="run", enabled=True, oneshot=True, expires=expires,
+                               confirm=True)  # a longer life widens access
 
     def _audit_text(self, needle=None):
         rows = self.plane.conn.execute(

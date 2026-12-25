@@ -145,27 +145,28 @@ class BoundedZeroTouchTests(unittest.TestCase):
         self.assertFalse(record.get("revoked_at"))
         self.assertEqual(self.alloc.count_active_unused_bootstrap_tickets(self.boot), 1)
 
-    def test_corrupt_ticket_blocks_capacity_calculation(self):
+    def test_corrupt_ticket_counts_as_usable_and_does_not_stop_enrollments(self):
         self._issue(1, label_prefix="corrupt")
         ticket = next(self.boot.glob("*.json"))
         ticket.write_text("{malformed", encoding="utf-8")
-        with self.assertRaisesRegex(RuntimeError, "refusing capacity calculation"):
-            self.alloc.count_active_unused_bootstrap_tickets(self.boot)
-        with self.assertRaisesRegex(RuntimeError, "refusing capacity calculation"):
-            self._issue(1, label_prefix="must-not-issue")
+        self.assertEqual(self.alloc.count_active_unused_bootstrap_tickets(self.boot), 1)
+        self._issue(1, label_prefix="still-issues")
+        self.assertEqual(self.alloc.count_active_unused_bootstrap_tickets(self.boot), 2)
 
-    def test_corrupt_ticket_blocks_batch_revocation(self):
+    def test_batch_revocation_names_the_corrupt_ticket_and_revokes_the_others(self):
         _batch, issued = self.alloc.issue_bootstrap_ticket_batch(
             self.enroll,
             self.boot,
-            [{"services": [], "note": "", "label": "revoke-me"}],
+            [{"services": [], "note": "", "label": "damaged"}, {"services": [], "note": "", "label": "revoke-me"}],
             3600,
             cfg=self.cfg,
             batch_id="batch-corrupt",
         )
         (self.boot / (issued[0][2]["id"] + ".json")).write_text("{malformed", encoding="utf-8")
-        with self.assertRaisesRegex(RuntimeError, "refusing batch revocation"):
+        with self.assertRaisesRegex(RuntimeError, "1 ticket.* were revoked.*" + issued[0][2]["id"]):
             self.alloc.revoke_bootstrap_tickets_by_batch(self.boot, "batch-corrupt")
+        kept = json.loads((self.boot / (issued[1][2]["id"] + ".json")).read_text(encoding="utf-8"))
+        self.assertTrue(kept["revoked_at"])
 
     def test_ticket_directory_scan_failure_blocks_capacity_and_revocation(self):
         batch_id, _issued = self.alloc.issue_bootstrap_ticket_batch(

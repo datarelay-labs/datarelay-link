@@ -56,7 +56,7 @@ REDACTED = "<redacted>"
 PRODUCT_UNITS = (
     "drlink-server", "drlink-allocator", "drlink-access", "drlink-egress", "drlink-tcp-egress", "drlink-frontend",
     "drlink-relay", "drlink-web-authority", "drlink-web-manager", "drlink-mcp-bridge", "drlink-client", "drlink-web-client",
-    "drlink-lifecycle", "drlink-ai-agent",
+    "drlink-lifecycle", "drlink-ai-agent", "drlink-mcp-tls-renew",
 )
 
 

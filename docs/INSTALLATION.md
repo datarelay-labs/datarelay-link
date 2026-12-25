@@ -260,15 +260,15 @@ Data Relay Link does not silently create or modify:
 - cloud security groups;
 - customer firewall/NAT/DNAT rules;
 - DNS-provider records, except the TXT record that proves a wildcard certificate when you store a DNS token for it;
-- OS users/passwords;
+- OS users/passwords, except the locked service accounts that the product creates for its own programs;
 - SSH server configuration;
-- application TLS certificates.
+- TLS certificates of your applications (the product keeps its own management, MCP and web publishing certificates).
 
 Those prerequisites remain operator/environment responsibility unless an explicitly approved future product feature says otherwise.
 
 ## 9. Installation validation
 
-For the [Rust Native Universal MCP candidate](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30), validate a single Rust public MCP service and immutable target-native artifact provenance, with existing Control Plane/Agent/TLS setup preserved. The final installed candidate must not contain a selectable retired Python public MCP server or duplicate route; verify update, restart, diagnostics and artifact-based rollback without state or permission loss. This requirement does not describe the currently installed Python Bridge.
+For the [Rust Native Universal MCP candidate](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30), validate a single Rust public MCP service and immutable target-native artifact provenance, with existing Control Plane/Agent/TLS setup preserved. The final installed candidate must not contain a selectable retired Python public MCP server or duplicate route; verify update, restart, diagnostics and artifact-based rollback without state or permission loss.
 
 A production candidate is not considered installed/qualified merely because bootstrap exits successfully.
 

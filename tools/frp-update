@@ -705,7 +705,7 @@ prepare_new_binary() {
   if [[ "$UPDATE_ROLE" == "client" ]]; then
     # An enrolled Agent installs only qualified artifacts published by its
     # paired DRLink Server. There is no external or GitHub fallback here.
-    local local_info="" origin="" ca="" url="" sums_url="" sums_file="" sums_path=""
+    local local_info="" origin="" ca="" url="" sums_url="" sums_file="" sums_path="" published=""
     if ! declare -F frp_client_server_local_update_origin >/dev/null 2>&1 \
         || ! local_info="$(frp_client_server_local_update_origin 2>/dev/null)" \
         || [[ -z "$local_info" ]]; then
@@ -748,7 +748,7 @@ prepare_new_binary() {
         return 1
       }
       sums_path="frp/${TARGET_VERSION}/frp_${TARGET_VERSION}_$(frp_os)_${FRP_ARCH}.tar.gz"
-      expected="$(python3 - "$sums_file" "$sums_path" <<'PY'
+      published="$(python3 - "$sums_file" "$sums_path" <<'PY'
 import re, sys
 from pathlib import Path
 matches=[]
@@ -765,6 +765,11 @@ PY
         UPDATE_FAIL_CLASS=INTEGRITY_FAILED
         return 1
       }
+      if [[ "$published" != "$expected" ]]; then
+        echo "ERROR: the FRP package of the paired Server is not the tested one; nothing was changed." >&2
+        UPDATE_FAIL_CLASS=INTEGRITY_FAILED
+        return 1
+      fi
       _FRP_SERVER_ARTIFACT_ORIGIN="$origin" _FRP_SERVER_ARTIFACT_CA="$ca" \
         frp_client_server_artifact_curl --fail --silent --show-error \
         --proto '=https' --proto-redir '=https' --retry 3 \
