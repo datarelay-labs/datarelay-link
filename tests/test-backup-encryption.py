@@ -96,8 +96,11 @@ class Tools(unittest.TestCase):
             code, text = run("frp-restore", "--validate", str(target))
             self.assertEqual(code, 1, text)
             self.assertIn("passphrase is wrong", text)
-            del env[seal.PASSPHRASE_FILE]
             code, text = run("frp-backup", str(target), "encrypted")
+            self.assertEqual(code, 1, text)
+            self.assertIn("exists already and is not replaced", text)
+            del env[seal.PASSPHRASE_FILE]
+            code, text = run("frp-backup", str(target) + ".2", "encrypted")
             self.assertEqual(code, 1, text)
             self.assertIn("asked for in a terminal", text)
 

@@ -1482,7 +1482,8 @@ frpctl_nav_workflow manage_host
     def test_codex_audit_generated_guidance_uses_executable_cli_and_current_nouns(self):
         create_client = (ROOT / "tools/frp-create-client").read_text(encoding="utf-8")
         common = (LIB / "frp-common.sh").read_text(encoding="utf-8")
-        self.assertIn("drlink system synchronize", create_client)
+        self.assertIn("sudo drlink system diagnostics", create_client)
+        self.assertNotIn("system synchronize", create_client)  # an Agent command; this tool runs on the Server
         self.assertNotIn("apply with:\\n  system synchronize", create_client)
         self.assertIn("Do not re-enroll Agent Hosts", common)
         self.assertNotIn("Do not re-enroll clients", common)

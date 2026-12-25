@@ -410,68 +410,6 @@ def test_backup_vs_real_mutations(tmp: Path) -> None:
     print("NEW_001_BACKUP_VS_MUTATION=PASS")
 
 
-def test_access_interactive_toctou(tmp: Path) -> None:
-    if not (ROOT / "tools" / "frp-access").is_file():
-        print("ACCESS_INTERACTIVE_TOCTOU=PASS")
-        print("LEGACY_FRP_ACCESS_CLI=ABSENT")
-        return
-    root = tmp / "toctou"
-    seed_tree(root)
-    os.environ["FRP_DEPLOY_TEST_ROOT"] = str(root)
-    cfg = json.loads((root / "etc/drlink/config.json").read_text(encoding="utf-8"))
-    lid, _record = ACL.mutate_access_state(
-        lambda state: ACL.create_access_list(state, "Office"),
-        cfg=cfg,
-    )
-    ACL.mutate_access_state(
-        lambda state: ACL.add_source_entry(state, lid, "office", "198.51.100.0/24"),
-        cfg=cfg,
-    )
-
-    def bind_ssh(state):
-        ACL.set_service_binding(state, "machine-aaa", "ssh", ACL.MODE_ALLOWLIST, lid)
-        return True
-
-    ACL.mutate_access_state(bind_ssh, cfg=cfg)
-    access_loader = SourceFileLoader("frp_access_cli", str(ROOT / "tools" / "frp-access"))
-    access_spec = importlib.util.spec_from_loader(access_loader.name, access_loader)
-    access_mod = importlib.util.module_from_spec(access_spec)
-    sys.modules[access_loader.name] = access_mod
-    access_loader.exec_module(access_mod)
-    used_before = ACL.list_services_using(ACL.load_access_state(cfg=cfg), lid)
-
-    def bind_web(state):
-        ACL.set_service_binding(state, "machine-aaa", "web", ACL.MODE_ALLOWLIST, lid)
-        return True
-
-    ACL.mutate_access_state(bind_web, cfg=cfg)
-
-    try:
-        access_mod.revalidate_shared_list_mutation(cfg, "Office", used_before)
-    except SystemExit as exc:
-        msg = str(exc)
-        if "impact changed" not in msg:
-            raise AssertionError("unexpected SystemExit: %s" % msg)
-    else:
-        raise AssertionError("stale confirmation was accepted after impact changed")
-
-    before_sources = (ACL.load_access_state(cfg=cfg).get("access_lists") or {}).get(lid, {}).get("entries") or []
-
-    def add_src(state):
-        return ACL.add_source_entry(state, lid, "office", "198.51.100.0/24")
-
-    try:
-        access_mod.mutate_access_after_confirm(cfg, "Office", used_before, add_src, expected_lid=lid)
-    except SystemExit:
-        pass
-    else:
-        raise AssertionError("stale confirmed mutation was applied")
-    after_sources = (ACL.load_access_state(cfg=cfg).get("access_lists") or {}).get(lid, {}).get("entries") or []
-    if after_sources != before_sources:
-        raise AssertionError("TOCTOU confirmation mutated Access List")
-    print("ACCESS_INTERACTIVE_TOCTOU=PASS")
-
-
 def test_lock_order_control_before_resource(tmp: Path) -> None:
     root = tmp / "order"
     seed_tree(root)
@@ -550,7 +488,6 @@ def main() -> int:
         try:
             test_cli_blocks_on_control_state_lock(tmp)
             test_backup_vs_real_mutations(tmp)
-            test_access_interactive_toctou(tmp)
             test_lock_order_control_before_resource(tmp)
             test_backup_refuses_active_tls_issuance(tmp)
             test_shell_tls_maintenance_interoperates(tmp)

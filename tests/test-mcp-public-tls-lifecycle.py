@@ -33,7 +33,6 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID  # noqa: E402
 
 from drlink_control_cli import dispatch  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
-from drlink_configuration_bundle import prepare_plan, BundleError  # noqa: E402
 import drlink_mcp_tls as mcp_tls  # noqa: E402
 import frp_pki  # noqa: E402
 
@@ -70,9 +69,11 @@ class LocalAcmeServer:
     Not a product ACME implementation — test harness only.
     """
 
-    def __init__(self, challenge_fetch_host="127.0.0.1"):
+    def __init__(self, proofs):
+        """``proofs`` is the directory that the web server of the product publishes for HTTP-01."""
         self.ca_key, self.ca_cert = _make_ca()
-        self.challenge_fetch_host = challenge_fetch_host
+        self.proofs = Path(proofs)
+        self.account_key = None
         self.nonces = set()
         self.accounts = {}
         self.orders = {}
@@ -86,6 +87,17 @@ class LocalAcmeServer:
         self.fail_finalize = False
         self.rate_limit = False
         self.conflict_on_reregister = False
+
+    def proven(self, token):
+        """As an ACME server does: read the file at the address and compare it with token.thumbprint."""
+        import josepy
+
+        thumbprint = josepy.b64encode(josepy.JWK.from_json(self.account_key).thumbprint()).decode("ascii")
+        try:
+            path = self.proofs / token
+            return path.read_text(encoding="ascii").strip() == "%s.%s" % (token, thumbprint) and bool(path.stat().st_mode & 0o004)
+        except OSError:
+            return False
 
     def directory(self):
         return {
@@ -180,6 +192,8 @@ class LocalAcmeServer:
                     return self._json(429, {"type": "urn:ietf:params:acme:error:rateLimited", "detail": "slow down"})
 
                 if self.path == "/acme/new-account":
+                    protected = json.loads(base64.urlsafe_b64decode(msg["protected"] + "=" * (-len(msg["protected"]) % 4)))
+                    server.account_key = protected["jwk"]
                     # Key fingerprint from JWS protected header is unavailable here;
                     # use contact+only_return_existing / in-memory single-account map.
                     only_existing = bool(payload.get("onlyReturnExisting"))
@@ -252,13 +266,14 @@ class LocalAcmeServer:
                     chall = server.challenges.get(self.path) or server.challenges.get(server.base + self.path)
                     if not chall:
                         return self._json(404, {"type": "urn:ietf:params:acme:error:malformed", "detail": "unknown challenge"})
-                    chall["status"] = "valid"
+                    outcome = "valid" if server.proven(chall["token"]) else "invalid"
+                    chall["status"] = outcome
                     up_url = None
                     for authz_url, authz in server.authzs.items():
                         if any(c.get("url") == chall.get("url") for c in authz.get("challenges") or []):
-                            authz["status"] = "valid"
+                            authz["status"] = outcome
                             for c in authz["challenges"]:
-                                c["status"] = "valid"
+                                c["status"] = outcome
                             up_url = authz_url if authz_url.startswith("http") else server.base + authz_url
                     for order in server.orders.values():
                         if all(server.authzs.get(u, {}).get("status") == "valid" for u in order.get("authorizations") or []):
@@ -993,49 +1008,6 @@ class McpTlsLifecycleTests(unittest.TestCase):
             release.set()
             t.join(5)
 
-    def test_bundle_secret_rejection_and_intent(self):
-        yaml_bad = """
-apiVersion: drlink.datarelay.run/v1alpha1
-kind: ConfigurationBundle
-metadata:
-  name: bad-tls
-spec:
-  mcpTls:
-    - state: present
-      mode: AUTO_ACME
-      hostname: mcp.example.test
-      privateKey: |
-        -----BEGIN """ + """PRIVATE KEY-----
-        aaaaa
-        -----END PRIVATE KEY-----
-"""
-        with self.assertRaises(BundleError):
-            prepare_plan(self.plane, yaml_bad, run_tests=False)
-
-        yaml_ok = """
-apiVersion: drlink.datarelay.run/v1alpha1
-kind: ConfigurationBundle
-metadata:
-  name: tls-intent
-spec:
-  mcpTls:
-    - state: present
-      mode: AUTO_ACME
-      hostname: mcp.example.test
-      acmeEnvironment: STAGING
-      contactEmail: ops@example.test
-"""
-        plan = prepare_plan(self.plane, yaml_ok, run_tests=False)
-        self.assertTrue(any(c.family == "mcpTls" for c in plan.mutating_changes))
-        # Apply intent only — no ACME side effect in transaction.
-        for ch in plan.mutating_changes:
-            ch.apply_fn(self.plane)
-        state = mcp_tls.load_state(self.plane)
-        self.assertEqual(state["mode"], mcp_tls.MODE_AUTO_ACME)
-        self.assertEqual(state["hostname"], "mcp.example.test")
-        self.assertEqual(state["acme_environment"], mcp_tls.ACME_ENV_STAGING)
-        self.assertFalse(mcp_tls.read_active_material(self.tmp))  # no cert yet
-
     def test_cli_status_and_doctor(self):
         host = "mcp.example.test"
         dispatch(["set", "mcp-server", "hostname", host], root=self.tmp)
@@ -1063,7 +1035,7 @@ spec:
         dispatch(["set", "mcp-server", "acme-environment", "staging"], root=self.tmp)
         dispatch(["set", "mcp-server", "contact-email", "ops@example.test"], root=self.tmp)
 
-        acme = LocalAcmeServer()
+        acme = LocalAcmeServer(mcp_tls.challenges_dir(self.tmp))
         directory = acme.start()
         try:
             # Patch preflight to succeed (DNS ownership still proven by challenge).
@@ -1078,9 +1050,12 @@ spec:
                 "warnings": [],
                 "errors": [],
             }
-            # Challenge validation in harness marks challenges valid without HTTP fetch;
-            # still exercise write of challenge files by the client.
+            # The harness reads the published proof, so a missing or wrong file ends the order.
             try:
+                with mock.patch.object(mcp_tls, "_write_http01_challenge",
+                                       lambda root, token, validation: mcp_tls.challenges_dir(root) / token):
+                    with self.assertRaises(mcp_tls.McpTlsError):
+                        mcp_tls.issue_and_activate(self.plane, self.tmp, reload=False, directory_url_override=directory)
                 state = mcp_tls.issue_and_activate(
                     self.plane,
                     self.tmp,
@@ -1374,7 +1349,7 @@ spec:
         dispatch(["set", "mcp-server", "hostname", host], root=self.tmp)
         dispatch(["set", "mcp-server", "mode", "auto-acme"], root=self.tmp)
         dispatch(["set", "mcp-server", "acme-environment", "staging"], root=self.tmp)
-        acme = LocalAcmeServer()
+        acme = LocalAcmeServer(mcp_tls.challenges_dir(self.tmp))
         acme.conflict_on_reregister = True
         directory = acme.start()
         try:

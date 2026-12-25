@@ -963,6 +963,7 @@ class HsiServiceHostnames(unittest.TestCase):
         Path(self.tmp, "etc/frp").mkdir(parents=True, exist_ok=True)
         Path(self.tmp, "etc/frp/client-state.json").write_text("{}\n")
         v24.set_service_object(self.plane, "https", type="tcp", port=443)
+        v24.set_service_object(self.plane, "https-second", type="tcp", port=8443)
         self.plane.conn.execute(
             "INSERT INTO agent_remote_services"
             "(name,destination,service_object,enabled,status,endpoint_host,endpoint_port,"
@@ -982,8 +983,8 @@ class HsiServiceHostnames(unittest.TestCase):
       enabled: true
       publicHostname: new.example.com
     - name: later
-      destination: another-host
-      service: https
+      destination: this-host
+      service: https-second
       enabled: true
       publicHostname: later.example.com
 """

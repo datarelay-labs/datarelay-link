@@ -76,6 +76,9 @@ for rel in (
     end = text.index("\npermissions:", start)
     actual = text[start:end + 1]
     expected = EXPECTED_ON
+    if rel.endswith("lint.yml"):
+        expected += "    # A PR that leaves the draft state is a merge candidate: the complete suite runs on it.\n"
+    expected += "    types: [opened, synchronize, reopened, ready_for_review]\n"
     if rel in (".github/workflows/lint.yml", ".github/workflows/macos-client.yml"):
         # Both workflows retain their explicit manual qualification trigger.
         expected += "  workflow_dispatch:\n"
@@ -160,9 +163,9 @@ for workflow in Path(".github/workflows").glob("*.y*ml"):
     if re.search(r"(?im)^\s*(?:container|services|portability-containers)\s*:|\b(?:docker|podman)\s+(?:run|compose|pull|build|exec|create)\b|\brun-(?:distro-matrix|portability-container)\.sh\b|\b(?:kubectl|kind|minikube|lxc|lxd)\s+(?:run|apply|create|launch|start)\b", workflow_text):
         raise SystemExit(f"{workflow} contains a forbidden test environment")
 
-# Explicit v2.4 integration PRs and qualification/ heads targeting main
-# are owner-requested full functional gates. Ordinary PRs remain bounded.
-v24_job = "  full-functional-v24:\n    if: github.event_name == 'pull_request' && (github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/')))\n"
+# Explicit v2.4 integration PRs, and PRs to main that are no longer a draft or come from
+# qualification/, run the complete suite. Drafts remain bounded.
+v24_job = "  full-functional-v24:\n    if: github.event_name == 'pull_request' && (github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && (!github.event.pull_request.draft || startsWith(github.head_ref, 'qualification/'))))\n"
 if v24_job not in lint or "run: bash tests/run-all.sh" not in lint:
     raise SystemExit("lint.yml missing scoped full functional v2.4 PR gate")
 for job_text in (lint.split(v24_job, 1)[0], lint.split(v24_job, 1)[1]):
@@ -185,7 +188,7 @@ for marker in ("  portable:\n", "      - name: Verify client port\n", "      - n
         raise SystemExit("native asset-only skip must be limited to explicit manual dispatch: " + marker.strip())
 if macos.count("inputs.native_assets_only") != 3:
     raise SystemExit("unexpected native asset-only skip scope")
-if "  apple-silicon:\n    if: github.event_name != 'pull_request' || github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/'))\n" not in macos:
+if "  apple-silicon:\n    if: github.event_name != 'pull_request' || github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && (!github.event.pull_request.draft || startsWith(github.head_ref, 'qualification/')))\n" not in macos:
     raise SystemExit("macOS Apple Silicon qualification must be gated off ordinary PRs")
 windows = Path(".github/workflows/windows-client.yml").read_text(encoding="utf-8")
 # Native Windows qualification is scoped to source-impacting PRs, not
@@ -209,11 +212,11 @@ with tempfile.TemporaryDirectory() as tmp:
     git("init", "-b", "main")
     git("commit", "--allow-empty", "-m", "base")
     base = git("rev-parse", "HEAD")
-    def gate(event="pull_request", target="main", source="fix/example"):
+    def gate(event="pull_request", target="main", source="fix/example", draft="true"):
         output = Path(tmp, "gate-output")
         output.write_text("")
         subprocess.run(["bash", "-c", script], cwd=tmp, check=True,
-                       env=dict(env, EVENT_NAME=event, BASE_REF=target, HEAD_REF=source, GITHUB_OUTPUT=str(output)))
+                       env=dict(env, EVENT_NAME=event, BASE_REF=target, HEAD_REF=source, DRAFT=draft, GITHUB_OUTPUT=str(output)))
         return output.read_text().strip()
     for index, changed in enumerate(("docs/example.md", "dist/bootstrap-client.ps1", "windows/example.ps1", "tests/windows/example.ps1", "scripts/build-bundles.py", ".github/workflows/windows-client.yml", "VERSION")):
         git("checkout", "-B", "main", base)
@@ -226,6 +229,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert gate(source="qualification/example") == "required=true"
         assert gate(target="feature/v2.4.0-final-product-closure") == "required=true"
         assert gate(event="push") == "required=true"
+        assert gate(draft="false") == "required=true", "a PR to main that is no longer a draft"
     git("checkout", "--detach", base)
     assert gate() == "required=true", "ambiguous history must fail safe"
 if "  linux-pwsh-cross:\n" not in windows:
@@ -482,7 +486,9 @@ bad = {
     "artifacts": {"a": {"path": "x", "sha256": "a"*64}},
 }
 errs = validate_manifest_dict(bad)
-assert errs, errs
+assert "stable manifest requires source_head" in errs, errs
+errs = validate_manifest_dict(dict(bad, source_head="0" * 40))
+assert "stable manifest requires source_head" not in errs, errs
 print("OK")
 PY
 pass "FAIL_CLOSED_PROVENANCE"

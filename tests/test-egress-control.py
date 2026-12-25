@@ -69,6 +69,10 @@ def _seed_internet_allow(root: Path, *, extra: bool = False) -> None:
             ("allow-http", "allowed-host", "http"),
             ("allow-https", "allowed-host", "https"),
         ]
+        # Allowed by policy, so that only the check of their addresses can refuse them.
+        for name in ("private", "mixed", "cgnat"):
+            v24.set_network_object(plane, name + "-host", type="fqdn", value=name + ".test", oneshot=True)
+            rules.append(("allow-" + name, name + "-host", "http"))
         if extra:
             v24.set_network_object(plane, "dual-host", type="fqdn", value="dual.test", oneshot=True)
             v24.set_service_object(plane, "https-alt", type="tcp", port=8443, oneshot=True)
@@ -734,10 +738,6 @@ class EgressProxyFunctionalTests(unittest.TestCase):
         self.assertEqual(self.origin.session_count(), 0)
 
     def test_private_dns_denied(self):
-        EG.mutate_egress_state(
-            lambda s: EG.add_destination(s, "test", "private.test", 80, protocol="http"),
-            path=self.state_path,
-        )
         req = (
             b"GET http://private.test/ HTTP/1.1\r\n"
             b"Host: private.test\r\n"
@@ -746,13 +746,10 @@ class EgressProxyFunctionalTests(unittest.TestCase):
         )
         resp = self._raw(req)
         self.assertTrue(resp.startswith(b"HTTP/1.1 403") or resp.startswith(b"HTTP/1.1 502"), resp[:80])
+        self.assertIn(EG.AUDIT_DNS_UNSAFE, self._conn_log(), "refused for its address, not by policy")
         self.assertEqual(len(self.connect_calls), 0)
 
     def test_mixed_dns_denied(self):
-        EG.mutate_egress_state(
-            lambda s: EG.add_destination(s, "test", "mixed.test", 80, protocol="http"),
-            path=self.state_path,
-        )
         req = (
             b"GET http://mixed.test/ HTTP/1.1\r\n"
             b"Host: mixed.test\r\n"
@@ -761,6 +758,7 @@ class EgressProxyFunctionalTests(unittest.TestCase):
         )
         resp = self._raw(req)
         self.assertTrue(resp.startswith(b"HTTP/1.1 403") or resp.startswith(b"HTTP/1.1 502"), resp[:80])
+        self.assertIn(EG.AUDIT_DNS_UNSAFE, self._conn_log(), "refused for its address, not by policy")
         self.assertEqual(len(self.connect_calls), 0)
 
     def test_host_header_mismatch_denied(self):
@@ -1143,10 +1141,6 @@ class EgressAdversarialTests(EgressProxyFunctionalTests):
         self.assertFalse(self._upstream_saw(hello))
 
     def test_cgnat_dns_blocked(self):
-        EG.mutate_egress_state(
-            lambda s: EG.add_destination(s, "test", "cgnat.test", 80, protocol="http"),
-            path=self.state_path,
-        )
         req = (
             b"GET http://cgnat.test/ HTTP/1.1\r\n"
             b"Host: cgnat.test\r\n"
@@ -1155,6 +1149,7 @@ class EgressAdversarialTests(EgressProxyFunctionalTests):
         )
         resp = self._raw(req)
         self.assertTrue(resp.startswith(b"HTTP/1.1 403") or resp.startswith(b"HTTP/1.1 502"), resp[:80])
+        self.assertIn(EG.AUDIT_DNS_UNSAFE, self._conn_log(), "refused for its address, not by policy")
         self.assertEqual(len(self.connect_calls), 0)
 
     def test_malformed_uri_port(self):
@@ -1645,6 +1640,24 @@ class EgressHardeningFeatureTests(unittest.TestCase):
         while time.time() < deadline and "POST_CONNECT_TLS_IDENTITY_DENY" not in self._conn_log():
             time.sleep(0.05)
         self.assertIn("POST_CONNECT_TLS_IDENTITY_DENY", self._conn_log())
+
+    def test_https_non443_refuses_another_or_no_sni(self):
+        body = b"\x03\x03" + (b"\x00" * 32) + b"\x00" + b"\x00\x02\x00\x2f" + b"\x01\x00"
+        handshake = b"\x01" + len(body).to_bytes(3, "big") + body
+        without = b"\x16\x03\x01" + len(handshake).to_bytes(2, "big") + handshake
+        for name, hello in (("another", build_client_hello("blocked.example.com")), ("none", without)):
+            with self.subTest(sni=name):
+                before = self._conn_log().count("POST_CONNECT_TLS_IDENTITY_DENY")
+                with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5) as sock:
+                    sock.sendall(b"CONNECT allowed.test:8443 HTTP/1.1\r\nHost: allowed.test:8443\r\n\r\n")
+                    sock.settimeout(3)
+                    self.assertTrue(sock.recv(4096).startswith(b"HTTP/1.1 200"))
+                    sock.sendall(hello)
+                    deadline = time.time() + 5
+                    while time.time() < deadline and self._conn_log().count("POST_CONNECT_TLS_IDENTITY_DENY") == before:
+                        time.sleep(0.05)
+                self.assertEqual(self._conn_log().count("POST_CONNECT_TLS_IDENTITY_DENY"), before + 1)
+                self.assertNotIn(hello, self.origin.total_bytes())
 
     def test_https_non443_sni_required(self):
         hello = build_client_hello("allowed.test")

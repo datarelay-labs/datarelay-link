@@ -452,6 +452,8 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         self.plane.set_rule_service("remote", "allow-office", "tcp", 22)
         self.plane.set_rule_action("remote", "allow-office", "allow")
         self.plane.set_rule_enabled("remote", "allow-office", True)
+        import drlink_v24
+        drlink_v24.ensure_policy_mode(self.plane, "remote", "whitelist", oneshot=True)
         self.plane.close()
         plugin_path = ROOT / "server" / "frp-access-plugin.py"
         spec = importlib.util.spec_from_file_location("frp_access_plugin_test", str(plugin_path))
@@ -479,6 +481,8 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         self.assertIsNotNone(plane)
         result = self._authorize_via_cache()
         self.assertEqual(result["decision"], self.RP.DECISION_ALLOW)
+        self.assertIn("allow-office", json.dumps(result, default=str), "allowed by the rule, not for want of a policy")
+        self.assertEqual(self._authorize_via_cache("203.0.113.9")["decision"], self.RP.DECISION_DENY)
 
     def test_missing_db_fail_closed(self):
         result = self._authorize_via_cache()

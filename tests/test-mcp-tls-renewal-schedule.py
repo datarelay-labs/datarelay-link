@@ -33,6 +33,31 @@ class RenewalScheduleTests(unittest.TestCase):
         body = text.split("\nfrp_server_apply_project_upgrade() {", 1)[1]
         self.assertLess(body.index("frp_server_health_mcp_bridge"), body.index("frp_server_upgrade_schedule_renewal"))
 
+    def test_the_function_restarts_an_enabled_timer_only(self):
+        text = (ROOT / "lib/frp-server-upgrade.sh").read_text(encoding="utf-8")
+        body = text.split("\nfrp_server_upgrade_schedule_renewal() {", 1)[1].split("\n}\n", 1)[0]
+        for enabled, restart, wanted, warned in ((0, 0, ["daemon-reload", "restart drlink-mcp-tls-renew.timer"], False),
+                                                 (0, 1, ["daemon-reload", "restart drlink-mcp-tls-renew.timer"], True),
+                                                 (1, 0, [], False)):
+            with self.subTest(enabled=enabled, restart=restart):
+                script = """
+frp_server_skip_systemd() { return 1; }
+frp_server_systemctl() {
+  case "$1" in
+    is-enabled) [[ "$3" == drlink-mcp-tls-renew.timer ]] || return 9; return %d ;;
+    restart) echo "$*"; return %d ;;
+    *) echo "$*" ;;
+  esac
+}
+schedule() {%s
+}
+schedule
+""" % (enabled, restart, body)
+                done = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=20)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.splitlines(), wanted)
+                self.assertEqual("renewal is not scheduled" in done.stderr, warned)
+
     @unittest.skipUnless(Path("/run/systemd/system").is_dir(), "systemd host")
     def test_status_names_a_timer_without_a_next_run(self):
         for active, realtime, monotonic, scheduled in (

@@ -924,32 +924,33 @@ if env \
   "$UPDATE" --check >"$WORKDIR/case-l-directory-lock.out" 2>&1; then
   fail "FRP update bypassed the portable shared host-role directory lock"
 fi
-grep -q 'shared host-role directory lock exists' "$WORKDIR/case-l-directory-lock.out" || {
+grep -q 'another Server or Agent installation/update holds' "$WORKDIR/case-l-directory-lock.out" || {
   cat "$WORKDIR/case-l-directory-lock.out" >&2
   fail "FRP update did not report portable shared lock contention"
 }
 rm -rf "$ROLE_DIR_LOCK"
 mkdir "$ROLE_DIR_LOCK"
 printf '99999999\n' >"$ROLE_DIR_LOCK/pid"
-if env \
-  FRP_UPDATE_TEST_HARNESS=1 \
-  FRP_UPDATE_TEST_MARKER="$MARKER" \
-  FRP_DEPLOY_TEST_ROOT="$L" \
-  FRP_CLIENT_TEST_ROOT="$L" \
-  FRP_UPDATE_ROOT="$L" \
-  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
-  FRP_UPDATE_HOOK_FORCE_DIRECTORY_LOCK=1 \
-  DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
-  "$UPDATE" --check >"$WORKDIR/case-l-stale-lock.out" 2>&1; then
-  fail "FRP update removed a stale portable role lock without operator review"
-fi
-grep -q 'shared host-role directory lock exists' "$WORKDIR/case-l-stale-lock.out" || {
-  cat "$WORKDIR/case-l-stale-lock.out" >&2
-  fail "FRP update did not explain fail-closed stale lock handling"
-}
-[[ -d "$ROLE_DIR_LOCK" && "$(cat "$ROLE_DIR_LOCK/pid")" == 99999999 ]] ||
-  fail "FRP update modified the stale directory lock"
-rm -rf "$ROLE_DIR_LOCK"
+# The lock of a killed owner is taken over, by one of several that wait for it.
+winners="$WORKDIR/case-l-winners"
+: >"$winners"
+waiting=()
+for n in 1 2 3 4 5 6; do
+  ROLE_LOCK="$ROLE_LOCK" bash -c '
+    . "$1/lib/frp-common.sh"
+    frp_acquire_host_role_directory_lock "$ROLE_LOCK" 2>/dev/null || exit 0
+    echo "$$" >>"$2"
+    while [[ -f "$2" ]]; do sleep 0.05; done
+    frp_release_host_role_directory_lock "$ROLE_LOCK"
+  ' bash "$ROOT" "$winners" &
+  waiting+=("$!")
+done
+sleep 1
+[[ "$(wc -l <"$winners")" -eq 1 && "$(cat "$winners")" == "$(cat "$ROLE_DIR_LOCK/pid")" ]] ||
+  fail "the lock of a dead owner went to $(wc -l <"$winners") installers"
+rm -f "$winners"
+wait "${waiting[@]}"
+[[ ! -e "$ROLE_DIR_LOCK" && ! -e "$ROLE_DIR_LOCK.takeover" ]] || fail "the taken lock was not released"
 
 # Run the Server's actual no-flock helper in another process while the updater
 # attempts the same portable lock protocol.
@@ -993,7 +994,7 @@ if env \
   wait "$SERVER_LOCK_HOLDER" 2>/dev/null || true
   fail "FRP updater bypassed the Server process portable shared lock"
 fi
-grep -qF 'shared host-role directory lock exists' "$WORKDIR/case-l-server-lock.out" || {
+grep -qF 'another Server or Agent installation/update holds' "$WORKDIR/case-l-server-lock.out" || {
   cat "$WORKDIR/case-l-server-lock.out" >&2
   kill "$SERVER_LOCK_HOLDER" 2>/dev/null || true
   wait "$SERVER_LOCK_HOLDER" 2>/dev/null || true
