@@ -75,12 +75,38 @@ fi
 pass "UPDATE_STOPS_AT_A_FAILED_COPY"
 
 # The Server version is asked over the way of management; without an answer the reason is told.
-printf '{"allocator_url": "https://relay.example/enroll"}\n' >"$FRP_CLIENT_TEST_ROOT/etc/frp/client-state.json"
-touch "$FRP_CLIENT_TEST_ROOT/etc/drlink/allocator-ca.crt" "$FRP_CLIENT_TEST_ROOT/etc/frp/allocator-ca.crt"
-frp_client_server_artifact_curl() { printf '{"project_version": "2.4.0"}'; }
+# This Server has a certificate that only the CA of the enrollment confirms.
+python3 - "$ROOT" "$WORK" "$FRP_CLIENT_TEST_ROOT/etc" <<'PY' &
+import http.server, json, shutil, ssl, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/lib")
+import frp_pki
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == "/healthz" else 404)
+        self.end_headers()
+        self.wfile.write(b'{"project_version": "2.4.0"}')
+    def log_message(self, *_args): pass
+pki = frp_pki.ensure_pki(sys.argv[2] + "/pki", "127.0.0.1")
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(pki["server_crt"], pki["server_key"])
+server.socket = context.wrap_socket(server.socket, server_side=True)
+shutil.copy(pki["ca_crt"], sys.argv[3] + "/drlink/allocator-ca.crt")
+state = Path(sys.argv[3] + "/frp/client-state.json")
+state.with_suffix(".new").write_text(json.dumps({"allocator_url": "https://127.0.0.1:%d/enroll" % server.server_port}))
+state.with_suffix(".new").replace(state)
+server.serve_forever()
+PY
+health=$!
+trap 'kill "$health" 2>/dev/null || true; rm -rf "$WORK"' EXIT
+rm -f "$FRP_CLIENT_TEST_ROOT/etc/frp/client-state.json"
+for _ in {1..300}; do [[ -f "$FRP_CLIENT_TEST_ROOT/etc/frp/client-state.json" ]] && break; sleep .1; done
 if frp_client_require_server_compatible_for_upgrade 2.5.0 >/dev/null 2>&1; then fail "an Agent may be newer than its Server"; fi
-frp_client_require_server_compatible_for_upgrade 2.4.0 || fail "an equal version is refused"
-frp_client_server_artifact_curl() { echo "curl: (28) Connection timed out" >&2; return 28; }
+said="$(frp_client_require_server_compatible_for_upgrade 2.4.0 2>&1)" || fail "an equal version is refused"
+[[ -z "$said" ]] || fail "the version of the Server was not read: $said"
+kill "$health"
+frp_client_server_artifact_curl() { printf 'curl: (28) Connection timed out\nMore details here\n' >&2; return 28; }
 said="$(frp_client_require_server_compatible_for_upgrade 2.5.0 2>&1)" || fail "an unreachable Server stops a repair"
 [[ "$said" == *'Connection timed out'* ]] || fail "the unread version is not reported"
 pass "SERVER_VERSION_BEFORE_AGENT_UPDATE"

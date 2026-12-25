@@ -6678,9 +6678,9 @@ frp_client_require_server_compatible_for_upgrade() {
   if [[ -f "$ca" ]]; then
     # The same way that management takes, a saved customer proxy included.
     resp="$(_FRP_SERVER_ARTIFACT_ORIGIN="$origin" _FRP_SERVER_ARTIFACT_CA="$ca" \
-      frp_client_server_artifact_curl --proto '=https' --proto-redir '=https' --silent --show-error \
+      frp_client_server_artifact_curl --proto '=https' --proto-redir '=https' --cacert "$ca" --silent --show-error \
       --fail --max-time 15 "$health" 2>&1)" || {
-      echo "WARNING: the version of the Server could not be read (${resp##*$'\n'})." >&2
+      echo "WARNING: the version of the Server could not be read ($(grep -m1 '^curl:' <<<"$resp" || printf '%s' "${resp##*$'\n'}"))." >&2
       echo "An Agent must not be newer than its Server: update the Server first." >&2
       return 0
     }
