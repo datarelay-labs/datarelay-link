@@ -1119,6 +1119,12 @@ for attempt in 1 2; do
     grep -q 'proxy_pass http://127.0.0.1:18544;' "$EXT/etc/drlink/frontend.conf" || fail "check changed config"
   fi
   run_local "$EXT" >"$WORKDIR/ext-$attempt.out" || fail "external vhost update $attempt"
+  # The registry.json of 2.3 is taken over once, whole: only it holds the identity of the Agents.
+  cmp "$EXT/var/lib/drlink/registry.json" "$EXT/var/lib/drlink/runtime/client-inventory.json" >/dev/null ||
+    fail "inventory of 2.3 not taken over (update $attempt)"
+  [[ "$(stat -c %a "$EXT/var/lib/drlink/runtime/client-inventory.json")" == 600 ]] || fail "inventory mode"
+  [[ "$(grep -c '^CLIENT_INVENTORY_MIGRATED' "$WORKDIR/ext-$attempt.out")" == "$((2 - attempt))" ]] ||
+    fail "inventory of 2.3 taken over at update $attempt"
   grep -q 'server_name external.example.test;' "$EXT/etc/drlink/frontend.conf" || fail "external vhost lost"
   grep -q "proxy_pass http://127.0.0.1:$port;" "$EXT/etc/drlink/frontend.conf" || fail "external backend lost"
   [[ "$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")" == "$EXT_MANIFEST_HASH" ]] || fail "operator extension changed"
@@ -1172,6 +1178,15 @@ assert_runtime_matches_disk "$RB_OAUTH" drlink-frontend \
   "$RB_OAUTH/etc/drlink/frontend.conf"
 grep -q 'Agent Host re-enrollment: NOT REQUIRED' "$WORKDIR/rb-oauth.out" &&
   fail "failed update reported re-enroll success"
+# 2.3 goes on with registry.json. The next update must start from that, not from what the failed one made.
+for made in drlink.db runtime/client-inventory.json; do
+  [[ ! -e "$RB_OAUTH/var/lib/drlink/$made" ]] || fail "the failed update left $made"
+done
+sed -i 's/"machine-a"/"machine-b"/' "$RB_OAUTH/var/lib/drlink/registry.json"
+run_local "$RB_OAUTH" >"$WORKDIR/rb-retry.out" || fail "update after a failed one"
+grep -q '"machine-b"' "$RB_OAUTH/var/lib/drlink/runtime/client-inventory.json" || fail "stale inventory after a failed update"
+[[ "$(python3 -c 'import sqlite3, sys; print(*[r[0] for r in sqlite3.connect(sys.argv[1]).execute("SELECT id FROM clients")])' \
+  "$RB_OAUTH/var/lib/drlink/drlink.db")" == "machine-b" ]] || fail "stale hosts after a failed update"
 pass "PROJECT_UPDATE_MCP_FRONTEND_ROLLBACK_RUNTIME"
 
 # Local-source identity is a separate helper. Generic/protected digests stay

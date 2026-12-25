@@ -1190,6 +1190,30 @@ PY
 # Seal the pre-update snapshot as the single software rollback point.  A failure
 # here never fails the update: it only means `system update rollback` will find
 # no rollback point on this host.
+# The state of 2.4 that an update from 2.3 makes: 2.3 knows neither file and goes on with registry.json.
+# A rollback removes them, so that the next update starts from what 2.3 did in the meantime.
+frp_server_upgrade_note_new_state() {
+  local snapshot="$1" rel
+  [[ -f "$(frp_server_fs /var/lib/drlink/registry.json)" ]] || return 0
+  [[ ! -e "$(frp_server_fs /var/lib/drlink/drlink.db)" ]] || return 0
+  for rel in var/lib/drlink/drlink.db var/lib/drlink/runtime/client-inventory.json; do
+    [[ -e "$(frp_server_fs "/$rel")" ]] || printf '%s\n' "$rel"
+  done >"$snapshot/state-made-by-update"
+}
+
+frp_server_upgrade_remove_new_state() {
+  local list="$1/state-made-by-update" rel path
+  [[ -f "$list" ]] || return 0
+  while IFS= read -r rel; do
+    case "$rel" in
+      var/lib/drlink/drlink.db | var/lib/drlink/runtime/client-inventory.json) ;;
+      *) continue ;;
+    esac
+    path="$(frp_server_fs "/$rel")"
+    rm -f -- "$path" "$path-wal" "$path-shm" || return 1
+  done <"$list"
+}
+
 frp_server_upgrade_record_rollback_point() {
   local snapshot="$1" py root
   if [[ -n "${BASE_DIR:-}" && -f "$BASE_DIR/lib/frp_software_rollback.py" ]]; then
@@ -1335,6 +1359,9 @@ frp_server_upgrade_rollback() {
     return 1
   fi
   frp_restore_previous_artifacts "$snapshot"
+  if ! frp_server_upgrade_remove_new_state "$snapshot"; then
+    echo "WARNING: state of the failed update is still in /var/lib/drlink (drlink.db, runtime/client-inventory.json); remove both before the next update." >&2
+  fi
   frp_txn_clear server
   echo "LIVE_PROJECT_FILES_RESTORED=YES"
   echo "PENDING_MARKER_CLEARED=YES"
@@ -1610,6 +1637,8 @@ try:
         ur = importlib.util.module_from_spec(spec)
         sys.modules["drlink_upgrade_reconcile"] = ur
         spec.loader.exec_module(ur)
+        if ur.take_over_legacy_inventory(deploy):
+            print("CLIENT_INVENTORY_MIGRATED source=registry.json")
         rec = ur.reconcile_control_plane(plane, root=str(deploy), connected=False)
         if rec.get("ok") and rec.get("applied"):
             print("CONTROL_DB_RECONCILED clients=%s hosts=%s" % (
@@ -1986,6 +2015,7 @@ frp_server_apply_project_upgrade() {
   FRP_INSTALL_SNAPSHOT="$snapshot"
   local external_baseline="$snapshot/external-ingress-before.json"
   frp_server_create_snapshot "$snapshot" || return 1
+  frp_server_upgrade_note_new_state "$snapshot" || return 1
   if frp_server_upgrade_is_single443 && ! frp_server_skip_systemd; then
     if ! (umask 077; python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
         --external-root "$(frp_server_fs /)" --external-health-snapshot >"$external_baseline" && sync -f "$external_baseline"); then

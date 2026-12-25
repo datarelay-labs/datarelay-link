@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -114,6 +115,35 @@ def _has_clients(db_file: Path) -> bool:
             conn.close()
     except sqlite3.Error:
         return False  # the caller opens the same database and reports its state
+
+
+def take_over_legacy_inventory(root) -> bool:
+    """Make the registry.json of 2.3 the inventory of this version, once. True when it was taken over.
+
+    Only this file holds the management identity of each Agent; the control database does not. The
+    allocator reads nothing but the new file. Once the hosts are in the control database the old file
+    no longer counts: it can be older than what the Server did since.
+    """
+    from frp_control_locks import durable_replace
+
+    base = Path(root) if root else Path("/")
+    legacy = base / "var/lib/drlink/registry.json"
+    current = base / "var/lib/drlink/runtime/client-inventory.json"
+    if current.exists() or not legacy.is_file() or _has_clients(base / "var/lib/drlink/drlink.db"):
+        return False
+    current.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=current.name + ".", suffix=".tmp", dir=str(current.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(legacy.read_bytes())
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        durable_replace(tmp, current)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return True
 
 
 def load_authoritative_registry(
