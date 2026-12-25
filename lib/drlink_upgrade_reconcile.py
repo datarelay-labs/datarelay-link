@@ -41,6 +41,8 @@ MGMT_MAC_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 # Tests may assign a callable(stage: str). Production leaves this unset.
 _MIGRATION_CHECKPOINT = None
 LEGACY_CLIENT_METADATA_MARKER = "legacy_v23_client_metadata_migrated"
+# One per policy: the v2.3 files stay on disk, so without it every start would write their rules again.
+LEGACY_POLICY_MARKER = "legacy_v23_policy_migrated:"
 
 
 def _truthy(value: Any) -> bool:
@@ -1686,48 +1688,35 @@ def _rule_service_name(plane: ControlPlane, rule_id: str) -> str:
     return str(sobj["name"]) if sobj else ""
 
 
-def _projection_satisfied(plane: ControlPlane, family: str, rules: list[dict], *, restrictive: bool) -> bool:
-    if not restrictive:
-        return True
+def _legacy_policy_done(plane: ControlPlane, family: str) -> bool:
+    row = plane.conn.execute("SELECT value FROM system_meta WHERE key = ?", (LEGACY_POLICY_MARKER + family,)).fetchone()
+    return row is not None and str(row["value"]) == "1"
+
+
+def _legacy_policy_steps(plane: ControlPlane, registry: dict) -> tuple[Optional[dict], dict]:
+    """What is left of the v2.3 policy migration: the plan and, for each open policy, ``migrate`` or ``adopt``.
+
+    A policy that already has a mode was migrated by a version without the marker, or set by the operator. What it says
+    now is what counts: rules the operator changed, disabled or deleted stay that way.
+    """
     import drlink_v24 as v24
 
-    pol = v24.get_access_policy(plane, family)
-    if pol.get("mode") != "whitelist":
-        return False
-    if str(pol.get("enforcement") or "enabled").lower() != "enabled":
-        return False
-    existing = {
-        str(row["name"])
-        for row in plane.conn.execute("SELECT name FROM policy_rules WHERE plane = ?", (family,))
-    }
-    wanted = {rule["name"] for rule in rules}
-    if existing != wanted:
-        return False
-    for rule in rules:
-        row = plane._get_rule(family, rule["name"])
-        if row is None or not row["enabled"]:
-            return False
-        if _rule_ref_names(plane, row["id"], "rule_sources") != set(rule["sources"]):
-            return False
-        if _rule_ref_names(plane, row["id"], "rule_destinations") != {rule["destination"]}:
-            return False
-        if _rule_service_name(plane, row["id"]) != rule["service"]:
-            return False
-    return True
+    steps = {family: "migrate" if v24.get_access_policy(plane, family).get("mode") is None else "adopt"
+             for family in ("remote", "internet") if not _legacy_policy_done(plane, family)}
+    if not steps:
+        return None, {}
+    try:
+        plan = _plan_legacy_policy(plane, registry)
+    except ControlPlaneError:
+        if "migrate" in steps.values():
+            raise
+        return None, steps  # Unreadable old files do not matter to a policy that no longer comes from them.
+    return plan, {family: step for family, step in steps.items() if plan[family + "_restrictive"]}
 
 
 def legacy_policy_pending(plane: ControlPlane, registry: dict) -> bool:
-    """True when restrictive legacy policy is not yet the canonical projection."""
-    plan = _plan_legacy_policy(plane, registry)
-    if not plan["remote_restrictive"] and not plan["internet_restrictive"]:
-        return False
-    remote_ok = _projection_satisfied(
-        plane, "remote", plan["remote_rules"], restrictive=plan["remote_restrictive"]
-    )
-    internet_ok = _projection_satisfied(
-        plane, "internet", plan["internet_rules"], restrictive=plan["internet_restrictive"]
-    )
-    return not (remote_ok and internet_ok)
+    """True while a restrictive v2.3 policy is not recorded as migrated."""
+    return bool(_legacy_policy_steps(plane, registry)[1])
 
 
 def legacy_restrictive_unmigrated(plane: ControlPlane, family: str) -> bool:
@@ -1735,9 +1724,12 @@ def legacy_restrictive_unmigrated(plane: ControlPlane, family: str) -> bool:
 
     Corrupt or unsupported legacy files are treated as unmigrated so evaluation
     cannot fall open to No Policy ALLOW. After a successful projection the plane
-    mode is whitelist and this latch is not consulted.
+    mode is whitelist and this latch is not consulted. A policy that was migrated
+    and that the operator reset afterwards has no mode by the operator's choice.
     """
     try:
+        if _legacy_policy_done(plane, family):
+            return False
         if family == "remote":
             access = _load_access_state(plane)
             if access is None:
@@ -1832,29 +1824,31 @@ def _apply_rule_set(plane: ControlPlane, family: str, rules: list[dict], *, rest
         _checkpoint("legacy-policy-rule")
 
 
+def _correct_lan_destinations(plane: ControlPlane, rules: list[dict]) -> None:
+    """Earlier 2.4 builds named the Managed Host as destination of a LAN service. Only an otherwise unchanged rule is corrected."""
+    import drlink_v24 as v24
+
+    for rule in rules:
+        old = rule.get("legacy_destination", rule["destination"])
+        row = plane._get_rule("remote", rule["name"])
+        if old == rule["destination"] or row is None:
+            continue
+        if (_rule_ref_names(plane, row["id"], "rule_sources") == set(rule["sources"])
+                and _rule_ref_names(plane, row["id"], "rule_destinations") == {old}
+                and _rule_service_name(plane, row["id"]) == rule["service"]):
+            v24.set_access_rule(plane, "remote", rule["name"], destination=rule["destination"],
+                                enabled=bool(row["enabled"]), oneshot=True)
+
+
 def _apply_legacy_policy(plane: ControlPlane, registry: dict) -> None:
-    plan = _plan_legacy_policy(plane, registry)
-    if _projection_satisfied(
-        plane, "remote", plan["remote_rules"], restrictive=plan["remote_restrictive"]
-    ) and _projection_satisfied(
-        plane, "internet", plan["internet_rules"], restrictive=plan["internet_restrictive"]
-    ):
-        return
-    remote_rules = plan['remote_rules']
-    if any(rule['destination'] != rule.get('legacy_destination', rule['destination']) for rule in remote_rules):
-        historical = [dict(rule, destination=rule.get('legacy_destination', rule['destination']))
-                      for rule in remote_rules]
-        import drlink_v24 as v24
-        remote = v24.get_access_policy(plane, 'remote')
-        if (remote.get('mode') is not None
-                and not _projection_satisfied(plane, 'remote', remote_rules, restrictive=plan['remote_restrictive'])
-                and not _projection_satisfied(plane, 'remote', historical, restrictive=plan['remote_restrictive'])):
-            raise _legacy_policy_error(
-                'Existing Remote Access policy differs from both the canonical and historical migration '
-                'projection. Operator modifications were preserved; review the policy before reconciliation.'
-            )
-    _apply_rule_set(plane, "remote", plan["remote_rules"], restrictive=plan["remote_restrictive"])
-    _apply_rule_set(plane, "internet", plan["internet_rules"], restrictive=plan["internet_restrictive"])
+    plan, steps = _legacy_policy_steps(plane, registry)
+    for family, step in steps.items():
+        if step == "migrate":
+            _apply_rule_set(plane, family, plan[family + "_rules"], restrictive=True)
+        elif family == "remote" and plan is not None:
+            _correct_lan_destinations(plane, plan["remote_rules"])
+        plane.conn.execute("INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, '1')",
+                           (LEGACY_POLICY_MARKER + family,))
 
 
 def legacy_enrolled_lan_projection_repairs(plane: ControlPlane, registry: dict) -> list:
@@ -2139,10 +2133,7 @@ def apply_upgrade_reconciliation(
                     status, reason, _stale = effective_remote_service_status(plane, pub, meta, owners)
                 _apply_health(plane, pub, meta, status, reason)
 
-            from drlink_runtime_policy import build_proxy_map
-
             _apply_legacy_policy(plane, registry)
-            build_proxy_map(plane)
             return {
                 "entity": {"type": "upgrade-reconcile", "id": "control-plane", "name": "control-plane"},
                 "operation": "reconcile",
