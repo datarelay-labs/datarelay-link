@@ -3,7 +3,7 @@
   "project_version": "2.4.0",
   "frp_version": "0.71.0",
   "channel": "development",
-  "git_ref": "cb9e6e2815c9eca650a984a3f57a894886c6d2d4",
+  "git_ref": "b787a8fa81d1e43e62672f869346fb34a73c4d48",
   "owner": "datarelay-labs",
   "repo": "datarelay-link",
   "https_raw_base": "https://raw.githubusercontent.com/datarelay-labs/datarelay-link",
@@ -66,20 +66,20 @@
     "bootstrap-client.sh": {
       "path": "dist/bootstrap-client.sh",
       "url_path": "dist/bootstrap-client.sh",
-      "sha256": "1a0a55905c9bceaec87d2da5fa4a78a4c8bd11494e3266d9dc3050762dd4df60",
-      "size": 9147677
+      "sha256": "739f054aed0e89787a6379bb6d706beeb5299ea928c13cadb10e6bb5a04a4a10",
+      "size": 9149553
     },
     "bootstrap-client.ps1": {
       "path": "dist/bootstrap-client.ps1",
       "url_path": "dist/bootstrap-client.ps1",
-      "sha256": "9359b6832a596c3b7f08e45fd5a0adaac0d140c12542716625b0807b81d1177a",
+      "sha256": "f0a4992b0c2decb2b8f36a9bdc0e96ee3ab240e7f570c40cc4adfb9c88e426f2",
       "size": 933488
     },
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "2c37f98220b3ea00bd7e1fb2aaf57ed6648f8db81af4d34fa9bade8fa1e1b14d",
-      "size": 101517775
+      "sha256": "fb5c152d36fc08235371f7bc893845e1a37e0a4cf5ba1049be21ceb39acda9e5",
+      "size": 101519898
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
@@ -96,19 +96,19 @@
     "bootstrap-server-online.sh": {
       "path": "dist/bootstrap-server-online.sh",
       "url_path": "dist/bootstrap-server-online.sh",
-      "sha256": "a46a4fcd72d445a75c2696af1026e52187c232b8ef08d7a6cb84054bbf72501c",
+      "sha256": "10c9d1e86cdf9f4d5ad753732a916eb1820e23a22cdc6327cf6bb7bbb0577a80",
       "size": 6389
     },
     "bootstrap-server-core.tar": {
       "path": "dist/bootstrap-server-core.tar",
       "url_path": "dist/bootstrap-server-core.tar",
-      "sha256": "944dc55152794aaa6586e2495b80c3183a110c3c2e5dca16ba04eeac5bac69b7",
-      "size": 14837760
+      "sha256": "beab798c35389c7f11965d46507bb2907b68a4143ce4f1c420b8a06b8e4a0c9f",
+      "size": 14848000
     }
   },
-  "source_head": "cb9e6e2815c9eca650a984a3f57a894886c6d2d4",
+  "source_head": "b787a8fa81d1e43e62672f869346fb34a73c4d48",
   "features": {
     "mcp_included": true
   },
-  "immutable_source_ref": "cb9e6e2815c9eca650a984a3f57a894886c6d2d4"
+  "immutable_source_ref": "b787a8fa81d1e43e62672f869346fb34a73c4d48"
 }
