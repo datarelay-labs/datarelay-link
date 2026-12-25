@@ -26,6 +26,7 @@ class ActivationExitSemantics(unittest.TestCase):
                  mock.patch.object(cli.v24, "resolve_agent_pending_web_for_edit", return_value=None), \
              mock.patch.object(cli.v24, "agent_new_web_fqdn_first", return_value=False), \
              mock.patch.object(cli.v24, "detect_server_reachable", return_value=True), \
+             mock.patch.object(cli.v24, "managed_host_address_notice", return_value=""), \
              mock.patch.object(cli.v24, "set_remote_service_agent", return_value=result), \
              mock.patch.object(cli.sys, "stdout", io.StringIO()) as out:
             code = cli.handle_set(plane, ["remote-service", "ssh", "destination", "this-host", "service", "ssh", "enabled"])

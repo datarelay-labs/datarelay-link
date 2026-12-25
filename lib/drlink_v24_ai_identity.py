@@ -7,19 +7,12 @@ proof that somebody else holds it, so this never issues one.
 from __future__ import annotations
 
 import os
-import socket
-import threading
 from typing import Optional
 
 from drlink_control_db import ControlPlaneError
 from drlink_control_plane import ControlPlane
 
-DEFAULT_REDIRECT = "http://127.0.0.1:8765/callback"
 DEFAULT_RESOURCE = "drlink://ai"
-
-
-class WizardAuthCancelled(Exception):
-    pass
 
 
 def _mark_verified(plane: ControlPlane, name: str, *, subject: str, grant: str) -> dict:

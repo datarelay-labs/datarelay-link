@@ -129,8 +129,8 @@ class BodyTimeoutTests(unittest.TestCase):
                 pass
             def recv(self, _size):
                 return self.chunks.pop(0)
-        data = gateway._read_exact_body(FragmentBody(), b"ab", 6)
-        self.assertEqual(data, b"abcdef")
+        spool = gateway._spool_exact_body(FragmentBody(), b"ab", 6)
+        self.assertEqual(spool._mem, b"abcdef")
 
 
 if __name__ == "__main__":

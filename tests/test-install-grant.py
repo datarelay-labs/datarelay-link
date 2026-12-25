@@ -423,17 +423,6 @@ class GrantLifecycle(PolicyCase):
                     marker + "-%d" % (NOW + 99), marker + "0x10"):
             self.assertFalse(live("igrant-x", bad, NOW), repr(bad))
 
-    def test_the_direct_selector_path_applies_the_same_expiry(self):
-        self.open(lifetime_sec=60)
-        kw = dict(source_ip=SOURCE, destination="security.ubuntu.com",
-                  protocol="https", port=443)
-        with mock.patch.object(IG.time, "time", return_value=NOW + 30):
-            before = v24.evaluate_selector_policy(self.plane, "internet", **kw)
-        with mock.patch.object(IG.time, "time", return_value=NOW + 60):
-            after = v24.evaluate_selector_policy(self.plane, "internet", **kw)
-        self.assertFalse(before["matched_rules"], before)
-        self.assertFalse(after["matched_rules"], after)
-
     def test_the_gateway_reads_the_expiry_from_the_policy_not_a_private_file(self):
         grant = self.open()
         self.store.unlink()

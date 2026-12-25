@@ -1920,18 +1920,26 @@ def cfg_frp_transport(cfg):
     return 'tcp'
 
 
-def coerce_port(value):
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if 1 <= value <= 65535 else None
-    text = str(value).strip()
-    if not text or not re.fullmatch(r'[0-9]+', text):
-        return None
-    port = int(text)
-    if 1 <= port <= 65535:
-        return port
-    return None
+def _load_infrastructure_ports():
+    candidates = [
+        Path(__file__).resolve().parent.parent / 'lib' / 'frp_infrastructure_ports.py',
+        Path('/usr/local/lib/drlink/frp_infrastructure_ports.py'),
+    ]
+    root = os.environ.get('FRP_DEPLOY_TEST_ROOT', '')
+    if root:
+        candidates.insert(0, Path(root) / 'usr/local/lib/drlink' / 'frp_infrastructure_ports.py')
+        candidates.insert(0, Path(root) / 'lib' / 'frp_infrastructure_ports.py')
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location('frp_infrastructure_ports', path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise SystemExit('ERROR: missing frp_infrastructure_ports.py')
+
+
+INFRA = _load_infrastructure_ports()
+coerce_port = INFRA.coerce_port
 
 
 def require_registry_v2(state):
@@ -1967,47 +1975,9 @@ def require_registry_v2(state):
     return state
 
 
-def _load_infrastructure_ports():
-    candidates = [
-        Path(__file__).resolve().parent.parent / 'lib' / 'frp_infrastructure_ports.py',
-        Path('/usr/local/lib/drlink/frp_infrastructure_ports.py'),
-    ]
-    root = os.environ.get('FRP_DEPLOY_TEST_ROOT', '')
-    if root:
-        candidates.insert(0, Path(root) / 'usr/local/lib/drlink' / 'frp_infrastructure_ports.py')
-        candidates.insert(0, Path(root) / 'lib' / 'frp_infrastructure_ports.py')
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location('frp_infrastructure_ports', path)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
-    return None
-
-
-INFRA = _load_infrastructure_ports()
-
-
 def infrastructure_protected_ports(cfg):
     """Canonical infrastructure ports that must never be allocated as services."""
-    if INFRA is not None:
-        return set(INFRA.infrastructure_ports(cfg))
-    protected = set()
-    for port in (
-        cfg_allocator_listen_port(cfg) if cfg else None,
-        cfg_frp_control_listen_port(cfg) if cfg else None,
-        coerce_port((cfg or {}).get('listen_port')) if cfg else None,
-        coerce_port((cfg or {}).get('egress_listen_port')) if cfg else None,
-    ):
-        if port is not None:
-            protected.add(port)
-    if cfg:
-        addr = str(cfg.get('access_plugin_addr') or '127.0.0.1:6101').strip()
-        if ':' in addr:
-            port = coerce_port(addr.rsplit(':', 1)[-1])
-            if port is not None:
-                protected.add(port)
-    return protected
+    return set(INFRA.infrastructure_ports(cfg))
 
 
 def validate_registry_invariants(state, cfg=None):
@@ -2071,14 +2041,7 @@ def validate_registry_invariants(state, cfg=None):
                 and port_end is not None
                 and port_start <= port <= port_end
             )
-            in_fixed_range = False
-            if INFRA is not None:
-                try:
-                    in_fixed_range = bool(INFRA.is_tcp_relay_port(port, cfg))
-                except Exception:
-                    in_fixed_range = False
-            elif 6200 <= port <= 6299:
-                in_fixed_range = True
+            in_fixed_range = INFRA.is_tcp_relay_port(port, cfg)
             # Published service pool or dedicated Fixed TCP pool (including
             # legacy untagged Custom TCP records that already hold 6200-6299).
             if not (in_service_range or in_fixed_range):
@@ -2601,9 +2564,7 @@ class Allocator:
     def pool_port_range(self, pool_class):
         """Return (start, end) for normal FRP services or Fixed TCP Remote Services."""
         if str(pool_class or '').strip().lower() == 'fixed-tcp':
-            if INFRA is not None:
-                return INFRA.tcp_relay_port_range(self.cfg)
-            return 6200, 6299
+            return INFRA.tcp_relay_port_range(self.cfg)
         return int(self.cfg['port_start']), int(self.cfg['port_end'])
 
     def reserve_remote_service_endpoint(

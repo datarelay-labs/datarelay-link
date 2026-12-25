@@ -215,6 +215,8 @@ class OAuthAuthenticationSeparation(unittest.TestCase):
             "INSERT INTO ai_oauth_clients(client_id, principal_id, redirect_uris, created_at) "
             "VALUES ('named-client', ?, ?, '2026-12-01T00:00:00Z')",
             (self.plane.get_principal("Named-Client")["id"], REDIRECT))
+        self.plane.conn.execute(
+            "UPDATE ai_principals SET auth_mode='oauth',credential_status='pending' WHERE name='Named-Client'")
         verifier, pending = self._shared_request("named-client", "static")
         self.assertFalse(pending["unbound"])
         self.assertEqual(pending["principal"], "Named-Client")

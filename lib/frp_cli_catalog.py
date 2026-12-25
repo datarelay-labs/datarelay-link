@@ -719,28 +719,7 @@ def to_internal(tokens):
     work = list(original)
     rest = list(work[len(path):])
 
-    CONTROL_PLANE_RES = {
-        "objects",
-        "object",
-        "object-groups",
-        "object-group",
-        "managed-endpoints",
-        "managed-endpoint",
-        "published-services",
-        "published-service",
-        "service-presets",
-        "service-preset",
-        "remote-access",
-        "internet-access",
-        "client-groups",
-        "client-group",
-        "ai-principals",
-        "ai-principal",
-        "ai-access",
-        "ai-activity",
-        "fixed-tcp",
-        "configuration",
-    }
+    CONTROL_PLANE_RES = {"remote-access", "internet-access", "ai-access", "configuration"}
     if len(path) >= 2 and path[0] in ("show", "set", "unset", "test") and path[1] in CONTROL_PLANE_RES:
         return list(work)
     if path[:3] in (
@@ -768,28 +747,6 @@ def to_internal(tokens):
             return ["remove", "client", rest[0], "group", rest[2]] + rest[3:]
         return list(work)
 
-    if path == ("set", "client"):
-        if not rest:
-            return ["create", "zero-touch"]
-        # set client <CLIENT> group <GROUP>
-        if len(rest) >= 3 and rest[1] == "group":
-            return ["add", "client", rest[0], "group", rest[2]] + rest[3:]
-        # metadata
-        return ["set", "client"] + rest
-
-    if path == ("unset", "client"):
-        if not rest:
-            return ["unset", "client"]
-        client = rest[0]
-        if len(rest) == 1:
-            return ["release", "client", client]
-        if rest[1] == "service" and len(rest) >= 3:
-            return ["release", "service", client, rest[2]] + rest[3:]
-        if rest[1] == "group" and len(rest) >= 3:
-            return ["remove", "client", client, "group", rest[2]] + rest[3:]
-        # metadata label/note/tag
-        return ["unset", "client"] + rest
-
     if path == ("set", "managed-host-group"):
         if not rest:
             return ["set", "group"]
@@ -812,22 +769,6 @@ def to_internal(tokens):
 
     if path == ("set", "server"):
         return ["set", "server"] + rest
-
-    if path == ("set", "service"):
-        if not rest:
-            return ["add", "service"]
-        if len(rest) >= 2 and rest[1] == "enabled":
-            return ["enable", "service", rest[0]] + rest[2:]
-        # Create/add with machine flags only: set service --profile …
-        if str(rest[0]).startswith("-"):
-            return ["add", "service"] + rest
-        return ["set", "service"] + rest
-
-    if path == ("unset", "service"):
-        # Only enabled is supported publicly
-        if len(rest) >= 2 and rest[1] == "enabled":
-            return ["disable", "service", rest[0]] + rest[2:]
-        return ["disable", "service"] + rest
 
     if path == ("unset", "managed-host-group"):
         return ["delete", "group"] + rest

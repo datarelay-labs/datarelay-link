@@ -38,7 +38,6 @@ class EmptyStateCliTests(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
     def test_major_empty_lists_are_explicit(self):
         cases = (
-            (["show", "enrollments"], "No Enrollments"),
             (["show", "managed-hosts"], "No Managed Hosts"),
             (["show", "network-objects"], "No Network Objects"),
             (["show", "network-groups"], "No Network Groups"),

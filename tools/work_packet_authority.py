@@ -27,3 +27,12 @@ def authorize_work_packet_author_permission(permission: Any) -> str:
     if normalized in AUTHORIZED_WORK_PACKET_PERMISSIONS:
         return normalized
     raise SystemExit(WORK_PACKET_AUTHOR_UNTRUSTED)
+
+
+def permission_from_collaborator_payload(payload: Any) -> str:
+    """Extract and authorize permission from collaborators/{user}/permission JSON."""
+    if not isinstance(payload, dict):
+        raise SystemExit(WORK_PACKET_AUTHOR_UNTRUSTED)
+    if "permission" not in payload:
+        raise SystemExit(WORK_PACKET_AUTHOR_UNTRUSTED)
+    return authorize_work_packet_author_permission(payload.get("permission"))

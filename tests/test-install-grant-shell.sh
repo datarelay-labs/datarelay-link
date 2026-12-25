@@ -81,15 +81,6 @@ def close_install_grant_on_server(*, root=None, grant_id):
     _log("close " + str(grant_id))
     return {"grant_id": grant_id, "closed": True}
 
-
-def installer_proxy_env(grant):
-    url = str((grant or {}).get("proxy_url") or "")
-    parsed = urlparse(url)
-    if parsed.scheme != "http" or not parsed.hostname or not parsed.port:
-        raise MgmtSyncError("bad endpoint")
-    endpoint = "http://%s:%d" % (parsed.hostname, int(parsed.port))
-    return {n: endpoint for n in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")}
-
 def allocator_ca_path(root=None):
     return os.path.join(os.path.dirname(__file__), "server-ca.crt")
 

@@ -9,7 +9,6 @@ existing services.
 """
 from __future__ import annotations
 
-import fcntl
 import importlib.util
 import json
 import os
@@ -98,10 +97,6 @@ def _locks():
     return _LOCKS
 
 
-def _control_state_mutation_lock(state_path):
-    return _locks().mutation_lock(state_path=state_path)
-
-
 def atomic_write_json(path: Path, data: dict, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
@@ -122,30 +117,6 @@ def atomic_write_json(path: Path, data: dict, mode: int = 0o600) -> None:
                 os.unlink(tmp)
             except OSError:
                 pass
-
-
-class FileLock:
-    def __init__(self, path: Path):
-        self.path = path
-        self.fd = None
-
-    def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        if self.fd is not None:
-            try:
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
-            self.fd = None
 
 
 def _load_health_module():
@@ -222,16 +193,6 @@ def normalize_health_check_optional(raw: Any) -> Optional[dict]:
             raise ProfileError("invalid health path; must start with /")
         out["path"] = path
     return out
-
-
-def validate_profile_name(name: str) -> str:
-    text = str(name or "").strip()
-    if not text or not NAME_RE.match(text):
-        raise ProfileError(
-            "invalid profile name (1-64 chars; letters, digits, ._-; "
-            "must start alphanumeric)"
-        )
-    return text
 
 
 def validate_preset(value: str) -> str:
@@ -320,15 +281,6 @@ def resolve_profile(state: dict, selector: str) -> tuple[str, dict]:
     if len(matches) > 1:
         raise ProfileError("ambiguous profile name: %s" % text)
     raise ProfileError("unknown profile: %s" % text)
-
-
-def list_profiles(state: dict) -> list[tuple[str, dict]]:
-    items = []
-    for pid, profile in (state.get("profiles") or {}).items():
-        if isinstance(profile, dict):
-            items.append((pid, profile))
-    items.sort(key=lambda item: str(item[1].get("name") or item[0]).lower())
-    return items
 
 
 def public_profile_view(profile: dict) -> dict:

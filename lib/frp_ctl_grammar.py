@@ -159,23 +159,6 @@ CONTROL_PLANE_SHOW = frozenset(
         "remote-services",
         "remote-service",
         "agent",
-        # Legacy rejected with guidance inside control CLI
-        "objects",
-        "object",
-        "object-groups",
-        "object-group",
-        "managed-endpoints",
-        "managed-endpoint",
-        "published-services",
-        "published-service",
-        "service-presets",
-        "service-preset",
-        "client-groups",
-        "client-group",
-        "ai-principals",
-        "ai-principal",
-        "ai-activity",
-        "fixed-tcp",
     }
 )
 CONTROL_PLANE_MUTATE = frozenset(
@@ -192,15 +175,6 @@ CONTROL_PLANE_MUTATE = frozenset(
         "ai-identity",
         "ai-access",
         "remote-service",
-        # Legacy rejected with guidance
-        "object",
-        "object-group",
-        "client-group",
-        "managed-endpoint",
-        "published-service",
-        "service-preset",
-        "ai-principal",
-        "fixed-tcp",
     }
 )
 CONTROL_PLANE_TEST = frozenset(
@@ -1966,9 +1940,6 @@ def _canonical_result(tokens, role, names=None):
     # Only the final public catalog is dispatchable.
     cmd = CATALOG.find(work, include_aliases=True)
     if cmd is None:
-        root = canonical_root(work[0])
-        if root in FALLTHROUGH_ROOTS:
-            return None, None
         return None, None
 
     if not CATALOG.role_allows(cmd["roles"], role):
@@ -2135,28 +2106,11 @@ def match(tokens, role, names=None, clients=None):
         "set": _match_set,
         "unset": _match_unset,
         "create": _match_create,
-        "revoke": _match_revoke,
-        "purge": _match_purge,
-        "release": _match_release,
         "update": _match_update,
         "restore": _match_restore,
         "add": _match_add,
         "remove": _match_remove,
         "delete": _match_delete,
-        "rename": _match_rename,
-        "enable": _match_enable_disable,
-        "disable": _match_enable_disable,
-        "apply": lambda toks, role, names=None: (
-            {
-                "status": "ok",
-                "action": "egress_cmd",
-                "passthrough": ["recipe", "apply"] + list(toks[2:]),
-            }
-            if len(toks) > 1 and toks[1] == "egress-recipe"
-            else {"status": "ok", "action": "apply"}
-        ),
-        "discard": lambda toks, role, names=None: {"status": "ok", "action": "discard"},
-        "sync": lambda toks, role, names=None: {"status": "ok", "action": "sync"},
         "doctor": lambda toks, role, names=None: {"status": "ok", "action": "doctor", "passthrough": toks[1:]},
         "support-bundle": lambda toks, role, names=None: {"status": "ok", "action": "support_bundle", "passthrough": toks[1:]},
         "pause": lambda toks, role, names=None: {"status": "ok", "action": "client_pause"},
@@ -2165,38 +2119,21 @@ def match(tokens, role, names=None, clients=None):
         "autostart": _match_autostart,
         "proxy": _match_proxy,
         "uninstall": _match_system_uninstall,
-        "access": _match_access_root,
-        "egress": _match_egress_root,
         "help": lambda toks, role, names=None: {"status": "ok", "action": "help", "passthrough": toks[1:]},
         "?": lambda toks, role, names=None: {"status": "ok", "action": "help", "passthrough": toks[1:]},
         "menu": lambda toks, role, names=None: {"status": "ok", "action": "menu"},
         "history": lambda toks, role, names=None: {"status": "ok", "action": "history"},
         "clear": lambda toks, role, names=None: {"status": "ok", "action": "clear"},
         "exit": lambda toks, role, names=None: {"status": "ok", "action": "exit"},
-        "quit": lambda toks, role, names=None: {"status": "ok", "action": "exit"},
-        "q": lambda toks, role, names=None: {"status": "ok", "action": "exit"},
-        "status": lambda toks, role, names=None: {"status": "ok", "action": "show_status", "passthrough": toks[1:]},
         "server-status": lambda toks, role, names=None: {"status": "ok", "action": "show_server_status", "passthrough": toks[1:]},
-        "version": lambda toks, role, names=None: {"status": "ok", "action": "show_version"},
         "test": _match_test,
-        "explain": _match_explain_egress,
-        "export": lambda toks, role, names=None: {"status": "ok", "action": "egress_cmd", "passthrough": ["export"] + list(toks[2:])},
-        "import": lambda toks, role, names=None: {"status": "ok", "action": "egress_cmd", "passthrough": ["import"] + list(toks[2:])},
-        "diff": lambda toks, role, names=None: {"status": "ok", "action": "egress_cmd", "passthrough": ["diff"] + list(toks[2:])},
         "system": _match_system,
     }
     fn = handlers.get(verb)
     if fn is None:
         return {"status": "unknown", "command": verb}
-    if verb in ("set", "unset", "create", "revoke", "purge", "release", "restore", "remove", "delete", "rename", "access", "egress") and not server and verb != "set":
-        if verb == "set" and client:
-            return fn(tokens, role, names)
-        if verb == "unset" and client:
-            return fn(tokens, role, names)
+    if not server and (verb in ("create", "restore", "remove", "delete") or (verb == "unset" and not client)):
         return {"status": "role", "need": "server", "command": verb}
-    if verb in ("enable", "disable"):
-        if not client and not server:
-            return {"status": "role", "need": "client or server", "command": verb}
     return fn(tokens, role, names)
 
 
@@ -2212,63 +2149,6 @@ def _match_test(tokens, role, names=None):
     if target in CONTROL_PLANE_TEST:
         return _control_plane_ok(tokens)
     return incomplete("Unknown test target.", ["test <target> ..."], avail)
-
-
-def _egress_explain_passthrough(args):
-    """Map optional trailing PROTOCOL to backend --protocol for explain."""
-    args = list(args or [])
-    if len(args) < 3:
-        return {
-            "status": "incomplete",
-            "message": (
-                "Missing arguments.\n\n"
-                "Usage:\n"
-                "  test internet <SOURCE-IP> <HOST> <PORT> [PROTOCOL]\n\n"
-                "Example:\n"
-                "  test internet 10.10.20.25 archive.ubuntu.com 443 https\n\n"
-                "This checks policy and DNS safety.\n"
-                "It does not make a live Internet connection."
-            ),
-        }
-    if len(args) >= 4 and not str(args[3]).startswith("-"):
-        proto = str(args[3]).lower()
-        if proto not in ("http", "https", "tcp"):
-            return {
-                "status": "error",
-                "exit_code": 2,
-                "message": (
-                    "Invalid PROTOCOL %r.\n\n"
-                    "PROTOCOL must be one of: http, https, tcp"
-                )
-                % args[3],
-            }
-        args = args[:3] + ["--protocol", proto] + args[4:]
-    return {
-        "status": "ok",
-        "action": "egress_cmd",
-        "passthrough": ["explain"] + args,
-    }
-
-
-def _match_explain_egress(tokens, role, names=None):
-    # explain egress SOURCE HOST PORT [PROTOCOL]
-    return _egress_explain_passthrough(list(tokens[2:]))
-
-
-def _match_access_root(tokens, role, names=None):
-    pt = list(tokens[1:])
-    if pt and pt[0] == "test" and len(pt) < 4:
-        return incomplete(
-            "Missing arguments.",
-            ["test acl <CLIENT> <SERVICE> <SOURCE-IP>"],
-            examples=["test acl dp1 ssh 10.10.10.25"],
-        )
-    return {"status": "ok", "action": "access_cmd", "passthrough": pt}
-
-
-def _match_egress_root(tokens, role, names=None):
-    pt = list(tokens[1:])
-    return {"status": "ok", "action": "egress_cmd", "passthrough": pt}
 
 
 def _catalog_child_tokens(tokens, role):
@@ -2320,29 +2200,6 @@ def _match_system(tokens, role, names=None):
     if discovery is not None:
         return discovery
     op = tokens[1]
-    # Bare aliases (history/clear/doctor/…) resolve to `system <op>` but
-    # _canonical_result still sees the pre-resolve token list, so these must
-    # be handled here or operators hit a dead-end "Unknown system operation".
-    if op == "history":
-        if len(tokens) > 2:
-            return incomplete("Unexpected arguments.", ["system history", "history"])
-        return {"status": "ok", "action": "history"}
-    if op == "clear":
-        if len(tokens) > 2:
-            return incomplete("Unexpected arguments.", ["system clear", "clear"])
-        return {"status": "ok", "action": "clear"}
-    if op == "version":
-        if len(tokens) > 2:
-            return incomplete("Unexpected arguments.", ["system version"])
-        return {"status": "ok", "action": "show_version"}
-    if op == "status":
-        # Canonical public spelling. show status stays the summary action.
-        if len(tokens) > 2:
-            return incomplete("Unexpected arguments.", ["system status"])
-        _client, server = _role_parts(role)
-        if not server:
-            return {"status": "role", "need": "server", "command": "system status"}
-        return {"status": "ok", "action": "show_server_status", "passthrough": []}
     if op == "diagnostics":
         client, server = _role_parts(role)
         if client and not server and len(tokens) > 2 and tokens[2] in ("control-plane", "mcp"):
@@ -2357,8 +2214,6 @@ def _match_system(tokens, role, names=None):
             ]
             return incomplete("Unknown diagnostics scope.", examples)
         return {"status": "ok", "action": "doctor", "passthrough": list(tokens[2:])}
-    if op == "support-bundle":
-        return {"status": "ok", "action": "support_bundle", "passthrough": list(tokens[2:])}
     if op == "export" and len(tokens) >= 3 and tokens[2] == "configuration":
         return _control_plane_ok(tokens)
     if op == "apply" and len(tokens) >= 3 and tokens[2] == "configuration":
@@ -2377,20 +2232,8 @@ def _match_system(tokens, role, names=None):
         return _control_plane_ok(tokens)
     if op in CONTROL_PLANE_SYSTEM:
         return _control_plane_ok(tokens)
-    if op == "revoke":
-        return _match_revoke(["revoke"] + list(tokens[2:]), role, names)
-    if op == "info":
-        if len(tokens) > 2:
-            return incomplete("Unexpected arguments.", ["system info", "info"])
-        return {"status": "ok", "action": "show_info"}
     if op == "update":
         return _match_update(["update"] + list(tokens[2:]), role, names)
-    if op == "pause":
-        return {"status": "ok", "action": "client_pause"}
-    if op == "resume":
-        return {"status": "ok", "action": "client_resume"}
-    if op == "restart":
-        return {"status": "ok", "action": "client_restart"}
     # Prefer catalog-driven rewrite via to_internal; if we still see system *,
     # the rewrite missed — guide the operator.
     return incomplete(
@@ -2474,19 +2317,6 @@ def _match_show(tokens, role, names=None):
     resource = tokens[1]
     if resource in CONTROL_PLANE_SHOW:
         return _control_plane_ok(tokens)
-    # Final public terminology → existing actions (also covered by to_internal).
-    _show_alias = {
-        "acls": "access-lists",
-        "acl": "access-list",
-        "access-rules": "access-lists",
-        "access-rule": "access-list",
-        "internet-profiles": "egress-profiles",
-        "internet-profile": "egress-profile",
-        "internet-templates": "egress-recipes",
-        "internet-template": "egress-recipe",
-        "fixed-tcp": "egress-tcp",
-    }
-    resource = _show_alias.get(resource, resource)
     if resource == "status":
         return {"status": "ok", "action": "show_status", "passthrough": tokens[2:]}
     if resource == "version":
@@ -2517,26 +2347,6 @@ def _match_show(tokens, role, names=None):
         return {"status": "ok", "action": "show_upstream", "passthrough": tokens[2:]}
     if resource == "info":
         return {"status": "ok", "action": "show_info"}
-    if resource == "client":
-        if len(tokens) < 3:
-            return missing_client_help(
-                [
-                    "show client <ID>",
-                    "show client <ID> services",
-                    "show client <ID> tags",
-                ],
-                names,
-                tip="Press Tab after \"show client \" to select a client.",
-            )
-        view = tokens[3] if len(tokens) > 3 else "overview"
-        if view in ("info",):
-            view = "overview"
-        return {
-            "status": "ok",
-            "action": "show_client",
-            "client": tokens[2],
-            "view": view,
-        }
     return incomplete("Unknown show resource.", ["show <resource>"], avail)
 
 
@@ -2554,53 +2364,6 @@ def _match_set(tokens, role, names=None):
         return incomplete("Invalid MCP setting.", ["set mcp-server", "set mcp-server <SETTING> <VALUE>"], ["hostname", "mode", "contact-email", "acme-environment", "acme-directory"])
     if resource in CONTROL_PLANE_MUTATE:
         return _control_plane_ok(tokens)
-    if resource == "client":
-        if not server:
-            return {"status": "role", "need": "server", "command": "set client"}
-        # Bare set client → Zero-Touch onboarding (final public grammar).
-        if len(tokens) == 2:
-            return {"status": "ok", "action": "create_zero_touch"}
-        if len(tokens) < 3:
-            return missing_client_help(
-                [
-                    "set client",
-                    "set client <ID> label <value>",
-                    "set client <ID> note <value>",
-                    "set client <ID> tag <key> <value>",
-                    "set client <ID> group <GROUP>",
-                ],
-                names,
-                tip="drlink help set",
-            )
-        if len(tokens) < 4:
-            return incomplete(
-                "Missing client setting.",
-                [
-                    "set client <ID> label <value>",
-                    "set client <ID> note <value>",
-                    "set client <ID> tag <key> <value>",
-                ],
-                ["label", "note", "tag"],
-            )
-        prop = tokens[3]
-        if len(tokens) < 5:
-            return incomplete(
-                "Missing %s value." % prop,
-                ["set client <ID> %s <value>" % prop],
-            )
-        value = tokens[4]
-        if len(tokens) > 5:
-            return {
-                "status": "error",
-                "message": "Too many arguments. Quote values that contain spaces.",
-            }
-        return {
-            "status": "ok",
-            "action": "set_client",
-            "client": tokens[2],
-            "property": prop,
-            "value": value,
-        }
     if resource == "group":
         if not server:
             return {"status": "role", "need": "server", "command": "set managed-host-group"}
@@ -2614,31 +2377,6 @@ def _match_set(tokens, role, names=None):
             "status": "ok",
             "action": "set_group",
             "group": tokens[2],
-            "property": tokens[3],
-            "value": tokens[4],
-        }
-    if resource == "service":
-        if not client:
-            return {"status": "role", "need": "client", "command": "set service"}
-        props = ["target-host", "target-port", "name",
-                 "health-type", "health-timeout", "health-interval",
-                 "health-max-failed", "health-path"]
-        if len(tokens) < 3:
-            return incomplete("Missing service ID.", ["set service <service-id> <property> <value>"])
-        if len(tokens) < 4:
-            return incomplete(
-                "Missing service property.",
-                ["set service <service-id> <property> <value>"],
-                props,
-            )
-        if tokens[3] not in props:
-            return incomplete("Unknown service property.", ["set service <id> <property> <value>"], props)
-        if len(tokens) < 5:
-            return incomplete("Missing value.", ["set service <id> %s <value>" % tokens[3]])
-        return {
-            "status": "ok",
-            "action": "set_service",
-            "service": tokens[2],
             "property": tokens[3],
             "value": tokens[4],
         }
@@ -2730,20 +2468,6 @@ def _match_unset(tokens, role, names=None):
         return _control_plane_ok(tokens)
     if resource in CONTROL_PLANE_MUTATE:
         return _control_plane_ok(tokens)
-    if resource == "service":
-        if not client:
-            return {"status": "role", "need": "client", "command": "unset service"}
-        # Prefer rewrite to disable; keep a direct path for safety.
-        if len(tokens) >= 4 and tokens[3] == "enabled":
-            return {
-                "status": "ok",
-                "action": "disable_service",
-                "service": tokens[2],
-            }
-        return incomplete(
-            "Only disabling a pending local service is supported.",
-            ["unset service <SERVICE> enabled"],
-        )
     if not server:
         return {"status": "role", "need": "server", "command": "unset %s" % resource}
     if resource == "server":
@@ -2800,67 +2524,6 @@ def _match_unset(tokens, role, names=None):
             "id": tokens[2],
             "passthrough": [],
         }
-    if resource == "client":
-        if len(tokens) < 3:
-            return missing_client_help(
-                [
-                    "unset client <CLIENT>",
-                    "unset client <CLIENT> trust",
-                    "unset client <CLIENT> service <SERVICE>",
-                    "unset client <CLIENT> group <GROUP>",
-                    "unset client <CLIENT> label",
-                    "unset client <CLIENT> note",
-                    "unset client <CLIENT> tag <KEY>",
-                ],
-                names,
-                tip="drlink help unset",
-            )
-        if len(tokens) == 3:
-            return {
-                "status": "ok",
-                "action": "release_client",
-                "client": tokens[2],
-                "passthrough": [],
-            }
-        prop = tokens[3]
-        if prop.startswith("-"):
-            return {
-                "status": "ok",
-                "action": "release_client",
-                "client": tokens[2],
-                "passthrough": list(tokens[3:]),
-            }
-        if prop == "service":
-            if len(tokens) < 5:
-                return incomplete(
-                    "Missing service id.",
-                    ["unset client <CLIENT> service <SERVICE>"],
-                )
-            return {
-                "status": "ok",
-                "action": "release_service",
-                "client": tokens[2],
-                "service": tokens[4],
-                }
-        if prop == "group":
-            if len(tokens) < 5:
-                return incomplete(
-                    "Missing group.",
-                    ["unset client <CLIENT> group <GROUP>"],
-                )
-            return {
-                "status": "ok",
-                "action": "remove_group_member",
-                "client": tokens[2],
-                "group": tokens[4],
-            }
-        return {
-            "status": "ok",
-            "action": "unset_client",
-            "client": tokens[2],
-            "property": prop,
-            "value": tokens[4] if prop == "tag" else "",
-        }
     # Other unset forms should normally be rewritten by to_internal.
     return incomplete(
         "Unknown unset resource.",
@@ -2911,101 +2574,6 @@ def _match_create(tokens, role, names=None):
             "description": description,
         }
     return incomplete("Unknown create resource.", ["create <resource>"], avail)
-
-
-def _match_revoke(tokens, role, names=None):
-    if len(tokens) == 1:
-        return incomplete(
-            "Missing resource.",
-            ["revoke client <ID>", "revoke enrollment <ID>"],
-            ["client", "enrollment"],
-        )
-    if tokens[1] == "client":
-        if len(tokens) < 3:
-            return missing_client_help(
-                ["revoke client <ID>"],
-                names,
-                tip='Press Tab after "revoke client " to select a client.',
-            )
-        return {"status": "ok", "action": "revoke_client", "client": tokens[2], "passthrough": tokens[3:]}
-    if tokens[1] == "enrollment":
-        if len(tokens) < 3:
-            return incomplete("Missing enrollment id.", ["revoke enrollment <ID>"])
-        return {"status": "ok", "action": "revoke_enrollment", "id": tokens[2]}
-    # Compatibility: `revoke <client>` without the resource word.
-    return {
-        "status": "ok",
-        "action": "revoke_client",
-        "client": tokens[1],
-        "passthrough": tokens[2:],
-    }
-
-
-def _match_purge(tokens, role, names=None):
-    if len(tokens) == 1:
-        return incomplete(
-            "Missing resource.",
-            ["purge enrollment <ID>", "purge enrollments --older-than <days>"],
-            ["enrollment", "enrollments"],
-        )
-    if tokens[1] == "enrollment":
-        if len(tokens) < 3:
-            return incomplete("Missing enrollment id.", ["delete enrollment <ID>"])
-        return {"status": "ok", "action": "purge_enrollment", "id": tokens[2]}
-    if tokens[1] == "enrollments":
-        older_than = None
-        idx = 2
-        while idx < len(tokens):
-            if tokens[idx] == "--older-than" and idx + 1 < len(tokens):
-                try:
-                    older_than = int(tokens[idx + 1])
-                except ValueError:
-                    return incomplete("Invalid --older-than value.", ["purge enrollments --older-than <days>"])
-                idx += 2
-                continue
-            return incomplete("Unexpected arguments.", ["purge enrollments --older-than <days>"])
-        if older_than is None:
-            return incomplete("Missing --older-than.", ["purge enrollments --older-than <days>"])
-        return {"status": "ok", "action": "purge_enrollments", "older_than": older_than}
-    return incomplete(
-        "Unknown purge resource.",
-        ["delete enrollment <ID>", "delete enrollments older-than <days>"],
-        ["enrollment", "enrollments"],
-    )
-
-
-def _match_release(tokens, role, names=None):
-    if len(tokens) == 1:
-        return incomplete(
-            "Missing resource.",
-            ["release service <ID> <service-id>", "release client <ID>"],
-            ["service", "client"],
-        )
-    if tokens[1] == "client":
-        if len(tokens) < 3:
-            return missing_client_help(
-                ["release client <ID>"],
-                names,
-                tip='Press Tab after "release client " to select a client.',
-            )
-        return {"status": "ok", "action": "release_client", "client": tokens[2], "passthrough": tokens[3:]}
-    if tokens[1] == "service":
-        if len(tokens) < 3:
-            return missing_client_help(
-                ["release service <ID> <service-id>"],
-                names,
-                tip='Press Tab after "release client " to select a client.',
-            )
-        if len(tokens) < 4:
-            return incomplete("Missing service ID.", ["release service <ID> <service-id>"])
-        return {
-            "status": "ok",
-            "action": "release_service",
-            "client": tokens[2],
-            "service": tokens[3],
-            "passthrough": tokens[4:],
-        }
-    return incomplete("Unknown release resource.", ["release service|client"], ["service", "client"])
 
 
 def _match_update(tokens, role, names=None):
@@ -3067,139 +2635,24 @@ def _match_restore(tokens, role, names=None):
 
 
 def _match_add(tokens, role, names=None):
-    client_role, server = _role_parts(role)
-    if len(tokens) >= 2 and tokens[1] == "service" and client_role:
-        return {"status": "ok", "action": "add_service", "passthrough": tokens[2:]}
-    if len(tokens) >= 2 and tokens[1] == "client" and server:
-        if len(tokens) < 5 or tokens[3] != "group":
-            return incomplete("Missing group.", ["add client <CLIENT> group <GROUP>"])
-        return {"status": "ok", "action": "add_group_member", "client": tokens[2], "group": tokens[4]}
-    available = []
-    if client_role:
-        available.append("service")
-    if server:
-        available.extend(["client", "egress-destination", "egress-source", "access-source"])
-    return incomplete(
-        "Missing resource.",
-        [
-            "add service ...",
-            "add client <CLIENT> group <GROUP>",
-            "add egress-destination <PROFILE>",
-            "add egress-source <PROFILE>",
-            "add access-source <LIST>",
-        ],
-        available,
-    )
+    """Internal form of ``set managed-host <HOST> group <GROUP>``."""
+    if not _role_parts(role)[1]:
+        return {"status": "role", "need": "server", "command": "add"}
+    return {"status": "ok", "action": "add_group_member", "client": tokens[2], "group": tokens[4]}
 
 
 def _match_remove(tokens, role, names=None):
-    _, server = _role_parts(role)
-    if len(tokens) < 5 or tokens[1] != "client" or tokens[3] != "group":
-        avail = ["client"]
-        if server:
-            avail.append("egress-profile")
-        return incomplete(
-            "Missing client or group.",
-            [
-                "remove client <CLIENT> group <GROUP>",
-                "remove egress-profile <PROFILE> destination|source <SELECTOR>",
-            ],
-            avail,
-        )
+    """Internal form of ``unset managed-host <HOST> group <GROUP>``."""
     return {"status": "ok", "action": "remove_group_member", "client": tokens[2], "group": tokens[4]}
 
 
 def _match_delete(tokens, role, names=None):
-    if len(tokens) < 2:
-        return incomplete(
-            "Missing resource.",
-            [
-                "unset managed-host-group <GROUP>",
-                "delete service-profile <PROFILE>",
-                "delete egress-profile <PROFILE>",
-                "delete access-list <LIST>",
-                "delete enrollment <ENROLLMENT-ID>",
-            ],
-            ["group", "service-profile", "egress-profile", "access-list", "enrollment"],
-        )
-    if tokens[1] == "enrollment":
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing enrollment id.",
-                ["delete enrollment <ENROLLMENT-ID>"],
-                tip="Revoke active enrollments first with: revoke enrollment <ID>",
-            )
-        return {"status": "ok", "action": "purge_enrollment", "id": tokens[2]}
-    if tokens[1] == "group":
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing group selector.", ["unset managed-host-group <GROUP>"], ["group"]
-            )
-        for token in tokens[3:]:
-            if not str(token).startswith("-"):
-                return incomplete(
-                    "Unexpected arguments.", ["unset managed-host-group <GROUP>"]
-                )
-        return {
-            "status": "ok",
-            "action": "delete_group",
-            "group": tokens[2],
-            "passthrough": tokens[3:],
-        }
-    return incomplete(
-        "Unknown delete resource.",
-        ["unset managed-host-group <GROUP>", "delete profile <PROFILE>", "delete egress-profile <PROFILE>"],
-        ["group", "profile", "egress-profile"],
-    )
-
-
-def _match_rename(tokens, role, names=None):
-    if len(tokens) < 4 or tokens[1] != "group":
-        return incomplete("Missing group selector or name.", ["set managed-host-group <GROUP> name <name>"], ["group"])
-    return {
-        "status": "ok",
-        "action": "set_group",
-        "group": tokens[2],
-        "property": "name",
-        "value": tokens[3],
-    }
-
-
-def _match_enable_disable(tokens, role, names=None):
-    verb = tokens[0]
-    client_role, server = _role_parts(role)
-    profile_resource = None
-    if profile_resource is not None:
-        public_resource = "internet-profile"
-        if len(tokens) < 3:
-            return incomplete(
-                "Missing Internet Access profile selector.",
-                ["%s internet-profile <PROFILE>" % verb],
-            )
-        return {
-            "status": "ok",
-            "action": "%s_egress_profile" % verb,
-            "profile": tokens[2],
-        }
-    if len(tokens) < 2 or tokens[1] != "service":
-        avail = []
-        usage = []
-        if client_role:
-            avail.append("service")
-            usage.append("%s service <service-id>" % verb)
-        if server:
-            avail.append("internet-profile")
-            usage.append("%s internet-profile <PROFILE>" % verb)
-        return incomplete(
-            "Missing resource.",
-            usage or ["%s internet-profile <PROFILE>" % verb],
-            avail,
-        )
-    if not client_role:
-        return {"status": "role", "need": "client", "command": "%s service" % verb}
+    """Internal form of ``unset managed-host-group <GROUP>``."""
     if len(tokens) < 3:
-        return incomplete("Missing service ID.", ["%s service <service-id>" % verb])
-    return {"status": "ok", "action": "%s_service" % verb, "service": tokens[2]}
+        return incomplete("Missing group selector.", ["unset managed-host-group <GROUP>"], ["group"])
+    if len(tokens) > 3:
+        return incomplete("Unexpected arguments.", ["unset managed-host-group <GROUP>"])
+    return {"status": "ok", "action": "delete_group", "group": tokens[2], "passthrough": []}
 
 
 def completion_candidates(

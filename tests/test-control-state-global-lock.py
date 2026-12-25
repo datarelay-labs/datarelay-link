@@ -179,7 +179,7 @@ def test_writers_block_on_control_state_lock(tmp: Path) -> None:
             result = run(root, writer(root, rel), {"FRP_CONTROL_STATE_LOCK_TIMEOUT": "1"}, timeout=8)
             assert result.returncode != 0, "%s was changed while control-state.lock was held" % rel
             assert (root / rel).read_text(encoding="utf-8") == before, rel
-            assert "timed out waiting for control-state lock" in result.stderr, result.stderr
+            assert "timed out waiting for" in result.stderr and "control-state.lock" in result.stderr, result.stderr
         result = run(root, writer(root, rel), {"FRP_CONTROL_STATE_LOCK_TIMEOUT": "5"})
         assert result.returncode == 0, "%s failed after the lock was released: %s" % (rel, result.stderr)
     print("NEW_001_WRITERS_BLOCK_ON_CONTROL_STATE=PASS")

@@ -50,6 +50,13 @@ def legacy_service_plane():
 
 
 class RemoteServiceProgressTests(unittest.TestCase):
+    def setUp(self):
+        import drlink_v24
+        # The fixture has no Managed Host catalog to look the destination up in.
+        notice = mock.patch.object(drlink_v24, "managed_host_address_notice", return_value="")
+        notice.start()
+        self.addCleanup(notice.stop)
+
     def test_slow_terminal_operation_emits_heartbeat_then_stops(self):
         import drlink_v24_cli as cli
         output = Terminal()

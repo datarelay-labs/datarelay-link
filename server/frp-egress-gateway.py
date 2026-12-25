@@ -103,15 +103,14 @@ FP = _load_module("frp_policy_fingerprint", "frp_policy_fingerprint.py")
 
 RT = _load_module("frp_egress_runtime", "frp_egress_runtime.py")
 
+
 def _open_native_worker(executable, max_sessions):
-    # Explicit native selection; legacy startup remains independent.
-    _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
-    _load_module("drlink_egress_broker", "drlink_egress_broker.py")
-    module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
-    return module.NativeWorker(executable, max_sessions=max_sessions,
-        setup_workers=min(32, max_sessions),
-        revalidate_ms=int(RT.SESSION_REVALIDATE_INTERVAL * 1000),
-        idle_ms=int(RT.IDLE_TIMEOUT * 1000))
+    return RT.open_native_worker(_load_module, executable, max_sessions)
+
+
+def _select_packaged_worker(mode):
+    return RT.select_packaged_worker(_load_module, mode)
+
 
 
 # Re-export shared runtime primitives (tests mutate gateway module globals).
@@ -162,7 +161,7 @@ def happy_eyeballs_connect(
 
 
 
-class GatewayState:
+class GatewayState(RT.SourceSessions):
     def __init__(
         self,
         cache: PolicyCache,
@@ -249,36 +248,6 @@ class GatewayState:
         with self._lock:
             self._active += delta
             return self._active
-
-    def try_acquire_source(self, source_ip: str) -> bool:
-        with self._lock:
-            cur = int(self._per_source.get(source_ip, 0))
-            if cur >= int(self.per_source_limit):
-                return False
-            self._per_source[source_ip] = cur + 1
-            return True
-
-    def release_source(self, source_ip: str) -> None:
-        with self._lock:
-            cur = int(self._per_source.get(source_ip, 0))
-            if cur <= 1:
-                self._per_source.pop(source_ip, None)
-            else:
-                self._per_source[source_ip] = cur - 1
-
-    def register_session(self, session: dict) -> None:
-        with self._lock:
-            self._sessions[session["session_id"]] = session
-
-    def unregister_session(self, session_id: str) -> None:
-        with self._lock:
-            self._sessions.pop(session_id, None)
-
-    def update_session_generation(self, session_id: str, generation: int) -> None:
-        with self._lock:
-            sess = self._sessions.get(session_id)
-            if sess is not None:
-                sess["policy_generation"] = int(generation)
 
 
 
@@ -2242,17 +2211,6 @@ def serve(
         finally:
             if worker is not None:
                 worker.close()
-
-
-def _select_packaged_worker(mode):
-    if mode == "legacy":
-        return None
-    if mode != "worker":
-        raise ValueError("invalid Egress relay mode")
-    _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
-    _load_module("drlink_egress_broker", "drlink_egress_broker.py")
-    module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
-    return module.packaged_worker(require_http_io=True)
 
 
 

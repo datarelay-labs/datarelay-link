@@ -614,7 +614,6 @@ def _prepare_withdrawn_execution_payload(extracted: Path, directory: Path, gener
             stamp=utc_now_iso()
             for principal in plane.conn.execute("SELECT id FROM ai_principals").fetchall():
                 plane._revoke_oauth_tokens(principal["id"],stamp)
-            plane.conn.execute("UPDATE ai_sessions SET revoked_at=? WHERE revoked_at IS NULL",(stamp,))
             plane.conn.execute("UPDATE ai_principals SET credential_hash=NULL,credential_status='revoked',"
                 "row_version=row_version+1,updated_at=?",(stamp,))
             # The approval of a Windows host is its own protected file, which no Server backup holds.

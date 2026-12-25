@@ -247,6 +247,61 @@ def default_connect(ip: str, port: int, hostname: str, timeout: float) -> socket
     return sock
 
 
+class SourceSessions:
+    """Per-source places and live sessions of one relay; the relay provides the limit, the lock and both tables."""
+
+    def try_acquire_source(self, source_ip: str) -> bool:
+        with self._lock:
+            cur = int(self._per_source.get(source_ip, 0))
+            if cur >= int(self.per_source_limit):
+                return False
+            self._per_source[source_ip] = cur + 1
+            return True
+
+    def release_source(self, source_ip: str) -> None:
+        with self._lock:
+            cur = int(self._per_source.get(source_ip, 0))
+            if cur <= 1:
+                self._per_source.pop(source_ip, None)
+            else:
+                self._per_source[source_ip] = cur - 1
+
+    def register_session(self, session: dict) -> None:
+        with self._lock:
+            self._sessions[session["session_id"]] = session
+
+    def unregister_session(self, session_id: str) -> None:
+        with self._lock:
+            self._sessions.pop(session_id, None)
+
+    def update_session_generation(self, session_id: str, generation: int) -> None:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess is not None:
+                sess["policy_generation"] = int(generation)
+
+
+def _native_worker_module(load_module):
+    load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
+    load_module("drlink_egress_broker", "drlink_egress_broker.py")
+    return load_module("drlink_egress_worker", "drlink_egress_worker.py")
+
+
+def open_native_worker(load_module, executable, max_sessions):
+    """Explicit native selection; legacy startup remains independent."""
+    return _native_worker_module(load_module).NativeWorker(
+        executable, max_sessions=max_sessions, setup_workers=min(32, max_sessions),
+        revalidate_ms=int(SESSION_REVALIDATE_INTERVAL * 1000), idle_ms=int(IDLE_TIMEOUT * 1000))
+
+
+def select_packaged_worker(load_module, mode):
+    if mode == "legacy":
+        return None
+    if mode != "worker":
+        raise ValueError("invalid Egress relay mode")
+    return _native_worker_module(load_module).packaged_worker(require_http_io=True)
+
+
 class ConnectBudgetError(OSError):
     """No connection attempt was made: all places were taken until the deadline."""
 

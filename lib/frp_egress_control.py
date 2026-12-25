@@ -1407,58 +1407,11 @@ def load_egress_state(
     return state
 
 
-def resolve_profile(state: dict, selector: str) -> tuple[str, dict]:
-    text = str(selector or "").strip()
-    if not text:
-        raise EgressError("egress profile selector is required")
-    profiles = state.get("egress_profiles") or {}
-    if text in profiles:
-        return text, profiles[text]
-    matches = []
-    needle = text.lower()
-    for pid, profile in profiles.items():
-        if str(profile.get("name") or "").lower() == needle:
-            matches.append((pid, profile))
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
-        raise EgressError("ambiguous egress profile name: %s" % selector)
-    raise EgressError("egress profile not found: %s" % selector)
-
-
 def list_profiles(state: dict) -> list[tuple[str, dict]]:
     profiles = state.get("egress_profiles") or {}
     rows = list(profiles.items())
     rows.sort(key=lambda item: str((item[1] or {}).get("name") or item[0]).lower())
     return rows
-
-
-def destination_matches(
-    host: str,
-    port: int,
-    destinations: list,
-    *,
-    protocol: str,
-) -> Optional[dict]:
-    proto = validate_protocol(protocol)
-    if not isinstance(destinations, list) or not destinations:
-        return None
-    for entry in destinations:
-        if not isinstance(entry, dict):
-            continue
-        try:
-            if int(entry.get("port")) != int(port):
-                continue
-        except (TypeError, ValueError):
-            continue
-        try:
-            if validate_protocol(entry.get("protocol")) != proto:
-                continue
-        except EgressError:
-            continue
-        if hostname_matches(host, entry.get("host") or "", entry.get("match") or "exact"):
-            return entry
-    return None
 
 
 _AUDIT_FAIL_LOCK = threading.Lock()

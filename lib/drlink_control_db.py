@@ -735,6 +735,8 @@ CREATE TABLE ai_path_scopes (
   FOREIGN KEY (rule_id) REFERENCES ai_access_rules(id) ON DELETE CASCADE
 );
 
+-- ai_exec_constraints and ai_sessions are no longer written or read. They stay in schema 2 because
+-- an earlier build that a rollback returns to still writes them; the next schema version drops them.
 CREATE TABLE ai_exec_constraints (
   rule_id TEXT PRIMARY KEY,
   timeout_seconds INTEGER,

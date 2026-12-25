@@ -5068,10 +5068,6 @@ class ControlPlane:
         def write():
             now = utc_now_iso()
             self.conn.execute(
-                "UPDATE ai_sessions SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL",
-                (now, principal["id"]),
-            )
-            self.conn.execute(
                 # A new credential is how an operator takes a revoked identity back into use, also
                 # after a restore that withdrew execution. One disabled by configuration stays disabled.
                 "UPDATE ai_principals SET credential_hash = ?, credential_fingerprint = ?, "
@@ -5081,11 +5077,6 @@ class ControlPlane:
                 (digest, fp, now, principal["id"]),
             )
             self._revoke_oauth_tokens(principal["id"], now)
-            sid = _new_id("sess")
-            self.conn.execute(
-                "INSERT INTO ai_sessions(id, principal_id, credential_fingerprint, created_at) VALUES (?, ?, ?, ?)",
-                (sid, principal["id"], fp, now),
-            )
             return {
                 "entity": {"type": "ai-principal", "id": principal["id"], "name": name},
                 "operation": "rotate",
@@ -5105,10 +5096,6 @@ class ControlPlane:
 
         def write():
             now = utc_now_iso()
-            self.conn.execute(
-                "UPDATE ai_sessions SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL",
-                (now, principal["id"]),
-            )
             self.conn.execute(
                 "UPDATE ai_principals SET credential_hash = NULL, credential_status = 'revoked', "
                 "row_version = row_version + 1, updated_at = ? WHERE id = ?",
@@ -6137,7 +6124,7 @@ class ControlPlane:
                 raise ControlPlaneError("AI Identity missing")
             if not int(principal["enabled"] or 0):
                 raise self._oauth_approval_lifecycle_error(principal["name"])
-            # pending: in-progress verification ceremony (stage_ai_identity_oauth).
+            # pending: in-progress verification ceremony.
             # verified/active: already trusted. none and other untrusted states are not.
             if str(principal["credential_status"] or "").lower() not in ("pending", "verified", "active"):
                 raise self._oauth_approval_lifecycle_error(principal["name"])

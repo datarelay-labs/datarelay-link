@@ -96,6 +96,25 @@ def require_profile_complete_for_enable(profile: dict) -> None:
     )
 
 
+def resolve_profile(state: dict, selector: str) -> tuple[str, dict]:
+    text = str(selector or "").strip()
+    if not text:
+        raise EgressError("egress profile selector is required")
+    profiles = state.get("egress_profiles") or {}
+    if text in profiles:
+        return text, profiles[text]
+    matches = []
+    needle = text.lower()
+    for pid, profile in profiles.items():
+        if str(profile.get("name") or "").lower() == needle:
+            matches.append((pid, profile))
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise EgressError("ambiguous egress profile name: %s" % selector)
+    raise EgressError("egress profile not found: %s" % selector)
+
+
 def set_profile_enabled(state: dict, selector: str, enabled: bool) -> tuple[str, dict]:
     pid, profile = resolve_profile(state, selector)
     if enabled:
@@ -272,45 +291,6 @@ def _tcp_relay_used_ports(state: dict) -> set[int]:
     return used
 
 
-def _load_infra_ports():
-    try:
-        from frp_infrastructure_ports import (  # noqa: WPS433
-            coerce_port,
-            infrastructure_ports,
-            is_tcp_relay_port,
-            port_in_service_range,
-            protected_listen_ports,
-            service_owns_port,
-            tcp_relay_port_range,
-        )
-        return (
-            coerce_port,
-            infrastructure_ports,
-            is_tcp_relay_port,
-            port_in_service_range,
-            protected_listen_ports,
-            service_owns_port,
-            tcp_relay_port_range,
-        )
-    except Exception:
-        import importlib.util
-
-        here = Path(__file__).resolve().parent
-        path = here / "frp_infrastructure_ports.py"
-        spec = importlib.util.spec_from_file_location("frp_infrastructure_ports", str(path))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return (
-            mod.coerce_port,
-            mod.infrastructure_ports,
-            mod.is_tcp_relay_port,
-            mod.port_in_service_range,
-            mod.protected_listen_ports,
-            mod.service_owns_port,
-            mod.tcp_relay_port_range,
-        )
-
-
 def assert_tcp_relay_listen_port_allowed(
     port: int,
     state: dict,
@@ -320,15 +300,8 @@ def assert_tcp_relay_listen_port_allowed(
     exclude_relay_id: Optional[str] = None,
 ) -> int:
     """Fail closed if listen port is protected, out of pool, or already used."""
-    (
-        coerce_port,
-        _infra,
-        is_tcp_relay_port,
-        port_in_service_range,
-        protected_listen_ports,
-        service_owns_port,
-        _range,
-    ) = _load_infra_ports()
+    from frp_infrastructure_ports import (
+        coerce_port, infrastructure_ports, is_tcp_relay_port, port_in_service_range, service_owns_port)
     port_i = validate_port(port)
     if coerce_port(port_i) is None:
         raise EgressError("invalid tcp relay listen port")
@@ -340,8 +313,7 @@ def assert_tcp_relay_listen_port_allowed(
         raise EgressError(
             "tcp relay listen port %s collides with published service range" % port_i
         )
-    protected = protected_listen_ports(cfg)
-    if port_i in protected:
+    if port_i in infrastructure_ports(cfg):
         raise EgressError(
             "tcp relay listen port %s is reserved for infrastructure" % port_i
         )
@@ -387,7 +359,7 @@ def allocate_tcp_relay_listen_port(
     cfg: Optional[dict] = None,
     registry: Optional[dict] = None,
 ) -> int:
-    _coerce, _infra, _is_pool, _svc_range, _prot, _owns, tcp_relay_port_range = _load_infra_ports()
+    from frp_infrastructure_ports import tcp_relay_port_range
     start, end = tcp_relay_port_range(cfg)
     used = _tcp_relay_used_ports(state)
     for candidate in range(start, end + 1):

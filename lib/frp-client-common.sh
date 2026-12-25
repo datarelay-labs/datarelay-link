@@ -3238,60 +3238,9 @@ frp_client_apply_reconcile_runtime() {
   return 0
 }
 
-# Reconcile local Agent state against the allocator.
-# Arg1: 1 = strict (explicit sync: missing identity is a failure)
-#       0/empty = apply/pre-sync (skip quietly when not enrolled)
-# Returns 0 for NO_CHANGE and SUCCESS, 1 for FAILURE.
-# Sets FRP_RECONCILE_STATUS=NO_CHANGE|SUCCESS|FAILURE
-frp_client_reconcile_released_services() {
-  local strict="${1:-0}"
-  local path allocator_url machine_id hostname_value request timestamp signature nonce response curl_err py key_path mac
-  local result_line dropped_enabled=0 dropped_any=0 hostname_changed=0
-  FRP_RECONCILE_STATUS=NO_CHANGE
-  path="$(frp_client_state_path)"
-  [[ -f "$path" ]] || return 0
-  if ! frp_load_client_state "$path"; then
-    FRP_RECONCILE_STATUS=FAILURE
-    return 1
-  fi
-
-  if [[ "${FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE:-}" == "1" ]]; then
-    FRP_RECONCILE_STATUS=FAILURE
-    frp_client_reconcile_fail ALLOCATOR_UNREACHABLE "allocator unreachable"
-    return 1
-  fi
-  if [[ "${FRP_CLIENT_HOOK_RECONCILE_HMAC:-}" == "1" ]]; then
-    FRP_RECONCILE_STATUS=FAILURE
-    frp_client_reconcile_fail HMAC_VERIFICATION_FAILED "allocator response HMAC verification failed"
-    return 1
-  fi
-  if [[ "${FRP_CLIENT_HOOK_RECONCILE_MALFORMED:-}" == "1" ]]; then
-    FRP_RECONCILE_STATUS=FAILURE
-    frp_client_reconcile_fail INVALID_RESPONSE "allocator returned a malformed reconcile response"
-    return 1
-  fi
-  if [[ "${FRP_CLIENT_HOOK_RECONCILE_STATE:-}" == "1" ]]; then
-    FRP_RECONCILE_STATUS=FAILURE
-    frp_client_reconcile_fail STATE_WRITE_FAILED "failed to update local Agent state"
-    return 1
-  fi
-
-  if [[ -z "${FRP_CLIENT_RECONCILE_REGISTRY_IDS:-}" && -z "${FRP_CLIENT_RECONCILE_RESPONSE:-}" && "${FRP_SKIP_CONNECTIVITY_CHECK:-}" == "1" ]]; then
-    return 0
-  fi
-
-  if [[ -n "${FRP_CLIENT_RECONCILE_REGISTRY_IDS:-}" || -n "${FRP_CLIENT_RECONCILE_RESPONSE:-}" ]]; then
-    if ! result_line="$(
-      FRP_LIB_DIR="$_FRP_CLIENT_COMMON_DIR" \
-      STATE_PATH="$path" \
-      DRAFT_PATH="$(frp_client_draft_path)" \
-      CANDIDATE_PATH="${CANDIDATE_FILE:-${FRP_CLIENT_CANDIDATE:-}}" \
-      REGISTRY_IDS="${FRP_CLIENT_RECONCILE_REGISTRY_IDS:-}" \
-      RAW_RESPONSE="${FRP_CLIENT_RECONCILE_RESPONSE:-}" \
-      MGMT_MAC_KEY="$(frp_identity_load_mac 2>/dev/null || true)" \
-      PUBLIC_HOSTNAME_PRESENT="${FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME_PRESENT:-}" \
-      PUBLIC_HOSTNAME_VALUE="${FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME:-}" \
-      python3 - <<'PY'
+# Applies the Server's signed list of the services it still holds to the local state and the draft.
+frp_client_apply_reconcile_response() {
+  python3 - <<'PY'
 import hashlib, hmac, json, os, sys
 from pathlib import Path
 
@@ -3351,9 +3300,9 @@ try:
 except Exception:
     fail('client-state.json is not valid JSON', 'STATE_WRITE_FAILED')
 
-payload = None
 raw = os.environ.get('RAW_RESPONSE') or ''
-if raw:
+# Only a service list handed in by a test stands in for the answer; no answer is not an empty list.
+if raw or 'REGISTRY_IDS' not in os.environ:
     try:
         payload = json.loads(raw)
     except Exception:
@@ -3417,6 +3366,62 @@ print('STATUS=%s DROPPED_ENABLED=%s DROPPED_ANY=%s HOSTNAME_CHANGED=%s' % (
     '1' if hostname_changed else '0',
 ))
 PY
+}
+
+# Reconcile local Agent state against the allocator.
+# Arg1: 1 = strict (explicit sync: missing identity is a failure)
+#       0/empty = apply/pre-sync (skip quietly when not enrolled)
+# Returns 0 for NO_CHANGE and SUCCESS, 1 for FAILURE.
+# Sets FRP_RECONCILE_STATUS=NO_CHANGE|SUCCESS|FAILURE
+frp_client_reconcile_released_services() {
+  local strict="${1:-0}"
+  local path allocator_url machine_id hostname_value request timestamp signature nonce response curl_err py key_path mac
+  local result_line dropped_enabled=0 dropped_any=0 hostname_changed=0
+  FRP_RECONCILE_STATUS=NO_CHANGE
+  path="$(frp_client_state_path)"
+  [[ -f "$path" ]] || return 0
+  if ! frp_load_client_state "$path"; then
+    FRP_RECONCILE_STATUS=FAILURE
+    return 1
+  fi
+
+  if [[ "${FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE:-}" == "1" ]]; then
+    FRP_RECONCILE_STATUS=FAILURE
+    frp_client_reconcile_fail ALLOCATOR_UNREACHABLE "allocator unreachable"
+    return 1
+  fi
+  if [[ "${FRP_CLIENT_HOOK_RECONCILE_HMAC:-}" == "1" ]]; then
+    FRP_RECONCILE_STATUS=FAILURE
+    frp_client_reconcile_fail HMAC_VERIFICATION_FAILED "allocator response HMAC verification failed"
+    return 1
+  fi
+  if [[ "${FRP_CLIENT_HOOK_RECONCILE_MALFORMED:-}" == "1" ]]; then
+    FRP_RECONCILE_STATUS=FAILURE
+    frp_client_reconcile_fail INVALID_RESPONSE "allocator returned a malformed reconcile response"
+    return 1
+  fi
+  if [[ "${FRP_CLIENT_HOOK_RECONCILE_STATE:-}" == "1" ]]; then
+    FRP_RECONCILE_STATUS=FAILURE
+    frp_client_reconcile_fail STATE_WRITE_FAILED "failed to update local Agent state"
+    return 1
+  fi
+
+  if [[ -z "${FRP_CLIENT_RECONCILE_REGISTRY_IDS:-}" && -z "${FRP_CLIENT_RECONCILE_RESPONSE:-}" && "${FRP_SKIP_CONNECTIVITY_CHECK:-}" == "1" ]]; then
+    return 0
+  fi
+
+  if [[ -n "${FRP_CLIENT_RECONCILE_REGISTRY_IDS:-}" || -n "${FRP_CLIENT_RECONCILE_RESPONSE:-}" ]]; then
+    if ! result_line="$(
+      FRP_LIB_DIR="$_FRP_CLIENT_COMMON_DIR" \
+      STATE_PATH="$path" \
+      DRAFT_PATH="$(frp_client_draft_path)" \
+      CANDIDATE_PATH="${CANDIDATE_FILE:-${FRP_CLIENT_CANDIDATE:-}}" \
+      REGISTRY_IDS="${FRP_CLIENT_RECONCILE_REGISTRY_IDS:-}" \
+      RAW_RESPONSE="${FRP_CLIENT_RECONCILE_RESPONSE:-}" \
+      MGMT_MAC_KEY="$(frp_identity_load_mac 2>/dev/null || true)" \
+      PUBLIC_HOSTNAME_PRESENT="${FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME_PRESENT:-}" \
+      PUBLIC_HOSTNAME_VALUE="${FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME:-}" \
+      frp_client_apply_reconcile_response
     )"; then
       FRP_RECONCILE_STATUS=FAILURE
       return 1
@@ -3524,117 +3529,7 @@ PY
     DRAFT_PATH="$(frp_client_draft_path)" \
     CANDIDATE_PATH="${CANDIDATE_FILE:-${FRP_CLIENT_CANDIDATE:-}}" \
     MGMT_MAC_KEY="$mac" \
-    python3 - <<'PY'
-import hashlib, hmac, json, os, sys
-from pathlib import Path
-
-def fail(msg, cls='RECONCILE_FAILED', code=1):
-    print('ERROR: %s' % msg, file=sys.stderr)
-    print('FAILURE_CLASS=%s' % cls, file=sys.stderr)
-    raise SystemExit(code)
-
-def apply_public_hostname(state, payload):
-    if not isinstance(payload, dict) or 'public_hostname' not in payload:
-        return False
-    alias = str(payload.get('public_hostname') or '').strip()
-    old = str(state.get('public_hostname') or '').strip()
-    if alias:
-        if old == alias:
-            return False
-        state['public_hostname'] = alias
-        return True
-    if old or 'public_hostname' in state:
-        state.pop('public_hostname', None)
-        return True
-    return False
-
-def prune_draft(path, id_set, committed_ids):
-    # Drop server-released services from a pending draft/candidate.
-    # Keep services that are not yet committed — those are pending adds and
-    # cannot appear in registry_service_ids until apply allocates them.
-    p = Path(path) if path else None
-    if p is None or not p.is_file():
-        return
-    try:
-        draft = json.loads(p.read_text(encoding='utf-8'))
-    except Exception:
-        return
-    services = draft.get('services') or {}
-    if not isinstance(services, dict):
-        return
-    new = {}
-    for sid, rec in services.items():
-        sid_s = str(sid)
-        if sid_s in id_set or sid_s not in committed_ids:
-            new[sid] = rec
-    if len(new) == len(services):
-        return
-    if not new:
-        try:
-            p.unlink()
-        except OSError:
-            pass
-        return
-    draft['services'] = new
-    p.write_text(json.dumps(draft, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-
-try:
-    payload = json.loads(os.environ.get('RAW_RESPONSE') or '')
-except Exception:
-    fail('allocator returned a malformed reconcile response', 'INVALID_RESPONSE')
-if not isinstance(payload, dict):
-    fail('allocator returned a malformed reconcile response', 'INVALID_RESPONSE')
-if payload.get('error'):
-    fail('allocator rejected the reconcile request: %s' % payload.get('error'), 'INVALID_RESPONSE')
-secret = os.environ['MGMT_MAC_KEY']
-received = payload.pop('response_hmac', None)
-canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-expected = hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
-if not received or not hmac.compare_digest(str(received), expected):
-    fail('allocator response HMAC verification failed', 'HMAC_VERIFICATION_FAILED')
-if 'registry_service_ids' not in payload:
-    fail('allocator returned a malformed reconcile response', 'INVALID_RESPONSE')
-ids = set(str(x) for x in (payload.get('registry_service_ids') or []))
-state_path = Path(os.environ['STATE_PATH'])
-try:
-    state = json.loads(state_path.read_text(encoding='utf-8'))
-except Exception:
-    fail('client-state.json is not valid JSON', 'STATE_WRITE_FAILED')
-services = state.get('services') or {}
-if not isinstance(services, dict):
-    services = {}
-dropped_enabled = False
-dropped_any = False
-committed_ids = set(str(x) for x in services.keys())
-for sid in list(services.keys()):
-    rec = services.get(sid) or {}
-    if sid not in ids:
-        dropped_any = True
-        if rec.get('enabled', True) is not False:
-            dropped_enabled = True
-        services.pop(sid, None)
-state['services'] = services
-hostname_changed = apply_public_hostname(state, payload)
-try:
-    text = json.dumps(state, indent=2, sort_keys=True) + '\n'
-    if text != state_path.read_text(encoding='utf-8'):
-        sys.path.insert(0, os.environ['FRP_LIB_DIR'])
-        from drlink_agent_proxy import _atomic_private_write
-        _atomic_private_write(state_path, text)
-except OSError:
-    fail('failed to update local Agent state', 'STATE_WRITE_FAILED')
-prune_draft(os.environ.get('DRAFT_PATH') or '', ids, committed_ids)
-cand = os.environ.get('CANDIDATE_PATH') or ''
-if cand and cand != os.environ.get('DRAFT_PATH'):
-    prune_draft(cand, ids, committed_ids)
-changed = dropped_any or hostname_changed
-print('STATUS=%s DROPPED_ENABLED=%s DROPPED_ANY=%s HOSTNAME_CHANGED=%s' % (
-    'SUCCESS' if changed else 'NO_CHANGE',
-    '1' if dropped_enabled else '0',
-    '1' if dropped_any else '0',
-    '1' if hostname_changed else '0',
-))
-PY
+    frp_client_apply_reconcile_response
   )"; then
     FRP_RECONCILE_STATUS=FAILURE
     return 1

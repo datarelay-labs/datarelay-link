@@ -61,7 +61,6 @@ class OnlineCatalogEditSync(unittest.TestCase):
         report = mock.Mock(side_effect=ack)
         patches = [
             mock.patch.object(v24, "project_enrolled_services_into_agent_catalog", return_value=[]),
-            mock.patch.object(v24, "repair_enrolled_lan_seed_destinations", return_value=[]),
             mock.patch.object(v24, "_bootstrap_seed_names", return_value=set()),
             mock.patch.object(v24, "detect_server_reachable", return_value=True),
             mock.patch.object(v24, "sync_agent_catalog_from_server"),

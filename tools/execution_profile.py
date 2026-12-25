@@ -225,6 +225,11 @@ def retired_rule_present(text: str, profile: dict[str, Any]) -> bool:
         re.search(pattern, text) is not None
         for pattern in profile["retired_surface"]["text_patterns"]
     )
+def rewrite_retired_text(text: str, profile: dict[str, Any]) -> str:
+    out = text
+    for old in profile["retired_surface"]["remove_exact_text"]:
+        out = out.replace(old, "")
+    return out
 
 
 def retired_artifact_paths(profile: dict[str, Any]) -> tuple[str, ...]:

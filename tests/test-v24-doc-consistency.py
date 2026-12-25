@@ -36,7 +36,6 @@ class DocConsistencyV24(unittest.TestCase):
     def test_runtime_and_test_callers_use_generic_cli_reference_name(self):
         paths = (
             ROOT / "lib/drlink_v24_wizard.py",
-            ROOT / "lib/drlink_v24_ai_identity.py",
             ROOT / "tests/test-session-expiry-admission-only.py",
             ROOT / "tests/test-v24-cli-product-closure.py",
             ROOT / "tools/generate_cli_only_e2e_contract.py",
@@ -45,7 +44,7 @@ class DocConsistencyV24(unittest.TestCase):
             self.assertTrue(path.is_file(), str(path))
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("CLI/AI Master", text, str(path))
-        for path in paths[:3]:
+        for path in paths[:2]:
             text = path.read_text(encoding="utf-8")
             self.assertIn("CLI Reference", text, str(path))
 
@@ -84,8 +83,7 @@ class DocConsistencyV24(unittest.TestCase):
         import sys
         sys.path.insert(0, str(ROOT / "lib"))
         import frp_cli_catalog as catalog
-        actual = [(str(n), label) for n, _action, label, _hint
-                  in catalog.guided_menu_entries("client")]
+        actual = re.findall(r"^(\d+)\) (.+)$", catalog.render_guided_menu("client"), re.MULTILINE)
         self.assertEqual(actual, master)
 
     def test_current_architecture_and_release_schema_do_not_revive_retired_contracts(self):

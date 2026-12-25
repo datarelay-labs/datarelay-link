@@ -2134,7 +2134,7 @@ def run_mcp_server_setup(plane: ControlPlane) -> int:
 def run_ai_identity_wizard(plane: ControlPlane, name: str, *, io=None) -> int:
     """Manage the existing AI Identity authentication lifecycle."""
     from drlink_control_cli import _ai_identity_action
-    from drlink_v24_ai_identity import verify_client_credentials, WizardAuthCancelled
+    from drlink_v24_ai_identity import verify_client_credentials
     import drlink_mcp_tls as tls
     io = io or _io()
     initial_tls = tls.load_state(plane)
@@ -2165,7 +2165,7 @@ def run_ai_identity_wizard(plane: ControlPlane, name: str, *, io=None) -> int:
             _emit(io, "AI Identity verified: %s (%s)" % (name, result.get("grant") or "oauth"))
             return 0
         return _external_ai_connection(plane, name, io, provider)
-    except (WizardCancelled, WizardAuthCancelled):
+    except WizardCancelled:
         if tls.load_state(plane) != initial_tls:
             _emit(io, "AI connection cancelled. Previously applied MCP Server settings remain; no new Identity approval was applied.")
         else:

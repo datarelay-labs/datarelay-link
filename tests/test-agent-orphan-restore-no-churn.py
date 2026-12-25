@@ -57,6 +57,11 @@ class FellThroughToFullReconcile(Exception):
     pass
 
 
+def full_reconcile(**_kwargs):
+    """The full pass opens its batch, also when nothing had to be demoted before it."""
+    raise FellThroughToFullReconcile
+
+
 def new_conn():
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
@@ -79,7 +84,7 @@ def make_plane(*, orphan=True, orphan_status="DEGRADED", orphan_verified=0,
     if orphan:
         add_row(conn, ORPHAN_NAME, ORPHAN_SERVICE, orphan_status, orphan_verified,
                 orphan_reason, 6003)
-    return SimpleNamespace(conn=conn, root="/tmp/none", _batch_mode=False)
+    return SimpleNamespace(conn=conn, root="/tmp/none", _batch_mode=False, batch=full_reconcile)
 
 
 def clone_plane(plane):
@@ -87,7 +92,7 @@ def clone_plane(plane):
     plane.conn.commit()  # a backup of an open write transaction never completes
     conn = new_conn()
     plane.conn.backup(conn)
-    return SimpleNamespace(conn=conn, root="/tmp/none", _batch_mode=False)
+    return SimpleNamespace(conn=conn, root="/tmp/none", _batch_mode=False, batch=full_reconcile)
 
 
 def snapshot(plane):
@@ -114,7 +119,6 @@ class HeartbeatHarness(unittest.TestCase):
         report = mock.Mock(side_effect=ack)
         patches = [
             mock.patch.object(v24, "project_enrolled_services_into_agent_catalog", return_value=[]),
-            mock.patch.object(v24, "repair_enrolled_lan_seed_destinations", return_value=[]),
             mock.patch.object(v24, "_bootstrap_seed_names", return_value=set()),
             mock.patch.object(v24, "detect_server_reachable", return_value=True),
             mock.patch.object(v24, "sync_agent_catalog_from_server"),

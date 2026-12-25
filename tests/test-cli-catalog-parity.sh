@@ -260,7 +260,6 @@ for name in (
     "drlink_runtime_policy.py",
     "drlink_upgrade_reconcile.py",
     "public_suffix_list.dat",
-    "egress-recipes/https-api.json",
 ):
     if name not in manifest:
         raise SystemExit("server manifest missing %s" % name)
@@ -275,7 +274,6 @@ for name in (
     "lib/drlink_runtime_policy.py",
     "lib/drlink_upgrade_reconcile.py",
     "lib/data/public_suffix_list.dat",
-    "lib/data/egress-recipes/https-api.json",
     "server/drlink-tcp-egress.py",
     "server/drlink-tcp-egress.service",
 ):
