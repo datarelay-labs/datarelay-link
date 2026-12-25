@@ -44,7 +44,7 @@ drlink_online_install() (
       fail "SHA256 mismatch: $rel"
   }
   core_rel='dist/bootstrap-server-core.tar'
-  core_sha='2ebd6317753655045e1cb0f0f3a4792c2da3af4691ff27f963bd8be46bb4f2ad'; core_size='14848000'
+  core_sha='89b7b55a87fa8849158cf4ca3d672af6eec6f2f6a3ce9e790eb813e76cc17b5e'; core_size='14848000'
   rows=(
     "lib/native/aarch64-unknown-linux-gnu/drlink-egress-worker|012f27a3b77aa8bb4dcb43b50e60fcea2fec4be7e74d588691e6acbcbdb87b49|1084816"
     "lib/native/aarch64-unknown-linux-gnu/drlink-relay|ecc29a1bb6e57bac348b503986d795b6b81daaff352f55169f5c1493995a8fe8|2704616"
@@ -99,11 +99,11 @@ drlink_online_install() (
     done
     cat "$work/core/part-$index"
   } >"$bundle" || fail 'Installer reconstruction failed.'
-  printf '%s  %s\n' '745a22ce07472a3e0c09b4ce532460a7e072c619f5088ce708e233b271aedef9' "$bundle" | sha256sum --check --status ||
+  printf '%s  %s\n' '5d6e0ffef5cbbed816de259730385af6de74f073c5a815fb3b36899e26cf394e' "$bundle" | sha256sum --check --status ||
     fail 'Reconstructed installer differs from the qualified offline bundle.'
   echo 'Installer verified. Starting installation...'
   export FRP_EXPECTED_SOURCE_REF="$ref"
-  export FRP_BUNDLE_SHA256='745a22ce07472a3e0c09b4ce532460a7e072c619f5088ce708e233b271aedef9'
+  export FRP_BUNDLE_SHA256='5d6e0ffef5cbbed816de259730385af6de74f073c5a815fb3b36899e26cf394e'
   bash "$bundle" "$@"
 )
 drlink_online_install "$@"
