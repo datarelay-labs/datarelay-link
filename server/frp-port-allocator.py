@@ -4414,9 +4414,10 @@ def make_handler(allocator):
         def parse_request(self):
             accepted = super().parse_request()
             size = self.headers.get('Content-Length', '') if accepted else ''
-            # Until the body is here; without one the request is complete.
+            # Until the body is here; without one the request is complete. A peer that falls silent is
+            # answered after ALLOCATOR_REQUEST_TIMEOUT_SEC, so the connection is cut off a second later.
             self._transfer_must_end_in(
-                ALLOCATOR_REQUEST_TIMEOUT_SEC + min(int(size), 1 << 26) / ALLOCATOR_MIN_BODY_RATE
+                ALLOCATOR_REQUEST_TIMEOUT_SEC + 1 + min(int(size), 1 << 26) / ALLOCATOR_MIN_BODY_RATE
                 if size.isascii() and size.isdigit() and int(size) else None)
             return accepted
 
@@ -4490,10 +4491,14 @@ def make_handler(allocator):
 
         def _read_exact_management_body(self, length):
             native = getattr(self.server, 'native_framed_stream', None)
-            body = (native.read(self.rfile, length) if native is not None
-                    else self.rfile.read(length))
-            if len(body) != length:
-                raise OSError("incomplete management request body")
+            try:
+                body = (native.read(self.rfile, length) if native is not None
+                        else self.rfile.read(length))
+                if len(body) != length:
+                    raise OSError("incomplete management request body")
+            except BaseException:
+                self._transfer_must_end_in(ALLOCATOR_REQUEST_TIMEOUT_SEC)  # for the answer
+                raise
             self._transfer_must_end_in(None)
             return body
 

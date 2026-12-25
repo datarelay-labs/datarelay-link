@@ -123,6 +123,10 @@ def with_tree(commit: str, verifier_ref: str, overlay: list[str], tests: list[st
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data.stdout)
             dest.chmod(0o755)
+        # What the verifiers import from tests/ may be newer than `commit`; a file of `commit` stays.
+        shared = subprocess.run(["git", "archive", verifier_ref, "tests"], cwd=ROOT, capture_output=True, check=True)
+        subprocess.run(["tar", "-x", "--skip-old-files", "--exclude=tests/test*", "-C", str(tree)],
+                       input=shared.stdout, check=True)
         return run_tests(tree, tests, timeout, selectors)
     finally:
         subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=ROOT, capture_output=True)

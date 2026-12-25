@@ -86,6 +86,21 @@ class ManagementPortTests(unittest.TestCase):
                 connection.sendall(start)
                 self.assertLess(self.ended_after(connection, b"a"), 4)
 
+    def test_a_silent_sender_is_answered_by_a_busy_server(self):
+        handler = self.server.RequestHandlerClass
+        read = handler._read_exact_management_body
+
+        def slowly(self, length):
+            try:
+                return read(self, length)
+            except OSError:
+                time.sleep(1.5)  # the worker gets no processor time before it answers
+                raise
+        connection = self.connect()
+        with mock.patch.object(handler, "_read_exact_management_body", slowly):
+            connection.sendall(b"POST /v1/ai-jobs/claim HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n{")
+            self.assertTrue(connection.recv(1024).startswith(b"HTTP/1.1 400 "))
+
     def test_a_download_must_be_taken(self):
         name = self.artifacts / "large"
         name.write_bytes(b"x" * (32 << 20))

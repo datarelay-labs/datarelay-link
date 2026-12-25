@@ -57,6 +57,7 @@ jobs:
         # Creates and deletes real local accounts. Runs only on this disposable hosted
         # runner, never on a shared Link host. A skipped test fails here.
         run: |
+          cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-server/Cargo.toml
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends nginx libnginx-mod-stream
           sudo systemctl disable --now nginx

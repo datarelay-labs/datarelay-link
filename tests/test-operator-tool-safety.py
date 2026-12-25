@@ -125,7 +125,8 @@ class OperatorTools(unittest.TestCase):
         loader.exec_module(tool)
         database = self.directory / "control.db"
         connection = sqlite3.connect(database)
-        connection.executescript("CREATE TABLE clients (id); INSERT INTO clients VALUES (1), (2);"
+        connection.executescript("CREATE TABLE schema_migrations (version); INSERT INTO schema_migrations VALUES (1);"
+                                 "CREATE TABLE clients (id); INSERT INTO clients VALUES (1), (2);"
                                  "CREATE TABLE published_services (id); INSERT INTO published_services VALUES (1), (2), (3);")
         connection.close()
         fields = tool.control_db_manifest_fields(database)
