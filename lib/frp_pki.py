@@ -219,8 +219,12 @@ def _expected_files(paths):
     return (paths['ca_key'], paths['ca_crt'], paths['server_key'], paths['server_crt'])
 
 
+def _filled(path):
+    return path.is_file() and path.stat().st_size > 0
+
+
 def classify_pki_state(paths):
-    present = [p.is_file() and p.stat().st_size > 0 for p in _expected_files(paths)]
+    present = [_filled(p) for p in _expected_files(paths)]
     if all(present):
         return 'complete'
     if not any(present):
@@ -313,6 +317,14 @@ def write_openssl_config(path, dns, ips, ca=False):
     Path(path).write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
+def plain_ip(text):
+    """One spelling for an address: OpenSSL writes IPv6 in capitals and in full."""
+    try:
+        return ipaddress.ip_address(text).compressed
+    except ValueError:
+        return text
+
+
 def read_cert_sans(cert_path):
     openssl = openssl_bin()
     proc = _run([openssl, 'x509', '-in', str(cert_path), '-noout', '-text'])
@@ -344,9 +356,9 @@ def read_cert_sans(cert_path):
             if item.startswith('DNS:'):
                 dns.add(item[4:].strip())
             elif item.startswith('IP Address:'):
-                ips.add(item[len('IP Address:'):].strip())
+                ips.add(plain_ip(item[len('IP Address:'):].strip()))
             elif item.startswith('IP:'):
-                ips.add(item[3:].strip())
+                ips.add(plain_ip(item[3:].strip()))
         break
     return dns, ips
 
@@ -358,7 +370,7 @@ def cert_names_its_authority(cert_path):
 
 def cert_covers_identities(cert_path, dns, ips):
     have_dns, have_ips = read_cert_sans(cert_path)
-    return set(dns).issubset(have_dns) and set(ips).issubset(have_ips)
+    return set(dns).issubset(have_dns) and {plain_ip(ip) for ip in ips}.issubset(have_ips)
 
 
 def verify_cert_signed_by_ca(ca_crt, server_crt):
@@ -369,34 +381,36 @@ def verify_cert_signed_by_ca(ca_crt, server_crt):
         raise PkiError('server certificate is not signed by the local CA') from exc
 
 
-def _genrsa(path):
-    openssl = openssl_bin()
-    _run([openssl, 'genrsa', '-out', str(path), str(RSA_BITS)])
-    os.chmod(str(path), 0o600)
+def _genrsa(path, workdir):
+    fresh = Path(workdir) / path.name
+    _run([openssl_bin(), 'genrsa', '-out', str(fresh), str(RSA_BITS)])
+    _write_mode(path, fresh.read_bytes(), 0o600)
 
 
 def generate_ca(paths, workdir):
     openssl = openssl_bin()
     cfg = Path(workdir) / 'ca.cnf'
     write_openssl_config(cfg, ['Data Relay Link CA'], [], ca=True)
-    _genrsa(paths['ca_key'])
+    fresh = Path(workdir) / 'ca.crt'
+    _genrsa(paths['ca_key'], workdir)
     _run([
         openssl, 'req', '-new', '-x509',
         '-days', str(CA_DAYS),
         '-key', str(paths['ca_key']),
-        '-out', str(paths['ca_crt']),
+        '-out', str(fresh),
         '-config', str(cfg),
         '-extensions', 'v3_ca',
     ])
-    os.chmod(str(paths['ca_crt']), 0o644)
+    _write_mode(paths['ca_crt'], fresh.read_bytes(), 0o644)
 
 
 def issue_server_cert(paths, dns, ips, workdir):
     openssl = openssl_bin()
     cfg = Path(workdir) / 'server.cnf'
     write_openssl_config(cfg, dns, ips, ca=False)
-    if not paths['server_key'].is_file():
-        _genrsa(paths['server_key'])
+    if not _filled(paths['server_key']):
+        _genrsa(paths['server_key'], workdir)
+    fresh = Path(workdir) / 'server.crt'
     csr = Path(workdir) / 'server.csr'
     _run([
         openssl, 'req', '-new',
@@ -409,7 +423,7 @@ def issue_server_cert(paths, dns, ips, workdir):
         '-in', str(csr),
         '-CA', str(paths['ca_crt']),
         '-CAkey', str(paths['ca_key']),
-        '-out', str(paths['server_crt']),
+        '-out', str(fresh),
         '-days', str(SERVER_DAYS),
         '-extfile', str(cfg),
         '-extensions', 'v3_issued',
@@ -420,7 +434,7 @@ def issue_server_cert(paths, dns, ips, workdir):
         cmd.append('-CAcreateserial')
         cmd.extend(['-CAserial', str(paths['serial'])])
     _run(cmd)
-    os.chmod(str(paths['server_crt']), 0o644)
+    _write_mode(paths['server_crt'], fresh.read_bytes(), 0o644)
     os.chmod(str(paths['server_key']), 0o600)
 
 
@@ -467,12 +481,16 @@ def ensure_pki(pki_dir, public_host, extra_hosts=None):
     paths['dir'].mkdir(parents=True, exist_ok=True)
     os.chmod(str(paths['dir']), 0o700)
     state = classify_pki_state(paths)
-    if state == 'partial':
-        raise PkiError(
-            'allocator PKI is incomplete or corrupted; refusing to replace the CA. '
-            'Expected ca.key, ca.crt, server.key, and server.crt in %s.'
-            % paths['dir']
-        )
+    if state == 'partial' and not _filled(paths['ca_crt']) and not _filled(paths['server_crt']):
+        state = 'absent'  # interrupted before there was a CA certificate: nobody can trust this key yet
+    elif state == 'partial':
+        try:
+            verify_key_matches_cert(paths['ca_key'], paths['ca_crt'], 'CA', paths['dir'])
+        except PkiError as exc:
+            raise PkiError(
+                'the CA in %s is incomplete (ca.key and ca.crt belong together) and is not replaced, because every '
+                'Agent trusts it. Restore both files from a backup and run this again. To give up this CA, move the '
+                'directory away; every Agent then has to be enrolled again.' % paths['dir']) from exc
     dns, ips = collect_identities(public_host, extra_hosts)
     workdir = tempfile.mkdtemp(prefix='frp-pki.')
     try:
@@ -480,6 +498,9 @@ def ensure_pki(pki_dir, public_host, extra_hosts=None):
             generate_ca(paths, workdir)
             issue_server_cert(paths, dns, ips, workdir)
             action = 'generated'
+        elif state == 'partial':
+            issue_server_cert(paths, dns, ips, workdir)
+            action = 'reissued-server'
         else:
             validate_existing_materials(paths)
             if cert_covers_identities(paths['server_crt'], dns, ips) and cert_names_its_authority(paths['server_crt']):
@@ -499,6 +520,26 @@ def ensure_pki(pki_dir, public_host, extra_hosts=None):
         }
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def renew_incomplete_server_cert(pki_dir):
+    """Issue the Server certificate again, for the same names, when it does not name its CA.
+
+    Python 3.13 and later refuse such a certificate. A product update calls this;
+    the CA and the key stay, so no Agent notices.
+    """
+    paths = pki_paths(pki_dir)
+    if classify_pki_state(paths) != 'complete' or cert_names_its_authority(paths['server_crt']):
+        return False
+    validate_existing_materials(paths)
+    dns, ips = read_cert_sans(paths['server_crt'])
+    workdir = tempfile.mkdtemp(prefix='frp-pki.')
+    try:
+        issue_server_cert(paths, sorted(dns), sorted(ips), workdir)
+        validate_existing_materials(paths)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    return True
 
 
 def atomic_install_trusted_ca(src_pem_path, dest_path, expected_fingerprint=None, downloaded=False):
@@ -527,6 +568,9 @@ def main(argv=None):
     p_ensure.add_argument('--url-host', default='')
     p_ensure.add_argument('--extra-host', action='append', default=[])
 
+    p_renew = sub.add_parser('renew-incomplete')
+    p_renew.add_argument('--pki-dir', required=True)
+
     p_fp = sub.add_parser('fingerprint')
     p_fp.add_argument('--cert', required=True)
 
@@ -545,6 +589,10 @@ def main(argv=None):
             sys.stdout.write('TLS_CA_CERT=%s\n' % result['ca_crt'])
             sys.stdout.write('TLS_SERVER_CERT=%s\n' % result['server_crt'])
             sys.stdout.write('TLS_SERVER_KEY=%s\n' % result['server_key'])
+            return 0
+        if args.cmd == 'renew-incomplete':
+            sys.stdout.write('SERVER_CERTIFICATE=%s\n' % (
+                'renewed' if renew_incomplete_server_cert(args.pki_dir) else 'unchanged'))
             return 0
         if args.cmd == 'fingerprint':
             sys.stdout.write(fingerprint_from_cert_file(args.cert) + '\n')

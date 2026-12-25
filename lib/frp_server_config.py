@@ -23,6 +23,7 @@ import json
 import os
 import re
 import socket
+import threading
 import sys
 import tempfile
 from pathlib import Path
@@ -485,18 +486,22 @@ def render_access_lines(control, alias, remote_port, *, preset='custom'):
 def resolve_dns_addresses(hostname, timeout=2.0):
     """Best-effort DNS lookup. Returns (addresses, error_message)."""
     host = validate_public_hostname(hostname, required=True)
-    previous = socket.getdefaulttimeout()
-    try:
-        socket.setdefaulttimeout(float(timeout))
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror as exc:
-        return [], str(exc)
-    except OSError as exc:
-        return [], str(exc)
-    finally:
-        socket.setdefaulttimeout(previous)
+    answer = {}
+
+    def look_up():
+        try:
+            answer['infos'] = socket.getaddrinfo(host, None)
+        except OSError as exc:
+            answer['error'] = str(exc)
+
+    # The resolver of the system knows no time limit of ours.
+    worker = threading.Thread(target=look_up, name='dns-lookup', daemon=True)
+    worker.start()
+    worker.join(float(timeout))
+    if 'infos' not in answer:
+        return [], answer.get('error') or 'the name server did not answer within %g seconds' % float(timeout)
     seen = []
-    for info in infos:
+    for info in answer['infos']:
         addr = info[4][0]
         if addr not in seen:
             seen.append(addr)
@@ -1042,11 +1047,21 @@ _REINSTALL_WEB_FIELDS=(
 )
 
 
+_INSTALLER_OPTIONAL_FIELDS=frozenset((
+    "public_hostname","bootstrap_hostname","public_url_host",
+    # Settings of older releases without a meaning in this one.
+    "remote_service_sni_enabled","remote_service_sni_http_port",
+    "access_control_file","egress_control_file","service_profiles_file",
+))
+
+
 def preserve_reinstall_web_config(existing,candidate):
     """Preserve explicit publication intent and reject incompatible reinstall."""
     from frp_frontend import remote_service_idle_timeout_seconds
     from frp_infrastructure_ports import assert_service_range_not_overlapping_tcp_relay_pool
-    result=dict(candidate)
+    # What the installer decides replaces the stored value, also by leaving it out. Everything else stays.
+    result={key:value for key,value in existing.items() if key not in _INSTALLER_OPTIONAL_FIELDS}
+    result.update(candidate)
     # The approval is of the local operator: a reinstallation neither grants nor withdraws it.
     for key in _REINSTALL_WEB_FIELDS + ("server_execution_identity",):
         if key in existing:

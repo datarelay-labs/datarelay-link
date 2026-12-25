@@ -273,14 +273,24 @@ def test_partial_pki_fails():
     with tempfile.TemporaryDirectory() as tmp:
         pki_dir = Path(tmp) / 'pki'
         frp_pki.ensure_pki(str(pki_dir), '127.0.0.1')
+        authority = (pki_dir / 'ca.key').read_bytes(), (pki_dir / 'ca.crt').read_bytes()
         (pki_dir / 'server.crt').unlink()
-        try:
-            frp_pki.ensure_pki(str(pki_dir), '127.0.0.1')
-            fail('partial PKI should fail')
-        except frp_pki.PkiError:
-            pass
-        if not (pki_dir / 'ca.key').is_file():
-            fail('partial PKI replaced CA key')
+        # Only the CA is what Agents trust; a lost Server certificate is issued again under it.
+        if frp_pki.ensure_pki(str(pki_dir), '127.0.0.1')['action'] != 'reissued-server':
+            fail('lost server certificate was not issued again')
+        if authority != ((pki_dir / 'ca.key').read_bytes(), (pki_dir / 'ca.crt').read_bytes()):
+            fail('partial PKI replaced the CA')
+        for lost in ('ca.key', 'ca.crt'):
+            kept = (pki_dir / lost).read_bytes()
+            (pki_dir / lost).unlink()
+            try:
+                frp_pki.ensure_pki(str(pki_dir), '127.0.0.1')
+                fail('partial PKI should fail', lost)
+            except frp_pki.PkiError:
+                pass
+            if (pki_dir / lost).exists():
+                fail('partial PKI replaced a CA file', lost)
+            (pki_dir / lost).write_bytes(kept)
         pass_('partial PKI fails closed')
 
 

@@ -1702,6 +1702,17 @@ spec:
         issue.assert_not_called()
         self.assertEqual(mcp_tls.load_state(self.plane), pending)
         self.assertEqual((mcp_tls.active_dir(root) / "fullchain.pem").read_bytes(), b"partial")
+        # The advice of that error ends the matter.
+        self.assertIn("import a certificate", str(ctx.exception))
+        cert, key = _synth_leaf(host, days=60)
+        cert_path, key_path = root / "own.crt", root / "own.key"
+        cert_path.write_bytes(cert)
+        key_path.write_bytes(key)
+        key_path.chmod(0o600)
+        mcp_tls.import_user_certificate(self.plane, root, cert_path=str(cert_path), key_path=str(key_path), reload=False)
+        self.assertFalse(mcp_tls._issuance_receipt_path(root).exists())
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_PRIVATE_CA)
+        self.assertEqual(mcp_tls.issue_and_activate(self.plane, root, reload=False)["mode"], mcp_tls.MODE_PRIVATE_CA)
 
     def test_renewal_recovers_abandoned_issue_even_when_disabled(self):
         root = Path(self.tmp)

@@ -167,6 +167,10 @@ def validate_output_path(raw: str) -> Path:
         path = Path.cwd() / path
     if ".." in path.parts or "\\" in raw:
         fail("refusing unsafe output path")
+    # macOS: /tmp, /var and /etc are links of the operating system.
+    top = Path(*path.parts[:2])
+    if _is_symlink(top) and os.lstat(top).st_uid == 0:
+        path = Path(os.path.realpath(top), *path.parts[2:])
     _reject_symlink_components(path, "output path")
     return path
 
@@ -591,8 +595,12 @@ class BundleBuilder:
             "services": services_out,
         }
 
+    def _read_inventory(self):
+        """The Managed Hosts as the allocator uses them. The registry.json of 2.3 stays unread."""
+        return self.safe_read_json("/var/lib/drlink/runtime/client-inventory.json")
+
     def _write_registry_summary(self) -> None:
-        data, err = self.safe_read_json("/var/lib/drlink/registry.json")
+        data, err = self._read_inventory()
         if data is None:
             if self.role in ("server", "conflict", "partial_server"):
                 self.skip("registry-summary", err or "missing")
@@ -1162,7 +1170,7 @@ class BundleBuilder:
             )
 
         if self.role in ("server", "conflict", "partial_server"):
-            registry, _rerr = self.safe_read_json("/var/lib/drlink/registry.json")
+            registry, _rerr = self._read_inventory()
             clients = (registry or {}).get("clients") if isinstance(registry, dict) else None
             if isinstance(clients, dict):
                 for mid, client in clients.items():

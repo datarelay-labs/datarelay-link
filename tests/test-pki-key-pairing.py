@@ -36,7 +36,7 @@ class PkiKeyPairing(unittest.TestCase):
 
     def _foreign_key(self, name):
         path = Path(self.tmp.name) / name
-        frp_pki._genrsa(path)
+        subprocess.run(['openssl', 'genrsa', '-out', str(path), '2048'], check=True, capture_output=True)
         return path.read_bytes()
 
     def _snapshot(self):
@@ -57,6 +57,17 @@ class PkiKeyPairing(unittest.TestCase):
         after = self._snapshot()
         self.assertEqual({k for k in before if before[k] != after[k]}, {'server_crt'})
         self.assertTrue(frp_pki.cert_names_its_authority(self.paths['server_crt']))
+
+    def test_a_product_update_issues_such_a_certificate_again_for_the_same_names(self):
+        self.assertFalse(frp_pki.renew_incomplete_server_cert(str(self.pki)))
+        frp_pki.ensure_pki(str(self.pki), HOST, ['other.example.test', '2001:db8::7'])
+        names = frp_pki.read_cert_sans(self.paths['server_crt'])
+        before = self._snapshot()
+        with mock.patch.object(frp_pki, 'cert_names_its_authority', return_value=False):
+            self.assertTrue(frp_pki.renew_incomplete_server_cert(str(self.pki)))
+        after = self._snapshot()
+        self.assertEqual({k for k in before if before[k] != after[k]}, {'server_crt'})
+        self.assertEqual(frp_pki.read_cert_sans(self.paths['server_crt']), names)
 
     def test_server_key_from_another_pair_is_refused_and_files_are_kept(self):
         self.paths['server_key'].write_bytes(self._foreign_key('other-server.key'))

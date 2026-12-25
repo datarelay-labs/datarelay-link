@@ -3840,15 +3840,20 @@ def import_user_certificate(
 
     _audit(plane, "certificate_imported", hostname=host, mode=MODE_USER_CERTIFICATE,
            extra={"fingerprint": meta["fingerprint_sha256"]})
-    return activate_material(
-        plane,
-        root,
-        meta,
-        reload=reload,
-        health_port=health_port,
-        health_ca=health_ca,
-        validate_proxy_cfg=validate_proxy_cfg,
-    )
+    try:
+        with acquire_tls_issuance_lock(root):
+            state = activate_material(
+                plane, root, meta, reload=reload, health_port=health_port, health_ca=health_ca,
+                validate_proxy_cfg=validate_proxy_cfg)
+            if os.path.lexists(_issuance_receipt_path(root)):
+                # Nobody issues while this lock is held: the record is of a run that was
+                # interrupted, and its certificate has just been replaced as a whole.
+                _clear_http01_challenges(root)
+                _clear_issuance_receipt(root)
+                _audit(plane, "tls_issuance_superseded", hostname=host, mode=MODE_USER_CERTIFICATE)
+            return state
+    except LockTimeout as exc:
+        raise McpTlsError(str(exc), failure_class="TLS_LOCK_TIMEOUT") from exc
 
 
 def renew_if_due(
@@ -3876,7 +3881,7 @@ def renew_if_due(
                     state = load_state(plane)
         except (LockTimeout, McpTlsError) as exc:
             return {"renewed": False, "reason": "failed",
-                    "failure_class": getattr(exc, "failure_class", "TLS_LOCK_TIMEOUT"),
+                    "failure_class": getattr(exc, "failure_class", "TLS_LOCK_TIMEOUT"), "detail": str(exc),
                     "state": load_state(plane)}
     deployment_mode = explicit_deployment_mode(root)
     if deployment_mode is None:
@@ -3931,7 +3936,7 @@ def renew_if_due(
     except McpTlsError as exc:
         # The attempt owner records its outcome before releasing lifecycle.
         # A busy/superseded attempt must not write stale backoff or cert state.
-        return {"renewed": False, "reason": "failed", "failure_class": exc.failure_class,
+        return {"renewed": False, "reason": "failed", "failure_class": exc.failure_class, "detail": str(exc),
                 "state": load_state(plane)}
 
 
