@@ -1662,8 +1662,10 @@ frpctl_nav_workflow manage_host
                 row = catalog.find(path, role="server")
                 self.assertEqual(bool(row["destructive"]), destructive)
                 self.assertEqual(row["risk"], risk)
-                self.assertEqual(row["confirmation"], "none")
-                self.assertIn("explicit", row["detail"].lower())
+                asks = action in ("rotate", "revoke")
+                self.assertEqual(row["confirmation"], "y_n" if asks else "none")
+                if not asks:
+                    self.assertIn("explicit", row["detail"].lower())
                 help_result = grammar.match([*path, "?"], role="server")
                 self.assertEqual(help_result.get("status"), "ok", help_result)
                 self.assertIn("Risk: %s" % risk, str(help_result.get("message") or ""))

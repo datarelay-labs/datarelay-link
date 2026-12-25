@@ -966,7 +966,11 @@ for n in 1 2 3 4 5 6; do
   ' bash "$ROOT" "$winners" &
   waiting+=("$!")
 done
-sleep 1
+# Until all but the winner have given up: how long that takes depends on the machine.
+for _ in $(seq 300); do
+  [[ -s "$winners" && "$(jobs -rp | wc -l)" -le 1 ]] && break
+  sleep 0.1
+done
 [[ "$(wc -l <"$winners")" -eq 1 && "$(cat "$winners")" == "$(cat "$ROLE_DIR_LOCK/pid")" ]] ||
   fail "the lock of a dead owner went to $(wc -l <"$winners") installers"
 rm -f "$winners"

@@ -520,7 +520,7 @@ class HandoffTests(unittest.TestCase):
                 patch.object(tcp.RT, "relay_bidirectional", side_effect=AssertionError("legacy fallback")), \
                 patch.object(tcp.EG, "emit_conn_log", side_effect=lambda row, **kw: records.append(row)):
             self.assertTrue(tcp.handle_tcp_client(state, request, request.getpeername(), "relay"))
-            self.assertFalse(state.try_acquire())
+            self.assertFalse(state.try_acquire("relay"))
             self.assertFalse(state.try_acquire_source("127.0.0.1"))
             client.sendall(b"ping")
             self.assertEqual(origin.recv(4), b"ping")
@@ -534,8 +534,8 @@ class HandoffTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertFalse(state._sessions)
             coordinator.close()
-            self.assertTrue(state.try_acquire())
-            state.release()
+            self.assertTrue(state.try_acquire("relay"))
+            state.release("relay")
             self.assertTrue(state.try_acquire_source("127.0.0.1"))
             state.release_source("127.0.0.1")
             self.assertEqual([r["outcome"] for r in records],
