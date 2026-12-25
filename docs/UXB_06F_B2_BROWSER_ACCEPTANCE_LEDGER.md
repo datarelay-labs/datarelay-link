@@ -9,6 +9,12 @@ a substitute.
 
 ## 0. Owner-selected DRLink 3.0 test target (2026-10-11 KST)
 
+> **Withdrawn on 2026-12-25. Do not use `mcp-link` / `mcp.link.datarelay.run` for 3.0.**
+> A read-only login showed that the name now leads to a production Server with
+> the 2.4 services and another product on it. Its SSH alias does not check the host key, so
+> the change is silent. Everything below about this target is history. 3.0 has no test
+> host of its own until the owner names one.
+
 **This target selection supersedes historical DRLink 3.0 test-server references, but
 does not supersede any release, access, production, safety or Browser/E2E gate.**
 

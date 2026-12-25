@@ -2,6 +2,22 @@
 # Shared steps of the 3.0 qualification scripts that work on disposable hosts.
 # Needs tests/lib/prod-qual-common.sh (pq_ssh). Sourced, never run alone.
 
+# An SSH alias can lead to another machine than it did before: an address moves, and an
+# alias without host key checking says nothing. mcp-link once was the 3.0 test host and now
+# reaches a production Server. So the caller names the machine, and the machine must agree.
+# v30_confirm_host ALIAS EXPECTED_HOSTNAME VARIABLE
+v30_confirm_host() {
+  local alias="$1" expected="$2" variable="$3" found
+  if [[ -z "$expected" ]]; then
+    echo "set $variable to the output of 'hostname' on the machine that may be erased" >&2; return 1
+  fi
+  found="$(pq_ssh "$alias" 'cat /proc/sys/kernel/hostname' 2>/dev/null </dev/null)" || {
+    echo "$alias is not reachable" >&2; return 1; }
+  [[ "$found" == "$expected" ]] && return 0
+  echo "$alias leads to the machine '$found', not to '$expected'; nothing was changed" >&2
+  return 1
+}
+
 # Run a check of v30_host_check.py on a host: v30_check HOST OUT_FILE COMMAND [ARG...]
 v30_check() {
   local host="$1" out="$2"; shift 2

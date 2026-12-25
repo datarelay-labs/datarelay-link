@@ -29,6 +29,8 @@ while args and args[0] == "-o":
     args = args[2:]
 command = " ".join(args[1:])
 data = b"" if sys.stdin.isatty() else sys.stdin.buffer.read()
+if command == "cat /proc/sys/kernel/hostname":
+    print("other-server" if wrong == "other-machine" else "v30-server"); sys.exit(0)
 open(os.path.join(state, "log"), "a").write(command[:160].replace("\n", " ") + "\n")
 def answer(name, **facts):
     bad = wrong == name
@@ -117,7 +119,8 @@ class InstallScriptTests(unittest.TestCase):
             (base / "bin" / name).write_text(text); (base / "bin" / name).chmod(0o755)
         env = dict(os.environ, PATH="%s:%s" % (base / "bin", os.environ["PATH"]), FAKE_STATE=str(base / "state"),
                    FAKE_WRONG=wrong, FRP_E2E_OUT_DIR=str(base / "out"), FRP_E2E_INSTALL_DISPOSABLE=consent,
-                   FRP_E2E_SERVER_ALIAS="v30-test", FRP_E2E_SERVER_IP="192.0.2.10", FRP_E2E_PUBLIC_HOSTNAME="192.0.2.10")
+                   FRP_E2E_SERVER_ALIAS="v30-test", FRP_E2E_SERVER_IP="192.0.2.10", FRP_E2E_PUBLIC_HOSTNAME="192.0.2.10",
+                   FRP_E2E_SERVER_HOSTNAME="v30-server")
         env.pop("DRLINK_WEB_PACKAGE_DIR", None)
         done = subprocess.run(["bash", str(ROOT / "tests/run-v30-native-install-acceptance.sh")], env=env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
@@ -154,6 +157,18 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertEqual((done.returncode, gates), (2, {}))
                 self.assertIn("NOT_RUN", done.stdout)
                 self.assertNotIn("install", self.calls)
+
+    def test_an_alias_that_leads_to_another_machine_changes_nothing(self):
+        done, gates = self.run_script("other-machine")
+        self.assertEqual((done.returncode, gates, self.calls), (2, {}, ""))
+        self.assertIn("leads to the machine 'other-server', not to 'v30-server'", done.stdout)
+
+    def test_the_upgrade_script_confirms_the_machine_before_the_purge(self):
+        text = (ROOT / "tests/run-v240-to-v300-upgrade-e2e.sh").read_text()
+        confirm = text.index('v30_confirm_host "$SERVER"')
+        self.assertLess(confirm, text.index("sudo test -e /etc/drlink"))
+        self.assertLess(confirm, text.index("--purge --yes"))
+        self.assertLess(text.index('v30_confirm_host "$AGENT"'), text.index("--purge --yes"))
 
 
 if __name__ == "__main__":

@@ -13,14 +13,17 @@
 3. Use hosts, accounts, domains and certificates that belong to 3.0 only. Never use a
    host, service or account of a released line.
 4. Install natively. Do not use containers.
-5. Take a snapshot of each host before the first install.
+5. Use the test hosts that the owner provides. Do not create virtual machines, and do not
+   put 3.0 on a host that a released line is using.
+6. Confirm the machine, not only its SSH alias or address. The scripts compare
+   `FRP_E2E_SERVER_HOSTNAME` with the host before they change anything.
 
 ## 2. What is needed
 
 | Resource | Used for | Minimum |
 |---|---|---|
-| Server VM, disposable, systemd, public IP | install, upgrade, recovery, removal, privilege split | 1, Ubuntu 24.04, 2 vCPU, 4 GB |
-| Second Server VM or its snapshot | upgrade from the last stable release, restore on a new host | 1 |
+| Server host, disposable, systemd, public IP | install, upgrade, recovery, removal, privilege split | 1, Ubuntu 24.04, 2 vCPU, 4 GB |
+| Second Server host | upgrade from the last stable release, restore on a new host | 1 |
 | Agent hosts, disposable | real traffic, reboot, staged update | Linux 2, Windows 1, macOS 1 |
 | DNS name and TLS certificate | single443, MCP, proxy sign-in | 1 name |
 | Separate ChatGPT and Claude user accounts | AI account isolation | 2 people |

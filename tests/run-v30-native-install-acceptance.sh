@@ -5,6 +5,7 @@
 # It installs and removes Data Relay Link and resets the host. Use it only on a
 # disposable 3.0 host. It needs, and never guesses:
 #   FRP_E2E_SERVER_ALIAS, FRP_E2E_PUBLIC_HOSTNAME, FRP_E2E_SERVER_IP   one host
+#   FRP_E2E_SERVER_HOSTNAME       what `hostname` prints on that host, checked first
 #   FRP_E2E_INSTALL_DISPOSABLE=YES                                     your consent
 # Optional: DRLINK_WEB_PACKAGE_DIR, an unpacked Web package of the candidate. Without
 # it the package is staged from the source tree. FRP_E2E_SKIP_POWER_LOSS=YES leaves out the
@@ -22,6 +23,8 @@ HOST="${FRP_E2E_SERVER_ALIAS:-}"
 [[ "${FRP_E2E_INSTALL_DISPOSABLE:-}" == YES ]] || {
   echo "V30_NATIVE_INSTALL=NOT_RUN (set FRP_E2E_INSTALL_DISPOSABLE=YES for a disposable 3.0 host)"; exit 2; }
 frp_require_release_target || { echo "V30_NATIVE_INSTALL=NOT_RUN (no approved test host)"; exit 2; }
+v30_confirm_host "$HOST" "${FRP_E2E_SERVER_HOSTNAME:-}" FRP_E2E_SERVER_HOSTNAME || {
+  echo "V30_NATIVE_INSTALL=NOT_RUN (the test host is not confirmed)"; exit 2; }
 pq_ssh "$HOST" 'sudo -n true' || { echo "V30_NATIVE_INSTALL=NOT_RUN ($HOST is not reachable with sudo)"; exit 2; }
 if pq_ssh "$HOST" 'sudo test -e /etc/drlink -o -e /var/lib/drlink -o -e /etc/frp'; then
   echo "V30_NATIVE_INSTALL=NOT_RUN ($HOST already has Data Relay Link)"; exit 2

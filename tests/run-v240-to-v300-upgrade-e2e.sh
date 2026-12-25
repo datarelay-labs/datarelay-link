@@ -3,6 +3,8 @@
 # Destructive by design: requires an explicitly acknowledged disposable target.
 # FRP_E2E_AGENT_ALIAS names a second disposable host. It becomes a real Managed Host
 # before the upgrade, because an empty inventory proves nothing.
+# FRP_E2E_SERVER_HOSTNAME and FRP_E2E_AGENT_HOSTNAME are what `hostname` prints on the two
+# hosts. The script compares them before it changes anything.
 # FRP_E2E_UPGRADE_REHEARSAL=YES runs the Server part on one host from a supplied tree. It
 # has no Agent and no reboot, leaves those items NOT_RUN and writes no release evidence.
 set -euo pipefail
@@ -33,6 +35,8 @@ fi
 WORKTREE_CLEAN_START=false; [[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ]] || WORKTREE_CLEAN_START=true
 [[ "$WORKTREE_CLEAN_START" == true ]] || fail_out "the source tree has changes; qualify one commit"
 frp_require_release_target >"$OUT/release-target-preflight.log" 2>&1 || fail_out "upgrade target failed release-target guard"
+v30_confirm_host "$SERVER" "${FRP_E2E_SERVER_HOSTNAME:-}" FRP_E2E_SERVER_HOSTNAME || fail_out "the Server host is not confirmed"
+[[ "$REHEARSAL" == YES ]] || v30_confirm_host "$AGENT" "${FRP_E2E_AGENT_HOSTNAME:-}" FRP_E2E_AGENT_HOSTNAME || fail_out "the Agent host is not confirmed"
 pq_gate UPGRADE_RELEASE_TARGET_PREFLIGHT PASS
 [[ "$SOURCE_HEAD" =~ ^[0-9a-f]{40}$ ]] || fail_out "release-manifest source_head invalid"
 pq_gate UPGRADE_SOURCE_PROVENANCE_BINDING PASS

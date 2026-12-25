@@ -49,6 +49,7 @@ jobs:
           ssh-keyscan "$ip" >>~/.ssh/known_hosts 2>/dev/null
           ssh -o BatchMode=yes v30-host 'sudo -n true'
           echo "FRP_E2E_SERVER_IP=$ip" >>"$GITHUB_ENV"
+          echo "FRP_E2E_SERVER_HOSTNAME=$(hostname)" >>"$GITHUB_ENV"
       - name: Get the 2.4 source
         if: matrix.stage == 'upgrade'
         run: |
