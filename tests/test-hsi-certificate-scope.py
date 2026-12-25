@@ -253,6 +253,67 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(status[0]["state"],"INVALID")
             self.assertEqual(status[0]["activation"],"NOT_ACTIVE")
 
+    def test_a_damaged_record_does_not_keep_other_certificates_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            first=tls._stage_remote_service_material(root,*self.material(("portal.example.com",)))
+            store=tls._remote_service_store(root)
+            record=store/(first["scope_id"]+".json")
+            record.write_text('{"invalid":true}')
+            other=tls._stage_remote_service_material(root,*self.material(("other.example.net",)))
+            self.assertEqual(other["state"],"STAGED")
+            # The same names replace the damaged record, which stays for whoever looks into it.
+            again=tls._stage_remote_service_material(root,*self.material(("portal.example.com",)))
+            self.assertEqual((again["scope_id"],again["state"]),(first["scope_id"],"STAGED"))
+            self.assertEqual(record.with_suffix(".damaged").read_text(),'{"invalid":true}')
+            self.assertEqual({r["state"] for r in tls.remote_service_certificate_status(root)},{"STAGED"})
+
+    def test_a_certificate_with_other_names_replaces_the_stored_one_after_a_question(self):
+        from drlink_control_cli import dispatch
+        from drlink_control_plane import ControlPlane
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            (root/"etc/drlink/config.json").write_text('{"role":"server"}')
+            files=[root/n for n in ("cert.pem","key.pem","chain.pem")]
+            def write(names):
+                for path,data in zip(files,self.material(names)):
+                    path.write_bytes(data)
+                    path.chmod(0o600)
+            def stored():
+                return [r["sans"] for r in tls.remote_service_certificate_status(root)]
+            write(("a.example.com","old.example.com"))
+            cmd=["system","certificate","remote-service","import",*map(str,files)]
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    def run(answer):
+                        with patch("sys.stdin",io.StringIO(answer)),redirect_stdout(io.StringIO()) as output:
+                            return dispatch(cmd,plane=plane),output.getvalue()
+                    self.assertEqual(run("")[0],0)
+                    write(("a.example.com","new.example.com"))
+                    code,text=run("n\n")
+                    self.assertEqual(code,1)
+                    self.assertIn("already covers: a.example.com",text)
+                    self.assertIn("No certificate afterwards: old.example.com",text)
+                    self.assertEqual(stored(),[["a.example.com","old.example.com"]])
+                    self.assertEqual(run("y\n")[0],0)
+                    self.assertEqual(stored(),[["a.example.com","new.example.com"]])
+                finally:
+                    plane.close()
+
+    def test_an_interrupted_replacement_is_finished_by_the_same_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            tls._stage_remote_service_material(root,*self.material(("a.example.com","old.example.com")))
+            new=self.material(("a.example.com","new.example.com"))
+            with patch.object(tls,"_remove_replaced_certificates",side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    tls._stage_remote_service_material(root,*new,replace=True)
+            self.assertEqual(len(tls.remote_service_certificate_status(root)),2)
+            tls._stage_remote_service_material(root,*new,replace=True)
+            self.assertEqual([r["sans"] for r in tls.remote_service_certificate_status(root)],
+                             [["a.example.com","new.example.com"]])
 
 
     def test_a_wildcard_never_stands_in_for_the_name_s_own_certificate(self):

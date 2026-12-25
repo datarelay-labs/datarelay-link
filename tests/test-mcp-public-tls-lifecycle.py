@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -767,6 +768,117 @@ class McpTlsLifecycleTests(unittest.TestCase):
         text = (ROOT / "lib/drlink_mcp_tls.py").read_text(encoding="utf-8")
         self.assertNotIn("VERIFY_NONE", text)
 
+    def test_private_ca_leaf_passes_strict_checks_and_an_older_one_is_replaced(self):
+        host = "mcp-internal.example.test"
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_PRIVATE_CA, hostname=host)
+        mcp_tls.issue_and_activate(self.plane, self.tmp, reload=False)
+        active = mcp_tls.active_dir(self.tmp)
+        leaf = x509.load_pem_x509_certificate((active / "fullchain.pem").read_bytes())
+        for wanted in (x509.AuthorityKeyIdentifier, x509.SubjectKeyIdentifier, x509.ExtendedKeyUsage):
+            leaf.extensions.get_extension_for_class(wanted)
+        checked = subprocess.run(["openssl", "verify", "-x509_strict", "-CAfile", self.pki["ca_crt"],
+                                  str(active / "fullchain.pem")], capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        (Path(self.tmp) / "etc/drlink/config.json").write_text(json.dumps(
+            {"role": "server", "deployment_mode": "single443", "public_host": "203.0.113.10",
+             "allocator_public_url": "https://203.0.113.10/frp-client"}))
+        self.assertEqual(mcp_tls.renew_if_due(self.plane, self.tmp, reload=False)["reason"], "not_due")
+        with mock.patch.object(mcp_tls, "_lacks_authority_key", return_value=True):
+            result = mcp_tls.renew_if_due(self.plane, self.tmp, reload=False)
+        self.assertTrue(result["renewed"], result)
+
+    def _served(self, chain, key):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        pair = Path(self.tmp) / "served.pem"
+        pair.write_bytes(chain + key)
+        context.load_cert_chain(str(pair))
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        def serve():
+            while True:
+                try:
+                    raw, _peer = listener.accept()
+                except OSError:
+                    return
+                with contextlib.suppress(OSError):
+                    context.wrap_socket(raw, server_side=True).close()
+        threading.Thread(target=serve, daemon=True).start()
+        return listener.getsockname()[1]
+
+    def test_a_certificate_of_an_unknown_root_is_verified_by_its_own_chain(self):
+        host = "mcp.example.test"
+        root_key, root_ca = _make_ca()
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        now = datetime.now(timezone.utc)
+        intermediate = (x509.CertificateBuilder()
+                        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Company Issuing CA")]))
+                        .issuer_name(root_ca.subject).public_key(key.public_key())
+                        .serial_number(x509.random_serial_number())
+                        .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=30))
+                        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+                        .sign(root_key, hashes.SHA256()))
+        chain, leaf_key = _synth_leaf(host, ca_key=key, ca_cert=intermediate)
+        port = self._served(chain, leaf_key)
+        mcp_tls.ensure_tree(self.tmp)
+        (mcp_tls.active_dir(self.tmp) / "fullchain.pem").write_bytes(chain)
+        leaf = x509.load_pem_x509_certificate(chain)
+        fingerprint = leaf.fingerprint(hashes.SHA256()).hex()
+        mcp_tls.verify_active_frontend_certificate(self.tmp, host, port, fingerprint)
+        ticks = iter(range(0, 100, 10))
+        with mock.patch.object(mcp_tls.time, "monotonic", side_effect=lambda: next(ticks)):
+            with self.assertRaisesRegex(mcp_tls.McpTlsError, "another certificate was served"):
+                mcp_tls.verify_active_frontend_certificate(self.tmp, host, port, "0" * 64)
+        (mcp_tls.active_dir(self.tmp) / "fullchain.pem").write_bytes(_synth_leaf(host)[0])
+        with mock.patch.object(mcp_tls.time, "monotonic", side_effect=lambda: next(ticks)):
+            with self.assertRaisesRegex(mcp_tls.McpTlsError, "for the MCP hostname: .*(certificate|issuer)"):
+                mcp_tls.verify_active_frontend_certificate(self.tmp, host, port, fingerprint)
+
+    def _interrupt_activation(self, *, after):
+        """Issue once more and end like a killed process after ``after`` files were replaced."""
+        real, done = mcp_tls.durable_replace, []
+        def replace(source, target):
+            if Path(target).parent == mcp_tls.active_dir(self.tmp):
+                if len(done) == after:
+                    raise SystemExit(137)
+                done.append(target)
+            return real(source, target)
+        with mock.patch.object(mcp_tls, "durable_replace", side_effect=replace), \
+                mock.patch.object(mcp_tls, "restore_previous_on_failure", side_effect=SystemExit(137)):
+            with self.assertRaises(SystemExit):
+                mcp_tls.issue_and_activate(self.plane, self.tmp, reload=False)
+                raise SystemExit(137)
+
+    def test_an_interrupted_activation_is_undone_or_completed(self):
+        host = "mcp.example.test"
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_PRIVATE_CA, hostname=host)
+        # The very first certificate: nothing was there before.
+        self._interrupt_activation(after=1)
+        with mcp_tls.acquire_tls_issuance_lock(Path(self.tmp)), mcp_tls.acquire_lifecycle_lock(Path(self.tmp)):
+            mcp_tls._recover_abandoned_issuance(self.plane, Path(self.tmp), reload=False)
+        self.assertEqual(set(mcp_tls._issuance_active_digests(self.tmp).values()), {None})
+        mcp_tls.issue_and_activate(self.plane, self.tmp, reload=False)
+        before = mcp_tls._issuance_active_digests(self.tmp)
+        for after in (1, 2):
+            with self.subTest(after=after):
+                self._interrupt_activation(after=after)
+                self.assertNotEqual(mcp_tls._issuance_active_digests(self.tmp), before)
+                with mcp_tls.acquire_tls_issuance_lock(Path(self.tmp)), mcp_tls.acquire_lifecycle_lock(Path(self.tmp)):
+                    mcp_tls._recover_abandoned_issuance(self.plane, Path(self.tmp), reload=False)
+                self.assertEqual(mcp_tls._issuance_active_digests(self.tmp), before)
+                self.assertFalse(mcp_tls._issuance_receipt_path(self.tmp).exists())
+        # All files were in place: the certificate is kept and recorded.
+        with mock.patch.object(mcp_tls, "refresh_frontend_config", side_effect=SystemExit(137)):
+            with self.assertRaises(SystemExit):
+                mcp_tls.issue_and_activate(self.plane, self.tmp, reload=False)
+        new = mcp_tls._issuance_active_digests(self.tmp)
+        self.assertNotEqual(new, before)
+        with mcp_tls.acquire_tls_issuance_lock(Path(self.tmp)), mcp_tls.acquire_lifecycle_lock(Path(self.tmp)):
+            mcp_tls._recover_abandoned_issuance(self.plane, Path(self.tmp), reload=False)
+        self.assertEqual(mcp_tls._issuance_active_digests(self.tmp), new)
+        state = mcp_tls.load_state(self.plane)
+        self.assertIsNone(state["pending_intent"])
+        self.assertEqual(state["fingerprint_sha256"], mcp_tls.read_active_material(self.tmp)["fingerprint_sha256"])
+
     def test_failed_activation_preserves_previous(self):
         host = "mcp.example.test"
         dispatch(["set", "mcp-server", "hostname", host], root=self.tmp)
@@ -1375,12 +1487,17 @@ spec:
         self.assertEqual(committed['fingerprint_sha256'],meta['fingerprint_sha256'])
         self.assertIsNone(committed['pending_intent'])
         self.assertTrue(mcp_tls._issuance_receipt_path(self.tmp).is_file())
-        with mock.patch.object(mcp_tls,'issue_acme_certificate') as issue:
+        # The receipt names the certificate that is in place, so the next attempt puts the
+        # receipt away and is judged on its own.
+        with (mock.patch.object(mcp_tls,'preflight_hostname',return_value={'ok':False,'errors':['DNS unavailable']}),
+              mock.patch.object(mcp_tls,'issue_acme_certificate') as issue):
             with self.assertRaises(mcp_tls.McpTlsError) as ctx:
                 mcp_tls.issue_and_activate(self.plane,self.tmp,reload=False)
-            self.assertEqual(ctx.exception.failure_class,'TLS_ISSUANCE_RECOVERY_REQUIRED')
+            self.assertEqual(ctx.exception.failure_class,'ACME_PREFLIGHT_FAILED')
             issue.assert_not_called()
-        self.assertEqual(mcp_tls.load_state(self.plane),committed)
+        self.assertFalse(mcp_tls._issuance_receipt_path(self.tmp).exists())
+        self.assertEqual(mcp_tls.load_state(self.plane)['fingerprint_sha256'],committed['fingerprint_sha256'])
+        self.assertEqual(mcp_tls.read_active_material(self.tmp)['fingerprint_sha256'],meta['fingerprint_sha256'])
 
     def test_issuance_rejects_concurrent_attempt_and_purge(self):
         host = "mcp.example.test"

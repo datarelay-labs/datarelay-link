@@ -846,6 +846,9 @@ def test_external_certificate_validity_and_wildcards():
                 assert not allowed, (san, host, start, end)
             else:
                 assert allowed, (san, host, start, end)
+            if host in san.lower() and end < 0:
+                # In service already: reported, and the changes of all others go on.
+                frp_frontend.validate_external_tls_identity(entry, in_service=True)
         pass_('EXTERNAL_CERT_WILDCARD_AND_VALIDITY')
 
 

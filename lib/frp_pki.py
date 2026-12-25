@@ -294,6 +294,16 @@ def write_openssl_config(path, dns, ips, ca=False):
         'extendedKeyUsage = serverAuth',
         'subjectAltName = @alt_names',
         '',
+        # Only for signing: a request has no authority yet. OpenSSL 1.1.1 adds no
+        # identifier by itself, and Python 3.13 and later refuse a leaf without it.
+        '[v3_issued]',
+        'basicConstraints = CA:FALSE',
+        'keyUsage = critical,digitalSignature,keyEncipherment',
+        'extendedKeyUsage = serverAuth',
+        'subjectAltName = @alt_names',
+        'subjectKeyIdentifier = hash',
+        'authorityKeyIdentifier = keyid',
+        '',
         '[alt_names]',
     ]
     for idx, name in enumerate(dns, start=1):
@@ -339,6 +349,11 @@ def read_cert_sans(cert_path):
                 ips.add(item[3:].strip())
         break
     return dns, ips
+
+
+def cert_names_its_authority(cert_path):
+    text = _run([openssl_bin(), 'x509', '-in', str(cert_path), '-noout', '-text']).stdout
+    return 'Authority Key Identifier' in text
 
 
 def cert_covers_identities(cert_path, dns, ips):
@@ -397,7 +412,7 @@ def issue_server_cert(paths, dns, ips, workdir):
         '-out', str(paths['server_crt']),
         '-days', str(SERVER_DAYS),
         '-extfile', str(cfg),
-        '-extensions', 'v3_server',
+        '-extensions', 'v3_issued',
     ]
     if paths['serial'].is_file():
         cmd.extend(['-CAserial', str(paths['serial'])])
@@ -467,7 +482,7 @@ def ensure_pki(pki_dir, public_host, extra_hosts=None):
             action = 'generated'
         else:
             validate_existing_materials(paths)
-            if cert_covers_identities(paths['server_crt'], dns, ips):
+            if cert_covers_identities(paths['server_crt'], dns, ips) and cert_names_its_authority(paths['server_crt']):
                 action = 'reused'
             else:
                 issue_server_cert(paths, dns, ips, workdir)

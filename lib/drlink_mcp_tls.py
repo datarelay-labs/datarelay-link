@@ -15,6 +15,7 @@ library (Let's Encrypt / Certbot ACME client) against a configurable directory.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
 import io
@@ -1210,7 +1211,7 @@ def stage_remote_service_origin_trust(root, *, reference, ca_path):
     return {"reference":reference,"state":"STAGED","activation":"NOT_ACTIVE",**view}
 
 
-def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=None) -> dict:
+def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=None, replace=False) -> dict:
     """Validate and atomically replace one *staged* SAN scope, never activate it.
 
     A single secret record makes current and previous key/chain replacement
@@ -1221,25 +1222,47 @@ def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=No
     cert = _read_remote_service_material(cert_path)
     key = _read_remote_service_material(key_path, secret=True)
     chain = _read_remote_service_material(chain_path) if chain_path is not None else None
-    return _stage_remote_service_material(root,cert,key,chain)
+    return _stage_remote_service_material(root,cert,key,chain,replace=replace)
 
 
 _UNREVIEWED_REMOTE_CERT_REVISION=object()
 
 
+class CertificateOverlap(McpTlsError):
+    """Stored certificates cover some of the same names; replacing them is a decision."""
+
+    def __init__(self, records, names):
+        self.names = sorted({name for record in records for name in record["sans"]} & set(names))
+        self.lost = sorted({name for record in records if record["state"] == "STAGED" for name in record["sans"]} - set(names))
+        super().__init__("a stored certificate already covers %s" % ", ".join(self.names),
+                         failure_class="CERT_SCOPE_CONFLICT")
+
+
+def _overlapping_certificates(root, scope, names) -> list[dict]:
+    """The other stored records that name one of ``names``.
+
+    A damaged record whose names are unknown does not count: which name it belongs to
+    is decided when a name is served, and it must not keep all others from being stored.
+    """
+    return [record for record in remote_service_certificate_status(root)
+            if record["scope_id"] != scope and set(record.get("sans", ())) & set(names)]
+
+
 def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=_UNREVIEWED_REMOTE_CERT_REVISION,
-                                   renewal_policy=None):
+                                   renewal_policy=None,replace=False):
     """Operator import: retain serving authority until safe promotion."""
     try:
         with acquire_lifecycle_lock(_root(root),timeout=30), _remote_certificate_registry_lock(root):
             return _stage_remote_service_material_owned(root,cert,key,chain,
-                expected_revision=expected_revision,renewal_policy=renewal_policy)
+                expected_revision=expected_revision,renewal_policy=renewal_policy,replace=replace)
+    except McpTlsError:
+        raise
     except (OSError,ValueError,LockTimeout) as exc:
         raise McpTlsError("unable to store staged Remote Service certificate",failure_class="STAGING_FAILED") from exc
 
 
 def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_revision=_UNREVIEWED_REMOTE_CERT_REVISION,
-                                         renewal_policy=None):
+                                         renewal_policy=None,replace=False):
     """Canonical writer; caller owns lifecycle and registry admission locks."""
     try:
         scope, names, host = _remote_service_scope(_pem_first_cert(cert))
@@ -1266,17 +1289,17 @@ def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_rev
             if not fsync_dir(store.parent):
                 raise McpTlsError("Remote Service certificate store durability unconfirmed; review status again",
                                   failure_class="STAGING_FAILED")
-            inventory = remote_service_certificate_status(root)
-            for current in inventory:
-                if current["scope_id"] == scope:
-                    continue
-                if current["state"] == "INVALID" or set(current.get("sans", ())) & set(names):
-                    raise McpTlsError("conflicting or invalid staged certificate scope",
-                                      failure_class="CERT_SCOPE_CONFLICT")
+            overlapping = _overlapping_certificates(root, scope, names)
+            if overlapping and not replace:
+                raise CertificateOverlap(overlapping, names)
             path = store / (scope + ".json")
             previous = None
-            exists=path.exists() or path.is_symlink()
-            old=_read_remote_service_record(path) if exists else None
+            try:
+                old=_read_remote_service_record(path) if path.exists() or path.is_symlink() else None
+            except (McpTlsError, ValueError):
+                # Nothing in it can be used. It is kept beside the new record for whoever looks into the damage.
+                os.replace(path, path.with_suffix(".damaged"))
+                old=None
             if (expected_revision is not _UNREVIEWED_REMOTE_CERT_REVISION
                     and (old['revision'] if old else None)!=expected_revision):
                 raise McpTlsError("Remote Service certificate changed during issuance",
@@ -1291,6 +1314,7 @@ def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_rev
                     if old["current"] == current_material:
                         if old.get("acme_renewal")==renewal_policy:
                             view = _remote_service_record_view(scope, old)
+                            _remove_replaced_certificates(store, overlapping)
                             _confirm_remote_service_record(path,old,sync_directory=True)
                             return view
                         previous=old["previous"]
@@ -1302,10 +1326,20 @@ def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_rev
                 updated["acme_renewal"]=renewal_policy
             view = _remote_service_record_view(scope, updated)
             _write_remote_service_record(path, updated)
+            _remove_replaced_certificates(store, overlapping)
             return view
     except (OSError, LockTimeout) as exc:
         raise McpTlsError("unable to store staged Remote Service certificate",
                           failure_class="STAGING_FAILED") from exc
+
+
+def _remove_replaced_certificates(store, records) -> None:
+    # After the new record. Until all are gone the names they share are refused, and the same import finishes it.
+    for record in records:
+        (store / (record["scope_id"] + ".json")).unlink(missing_ok=True)
+    if records and not fsync_dir(store):
+        raise McpTlsError("Remote Service certificate store durability unconfirmed; review status again",
+                          failure_class="STAGING_FAILED")
 
 
 def review_remote_service_acme(plane,hostname,*,expected_revision=None,auto_renew=False):
@@ -2363,6 +2397,23 @@ def issue_acme_certificate(
 # PRIVATE_CA issuance (reuse DRLink PKI)
 # ---------------------------------------------------------------------------
 
+def _authority_key_identifier(x509, ca_cert):
+    try:
+        subject = ca_cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value
+        return x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(subject)
+    except x509.ExtensionNotFound:
+        return x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_cert.public_key())
+
+
+def _lacks_authority_key(pem) -> bool:
+    x509, *_rest = _load_cryptography()
+    try:
+        x509.load_pem_x509_certificate(pem).extensions.get_extension_for_class(x509.AuthorityKeyIdentifier)
+    except x509.ExtensionNotFound:
+        return True
+    return False
+
+
 def issue_private_ca_certificate(root, *, hostname: str, pki_dir: Optional[str | Path] = None) -> dict:
     host = canonicalize_hostname(hostname)
     x509, hashes, serialization, ec, rsa, NameOID = _load_cryptography()
@@ -2388,6 +2439,10 @@ def issue_private_ca_certificate(root, *, hostname: str, pki_dir: Optional[str |
         .not_valid_after(now + timedelta(days=825))
         .add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), critical=False)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        # Clients with strict checks (Python 3.13 and later) refuse a leaf without these.
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(pkey.public_key()), critical=False)
+        .add_extension(_authority_key_identifier(x509, ca_cert), critical=False)
+        .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .sign(ca_private, hashes.SHA256())
     )
     cert_pem = cert.public_bytes(serialization.Encoding.PEM)
@@ -2969,10 +3024,16 @@ def frontend_tls_material(root) -> dict:
 
 
 def verify_active_frontend_certificate(root, hostname: str, port: int, fingerprint: str) -> None:
-    """Verify configured SNI and exact leaf on loopback with TLS checks intact."""
-    context = ssl.create_default_context()
+    """Verify configured SNI and exact leaf on loopback with TLS checks intact.
+
+    The question is whether this chain is served, so this chain is the whole trust:
+    its root can be absent (staging, a company CA) and no public root counts.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cafile=str(active_dir(root) / 'fullchain.pem'))
+    context.verify_flags |= getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0x80000)
     deadline = time.monotonic() + 5
+    problem = 'another certificate was served'
     while True:
         try:
             with socket.create_connection(('127.0.0.1', int(port)), timeout=1) as raw:
@@ -2980,10 +3041,12 @@ def verify_active_frontend_certificate(root, hostname: str, port: int, fingerpri
                     actual = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
             if actual == fingerprint:
                 return
-        except (ssl.SSLError, OSError):
-            pass
+            problem = 'another certificate was served'
+        except (ssl.SSLError, OSError) as exc:
+            problem = getattr(exc, 'verify_message', '') or exc.strerror or type(exc).__name__
         if time.monotonic() >= deadline:
-            raise McpTlsError('frontend did not serve the activated certificate for the MCP hostname', failure_class='HTTPS_CERT_VERIFY_FAILED')
+            raise McpTlsError('frontend did not serve the activated certificate for the MCP hostname: %s' % problem,
+                              failure_class='HTTPS_CERT_VERIFY_FAILED')
         time.sleep(0.05)
 
 
@@ -3169,7 +3232,7 @@ def _validate_agent_tls_roles(root, hostname, mode):
 
 def activate_material(plane, root, meta: dict, *, reload: bool = True, health_port: Optional[int] = None,
                       health_ca: Optional[str] = None, validate_proxy_cfg: Optional[Callable] = None,
-                      _renewal: bool = False) -> dict:
+                      _renewal: bool = False, _before_activation: Optional[Callable] = None) -> dict:
     """Stage → validate → activate → reload → health. Preserves previous on failure."""
     if plane.conn.in_transaction:
         raise McpTlsError('TLS activation requires autonomous transaction',
@@ -3203,6 +3266,8 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
         frontend_snapshot = None
         reload_attempted=False
         try:
+            if _before_activation is not None:
+                _before_activation({name: _issuance_digest(staging_dir(root) / name) for name in _MATERIAL_FILES})
             _activate_staged(root)
             frontend_snapshot = refresh_frontend_config(root,enabled=True)
             if reload:
@@ -3301,9 +3366,36 @@ def _issuance_digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+_MATERIAL_FILES = ("meta.json", "fullchain.pem", "privkey.pem")
+
+
 def _issuance_active_digests(root):
-    return {name: _issuance_digest(active_dir(root) / name)
-            for name in ("meta.json", "fullchain.pem", "privkey.pem")}
+    return {name: _issuance_digest(active_dir(root) / name) for name in _MATERIAL_FILES}
+
+
+def _finish_interrupted_activation(root, receipt) -> bool:
+    """Whether the new certificate of an interrupted run is in place; a half-done change is undone.
+
+    Every file has to be one of the two that the receipt names. Anything else is not ours.
+    """
+    old, new, present = receipt["active"], receipt.get("candidate"), _issuance_active_digests(root)
+    if present == old:
+        return False
+    if new is not None and present == new:
+        return True
+    if new is None or any(present[name] not in (old[name], new[name]) for name in _MATERIAL_FILES):
+        raise ValueError("active material changed during interrupted issuance")
+    if any(old.values()):
+        if any(_issuance_digest(previous_dir(root) / name) != old[name] for name in _MATERIAL_FILES if old[name]):
+            raise ValueError("the certificate before the interrupted issuance is not available")
+        restore_previous_on_failure(root)
+    for name in _MATERIAL_FILES:
+        if old[name] is None:
+            with contextlib.suppress(FileNotFoundError):
+                (active_dir(root) / name).unlink()
+    if _issuance_active_digests(root) != old:
+        raise ValueError("the certificate before the interrupted issuance could not be restored")
+    return False
 
 
 def _read_issuance_receipt_bytes(path):
@@ -3397,13 +3489,15 @@ def _recover_abandoned_issuance(plane, root, *, reload):
         receipt = json.loads(_read_issuance_receipt_bytes(path),object_pairs_hook=_unique_json)
         def digest(value):
             return value is None or (isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value))
-        if (not isinstance(receipt, dict) or set(receipt) != {"schema", "attempt_id", "active", "frontend"}
+        def material(value):
+            return isinstance(value, dict) and set(value) == set(_MATERIAL_FILES) and all(digest(v) for v in value.values())
+        if (not isinstance(receipt, dict)
+                or set(receipt) - {"candidate"} != {"schema", "attempt_id", "active", "frontend"}
                 or type(receipt["schema"]) is not int or receipt["schema"] != 1
                 or not isinstance(receipt["attempt_id"], str)
                 or not re.fullmatch("[0-9a-f]{32}", receipt["attempt_id"])
-                or not isinstance(receipt["active"], dict)
-                or set(receipt["active"]) != {"meta.json", "fullchain.pem", "privkey.pem"}
-                or not all(digest(v) for v in receipt["active"].values())
+                or not material(receipt["active"])
+                or "candidate" in receipt and not material(receipt["candidate"])
                 or not isinstance(receipt["frontend"], list) or len(receipt["frontend"]) not in (1, 2)
                 or not all(digest(v) for v in receipt["frontend"])):
             raise ValueError("invalid issuance receipt")
@@ -3411,8 +3505,7 @@ def _recover_abandoned_issuance(plane, root, *, reload):
         if pending is not None and (not isinstance(pending, dict)
                                     or pending.get("attempt_id") != receipt["attempt_id"]):
             raise ValueError("pending issuance ownership changed")
-        if _issuance_active_digests(root) != receipt["active"]:
-            raise ValueError("active material changed during interrupted issuance")
+        activated = _finish_interrupted_activation(root, receipt)
         conf = root / "etc/drlink/frontend.conf"
         observed = _issuance_digest(conf)
         if observed not in receipt["frontend"]:
@@ -3438,7 +3531,14 @@ def _recover_abandoned_issuance(plane, root, *, reload):
                 reload_frontend(root)
                 _assert_ordinary_frontend_candidate(root, snapshot)
         _clear_http01_challenges(root)
-        if pending is not None:
+        if pending is not None and activated:
+            active = read_active_material(root)
+            state.update({name: active.get(name) or "" for name in ("fingerprint_sha256", "issuer", "not_before", "not_after")},
+                         pending_intent=None, last_failure_class="", days_remaining=active.get("days_remaining"),
+                         last_success_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"))
+            state["status"] = compute_status(state, active)
+            save_state(plane, state)
+        elif pending is not None:
             state["pending_intent"] = None
             state["last_failure_class"] = "TLS_ISSUANCE_INTERRUPTED"
             state["last_failure_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -3448,7 +3548,8 @@ def _recover_abandoned_issuance(plane, root, *, reload):
         _audit(plane, "tls_issuance_recovered", hostname=state.get("hostname") or "",
                mode=state.get("mode") or "")
     except (OSError, ValueError, TypeError, KeyError, McpTlsError) as exc:
-        raise McpTlsError("interrupted TLS issuance requires verified recovery; previous evidence retained",
+        raise McpTlsError("interrupted TLS issuance requires verified recovery (%s); the record %s is kept. Restore "
+                          "the certificate files from a backup, or import a certificate" % (exc, path),
                           failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED") from exc
 
 
@@ -3586,6 +3687,7 @@ def _issue_and_activate_owned(plane, root, *, reload, health_port, health_ca,
                 plane, root, meta, reload=reload, health_port=health_port,
                 health_ca=health_ca, validate_proxy_cfg=validate_proxy_cfg,
                 _renewal=renewal_now is not None,
+                _before_activation=lambda digests: _store_issuance_receipt(root, dict(receipt, candidate=digests)),
             )
             material_committed = True
             _clear_issuance_receipt(root)
@@ -3792,7 +3894,8 @@ def renew_if_due(
     active = read_active_material(root)
     if active:
         days = active.get("days_remaining")
-    due = force or days is None or int(days) <= RENEWAL_DAYS_BEFORE_EXPIRY
+    due = (force or days is None or int(days) <= RENEWAL_DAYS_BEFORE_EXPIRY
+           or bool(active) and mode == MODE_PRIVATE_CA and _lacks_authority_key(Path(active["cert_path"]).read_bytes()))
     if not due:
         return {"renewed": False, "reason": "not_due", "state": state}
 

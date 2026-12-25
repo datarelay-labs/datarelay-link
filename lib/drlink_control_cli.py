@@ -1810,9 +1810,16 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             sys.stdout.write(json.dumps(view,indent=2)+"\n")
             return 0
         if len(rest) in (3, 4) and rest[0] == "import" and not any(arg.startswith("-") for arg in rest[1:]):
-            view = mcp_tls.stage_remote_service_certificate(
-                plane.root, cert_path=rest[1], key_path=rest[2],
-                chain_path=rest[3] if len(rest) == 4 else None)
+            files = {"cert_path": rest[1], "key_path": rest[2], "chain_path": rest[3] if len(rest) == 4 else None}
+            try:
+                view = mcp_tls.stage_remote_service_certificate(plane.root, **files)
+            except mcp_tls.CertificateOverlap as exc:
+                lost = ("\nNo certificate afterwards: %s" % ", ".join(exc.lost)) if exc.lost else ""
+                if not _confirm_from_stdin("A stored certificate already covers: %s\nThe new certificate replaces it.%s\n\n"
+                                           "Continue? [y/N]:" % (", ".join(exc.names), lost)):
+                    sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+                    return 1
+                view = mcp_tls.stage_remote_service_certificate(plane.root, replace=True, **files)
             mcp_tls._audit(plane, "remote_service_certificate_staged",
                            hostname=view["scope_id"], mode=mcp_tls.MODE_USER_CERTIFICATE,
                            extra={"fingerprint": view["fingerprint_sha256"]},

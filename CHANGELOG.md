@@ -69,6 +69,11 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 - A host can be enrolled when a Network Object or Group has its name; its policy name then carries the beginning of its ID.
 - A setup command can install missing packages through the Server before the enrollment. `install_repository_allowlist` in
   the Server configuration decides which repositories an installation may use, also for a mirror of your own.
+- `system certificate remote-service import` replaces stored certificates that cover some of the same names after a
+  question, and one damaged stored certificate no longer keeps others from being stored.
+- An interrupted change of the MCP certificate is completed or undone by the next attempt instead of blocking all later
+  ones. MCP certificates of the private CA name their CA, as strict clients require; older ones are replaced by themselves.
+- An expired certificate of an operator's own site on the shared port is a warning and stops no other change.
 - A Server installation with the shared HTTPS port refuses to take over any running `nginx.service`, whatever its package.
 
 ### Planned — UEI P0 (owner 2026-12-16)

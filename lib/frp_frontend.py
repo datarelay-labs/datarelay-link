@@ -1384,8 +1384,12 @@ def validate_external_tls_paths(entry):
             raise ValueError('external vhost TLS material unavailable') from exc
 
 
-def validate_external_tls_identity(entry):
-    """Validate leaf SAN, validity and matching key; nginx -t alone cannot."""
+def validate_external_tls_identity(entry, *, in_service=False):
+    """Validate leaf SAN, validity and matching key; nginx -t alone cannot.
+
+    An expired certificate of a vhost that is served already is reported. It must
+    not stop the changes of all others, for instance their certificate renewal.
+    """
     from datetime import datetime, timezone
     try:
         from cryptography import x509
@@ -1410,7 +1414,9 @@ def validate_external_tls_identity(entry):
     start = getattr(cert, 'not_valid_before_utc', None) or cert.not_valid_before.replace(tzinfo=timezone.utc)
     end = getattr(cert, 'not_valid_after_utc', None) or cert.not_valid_after.replace(tzinfo=timezone.utc)
     if not start <= now < end:
-        raise ValueError('external vhost certificate is outside its validity period for %s' % host)
+        if not in_service:
+            raise ValueError('external vhost certificate is outside its validity period for %s' % host)
+        sys.stderr.write('WARNING: the certificate of the external vhost %s is outside its validity period\n' % host)
     encoding = serialization.Encoding.DER
     fmt = serialization.PublicFormat.SubjectPublicKeyInfo
     if cert.public_key().public_bytes(encoding, fmt) != key.public_key().public_bytes(encoding, fmt):
@@ -1420,13 +1426,19 @@ def validate_external_tls_identity(entry):
 def validate_external_vhost_material(entries, root):
     """Validate real material; isolated structural fixtures never read live /etc."""
     base = Path(root).absolute()
+    try:
+        served = (base / 'etc/drlink/frontend.conf').read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        served = ''
     for entry in entries:
+        in_service = all('%s %s;' % (word, entry[key]) in served for word, key in (
+            ('server_name', 'hostname'), ('ssl_certificate', 'certificate')))
         if base == Path('/'):
             validate_external_tls_paths(entry)
-            validate_external_tls_identity(entry)
+            validate_external_tls_identity(entry, in_service=in_service)
         elif all(base in Path(entry[key]).parents for key in ('certificate', 'private_key')):
             # Live isolated nginx tests use certificates inside their own tree.
-            validate_external_tls_identity(entry)
+            validate_external_tls_identity(entry, in_service=in_service)
 
 
 def validate_external_mcp_authority(entries, root):
