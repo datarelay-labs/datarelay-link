@@ -172,7 +172,8 @@ remain visible and prevent a clean all-green diagnostic result.
 
 ```text
 same-version restore = SUPPORTED
-cross-version restore = FAIL CLOSED
+v2.3.0 backup into v2.4 = SUPPORTED (see UPGRADE.md)
+any other cross-version restore = FAIL CLOSED
 ```
 
 Audit logs (`audit.jsonl` and rotated companions) are part of server
@@ -356,7 +357,7 @@ A later bundle that hashes itself only proves **artifact identity**,
 not **externally verified artifact integrity**. Do not pipe a mutable
 `main` URL into `sudo`.
 
-One-time verified bridge for an owner-approved development candidate:
+One-time verified bridge for an owner-approved development candidate. This is for an operator who takes the files to the host by hand. It is the only way that does not go through the Server; a normal update always does:
 
 1. Choose a qualified **immutable full 40-character commit SHA**.
 2. Download `SHA256SUMS` and `dist/bootstrap-client.sh` from **that same commit**.

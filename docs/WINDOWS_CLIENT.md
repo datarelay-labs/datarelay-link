@@ -35,7 +35,7 @@ On the Server, select Windows and the enrollment profile. Send only the generate
 $s=(curl.exe --ssl-no-revoke -fsS https://remote.xdr.ooo/A3xK9mP2)-join"`n";if(-join([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($s))|%{$_.ToString("x2")}) -ceq "9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c"){iex $s}else{throw "ERROR: this is not the installation script the Server issued. Nothing was run. Create a new command."}
 ```
 
-Issuance grants one automatic first-claim registration; share the short command privately. No separate certificate registration, installer filename, hash, enrollment ID or DataRelay prerequisite. Public/private HTTPS use the same form. This target requires native Windows qualification. `-k` disables initial peer certificate authentication; the later stages must retain artifact integrity, actual authenticated connections and automatic first-claim enrollment. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md).
+Issuance grants one automatic first-claim registration; share the short command privately. No separate certificate registration, installer file name, enrollment ID or DataRelay software is needed. The command checks the SHA-256 of the script before it runs it, and for a private certificate also the public key of the Server. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md).
 
 ### What zero-touch does
 
@@ -49,7 +49,7 @@ Issuance grants one automatic first-claim registration; share the short command 
 
 ### ENROLL ONCE / RUN MANY TIMES
 
-Target retry behavior: the same entry command detects existing completed identity and config, reports success or resumes the existing service without redeeming a new credential. Port reservations and machine identity stay stable across restarts. This behavior requires implementation and native acceptance.
+The command is for one registration. On a host that is enrolled already it changes nothing: it prints `ERROR: this machine is already enrolled` and ends with code 2. Port reservations and machine identity stay stable across restarts.
 
 If enrollment finished but binary download/start did not (`install_status=enrolled_incomplete`), re-running the installer **resumes** with the same identity and reserved ports — it does not redeem a new ticket or mint a new management key.
 
@@ -59,7 +59,7 @@ When the redeemed ticket carries `services: []`, Windows keeps an empty service 
 
 ### TLS
 
-Pinned allocator CA verification and hostname/IP SAN checks both apply on the .NET HTTPS path. A trusted CA with the wrong hostname fails. Set `FRP_WINDOWS_FORCE_DOTNET_HTTP_HTTP=1` only in tests to exercise that path; production prefers `curl --cacert` when present.
+Pinned allocator CA verification and hostname/IP SAN checks both apply on the .NET HTTPS path. A trusted CA with the wrong hostname fails. Set `FRP_WINDOWS_FORCE_DOTNET_HTTP=1` only in tests to exercise that path; production prefers `curl --cacert` when present.
 
 ### Updates, PID, secrets
 

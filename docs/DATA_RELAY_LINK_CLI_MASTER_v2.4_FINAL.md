@@ -119,12 +119,11 @@ Agent-local ConfigurationBundle
 
 Remote Service mutation happens on the Agent Host that owns the Remote Service, including authenticated, typed Server-operator requests.
 
-An Agent operator may assign an optional public service hostname when creating
-or editing a Remote Service. The hostname is a fully qualified DNS name owned
-by that service; configure DNS and a matching backend certificate yourself.
-The Server continues to allocate the public port and relay the TLS stream
-without terminating or rewriting it. Apps that set parent-domain cookies or
-redirect to a fixed origin may need their own base-URL configuration.
+A new web service is published by hostname (section on hostname publishing below). Any Remote Service on a public port
+may also have an optional public service hostname: a fully qualified DNS name owned by that service. Configure DNS and a
+matching backend certificate for it yourself. The Server keeps the public port and relays the TLS stream without
+terminating or rewriting it. Apps that set parent-domain cookies or redirect to a fixed origin may need their own
+base-URL configuration.
 
 If the Remote Service destination is another host, the current Agent Host acts as the Relay Host.
 
@@ -560,7 +559,7 @@ All guided surfaces — the `drlink` Server and Agent menus, the legacy Agent me
 | top-level menu `0` | There is no previous menu. The CLI says so ("this is the top menu, enter N to exit") and stays; it never exits silently. |
 | empty line | The documented default in a prompt that shows `[default]`. Without a default a Wizard asks the question again; any other text prompt cancels. |
 
-Every Wizard step — including the guided steps of `drlink create ...` and the Server and
+Every Wizard step — including the guided steps of `drlink set enrollment ...` and the Server and
 Agent menus — shows help for that step on `?` ("Current step: <step name>") and stays on
 it. A numbered step accepts only the listed numbers and answers anything else with
 `ERROR: select 1-N (? for help, 0 to cancel)`; it never falls back to a default
@@ -812,7 +811,7 @@ MCP Server Settings
 Native Server execution is optional for Managed Host-only AI access. If a This Server Rule needs it, the same local setup is offered inline before Rule creation. Existing profiles offer additive changes or separately reviewed replacement. A native policy test separates configured policy, complete execution grants and actual live operation verification.
 
 
-The combined setup reuses valid TLS and reviews local execution eligibility after TLS readiness. The operator approves existing eligible accounts, including root only explicitly; preparation of the optional nonprivileged workspace does not grant AI access. The AI Access rule selects the authorized account subset and its default. See the canonical execution-account contract; target multi-account behavior is pending implementation and qualification.
+The combined setup reuses valid TLS and reviews local execution eligibility after TLS readiness. The operator approves existing eligible accounts, including root only explicitly; preparation of the optional nonprivileged workspace does not grant AI access. The AI Access rule selects the authorized account subset and its default. See the canonical execution-account contract; a Managed Host has its own approval, recorded there.
 
 Connect and authenticate each AI independently:
 
@@ -2374,7 +2373,7 @@ Agent apply the request through the same local `set`/`unset remote-service`
 path under the client lock. Linux behavior is covered by automated tests;
 native Windows/macOS execution and the real-network E2E are separate
 verification items that have not been run for this change. The wizard offers
-only TCP/Fixed TCP Service Objects and Groups, may create a missing Service
+only TCP/Fixed TCP Service Objects, may create a missing Service
 Object inline, and an Apply that changes nothing writes no revision.
 
 ---
@@ -2614,6 +2613,10 @@ A role error should not be reduced to an unexplained `Unknown command`.
 
 # 49. Server CLI reference
 
+All `show` commands, `system version`, `system revisions` and the certificate status commands take `--json` at the end.
+A command that asks takes `--yes`, except the ones that ask only in a terminal (CLI Reference, Automation).
+A Rule takes `expires`, and an AI Access Rule also `job-timeout <SECONDS|inherit>`.
+
 ## 49.1 Show
 
 ```text
@@ -2736,6 +2739,8 @@ A **Managed Host Group** is an inventory grouping for registered Managed Hosts a
 ```text
 unset managed-host <HOST>
 unset managed-host <HOST> group <GROUP>
+unset managed-host <HOST> remote-service <NAME>
+unset managed-host <HOST> remote-service-request <NAME>
 unset managed-host-group <GROUP>
 unset enrollment <ENROLLMENT>
 
@@ -2766,7 +2771,7 @@ unset mcp-server
 unset mcp-server purge
 ```
 
-`unset mcp-server` clears TLS intent and removes the active public MCP route while retaining DRLink-owned certificate and ACME account material. Active MCP/OAuth connections may be interrupted; the explicit command approves this change without an additional confirmation prompt. Check `system certificate status` and `system diagnostics mcp` afterward. `unset mcp-server purge` removes that retained material only after interactive y/N confirmation; non-interactive use fails closed.
+`unset mcp-server` clears TLS intent and removes the active public MCP route while retaining DRLink-owned certificate and ACME account material. Active MCP/OAuth connections may be interrupted; the explicit command approves this change without an additional confirmation prompt. Check `system certificate status` and `system diagnostics mcp` afterward. `unset mcp-server purge` removes that retained material after y/N confirmation; `--yes` at the end answers it, and without an answer nothing is removed.
 
 `unset enrollment <ENROLLMENT>`, `unset network-object`, `unset network-group`, `unset service-object`, `unset service-group`, `unset permission-object`, `unset permission-group`, and `unset ai-identity` are destructive lifecycle operations and require explicit `y/N` confirmation after existence/reference validation. Default is No and cancellation applies no change. These are normal `y_n` flows rather than TTY-only flows, so controlled automation may provide `y`/`yes` on stdin; `--yes` at the end of the command answers the same question. No environment variable does. Policy Rule deletion uses effect-aware `conditional_y_n`: confirmation is required when the calculated change broadens or materially narrows access, while full `unset <plane>-access policy` reset always requires explicit confirmation.
 
@@ -5364,7 +5369,7 @@ A v2.4 CLI implementation is conformant only if the following can all be demonst
 - Delete returns the port.
 - Fixed TCP uses a separate endpoint pool.
 - Cross-pool Service edit is rejected.
-- Server can inspect Remote Service state read-only.
+- The Server shows the Remote Services of its Agents, and changes one by a request that the Agent applies (`set managed-host <HOST> remote-service`).
 
 ## MCP Server Settings / AI Access
 

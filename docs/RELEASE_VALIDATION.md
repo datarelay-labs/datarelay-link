@@ -53,7 +53,7 @@ static/syntax validation
 schema/migration tests
 Object/relationship tests
 policy evaluator/compiler tests
-impact/shadow tests
+impact tests
 CLI targeted regressions
 Internet Access security regressions
 MCP auth/capability/path tests
@@ -128,7 +128,7 @@ Edit destination/Service Object and verify impact analysis.
 
 ## 7. Policy evaluator tests
 
-For Remote Access and Internet Access separately:
+For Remote Access (Internet Access has only WHITELIST, see section 14):
 
 ```text
 Remote Access: No Policy / No Rules -> effective ALLOW
@@ -272,13 +272,10 @@ SSH Remote Service
 HTTP/HTTPS Remote Service
 Custom TCP
 Relay Host to another LAN destination
-Internet Access No Policy effective DENY
-Internet Access BLACKLIST configuration rejected or fails closed
-Internet Access Enforcement DISABLED effective DENY ALL
 BLACKLIST deny match
 WHITELIST allow match and non-match deny
 Enforcement disable/enable behavior
-established session not implicitly killed by policy edit
+an open port session stays, one published by hostname ends, when a policy edit no longer allows it
 new connection uses new policy immediately
 ```
 
@@ -290,6 +287,14 @@ CUSTOM_TCP_HALF_CLOSE_E2E=NOT_APPLICABLE
 ```
 
 This limitation does not waive ordinary bidirectional traffic, normal close, abrupt disconnect/recovery, endpoint stability, or other applicable Remote Access qualification.
+
+Internet Access:
+
+```text
+Internet Access No Policy effective DENY
+Internet Access BLACKLIST configuration rejected or fails closed
+Internet Access Enforcement DISABLED effective DENY ALL
+```
 
 ## 15. MCP protocol/interoperability validation
 
@@ -342,8 +347,8 @@ evidence_refs=<one or more retained owner/UI evidence references>
 
 Missing, stale, machine-only, loopback/raw-IP, endpoint-mismatched, or incomplete evidence blocks
 qualification before the destructive multi-host matrix begins. The production qualification derives
-`PUBLIC_MCP_ENDPOINT=https://<FRP_E2E_PUBLIC_HOSTNAME>/mcp` only after the release-target DNS/IP/alias
-preflight passes, stores that exact endpoint in both PASS summaries and the combined qualification
+`PUBLIC_MCP_ENDPOINT=https://<public name of the mcp-server host in the inventory>/mcp` only after the release-target DNS/IP/alias
+check passes (it compares names and addresses and opens no connection), stores that exact endpoint in both PASS summaries and the combined qualification
 evidence package, and requires the owner/UI evidence `mcp_endpoint` to match it exactly. Stable
 attestation revalidates the same endpoint binding from the retained qualification package before the
 protected owner/UI approval. For this gate, `stale` includes evidence whose `captured_at` predates the exact provenance
@@ -392,8 +397,7 @@ First prove AI Access policy semantics:
 ```text
 AI authentication remains mandatory
 AI Access: No Policy / No Rules -> effective DENY after authentication
-BLACKLIST matching enabled Rule -> DENY
-BLACKLIST no match -> ALLOW
+BLACKLIST configuration -> rejected
 WHITELIST matching enabled Rule -> ALLOW
 WHITELIST no match -> DENY
 AI Access: Enforcement DISABLED preserves Mode/Rules and yields DENY ALL
@@ -664,7 +668,6 @@ CONFIGURATION_BUNDLE_SCHEMA=PASS
 CONFIGURATION_FILE_INPUT=PASS
 CONFIGURATION_STDIN_INPUT=PASS
 CONFIGURATION_VALIDATE_NO_MUTATION=PASS
-CONFIGURATION_EMBEDDED_POLICY_TESTS=PASS
 CONFIGURATION_DIFF=PASS
 CONFIGURATION_IDEMPOTENT_REAPPLY_NO_CHANGE=PASS
 CONFIGURATION_EXPLICIT_DELETE_ONLY=PASS
@@ -675,7 +678,7 @@ CONFIGURATION_SECURITY_IMPACT_CONFIRMATION=PASS
 CONFIGURATION_REDACTED_EXPORT=PASS
 CONFIGURATION_SECRET_EXCLUSION=PASS
 DIRECT_CLI_AND_BUNDLE_SEMANTIC_PARITY=PASS
-CLIENT_ACTION_REQUIRED_BOUNDARY=PASS
+MANAGED_REMOTE_SERVICE_REQUEST_PENDING_UNTIL_APPLIED=PASS
 ```
 
 Semantic parity must compare equivalent changes made through direct CLI and ConfigurationBundle and prove they produce the same authoritative state/effective policy, impact decision, revision/audit semantics, and runtime behavior.
@@ -701,7 +704,7 @@ ZERO_TOUCH_LIMIT_CANNOT_BE_OVERRIDDEN=PASS
 ZERO_TOUCH_EXPIRY_DOES_NOT_DISCONNECT_ENROLLED_CLIENT=PASS
 ```
 
-Also prove that applying a bundle containing 30 enrollment plans issues 0 tickets and that explicit batch issuance never exceeds remaining active-unused capacity.
+Also prove that applying a bundle issues 0 tickets and that explicit batch issuance never exceeds remaining active-unused capacity.
 
 ## 23. Version/governance validation
 
@@ -761,7 +764,7 @@ Record qualification level honestly:
 ```text
 code-only
 system service
-real VM/physical
+registered native host
 field validated
 stable supported
 ```
@@ -911,4 +914,4 @@ Integrate the affected criteria into the exact-source candidate gate; keep exist
 
 ## UEI qualification additions (target)
 
-One integrated exact-HEAD campaign after implementation freeze: actual native OS/VM default and alternate account, HOME/Git environment and created-file owner; all command/file/process/job paths; revoked/stale/recreated account and wrong identity/attempt; disconnected expiry, detached-descendant termination and restart; mixed-version old backup and downgrade fail closed without disrupting network access; CLI/Wizard/Bundle and MCP discovery/schema parity. Record latency/resource impact and real supported-client behavior. Existing release acceptance criteria and same-HEAD Full Real/Full User E2E gates remain unchanged. Distinguish fixtures, installed native proof and NOT_RUN.
+One integrated exact-HEAD campaign after implementation freeze: actual native OS default and alternate account, HOME/Git environment and created-file owner; all command/file/process/job paths; revoked/stale/recreated account and wrong identity/attempt; disconnected expiry, detached-descendant termination and restart; mixed-version old backup and downgrade fail closed without disrupting network access; CLI/Wizard/Bundle and MCP discovery/schema parity. Record latency/resource impact and real supported-client behavior. Existing release acceptance criteria and same-HEAD Full Real/Full User E2E gates remain unchanged. Distinguish fixtures, installed native proof and NOT_RUN.

@@ -140,7 +140,7 @@ sudo drlink
 | **Server** | Managed Hosts, Network/Service/Permission Objects and Groups, Access Policies, Internet Access, MCP Server Settings / AI Access, Server ConfigurationBundle |
 | **Agent Host** | Local Agent lifecycle and Remote Services owned by that Agent Host, Agent ConfigurationBundle |
 
-Remote Service mutation is local to the Agent Host that owns it. Server inspection of Remote Service configuration is read-only. When a Remote Service destination is another host, the current Agent Host is the Relay Host.
+A Remote Service belongs to the Agent Host that publishes it. It is changed there, or from the Server with `set managed-host <HOST> remote-service ...`: that sends a request, and the Agent applies it. When a Remote Service destination is another host, the current Agent Host is the Relay Host.
 
 ## Safe quick start / discovery
 

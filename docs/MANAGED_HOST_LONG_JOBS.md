@@ -138,8 +138,7 @@ preventing excess execution over quickly reclaiming capacity when no caller poll
 
 ## Remaining qualification (tracked on #302)
 
-The rule-level execution cap needs a separate policy field and owner decision; the synchronous
-`exec_timeout` is not reused. Optional PTY/ConPTY and real Windows/macOS/remote-host, transport
+The rule-level execution cap is `job-timeout` of the AI Access Rule (see above). Optional PTY/ConPTY and real Windows/macOS/remote-host, transport
 disconnect/reconnect and four-client
 evidence remain open. The Linux Bridge-to-Agent fixture covers command durations of 10, 29, 31,
 60 and 300 seconds; those local receipts do not establish cross-platform or actual-client behavior.

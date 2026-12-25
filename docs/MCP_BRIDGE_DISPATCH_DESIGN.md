@@ -542,7 +542,7 @@ enqueues an AI job), after authorization allows it and the host is available:
 - Scope: D4 names "before enqueue", so it covers the endpoint dispatch path only. Server-self and
   full-control calls (`server_*`) do not enqueue and still audit after the operation; extending
   intent-first audit to them would need its own definition.
-- Visible effect: `drlink ai activity` shows two rows per dispatched call (`DISPATCHING`, then the
+- Visible effect: `show ai-access-log` shows two rows per dispatched call (`DISPATCHING`, then the
   result). `docs/CONTROL_PLANE_ARCHITECTURE.md` section 42 records this.
 - Test: `tests/test-mcp-bridge-intent-audit.py` (5 tests; 4 RED before the change, the denial test
   is a guard that stays GREEN).
@@ -635,8 +635,9 @@ was not deployed and no production measurement was taken.
   second ControlPlane connection); registered in `run-fast-pr.sh` and `run-all.sh`.
 - D5: `tests/test-mcp-bridge-call-budget.py` (6 tests, same fixture, registered in `run-fast-pr.sh`
   and `run-all.sh`); see 5e.
-- D7: `tests/test-mcp-bridge-workers.py` (16 tests, registered in `run-fast-pr.sh` and
-  `run-all.sh`): `workers=1` forks nothing; 3 workers plus the full-control process share one port and
+- D7: `tests/test-mcp-bridge-workers.py` (16 tests at that time; those of the Python listener, its
+  supervisor and its shared port went with it), registered in `run-fast-pr.sh` and
+  `run-all.sh`: `workers=1` forks nothing; 3 workers plus the full-control process share one port and
   name themselves; a revocation (rule disabled, credential revoked) is refused by every worker on
   the next call; a killed child is restarted; stopping the supervisor stops every child; the rate
   budget is shared by three limiter instances and by six concurrent threads; a Server-local job

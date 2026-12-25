@@ -21,8 +21,9 @@ The first-batch native Apple Silicon assets passed build/runtime tests in 491801
 
 The Zero-Touch Bootstrap provisions a product-owned, SHA256-pinned Apple
 Silicon Python runtime when needed, without requiring Homebrew or Command
-Line Tools. It does not modify the system Python, enable Remote Login, change
-the firewall, or create users. Manual installation still requires a
+Line Tools. It does not modify the system Python, enable Remote Login or change
+the firewall, and it creates no user. (The first service published by hostname
+creates the hidden account `_drlinkweb`, see below.) Manual installation still requires a
 compatible existing Python. The managed interpreter is under the Agent state
 root and is removed by Agent uninstall.
 

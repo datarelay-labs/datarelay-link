@@ -5,7 +5,7 @@
 **Draft inventory:** [FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md](FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md).
 **Date:** 2026-11-01. This document concerns test-method improvements, not product changes, feature de-scoping, or release approval.
 
-**Current owner product scope (owner decision 2026-12-12):** Product deployment is native Linux/systemd Server and supported native Agent platforms only. All deployment and test execution, including CI, uses native OS installations on hosts the owner registered; no virtual machines; no alternative test infrastructure may replace missing native hosts.
+**Current owner product scope (owner decision 2026-12-12):** Product deployment is native Linux/systemd Server and supported native Agent platforms only. All deployment and test execution, including CI, uses native OS installations on hosts the owner registered; no virtual machines; no alternative test infrastructure may replace missing native hosts. The one exception are the pull request checks of GitHub, which run on the runners of GitHub (unit and platform tests, never product acceptance).
 
 ## Owner decision — NRA integrated qualification scheduling (2026-12-13)
 
@@ -44,7 +44,7 @@ Maintain exactly one row per canonical U/O/A/S/C/P/X ID in the draft inventory. 
 - required Direct and AI-assisted persona receipts where the live contract requires them, minimum number of independent hosts, test-fixture ownership and independently observed oracle;
 - required evidence, predecessor/prerequisite IDs, exclusive global resources, candidate release scope, reviewer/owner disposition and reason if a cell is NOT_APPLICABLE.
 
-A single example Linux Agent may demonstrate a shared Core protocol assertion; it cannot replace Windows Schannel, native Windows uninstall/reinstall, macOS launchd/sleep/wake/reconnect, Linux systemd, platform bootstrap, or OS-specific persistence assertions. Preserve actual physical/VM/system-service qualification level. Only authorized native OS hosts and actual VMs are eligible.
+A single example Linux Agent may demonstrate a shared Core protocol assertion; it cannot replace Windows Schannel, native Windows uninstall/reinstall, macOS launchd/sleep/wake/reconnect, Linux systemd, platform bootstrap, or OS-specific persistence assertions. Preserve the actual qualification level. Only hosts that the owner registered are eligible.
 
 **Matrix safety:** Before owner signature, every not-yet-mapped applicability remains REVIEW_REQUIRED, *not* NOT_IN_SCOPE, NOT_RUN(owner skip), or PASS. No reduction is effective merely because a draft suggests fewer cells. Compare the matrix against all 116 current ID headings, historical major findings and the candidate's supported platform/topology claims. A discrepancy keeps the current stricter contract in force.
 

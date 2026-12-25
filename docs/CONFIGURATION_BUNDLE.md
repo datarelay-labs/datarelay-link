@@ -466,7 +466,7 @@ configurationBundle:
 - A Bundle does not move a service between Port and hostname. Use `move start` on the Server.
 - The publication domain, certificates and the DNS provider's API token belong to the Server's infrastructure and are never part of a Bundle.
 
-The existing `publicHostname` field is now implemented in the Python and Windows Bundle paths, with explicit clear, omission preservation, export and affected rollback regressions. Windows persists the Server's canonical hostname, and its reconnect Catalog carries the authoritative hostname and generation. A new Unicode hostname requires live Server IDNA validation on Windows; offline Unicode intent is not silently rewritten. Existing ASCII hostname changes retain the offline publication CAS contract. Native Windows acceptance and the planned HSI-5..9 publication fields remain unqualified.
+The existing `publicHostname` field is now implemented in the Python and Windows Bundle paths, with explicit clear, omission preservation, export and affected rollback regressions. Windows persists the Server's canonical hostname, and its reconnect Catalog carries the authoritative hostname and generation. A new Unicode hostname requires live Server IDNA validation on Windows; offline Unicode intent is not silently rewritten. Existing ASCII hostname changes retain the offline publication CAS contract. The publication fields above exist on Linux, macOS and Windows Agents.
 
 ## 12. Agent operation while the Server is unavailable
 
@@ -636,9 +636,9 @@ Omitted secret material leaves existing secrets unchanged when a configuration i
 
 A display placeholder such as `REDACTED` is never interpreted as a new secret.
 
-### Planned Agent-local transport settings boundary
+### Agent-local transport settings
 
-The IE/AP customer proxy is an Agent-local lifecycle/connection setting, not an Internet Access rule, remote service, or exported shared ConfigurationBundle resource. Do not serialize its credentials in export/diff/support bundle or AI inputs. Configuration apply/synchronize must preserve local proxy selection and existing identity/ports. Older state defaults to direct. No new bundle schema in minimum scope; see CLI Reference (planned).
+The customer proxy (`set proxy`, `unset proxy`) is a setting of one Agent, not an Internet Access rule, a Remote Service or part of a ConfigurationBundle. Export, diff and support bundles never contain its credentials. Apply and synchronize keep the proxy, the identity and the ports. An Agent without the setting connects directly.
 
 ## 20. Zero-Touch boundary
 

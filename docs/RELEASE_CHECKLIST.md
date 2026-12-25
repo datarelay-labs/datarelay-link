@@ -108,7 +108,7 @@ DB_CORRUPTION_FAIL_CLOSED=
 
 ## 6. Remote Services
 
-- [ ] Remote Service mutation is Agent Host-local; Server inspection is read-only for configuration.
+- [ ] Remote Service changes apply on the owning Agent Host; a change from the Server is a request that stays PENDING until the Agent has applied it.
 - [ ] Each Remote Service binds one destination and one Service Object.
 - [ ] TCP and Fixed TCP Service Objects are supported; UDP Remote Service is rejected.
 - [ ] Another-host destination uses the current Agent Host as Relay Host.
@@ -160,7 +160,6 @@ DB_CORRUPTION_FAIL_CLOSED=
 - [ ] AI permission/target/path impact.
 - [ ] Access broadening identified.
 - [ ] Access narrowing identified.
-- [ ] New/removed shadowing identified.
 - [ ] Effective-action changes identified.
 - [ ] Interactive broadening defaults to No.
 
@@ -282,8 +281,8 @@ CHATGPT_OWNER_UI_ALLOW_DENY=
 - [ ] direct CLI and equivalent bundle have semantic parity.
 - [ ] ordinary CLI and ConfigurationBundle acceptance is performed directly by the operator; no external AI configuration adviser or mirror is required.
 - [ ] retained AI Identity/Access, OAuth, and Native MCP behavior is qualified separately in applicable scenarios.
-- [ ] unsupported existing-client local target changes report `CLIENT_ACTION_REQUIRED`.
-- [ ] bundle enrollment plans issue 0 secrets during apply.
+- [ ] a Server Bundle with Remote Services of an Agent is refused; a managed Remote Service request stays `PENDING` until the Agent has applied it.
+- [ ] applying a Bundle creates no enrollment and no secret.
 - [ ] Zero-Touch issuance request max = 10.
 - [ ] active unused Zero-Touch tickets max = 10.
 - [ ] each ticket is unique/single-use and consumed atomically.

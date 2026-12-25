@@ -88,7 +88,7 @@ Agent ConfigurationBundle
 local diagnostics
 ```
 
-Remote Service mutation is local to the owning Agent Host. The Server may inspect Remote Service state but does not mutate it.
+A Remote Service belongs to the Agent Host that publishes it. It is changed there, or from the Server with `set managed-host <HOST> remote-service ...`: that sends a request, and the Agent applies it.
 
 ## 4. Common verbs
 
@@ -169,6 +169,7 @@ Data Relay Link — Agent Host
 │   └── Manage Remote Service
 │
 ├── 2. Agent
+│   ├── Show Agent
 │   ├── Pause
 │   ├── Resume
 │   ├── Restart

@@ -85,10 +85,8 @@ Restore and rollback keep the host-local approval record:
 - Once a record exists, software below `UEI_SECURITY_FLOOR` cannot be restored
   over it.
 
-This change ships the approval record, its protected read and write, and the
-restore and rollback checks. The operator command that records the host-local
-approval and the host-side dispatch of explicit-account jobs are separate
-changes.
+The owner of a host records the approval there with `sudo drlink system execution configure` and takes it back with
+`sudo drlink system execution withdraw`. The record is protected on disk, and restore and rollback check it.
 
 ## Process and output contract
 
@@ -113,7 +111,7 @@ changes.
   use the OS service manager for persistent services. Inherited output pipes
   are closed with bounded reader cleanup and `output_complete=false` if
   a detached process keeps them open.
-- The Bridge unit runs under a 15-second systemd watchdog. The service reports itself alive only
+- The Bridge unit runs under a 6-second systemd watchdog. The service reports itself alive only
   while the sweep that ends jobs after a withdrawal keeps completing. If that sweep hangs, systemd
   replaces the service, and the commands it was running end with it.
 - A Bridge restart ends its in-memory Server-local job registry and managed running jobs.

@@ -142,7 +142,7 @@ AI authentication
 AI Access policy
 destination selector
 Permission Object / Permission Group
-identity/target effective execution account and default cwd (Managed Host UEI target; unavailable until qualified)
+execution account and default folder that the owner approved on the target host (`system execution status` there)
 local account eligibility and direct-file roots
 target OS permissions
 ```

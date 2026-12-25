@@ -29,7 +29,7 @@ Windows does **not** fork enrollment. It reuses:
 | --- | --- | --- |
 | Installer | `bootstrap-client.sh` | `bootstrap-client.ps1` |
 | Paths | `/etc/frp`, `/etc/drlink` | `C:\ProgramData\drlink\` |
-| Process | systemd | background process + optional autostart later |
+| Process | systemd | background process started by a Scheduled Task |
 | machine_id | `/etc/machine-id` or random `client-id` | random id persisted under ProgramData |
 | Crypto CLI | OpenSSL | .NET `System.Security.Cryptography` |
 | HTTPS client | curl `--cacert` | curl.exe when present; else request-local .NET pin |
@@ -69,9 +69,9 @@ Reuse curl.exe/PowerShell downloader, existing Windows settings storage and FRP 
 **ENROLL ONCE / RUN MANY TIMES**
 
 - First run: redeem + enroll + write state/config + start drlink-client
-- Later: repeating the same entry command resumes existing identity/config/ports without new enrollment; implementation and native verification pending
+- Later: on an enrolled host the entry command is refused and changes nothing; an installation that stopped after enrollment resumes with the same identity and ports
 
-Autostart (Service / Task Scheduler) is **optional**, not MVP-blocking.
+Autostart is a Scheduled Task that every enrollment with a service creates.
 
 ## CLI interaction contract
 

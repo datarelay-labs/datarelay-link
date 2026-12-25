@@ -7,9 +7,9 @@
 > **Important:** Internal table/helper names such as `managed_endpoints`, `published_services`, `service_presets`, and `ai_principals` are storage/compatibility names only. They are not public v2.4 product nouns.
 
 
-## Unified Execution Identity (UEI target)
+## Unified Execution Identity
 
-**2026-12-16 owner decision; UEI-1 architecture selection and detailed contract, implementation not started.** [P0 roadmap](DATA_RELAY_ROADMAP.md#p0-unified-execution-identity-uei--owner-decision-2026-12-16), [user contract](AI_ACCESS_MCP.md#41-canonical-execution-account-contract). Preserve the existing Python policy/state authority and native worker boundary; neither an additional IAM subsystem nor a blanket language migration is admitted.
+**Implemented in v2.4 after the owner decision of 2026-12-16.** The sections below are the design and its reasons. [P0 roadmap](DATA_RELAY_ROADMAP.md#p0-unified-execution-identity-uei--owner-decision-2026-12-16), [user contract](AI_ACCESS_MCP.md#41-canonical-execution-account-contract). Preserve the existing Python policy/state authority and native worker boundary; neither an additional IAM subsystem nor a blanket language migration is admitted.
 
 ### Existing source and privilege-boundary evidence
 
@@ -22,11 +22,11 @@
 | `drlink_mcp_bridge.sweep_managed_jobs` / native Server grant monitor | Reuse existing reauthorization and cancellation; add independently enforced target-local expiry and native descendant containment, not reliance on a connected Server or client polling. |
 | Windows native executor / Job Object; macOS POSIX runtime | Retain existing platform boundaries; no Windows or macOS capability claim before actual native evidence. |
 
-Existing integrated checkpoint `3c720e80` and reviewed PR heads: #337 `13325be5`, #348 `57d6d0b6`, #349 `3a8e0bb6`, #355 `85fa8fa0`. The latter two have newer local worktree commits. Local NRA `2e7207f7` preserves broker and deferred-request cleanup ownership; local MCP `83d966b8` includes profile-consistency-gated account discovery, bounded allowlisted running-profile parsing, optional default-directory migration and pinned-preview upgrade refusal. Read their deltas and preserve these semantics in the existing integration lane; do not duplicate or merge their active worktrees without coordination. All four PRs remain open; skipped/cancelled/failed checks are not PASS. Current `client/drlink-ai-agent.service` lacks a User setting and direct Agent subprocess paths inherit the service account; `server/drlink-mcp-bridge.service` explicitly uses root. The existing Rust file worker assumes the parent already selected and authorized the OS account.
+Before this change the Agent worker and the MCP control service ran every command as their own service account.
 
 | Boundary option | Code/OS comparison and disposition |
 |---|---|
-| Existing privileged management owner + account-scoped native launcher | **Selected for UEI integration.** Retain the existing management owner and single authorization/JobSupervisor authority. Command, file and process execution occurs only after OS account selection in a child/native worker. Management state, keys and terminal receipts stay owner-controlled. Native fixtures prove the current account drop, private IPC and OS containment primitives; the full integrated boundary remains to be implemented. |
+| Existing privileged management owner + account-scoped native launcher | **Selected for UEI integration.** Retain the existing management owner and single authorization/JobSupervisor authority. Command, file and process execution occurs only after OS account selection in a child/native worker. Management state, keys and terminal receipts stay owner-controlled. Native fixtures prove the current account drop, private IPC and OS containment primitives; the integrated boundary is what v2.4 ships. |
 | Unprivileged Agent + new minimal privileged helper | Not selected for this integration. The current private IPC is 0700/0600 and requires same effective UID (SO_PEERCRED); a nonprivileged caller is rejected even when a disposable fixture socket is reachable. A cross-UID helper would require a new independently authenticated privilege protocol and ownership/recovery boundary, not merely a service-user switch. No actual cross-UID helper exists in the inspected code. Do not claim it was implemented or benchmarked. Revisit only with concrete evidence that the existing restricted management boundary cannot satisfy the security contract. |
 
 The selected structure is not a claim that a privileged network-facing management process is immune to compromise. Keep authenticated bounded transport and dispatch at the existing management boundary, never evaluate arbitrary user shell/file actions in its process, and do not open a general privileged IPC endpoint. Minimize child-inherited descriptors and environment. A workload with actual OS administrative or escalation rights can administer the host and Link; no isolation from such authority is promised. The owner-approved account is not the Agent service user.
@@ -48,7 +48,7 @@ Review one existing default at host setup. Extra accounts and administrator exec
 - **Linux native lifecycle:** require nondelegated systemd/cgroup containment created before command start, fixed maximum job duration, control-group termination and verified terminal native result. Reuse existing management owner and its supervisor; locally enforce a renewable short authority lease using monotonic/boot-bound expiry and validated signed renewal with strictly advancing attempt/sequence. A native owner watchdog plus dependency-bound job units must stop workloads on supervisor failure/hang; watchdog heartbeat is tied to completed bounded checks of active grant/account/expiry state, not an independent unconditional timer. No post-launch cgroup move race, no editable job-control socket from execution account, no mutable RuntimeMaxSec renewal. On lost owner, terminate and reconcile known terminal/unknown state rather than replay. On transport reconnect, only still-current unexpired grants renew; expired or revoked work never restarts. UEI-3 must prove real offline expiry, renewal, watchdog failure and exact restart reconciliation; fixture timings are not a product SLA. OS-authorized administrators may bypass OS-level containment; this is outside guarantees against an ordinary nonprivileged workload.
 - **Platform and migration:** Linux first, use existing native macOS/Windows executor/Job Object boundaries only where the OS can establish the approved account without credential collection and prove descendant/recovery semantics. Otherwise execution is unavailable for that platform/operation, with network connectivity preserved. Persist a non-widening compatibility floor; enforce at both Server dispatch and Agent execution before any old payload can run. Reject unsupported rollback/restore (including an old binary that cannot honor the floor) instead of claiming a legacy executable can enforce a new rule. Preserve management state, enrollment and unrelated connectivity. Never mutate actual account rights as part of upgrade.
 
-The exact source/public-surface worklist and evidence are recorded in [UEI document reconciliation](UEI_DOCUMENT_RECONCILIATION.md). No new feature is advertised until implementation and native qualification. The selected boundary is the final design direction for this integration; implementation-discovered constraints require updating this contract rather than weakening it.
+The worklist and the evidence of that time are recorded in [UEI document reconciliation](UEI_DOCUMENT_RECONCILIATION.md).
 
 
 ## Native Runtime boundary (expanded NRA; 2026-12-14)
@@ -109,7 +109,7 @@ REMOTE_ACCESS_NO_POLICY=ALLOW
 INTERNET_ACCESS_NO_POLICY=DENY
 AI_ACCESS_NO_POLICY=DENY
 POLICY_CHANGES_APPLY_TO_NEW_CONNECTIONS=YES
-ESTABLISHED_CONNECTIONS_IMPLICITLY_TERMINATED=NO
+ESTABLISHED_CONNECTIONS_NO_LONGER_ALLOWED=ENDED (Internet Access, Fixed TCP, hostname publishing); KEPT (Remote Service on a public port)
 MCP_INCLUDED_IN_V2_4_0_TARGET=YES
 MCP_PER_ENDPOINT_SERVER_REQUIRED=NO
 CONFIGURATION_BUNDLE_SEPARATE_ENGINE=NO
@@ -281,7 +281,7 @@ Enrollment / Lifecycle
 
 `policy_rules.position` is an internal insertion column. It is not a public rule order. `policy_rules.action` is stored as `match` and is not a public ALLOW/DENY action. Older AI rule tables such as `ai_access_rules` remain in the schema history; current AI Access rules are `ai_policy_rules`.
 
-`clients`, `client_groups`, and `client_group_members` are internal operational tables. They are not public policy selectors.
+`clients`, `client_groups`, and `client_group_members` are internal operational tables. A Managed Host Group (`client_groups`) can be the destination of an AI Access Rule; Remote and Internet Access do not take it.
 
 `service_presets` remains a storage table for wizard convenience. It is not a public resource.
 
@@ -408,11 +408,11 @@ Policy membership uses eligible active routable addresses. Loopback, link-local,
 
 ## 15. Internal client groups and public Network Group
 
-`client_groups` and `client_group_members` are internal operational/schema history. They are not a public policy selector and they are not a public CLI resource.
+`client_groups` and `client_group_members` hold the Managed Host Groups. They are a selector for AI Access only.
 
 The public reusable policy collection is a Network Group: a flat collection of Network Objects.
 
-AI Access destination is a Network Object or Network Group. A Managed Host participates only through its Network Object projection where that destination context allows it.
+The destination of an AI Access Rule is a Network Object or Network Group, a Managed Host Group, every trusted Managed Host, or `server:self`. Remote and Internet Access take Network Objects and Network Groups; there a Managed Host takes part only through its Network Object.
 
 ## 16. Remote Service
 
@@ -443,12 +443,7 @@ existing allocated `public_port`; this does not change port allocation or TLS
 termination. DNS and the service's certificate remain operator-managed, and
 the backend continues to receive the original TLS stream. Hostname-only
 publication avoids browser cookie collisions between services on different
-ports of one hostname when applications accept their assigned host. Applications
-New or changed aliases reject `localhost`, `.localhost`, `.local`, `.test`,
-`.invalid`, and `.onion`. Private `.internal` names are accepted when operator
-DNS resolves them and the service certificate covers the name. Unchanged stored
-aliases are preserved during synchronization; upgrade preflight warns about
-legacy localhost and `.local` rows without modifying them. Applications that
+ports of one hostname when applications accept their assigned host. Applications that
 set parent-domain cookies or redirect to a fixed origin still need their
 own base-URL configuration. A Port service is reached by
 its hostname plus the allocated port in every deployment mode. TCP/443 serves the names of
@@ -457,6 +452,12 @@ that setting has no effect any more. The configured Control/MCP hostname
 must match a certificate SAN or CN exactly; wildcard certificates are not
 supported for that hostname. This constraint applies to the Control/MCP
 certificate validation path.
+
+New or changed aliases reject `localhost`, `.localhost`, `.local`, `.test`,
+`.invalid`, and `.onion`. Private `.internal` names are accepted when operator
+DNS resolves them and the service certificate covers the name. Unchanged stored
+aliases are preserved during synchronization; upgrade preflight warns about
+legacy localhost and `.local` rows without modifying them.
 
 The generated HTTP reverse-proxy locations set `X-Forwarded-For` and `X-Real-IP` from the visitor's address; the MCP
 Bridge trusts forwarded addresses only from its loopback proxy peer. A Port service receives the connection from the
@@ -621,9 +622,8 @@ The existing controlled-egress protections remain required: server-side DNS reso
 
 **Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust.
 
-**Implementation gap (PR #344, inspected 2026-12-12 at `7db0fc9e`):** Server-local Agent/FRP artifacts and enrolled product update already exist. The signed Agent grant API and shell helper exist but the dependency installer does not call the helper; pre-enrollment authorization without Python is missing. The current grant returns the existing HTTP Egress listener and creates observed-source-IP Internet Access rules; these are not a qualified same-management-endpoint transport or per-session authorization across shared NAT. The API accepts repository endpoints from the caller, and currently requires WHITELIST mode. Resolve these gaps in the existing IE-1/IE-2 work, not by enabling ordinary Internet Access or exposing another port. No runtime or E2E completion is inferred from this design.
 
-Separate the enrollment/update-scoped grant from normal agentless Internet Access authorization. Reuse existing enrollment and Agent identity authority, existing Egress policy checks and datapath; do not create a second proxy or public policy model. Grant must be usable before dependency installation without assuming Python or Agent service is already installed, and invalidated on completion, cancellation, expiry or revocation. Do not identify hosts by shared proxy/NAT IP. Determine the smallest transport adapter to the existing engine over the current management HTTPS endpoint in a focused proof; the adapter is not a file reverse relay. Authorize the requested repository list on the Server against the installation scope; bind the actual HTTP/CONNECT session to a short-lived grant credential, including concurrent same-NAT clients. Do not create a source-IP-only bypass or require/modify ordinary Internet Access policy. Preserve existing SQLite authority; do not add durable schema unless existing state cannot represent the required lifetime safely. Agent-only customer proxy configuration is local to the selected Agent and survives regeneration/restart/update; old Agent state defaults to direct. Preserve identity, Remote Service reservations and rollback, with no Server-wide or OS-wide proxy changes. See roadmap IE/AP (planned).
+Separate the enrollment/update-scoped grant from normal agentless Internet Access authorization. Reuse existing enrollment and Agent identity authority, existing Egress policy checks and datapath; do not create a second proxy or public policy model. Grant must be usable before dependency installation without assuming Python or Agent service is already installed, and invalidated on completion, cancellation, expiry or revocation. Do not identify hosts by shared proxy/NAT IP. Authorize the requested repository list on the Server against the installation scope; bind the actual HTTP/CONNECT session to a short-lived grant credential, including concurrent same-NAT clients. Do not create a source-IP-only bypass or require/modify ordinary Internet Access policy. Preserve existing SQLite authority; do not add durable schema unless existing state cannot represent the required lifetime safely. Agent-only customer proxy configuration is local to the selected Agent and survives regeneration/restart/update; old Agent state defaults to direct. Preserve identity, Remote Service reservations and rollback, with no Server-wide or OS-wide proxy changes.
 
 ## 23. Current policy decision
 
@@ -720,13 +720,15 @@ Policy debugging uses actual flow inputs.
 Remote Access example:
 
 ```text
-test remote-access source 203.0.113.10 destination 10.10.10.50 service ssh
+test remote-access source partner-office destination web-server service ssh
 ```
+
+The source and the destination are names of Network Objects or Groups, not addresses.
 
 Internet Access example:
 
 ```text
-test internet-access source 10.10.10.20 destination google.com service https
+test internet-access source build-host destination google service https
 ```
 
 Output must show:
@@ -809,9 +811,8 @@ read current state + row_version
 → re-check row_version / dependencies
 → write authoritative state
 → create revision + audit records
-→ COMMIT
-→ compile runtime generation
-→ validate generation
+→ compile and validate runtime generation (in the same transaction)
+→ COMMIT (a failure before it leaves the previous state)
 → atomically activate / reload
 → verify active revision
 ```
@@ -847,7 +848,7 @@ The bundle path cannot write authoritative tables, generated runtime JSON, or le
 
 Export is redacted and never emits enrollment tickets, install URLs containing credentials, OAuth/static bearer secrets, private keys, or Agent identity private material.
 
-Existing Agent Host local target/service mutations that are not remotely supported return `CLIENT_ACTION_REQUIRED`; the server must never report false success.
+A Server Bundle has no Remote Services of Agents: such a section is refused. `set managed-host <HOST> remote-service` creates a request that stays `PENDING` until the Agent has applied it; the Server never reports success before that.
 
 Full schema/CLI/audit semantics are defined by `CONFIGURATION_BUNDLE.md`.
 
@@ -855,7 +856,7 @@ Full schema/CLI/audit semantics are defined by `CONFIGURATION_BUNDLE.md`.
 
 Configuration intent and enrollment secret issuance are separate operations.
 
-A ConfigurationBundle may create enrollment plans, but applying it creates zero raw tickets. A DRLink Agent and its Managed Host identity continue to materialize only after successful enrollment.
+A ConfigurationBundle has no enrollments. A DRLink Agent and its Managed Host identity come into being only by a successful enrollment.
 
 Server-enforced ticket rules:
 
@@ -951,7 +952,7 @@ Raw secret material must not be exposed through normal `show`, audit, completion
 
 MCP is part of the v2.4.0 target architecture.
 
-The current server hosts a Python MCP bridge with bounded Rust helpers; the planned replacement is one Rust-native MCP service, retaining the existing Control Plane and Agent contracts. Internal endpoints do not each run a separate MCP server.
+The Server runs one MCP service, the native `drlink-mcp-server`, with the existing Control Plane and Agent contracts behind it. Internal endpoints do not each run a separate MCP server.
 
 ```text
 ChatGPT Web / Claude Web / Claude Code / Codex (target; actual-client E2E required)
@@ -1199,7 +1200,7 @@ They are not derived from an arbitrary request `Host` or `X-Forwarded-*` header.
 Threat model (must remain fail-closed):
 
 ```text
-public MCP only at https://<control-host>/mcp
+public MCP only at https://<MCP hostname>/mcp   (its own name, not the management address)
 backend remains 127.0.0.1:6103
 do not bind 0.0.0.0:6103
 do not expose MCP /healthz publicly

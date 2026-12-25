@@ -150,7 +150,13 @@ No Policy / No Rules → effective ALLOW.
 Rules are not ordered and do not carry per-rule ALLOW/DENY actions.
 Disabling enforcement preserves Mode/Rules but makes policy effective ALLOW ALL.
 
-Policy changes apply immediately to new connections. Established connections are not implicitly terminated by a policy edit.
+A policy change applies at once to new connections. What it does to a connection that is open depends on the way:
+
+| Way | Open connection that the new policy does not allow |
+| --- | --- |
+| Internet Access, Fixed TCP | ended (`POLICY_REVOKED`); the end of a rule's validity alone does not end it |
+| Remote Service published by hostname | ended |
+| Remote Service on a public port | stays until one side closes it |
 
 ## 11. Internet Access boundary
 
@@ -273,7 +279,7 @@ Remote MCP calls terminate at a Data Relay Link server-side bridge. Internal end
 
 ```text
 MCP host
-→ authenticated HTTPS https://<control-host>/mcp
+→ authenticated HTTPS https://<MCP hostname>/mcp   (a name of its own, not the management address)
 → loopback MCP Bridge 127.0.0.1:6103
 → AI Identity (OAuth-bound or supported authenticated credential)
 → AI Access authorization
@@ -327,7 +333,7 @@ download_file
 
 Unknown or ungranted tools are denied.
 
-Each tool invocation is authorized using the current AI Access policy; native Server operations additionally check selected account and Server-local eligibility as specified in [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract). No capability/account/path union across rules. Native Server root requires explicit local and AI-rule approval. Managed Host execution retains the existing Agent identity and platform safeguards. Root can alter the target, including DRLink itself; do not claim isolation from approved root. Authentication remains mandatory but never grants capability access by itself. AI Access is WHITELIST-only: no policy, disabled enforcement, unsupported mode, or no matching enabled Rule is DENY.
+Each tool invocation is authorized using the current AI Access policy; native Server operations additionally check selected account and Server-local eligibility as specified in [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract). No capability/account/path union across rules. Native Server root requires explicit local and AI-rule approval. A Managed Host runs commands only as an account that its owner approved there with `system execution configure` and that the rule names (or the host default). Root can alter the target, including DRLink itself; do not claim isolation from approved root. Authentication remains mandatory but never grants capability access by itself. AI Access is WHITELIST-only: no policy, disabled enforcement, unsupported mode, or no matching enabled Rule is DENY.
 
 ## 20. Read-only AI semantics
 
@@ -350,7 +356,7 @@ timeout/process controls
 optional sandbox/isolation if implemented
 ```
 
-Do not market a role as read-only merely because direct `write_file` is denied. For native Server operations the AI may select only an explicitly approved account; omission uses the unique authorized default. Managed Hosts have no new account-selection setting. No implicit root or automatic retry with elevated privileges. Existing OS-level sudo rights are part of real account authority, and direct-file/cwd scopes do not sandbox a general shell.
+Do not market a role as read-only merely because direct `write_file` is denied. For native Server operations the AI may select only an explicitly approved account; omission uses the unique authorized default. On a Managed Host the same holds for the accounts approved on that host. No implicit root or automatic retry with elevated privileges. Existing OS-level sudo rights are part of real account authority, and direct-file/cwd scopes do not sandbox a general shell.
 
 ## 21. AI path scopes
 
@@ -581,7 +587,8 @@ Group `drlink-state` gives read access to the configuration and the Control DB. 
 These keep the root identity, because their work needs it: the allocator (it shares the Control DB with root's own
 commands; its capabilities are limited to file ownership and access), the web manager, the MCP control authority and
 the Agent workers that run approved commands as the approved accounts. None of them except the allocator accepts a
-network connection, and the allocator is reached through nginx only.
+network connection. With the single-443 frontend the allocator listens on `127.0.0.1` and is reached through nginx only;
+in Direct mode it listens on the public management ports itself (443 and 6099 by default) and ends TLS there.
 
 Systemd before 232 (Amazon Linux 2) has no file system protection for services. The accounts above apply there too;
 the capability to bind TCP/443 is then given to the FRPS program file.

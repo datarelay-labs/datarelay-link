@@ -24,7 +24,7 @@ A published TCP or UDP port listens on the IPv4 addresses of the Server; visitor
 
 ## 2. Remote Service ownership
 
-Remote Service mutation is local to the owning Agent Host.
+A Remote Service belongs to the Agent Host that publishes it. It is changed there, or from the Server with `set managed-host <HOST> remote-service ...`: that sends a request, and the Agent applies it.
 
 Agent Host:
 
