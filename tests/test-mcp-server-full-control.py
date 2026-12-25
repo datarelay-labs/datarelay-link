@@ -684,13 +684,18 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         folder = self.root / "job-start"
         folder.mkdir()
         response = self.bridge.call_tool(self.principal, "server_run", {
-            "cwd": str(folder), "argv": [sys.executable, "-c", "import os; os.rmdir(os.getcwd()); print('GONE')"],
+            "cwd": str(folder), "argv": [sys.executable, "-c",
+                "import os, time; os.rmdir(os.getcwd()); time.sleep(1.5); print('GONE')"],
             "wait_ms": 0,
         })
         self.assertFalse(response.get("isError"), response)
         job = response["structuredContent"]["job_id"]
-        result = self.bridge.call_tool(self.principal, "server_job_poll", {"job_id": job, "wait_ms": 5000})
+        # The folder is gone before the job is asked for, and stays gone while the grants of running jobs are checked.
+        end = time.monotonic() + 10
+        while folder.exists() and time.monotonic() < end:
+            time.sleep(0.01)
         self.assertFalse(folder.exists())
+        result = self.bridge.call_tool(self.principal, "server_job_poll", {"job_id": job, "wait_ms": 5000})
         self.assertFalse(result.get("isError"), result)
         self.assertIn("GONE", result["structuredContent"]["stdout"]["text"])
 

@@ -765,6 +765,12 @@ def allowed_cwd(path: str, patterns: list[str], account: Account) -> str:
     return canonical
 
 
+def started_cwd_allowed(value: str, operand: str, patterns: list[str], account: Account) -> bool:
+    """Whether a rule still covers the directory of a started command, which may have removed or renamed it."""
+    return (value == operand and remote_path_allowed(value, patterns)
+            and any(value == root or value.startswith(root.rstrip("/") + "/") for root in account.roots))
+
+
 @dataclass
 class Output:
     data: bytearray = field(default_factory=bytearray)
@@ -925,7 +931,7 @@ class FullControlRuntime:
         return ControlPlane(self.policy_root, read_only=True)
 
     @staticmethod
-    def _current_grant(plane, owner, account, cwd, grant_rule):
+    def _current_grant(plane, owner, account, cwd, grant_rule, *, launched=True):
         import drlink_v24 as v24
         if not grant_rule or configured_account(account.name) != account:
             return None
@@ -934,6 +940,8 @@ class FullControlRuntime:
             return None
         def validate(_name, patterns, value):
             try:
+                if launched:
+                    return started_cwd_allowed(value, cwd, patterns, account)
                 return allowed_cwd(value, patterns, account) == cwd
             except (FullControlDenied, OSError, ValueError, TypeError):
                 return False
@@ -946,6 +954,7 @@ class FullControlRuntime:
         return result if result["action"] == "ALLOW" else None
 
     def _check_grant(self, owner, account, cwd, grant_rule, patterns=None):
+        """Without ``patterns`` for a started command; before the start with those that its rule had."""
         if self.policy_root is None:
             return True
         try:
@@ -955,7 +964,7 @@ class FullControlRuntime:
                 return False
             plane = self._policy_plane()
             try:
-                grant = self._current_grant(plane, owner, account, cwd, grant_rule)
+                grant = self._current_grant(plane, owner, account, cwd, grant_rule, launched=patterns is None)
                 return bool(grant and (patterns is None or grant["patterns"] == patterns))
             finally:
                 plane.close()
@@ -1576,9 +1585,7 @@ class NativeServerRuntime:
             def validate(_name,patterns,value):
                 try:
                     if capability=="exec" and launched:
-                        # The command may have removed or renamed the directory it started in.
-                        return (value==operand and remote_path_allowed(value,patterns)
-                                and any(value==root or value.startswith(root.rstrip("/")+"/") for root in account.roots))
+                        return started_cwd_allowed(value,operand,patterns,account)
                     if capability=="exec":
                         return allowed_cwd(value,patterns,account)==operand
                     if capability!="list_processes":

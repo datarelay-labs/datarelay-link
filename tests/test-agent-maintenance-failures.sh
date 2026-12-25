@@ -83,9 +83,11 @@ sys.path.insert(0, sys.argv[1] + "/lib")
 import frp_pki
 class Health(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        body = b'{"project_version": "2.4.0"}'
         self.send_response(200 if self.path == "/healthz" else 404)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(b'{"project_version": "2.4.0"}')
+        self.wfile.write(body)
     def log_message(self, *_args): pass
 pki = frp_pki.ensure_pki(sys.argv[2] + "/pki", "127.0.0.1")
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Health)

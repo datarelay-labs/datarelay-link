@@ -960,9 +960,7 @@ class MCPBridge:
                 try:
                     account = accounts[account_name]
                     if job_context is not None:
-                        # The command may have removed or renamed the folder that it started in.
-                        return (full.remote_path_allowed(value, patterns) and any(
-                            value == root or value.startswith(root.rstrip("/") + "/") for root in account.roots))
+                        return full.started_cwd_allowed(value, operand, patterns, account)
                     if capability == "exec":
                         full.allowed_cwd(value if value is not None else full.default_cwd(account),
                                          patterns, account)
