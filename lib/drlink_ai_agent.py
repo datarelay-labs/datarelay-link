@@ -1037,8 +1037,9 @@ class AgentLoop:
 
     @staticmethod
     def _refused_as_busy(exc) -> bool:
-        from drlink_mgmt_sync import MgmtUnavailableError
-        return isinstance(exc, MgmtUnavailableError)
+        """A Server with too many requests at one moment answers "busy", or closes the connection unanswered."""
+        from drlink_mgmt_sync import MgmtNoAnswerError, MgmtUnavailableError
+        return isinstance(exc, (MgmtUnavailableError, MgmtNoAnswerError))
 
     def _next_delay(self, found: int, failed: bool, claim_seconds: float) -> float:
         """Seconds to wait before the next claim."""

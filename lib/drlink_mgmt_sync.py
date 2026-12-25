@@ -73,6 +73,10 @@ class MgmtAmbiguousWriteError(MgmtSyncError):
     """A mutating request may have committed before its response was lost."""
 
 
+class MgmtNoAnswerError(MgmtAmbiguousWriteError):
+    """The connection ended before an answer: refused, closed or timed out."""
+
+
 class MgmtAuthError(MgmtSyncError):
     """Raised when management identity authentication fails."""
 
@@ -1036,7 +1040,7 @@ def _request_json(
         ) from exc
     except Exception as exc:
         if method.upper() != "GET":
-            raise MgmtAmbiguousWriteError(
+            raise MgmtNoAnswerError(
                 "ERROR:\nDRLink Server management response was not received.\n\n"
                 "The Server may have applied the requested change before the response was lost.\n"
                 "The caller must verify or restore the previous Server state.\n\n"

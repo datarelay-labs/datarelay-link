@@ -72,8 +72,9 @@ while ($true) {
     if ($aiDue) {
         $changed = $changed -or ($lastAi -ne $cycle.Ai)
         $lastAi = $cycle.Ai
-        if ($lastAi -eq 'SERVER_BUSY') { $aiRefused++ } else { $aiRefused = 0 }
-        if ($lastAi -eq 'SERVER_BUSY') {
+        $soon = Test-FrpClaimAgainSoon -Result $lastAi -Refused $aiRefused
+        if ($soon) { $aiRefused++ } elseif ($lastAi -ne 'TRANSPORT_FAILED') { $aiRefused = 0 }
+        if ($soon) {
             $nextAi = $now.AddMilliseconds((Get-FrpBusyRetryMilliseconds -Refused $aiRefused))
         } elseif ($lastAi -eq 'CLAIM_OK') {
             $aiBackoff = $retry

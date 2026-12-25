@@ -750,6 +750,13 @@ function Get-FrpBusyRetryMilliseconds {
     return (Get-Random -Minimum ([int]($longest / 2)) -Maximum ($longest + 1))
 }
 
+# Whether the next claim comes soon. A Server with too many connections at one moment closes
+# the next one without an answer, so the first lost connections in a row count as "busy" too.
+function Test-FrpClaimAgainSoon {
+    param([string]$Result, [int]$Refused)
+    return ($Result -eq 'SERVER_BUSY' -or ($Result -eq 'TRANSPORT_FAILED' -and $Refused -lt 4))
+}
+
 function Invoke-FrpLifecycleWorkerCycle {
     param([switch]$LifecycleDue, [switch]$AiDue)
     $result = [ordered]@{Lifecycle='NOT_DUE'; Ai='NOT_DUE'}

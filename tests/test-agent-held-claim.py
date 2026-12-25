@@ -173,6 +173,33 @@ class AgentHeldClaimTests(unittest.TestCase):
         self.assertLessEqual(stop.waits[3], first)
         self.assertEqual(stop.waits[4], idle)
 
+    def test_a_connection_closed_without_an_answer_counts_as_busy(self):
+        """A Server at its connection limit closes the next connection; the claim must not wait for seconds."""
+        import socket
+        import threading
+        import drlink_mgmt_sync as mgmt
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(4)
+
+            def close_all():
+                while True:
+                    try:
+                        server.accept()[0].close()
+                    except OSError:
+                        return
+            threading.Thread(target=close_all, daemon=True).start()
+            url = "http://127.0.0.1:%d/v1/ai-jobs/claim" % server.getsockname()[1]
+            with mock.patch.object(mgmt, "_sign_request_headers", return_value={}), \
+                    mock.patch.object(mgmt, "_customer_proxy_for_management", return_value=None):
+                with self.assertRaises(mgmt.MgmtAmbiguousWriteError) as closed:
+                    mgmt._request_json("POST", url, {"limit": 1})
+            server.shutdown(socket.SHUT_RDWR)
+        self.assertTrue(agent.AgentLoop._refused_as_busy(closed.exception))
+        # An answer that arrived and is wrong is no overload.
+        self.assertFalse(agent.AgentLoop._refused_as_busy(mgmt.MgmtAmbiguousWriteError("not authenticated")))
+        self.assertFalse(agent.AgentLoop._refused_as_busy(mgmt.MgmtAuthError("rejected")))
+
     def test_run_never_spins_on_fast_empty_claims(self):
         stop = _Stop(rounds=3)
         loop = agent.AgentLoop("http://x", "tok", stop_event=stop, wait_ms=25000)

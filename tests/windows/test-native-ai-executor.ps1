@@ -148,6 +148,11 @@ try {
         $wait=Get-FrpBusyRetryMilliseconds -Refused $refused
         Assert-FrpTrue ($wait -ge [int]($longest/2) -and $wait -le $longest) "busy retry $refused waits $wait ms"
     }
+    Assert-FrpTrue (Test-FrpClaimAgainSoon -Result 'SERVER_BUSY' -Refused 50) 'a busy Server is always asked again soon'
+    foreach ($lost in 0..3) { Assert-FrpTrue (Test-FrpClaimAgainSoon -Result 'TRANSPORT_FAILED' -Refused $lost) "lost connection $lost in a row" }
+    foreach ($result in @('TRANSPORT_FAILED','INTEGRITY_FAILED','AUTH_OR_REQUEST_REJECTED','WORKER_FAILED','CLAIM_OK')) {
+        Assert-FrpTrue (-not (Test-FrpClaimAgainSoon -Result $result -Refused 4)) "$result keeps its own pause"
+    }
     $script:cycleProfile=$false
     $cycle=Invoke-FrpLifecycleWorkerCycle -AiDue
     Assert-FrpEqual 'LOCAL_PROFILE_UNAVAILABLE' $cycle.Ai 'missing local grant fails closed'
