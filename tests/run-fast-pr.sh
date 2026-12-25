@@ -134,6 +134,12 @@ if [[ "$(id -u)" == 0 ]]; then
 else
   sudo -n env PYTHONDONTWRITEBYTECODE=1 "$(command -v python3)" -B tests/test-zero-touch-entry-approval.py
 fi
+# Needs real root as well: every parent directory of its fixtures must belong to root.
+if [[ "$(id -u)" == 0 ]]; then
+  PYTHONDONTWRITEBYTECODE=1 ./tests/test-frpctl-doctor.sh
+else
+  sudo -n env PYTHONDONTWRITEBYTECODE=1 ./tests/test-frpctl-doctor.sh
+fi
 python3 tests/test-zero-touch-operator-command-bound.py
 python3 tests/test-zero-touch-public-fqdn-trust.py
 python3 tests/test-zero-touch-private-ca-fqdn-ip-fallback.py

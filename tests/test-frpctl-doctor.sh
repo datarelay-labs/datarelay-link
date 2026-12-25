@@ -921,7 +921,8 @@ pass "DOCTOR_NO_SERVICE_RESTART"
 if grep -nE 'POST /enroll|/revoke|/release|method=.POST|Request\(.*, *data=' "$ROOT/lib/frp_doctor.py" "$ROOT/lib/frp-doctor-common.sh"; then
   fail "doctor source contains mutation HTTP"
 fi
-if grep -nE 'systemctl (start|stop|restart|enable|disable|daemon-reload)' "$ROOT/lib/frp_doctor.py" "$ROOT/lib/frp-doctor-common.sh"; then
+# A command that is run, not one that an answer advises.
+if grep -nE "['\"]systemctl['\"], *['\"](start|stop|restart|enable|disable|daemon-reload)|^[[:space:]]*systemctl (start|stop|restart|enable|disable|daemon-reload)" "$ROOT/lib/frp_doctor.py" "$ROOT/lib/frp-doctor-common.sh"; then
   fail "doctor source restarts services"
 fi
 pass "DOCTOR_NO_MANAGEMENT_MUTATION"
