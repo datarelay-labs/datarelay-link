@@ -91,6 +91,7 @@ function Read-FrpInteractiveLine {
     # Mutating commands retain the existing dispatcher confirmation checks.
     if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
         [Console]::Write($Prompt)
+        $global:FrpStandardInputInUse = $true
         return [Console]::In.ReadLine()
     }
     $line = ''

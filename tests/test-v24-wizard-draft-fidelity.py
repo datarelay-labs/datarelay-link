@@ -16,12 +16,16 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_control_cli as cli  # noqa: E402
+import drlink_mgmt_sync as mgmt  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
+import drlink_v24_cli  # noqa: E402
+import drlink_v24_wizard as wizard  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 from drlink_v24_wizard import ScriptedIO, set_wizard_io  # noqa: E402
 
@@ -117,6 +121,32 @@ class WizardDraftFidelity(unittest.TestCase):
         self.assertEqual(rc, 0, text)
         self.assertIsNotNone(self._saved("abandon"), text)
         self.assertIsNone(self.plane.get_object("tmp-src"), "the abandoned draft object was committed")
+
+    def test_a_value_drafted_twice_offers_the_first_draft(self):
+        session = wizard.WizardSession("remote-access", "r", "create", before={})
+        scripted = LabelIO(["one", "ip", "203.0.113.10", "two", "ip", "203.0.113.10", "y",
+                            "web-a", "tcp", "8443", "web-b", "tcp", "8443", "y"])
+        network = lambda: wizard._inline_network_object(scripted, session, self.plane)
+        service = lambda: wizard._inline_service_object(scripted, session, plane=self.plane)
+        self.assertEqual([network(), network(), service(), service()], ["one", "one", "web-a", "web-a"])
+        self.assertEqual([d.name for d in session.inline], ["one", "web-a"])
+
+    def test_ctrl_c_after_a_stored_fqdn_service_says_stored(self):
+        initial = {"destination": "this-host", "service": "ssh", "enabled": True}
+        catalog, out = {"serviceObjects": [{"name": "ssh", "type": "tcp"}]}, io.StringIO()
+        with mock.patch.object(v24, "resolve_agent_pending_web_for_edit", return_value=None), \
+                mock.patch.object(mgmt, "fetch_server_catalog", return_value=catalog), \
+                mock.patch.object(mgmt, "pending_web_catalog_records", return_value=("e", [])), \
+                mock.patch.object(mgmt, "preview_web_name_on_server", return_value={}), \
+                mock.patch.object(mgmt, "pending_web_selector_review", return_value={}), \
+                mock.patch.object(v24, "change_pending_web_agent", return_value={}) as stored, \
+                mock.patch.object(drlink_v24_cli, "_connect_pending_web", side_effect=KeyboardInterrupt), \
+                redirect_stdout(out):
+            rc = wizard._reviewed_web_wizard(self.plane, LabelIO(["http", "Apply"]), "site", initial=initial)
+        stored.assert_called_once()
+        self.assertEqual(rc, 1)
+        self.assertIn("The change is stored", out.getvalue())
+        self.assertNotIn("No changes were applied", out.getvalue())
 
     def test_inline_object_that_stays_selected_is_still_created(self):
         rc, text = self._wizard("keep-inline", [

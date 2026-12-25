@@ -3132,6 +3132,55 @@ class AgentPushFalseHealthyTests(unittest.TestCase):
         final = self._server_status(name)
         self.assertEqual((final["status"], int(final["runtime_verified"] or 0)), ("HEALTHY", 1))
 
+    def test_explicit_synchronize_keeps_a_verified_service_next_to_one_that_claims_nothing(self):
+        # One disabled or one failing Remote Service took HEALTHY away from every other
+        # service at each explicit synchronize, although their proxies kept serving.
+        from unittest import mock
+
+        name = "sync-neighbour"
+        self._noop_sync_fixture(name)
+        env = {"FRP_DEPLOY_TEST_ROOT": self.agent_tmp, "DRLINK_SKIP_ACTIVATION": "1"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(v24, "_probe_tcp", return_value=True):
+            for other, service in (("sync-disabled", "http"), ("sync-failing", "https")):
+                v24.set_remote_service_agent(
+                    self.agent, other, destination="this-host", service=service,
+                    enabled=other == "sync-failing", oneshot=True, root=self.agent_tmp,
+                    server_reachable=True,
+                )
+        self.agent.conn.execute(
+            "UPDATE agent_remote_services SET status='HEALTHY', reason='', runtime_verified=1 "
+            "WHERE name=?", (name,))
+        self.agent.conn.execute(
+            "UPDATE agent_remote_services SET status='DEGRADED', reason='Target is not reachable.', "
+            "runtime_verified=0 WHERE name='sync-failing'")
+        self.agent.conn.commit()
+        self.assertEqual(self._agent_external_state("sync-disabled"), ("DISABLED", 0))
+
+        states = []
+        real_upsert = mgmt.upsert_remote_service_on_server
+        real_report = mgmt.report_remote_service_status_on_server
+
+        def upsert(**kwargs):
+            states.append(self._agent_external_state(name))
+            return real_upsert(**kwargs)
+
+        def report(*, root, services):
+            states.append(self._agent_external_state(name))
+            return real_report(root=root, services=services)
+
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            v24, "_probe_tcp", return_value=True
+        ), mock.patch.object(
+            mgmt, "upsert_remote_service_on_server", side_effect=upsert
+        ), mock.patch.object(
+            mgmt, "report_remote_service_status_on_server", side_effect=report
+        ):
+            v24.synchronize_agent_remote_services(self.agent, root=self.agent_tmp)
+
+        self.assertTrue(states, "synchronize never reported anything")
+        self.assertEqual(sorted(set(states)), [("HEALTHY", 1)])
+        self.assertEqual(self._agent_external_state(name), ("HEALTHY", 1))
+
     def test_explicit_synchronize_still_fails_closed_when_live_verification_is_lost(self):
         # Guard for the p52 fix: holding HEALTHY is only allowed while the LIVE proof
         # still holds. When the proxy is not live-verified, the Agent must still commit

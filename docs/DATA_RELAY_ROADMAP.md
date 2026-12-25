@@ -912,32 +912,25 @@ canonical CLI nouns
 
 Feature growth after that point should be additive.
 
-## Deferred privilege separation hardening
+## Privilege separation
 
-Current v2.4 correctness and qualification take precedence over dedicated service accounts; v2.3.1 was not manufactured. Decision:
+The programs that read what the network sends have their own accounts in v2.4.0:
 
-```text
-ROOT_PRIVILEGE_HARDENING=DEFERRED_WITH_REASON
-```
+- FRPS (`drlink-frps`), with only the capability to bind port 443;
+- the Access plugin (`drlink-access`) and the Internet gateways (`drlink-egress`);
+- the network part of the MCP server (`drlink-mcp-net`);
+- `drlink-relay`, `drlink-web-authority` and each `drlink-web-lane@ID`;
+- the frpc of the Agent (`drlink-frpc`) and the web client of the Agent (`drlink-web`).
 
-Reason:
-
-Narrowing systemd User=/CapabilityBoundingSet= for drlink-access,
-drlink-client (frpc), drlink-server (frps), and the allocator requires
-platform-specific installer compatibility validation (Amazon Linux 2 and
-older systemd). Shipping that during v2.4.0 qualification risks
-installer/runtime instability for the 1–50 client target without changing the
-product contract.
+Still root: the allocator (with a limited capability set), the web manager, the MCP control
+authority, the nginx master process, and the Agent workers that start commands as the approved
+accounts. [SECURITY.md](SECURITY.md#accounts-of-the-server-and-agent-services) lists every account
+with what it may read and write.
 
 The former dual-role file-ownership audit is out of current scope because
 supported installations use one role per host.
 
-Post-v2.4 follow-up:
-
-- dedicated drlink-access user with narrow write paths
-- unprivileged frpc account when supported targets allow
-- frps with CAP_NET_BIND_SERVICE only if privileged bind is required
-- allocator read-only config/PKI with narrow registry/enrollment write
+Possible follow-up: allocator with read-only configuration/PKI and narrow registry/enrollment write.
 
 ## Rust runtime qualification update (2026-11-27, exact artifact `7a4b886`)
 
@@ -995,6 +988,8 @@ mixed-load p95 ceiling (500 ms preferred / 550 ms max at that time; replaced by
 the owner on 2026-12-25, see [MCP_ACCEPTANCE.md](performance/MCP_ACCEPTANCE.md)), exclude any test, or
 authorize merge, deployment or release. The full audit is not complete; the
 UNVERIFIED list in the report remains open.
+The boxes below show the state on 2026-12-03 and are not updated here. An empty box does not say
+that the item is still open; check the current source and Issue #45.
 
 - [ ] **P0 — AI Access claim-time re-evaluation (IA-01/02/03).** A queued AI job
   must be re-authorized against current Rules, identity and path operand when it

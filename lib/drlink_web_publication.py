@@ -172,7 +172,10 @@ def finish_move(plane, client_id, name, *, verify=None) -> dict:
     # A release that the Agent refused, or that was cancelled, is asked for again.
     if record["state"] == "BOTH" or not _release_pending(plane, row):
         seen = (verify or drlink_web_check.verify)(plane, record["hostname"], since=record.get("since", 0))
-        if seen["state"] != drlink_web_check.VERIFIED:
+        if not drlink_web_check.current(seen):
+            if seen["state"] == drlink_web_check.VERIFIED:
+                seen = {**seen, "detail": "The last visit of an allowed visitor is too long ago to show that the service works now.",
+                        "advice": "Open https://%s once from an address that the policy allows" % record["hostname"]}
             raise ControlPlaneError("Port %s stays, because https://%s is not verified yet.\n%s%s\n\nNo changes were applied." % (
                 row["public_port"], record["hostname"], seen["detail"], "\n" + seen["advice"] if seen.get("advice") else ""))
 

@@ -60,9 +60,11 @@ try {
         $file=[IO.Path]::GetTempFileName()
         try {
             [IO.File]::WriteAllText($file,$csr)
-            $shown=(& openssl req -in $file -noout -verify -subject -pubkey 2>&1 | Out-String)
+            $shown=(& openssl req -in $file -noout -verify -subject 2>&1 | Out-String)
+            # Alone: PowerShell may put a line of the other stream into the middle of the key.
+            $key=(& openssl req -in $file -noout -pubkey 2>$null | Out-String)
             Assert-FrpTrue ($shown -match 'verify OK' -and $shown -match 'CN ?= ?drlink-agent') 'web connection CSR is self-consistent'
-            Assert-FrpTrue (($shown -replace '\s','').Contains(($webKey.PublicPem -replace '\s',''))) 'web connection CSR holds this key'
+            Assert-FrpTrue (($key -replace '\s','').Contains(($webKey.PublicPem -replace '\s',''))) 'web connection CSR holds this key'
         } finally { Remove-Item -LiteralPath $file -Force }
     }
     Assert-FrpEqual 'web.connection' (Get-FrpV24MgmtOperation -Method POST -Path '/v1/web-connection') 'web connection signed operation'

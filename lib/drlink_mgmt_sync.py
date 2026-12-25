@@ -3944,7 +3944,7 @@ DEFAULT_INSTALL_REPOSITORIES = {
                "security.debian.org:80", "security.debian.org:443"),
     "rocky": ("dl.rockylinux.org:80", "dl.rockylinux.org:443"),
     "almalinux": ("repo.almalinux.org:80", "repo.almalinux.org:443"),
-    "fedora": ("download.fedoraproject.org:80", "download.fedoraproject.org:443"),
+    "fedora": ("dl.fedoraproject.org:443", "download.fedoraproject.org:80", "download.fedoraproject.org:443"),
     "amzn": ("cdn.amazonlinux.com:80", "cdn.amazonlinux.com:443"),
     "rhel": ("cdn.redhat.com:443",),
 }

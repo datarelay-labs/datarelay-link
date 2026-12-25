@@ -120,6 +120,18 @@ class OtherHostBehindTheSameRouter(unittest.TestCase):
         self.assertIn("Use a Network Object", reason)
         self.assertEqual(self.target("198.51.100.8", "198.51.100.7"), ("198.51.100.8", None))
 
+    def test_the_address_in_use_is_named(self):
+        hosts = {"b": {"id": "b", "name": "HOST-B", "addresses": ["198.51.100.8"]},
+                 "a": {"id": "a", "name": "HOST-A", "addresses": ["198.51.100.7"]}}
+        with mock.patch.object(v24, "load_agent_identity", return_value={"machine_id": "a"}), \
+                mock.patch.object(v24, "_managed_host_client_id_from_name",
+                                  side_effect=lambda _db, name: {"HOST-B": "b", "HOST-A": "a"}.get(name)), \
+                mock.patch.object(v24, "_managed_host_inventory_by_client_id", side_effect=lambda _db, cid: hosts.get(cid)):
+            self.assertIn("go to 198.51.100.8, the address the Server sees Managed Host 'HOST-B' at",
+                          v24.managed_host_address_notice(None, "HOST-B", "/x"))
+            for other in ("HOST-A", "this-host", "lan-object", None):
+                self.assertEqual(v24.managed_host_address_notice(None, other, "/x"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -843,7 +843,10 @@ named in "Documented automation options" above exist.
 `--json` on a command that only reads prints one JSON object instead of text. It is
 available on every `show` command, `system version`, `system revisions`,
 `system certificate status` and `system certificate remote-service status`
-(`system diagnostics --json` keeps its own format). Windows Agents have no `--json`; the same
+(`system diagnostics --json` keeps its own format). The `test` commands refuse `--json`: they
+answer with text and an exit code only. For `test remote-access`, `test internet-access` and
+`test ai-access`, exit code 0 says that the policy was evaluated, also when the result is DENY;
+read the result from the text. Windows Agents have no `--json`; the same
 facts are on the Server (`show agents --json`, `show remote-services --json`). There, `--yes`
 answers `system apply configuration`, `system uninstall` and `unset remote-service`.
 

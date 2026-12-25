@@ -222,6 +222,17 @@ For manual enrollment, an Enrollment Code is also a one-time authorization for a
 
 Flow: Bootstrap via DRLink (customer proxy if selected) -> existing Installer checks OS prerequisites -> authenticated temporary install grant only if external dependencies are missing (Bootstrap/Enrollment before Python or Agent identity is required) -> existing apt/dnf/yum or native downloader uses scoped relay to existing Egress engine -> existing Server-local Agent/FRP artifacts -> enrollment -> save local Agent proxy -> start existing FRP -> close install grant. Native package manager resolves dependencies. No separate package catalog, mirror, cache, new proxy engine, or OS-wide settings. Customer only permits configured DRLink endpoints (Direct default management 6099/control 443; single-443 443); no new public port. Existing proxy and package settings outside installer processes remain unchanged. Reuse existing `show status`, `show managed-hosts`, `set remote-service` and `system update product`. `show proxy`, `set proxy` and `unset proxy` on the Agent change it later. If dependencies are already present, no installation grant is needed. A grant failure or missing qualified artifact stops installation with a clear error; no direct repository fallback, even on Internet-connected hosts. Use native package manager options scoped to the command, honor signature verification, prevent no_proxy and repository-specific settings from bypassing the relay; never rewrite global settings. macOS prerequisites must already be installed per supported platform policy.
 
+The Server decides from which package repositories an Agent Host may install. `install_repository_allowlist` in `/etc/drlink/config.json` holds one list of `host:port` for each operating system (`ubuntu`, `debian`, `rocky`, `almalinux`, `fedora`, `amzn`, `rhel`; at most eight entries each). Without this setting the Server allows the official repositories of these systems. To use a mirror of your own, name it for the system and restart the allocator (`sudo systemctl restart drlink-allocator`):
+
+```json
+"install_repository_allowlist": {
+  "rocky": ["mirror.example.com:443"],
+  "ubuntu": ["mirror.example.com:443", "security.ubuntu.com:80"]
+}
+```
+
+The setting replaces the whole list: a system that it does not name gets no packages through the Server. The package sources of the Agent Host itself must point to the same hosts. Country mirrors of Ubuntu (such as `kr.archive.ubuntu.com`) are not in the official list; add the one that your hosts use. Rocky Linux, AlmaLinux and Fedora normally pick a mirror from a public list, which no Server can allow in advance. For the installation itself DRLink reads these repositories from the origin of the distribution instead; the files in `/etc/yum.repos.d` stay as they are.
+
 ## 6. Agent verification
 
 After successful enrollment, on the Agent Host verify:

@@ -930,6 +930,7 @@ function Read-FrpPendingEnroll {
     $propNames = @($raw.PSObject.Properties.Name)
     $secret = $null
     if (($propNames -contains 'enroll_secret_dpapi') -and $raw.enroll_secret_dpapi) {
+        Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue | Out-Null
         $protected = [Convert]::FromBase64String([string]$raw.enroll_secret_dpapi)
         Assert-FrpLocalMachineDpapiAvailable
         $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect(

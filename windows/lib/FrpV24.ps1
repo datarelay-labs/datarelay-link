@@ -483,6 +483,38 @@ function Read-FrpRuntimeLines {
     } finally { $stream.Dispose() }
 }
 
+function Read-FrpV24SavedEvidence {
+    # What an earlier worker had read of the log of this very run. frpc deletes a log after some days, and
+    # with it the lines that say that the connection stands.
+    param([string]$Run)
+    try {
+        $saved = Read-FrpUtf8File -Path (Join-Path (Get-FrpStateDir) 'v24-runtime-evidence.json') | ConvertFrom-Json
+        if ([string]$saved.run -cne $Run) { return $null }
+        $ready = @{}
+        foreach ($name in @($saved.ready)) { if ($name) { $ready[[string]$name] = $true } }
+        return @{ Run = $Run; Head = [string]$saved.head; Position = [int64]$saved.position; Connected = [bool]$saved.connected
+                  Ready = $ready; Saved = $null; SavedAt = [DateTime]::MinValue }
+    } catch { return $null }
+}
+
+function Save-FrpV24Evidence {
+    # At once when something else than the position changed, otherwise every ten minutes.
+    param([hashtable]$Known)
+    $ready = @($Known.Ready.Keys | Sort-Object)
+    $what = '{0}|{1}|{2}|{3}' -f $Known.Run, $Known.Head, $Known.Connected, ($ready -join ',')
+    if ($what -ceq $Known.Saved -and ([DateTime]::UtcNow - $Known.SavedAt).TotalMinutes -lt 10) { return }
+    try {
+        $path = Join-Path (Get-FrpStateDir) 'v24-runtime-evidence.json'
+        $new = '{0}.{1}.tmp' -f $path, $PID
+        $record = [ordered]@{ run = $Known.Run; head = $Known.Head; position = $Known.Position; connected = $Known.Connected; ready = $ready }
+        [System.IO.File]::WriteAllText($new, ($record | ConvertTo-Json -Compress))
+        Restrict-FrpFileAcl -Path $new
+        Move-FrpFileIntoPlace -Source $new -Destination $path
+        $Known.Saved = $what
+        $Known.SavedAt = [DateTime]::UtcNow
+    } catch { }  # the log still says it, as long as it is there
+}
+
 function Get-FrpV24RuntimeEvidence {
     <#
     .SYNOPSIS
@@ -497,8 +529,10 @@ function Get-FrpV24RuntimeEvidence {
         if ((Get-FileHash -LiteralPath (Get-FrpTomlPath) -Algorithm SHA256).Hash -ne $boundary.config_sha256) { return $null }
         $run = '{0}|{1}|{2}|{3}' -f $boundary.pid, $boundary.process_ticks, $boundary.config_sha256, $boundary.log_offset
         $known = $script:FrpRuntimeEvidence
-        if ($null -eq $known -or $known.Run -cne $run) {
-            $known = @{ Run = $run; Head = [string]$boundary.log_head; Position = [int64]$boundary.log_offset; Connected = $false; Ready = @{} }
+        if ($null -eq $known -or $known.Run -cne $run) { $known = Read-FrpV24SavedEvidence -Run $run }
+        if ($null -eq $known) {
+            $known = @{ Run = $run; Head = [string]$boundary.log_head; Position = [int64]$boundary.log_offset; Connected = $false
+                        Ready = @{}; Saved = $null; SavedAt = [DateTime]::MinValue }
         }
         $current = Get-FrpLogPath
         $files = @(Get-ChildItem -LiteralPath (Split-Path -Parent $current) -File | Where-Object { $_.Name -like 'frpc.*log*' } |
@@ -524,6 +558,7 @@ function Get-FrpV24RuntimeEvidence {
             $known.Position = Read-FrpRuntimeLines -Path $files[$n].FullName -Position $known.Position -Use $use
         }
         $script:FrpRuntimeEvidence = $known
+        Save-FrpV24Evidence -Known $known
         return $known
     } catch { return $null }
 }

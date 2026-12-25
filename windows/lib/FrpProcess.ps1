@@ -504,8 +504,11 @@ function Get-FrpClientStatus {
         elseif ($noRelay) { 'Healthy' }
         elseif ($intent -eq 'active') { 'Critical' }
         else { 'Warning' }
-    $autostart = Test-FrpAutostartTaskExists
-    $lifecycle = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
+    # A registered task can be disabled, and the worker behind the lifecycle task can have ended.
+    $autostart = (Test-FrpAutostartTaskExists) -and (Get-FrpTaskState -TaskName (Get-FrpAutostartTaskName)) -ne 1
+    $lifecycleName = Get-FrpLifecycleTaskName
+    $lifecycleState = Get-FrpTaskState -TaskName $lifecycleName
+    $lifecycle = (Test-FrpAutostartTaskExists -TaskName $lifecycleName) -and $lifecycleState -ne 1
     return [pscustomobject]@{
         Running   = $running
         RuntimeIntent = $intent
@@ -516,6 +519,7 @@ function Get-FrpClientStatus {
         MachineId = $(if ($state) { $state.machine_id } else { $null })
         AutostartEnabled = $autostart
         LifecycleEnabled = $lifecycle
+        LifecycleStopped = ($lifecycle -and $lifecycleState -eq 3)
         Pid       = $pidVal
         Enrolled  = $enrolled
         StatePath = (Get-FrpStatePath)

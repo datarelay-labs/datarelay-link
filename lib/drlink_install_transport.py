@@ -20,6 +20,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -459,6 +460,58 @@ def process_environment(base=None):
     return env
 
 
+YUM_REPOSITORIES = "/etc/yum.repos.d"
+YUM_MORE_REPOSITORIES = ("/etc/yum/repos.d", "/etc/distro.repos.d", "/usr/share/dnf5/repos.d")
+# The list of mirrors that a distribution enables -> its own origin. The list names servers all over
+# the world, which no Server can allow in advance; the origin has the same packages, signed the same.
+OFFICIAL_ORIGINS = {
+    "mirrors.rockylinux.org": "dl.rockylinux.org",
+    "mirrors.almalinux.org": "repo.almalinux.org",
+    "mirrors.fedoraproject.org": "dl.fedoraproject.org",
+}
+
+
+def _with_official_origins(text):
+    """One .repo file; every section that uses an official list of mirrors reads the origin instead."""
+    sections = re.split(r"(?m)^(?=\s*\[)", text)
+    for index, section in enumerate(sections):
+        mirrors = re.search(r"(?mi)^[ \t]*(?:mirrorlist|metalink)[ \t]*=[ \t]*https?://([^/\s:]+)", section)
+        origin = OFFICIAL_ORIGINS.get(mirrors.group(1).lower()) if mirrors else None
+        # The distributions leave the address of the origin in the file, as a comment.
+        base = re.search(r"(?mi)^[ \t]*#[ \t]*baseurl[ \t]*=[ \t]*https?://([^/\s:]+)(/\S*)", section)
+        if (origin is None or base is None or base.group(1).lower() not in (origin, "download.example")
+                or re.search(r"(?mi)^[ \t]*baseurl[ \t]*=", section)):
+            continue
+        section = re.sub(r"(?mi)^(?=[ \t]*(?:mirrorlist|metalink)[ \t]*=)", "#", section)
+        sections[index] = section.rstrip("\n") + "\nbaseurl=https://%s%s\n\n" % (origin, base.group(2))
+    return "".join(sections)
+
+
+def official_repositories(directory, source=None):
+    """Fill ``directory`` with the repositories for one run; the setting that uses it, or [].
+
+    The files of the host stay as they are. A host whose own files name no official list of mirrors
+    (its own mirror, a satellite, a subscription) is not changed at all.
+    """
+    changed = False
+    source = YUM_REPOSITORIES if source is None else source
+    try:
+        names = sorted(name for name in os.listdir(source) if name.endswith(".repo"))
+        for name in names:
+            with open(os.path.join(source, name), "r", encoding="utf-8") as stream:
+                text = stream.read()
+            new = _with_official_origins(text)
+            changed = changed or new != text
+            with open(os.path.join(directory, name), "w", encoding="utf-8") as stream:
+                stream.write(new)
+    except (OSError, UnicodeError) as exc:
+        _LOG.warning("the package repositories of this host are used as they are (%s)", type(exc).__name__)
+        return []
+    if not changed:
+        return []
+    return ["--setopt=reposdir=" + ",".join([directory] + [p for p in YUM_MORE_REPOSITORIES if os.path.isdir(p)])]
+
+
 def scoped_command(command, endpoint):
     """Force supported package managers to use this process's loopback relay."""
     args = list(command)
@@ -511,7 +564,11 @@ def main(argv=None):
     env.update({"http_proxy": endpoint, "https_proxy": endpoint,
                 "HTTP_PROXY": endpoint, "HTTPS_PROXY": endpoint})
     try:
-        return subprocess.call(scoped_command(command, endpoint), env=env)
+        scoped = scoped_command(command, endpoint)
+        with tempfile.TemporaryDirectory(prefix="drlink-repositories-") as directory:
+            if os.path.basename(scoped[0]).lower() in ("dnf", "yum"):
+                scoped[1:1] = official_repositories(directory)
+            return subprocess.call(scoped, env=env)
     finally:
         server.shutdown()
         server.server_close()

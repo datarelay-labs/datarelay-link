@@ -580,35 +580,6 @@ def _agent_runtime_level(plane):
     return level
 
 
-SERVER_ONLY = frozenset(
-    {
-        "network-object",
-        "network-objects",
-        "network-group",
-        "network-groups",
-        "service-object",
-        "service-objects",
-        "service-group",
-        "service-groups",
-        "permission-object",
-        "permission-objects",
-        "permission-group",
-        "permission-groups",
-        "remote-access",
-        "internet-access",
-        "ai-access",
-        "ai-access-log",
-        "ai-identity",
-        "ai-identities",
-        "managed-host",
-        "managed-hosts",
-        "enrollment",
-        "enrollments",
-    }
-)
-
-AGENT_ONLY_MUTATE = frozenset({"remote-service", "remote-services"})
-
 OBSOLETE = {
     "object": "Use network-object / service-object instead.",
     "objects": "Use show network-objects / show service-objects instead.",
@@ -2173,7 +2144,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         )
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
-        sys.stdout.write("AI Access Rule set: %s\n" % name)
+        sys.stdout.write("AI Access Rule set: %s\n" % name + v24.ai_rule_macos_link_note(plane, name))
         return 0
     if res == "mcp-server":
         _require_server(plane, "MCP Server Settings")
@@ -2232,6 +2203,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             plane, name, destination=kv.get("destination"), service=kv.get("service"))
         if notice and not _confirmed(notice + "\nChange it? [y/N]:"):
             return 1
+        address = v24.managed_host_address_notice(plane, kv.get("destination"))
+        if address:
+            sys.stdout.write(address + "\n")
         _agent_operation_progress("Updating Remote Service; checking Server connectivity and local runtime...")
         with _agent_operation_wait_progress("Updating Remote Service"):
             reachable = v24.detect_server_reachable(plane, plane.root)
@@ -2526,6 +2500,7 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "remote",
                 evaluation,
                 {"source": kv["source"], "destination": kv["destination"], "service": kv["service"]},
+                v24.tested_remote_service(plane, kv["destination"], kv["service"]),
             )
         )
         return 0
@@ -2585,7 +2560,7 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         native = kv["destination"] == v24.SERVER_SELF_TARGET
         if native:
             rendered = rendered.replace("Readiness   :", "Policy readiness:").replace("Effective Result:", "Policy Result:")
-        sys.stdout.write(rendered)
+        sys.stdout.write(rendered + v24.macos_link_note(plane, kv["destination"], [kv.get("path") or ""]))
         if native:
             sys.stdout.write("Configured execution grants (policy + local account + path):\n")
             for grant in plane.native_mcp_grant_test(kv["source"],kv["permission"],kv.get("path")):

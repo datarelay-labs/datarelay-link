@@ -85,6 +85,17 @@ function Read-FrpUtf8File {
     return [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath, (New-Object Text.UTF8Encoding($false)))
 }
 
+function Set-FrpStandardInputUtf8 {
+    <#
+    .SYNOPSIS
+      Reads a piped ConfigurationBundle as UTF-8; [Console]::In would use the code page of the
+      system. Not inside a piped interactive session: its reader already holds the next lines.
+    #>
+    if (-not [Console]::IsInputRedirected -or $global:FrpStandardInputInUse) { return }
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    [Console]::SetIn((New-Object IO.StreamReader([Console]::OpenStandardInput(), $utf8)))
+}
+
 function Move-FrpFileIntoPlace {
     <#
     .SYNOPSIS

@@ -462,6 +462,15 @@ class FromOutside(unittest.TestCase):
             with mock.patch.object(check, "VISITOR_SECONDS", 200):
                 self.assertEqual(self.run_check(Zone(wildcard=[HERE]), denied, root=root)[0]["state"], check.NOT_ALLOWED,
                                  "a visit of long ago says nothing about now")
+            result = self.run_check(Zone(wildcard=[HERE]), denied, root=root)[0]
+            self.assertTrue(check.current(result))
+            self.assertFalse(check.current(result, now=now + check.STALE), "too old to give up what works today")
+            self.assertNotIn("verified from", check.describe(result))
+            # The tunnel did not answer the next visitor: the earlier visit counts no longer.
+            log.write_text(log.read_text() + json.dumps({
+                "timestamp": now - 50, "hostname": self.ENTRY["hostname"], "decision": "DENY",
+                "reason": "SERVICE_UNAVAILABLE"}) + "\n")
+            self.assertEqual(self.run_check(Zone(wildcard=[HERE]), denied, root=root)[0]["state"], check.NOT_ALLOWED)
 
     def test_the_relay_and_the_service_are_told_apart(self):
         def answer(raw):

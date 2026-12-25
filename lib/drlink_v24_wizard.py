@@ -533,13 +533,16 @@ def _new_name_validator(taken: set[str], label: str):
     return validate
 
 
-def _same_network_object(plane: ControlPlane, typ: str, value: str) -> Optional[str]:
+def _same_network_object(plane: ControlPlane, session: WizardSession, typ: str, value: str) -> Optional[str]:
     def plain(text):
         text = str(text).strip()
         if typ == "fqdn":
             return text.rstrip(".").casefold()
         return ipaddress.ip_address(text) if typ == "ip" else ipaddress.ip_network(text, strict=False)
 
+    for draft in session.inline:
+        if draft.kind == "network-object" and draft.fields["type"] == typ and plain(draft.fields["value"]) == plain(value):
+            return draft.name
     for row in v24.list_network_objects(plane):
         stored = plane.get_object(row["name"])
         if stored is None or v24.display_network_type(stored["type"]) != typ:
@@ -562,7 +565,7 @@ def _inline_network_object(io: WizardIO, session: WizardSession, plane=None) -> 
         "Value",
         validate=lambda v: _validate_network_value(typ, v) or (None if v else "Value is required."),
     )
-    same = _same_network_object(plane, typ, value) if plane is not None else None
+    same = _same_network_object(plane, session, typ, value) if plane is not None else None
     if same and _ask_yes_no(io, "%s already has this value. Use it instead of a second object?" % same, default=True):
         return same
     session.inline.append(DraftObject("network-object", name, {"type": typ, "value": value}))
@@ -665,12 +668,15 @@ def _inline_service_object(
             else "Enter a port between 1 and 65535."
         ),
     )
-    same = plane.conn.execute("SELECT name FROM service_objects WHERE type = ? AND port = ? ORDER BY name",
-                              (typ, int(port_s))).fetchone() if plane is not None else None
+    fields = {"type": typ, "port": int(port_s)}
+    same = next(({"name": d.name} for d in session.inline if d.kind == "service-object" and d.fields == fields), None)
+    if same is None and plane is not None:
+        same = plane.conn.execute("SELECT name FROM service_objects WHERE type = ? AND port = ? ORDER BY name",
+                                  (typ, int(port_s))).fetchone()
     if same and _ask_yes_no(io, "%s is already %s port %s. Use it instead of a second object?" % (
             same["name"], typ, port_s), default=True):
         return same["name"]
-    session.inline.append(DraftObject("service-object", name, {"type": typ, "port": int(port_s)}))
+    session.inline.append(DraftObject("service-object", name, fields))
     _emit(io, "Draft Service Object '%s' created (not applied yet)." % name)
     return name
 
@@ -1732,6 +1738,7 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                 "Permission  : %s" % permission,
                 "Capabilities: %s" % ", ".join(sorted(capabilities)),
                 "Paths       : %s" % (", ".join(paths) if paths else "-"),
+                *v24.macos_link_note(plane, destination, paths).splitlines(),
                 "Enabled     : %s" % ("YES" if enabled else "NO"),
                 "Async Job cap: %s" % ("%s seconds" % job_timeout_seconds if job_timeout_seconds is not None else "inherit global cap"),
             ]
@@ -2388,12 +2395,14 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
         selector = mgmt.pending_web_selector_review(catalog,values["destination"],values["service"])
         if managed:
             result = v24.change_pending_web_managed(plane,client["id"],name,fields,reviewed=reviewed,selector_review=selector)
-            _sync_web(plane)
         else:
             result = v24.change_pending_web_agent(plane,name,fields,reviewed=reviewed,selector_review=selector)
-            _connect_pending_web(plane,result)
-        _print_pending_web(result,observed={} if managed else _agent_web_running(plane),
-                           **({"edit":"set managed-host %s remote-service" % client["id"]} if managed else {}))
+        try:
+            _sync_web(plane) if managed else _connect_pending_web(plane,result)
+            _print_pending_web(result,observed={} if managed else _agent_web_running(plane),
+                               **({"edit":"set managed-host %s remote-service" % client["id"]} if managed else {}))
+        except KeyboardInterrupt:
+            return _stopped(plane,plane.current_revision(),stored=True)
         return 0
 
 
@@ -2537,6 +2546,8 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                     "Publication : Port",
                     hostname_review,
                     "Enabled     : %s" % ("YES" if enabled else "NO"),
+                    *filter(None, (v24.managed_host_address_notice(plane, dest),)),
+                    *(v24.remote_service_retarget_notice(plane, name, destination=dest, service=service) or "").splitlines(),
                 ],
                 offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=True) in ("tcp","http","https"),
                 draft=shown,
@@ -2703,13 +2714,13 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
             sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n" % result["id"])
             return 0
     except (WizardCancelled, KeyboardInterrupt, EOFError):
-        return _stopped(plane, revision, queued=plane.conn.execute(
+        return _stopped(plane, revision, stored=plane.conn.execute(
             "SELECT COUNT(*) FROM managed_remote_service_requests").fetchone()[0] != requests)
 
 
-def _stopped(plane: ControlPlane, revision: int, *, queued: bool = False) -> int:
+def _stopped(plane: ControlPlane, revision: int, *, stored: bool = False) -> int:
     """Ctrl-C can come after the change was stored, while its effect is being checked."""
-    if plane.current_revision() == revision and not queued:
+    if plane.current_revision() == revision and not stored:
         sys.stdout.write(_cancel_message())
         return 0
     sys.stdout.write("Interrupted. The change is stored; whether it is in effect was not checked.\n"

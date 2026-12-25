@@ -388,7 +388,9 @@ Reason: Client removed
 
 A server-observed source address can be a NAT/public address and is not sufficient to determine internal Network membership.
 
-The DRLink Agent therefore reports an inventory of local addresses through enrollment, heartbeat, or management synchronization.
+The design is therefore that the DRLink Agent reports an inventory of its local addresses through enrollment, heartbeat, or management synchronization.
+
+**Not implemented:** no Agent sends its local addresses today. The Server stores only the source address that it observed for the Agent, so for an Agent behind NAT the address is the NAT address, and Network membership is decided with that address.
 
 Conceptual table:
 

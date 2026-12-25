@@ -42,6 +42,19 @@ try {
         if (-not $cached) { $script:FrpRuntimeEvidence = $null }
         Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'a rotated log leaves the connection verified'
     }
+    # A worker that starts days later finds only the newest file: frpc has deleted the others.
+    Get-ChildItem -LiteralPath (Split-Path -Parent $log) -File | Where-Object { $_.Name -like 'frpc.*log*' -and $_.FullName -ne $log } | Remove-Item -Force
+    $script:FrpRuntimeEvidence = $null
+    Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'the connection stays known after the log that reported it is gone'
+    $script:FrpRuntimeEvidence = $null
+    $script:ProcessTicks++
+    Assert-FrpTrue ($null -eq (Get-FrpV24RuntimeEvidence)) 'the saved place belongs to one frpc process only'
+    $script:ProcessTicks--
+    $savedPlace = Join-Path (Get-FrpStateDir) 'v24-runtime-evidence.json'
+    $savedText = [System.IO.File]::ReadAllText($savedPlace)
+    [System.IO.File]::WriteAllText($savedPlace, '{')
+    Assert-FrpTrue ($null -eq (Get-FrpV24RuntimeEvidence)) 'a damaged saved place says nothing'
+    [System.IO.File]::WriteAllText($savedPlace, $savedText)
     [System.IO.File]::AppendAllText($log, (('x' * 99) + "`n") * 100000)
     Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'the length of the log does not matter'
     Add-Content -LiteralPath $log -Value '[other-agent-ssh] start proxy error: port already used'

@@ -196,4 +196,12 @@ The owner-run authentication of the three clients is not performed by this tool.
 | job_start | Existing endpoint/command/execution_timeout, optional run_as and cwd; identity frozen at admission. |
 | job_poll / job_input / job_stop and server aliases | Original job identity and existing bounded cursor/input/stop fields, no run_as or cwd override. |
 
+What the current source does on a Managed Host differs from the table:
+
+- `get_host` returns no account names. An AI cannot look up there which accounts it may use.
+- `job_start` takes only `endpoint`, `command` and `execution_timeout`. It refuses `run_as` and `cwd`; the job runs as the default account of the Rule.
+- `exec`, the file tools and `list_processes` pass `run_as` on to a Managed Host with approved accounts, but their tool descriptions still say that `run_as` works for `server:self` only.
+
+So an additional account in a Rule for a Managed Host has an effect only when the AI is told the account name.
+
 Preserve existing public names, compatibility and actual metadata annotations; deny unknown or forged internal fields. A global tool schema must not imply every target supports the operation: discovery and execution readiness must distinguish qualified from incompatible targets. Keep actual current-version signature examples until the implemented schema is verified.

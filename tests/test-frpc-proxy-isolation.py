@@ -167,6 +167,20 @@ class Isolation(unittest.TestCase):
         self.s._next_status=0;self.s._tick()
         self.assertEqual(json.loads((self.s.directory/'status.json').read_text())['children']['a']['pid'],child.pid)
 
+    def test_installed_agent_renews_its_status_in_memory_and_not_on_the_disk(self):
+        import drlink_frpc_supervisor as module
+        run=self.root/'run'
+        old=self.root/'runtime-proxies';old.mkdir(mode=0o700);(old/'status.json').write_text('{}')
+        with patch.object(module,'CHILD_DIRECTORY',run),patch.object(module,'INSTALLED_CONFIG',self.config):
+            s=Supervisor(self.config,old,str(self.binary));self.addCleanup(s.close)
+            self.assertFalse((old/'status.json').exists())
+            self.config.write_text(HEADER+proxy('a',6000));s.reconcile()
+            c=s.children['a'];c.connected=c.ready=True
+            with patch.dict(os.environ,{'INVOCATION_ID':'a'*32}):s._publish()
+            self.assertFalse((old/'status.json').exists())
+            self.assertEqual((run/'status').stat().st_mode&0o777,0o700)
+            self.assertIsNotNone(live_status(self.config,'a'*32))
+
     def test_dead_child_restarts_only_after_backoff(self):
         self.apply(HEADER+proxy('a',6000)+proxy('b',6001))
         a=self.s.children['a'].process.pid

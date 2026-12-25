@@ -313,9 +313,11 @@ exact source HEAD
 immutable source ref/tag
 upstream FRP version
 features.mcp_included
-artifact names/sizes/SHA256
+name, path and SHA256 of each generated file in dist/
 qualification evidence for stable
 ```
+
+The manifest does not record file sizes; `size` is optional in the schema. `SHA256SUMS` lists the digest of every release file, those in `dist/` included.
 
 For every v2.4.0 candidate whose bytes contain MCP Bridge/AI Access:
 

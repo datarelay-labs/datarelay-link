@@ -16,5 +16,6 @@ Assert-FrpTrue ($block -match 'Test-FrpAutostartHealthy') 'resume checks autosta
 Assert-FrpTrue ($repair -match '^function Repair-FrpLifecycleTask \{(?s).*?if \(-not \(Test-FrpLifecycleTaskHealthy\)\) \{ Install-FrpLifecycleTask') 'resume checks lifecycle task health before registering'
 Assert-FrpTrue ($block -match 'if \(-not \$autoHealthy\)\s*\{\s*Install-FrpAutostartTask') 'autostart task re-registered only when not healthy'
 Assert-FrpTrue ($block -match '(?m)^\s*Repair-FrpLifecycleTask\s*$' -and $block -notmatch 'Install-FrpLifecycleTask') 'lifecycle task re-registered only when not healthy'
+Assert-FrpTrue ($block -match '(?s)if \(\$st\.Running -and \$autoOn -and \$lifecycleOn\) \{.*?if \(-not \$autoHealthy\) \{ Install-FrpAutostartTask.*?already active') 'an active Agent repairs its boot task too'
 Assert-FrpTrue ($block -notmatch '(?m)^\s*Install-Frp(Autostart|Lifecycle)Task \| Out-Null\s*$') 'no unconditional task registration in resume'
 Write-Host 'PASS test-resume-healthy-tasks'

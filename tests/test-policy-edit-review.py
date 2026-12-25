@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Edits of rules and shared objects show what they open, fit the rules that use them and keep a concurrent change."""
+import io
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -11,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_v24 as v24  # noqa: E402
+import drlink_v24_cli as cli  # noqa: E402
 from drlink_control_plane import ConcurrencyError, ConfirmationRequired, ControlPlane, ControlPlaneError  # noqa: E402
 
 
@@ -153,6 +156,20 @@ class AiEdits(Base):
         self.assertEqual(sorted(v24._path_scopes_for_rules(self.plane, rows)), ["/srv/App/**", "/srv/app/**"])
         impact = v24.ai_access_rule_update_security_impact(self.plane, "read", paths=["/SRV/App/**", "/srv/app/**"])
         self.assertIsNotNone(impact)
+
+    def test_a_linked_folder_of_a_macos_host_names_the_real_path(self):
+        for client, host, platform in (("a" * 32, "mac", "macos"), ("b" * 32, "box", "linux")):
+            self.plane.upsert_client(client, label=host, hostname=host)
+            self.plane.record_agent_platform(client, platform)
+            self.allow("on-" + host, permission="files", destination=host, paths=["/etc/**", "/srv/**"])
+        note = v24.ai_rule_macos_link_note(self.plane, "on-mac")
+        self.assertIn("use /private/etc/**.", note)
+        self.assertEqual(v24.ai_rule_macos_link_note(self.plane, "on-box"), "")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.handle_test(self.plane, ["ai-access", "source", "bot", "destination", "mac", "permission", "file-read",
+                                         "path", "/etc/hosts"])
+        self.assertIn("use /private/etc/hosts.", out.getvalue())
 
     def test_an_object_is_allowed_with_all_its_permissions(self):
         self.allow("look")

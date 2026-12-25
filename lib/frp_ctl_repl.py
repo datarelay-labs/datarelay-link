@@ -71,6 +71,7 @@ class LineEditor:
         self.service_profiles = payload.get("service_profiles") or []
         self.inventory = payload.get("inventory") or {}
         self._matches = []
+        self._listed = []
         self._last_display_key = None
         # libedit (macOS) has no usable display-matches hook, so the completer prints the
         # candidate help itself.  FRP_CTL_COMPLETION_LISTING=direct forces this on GNU Readline
@@ -87,21 +88,40 @@ class LineEditor:
             "service_profiles": self.service_profiles,
         }
 
-    def _typed(self, candidate, text):
-        """A name with a space needs quotes, unless the operator began with one."""
-        quoted = self.grammar.quote_token(candidate)
-        line = readline.get_line_buffer() if readline else ""
-        before = line[:len(line) - len(text or "")] if text else line
-        if quoted != candidate and before.endswith('"'):
-            return candidate + '" '
-        return quoted + " "
+    @staticmethod
+    def _open_quote(line):
+        """Where the quote begins that the line has not closed yet, or -1."""
+        start = -1
+        escaped = False
+        for index, char in enumerate(line):
+            if escaped:
+                escaped = False
+            elif char == "\\" and start >= 0:
+                escaped = True
+            elif char == '"':
+                start = -1 if start >= 0 else index
+        return start
+
+    def _typed(self, candidate, line, text, quote, *, whole=True):
+        """What replaces ``text``, the part of ``line`` after its last space.
+
+        A name with a space needs quotes. Readline knows only the word after the space,
+        so of a quoted name it gets what follows the words that are there already.
+        """
+        if quote < 0:
+            quoted = self.grammar.quote_token(candidate)
+            return quoted + " " if whole else candidate if quoted == candidate else quoted[:-1]
+        begun = len(line) - len(text or "") - quote - 1
+        end = '" ' if whole else ""
+        return candidate[begun:] + end if begun >= 0 else '"' + candidate + end
 
     def completer(self, text, state):
         if state == 0:
             line = readline.get_line_buffer() if readline else (text or "")
-            trailing = bool(line) and line[-1:] in " \t"
+            quote = self._open_quote(line)
+            trailing = bool(line) and line[-1:] in " \t" and quote < 0
             cands = self.grammar.completion_candidates(
-                line,
+                line + '"' if quote >= 0 else line,
                 self.role,
                 self.names,
                 self.services,
@@ -132,19 +152,21 @@ class LineEditor:
                         sys.stdout.write("\n%s\n\n%s%s" % (body, self.prompt, line))
                         sys.stdout.flush()
             elif len(cands) == 1:
-                self._matches = [self._typed(cands[0], text)]
+                self._matches = [self._typed(cands[0], line, text, quote)]
                 self._last_display_key = None
             else:
                 shared = cands[0]
                 for item in cands[1:]:
                     while shared and not item.startswith(shared):
                         shared = shared[:-1]
-                prefix = text or ""
+                prefix = (text or "") if quote < 0 else line[quote + 1:]
                 if shared and shared != prefix and len(shared) > len(prefix):
-                    self._matches = [shared]
+                    self._matches = [self._typed(shared, line, text, quote, whole=False)]
                     self._last_display_key = None
                 else:
-                    self._matches = list(cands)
+                    self._listed = list(cands)
+                    self._matches = list(cands) if quote < 0 else [
+                        self._typed(item, line, text, quote, whole=False) for item in cands]
                     if self._direct_listing:
                         self._print_candidates_directly(line, cands)
                         self._matches = []
@@ -189,7 +211,7 @@ class LineEditor:
         if readline is None:
             return
         cleaned = []
-        for item in matches or []:
+        for item in (self._listed if len(self._listed) == len(matches or []) else matches) or []:
             text = str(item).rstrip()
             if text:
                 cleaned.append(text)

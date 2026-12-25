@@ -107,6 +107,14 @@ Then inspect the owning Remote Service.
 
 An ALLOW result does not prove destination reachability or runtime health.
 
+To see why a real connection was blocked, read the connection log on the Server as root. No `show` command prints it:
+
+```text
+/var/log/drlink/access/connections.jsonl
+```
+
+Each line is one JSON object. `count`, where present, says how many equal connections the line stands for. The useful fields are `timestamp`, `source_ip`, `client_label`, `service_id`, `public_port`, `decision` (`ALLOW` or `DENY`), `reason`, `rule` (the matching rule, if any) and `policy_generation`. The file is rotated at 5 MB to `connections.jsonl.1` to `.5`; rotated files older than 7 days are deleted. `access_conn_log_file` in `/etc/drlink/config.json` holds the path.
+
 ## 6. Internet Access failure
 
 Use:

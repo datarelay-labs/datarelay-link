@@ -1055,10 +1055,17 @@ function New-FrpZeroTouchEnrollment {
         [string]$MachineId, [string]$Hostname, [string]$ServicesJson
     )
     if ($BootstrapLocator) {
+        $publicPem = $null
         if (Test-Path -LiteralPath (Get-FrpIdentityKeyPath)) {
-            $privatePem = Read-FrpIdentityKey
-            $publicPem = Get-FrpPublicKeyPem -PrivatePem $privatePem
-        } else {
+            try {
+                $privatePem = Read-FrpIdentityKey
+                $publicPem = Get-FrpPublicKeyPem -PrivatePem $privatePem
+            } catch {
+                Write-Host 'The management identity of an unfinished setup cannot be read; creating a new one.'
+                $publicPem = $null
+            }
+        }
+        if (-not $publicPem) {
             $id = New-FrpEcdsaIdentity
             $privatePem = $id.PrivatePem
             $publicPem = $id.PublicPem
@@ -1097,6 +1104,17 @@ function New-FrpZeroTouchEnrollment {
         EnrollmentSecret = $redeem.EnrollmentSecret
         OperationId      = [guid]::NewGuid().ToString('N').ToLowerInvariant()
     }
+}
+
+function Test-FrpPendingEnrollUsable {
+    <# The unfinished setup still has its secret and the management identity that belongs to it. #>
+    try {
+        $pending = Read-FrpPendingEnroll
+        if (-not $pending -or [string]::IsNullOrWhiteSpace($pending.EnrollmentId) -or
+            [string]::IsNullOrWhiteSpace($pending.EnrollmentSecret)) { return $false }
+        if (-not (Test-Path -LiteralPath (Get-FrpIdentityPubPath))) { return $false }
+        return (-not [string]::IsNullOrWhiteSpace((Get-FrpPublicKeyPem -PrivatePem (Read-FrpIdentityKey))))
+    } catch { return $false }
 }
 
 function Test-FrpPendingEnrollIsForAnotherServer {
@@ -1190,13 +1208,16 @@ function Invoke-FrpZeroTouch {
         $pending = $null
         $newCommand = -not ([string]::IsNullOrWhiteSpace($BootstrapTicket) -and [string]::IsNullOrWhiteSpace($BootstrapLocator))
         if (Test-FrpPendingEnrollMatches -MachineId $machineId) {
-            $pending = Read-FrpPendingEnroll
-            if ($newCommand -and (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl $pending.AllocatorUrl -AllocatorUrl $AllocatorUrl -CaSha256 $CaSha256)) {
+            $pendingUrl = [string](Get-FrpPendingEnrollRaw).allocator_url
+            if ($newCommand -and (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl $pendingUrl -AllocatorUrl $AllocatorUrl -CaSha256 $CaSha256)) {
                 Write-Host 'An unfinished setup belongs to another DRLink Server; this command starts over.'
                 # Its certificate is public and comes again with that Server's own command.
                 Remove-Item -LiteralPath (Get-FrpAllocatorCaPath) -Force -ErrorAction SilentlyContinue
-                $pending = $null
+            } elseif ($newCommand -and -not (Test-FrpPendingEnrollUsable)) {
+                # Its record stays until the new one replaces it.
+                Write-Host 'An unfinished setup on this PC is damaged; this command starts over.'
             } else {
+                $pending = Read-FrpPendingEnroll
                 $resumePending = $true
                 if (-not $AllocatorUrl) { $AllocatorUrl = $pending.AllocatorUrl }
             }

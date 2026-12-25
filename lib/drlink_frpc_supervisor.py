@@ -69,6 +69,13 @@ def private_write(path, text):
 
 ACCOUNT='drlink-frpc'
 CHILD_DIRECTORY=Path('/run/drlink-frpc')
+INSTALLED_CONFIG=Path('/etc/frp/frpc.toml')
+
+
+def status_file(config, directory=None):
+    """Renewed every second, so an installed Agent keeps it in memory and not on its disk."""
+    if Path(config)==INSTALLED_CONFIG:return CHILD_DIRECTORY/'status/status.json'
+    return Path(directory or Path(config).parent/'runtime-proxies')/'status.json'
 
 
 def account():
@@ -203,6 +210,11 @@ class Supervisor:
         if self.directory.is_symlink() or self.directory.stat().st_uid!=os.geteuid():
             raise ValueError('unsafe runtime directory')
         os.chmod(self.directory,0o700)
+        self.status=status_file(self.config,self.directory)
+        if self.status.parent!=self.directory:
+            self.status.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            os.chmod(self.status.parent,0o700)
+            (self.directory/'status.json').unlink(missing_ok=True)  # of an earlier version
         self.children={};self.config_hash='';self.selector=selectors.DefaultSelector();self.retry_after={}
         self._watch = ConfigWatch(self.config)
         if self._watch.fd is not None:
@@ -267,10 +279,10 @@ class Supervisor:
         now = time.monotonic()
         if (state != self._last_status and not self._status_problem) or now >= self._next_status:
             self._next_status = now + self.HEARTBEAT
-            path = self.directory/'status.json'
+            path = self.status
             try:
                 if state == self._last_status and not self._status_problem and path.exists():
-                    os.utime(path)  # still the same: only its age changes, and that needs no write to the disk
+                    os.utime(path)  # still the same: only its age changes
                 else:
                     private_write(path,json.dumps(snap))
             except OSError as exc:
@@ -361,12 +373,12 @@ class Supervisor:
                 else:announced=''
                 self._wait()
         finally:
-            self.close();(self.directory/'status.json').unlink(missing_ok=True)
+            self.close();self.status.unlink(missing_ok=True)
 
 
 def live_status(config, invocation):
     """Root-owned fresh exact-config/parent/child generation proof, fail closed."""
-    config=Path(config);path=config.parent/'runtime-proxies/status.json'
+    config=Path(config);path=status_file(config)
     try:
         for p in (path,path.parent):
             st=p.lstat()
@@ -387,7 +399,7 @@ def live_status(config, invocation):
 
 if __name__=='__main__':
     os.umask(0o077)
-    config=Path('/etc/frp/frpc.toml')
+    config=INSTALLED_CONFIG
     # Preserve explicitly provisioned legacy authenticated Admin API settings.
     if re.search(r'^\s*webServer\.',config.read_text(),re.M):
         os.execv('/usr/local/bin/frpc',['frpc','-c',str(config)])

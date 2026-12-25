@@ -281,6 +281,61 @@ try {
     Write-FrpTestPass 'STALE_PENDING_GIVES_WAY_TO_A_NEW_COMMAND'
 
     # -----------------------------------------------------------------------
+    # 3c. A damaged unfinished setup gives way to a new command too. Without one
+    #     the error remains, and nothing is replaced.
+    # -----------------------------------------------------------------------
+    foreach ($case in @('secret', 'public-key', 'private-key')) {
+        New-FrpScenarioRoot | Out-Null
+        $caSha = Install-FrpTestPinnedCa
+        $script:RedeemCalls = 0
+        $script:EnrollCalls = 0
+        $script:EnrollShouldFail = $true
+        try {
+            Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha `
+                -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload | Out-Null
+        } catch { }
+        $script:EnrollShouldFail = $false
+        Assert-FrpTrue (Test-FrpPendingEnrollUsable) "$case starts from a usable setup"
+        if ($case -eq 'secret') {
+            $record = Get-FrpPendingEnrollRaw
+            foreach ($name in @('enroll_secret', 'enroll_secret_dpapi')) {
+                if (@($record.PSObject.Properties.Name) -contains $name) { $record.$name = '' }
+            }
+            [System.IO.File]::WriteAllText((Get-FrpPendingEnrollPath), ($record | ConvertTo-Json -Depth 10))
+        } elseif ($case -eq 'public-key') {
+            Remove-Item -LiteralPath (Get-FrpIdentityPubPath) -Force
+        } else {
+            [System.IO.File]::WriteAllText((Get-FrpIdentityKeyPath), 'damaged')
+        }
+        Assert-FrpTrue (-not (Test-FrpPendingEnrollUsable)) "$case is damaged"
+        if ($case -ne 'private-key') {
+            $failed = $false
+            try { Invoke-FrpZeroTouch -SkipStart -SkipDownload | Out-Null } catch { $failed = $true }
+            Assert-FrpTrue $failed "$case without a new command is reported"
+        }
+        $rc = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha `
+            -BootstrapTicket 'bt1.cafecafe.cafecafe' -SkipStart -SkipDownload
+        Assert-FrpEqual 0 $rc "$case gives way to the new command"
+        Assert-FrpEqual 2 $script:RedeemCalls "$case uses the new command"
+        Assert-FrpTrue (Test-FrpIsEnrolled) "$case ends enrolled"
+        Assert-FrpTrue (-not (Test-FrpPendingEnrollExists)) "$case leaves no unfinished setup"
+    }
+
+    # The short command reads the key itself; a damaged one is replaced.
+    New-FrpScenarioRoot | Out-Null
+    Save-FrpIdentityKey -PrivatePem 'damaged' | Out-Null
+    $script:RegisteredPrivatePem = $null
+    function Invoke-FrpEntryRegistration {
+        param($AllocatorUrl, $Locator, $MachineId, $Hostname, $PrivatePem, $PublicPem)
+        $script:RegisteredPrivatePem = $PrivatePem
+        return @{ Services = @(); EnrollmentId = 'id'; EnrollmentSecret = 'secret' }
+    }
+    $new = New-FrpZeroTouchEnrollment -AllocatorUrl 'https://example.test/enroll' -BootstrapLocator 'locator' -MachineId 'm' -Hostname 'h'
+    Assert-FrpEqual $script:RegisteredPrivatePem (Read-FrpIdentityKey) 'the new key is stored'
+    Assert-FrpEqual (Get-FrpPublicKeyPem -PrivatePem (Read-FrpIdentityKey)) $new.PublicPem 'and is the one that registers'
+    Write-FrpTestPass 'DAMAGED_PENDING_GIVES_WAY_TO_A_NEW_COMMAND'
+
+    # -----------------------------------------------------------------------
     # 4. Pending write/read/clear helper round-trip (unit-level, independent
     #    of the zero-touch network flow).
     # -----------------------------------------------------------------------

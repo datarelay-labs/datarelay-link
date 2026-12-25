@@ -6,7 +6,8 @@ follows the name from public DNS to the TLS certificate and the answer of the
 service, and says where it stops. It decides nothing about access: it is an
 ordinary visitor at the Server's own address, bound by the same policy.
 
-An address or hostname that already works is given up only after ``VERIFIED``.
+An address or hostname that already works is given up only after ``VERIFIED``
+that is still ``current``.
 """
 from __future__ import annotations
 
@@ -162,7 +163,11 @@ def _decision(line) -> dict:
 
 
 def visitor_seen(root, hostname, since, *, until=None) -> dict:
-    """The latest admission decision for a real visitor of this name after ``since``."""
+    """The latest admission decision for a real visitor of this name after ``since``.
+
+    One visitor who is refused says nothing about another who was admitted. A
+    tunnel that did not answer does: it ends what an earlier visit has shown.
+    """
     base, last = Path(root or "/") / VISITORS, {}
     for path in [base.with_suffix(".jsonl.%d" % n) for n in range(5, 0, -1)] + [base]:
         for line in _lines(path, since):
@@ -170,7 +175,8 @@ def visitor_seen(root, hostname, since, *, until=None) -> dict:
                 continue
             row = _decision(line)
             if row.get("hostname") == hostname and since <= float(row.get("timestamp") or 0) <= (until or float("inf")):
-                if row.get("decision") == "ALLOW" or last.get("decision") != "ALLOW":
+                if (row.get("decision") == "ALLOW" or last.get("decision") != "ALLOW"
+                        or row.get("reason") == "SERVICE_UNAVAILABLE"):
                     last = row
     return last
 
@@ -207,13 +213,20 @@ def check(root, entry, lookup, *, fingerprint=None, since=0, ready=None, go=visi
         if entry["tls_mode"] == "passthrough" and seen["state"] in (TLS_FAILED, SERVICE_FAILED) and visitor_seen(
                 root, name, began - 1).get("reason") == "SOURCE_NOT_ALLOWED":
             seen = {"state": NOT_ALLOWED, "detail": _REPLIES[b"Access is not permitted\n"][1]}
-        if seen["state"] == NOT_ALLOWED and visitor_seen(
-                root, name, max(since, began - VISITOR_SECONDS)).get("decision") == "ALLOW":
-            seen = {**seen, "state": VERIFIED, "detail": "An allowed visitor has used the name within the last day; "
-                                                         "this Server itself may not visit it"}
+        if seen["state"] == NOT_ALLOWED:
+            last = visitor_seen(root, name, max(since, began - VISITOR_SECONDS))
+            if last.get("decision") == "ALLOW":
+                seen = {**seen, "state": VERIFIED, "visitor_at": int(last["timestamp"]),
+                        "detail": "An allowed visitor has used the name within the last day; this Server itself may not visit it"}
         if seen["state"] != VERIFIED:
             break
     return {**result, **seen}
+
+
+def current(result, *, now=None) -> bool:
+    """Enough to give up what works today: verified, and a visitor who vouches for it came just now."""
+    now = time.time() if now is None else now
+    return result.get("state") == VERIFIED and now - result.get("visitor_at", now) <= STALE
 
 
 def advise(result, entry, config) -> str:
@@ -343,7 +356,7 @@ class Watcher:
         for entry in entries:
             result = self.known.get(entry["hostname"], {})
             if (not entry["previous"] and (renamed.get(entry["id"]) or {}).get("previous")
-                    and result.get("state") == VERIFIED and entry["hostname"] in {e["hostname"] for e in batch}):
+                    and current(result) and entry["hostname"] in {e["hostname"] for e in batch}):
                 plane = ControlPlane(self.root)
                 try:
                     if retire_previous(plane, entry["id"], entry["hostname"]):
@@ -398,6 +411,8 @@ def describe(result, *, now=None) -> str:
              DNS_ELSEWHERE: "DNS points elsewhere", DNS_UNKNOWN: "DNS does not answer", UNREACHABLE: "not reachable",
              TLS_FAILED: "TLS fails", NOT_ALLOWED: "not confirmed", SERVICE_FAILED: "the service does not answer"}
     text = words.get(result.get("state"), "not checked")
+    if result.get("state") == VERIFIED and result.get("visitor_at"):
+        text = "used by an allowed visitor within the last day; this Server may not visit it, so the service is not checked"
     if result.get("state") != VERIFIED and result.get("detail"):
         text += " - " + result["detail"]
     elif result.get("trusted") is False:

@@ -405,6 +405,7 @@ function Import-FrpWindowsModules {
 # function call would discard them when Import-FrpWindowsModules returns
 # (powershell.exe -File FrpClient.ps1 doctor|status|update).
 . Import-FrpWindowsModules
+if ($script:V24File -eq '-') { Set-FrpStandardInputUtf8 }
 try { Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue | Out-Null } catch { }
 
 function Show-FrpClientHelp {
@@ -862,7 +863,7 @@ function Invoke-FrpClientUpdate {
             if (Restore-FrpUnfinishedProjectUpdate) { Write-Host 'An earlier product update stopped midway. The previous files were put back first.' }
             Assert-FrpProjectUpdateStateCompatible
             $beforeStatus = Get-FrpClientStatus
-            $lifecycleWasPresent = $beforeStatus.LifecycleEnabled
+            $lifecycleWasPresent = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
             if ($lifecycleWasPresent -and -not (Test-FrpLifecycleTaskHealthy)) {
                 throw 'ERROR: existing lifecycle task ownership could not be verified; no update applied'
             }
@@ -1264,7 +1265,7 @@ function Get-FrpClientDoctorReport {
     [void]$lines.Add(("Agent runtime     : {0}" -f $st.RuntimeLevel))
     [void]$lines.Add(("Runtime detail    : {0}" -f $st.RuntimeState))
     [void]$lines.Add(("Autostart         : {0}" -f $(if ($st.AutostartEnabled) { 'enabled' } else { 'disabled' })))
-    [void]$lines.Add(("Lifecycle task    : {0}" -f $(if ($st.LifecycleEnabled) { 'enabled' } else { 'disabled' })))
+    [void]$lines.Add(("Lifecycle task    : {0}" -f $(if ($st.LifecycleStopped) { 'stopped' } elseif ($st.LifecycleEnabled) { 'enabled' } else { 'disabled' })))
     if ($st.RuntimeLevel -eq 'Critical') { $issues++ }
     if (Test-FrpIsWindowsHost) {
         if (Test-FrpExecutionTreeAcl) {
@@ -1703,19 +1704,22 @@ switch ($Command) {
             $st = Get-FrpClientStatus
             $autoOn = Test-FrpAutostartTaskExists
             $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
+            # Re-register only what is missing or unhealthy. Install-FrpAutostartTask ends the
+            # task before replacing it, and this command normally runs *as* that boot task:
+            # re-registering a healthy task would terminate the resume itself before frpc starts.
+            $autoHealthy = $autoOn -and (Test-FrpAutostartHealthy)
             if ($st.Running -and $autoOn -and $lifecycleOn) {
                 Set-FrpClientRuntimeIntent -Intent active
-                try { Repair-FrpLifecycleTask } catch { Write-Host $_.Exception.Message; exit 1 }
+                try {
+                    if (-not $autoHealthy) { Install-FrpAutostartTask | Out-Null }
+                    Repair-FrpLifecycleTask
+                } catch { Write-Host $_.Exception.Message; exit 1 }
                 Write-Host 'Agent Host is already active.'
                 Write-Host 'Runtime    : active'
                 Write-Host 'Autostart  : enabled'
                 Write-Host 'Identity   : preserved'
                 exit 0
             }
-            # Re-register only what is missing or unhealthy. Install-FrpAutostartTask ends the
-            # task before replacing it, and this command normally runs *as* that boot task:
-            # re-registering a healthy task would terminate the resume itself before frpc starts.
-            $autoHealthy = $autoOn -and (Test-FrpAutostartHealthy)
             try {
                 if (-not $autoHealthy) { Install-FrpAutostartTask | Out-Null }
                 Repair-FrpLifecycleTask
@@ -1803,7 +1807,7 @@ switch ($Command) {
         Write-Host ("Runtime detail    : {0}" -f $st.RuntimeState)
         Write-Host ("Runtime intent    : {0}" -f $st.RuntimeIntent)
         Write-Host ("Autostart         : {0}" -f $(if ($st.AutostartEnabled) { 'enabled' } else { 'disabled' }))
-        Write-Host ("Lifecycle task    : {0}" -f $(if ($st.LifecycleEnabled) { 'enabled' } else { 'disabled' }))
+        Write-Host ("Lifecycle task    : {0}" -f $(if ($st.LifecycleStopped) { 'stopped' } elseif ($st.LifecycleEnabled) { 'enabled' } else { 'disabled' }))
         Write-Host ('AI executor       : {0}' -f (Get-FrpAiExecutorStatusText))
         if ($null -ne $st.Pid) { Write-Host ("pid={0}" -f $st.Pid) }
         if ($st.Server) { Write-Host ("server={0}" -f $st.Server) }

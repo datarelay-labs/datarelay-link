@@ -6307,6 +6307,24 @@ def _test_ai_access_atomic_v24(
     return evaluation
 
 
+def macos_link_note(plane, destination: Optional[str], paths) -> str:
+    """/etc, /tmp and /var of a macOS host are links; a path through a link is refused there."""
+    from drlink_control_db import AGENT_PLATFORM_KEY
+    cid = _managed_host_client_id_from_name(plane, destination) if destination else None
+    linked = [p for p in paths or () if re.match(r"/(etc|tmp|var)(/|$)", str(p))]
+    if not cid or not linked or not plane.conn.execute(
+            "SELECT 1 FROM system_meta WHERE key=? AND value='macos'", (AGENT_PLATFORM_KEY + cid,)).fetchone():
+        return ""
+    return ("Note: on the macOS host %s, /etc, /tmp and /var are links and a path through a link is refused. "
+            "In the Rule and in requests use %s.\n" % (destination, ", ".join("/private" + str(p) for p in linked)))
+
+
+def ai_rule_macos_link_note(plane, name: str) -> str:
+    row = plane.conn.execute("SELECT r.id, o.name AS destination FROM ai_policy_rules r JOIN objects o "
+                             "ON o.id=r.destination_ref_id WHERE r.name=? COLLATE NOCASE", (name,)).fetchone()
+    return macos_link_note(plane, row["destination"], _path_scopes_for_rules(plane, [row])) if row else ""
+
+
 def test_ai_access_v24(
     plane_db,
     *,
@@ -7263,6 +7281,20 @@ def _is_stale_service_dependency_orphan(row, service_reason) -> bool:
     )
 
 
+def managed_host_address_notice(plane, destination: Optional[str], root=None) -> str:
+    """Where connections go when another Managed Host is the destination; empty for every other one."""
+    cid = _managed_host_client_id_from_name(plane, destination) if destination else None
+    own = str(load_agent_identity(root or getattr(plane, "root", None)).get("machine_id") or "").strip()
+    if not cid or cid == own:
+        return ""
+    inventory = _managed_host_inventory_by_client_id(plane, cid)
+    address, _reason = _runtime_target_for_managed_host(inventory, _shares_address_with(plane, inventory, root))
+    if not address:
+        return ""  # it is not connected, and its status says why
+    return ("Connections go to %s, the address the Server sees Managed Host '%s' at. If this Agent does not reach the "
+            "host there, use a Network Object with its address in your own network." % (address, destination))
+
+
 def _transition_agent_remote_service(plane_db, name: str, status: str, reason: str,
                                      updates: Optional[dict] = None,
                                      expected: Optional[dict] = None) -> bool:
@@ -7674,19 +7706,21 @@ def _invalidate_agent_remote_service_runtime_verification(plane_db) -> int:
     return int(cur.rowcount or 0)
 
 
-def _demote_agent_runtime_for_reverification(plane_db) -> int:
+def _demote_agent_runtime_for_reverification(plane_db, *, unverified_only: bool = False) -> int:
     """Commit fail-closed Agent state before any full-sync Server demotion.
 
     A full lifecycle reconciliation can take long enough for public readers to
     observe each surface independently. Never let the authoritative Server be
     downgraded to runtime-unverified while the committed Agent row still says
     HEALTHY. Already-DEGRADED dependency rows keep their more specific reason.
+    ``unverified_only`` leaves the services alone whose verification still holds.
     """
     now = utc_now_iso()
     rows = plane_db.conn.execute(
         "SELECT name,status,reason FROM agent_remote_services WHERE delete_pending=0 "
         "AND enabled=1 AND endpoint_port IS NOT NULL AND pending_allocation=0 "
-        "AND (upper(status)='HEALTHY' OR runtime_verified != 0)"
+        "AND " + ("upper(status)='HEALTHY' AND runtime_verified=0" if unverified_only
+                  else "(upper(status)='HEALTHY' OR runtime_verified != 0)")
     ).fetchall()
     with plane_db.batch():
         for row in rows:
@@ -7697,14 +7731,15 @@ def _demote_agent_runtime_for_reverification(plane_db) -> int:
 
 
 def _agent_runtime_live_verified(plane_db, *, root: Optional[str] = None) -> bool:
-    """True only when an explicit synchronize would change nothing at runtime.
+    """True only when an explicit synchronize would take nothing away from a verified service.
 
-    Every Remote Service must be enabled, persisted HEALTHY/runtime_verified, free
-    of dependency or desired-runtime drift, and still pass the LIVE per-service
-    proof (rendered proxy present, current systemd/connection-epoch readiness).
-    Persisted HEALTHY alone never qualifies. A service that waits for its Port has
-    nothing to verify. Tombstones, any disabled row or any other non-HEALTHY row make this False so the full fail-closed
-    path runs exactly as before.
+    Every Remote Service that is persisted HEALTHY/runtime_verified must be free of
+    dependency or desired-runtime drift, and still pass the LIVE per-service proof
+    (rendered proxy present, current systemd/connection-epoch readiness). Persisted
+    HEALTHY alone never qualifies. A service that claims nothing (it waits for its Port,
+    is DISABLED, or is DEGRADED and unverified) is reconciled without an effect on the
+    others: a runtime that really changes still demotes all of them first. Tombstones
+    make this False, as does a disabled service whose dependency is gone.
     """
     import drlink_v24_runtime as runtime
 
@@ -7718,13 +7753,19 @@ def _agent_runtime_live_verified(plane_db, *, root: Optional[str] = None) -> boo
     )):
         status = str(row["status"] or "").upper()
         if not row["enabled"]:
-            # Conservative: a disabled row can still need one guarded state
-            # transition (for example a vanished dependency), which only the full
-            # reconciliation evaluates in the right order. Never hold in that case.
-            return False
-        if (row["pending_allocation"] and row["endpoint_port"] is None
-                and status != "HEALTHY" and not row["runtime_verified"]):
-            continue  # not published yet: it is retried without an effect on the published ones
+            # A disabled row can still need one guarded state transition (for example a
+            # vanished dependency), which only the full reconciliation evaluates in the
+            # right order. Never hold in that case.
+            if (status != "DISABLED" or row["runtime_verified"]
+                    or _service_dependency_status(plane_db, row["service_object"])
+                    or _destination_dependency_status(
+                        plane_db, row["destination"], root=root,
+                        destination_client_id=_row_get(row, "destination_client_id"))
+                    or runtime.desired_runtime_drift(plane_db, row["name"], root=root)):
+                return False
+            continue
+        if status != "HEALTHY" and not row["runtime_verified"]:
+            continue  # it claims nothing: it is retried without an effect on the verified ones
         if (row["pending_allocation"] or row["endpoint_port"] is None
                 or status != "HEALTHY" or not row["runtime_verified"]):
             return False
@@ -8332,6 +8373,29 @@ def remote_service_retarget_notice(plane, name: str, *, destination: Optional[st
                   "Remote Access Rules for it, after : %s" % (", ".join(after) or "(none)"),
                   "Remote Access Policy: %s, enforcement %s" % (policy["mode"] or "not configured", policy["enforcement"])]
     return "\n".join(lines)
+
+
+def tested_remote_service(plane, destination: str, service: str) -> Optional[dict]:
+    """The Remote Service that leads to this destination and service, one in use before a disabled one.
+
+    None where a hostname leads there: its state is that of its publication, see show remote-services.
+    """
+    cid = _managed_host_client_id_from_name(plane, destination)
+    rows = plane.conn.execute(
+        "SELECT s.name, s.client_id, s.enabled, s.publication_mode, m.status, m.runtime_verified "
+        "FROM published_services s JOIN remote_service_meta m ON m.service_id=s.id "
+        "JOIN service_objects o ON o.id=m.service_object_id "
+        "WHERE s.released=0 AND o.name=? COLLATE NOCASE AND (m.destination_name=? COLLATE NOCASE "
+        "OR m.destination_client_id=? OR (s.client_id=? AND m.destination_name='this-host' COLLATE NOCASE)) "
+        "ORDER BY s.name", (service, destination, cid, cid)).fetchall()
+    if any(row["publication_mode"] == "fqdn" for row in rows):
+        return None
+    found = [
+        {"name": row["name"], "status": inventory_remote_service_status(
+            plane, plane.require_client(row["client_id"]), enabled=bool(row["enabled"]),
+            stored_status=row["status"], runtime_verified=bool(row["runtime_verified"]))}
+        for row in rows]
+    return min(found, key=lambda item: ("HEALTHY", "DEGRADED", "DISABLED").index(item["status"]), default=None)
 
 
 def queue_managed_remote_service(plane, host: str, name: str, *,
@@ -9430,6 +9494,9 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
 
     # Lifecycle boundary: prior verification is stale until apply_agent_runtime
     # succeeds. Clear before the pre-apply push so reconnect cannot replay it.
+    if hold_verified:
+        # A service that was reconciled just now is not verified before the runtime is applied.
+        _demote_agent_runtime_for_reverification(plane_db, unverified_only=True)
     if hold_verified and (
         catalog_error
         or not _agent_runtime_live_verified(plane_db, root=root)

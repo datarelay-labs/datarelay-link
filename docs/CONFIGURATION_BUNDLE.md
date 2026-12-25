@@ -652,7 +652,7 @@ set enrollment manual
 set enrollment bulk
 ```
 
-Enrollment ticket rules remain server-enforced:
+The Server enforces these limits for Zero-Touch tickets (`zero-touch` and `bulk`):
 
 ```text
 maximum per issuance request     10
@@ -663,6 +663,8 @@ use count                       1
 raw enrollment credential       confidential; separate from entry filename
 persistent credential           verifier/hash only
 ```
+
+They do not apply to a manual Enrollment Code (`set enrollment manual`). Its default TTL is 600 seconds, its maximum TTL is 30 days, and it can also be used once only.
 
 ConfigurationBundle must not be used as a channel for raw enrollment secrets.
 
