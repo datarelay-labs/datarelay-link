@@ -129,6 +129,23 @@ function New-FrpBackupRoot {
     return (New-FrpProtectedDirectory -Path (Join-Path (Get-FrpBackupDir) $name))
 }
 
+function Remove-FrpOldBackup {
+    <#
+    .SYNOPSIS
+      Keeps the newest copies of finished updates; each holds a program and the token. While an
+      update waits for recovery nothing is removed, because its journal names one of them.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Prefix, [int]$Keep = 3)
+    foreach ($journal in @((Get-FrpEngineUpdateJournalPath), (Get-FrpProductUpdateJournalPath), (Get-FrpRuntimeReconcileJournalPath))) {
+        if (Test-Path -LiteralPath $journal) { return }
+    }
+    $pattern = '^' + [regex]::Escape($Prefix) + '-\d{14}-[0-9a-f]{8}$'
+    @(Get-ChildItem -LiteralPath (Get-FrpBackupDir) -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -cmatch $pattern -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+        Sort-Object Name -Descending | Select-Object -Skip $Keep) |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 function Restrict-FrpFileAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -192,7 +209,7 @@ function Write-FrpClientIdFile {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $ClientId + "`n")
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
     return $path
 }
@@ -383,7 +400,7 @@ function Save-FrpIdentityKey {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $PrivatePem)
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
     return $path
 }
@@ -412,7 +429,7 @@ function Save-FrpIdentityPublic {
     $path = Get-FrpIdentityPubPath
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $PublicPem)
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
 }
 
 function Save-FrpIdentityMac {
@@ -422,7 +439,7 @@ function Save-FrpIdentityMac {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $MacKeyHex.Trim() + "`n")
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
 }
 
@@ -660,7 +677,7 @@ function Save-FrpClientState {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $pretty + "`n")
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
     return $path
 }
@@ -768,7 +785,7 @@ function Set-FrpInstallStatus {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $pretty + "`n")
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
 }
 
@@ -935,7 +952,7 @@ function Save-FrpPendingEnroll {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $json + "`n")
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
     return $path
 }

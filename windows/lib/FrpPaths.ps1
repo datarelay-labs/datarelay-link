@@ -79,6 +79,26 @@ function Remove-FrpProductRoot {
     return $cmdline
 }
 
+function Read-FrpUtf8File {
+    <# Windows PowerShell 5.1 reads a file without a byte order mark in the code page of the system. #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath, (New-Object Text.UTF8Encoding($false)))
+}
+
+function Move-FrpFileIntoPlace {
+    <#
+    .SYNOPSIS
+      Puts a finished file in the place of another one. Move-Item -Force deletes the old file
+      first: a stop in between, or a reader at that moment, would find none.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Source, [Parameter(Mandatory = $true)][string]$Destination)
+    $stream = [IO.File]::Open($Source, 'Open', 'ReadWrite', 'None')
+    try { $stream.Flush($true) } finally { $stream.Dispose() }
+    if ([IO.File]::Exists($Destination)) {
+        [IO.File]::Replace($Source, $Destination, [System.Management.Automation.Language.NullString]::Value)
+    } else { [IO.File]::Move($Source, $Destination) }
+}
+
 function Get-FrpWindowsRoot {
     if ($env:FRP_WINDOWS_ROOT -and $env:FRP_WINDOWS_ROOT.Trim().Length -gt 0) {
         return $env:FRP_WINDOWS_ROOT.Trim().TrimEnd('\', '/')
@@ -163,6 +183,7 @@ function Get-FrpLogMaxBytes {
 }
 function Get-FrpVersionPath { Join-Path (Get-FrpWindowsRoot) 'version' }
 function Get-FrpEngineUpdateJournalPath { Join-Path (Get-FrpStateDir) 'engine-update-transaction.json' }
+function Get-FrpProductUpdateJournalPath { Join-Path (Get-FrpStateDir) 'product-update-transaction.json' }
 function Get-FrpRuntimeReconcileJournalPath { Join-Path (Get-FrpStateDir) 'runtime-reconcile-transaction.json' }
 
 function Get-FrpProjectVersion {

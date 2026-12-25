@@ -294,10 +294,21 @@ function Update-FrpWebConnection {
     }
     # An empty digest marks an update that frpc may not have been told of.
     $unfinished = $state -and -not $state.digest
-    if ($state -and -not $restart) { Write-FrpWebState -State $next }
+    # Before frpc hears of anything, also before a start: a stop in between leaves a record that
+    # names the port in the file, and the next turn does the rest again.
+    Write-FrpWebState -State $next
     $reload = (Write-FrpWebFile -Name 'frpc.toml' -Text (New-FrpWebToml -Connection $connection -State $next)) -or $unfinished
     if ($restart) { Start-FrpWebProcess }
-    elseif ($reload) { $null = Invoke-FrpWebAdmin -State $next -Path '/api/reload' }
+    elseif ($reload) {
+        try { $null = Invoke-FrpWebAdmin -State $next -Path '/api/reload' }
+        catch {
+            # It runs, but not with the port and password of the record: only a new start helps.
+            $next.admin_port = Get-FrpWebFreePort
+            Write-FrpWebState -State $next
+            $null = Write-FrpWebFile -Name 'frpc.toml' -Text (New-FrpWebToml -Connection $connection -State $next)
+            Start-FrpWebProcess
+        }
+    }
     $next.digest = [string]$connection.digest
     Write-FrpWebState -State $next
     return 'UPDATED'

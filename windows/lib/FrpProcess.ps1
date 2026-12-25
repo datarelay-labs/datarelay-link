@@ -134,7 +134,7 @@ function Write-FrpPidFile {
     }
     $json = ($meta | ConvertTo-Json -Compress)
     [System.IO.File]::WriteAllText($tmp, $json + "`n")
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
 }
 
 function Clear-FrpPidFile {
@@ -207,9 +207,30 @@ function Test-FrpProcessAlive {
     return $true
 }
 
+function Restore-FrpPidFile {
+    <#
+    .SYNOPSIS
+      Finds the running frpc of this Agent when its PID file is gone. Without it the Agent
+      would report "stopped" and start a second frpc with the same identity beside it.
+    #>
+    if (-not (Test-FrpIsWindowsHost)) { return }
+    $exe = Get-FrpFrpcPath
+    $own = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exe)) -ErrorAction SilentlyContinue |
+        Where-Object { Test-FrpProcessOwned -ProcessId $_.Id -ExpectedExe $exe })
+    foreach ($process in $own) {
+        # The connection for published hostnames is the same program with another configuration.
+        $started = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId={0}' -f $process.Id) -ErrorAction SilentlyContinue
+        if ($started -and $started.CommandLine -and
+            $started.CommandLine.IndexOf((Get-FrpTomlPath), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            Write-FrpPidFile -ProcessId $process.Id -ExePath $exe
+            return
+        }
+    }
+}
+
 function Clear-FrpStalePid {
     $meta = Read-FrpPidMetadata
-    if ($null -eq $meta) { return }
+    if ($null -eq $meta) { Restore-FrpPidFile; return }
     $pidVal = [int]$meta.pid
     $exe = $meta.exe
     if (-not (Test-FrpProcessAlive -ProcessId $pidVal)) {
@@ -399,6 +420,7 @@ function Start-FrpClient {
 
 function Stop-FrpClient {
     $meta = Read-FrpPidMetadata
+    if ($null -eq $meta) { Restore-FrpPidFile; $meta = Read-FrpPidMetadata }
     if ($null -eq $meta) {
         Write-Host 'frpc is not running'
         return $false
@@ -434,7 +456,7 @@ function Set-FrpClientRuntimeIntent {
     try {
         [System.IO.File]::WriteAllText($tmp, ((@{intent=$Intent} | ConvertTo-Json -Compress) + "`n"))
         Restrict-FrpFileAcl -Path $tmp
-        Move-Item -LiteralPath $tmp -Destination $path -Force
+        Move-FrpFileIntoPlace -Source $tmp -Destination $path
         Restrict-FrpFileAcl -Path $path
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }

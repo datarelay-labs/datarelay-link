@@ -23,7 +23,7 @@ function Save-FrpDraftRaw {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $pretty + "`n")
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
     return $path
 }
@@ -44,7 +44,7 @@ function Ensure-FrpDraftPending {
         $tmp = "$path.tmp"
         [System.IO.File]::WriteAllText($tmp, $current)
         Restrict-FrpFileAcl -Path $tmp
-        Move-Item -LiteralPath $tmp -Destination $path -Force
+        Move-FrpFileIntoPlace -Source $tmp -Destination $path
         Restrict-FrpFileAcl -Path $path
     }
     return (Get-FrpDraftPath)

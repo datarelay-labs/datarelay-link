@@ -49,9 +49,10 @@ try {
     Assert-FrpTrue ($null -eq (Read-FrpCustomerProxy)) 'direct when nothing is set'
     Assert-FrpEqual 0 @(Get-FrpCustomerProxyTomlLine).Count 'no proxy line when direct'
     $request = [System.Net.HttpWebRequest]::Create('https://server.example/')
-    $default = $request.Proxy
+    # Not the proxy of whoever runs the command: the worker, which is SYSTEM, would not have it.
+    $request.Proxy = New-Object System.Net.WebProxy('http://personal.example:3128')
     Set-FrpRequestCustomerProxy -Request $request
-    Assert-FrpTrue ([object]::ReferenceEquals($default, $request.Proxy)) 'a direct Agent is not changed'
+    Assert-FrpTrue ($request.Proxy.IsBypassed([Uri]'https://server.example/')) 'direct when nothing is set'
     $env:DRLINK_CUSTOMER_PROXY = 'http://first.example:8080'
     Assert-FrpEqual 'http://first.example:8080' (Read-FrpCustomerProxy).Url 'the Zero-Touch first hop before the setting exists'
     Write-FrpCustomerProxy -Proxy $secret

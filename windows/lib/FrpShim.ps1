@@ -196,7 +196,7 @@ function Save-FrpShimMarker {
     }
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, ($payload | ConvertTo-Json -Depth 4) + "`n")
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     return $path
 }
 

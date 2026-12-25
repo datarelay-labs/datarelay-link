@@ -536,6 +536,11 @@ function Show-FrpClientInfo {
         $localPort = $item.local_port
         Write-Host ("{0} ({1})" -f $sid, $name)
         Write-Host ("  Target : {0}:{1}" -f $localIp, $localPort)
+        if (-not $remote -or $item.pending_allocation -or $item.publication_conflict) {
+            Write-Host ('  Public : {0}' -f $(if ($item.publication_conflict) { 'CONFLICT (review Server state)' } else { 'Pending allocation' }))
+            Write-Host ''
+            continue
+        }
         if ($preferred) {
             Write-Host ("  Public : {0}:{1}" -f $preferred, $remote)
             Write-Host ("  Fallback public : {0}:{1}" -f $server, $remote)
@@ -703,6 +708,31 @@ function Restore-FrpProjectUpdateSnapshot {
     }
 }
 
+function Write-FrpProjectUpdateJournal {
+    param($Snapshot)
+    $path = Get-FrpProductUpdateJournalPath
+    [IO.File]::WriteAllText("$path.tmp", (ConvertTo-Json -Depth 4 -InputObject @{root=$Snapshot.Root;entries=@($Snapshot.Entries)}))
+    Restrict-FrpFileAcl -Path "$path.tmp"
+    Move-FrpFileIntoPlace -Source "$path.tmp" -Destination $path
+}
+
+function Restore-FrpUnfinishedProjectUpdate {
+    <# Files of two versions side by side: put the previous ones back. True when there was something to do. #>
+    $path = Get-FrpProductUpdateJournalPath
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    $journal = Read-FrpUtf8File $path | ConvertFrom-Json
+    $root = [IO.Path]::GetFullPath((Get-FrpWindowsRoot)) + [IO.Path]::DirectorySeparatorChar
+    foreach ($entry in @($journal.entries)) {
+        if (-not [IO.Path]::GetFullPath([string]$entry.Path).StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'ERROR: RECOVERY_REQUIRED: the journal of the product update names a file outside the product; preserve it.'
+        }
+    }
+    Restore-FrpProjectUpdateSnapshot -Snapshot ([pscustomobject]@{Root=$journal.root;Entries=@($journal.entries)})
+    Protect-FrpExecutionTree
+    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+    return $true
+}
+
 function Test-FrpIsInstalledProductTree {
     param([Parameter(Mandatory = $true)][string]$CandidateRoot)
     try {
@@ -829,6 +859,7 @@ function Invoke-FrpClientUpdate {
         $lifecycleTouched = $false
         $lifecycleWasPresent = $false
         try {
+            if (Restore-FrpUnfinishedProjectUpdate) { Write-Host 'An earlier product update stopped midway. The previous files were put back first.' }
             Assert-FrpProjectUpdateStateCompatible
             $beforeStatus = Get-FrpClientStatus
             $lifecycleWasPresent = $beforeStatus.LifecycleEnabled
@@ -851,11 +882,14 @@ function Invoke-FrpClientUpdate {
                 $existingState = Read-FrpClientState
                 Confirm-FrpWindowsSourceProvenance -AllocatorUrl ([string]$existingState.allocator_url)
             }
+            Write-FrpProjectUpdateJournal -Snapshot $snapshot
             Install-FrpProjectManagementFiles -SrcRoot $src
             if ((Test-FrpIsEnrolled) -and $beforeStatus.RuntimeIntent -ne 'paused') {
                 $lifecycleTouched = $true
                 Install-FrpLifecycleTask | Out-Null
             }
+            Remove-Item -LiteralPath (Get-FrpProductUpdateJournalPath) -Force -ErrorAction Stop
+            Remove-FrpOldBackup -Prefix 'product-update'
             # PATH repair is nonfatal and only happens after the update transaction.
             try { Install-FrpCommandShim -Quiet | Out-Null } catch { }
             Write-Host ("Project update complete from {0}" -f $src)
@@ -870,6 +904,7 @@ function Invoke-FrpClientUpdate {
                     Restore-FrpProjectUpdateSnapshot -Snapshot $snapshot
                     Protect-FrpExecutionTree
                     if ($lifecycleTouched -and $lifecycleWasPresent) { Install-FrpLifecycleTask | Out-Null }
+                    Remove-Item -LiteralPath (Get-FrpProductUpdateJournalPath) -Force -ErrorAction SilentlyContinue
                     Write-Host 'Product rollback restored prior management software and provenance.'
                 } catch {
                     Write-Host 'ERROR: product rollback incomplete. Preserve backup and recover before retrying.'
@@ -998,6 +1033,7 @@ function Invoke-FrpClientUpdate {
             try { Set-FrpWebConnectionPaused $false }
             catch { Write-Host ('WARNING: the connection for published hostnames has not started yet; the Agent tries again: {0}' -f $_.Exception.Message) }
         }
+        Remove-FrpOldBackup -Prefix 'update'
         Write-Host 'FRP engine update complete (identity and port reservations preserved).'
         return 0
     } catch {
@@ -1138,7 +1174,7 @@ function Invoke-FrpClientUninstallLocked {
         Write-Host 'ERROR: leaving product files in place so task state can be recovered. Uninstall did not complete.'
         return 1
     }
-    if (Test-FrpAutostartTaskExists -or (Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName))) {
+    if ((Test-FrpAutostartTaskExists) -or (Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName))) {
         Write-Host 'ERROR: autostart task still present; leaving product files in place.'
         return 1
     }
@@ -1168,6 +1204,10 @@ function Get-FrpClientDoctorReport {
     [void]$lines.Add('Data Relay Link Agent Host diagnostics')
     if (Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath)) {
         [void]$lines.Add('Engine update     : RECOVERY_REQUIRED (preserve transaction journal and backup; do not re-enroll)')
+        $issues++
+    }
+    if (Test-Path -LiteralPath (Get-FrpProductUpdateJournalPath)) {
+        [void]$lines.Add('Product update    : RECOVERY_REQUIRED (it stopped midway; run system update product, which first puts the previous files back)')
         $issues++
     }
     if (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) {
@@ -1302,6 +1342,10 @@ function Invoke-FrpClientSupportBundle {
         $dir = Join-Path $root 'support-bundles'
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $OutputPath = Join-Path $dir ("frp-support-{0}-{1}.zip" -f $hostName, $stamp)
+    }
+    if (Test-Path -LiteralPath $OutputPath) {
+        Write-Host ('ERROR: {0} exists already. Name a file that does not exist yet.' -f $OutputPath)
+        return 1
     }
     $tempRoot = [System.IO.Path]::GetTempPath()
     if ([string]::IsNullOrWhiteSpace($tempRoot)) { $tempRoot = $root }
@@ -1481,7 +1525,6 @@ function Invoke-FrpClientSupportBundle {
         )
         Set-Content -LiteralPath (Join-Path $stage 'OMITTED_SECRETS.txt') -Value ($omitted -join "`n") -Encoding UTF8
 
-        if (Test-Path -LiteralPath $OutputPath) { Remove-Item -LiteralPath $OutputPath -Force }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $OutputPath)
         $size = (Get-Item -LiteralPath $OutputPath).Length
@@ -1539,6 +1582,19 @@ function Invoke-FrpClientAutostart {
         Write-Host 'Run: drlink system autostart enable'
     }
     return 0
+}
+
+function Test-FrpAdministrator {
+    if (-not (Test-FrpIsWindowsHost)) { return $true }
+    $who = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $who.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# The files of the Agent are closed to other accounts, so without this an enrolled host would
+# look like one that was never enrolled.
+if ($Command -notmatch '^(help|exit$)' -and -not $env:FRP_WINDOWS_ROOT -and -not (Test-FrpAdministrator)) {
+    Write-Host 'ERROR: this needs administrator rights. Open PowerShell with "Run as administrator" and run it again.'
+    exit 1
 }
 
 switch ($Command) {
@@ -1647,6 +1703,7 @@ switch ($Command) {
             $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
             if ($st.Running -and $autoOn -and $lifecycleOn) {
                 Set-FrpClientRuntimeIntent -Intent active
+                try { Repair-FrpLifecycleTask } catch { Write-Host $_.Exception.Message; exit 1 }
                 Write-Host 'Agent Host is already active.'
                 Write-Host 'Runtime    : active'
                 Write-Host 'Autostart  : enabled'
@@ -1657,10 +1714,9 @@ switch ($Command) {
             # task before replacing it, and this command normally runs *as* that boot task:
             # re-registering a healthy task would terminate the resume itself before frpc starts.
             $autoHealthy = $autoOn -and (Test-FrpAutostartHealthy)
-            $lifecycleHealthy = $lifecycleOn -and (Test-FrpLifecycleTaskHealthy)
             try {
                 if (-not $autoHealthy) { Install-FrpAutostartTask | Out-Null }
-                if (-not $lifecycleHealthy) { Install-FrpLifecycleTask | Out-Null }
+                Repair-FrpLifecycleTask
             } catch {
                 Write-Host $_.Exception.Message
                 exit 1
@@ -1786,9 +1842,9 @@ switch ($Command) {
             $display = "$project-dev"
             if ($head -ne 'UNKNOWN') { $display += '+g' + $head.Substring(0,7).ToLowerInvariant() }
         } elseif ($project -ne 'unknown' -and $channel -eq 'preview') {
-            $rcNumber = 1
-            if ($ref -cmatch ('^v' + [regex]::Escape($project) + '-rc\.(\d+)$')) { $rcNumber = $Matches[1] }
-            $display = "$project-rc.$rcNumber"
+            $display = "$project-rc"
+            if ($ref -cmatch ('^v' + [regex]::Escape($project) + '-rc\.(\d+)$')) { $display += '.' + $Matches[1] }
+            elseif ($head -ne 'UNKNOWN') { $display += '+g' + $head.Substring(0,7).ToLowerInvariant() }
         }
         Write-Host ('Data Relay Link: {0}' -f $display)
         Write-Host ('Channel: {0}' -f $channel)

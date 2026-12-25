@@ -84,7 +84,7 @@ function Write-FrpCustomerProxy {
         Restrict-FrpFileAcl -Path $tmp
         $text = Get-FrpCanonicalJson -Object ([ordered]@{ url = [string]$Proxy.Url; version = 1 })
         [System.IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
-        Move-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction Stop
+        Move-FrpFileIntoPlace -Source $tmp -Destination $path
     } finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
     }
@@ -94,7 +94,11 @@ function Set-FrpRequestCustomerProxy {
     <# Every HTTPS request of this Agent to its Server passes here. #>
     param([Parameter(Mandatory = $true)][System.Net.HttpWebRequest]$Request)
     $proxy = Read-FrpCustomerProxy
-    if ($null -eq $proxy) { return }
+    if ($null -eq $proxy) {
+        # .NET would otherwise use the proxy of whoever runs this, which the worker does not have.
+        $Request.Proxy = New-Object System.Net.WebProxy
+        return
+    }
     # No bypass list and no "local address" exception: either would be a direct connection.
     $web = New-Object System.Net.WebProxy($proxy.Endpoint, $false)
     if ($proxy.Authenticated) { $web.Credentials = New-Object System.Net.NetworkCredential($proxy.User, $proxy.Password) }
@@ -178,8 +182,8 @@ function Set-FrpCustomerProxy {
     $path = Get-FrpCustomerProxyPath
     if ($null -ne $Proxy) { Test-FrpCustomerProxyRoute -Proxy $Proxy }
     $expected = @(Get-FrpVerifiedServiceIds)
-    $before = $null
-    if (Test-Path -LiteralPath $path) { try { $before = Read-FrpCustomerProxy } catch { $before = $null } }
+    # The bytes as they are: a file that cannot be read must not turn into "no proxy".
+    $before = $(if (Test-Path -LiteralPath $path) { ,[IO.File]::ReadAllBytes($path) } else { $null })
     try {
         Write-FrpCustomerProxy -Proxy $Proxy
         Update-FrpCustomerProxyRuntime -Expected $expected
@@ -187,11 +191,13 @@ function Set-FrpCustomerProxy {
         $reason = [string]$_.Exception.Message
         Write-Host 'ERROR: Agent did not become healthy with the new proxy setting; restoring the previous setting.'
         try {
-            Write-FrpCustomerProxy -Proxy $before
+            if ($null -eq $before) { Write-FrpCustomerProxy -Proxy $null }
+            else { [IO.File]::WriteAllBytes($path, $before) }
             Update-FrpCustomerProxyRuntime -Expected $expected
             Write-Host 'Previous proxy setting restored.'
         } catch {
             Write-Host 'RECOVERY_REQUIRED: previous proxy setting restored on disk but the Agent did not restart cleanly.'
+            throw (New-Object InvalidOperationException($reason, (New-Object TimeoutException('RECOVERY_REQUIRED'))))
         }
         throw $reason
     }
@@ -239,7 +245,9 @@ function Invoke-FrpCustomerProxyCommand {
         return 0
     } catch {
         Write-Host (([string]$_.Exception.Message) -replace '[\r\n]+', ' ')
-        Write-Host 'No changes were applied.'
+        if ($null -ne $_.Exception.InnerException -and $_.Exception.InnerException.Message -eq 'RECOVERY_REQUIRED') {
+            Write-Host 'The Agent needs attention. Run: drlink system diagnostics'
+        } else { Write-Host 'No changes were applied.' }
         return 1
     }
 }

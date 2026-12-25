@@ -43,7 +43,7 @@ function Get-FrpV24FixtureResponse {
         throw 'ERROR: allocator request failed: simulated Server offline'
     }
     if ($Method -eq 'GET' -and $Path -eq '/v1/catalog') {
-        $raw = Get-Content -LiteralPath (Join-Path $root 'catalog.json') -Raw
+        $raw = Read-FrpUtf8File (Join-Path $root 'catalog.json')
         $fixture = $raw | ConvertFrom-Json
         if (Test-FrpV24PendingWebCatalogMarker -Catalog $fixture) {
             throw 'ERROR: pending FQDN catalog requires a dedicated signed protocol fixture'
@@ -259,7 +259,7 @@ function Save-FrpV24CatalogCache {
     if (Test-FrpV24PendingWebCatalogMarker -Catalog $Catalog) {
         @(Get-FrpV24PendingWebRecords -Catalog $Catalog) | Out-Null
     } elseif (Test-Path -LiteralPath $path) {
-        $prior = ConvertFrom-FrpJson -Json (Get-Content -LiteralPath $path -Raw)
+        $prior = ConvertFrom-FrpJson -Json (Read-FrpUtf8File $path)
         $old = @(Get-FrpV24PendingWebRecords -Catalog $prior -AllowRetained)
         if ($old.Count -gt 0) {
             $stored['lastObservedPendingWebCatalog'] = @{
@@ -271,7 +271,7 @@ function Save-FrpV24CatalogCache {
     $tmp = $path + '.tmp'
     [System.IO.File]::WriteAllText($tmp, ($stored | ConvertTo-Json -Depth 12) + [Environment]::NewLine)
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
 }
 
@@ -285,7 +285,7 @@ function Get-FrpV24Catalog {
         if ($RequireLive -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
         $path = Get-FrpV24CatalogCachePath
         if (Test-Path -LiteralPath $path) {
-            return ((Get-Content -LiteralPath $path -Raw) | ConvertFrom-Json)
+            return ((Read-FrpUtf8File $path) | ConvertFrom-Json)
         }
         throw
     }
@@ -637,7 +637,7 @@ function Read-FrpV24ManagedRequestReceipts {
     $path = Get-FrpV24ManagedRequestReceiptPath
     if (-not (Test-Path -LiteralPath $path)) { return $store }
     try {
-        $raw = Get-Content -LiteralPath $path -Raw
+        $raw = Read-FrpUtf8File $path
         if ([string]::IsNullOrWhiteSpace($raw)) { return $store }
         $parsed = $raw | ConvertFrom-Json
         foreach ($p in $parsed.PSObject.Properties) {
@@ -660,7 +660,7 @@ function Save-FrpV24ManagedRequestReceipts {
     $tmp = $path + '.tmp'
     [System.IO.File]::WriteAllText($tmp, ($Store | ConvertTo-Json -Depth 4) + [Environment]::NewLine)
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
 }
 function Set-FrpV24ManagedReceiptState {
@@ -1046,7 +1046,7 @@ function Update-FrpV24Runtime {
                 $stoppedForChange = $true
             }
             if ($configurationChanged) {
-                Move-Item -LiteralPath $candidate -Destination (Get-FrpTomlPath) -Force -ErrorAction Stop
+                Move-FrpFileIntoPlace -Source $candidate -Destination (Get-FrpTomlPath)
                 Restrict-FrpFileAcl -Path (Get-FrpTomlPath)
             }
             if ((Get-FrpSha256HexOfFile -Path (Get-FrpTomlPath)) -cne $candidateHash) { throw 'ERROR: relay config commit digest mismatch' }
@@ -1095,7 +1095,7 @@ function Update-FrpV24Runtime {
     # Lifecycle heartbeat remains present for active, pending, and management-only Agents.
     # A running lifecycle worker can itself reconcile. Re-registering its
     # healthy task here would terminate that worker in the middle of apply.
-    if (-not (Test-FrpLifecycleTaskHealthy)) { Install-FrpLifecycleTask | Out-Null }
+    Repair-FrpLifecycleTask
     $running = (Get-FrpClientStatus).Running
     if ($runtimeEnabledAny) {
         Set-FrpInstallStatus -Status 'installed'
@@ -1186,7 +1186,7 @@ function Format-FrpV24ConnectionEndpoint {
 function Read-FrpV24ReviewCatalog {
     $path = Get-FrpV24CatalogCachePath
     if (Test-Path -LiteralPath $path) {
-        return (ConvertFrom-FrpJson -Json (Get-Content -LiteralPath $path -Raw))
+        return (ConvertFrom-FrpJson -Json (Read-FrpUtf8File $path))
     }
     return $null
 }
@@ -1195,12 +1195,13 @@ function Read-FrpV24DisplayCatalog {
     # Display only: no network request, cache mutation or authority claim.
     $path = Get-FrpV24CatalogCachePath
     if (Test-Path -LiteralPath $path) {
-        try { return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -ErrorAction Stop) } catch { return $null }
+        try { return (Read-FrpUtf8File $path | ConvertFrom-Json -ErrorAction Stop) } catch { return $null }
     }
     return $null
 }
 
 function Get-FrpV24ObservedWebCatalog {
+    param([switch]$ForDisplay)
     # Authenticated read only. Never rewrite the cache from show or interpret
     # a legacy/unavailable catalog as deletion of a retained FQDN.
     $cached=Read-FrpV24ReviewCatalog
@@ -1212,7 +1213,11 @@ function Get-FrpV24ObservedWebCatalog {
             return $live
         }
     } catch {
-        if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) {
+            if (-not $ForDisplay) { throw }
+            Write-Host ('WARNING: the Server refused or its answer could not be verified ({0}). This is what the Agent has stored.' -f
+                ($_.Exception.Message -replace '[\r\n]+', ' '))
+        }
     }
     return $cached
 }
@@ -1246,6 +1251,12 @@ function Format-FrpV24RemoteRecord {
         ('  State       : {0}' -f $status)
         ('  Endpoint    : {0}' -f $endpoint)
     )
+    if ($status -cnotin @('HEALTHY', 'DISABLED')) {
+        $reason = [string]$Item.reason
+        if (-not $reason) { $reason = 'The connection has not been checked yet.' }
+        $lines += ('  Reason      : {0}' -f ($reason -replace '[\r\n]+', ' '))
+        $lines += '  Next        : system synchronize; if the state stays, system diagnostics'
+    }
     if ($Item.publication_conflict) { $lines += '  Publication : CONFLICT (review Server state; intent retained)' }
     elseif ($Item.pending_publication) { $lines += '  Publication : Pending Server acknowledgment' }
     return ($lines -join [Environment]::NewLine)
@@ -1308,7 +1319,7 @@ function Show-FrpV24RemoteServices {
     }
     $map = ConvertTo-FrpV24RemoteMap
     $catalog = Read-FrpV24DisplayCatalog
-    $pending = @(Get-FrpV24PendingWebRecords -Catalog (Get-FrpV24ObservedWebCatalog) -AllowRetained)
+    $pending = @(Get-FrpV24PendingWebRecords -Catalog (Get-FrpV24ObservedWebCatalog -ForDisplay) -AllowRetained)
     if ($map.Count -eq 0 -and $pending.Count -eq 0) {
         Write-Host 'No Remote Services configured.'
     }
@@ -1339,7 +1350,7 @@ function Show-FrpV24RemoteService {
     }
     $item = Get-FrpV24RemoteRecord -Name $Name
     $catalog = Read-FrpV24DisplayCatalog
-    $pending = Get-FrpV24PendingWebRecord -Name $Name -Catalog (Get-FrpV24ObservedWebCatalog) -AllowRetained
+    $pending = Get-FrpV24PendingWebRecord -Name $Name -Catalog (Get-FrpV24ObservedWebCatalog -ForDisplay) -AllowRetained
     if ($pending) {
         Write-Host (Format-FrpV24PendingWebRecord -Row $pending -Running (Get-FrpWebRunningNames))
         if ($item) { Write-Host 'WARNING: conflicting legacy local state; review before changing publication.' }
@@ -2015,6 +2026,7 @@ function Invoke-FrpV24SetRemoteService {
         $ExpectedVersion=$null,[string]$ExpectedEpoch,[string]$ExpectedSelector,
         $Effect=$null,[switch]$Recovery,
         [Nullable[int]]$ExactEndpointPort,
+        [int]$PreferredEndpointPort,
         [AllowNull()][AllowEmptyString()][string]$PublicHostname
     )
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
@@ -2098,6 +2110,7 @@ function Invoke-FrpV24SetRemoteService {
         runtime_verified = $false
     }
     if ($target.ClientId) { $body['destination_client_id'] = [string]$target.ClientId }
+    if ($null -eq $preserve -and $PreferredEndpointPort) { $preserve = $PreferredEndpointPort }
     if ($null -ne $preserve) { $body['preserve_endpoint_port'] = $preserve }
     if ($null -ne $baseVersion) { $body['expected_publication_version']=$baseVersion }
     if ($ExpectedEpoch) {
@@ -2673,8 +2686,9 @@ function Read-FrpV24AgentBundle {
         }
         $text = $lines -join "`n"
     }
-    else { $text = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop }
+    else { $text = Read-FrpUtf8File $Path }
     if ([string]::IsNullOrWhiteSpace($text)) { throw 'ERROR: ConfigurationBundle is empty' }
+    if ([Text.Encoding]::UTF8.GetByteCount($text) -gt 1048576) { throw 'ERROR: ConfigurationBundle is larger than 1 MiB' }
     $trim = $text.TrimStart()
     if ($trim.StartsWith('{')) {
         Assert-FrpV24JsonUniqueKeys -Text $text
@@ -2723,10 +2737,10 @@ function Read-FrpV24AgentBundle {
             $inRemote = $false
             continue
         }
-        if ($line -match '^[ ]{2}remoteServices:[ ]*(\[\])?[ ]*$') {
+        if ($line -cmatch '^[ ]{2}remoteServices:[ ]*(\[\]|null|Null|NULL|~)?[ ]*$') {
             if ($remoteSeen) { throw 'ERROR: duplicate key in ConfigurationBundle: remoteServices' }
             $remoteSeen = $true
-            $inRemote = $true
+            $inRemote = -not ($Matches[1] -and $Matches[1] -cne '[]')
             continue
         }
         if ($inRemote -and $line -match '^[ ]{4}\[\][ ]*$') { continue }
@@ -3146,8 +3160,14 @@ function Restore-FrpV24BundleChange {
         $args['ExpectedSelector']=$Change.priorPortSelector
         $args['Recovery']=$true
         if ($before.remote_port) {$args['ExactEndpointPort']=[int]$before.remote_port}
-    }
+    } elseif ($before.remote_port) { $args['PreferredEndpointPort'] = [int]$before.remote_port }
     Invoke-FrpV24SetRemoteService @args | Out-Null
+    if (-not $RequireServer -and $before.remote_port) {
+        $restored = Get-FrpV24RemoteRecord -Name $name
+        if ([int]$restored.remote_port -ne [int]$before.remote_port) {
+            throw ('ERROR: Remote Service {0} is back, but not at its port {1}' -f $name, $before.remote_port)
+        }
+    }
     if ($RequireServer) {
         $local=Get-FrpV24RemoteRecord -Name $name
         $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive

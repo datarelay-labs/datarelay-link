@@ -116,7 +116,7 @@ function New-FrpClientToml {
     $tmp = Join-Path $dir ("frpc.toml." + [guid]::NewGuid().ToString('N') + '.tmp')
     [System.IO.File]::WriteAllText($tmp, $text)
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $DestinationPath -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $DestinationPath
     Restrict-FrpFileAcl -Path $DestinationPath
     return $DestinationPath
 }
@@ -150,7 +150,8 @@ function Get-FrpTokenFromToml {
     if (-not (Test-Path -LiteralPath $TomlPath)) { return $null }
     foreach ($line in [System.IO.File]::ReadAllLines($TomlPath)) {
         if ($line -match '^\s*auth\.token\s*=\s*"(.*)"\s*$') {
-            return $Matches[1]
+            # The reverse of Escape-FrpTomlString.
+            return [regex]::Replace($Matches[1], '\\([\\"])', '$1')
         }
     }
     return $null

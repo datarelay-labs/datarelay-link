@@ -66,7 +66,7 @@ function Save-FrpCaCertificate {
     }
     $pem += "-----END CERTIFICATE-----`n"
     [System.IO.File]::WriteAllText($tmpOut, $pem)
-    Move-Item -LiteralPath $tmpOut -Destination $Path -Force
+    Move-FrpFileIntoPlace -Source $tmpOut -Destination $Path
 }
 
 function Get-FrpCaCertificateCount {
@@ -687,10 +687,14 @@ function Invoke-FrpHttpsJson {
         $ex = $_.Exception
         if ($ex.Response) {
             $sr = New-Object System.IO.StreamReader($ex.Response.GetResponseStream(), [System.Text.Encoding]::UTF8)
-            try {
-                $errBody = $sr.ReadToEnd()
-                if ($errBody) { return $errBody }
-            } finally { $sr.Close() }
+            try { $errBody = $sr.ReadToEnd() } finally { $sr.Close() }
+            # The Server answers in JSON. Anything else is the page of a web server or proxy in between.
+            if ($errBody -and $errBody.TrimStart().StartsWith('{')) { return $errBody }
+            throw ('ERROR: allocator request failed: HTTP {0} without an answer from the Server program' -f [int]$ex.Response.StatusCode)
+        }
+        # The message of .NET is in the language of Windows; its status is not.
+        if ($ex.Status -in @([System.Net.WebExceptionStatus]::TrustFailure, [System.Net.WebExceptionStatus]::SecureChannelFailure)) {
+            throw ('ERROR: the certificate of the Server was not accepted ({0}): {1}' -f $ex.Status, $ex.Message)
         }
         throw ('ERROR: allocator request failed: ' + $ex.Message)
     } finally {

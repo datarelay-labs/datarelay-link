@@ -98,13 +98,19 @@ function Protect-FrpExecutionTree {
 }
 
 function Test-FrpAiProfileAcl {
+    <#
+    .SYNOPSIS
+      Whether only SYSTEM and Administrators can change the state folder, its ancestors, and
+      the given file in it. Without a file, the folder alone.
+    #>
     param([string]$Path)
-    if (-not (Test-FrpIsWindowsHost) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    if (-not (Test-FrpIsWindowsHost)) { return $false }
+    if ($Path -and -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
     try {
         $trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
         $writeMask = [Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership
         if (-not (Test-FrpExecutionTreeAcl)) { return $false }
-        $protectedPaths = @((Get-FrpStateDir),$Path)
+        $protectedPaths = @(@((Get-FrpStateDir),$Path) | Where-Object { $_ })
         foreach ($name in $protectedPaths) {
             $item = Get-Item -LiteralPath $name -Force -ErrorAction Stop
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
@@ -185,6 +191,26 @@ function Show-FrpAiExecution {
     Write-Host 'This is the stored approval, not a live test. The Server also needs an AI Access Rule.'
 }
 
+function Resolve-FrpAiFolder {
+    <#
+    .SYNOPSIS
+      The folder as Windows writes it. Scopes are compared letter by letter, and a file is
+      opened only on a fixed disk and through no link, so only such a folder can be approved.
+    #>
+    param([string]$Path)
+    if (-not $Path) { throw 'This is not a full path of a folder.' }
+    $drive = $Path.Substring(0, 3).Replace('/', '\')
+    if ((New-Object IO.DriveInfo($drive)).DriveType -ne [IO.DriveType]::Fixed) { throw 'Only folders on a local fixed disk can be used.' }
+    $current = New-Object IO.DirectoryInfo($drive)
+    foreach ($name in @($Path.Substring(3).Split('/') | Where-Object { $_ })) {
+        $next = @($current.GetDirectories() | Where-Object { $_.Name -ieq $name })
+        if ($next.Count -ne 1) { throw 'This folder does not exist.' }
+        $current = $next[0]
+        if ($current.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'The way to it goes through a link; name the real folder.' }
+    }
+    return $current.FullName.Replace('\', '/')
+}
+
 function Set-FrpAiExecution {
     if ([Console]::IsInputRedirected) {
         Write-Host 'ERROR: the approval of AI execution needs an interactive terminal. No changes were applied.'
@@ -198,8 +224,8 @@ function Set-FrpAiExecution {
         if (-not $entry.Trim()) { continue }
         $path = ConvertTo-FrpAiWindowsPath $entry.Trim().TrimEnd([char]92, [char]47)
         if ($entry.Trim() -match '^[A-Za-z]:[\\/]?$') { $path = $entry.Trim().Substring(0, 1).ToUpperInvariant() + ':/' }
-        if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Container)) {
-            Write-Host ('ERROR: {0} is not an existing folder. No changes were applied.' -f $entry.Trim())
+        try { $path = Resolve-FrpAiFolder $path } catch {
+            Write-Host ('ERROR: {0}: {1} No changes were applied.' -f $entry.Trim(), $_.Exception.Message)
             return 1
         }
         $roots += $path
@@ -220,7 +246,7 @@ function Set-FrpAiExecution {
         Restrict-FrpFileAcl -Path $new
         [IO.File]::WriteAllText($new, (ConvertTo-Json -Compress -InputObject ([ordered]@{
             enabled = $true; account_sid = 'S-1-5-18'; allowed_roots = @($roots); allow_command_exec = $commands })))
-        Move-Item -LiteralPath $new -Destination $path -Force
+        Move-FrpFileIntoPlace -Source $new -Destination $path
     } finally { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue }
     if (-not (Get-FrpAiExecutorProfile -ForStatus)) {
         Remove-Item -LiteralPath $path -Force
@@ -286,6 +312,11 @@ namespace Drlink {
         [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
         static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle,StringBuilder buffer,uint size,uint flags);
         static IOException Failure() { return new IOException("Native file operation denied or unavailable"); }
+        // Windows said why: the number stays with the exception, a path does not.
+        static IOException Failure(int code) {
+            return new IOException("Native file operation denied or unavailable",unchecked((int)(0x80070000u|(uint)(code&0xFFFF))));
+        }
+        static IOException TooLarge() { return Failure(223); }
         static void VerifyName(SafeFileHandle handle,string path) {
             var buffer=new StringBuilder(1024);
             uint size=GetFinalPathNameByHandleW(handle,buffer,(uint)buffer.Capacity,0);
@@ -294,7 +325,7 @@ namespace Drlink {
         }
         static SafeFileHandle Open(string path, uint access, uint share, uint how, bool directory) {
             var h=CreateFileW(path, access, share, IntPtr.Zero, how, OpenReparse | (directory ? BackupSemantics : Attr), IntPtr.Zero);
-            if (h.IsInvalid) { h.Dispose(); throw Failure(); }
+            if (h.IsInvalid) { int code=Marshal.GetLastWin32Error(); h.Dispose(); throw Failure(code); }
             try {
                 Info i;
                 if (!GetFileInformationByHandle(h,out i) || (i.Attributes & Reparse)!=0 ||
@@ -390,11 +421,11 @@ namespace Drlink {
             try {
                 using(var h=Open(path,Read|Attr,1,OpenExisting,false))
                 using(var stream=new FileStream(h,FileAccess.Read)) {
-                    if (stream.Length>MaxBytes) throw Failure();
+                    if (stream.Length>MaxBytes) throw TooLarge();
                     using(var result=new MemoryStream()) {
                         byte[] b=new byte[8192]; int n;
                         while((n=stream.Read(b,0,b.Length))>0) {
-                            if (result.Length+n>MaxBytes) throw Failure();
+                            if (result.Length+n>MaxBytes) throw TooLarge();
                             result.Write(b,0,n);
                         }
                         return result.ToArray();
@@ -403,7 +434,8 @@ namespace Drlink {
             } finally { Close(parents); }
         }
         public static void WriteAll(string path,byte[] data) {
-            if (data==null || data.Length>MaxBytes) throw Failure();
+            if (data==null) throw Failure();
+            if (data.Length>MaxBytes) throw TooLarge();
             var parents=Parents(path);
             try {
                 // Inspect a present destination without following it. Missing
@@ -416,7 +448,7 @@ namespace Drlink {
                         Info i;
                         if(!GetFileInformationByHandle(check,out i) || (i.Attributes&(Reparse|Directory))!=0 || i.Links!=1) throw Failure();
                         VerifyName(check,path);
-                    } else if (err!=2) throw Failure();
+                    } else if (err!=2) throw Failure(err);
                 }
                 if (exists) {
                     // Preserve the existing file owner and ACL. An exclusive
@@ -424,7 +456,7 @@ namespace Drlink {
                     // write. Restore bounded old bytes on an ordinary error.
                     using(var h=Open(path,Read|Write|Attr,0,OpenExisting,false))
                     using(var stream=new FileStream(h,FileAccess.ReadWrite)) {
-                        if(stream.Length>MaxBytes) throw Failure();
+                        if(stream.Length>MaxBytes) throw TooLarge();
                         byte[] old=new byte[(int)stream.Length]; int offset=0;
                         while(offset<old.Length) {
                             int n=stream.Read(old,offset,old.Length-offset);
@@ -703,8 +735,54 @@ function Invoke-FrpNativeAiJob {
             default { throw 'Unsupported native AI capability' }
         }
     } catch {
-        # Do not return local exception paths, command bodies, or credentials.
-        return @{result='DENY';error='Native Agent operation rejected or unavailable'}
+        return (Get-FrpNativeAiFailure $_.Exception)
+    }
+}
+
+function Get-FrpNativeAiFailure {
+    <#
+    .SYNOPSIS
+      A fixed class and sentence for a failed AI operation. Local exception text can hold
+      paths, command bodies or credentials, so it is never returned.
+    #>
+    param([Parameter(Mandatory = $true)][Exception]$Failure)
+    $inner = $Failure
+    while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
+    $message = [string]$inner.Message
+    if ($message -match 'outside allowed scope') { return @{result='DENY';error='path is outside allowed scope'} }
+    if ($message -match 'not opted in') { return @{result='DENY';error='NOT_APPROVED: AI execution is not approved on this host. The owner runs: drlink system execution configure'} }
+    if ($message -match 'deadline expired') { return @{result='ERROR';error='EXPIRED: the time limit had passed before the operation could start'} }
+    if ($message -match 'Payload too large') { return @{result='ERROR';error='TOO_LARGE: the content is over 1 MiB'} }
+    if ($message -match 'cleanup incomplete') { return @{result='ERROR';error='CLEANUP: the command ran, but the end of its processes could not be confirmed'} }
+    if ($inner -is [IO.IOException]) {
+        switch ($inner.HResult -band 0xFFFF) {
+            { $_ -in @(2, 3) } { return @{result='NOT_FOUND';error='File does not exist'} }
+            { $_ -in @(32, 33) } { return @{result='ERROR';error='IN_USE: another program has the file open'} }
+            5 { return @{result='DENY';error='ACCESS_DENIED: Windows does not permit this for the account of the Agent'} }
+            { $_ -in @(39, 112) } { return @{result='ERROR';error='NO_SPACE: no space is left on the disk'} }
+            223 { return @{result='ERROR';error='TOO_LARGE: the file is over 1 MiB'} }
+        }
+    }
+    return @{result='DENY';error='Native Agent operation rejected or unavailable'}
+}
+
+function Send-FrpNativeAiResult {
+    <#
+    .SYNOPSIS
+      Reports the result of one job. The job has run and is never run again; only the same
+      result is offered again, for a minute, to a Server that is busy or does not answer.
+    #>
+    param([Parameter(Mandatory = $true)][hashtable]$Body, [double]$Seconds = 60)
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            $ack = Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/ai-jobs/complete' -Body $Body -TimeoutSec 15
+            if ($ack.ok -isnot [bool] -or -not $ack.ok) { throw 'AI completion not acknowledged' }
+            return
+        } catch {
+            if ((Get-FrpWorkerFailureClass $_) -cnotin @('SERVER_BUSY', 'TRANSPORT_FAILED') -or [DateTime]::UtcNow -ge $until) { throw }
+        }
+        Start-Sleep -Milliseconds ([int][Math]::Min(5000, 200 * [Math]::Pow(2, [Math]::Min($attempt, 10))))
     }
 }
 
@@ -728,8 +806,7 @@ function Invoke-FrpNativeAiWorkerStep {
         $result = Invoke-FrpNativeAiJob -Job $job -Profile $current
         # Never run the job again on completion failure. The Server owns its
         # attempt/claim token and terminal recovery state.
-        $ack = Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/ai-jobs/complete' -Body @{id=[string]$job.id;claim_token=[string]$job.claim_token;attempt_id=[string]$job.attempt_id;result=$result} -TimeoutSec 15
-        if ($ack.ok -isnot [bool] -or -not $ack.ok) { throw 'AI completion not acknowledged' }
+        Send-FrpNativeAiResult @{id=[string]$job.id;claim_token=[string]$job.claim_token;attempt_id=[string]$job.attempt_id;result=$result}
     }
     return $true
 }
@@ -911,7 +988,7 @@ function Invoke-FrpLifecycleWorkerCycle {
 function Get-FrpWorkerStatusPath { Join-Path (Get-FrpStateDir) 'lifecycle-worker-status.json' }
 function Test-FrpWorkerReceiptClass {
     param([string]$Value)
-    return ($Value -cin @('NOT_TESTED','NOT_ENROLLED','SYNC_OK','SYNC_FAILED','CLAIM_OK','LOCAL_PROFILE_UNAVAILABLE','INTEGRITY_FAILED','AUTH_OR_REQUEST_REJECTED','TRANSPORT_FAILED','WORKER_FAILED'))
+    return ($Value -cin @('NOT_TESTED','NOT_ENROLLED','SYNC_OK','SYNC_FAILED','CLAIM_OK','LOCAL_PROFILE_UNAVAILABLE','INTEGRITY_FAILED','AUTH_OR_REQUEST_REJECTED','TRANSPORT_FAILED','SERVER_BUSY','WORKER_FAILED'))
 }
 
 function Write-FrpWorkerStatus {
@@ -921,7 +998,8 @@ function Write-FrpWorkerStatus {
     $tmp = $null
     try {
         if (-not (Test-FrpWorkerReceiptClass $Lifecycle) -or -not (Test-FrpWorkerReceiptClass $Ai)) { return }
-        if (-not (Test-FrpAiProfileAcl (Get-FrpAiExecutorProfilePath))) { return }
+        # A host without approved AI execution has no profile, but its connection has a state as well.
+        if (-not (Test-FrpAiProfileAcl)) { return }
         $path = Get-FrpWorkerStatusPath
         $tmp = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
         $body = @{ timestamp=[DateTimeOffset]::UtcNow.ToString('o'); lifecycle=$Lifecycle; ai=$Ai }
@@ -943,8 +1021,8 @@ function Write-FrpWorkerStatus {
 function Get-FrpWorkerReceipt {
     $receipt = [pscustomobject]@{Valid=$false;Lifecycle='NOT_TESTED';Ai='NOT_TESTED';Text='NOT TESTED (no worker receipt)'}
     try {
-        if (-not (Test-FrpAiProfileAcl (Get-FrpAiExecutorProfilePath))) {
-            $receipt.Text='NOT TESTED (local profile unavailable)'; return $receipt
+        if (-not (Test-FrpAiProfileAcl)) {
+            $receipt.Text='NOT TESTED (the state folder is not protected)'; return $receipt
         }
         $item = Get-Item -LiteralPath (Get-FrpWorkerStatusPath) -Force -ErrorAction Stop
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint -or $item.Length -gt 4096) {

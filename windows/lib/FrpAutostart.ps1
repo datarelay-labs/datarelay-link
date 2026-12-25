@@ -240,7 +240,7 @@ function Install-FrpAutostartTask {
     }
     $tmp = "$marker.tmp"
     ($payload | ConvertTo-Json) | Set-Content -LiteralPath $tmp
-    Move-Item -LiteralPath $tmp -Destination $marker -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $marker
     if (-not (Test-FrpAutostartHealthy -TaskName $TaskName)) {
         throw 'ERROR: autostart task exists but is not a SYSTEM boot task at the installed product path'
     }
@@ -291,7 +291,7 @@ function Test-FrpLifecycleTaskHealthy {
         $workerMatch = ($xml -match [regex]::Escape($expectedWorker)) -or
             ($workerEsc -and $xml -match [regex]::Escape($workerEsc))
         return ($xml -match 'S-1-5-18' -and $xml -match 'BootTrigger' -and
-            $workerMatch -and $xml -match '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>')
+            $xml -notmatch '<Enabled>\s*false\s*</Enabled>' -and $workerMatch -and $xml -match '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>')
     }
     try {
         $raw = Get-Content -LiteralPath (Get-FrpAutostartMarkerPath -TaskName $TaskName) -Raw | ConvertFrom-Json
@@ -300,6 +300,26 @@ function Test-FrpLifecycleTaskHealthy {
             [bool]$raw.lifecycle -and
             [string]$raw.run -match [regex]::Escape($expectedWorker))
     } catch { return $false }
+}
+
+function Repair-FrpLifecycleTask {
+    <#
+    .SYNOPSIS
+      Registers a missing or changed task, and starts one that is right but not running. A task
+      that runs is left alone: the caller can be that very worker.
+    #>
+    if (-not (Test-FrpLifecycleTaskHealthy)) { Install-FrpLifecycleTask | Out-Null; return }
+    if (-not (Test-FrpIsWindowsHost)) { return }
+    $name = Get-FrpLifecycleTaskName
+    # The state as a number: what schtasks prints is translated.
+    try {
+        $service = New-Object -ComObject Schedule.Service
+        $service.Connect()
+        $state = [int]$service.GetFolder('\').GetTask($name).State
+    } catch { return }
+    if ($state -ne 3) { return } # 3 = ready: registered, enabled, and not running
+    $run = Invoke-FrpSchtasks -ArgString ('/Run /TN "{0}"' -f $name)
+    if ($run.ExitCode -ne 0) { throw 'ERROR: failed to start lifecycle task' }
 }
 
 function Uninstall-FrpLifecycleTask {

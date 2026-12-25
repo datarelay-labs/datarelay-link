@@ -14,6 +14,7 @@ function Get-FrpInteractivePaths {
         'system info', 'system version', 'system pause', 'system resume', 'system restart',
         'system synchronize', 'system autostart', 'system autostart enable', 'system autostart disable',
         'system update product', 'system update engine', 'system diagnostics', 'system support-bundle',
+        'system execution', 'system execution status', 'system execution configure', 'system execution withdraw',
         'system export configuration <FILE>', 'system diff configuration <FILE>',
         'system apply configuration <FILE>', 'system uninstall',
         'help', 'help commands', 'help workflows', 'help system', 'help remote-service',
@@ -276,7 +277,11 @@ function Invoke-FrpInteractiveRemoteWizard {
     if (-not $Name) { return }
     $existing = $null
     try { $existing = Get-FrpV24RemoteRecord -Name $Name } catch { }
-    $pending = Get-FrpV24PendingWebRecord -Name $Name -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained
+    try { $pending = Get-FrpV24PendingWebRecord -Name $Name -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained }
+    catch {
+        Write-Host ('ERROR: the stored list of the Server cannot be read ({0}). Run: system synchronize' -f $_.Exception.Message)
+        return
+    }
     $catalog=$null
     if ($pending -or -not $existing) {
         try {
@@ -419,7 +424,7 @@ function Invoke-FrpInteractiveMenu {
                 }
             }
             '4' {
-                $ops = @('info','version','diagnostics','synchronize','pause','resume','restart','autostart','autostart enable','autostart disable','update product','update engine','support-bundle','uninstall')
+                $ops = @('info','version','diagnostics','synchronize','pause','resume','restart','autostart','autostart enable','autostart disable','update product','update engine','support-bundle','execution status','execution configure','execution withdraw','uninstall')
                 for ($i=0; $i -lt $ops.Count; $i++) { Write-Host ("  {0}. {1}" -f ($i+1),$ops[$i]) }
                 Write-Host '  0. Back'
                 $action = Read-FrpInteractiveLine -Prompt 'Select: ' -NoCompletion

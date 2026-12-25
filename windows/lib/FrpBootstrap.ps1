@@ -190,7 +190,7 @@ function Confirm-FrpWindowsSourceProvenance {
     }
     $path = Join-Path (Get-FrpWindowsRoot) 'source-provenance.json'
     [IO.File]::WriteAllText("$path.tmp", ($provenance | ConvertTo-Json))
-    Move-Item -LiteralPath "$path.tmp" -Destination $path -Force
+    Move-FrpFileIntoPlace -Source "$path.tmp" -Destination $path
     $script:FrpVerifiedBootstrapDigest = $digest
 }
 
@@ -327,7 +327,7 @@ function Write-FrpInstalledVersion {
         "FRP_SHA256_WINDOWS_AMD64=$EngineSha256", 'ROLE=AgentHost',
         "RELEASE_CHANNEL=$channel", "SOURCE_HEAD=$source", "CONTENT_SOURCE_HEAD=$content") -join "`n"
     [IO.File]::WriteAllText((Get-FrpVersionPath) + '.tmp', $text + "`n")
-    Move-Item -LiteralPath ((Get-FrpVersionPath) + '.tmp') -Destination (Get-FrpVersionPath) -Force
+    Move-FrpFileIntoPlace -Source ((Get-FrpVersionPath) + '.tmp') -Destination (Get-FrpVersionPath)
 }
 
 function Expand-FrpZipSafe {
@@ -366,7 +366,7 @@ function Expand-FrpZipSafe {
             $es = $target.Open()
             try { $es.CopyTo($fs) } finally { $es.Dispose() }
         } finally { $fs.Dispose() }
-        Move-Item -LiteralPath $tmp -Destination $outPath -Force
+        Move-FrpFileIntoPlace -Source $tmp -Destination $outPath
         return $outPath
     } finally {
         $zip.Dispose()
@@ -1369,6 +1369,7 @@ function Invoke-FrpClientApplyDraftLocked {
     }
 
     Remove-Item -LiteralPath $draftPath -Force -ErrorAction SilentlyContinue
+    Remove-FrpOldBackup -Prefix 'apply'
     Write-Host 'Applied pending changes.'
     Write-Host 'LOCAL_ROLLBACK=N/A'
     Write-Host 'SERVER_ROLLBACK=N/A'

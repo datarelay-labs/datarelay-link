@@ -216,10 +216,13 @@ value; `job-timeout inherit` clears the Rule cap.
 
 ```text
 set remote-access allow-ssh source office destination ubuntu-prod service ssh expires 24h enabled
-set internet-access allow-update source office destination vendor-updates service https expires 2027-12-31T09:00:00+09:00 enabled
+set internet-access allow-update source office destination update-server service https expires 2026-12-31T09:00:00+09:00 enabled
 set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only expires never
-set ai-access managed-run source automation-ai destination ubuntu-prod permission operations job-timeout 1800 enabled
+set ai-access managed-run source automation-ai destination ubuntu-prod permission run-commands job-timeout 1800 enabled
 ```
+
+Every operand is the name of an object or group: `update-server` is a Network Object with the address
+`updates.example.com`, `run-commands` a Permission Object with `command-exec`.
 
 - `expires 24h` (`<n>m`, `<n>h`, `<n>d`) is resolved once, when the change is committed, and stored as a UTC
   absolute time. `expires <RFC3339 with offset>` is stored as that instant in UTC. `expires never` clears it.
@@ -320,7 +323,7 @@ lists the request result (`PENDING`, `APPLIED`, or `FAILED`) separately from run
 health. A queued request is not a working endpoint. A disconnected or older
 Agent may leave a request pending; do not assume success. Concurrent local
 configuration changes reject the queued edit instead of overwriting them.
-Existing TCP/Fixed TCP Service Objects and Groups are selected in the wizard (UDP and
+Existing TCP/Fixed TCP Service Objects are selected in the wizard (UDP and
 other unsupported choices are not offered), and a missing Service Object can be
 created inline. An Apply that changes nothing writes no revision. Existing access policies
 remain unchanged; test the appropriate policy and real traffic independently.
@@ -464,8 +467,9 @@ system uninstall
 ```
 
 `system history` shows the commands typed in the current interactive session,
-without secrets, and `system clear` clears the screen. Both exist on Server and
-Agent and change nothing.
+without secrets, and `system clear` clears the screen. Both exist on Server and on
+Linux and macOS Agents and change nothing. A Windows Agent has neither: PowerShell
+has `Get-History` and `Clear-Host`.
 
 Software rollback (Server only) returns a host to the release it ran before its
 last successful `system update product`. `system update check-rollback` is read-only
@@ -751,7 +755,7 @@ Hosts without approvals (Server): `system execution exception [status | approve 
 
 **Three different accounts (never conflate them):** (1) the *installer account* is the OS account that ran the Agent installer; it only installs and never decides what an AI may use. (2) the *host-approved account* is chosen on the host itself with `system execution configure` and is the complete set of accounts that host will ever launch for a remote job. (3) the *AI-Access-allowed account* is what a Rule's `accounts`/`default-account` (or `execution host-default`) permits for one AI Identity on one target. A job runs only when the account is in both (2) and (3). The default is a normal nonadministrative account. `root` is used only when both the host approval and the AI Access Rule explicitly list it, and only in its own separate job. Missing approval or a missing Rule choice is a denial: no automatic escalation, and no retry as another account.
 
-The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; only This Server Rules include allowed execution accounts and a default. Managed Hosts keep existing Agent execution with centrally managed AI Access and no additional Agent configuration. System owns shared infrastructure and the local Server execution safety ceiling, not a second independent user-facing account wizard. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. These are target requirements pending exact-candidate implementation and E2E.
+The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; Rules for This Server and for Managed Hosts include allowed execution accounts and a default, out of those that the owner approved on that host. System owns shared infrastructure and the local Server execution safety ceiling, not a second independent user-facing account wizard. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. These are target requirements pending exact-candidate implementation and E2E.
 
 
 ```text
@@ -839,7 +843,9 @@ named in "Documented automation options" above exist.
 `--json` on a command that only reads prints one JSON object instead of text. It is
 available on every `show` command, `system version`, `system revisions`,
 `system certificate status` and `system certificate remote-service status`
-(`system diagnostics --json` keeps its own format).
+(`system diagnostics --json` keeps its own format). Windows Agents have no `--json`; the same
+facts are on the Server (`show agents --json`, `show remote-services --json`). There, `--yes`
+answers `system apply configuration`, `system uninstall` and `unset remote-service`.
 
 ```json
 {"schema": "drlink.cli/v1", "command": "show network-object office", "role": "server",
@@ -862,6 +868,10 @@ answers with yes. Inherited environment variables never do. `system restore`,
 | 0 | Done, or answered |
 | 1 | Refused or failed: wrong role, not found, not confirmed, not possible now |
 | 2 | Not a valid command: unknown word, missing or extra argument, unknown option |
+| 3 | `system update rollback` only: the return failed and the running release was recovered |
+| 4 | `system update rollback` only: the recovery failed as well; the output names the actual state |
+
+Leaving a wizard or a menu without a change ends with 0.
 | 3, 4 | Only `system update rollback`: the return failed; 3 = the present release was recovered, 4 = it was not |
 
 ## 18. Obsolete intermediate grammar
