@@ -636,6 +636,15 @@ class ManagedHostJobTests(_JobFixture):
         self.assertEqual(self.bridge.sweep_managed_jobs(), 0)
         time.sleep(0.5)
         self.assertEqual(self._supervisor_state(job_id), "RUNNING")
+        # Nobody asked for these looks, so the log of what the AI did does not list them.
+        def recorded():
+            return self.plane.conn.execute("SELECT COUNT(*) FROM ai_activity").fetchone()[0]
+        before = recorded()
+        for _ in range(3):
+            self.assertEqual(self.bridge.sweep_managed_jobs(), 0)
+        self.assertEqual(recorded(), before)
+        self.call("job_poll", job_id=job_id, stdout_cursor=0, stderr_cursor=0, wait_ms=0)
+        self.assertGreater(recorded(), before)
         self.call("job_stop", job_id=job_id)
 
     def test_sweeper_observes_terminal_authorized_job_and_releases_server_quota(self):
