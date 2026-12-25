@@ -597,7 +597,10 @@ class ManagedHostJobTests(_JobFixture):
     def test_sweeper_stops_unattended_job_after_grant_revocation_once(self):
         kept = self.start("sleep 60")["job_id"]
         revoked_job = self.start("sleep 61")["job_id"]
+        count = lambda: self.plane.conn.execute("SELECT COUNT(*) FROM ai_activity").fetchone()[0]
+        before = count()
         self.assertEqual(self.bridge.sweep_managed_jobs(), 0)  # nothing revoked yet
+        self.assertEqual(count(), before, "looking after a job is no activity of the AI")
         # Revoke the whole grant: both of this principal's jobs lose authorization.
         v24.set_ai_access_rule(self.plane, "ops-run", mode="whitelist", source="ops",
                                destination=HOST, permission="run", enabled=False, oneshot=True)

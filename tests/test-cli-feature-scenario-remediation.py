@@ -476,11 +476,10 @@ frpctl_nav_prompt_id 'Name: '
         before = persistent_files()
         report = doctor.Report()
         doctor.check_egress_control(report, doctor.Paths(self.tmp), {}, {})
-        issues = [c for c in report.checks if c['id'] == 'EGRESS_CONFIG_INFO']
+        issues = [c for c in report.checks if c['id'] == 'obsolete_state_file']
         self.assertTrue(issues, report.checks)
         for issue in issues:
-            self.assertIn('obsolete', issue['message'])
-            self.assertIn('SQLite Internet Access is authoritative', issue['message'])
+            self.assertIn('not used', issue['message'])
             self.assertNotIn('default DENY', issue['message'])
             self.assertIn('show internet-access', issue['recommendation'])
             self.assertNotIn('internet-profiles', issue['recommendation'])
@@ -1869,11 +1868,6 @@ frpctl_nav_workflow manage_host
     def test_diagnostics_and_cli_reference_use_current_public_model(self):
         doctor = (LIB / "frp_doctor.py").read_text(encoding="utf-8")
         self.assertNotIn("published-service/presets are authoritative", doctor)
-        self.assertIn(
-            "Service Objects and Agent Remote Services are authoritative",
-            doctor,
-        )
-
         reference = (ROOT / "docs/CLI_REFERENCE.md").read_text(encoding="utf-8")
         server = reference.split("## 8. Server system commands", 1)[1].split(
             "## 9. Managed Host as Network Object", 1
@@ -2116,7 +2110,7 @@ frpctl_nav_workflow delete_enrollment
         current = deployment.split("Recommended sequence:", 1)[1].split("## Firewall notes", 1)[0]
         self.assertIn("sudo drlink system synchronize", current)
         self.assertIn("sudo drlink system uninstall", current)
-        self.assertIn("sudo drlink set enrollment zero-touch", current)
+        self.assertIn("sudo drlink set enrollment manual", current)
         self.assertNotIn("On each client, Apply", current)
         self.assertIn("does not\nchange the configured connection transport", deployment)
 

@@ -1198,7 +1198,7 @@ def _verb_help(verb, role):
             "  release service <CLIENT> <SERVICE>\n\n"
             "release returns public port reservations. It is not revoke or unset.\n"
         ),
-        "restore": "Restore\n=======\n\nUsage:\n  restore backup <BACKUP>\n",
+        "restore": "Restore\n=======\n\nUsage:\n  system restore <FILE>\n",
         "add": (
             "Add\n===\n\nUsage:\n"
             "  add client <CLIENT> group <GROUP>\n"
@@ -2325,7 +2325,8 @@ def _canonical_result(tokens, role, names=None):
             return internal, None
     problem = CATALOG.strict_error(work)
     if problem:
-        if "flag" in problem or "required flag" in problem or problem.startswith("missing value for -"):
+        # The message quotes what was typed, so only the words themselves show an option.
+        if problem.startswith("missing value for -") or any(str(token).startswith("-") for token in work):
             return None, public_option_rejection(work + ["--"]) or {
                 "status": "error",
                 "exit_code": 2,
@@ -3008,7 +3009,7 @@ def _match_show(tokens, role, names=None):
             return incomplete("Unexpected arguments.", ["show service-profiles"])
         return {"status": "ok", "action": "show_profiles"}
     if resource == "backups":
-        return incomplete("Use create backup / restore backup.", ["create backup", "restore backup <path>"])
+        return incomplete("Use system backup / system restore.", ["system backup", "system restore <FILE>"])
     if resource == "egress-profile":
         if len(tokens) < 3:
             return incomplete("Missing egress profile selector.", ["show egress-profile <PROFILE>"])
@@ -3876,8 +3877,8 @@ def _match_restore(tokens, role, names=None):
         return rejection
     if len(tokens) == 1 or (len(tokens) == 2 and tokens[1] == "backup"):
         if len(tokens) == 1:
-            return incomplete("Missing resource.", ["restore backup <path>"], ["backup"])
-        return incomplete("Missing backup path.", ["restore backup <path>"])
+            return incomplete("Missing resource.", ["system restore <FILE>"], ["backup"])
+        return incomplete("Missing backup path.", ["system restore <FILE>"])
     rest=tokens[2:] if tokens[1]=="backup" else tokens[1:]
     if len(rest)==2 and rest[1]=="withdraw-execution":
         return {"status":"ok","action":"restore_backup","path":rest[0],
@@ -5107,10 +5108,8 @@ def _canonical_completion(
         topics = list(canonical_verbs(role)) + ["workflows", "commands"]
         if len(filled) == 1:
             return _filter(topics, prefix)
-        if filled[1] == "show" and len(filled) == 2:
-            return _filter(_show_resources(role), prefix)
-        if filled[1] == "set" and len(filled) == 2:
-            return _filter(_set_resources(role), prefix)
+        if len(filled) == 2 and filled[1] in canonical_verbs(role):
+            return _filter(_catalog_children(filled[1], role), prefix)
         return []
     if verb == "show":
         if len(filled) == 1:

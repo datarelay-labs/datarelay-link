@@ -13,7 +13,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
-import drlink_control_cli as control_cli  # noqa: E402
 import drlink_service_diagnosis as diag  # noqa: E402
 import drlink_v24_cli as v24cli  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
@@ -116,9 +115,9 @@ class ShowViewIntegrationTests(unittest.TestCase):
         return buf.getvalue()
 
     def test_show_internet_includes_diagnosis_without_new_command(self):
-        text = self._capture(control_cli._show_internet_status, self.plane)
+        text = self._capture(v24cli.handle_show, self.plane, ["internet-access"])
         self.assertIn("Diagnosis:", text)
-        self.assertIn("First failing stage: Source/destination policy", text)
+        self.assertIn("First failing stage: Proxy", text)
         self.assertIn("DNS=NOT TESTED", text)
 
     def test_show_ai_access_includes_diagnosis(self):
@@ -127,8 +126,8 @@ class ShowViewIntegrationTests(unittest.TestCase):
         self.assertIn("Endpoint/TLS=NOT TESTED", text)
 
     def test_existing_internet_status_lines_preserved(self):
-        text = self._capture(control_cli._show_internet_status, self.plane)
-        for key in ("Readiness", "Policy mode", "Proxy endpoint"):
+        text = self._capture(v24cli.handle_show, self.plane, ["internet-access"])
+        for key in ("Policy readiness", "Mode", "Proxy endpoint"):
             self.assertIn(key, text)
 
 

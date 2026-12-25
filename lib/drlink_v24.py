@@ -542,9 +542,11 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
                     "VALUES (?, NULL, 'enabled', 1, ?)",
                     (plane, now),
                 )
-        # Seed common service objects if empty.
-        count = conn.execute("SELECT COUNT(*) FROM service_objects").fetchone()[0]
-        if int(count or 0) == 0:
+        # Common service objects for a new catalog. Later the catalog is the operator's, an empty one too.
+        seeded = conn.execute("SELECT 1 FROM system_meta WHERE key='service_objects_seeded'").fetchone()
+        if seeded is None:
+            conn.execute("INSERT INTO system_meta(key,value) VALUES ('service_objects_seeded','1')")
+        if seeded is None and conn.execute("SELECT 1 FROM service_objects LIMIT 1").fetchone() is None:
             seeds = (
                 ("ssh", "tcp", 22),
                 ("http", "tcp", 80),
@@ -700,6 +702,7 @@ def _agent_remote_service_mgmt_snapshot(
         "target_port": target_port,
         "target_mode": target_mode,
         "endpoint_port": endpoint_port,
+        "public_hostname": _row_get(row, "public_hostname") or "",
         # Compensation/replay must not invent verification from persisted HEALTHY.
         "runtime_verified": bool(_row_get(row, "runtime_verified")),
     }
@@ -847,6 +850,8 @@ def _compensate_agent_mgmt_effect(mgmt, item: dict, *, root: Optional[str] = Non
             target_host=str(item.get("target_host") or "127.0.0.1"),
             target_port=int(item.get("target_port") or 0),
             target_mode=str(item.get("target_mode") or "self"),
+            # An empty name takes a name away that the failed change had given.
+            public_hostname=str(item.get("public_hostname") or ""),
             preserve_endpoint_port=int(endpoint_port) if endpoint_port is not None else None,
             runtime_verified=bool(item.get("runtime_verified", False)),
         )
@@ -1366,17 +1371,18 @@ def _rule_is_enabled(plane_db, plane: str, name: str) -> bool:
     return bool(row and row["enabled"])
 
 
-def blacklist_last_rule_impact(
+def blacklist_rule_impact(
     plane_db,
     family: str,
     rule_name: str,
     *,
     disabling: bool = False,
 ) -> Optional[dict]:
-    """Return access-broadening impact when this removes the last BLACKLIST block.
+    """Return access-broadening impact when this removes a BLACKLIST block.
 
-    Applies to delete or disable of the final enabled BLACKLIST rule while
-    enforcement is enabled. Matches the policy disable/reset confirmation model.
+    Applies to delete or disable of an enabled BLACKLIST rule while enforcement
+    is enabled: what the rule blocked is allowed afterwards, whether or not
+    other rules stay. Matches the policy disable/reset confirmation model.
     """
     plane = _plane_key(family)
     pol = get_access_policy(plane_db, plane)
@@ -1387,10 +1393,18 @@ def blacklist_last_rule_impact(
     if not _rule_is_enabled(plane_db, plane, rule_name):
         return None
     enabled = _count_blocking_rules(plane_db, plane)
-    if enabled != 1:
-        return None
     title = _access_family_title(plane)
     action = "disabling" if disabling else "removing"
+    if enabled > 1:
+        return {
+            "access_broadened": True,
+            "access_narrowed": False,
+            "warning": "This change broadens %s by %s a BLACKLIST blocking Rule." % (title, action),
+            "affected_rules": [rule_name],
+            "before": "BLACKLIST / Enforcement ENABLED / Effective blocking rules: %d" % enabled,
+            "after": "BLACKLIST / Effective blocking rules: %d / what only '%s' blocked: ALLOW"
+            % (enabled - 1, rule_name),
+        }
     return {
         "access_broadened": True,
         "access_narrowed": False,
@@ -1453,7 +1467,7 @@ def last_enabled_rule_mutation_impact(
     disabling: bool = False,
 ) -> Optional[dict]:
     """BLACKLIST broadening or WHITELIST DENY ALL outage impact for rule mutation."""
-    return blacklist_last_rule_impact(
+    return blacklist_rule_impact(
         plane_db, family, rule_name, disabling=disabling
     ) or whitelist_last_rule_impact(
         plane_db, family, rule_name, disabling=disabling
@@ -1489,8 +1503,34 @@ def _selector_token_changed(current: Optional[str], desired: Optional[str]) -> b
 def _paths_changed(current: list[str], desired: Optional[list[str]]) -> bool:
     if desired is None:
         return False
-    return {str(p).strip().lower() for p in (current or [])} != {
-        str(p).strip().lower() for p in desired
+    return {str(p).strip() for p in (current or [])} != {str(p).strip() for p in desired}
+
+
+def _expiry_extension_impact(existing, expires: Optional[str], title: str, enabled: Optional[bool]) -> Optional[dict]:
+    """A Rule that ended or will end allows for longer: the same decision as a new one."""
+    import drlink_rule_expiry
+
+    if expires is None or not (bool(existing["enabled"]) if enabled is None else enabled):
+        return None
+    current = drlink_rule_expiry.row_expires_at(existing)
+    if not current:
+        return None
+    try:
+        desired = drlink_rule_expiry.parse_expires(expires)
+    except ValueError:
+        return None  # the write refuses it with the reason
+    if desired is not None and desired <= current:
+        return None
+    over = drlink_rule_expiry.is_expired(current)
+    return {
+        "access_broadened": True,
+        "access_narrowed": False,
+        "requires_confirmation": True,
+        "warning": "This change broadens %s by %s Rule '%s'."
+        % (title, "bringing back the expired" if over else "extending the time of", existing["name"]),
+        "affected_rules": [existing["name"]],
+        "before": "Rule %s %s" % ("expired at" if over else "expires at", current),
+        "after": "Rule expires at %s" % desired if desired else "Rule never expires",
     }
 
 
@@ -1503,6 +1543,7 @@ def access_rule_update_security_impact(
     destination: Optional[str] = None,
     service: Optional[str] = None,
     enabled: Optional[bool] = None,
+    expires: Optional[str] = None,
 ) -> Optional[dict]:
     """Security impact for Remote/Internet Rule mutation (enable / selector change).
 
@@ -1553,6 +1594,10 @@ def access_rule_update_security_impact(
             "before": "WHITELIST / Rule disabled / matching flows DENY",
             "after": "WHITELIST / Rule enabled / matching flows ALLOW",
         }
+
+    extension = _expiry_extension_impact(existing, expires, title, enabled)
+    if extension is not None and mode == "whitelist":
+        return extension
 
     if mode == "blacklist" and effectively_enabled and selector_changed:
         return {
@@ -1632,6 +1677,7 @@ def ai_access_rule_update_security_impact(
     permission: Optional[str] = None,
     paths: Optional[list[str]] = None,
     enabled: Optional[bool] = None,
+    expires: Optional[str] = None,
 ) -> Optional[dict]:
     """Security impact for AI Access Rule mutation (enable / selector change)."""
     existing = plane_db.conn.execute(
@@ -1716,6 +1762,10 @@ def ai_access_rule_update_security_impact(
             "before": "WHITELIST / Rule disabled / matching operations DENY",
             "after": "WHITELIST / Rule enabled / matching operations ALLOW",
         }
+
+    extension = _expiry_extension_impact(existing, expires, title, enabled)
+    if extension is not None and mode == "whitelist":
+        return extension
 
     if mode == "blacklist" and effectively_enabled and selector_changed:
         return {
@@ -2855,6 +2905,32 @@ def display_network_type(store_type: str) -> str:
     return NETWORK_DISPLAY.get(str(store_type), str(store_type))
 
 
+def _reviewed_row(table: str, row) -> Optional[dict]:
+    """The version that the caller read and showed: a change made since then is not overwritten."""
+    return None if row is None else {"rows": [(table, row["id"], int(row["row_version"]))]}
+
+
+def _refuse_concurrent_creation(now, reviewed) -> None:
+    if now is not None and reviewed is None:
+        from drlink_control_plane import ConcurrencyError
+        raise ConcurrencyError("Another administrator created it while you were editing.\nNo changes were applied.\n"
+                               "Review current state and retry.")
+
+
+def _refuse_group_that_a_rule_cannot_use(plane_db, group_id: str, name: str) -> None:
+    """A Rule accepted this group with its earlier members; the new ones have to fit the same places."""
+    for field, table in (("source", "rule_sources"), ("destination", "rule_destinations")):
+        for row in plane_db.conn.execute(
+            "SELECT r.name, r.plane FROM %s x JOIN policy_rules r ON r.id = x.rule_id "
+            "WHERE x.ref_kind = 'group' AND x.ref_id = ? ORDER BY r.name" % table, (group_id,)
+        ).fetchall():
+            try:
+                _resolve_network_selector(plane_db, name, plane=row["plane"], field=field)
+            except ControlPlaneError as exc:
+                raise ControlPlaneError("%s\n\n%s Access Rule '%s' uses this group as its %s." % (
+                    exc, "Remote" if row["plane"] == "remote" else "Internet", row["name"], field)) from None
+
+
 def set_network_object(
     plane_db,
     name: str,
@@ -3030,10 +3106,10 @@ def set_network_group(
                 cli_error("Network Group is incomplete.", expected="  members")
             )
         member_list = list(members)
+        existing_pre = plane_db.get_object_group(name)
         impact = referenced_selector_mutation_security_impact(
             plane_db, kind="network-group", name=name, members=member_list
         )
-        existing_pre = plane_db.get_object_group(name)
         if existing_pre is not None:
             current_members = [
                 str(m["name"])
@@ -3053,6 +3129,7 @@ def set_network_group(
                 desired.append((kind, ref["id"], mem))
 
             existing = plane_db.get_object_group(name)
+            _refuse_concurrent_creation(existing, existing_pre)
             now = utc_now_iso()
             if existing:
                 gid = existing["id"]
@@ -3079,6 +3156,7 @@ def set_network_group(
                     "VALUES (?, ?, ?)",
                     (gid, kind, member_id),
                 )
+            _refuse_group_that_a_rule_cannot_use(plane_db, gid, name)
             return {
                 "entity": {"type": "object-group", "id": gid, "name": name},
                 "operation": op,
@@ -3089,6 +3167,7 @@ def set_network_group(
             "set network group",
             write,
             impact=impact,
+            expected=_reviewed_row("object_groups", existing_pre),
             confirm=confirm,
         )
         out = {"operation": "set", "name": name}
@@ -3144,6 +3223,22 @@ def validate_service_application(stype: str, application: str) -> str:
     if stype != "tcp":
         raise ControlPlaneError("Service Object application requires ordinary TCP")
     return application
+
+
+def _with_affected_remote_services(impact, refs, name: str, old_port, new_port) -> Optional[dict]:
+    """The Remote Services that connect to another port of their target from now on."""
+    moved = sorted({str(ref.get("display")) for ref in refs if ref.get("section") == "Remote Services"})
+    if not moved or int(old_port) == int(new_port):
+        return impact
+    out = dict(impact or {"access_broadened": False, "access_narrowed": False, "affected_rules": []})
+    out["requires_confirmation"] = True
+    out["affected_remote_services"] = moved
+    text = "Service Object '%s' is used by %d Remote Service(s), which then connect to port %s instead of %s:\n%s" % (
+        name, len(moved), new_port, old_port, "\n".join("  %s" % item for item in moved))
+    out["warning"] = "%s\n%s" % (out["warning"], text) if out.get("warning") else text
+    out.setdefault("before", "Target port %s" % old_port)
+    out.setdefault("after", "Target port %s; public ports stay the same" % new_port)
+    return out
 
 
 def set_service_object(
@@ -3238,6 +3333,7 @@ def set_service_object(
             )
             if impact is None and str(existing["type"]) == stype and int(existing["port"]) == int(port) and existing["application"] == app:
                 return {"operation": "noop", "name": name}
+            impact = _with_affected_remote_services(impact, refs, name, existing["port"], port)
 
             def write():
                 plane_db.conn.execute(
@@ -3266,6 +3362,7 @@ def set_service_object(
                 write,
                 impact=impact,
                 confirm=confirm,
+                expected=_reviewed_row("service_objects", existing),
             )
 
         assert_service_public_name_available(plane_db, name, creating="object")
@@ -3593,7 +3690,9 @@ def format_references_view(refs: list[dict]) -> str:
                 section = "Remote Services"
             else:
                 section = "Other"
-        label = str(ref.get("name") or ref.get("display") or "").strip()
+        # Many hosts have a service of the same name: the display names the host as well.
+        first, second = ("display", "name") if section == "Remote Services" else ("name", "display")
+        label = str(ref.get(first) or ref.get(second) or "").strip()
         if ":" in label and label.split(":", 1)[0].strip() in (
             "Remote Access",
             "Internet Access",
@@ -3698,10 +3797,10 @@ def set_service_group(
     if members is None:
         raise ControlPlaneError(cli_error("Service Group is incomplete.", expected="  members"))
 
+    existing_pre = get_service_group(plane_db, name)
     impact = referenced_selector_mutation_security_impact(
         plane_db, kind="service-group", name=name, members=list(members)
     )
-    existing_pre = get_service_group(plane_db, name)
     if existing_pre is not None:
         current_members = [
             r["name"]
@@ -3717,6 +3816,7 @@ def set_service_group(
 
     def write():
         existing = get_service_group(plane_db, name)
+        _refuse_concurrent_creation(existing, existing_pre)
         now = utc_now_iso()
         if existing:
             gid = existing["id"]
@@ -3745,6 +3845,15 @@ def set_service_group(
                 "INSERT OR IGNORE INTO service_group_members(group_id, service_object_id) VALUES (?, ?)",
                 (gid, sobj["id"]),
             )
+        has_udp, udp_name = service_ref_has_udp(plane_db, name)
+        used_by = plane_db.conn.execute(
+            "SELECT r.name, r.plane FROM rule_service_refs x JOIN policy_rules r ON r.id = x.rule_id "
+            "WHERE x.ref_kind = 'service_group' AND x.ref_id = ? ORDER BY r.name", (gid,)).fetchone()
+        if has_udp and used_by is not None:
+            raise ControlPlaneError(cli_error(
+                "Service Group '%s' cannot contain the UDP Service Object '%s': %s Access Rule '%s' uses this group, "
+                "and only TCP can be selected there."
+                % (name, udp_name, "Remote" if used_by["plane"] == "remote" else "Internet", used_by["name"])))
         # Membership edits must refresh materialized policy services for referencing rules.
         rematerialize_dependent_rules_for_service_group(plane_db, gid)
         return {"entity": {"type": "service-group", "id": gid, "name": name}, "operation": op}
@@ -3754,6 +3863,7 @@ def set_service_group(
         "set service group",
         write,
         impact=impact,
+        expected=_reviewed_row("service_groups", existing_pre),
         confirm=confirm,
     )
 
@@ -4033,10 +4143,10 @@ def set_permission_object(
         cleaned.append(perm)
     _refuse_misleading_permission_name(name, "Permission Object", set(cleaned))
 
+    existing_pre = get_permission_object(plane_db, name)
     impact = referenced_selector_mutation_security_impact(
         plane_db, kind="permission-object", name=name, permissions=cleaned
     )
-    existing_pre = get_permission_object(plane_db, name)
     if existing_pre is not None:
         current_perms = [
             r["permission"]
@@ -4051,6 +4161,7 @@ def set_permission_object(
 
     def write():
         existing = get_permission_object(plane_db, name)
+        _refuse_concurrent_creation(existing, existing_pre)
         now = utc_now_iso()
         if existing:
             pid = existing["id"]
@@ -4083,6 +4194,7 @@ def set_permission_object(
         "set permission object",
         write,
         impact=impact,
+        expected=_reviewed_row("permission_objects", existing_pre),
         confirm=confirm,
     )
 
@@ -4100,10 +4212,10 @@ def set_permission_group(
         raise ControlPlaneError(cli_error("Permission Group is incomplete.", expected="  members"))
     _refuse_misleading_permission_name(name, "Permission Group", set())
 
+    existing_pre = get_permission_group(plane_db, name)
     impact = referenced_selector_mutation_security_impact(
         plane_db, kind="permission-group", name=name, members=list(members)
     )
-    existing_pre = get_permission_group(plane_db, name)
     if existing_pre is not None:
         current_members = [
             r["name"]
@@ -4119,6 +4231,7 @@ def set_permission_group(
 
     def write():
         existing = get_permission_group(plane_db, name)
+        _refuse_concurrent_creation(existing, existing_pre)
         now = utc_now_iso()
         if existing:
             gid = existing["id"]
@@ -4154,6 +4267,7 @@ def set_permission_group(
         "set permission group",
         write,
         impact=impact,
+        expected=_reviewed_row("permission_groups", existing_pre),
         confirm=confirm,
     )
 
@@ -4533,6 +4647,7 @@ def set_access_rule(
             destination=destination,
             service=service,
             enabled=enabled,
+            expires=None if expires_restore else expires,
         )
 
     if impact is not None and bound_row_version is not None:
@@ -4575,6 +4690,33 @@ def _representative_ip_from_value(value: str) -> str:
     except ValueError as exc:
         raise ControlPlaneError(cli_error("Value '%s' is not a usable IP or CIDR." % text)) from exc
     return str(next(iter(net.hosts()), net.network_address))
+
+
+def _test_points(plane_db, leaf: str, concrete: str) -> list[tuple[str, str]]:
+    """(label, address) for each part of a CIDR Object that a Rule can treat differently.
+
+    A decision can change only where a stored network or address begins or ends.
+    """
+    obj = plane_db.get_object(leaf)
+    if obj is None or obj["type"] != "network":
+        return [(leaf, concrete)]
+    tested = ipaddress.ip_network(plane_db._object_values(obj["id"])[0], strict=False)
+    starts = {ipaddress.ip_address(concrete)}
+    for (text,) in plane_db.conn.execute(
+        "SELECT normalized FROM object_values UNION SELECT address FROM endpoint_addresses WHERE active = 1"
+    ).fetchall():
+        try:
+            other = ipaddress.ip_network(str(text), strict=False)
+        except ValueError:
+            continue
+        if other.version != tested.version or not other.overlaps(tested):
+            continue
+        starts.add(max(other.network_address, tested.network_address))
+        if other.broadcast_address < tested.broadcast_address:
+            starts.add(other.broadcast_address + 1)
+    if len(starts) == 1:
+        return [(leaf, concrete)]
+    return [("%s from %s" % (leaf, start), str(start)) for start in sorted(starts)]
 
 
 def _resolve_test_source_ip(plane_db, source_name: str) -> str:
@@ -4869,21 +5011,23 @@ def evaluate_selector_policy(
             plane_db, destination_name, role="destination"
         )
         svc_is_group, svc_leaves = _service_test_leaves(plane_db, service_name)
-        group_test = src_is_group or dst_is_group or svc_is_group
+        def evaluate_leaves(src_leaf, dst_leaf, svc_leaf):
+            """One result for each part of the tested ranges with a result of its own."""
+            proto, prt = _resolve_test_service(plane_db, svc_leaf)
+            src_points = _test_points(plane_db, src_leaf, _resolve_test_source_ip(plane_db, src_leaf))
+            dst_points = _test_points(plane_db, dst_leaf, _resolve_test_destination(plane_db, dst_leaf, plane=plane))
+            found = [(src_label, dst_label, _evaluate_resolved_access(
+                plane_db, plane, src=src, dest=dest, proto=proto, prt=prt, resolve_fn=resolve_fn))
+                for src_label, src in src_points for dst_label, dest in dst_points]
+            if len({(one["result"], tuple(one["matched_rules"])) for _s, _d, one in found}) == 1:
+                return [(src_leaf, dst_leaf, found[0][2])]
+            return found
 
+        group_test = src_is_group or dst_is_group or svc_is_group
         if not group_test:
-            src = _resolve_test_source_ip(plane_db, src_leaves[0])
-            dest = _resolve_test_destination(plane_db, dst_leaves[0], plane=plane)
-            proto, prt = _resolve_test_service(plane_db, svc_leaves[0])
-            return _evaluate_resolved_access(
-                plane_db,
-                plane,
-                src=src,
-                dest=dest,
-                proto=proto,
-                prt=prt,
-                resolve_fn=resolve_fn,
-            )
+            found = evaluate_leaves(src_leaves[0], dst_leaves[0], svc_leaves[0])
+            if len(found) == 1:
+                return found[0][2]
 
         member_results: list[dict] = []
         matched_union: list[str] = []
@@ -4893,37 +5037,26 @@ def evaluate_selector_policy(
         for src_leaf in src_leaves:
             for dst_leaf in dst_leaves:
                 for svc_leaf in svc_leaves:
-                    src = _resolve_test_source_ip(plane_db, src_leaf)
-                    dest = _resolve_test_destination(plane_db, dst_leaf, plane=plane)
-                    proto, prt = _resolve_test_service(plane_db, svc_leaf)
-                    one = _evaluate_resolved_access(
-                        plane_db,
-                        plane,
-                        src=src,
-                        dest=dest,
-                        proto=proto,
-                        prt=prt,
-                        resolve_fn=resolve_fn,
-                    )
-                    if mode is None:
-                        mode = one.get("mode")
-                        enforcement = one.get("enforcement")
-                    rules = list(one.get("matched_rules") or [])
-                    for rule in rules:
-                        key = str(rule).lower()
-                        if key in matched_seen:
-                            continue
-                        matched_seen.add(key)
-                        matched_union.append(rule)
-                    member_results.append(
-                        {
-                            "source": src_leaf,
-                            "destination": dst_leaf,
-                            "service": svc_leaf,
-                            "result": one["result"],
-                            "matched_rules": rules,
-                        }
-                    )
+                    for src_label, dst_label, one in evaluate_leaves(src_leaf, dst_leaf, svc_leaf):
+                        if mode is None:
+                            mode = one.get("mode")
+                            enforcement = one.get("enforcement")
+                        rules = list(one.get("matched_rules") or [])
+                        for rule in rules:
+                            key = str(rule).lower()
+                            if key in matched_seen:
+                                continue
+                            matched_seen.add(key)
+                            matched_union.append(rule)
+                        member_results.append(
+                            {
+                                "source": src_label,
+                                "destination": dst_label,
+                                "service": svc_leaf,
+                                "result": one["result"],
+                                "matched_rules": rules,
+                            }
+                        )
         aggregate, mixed = _aggregate_group_test_result(member_results)
         out = {
             "mode": mode,
@@ -4940,7 +5073,9 @@ def evaluate_selector_policy(
         if mixed:
             out["reason"] = (
                 "mixed group member outcomes; aggregate DENY "
-                "(ALLOW only when every member combination allows)"
+                "(ALLOW only when every member combination allows)" if group_test else
+                "parts of the tested range have different results; aggregate DENY "
+                "(ALLOW only when the whole range is allowed)"
             )
         return out
 
@@ -5592,6 +5727,7 @@ def set_ai_access_rule(
             permission=permission,
             paths=paths,
             enabled=enabled,
+            expires=None if expires_restore else expires,
         )
 
     # Account selection is an authority-bearing rule change, even when all
@@ -5613,8 +5749,7 @@ def set_ai_access_rule(
         write,
         impact=impact,
         confirm=confirm,
-        expected={"rows": [("ai_policy_rules", existing["id"], existing["row_version"])]}
-                 if existing is not None and execution is not None else None,
+        expected=_reviewed_row("ai_policy_rules", existing),
     )
 
 
@@ -6115,10 +6250,14 @@ def set_ai_policy_path_scopes(plane_db, rule_name: str, patterns: list[str]) -> 
 def parse_ai_paths_field(raw: Optional[str]) -> list[str]:
     """Parse public CLI ``paths`` value into a replacement list.
 
-    Empty / ``-`` / ``none`` mean explicit clear (replace with no scopes).
+    ``-`` / ``none`` mean explicit clear (replace with no scopes). An empty value is
+    refused: it comes from a variable that is not set, and clearing removes a restriction.
     """
     text = str(raw or "").strip()
-    if not text or text.lower() in ("-", "none"):
+    if not text:
+        raise ControlPlaneError("ERROR:\nThe value of paths is empty.\n\n"
+                                "Give the paths, or paths none to clear them.\n\nNo changes were applied.")
+    if text.lower() in ("-", "none"):
         return []
     return parse_csv_list(text)
 
@@ -6197,8 +6336,8 @@ def test_ai_access_v24(
 ) -> dict:
     """Public ``test ai-access`` decision, path-aware for file permissions.
 
-    Permission Objects and atomic permissions keep evaluate_ai_access_v24()
-    semantics. Permission Groups expand to atomic permissions and aggregate:
+    One permission keeps evaluate_ai_access_v24() semantics. Permission Objects
+    and Groups with several expand to atomic permissions and aggregate:
     top-level ALLOW only when every atomic member allows. File members retain
     Finding-AA path-aware fail-closed behavior.
     """
@@ -6209,8 +6348,8 @@ def test_ai_access_v24(
         raise ControlPlaneError(
             _ambiguous_public_name_error(permission, "Permission Object", "Permission Group")
         )
-    if pgrp is not None:
-        atoms = expand_permissions_ordered(plane_db, permission)
+    atoms = expand_permissions_ordered(plane_db, permission) if pgrp is not None or pobj is not None else []
+    if pgrp is not None or len(atoms) > 1:
         if not atoms:
             raise ControlPlaneError(
                 cli_error("Permission Group '%s' has no members." % permission)
@@ -6311,10 +6450,10 @@ def _path_scopes_for_rules(plane_db, rule_rows) -> list[str]:
             (row["id"],),
         ):
             text = str(item["pattern"] or "").strip()
-            key = text.lower()
-            if not text or key in seen:
+            # Linux distinguishes /srv/App from /srv/app.
+            if not text or text in seen:
                 continue
-            seen.add(key)
+            seen.add(text)
             patterns.append(text)
     return patterns
 
@@ -10302,7 +10441,7 @@ def set_remote_service_agent(
     runtime_error = ""
     runtime_attempted = False
     from drlink_agent_lifecycle import load_lifecycle_intent
-    lifecycle_paused = load_lifecycle_intent(root) == "paused"
+    lifecycle_paused = load_lifecycle_intent(root) != "running"
     if en and lifecycle_paused and not destination_identity_reason:
         status = "DEGRADED"
         if not pending and endpoint_port is not None:
@@ -10761,6 +10900,9 @@ def probe_agent_runtime_unit(*, root: Optional[str] = None) -> dict:
         lifecycle_intent = load_lifecycle_intent(root)
     except Exception:
         lifecycle_intent = "running"
+    if lifecycle_intent == "unknown":
+        return {"level": "Critical", "detail": "the record of a pause cannot be read; "
+                "write it anew with system resume or system pause"}
     paused = lifecycle_intent == "paused"
 
     def inactive_status():
@@ -11448,13 +11590,13 @@ def format_show_agent(root: Optional[str] = None) -> str:
                     or "com.datarelay.drlink.frpc"
                 )
                 match = re.search(
-                    r'"' + label + r'"\s*=>\s*(true|false)\b',
+                    r'"' + label + r'"\s*=>\s*(true|false|disabled|enabled)\b',
                     proc.stdout or "",
                     flags=re.IGNORECASE,
                 )
                 if match:
                     autostart = (
-                        "disabled" if match.group(1).lower() == "true" else "enabled"
+                        "disabled" if match.group(1).lower() in ("true", "disabled") else "enabled"
                     )
         else:
             proc = subprocess.run(

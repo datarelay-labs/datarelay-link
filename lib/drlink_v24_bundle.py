@@ -1059,6 +1059,11 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
                     "WARNING: This change broadens %s by removing the last BLACKLIST blocking Rule."
                     % title, broaden=True,
                 )
+            elif deleting or disabling:
+                add(
+                    "WARNING: This change broadens %s by removing %d of %d BLACKLIST blocking Rules."
+                    % (title, deleting + disabling, enabled_before), broaden=True,
+                )
         # whitelist → zero enabled rules after merge with authoritative state
         want_mode = section.get("mode") or pol.get("mode")
         if want_mode == "whitelist":
@@ -1128,6 +1133,7 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
                     permission=item.get("permission"),
                     paths=item.get("paths") if "paths" in item else None,
                     enabled=item.get("enabled"),
+                    expires=item.get("expires"),
                 )
             else:
                 hit = v24.access_rule_update_security_impact(
@@ -1138,6 +1144,7 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
                     destination=item.get("destination"),
                     service=item.get("service"),
                     enabled=item.get("enabled"),
+                    expires=item.get("expires"),
                 )
             if hit and hit.get("warning"):
                 text = "WARNING: %s" % hit["warning"]

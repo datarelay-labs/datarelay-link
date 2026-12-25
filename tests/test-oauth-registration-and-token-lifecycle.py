@@ -138,7 +138,7 @@ class RegistrationTests(Base):
     def test_a_client_that_describes_itself_is_read_again(self):
         url = "https://app.example.test/client.json"
         document = {"client_id": url, "redirect_uris": [REDIRECT], "client_name": "app"}
-        with mock.patch.object(ControlPlane, "_fetch_cimd_document", side_effect=lambda _url: dict(document)) as fetch:
+        with mock.patch.object(ControlPlane, "_fetch_cimd_document", side_effect=lambda _url, _source: dict(document)) as fetch:
             self.pending(url)
             self.pending(url)
             self.assertEqual(fetch.call_count, 1)
@@ -148,6 +148,43 @@ class RegistrationTests(Base):
                 self.pending(url)
             self.assertEqual(fetch.call_count, 2)
         self.assertEqual(self.count("ai_oauth_dcr_clients"), 1)
+
+    def test_a_known_application_signs_in_while_its_page_does_not_answer(self):
+        url = "https://app.example.test/client.json"
+        document = {"client_id": url, "redirect_uris": [REDIRECT], "client_name": "app"}
+        with mock.patch.object(ControlPlane, "_fetch_cimd_document") as fetch:
+            fetch.side_effect = cp.CimdUnavailableError("busy")
+            with self.assertRaises(cp.CimdUnavailableError):
+                self.pending(url)  # nothing is known yet
+            fetch.side_effect = lambda _url, _source: dict(document)
+            self.pending(url)
+            self.later(cp.CIMD_REFRESH_SECONDS + 5)
+            fetch.side_effect = cp.CimdUnavailableError("busy")
+            self.pending(url)
+            fetch.side_effect = ControlPlaneError("CIMD metadata fetch failed")  # for example a 404: withdrawn
+            with self.assertRaises(ControlPlaneError):
+                self.pending(url)
+            fetch.side_effect = cp.CimdUnavailableError("busy")
+            self.later(2 * cp.CIMD_REFRESH_SECONDS + 5)
+            with self.assertRaises(cp.CimdUnavailableError):
+                self.pending(url)
+
+    def test_all_addresses_share_one_time_limit(self):
+        clock = [100.0]
+        given = []
+
+        def slow(_parsed, _peer, seconds):
+            given.append(seconds)
+            clock[0] += seconds
+            raise TimeoutError
+
+        with mock.patch.object(self.plane, "_cimd_resolve_validated_ips", return_value=["1.1.1.1", "1.1.1.2", "1.1.1.3", "1.1.1.4"]), \
+                mock.patch.object(self.plane, "_cimd_https_get_pinned", side_effect=slow), \
+                mock.patch.object(cp.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(cp.CimdUnavailableError):
+                self.plane._read_cimd_document("https://app.example.test/client.json")
+        self.assertEqual(len(given), 3)
+        self.assertLessEqual(sum(given), cp.CIMD_FETCH_TIMEOUT + .01)
 
     def test_a_slow_answer_ends(self):
         reads = []
@@ -282,6 +319,22 @@ class CodeAndTokenTests(Base):
             while cp._CIMD_FETCHES._value < 4 and time.monotonic() < end:
                 time.sleep(.01)
         self.assertEqual(cp._CIMD_FETCHES._value, 4)
+
+    def test_one_source_gets_one_place(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        with mock.patch.object(self.plane, "_read_cimd_document", side_effect=lambda _url: release.wait(10)):
+            first = threading.Thread(target=self.plane._fetch_cimd_document, args=("https://a.example.test/app", "2001:db8::1"))
+            first.start()
+            end = time.monotonic() + 5
+            while not cp._CIMD_SOURCES and time.monotonic() < end:
+                time.sleep(.01)
+            with self.assertRaises(cp.CimdUnavailableError):
+                self.plane._fetch_cimd_document("https://b.example.test/app", "2001:db8::2")
+            release.set()
+            self.plane._fetch_cimd_document("https://c.example.test/app", "203.0.113.7")
+            first.join(5)
+        self.assertEqual((cp._CIMD_FETCHES._value, cp._CIMD_SOURCES), (4, set()))
 
     def test_no_lookup_for_a_request_that_could_not_wait(self):
         with mock.patch.object(self.plane, "_fetch_cimd_document") as fetch, \

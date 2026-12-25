@@ -558,7 +558,7 @@ All guided surfaces — the `drlink` Server and Agent menus, the legacy Agent me
 | `?` | Context help for the **current** menu or Wizard step. The operator stays where they are; no value is consumed and no state changes. |
 | `0` | Go back to the previous menu. In a Wizard step or a text prompt, `0` cancels the current entry (`c` / `cancel` also work in Wizards); nothing is applied. |
 | top-level menu `0` | There is no previous menu. The CLI says so ("this is the top menu, enter N to exit") and stays; it never exits silently. |
-| empty line | Same as cancel in a text prompt; the documented default in a prompt that shows `[default]`. |
+| empty line | The documented default in a prompt that shows `[default]`. Without a default a Wizard asks the question again; any other text prompt cancels. |
 
 Every Wizard step — including the guided steps of `drlink create ...` and the Server and
 Agent menus — shows help for that step on `?` ("Current step: <step name>") and stays on
@@ -566,8 +566,7 @@ it. A numbered step accepts only the listed numbers and answers anything else wi
 `ERROR: select 1-N (? for help, 0 to cancel)`; it never falls back to a default
 silently. A yes/no step accepts only `y`, `yes`, `n` or `no` (an empty line uses the
 default shown in `[ ]`). `0` cancels with `Cancelled. No changes were applied.`.
-End of input (Ctrl-D) inside a Wizard says `End of input. Cancelled; no changes were
-applied.`; at a menu it says `End of input. Leaving the menu.` once and exits with
+End of input (Ctrl-D) inside a Wizard says `End of input. Cancelled.` and `No changes were applied.`; at a menu it says `End of input. Leaving the menu.` once and exits with
 status 0.
 
 Error guidance names only keys that exist at that prompt: top menus name the Exit
@@ -1343,12 +1342,11 @@ Existing Rule:
 ```text
 Remote Access: block-partner-ssh
 
-1) Change Source
-2) Change Destination
-3) Change Service
-4) Enable / Disable
-5) Review
-6) Cancel
+Source       [office]        Enter keeps it
+Destination  [ubuntu-prod]   Enter keeps it
+Service      [ssh]           Enter keeps it
+Enabled      [Y/n]
+Review
 ```
 
 Review must show the delta.

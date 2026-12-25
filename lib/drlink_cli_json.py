@@ -22,6 +22,10 @@ class NotFound(Exception):
     pass
 
 
+class ScreenFailed(Exception):
+    pass
+
+
 def _v24():
     import drlink_v24
 
@@ -48,9 +52,11 @@ def _screen(plane, tokens):
     """A screen of "Label : value" lines as an object; what is no such line goes to ``notes``."""
     import drlink_control_cli
 
-    text = io.StringIO()
-    with contextlib.redirect_stdout(text):
-        drlink_control_cli.dispatch(tokens, plane=plane)
+    text, problem = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(text), contextlib.redirect_stderr(problem):
+        code = drlink_control_cli.dispatch(tokens, plane=plane)
+    if code:
+        raise ScreenFailed(problem.getvalue().strip() or text.getvalue().strip() or "The command failed.")
     data, notes = {}, []
     for line in text.getvalue().splitlines():
         match = re.match(r"^\s*([A-Z][^:]{0,40}?)\s*:\s+(\S.*)$", line)
@@ -164,10 +170,28 @@ def managed_services(plane, client_id=None):
     return found
 
 
+def service_moves(plane, client_id):
+    import drlink_web_publication as web
+
+    states, outside, found = web.status(plane), web.external(plane), []
+    for sid, record in web.moving(plane).items():
+        row = plane.conn.execute("SELECT name, public_port, client_id FROM published_services WHERE id=?", (sid,)).fetchone()
+        if row is None or row["client_id"] != client_id:
+            continue
+        status, detail = states.get(sid, ("PENDING_INGRESS", ""))
+        seen = outside.get(record["hostname"]) or {}
+        found.append({"name": row["name"], "public_port": row["public_port"], "public_hostname": record["hostname"],
+                      "state": record["state"], "status": status, "detail": detail or None,
+                      "outside": seen.get("state"), "advice": seen.get("advice") or None})
+    return found
+
+
 def managed_host(plane, selector, view="overview", *more):
-    row = plane.require_client(selector)
+    row = _found(plane.get_client(selector), "Managed Host", selector)
     if view == "remote-services" and not more:
         return managed_services(plane, row["id"])
+    if view == "remote-services" and more == ("moves",):
+        return service_moves(plane, row["id"])
     if view == "addresses":
         endpoint = plane.conn.execute("SELECT o.name FROM objects o JOIN managed_endpoints e ON e.object_id = o.id "
                                       "WHERE e.client_id = ?", (row["id"],)).fetchone()
@@ -195,7 +219,10 @@ def managed_host_groups(plane, selector=None):
                 "members": [{"id": mid, "name": c.get("label") or c.get("hostname") or mid}
                             for mid, c in registry.clients_in_group(state, identifier)]}
     if selector is not None:
-        return group(*registry.resolve_group_or_exit(state, selector))
+        try:
+            return group(*registry.resolve_group(state, selector))
+        except registry.GroupLookupError as exc:
+            raise NotFound(str(exc)) from exc
     return [group(*item) for item in registry.sorted_groups(state)]
 
 
@@ -382,8 +409,10 @@ def answer(tokens, role, root):
         return envelope(tokens, role, 1, error=failure("NOT_FOUND", exc))
     except TypeError as exc:
         if "positional argument" not in str(exc):
-            raise
+            return envelope(tokens, role, 1, error=failure("FAILED", "%s: %s" % (type(exc).__name__, exc)))
         return envelope(tokens, role, 2, error=failure("USAGE", "Unexpected or missing arguments."))
-    except (ControlPlaneError, SystemExit) as exc:
+    except (ControlPlaneError, SystemExit, ScreenFailed) as exc:
         return envelope(tokens, role, 1, error=failure("FAILED", exc))
+    except Exception as exc:  # noqa: BLE001 - a program reads this output; it gets an answer in the promised form
+        return envelope(tokens, role, 1, error=failure("FAILED", "%s: %s" % (type(exc).__name__, exc)))
     return envelope(tokens, role, 0, data=data)

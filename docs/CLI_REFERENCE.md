@@ -216,9 +216,9 @@ value; `job-timeout inherit` clears the Rule cap.
 
 ```text
 set remote-access allow-ssh source office destination ubuntu-prod service ssh expires 24h enabled
-set internet-access allow-update source office destination updates.example.com expires 2026-12-31T09:00:00+09:00
+set internet-access allow-update source office destination vendor-updates service https expires 2027-12-31T09:00:00+09:00 enabled
 set ai-access allow-read source automation-ai destination ubuntu-prod permission read-only expires never
-set ai-access managed-run source automation-ai destination ubuntu-prod permission command-exec job-timeout 1800 enabled
+set ai-access managed-run source automation-ai destination ubuntu-prod permission operations job-timeout 1800 enabled
 ```
 
 - `expires 24h` (`<n>m`, `<n>h`, `<n>d`) is resolved once, when the change is committed, and stored as a UTC
@@ -833,7 +833,8 @@ Raw traceback or backend database errors are not the public error contract.
 
 ## 17. Automation
 
-Programs use the same commands with one of two words at the end. No other option exists.
+Programs use the same commands with one of two words at the end. Besides them only the options
+named in "Documented automation options" above exist.
 
 `--json` on a command that only reads prints one JSON object instead of text. It is
 available on every `show` command, `system version`, `system revisions`,
@@ -854,13 +855,14 @@ read `status` for that. Fields may be added; existing ones keep their name and m
 
 `--yes` on a command that asks before it changes something prints what changes and
 answers with yes. Inherited environment variables never do. `system restore`,
-`system update rollback` and `system uninstall` ask only in a terminal.
+`system update rollback`, `system uninstall` and `system execution` ask only in a terminal.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Done, or answered |
 | 1 | Refused or failed: wrong role, not found, not confirmed, not possible now |
 | 2 | Not a valid command: unknown word, missing or extra argument, unknown option |
+| 3, 4 | Only `system update rollback`: the return failed; 3 = the present release was recovered, 4 = it was not |
 
 ## 18. Obsolete intermediate grammar
 

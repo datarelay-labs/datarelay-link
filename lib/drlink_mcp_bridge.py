@@ -33,6 +33,7 @@ from drlink_mcp_server_executor import ExecutorDenied, execute_as_unprivileged_u
 from drlink_mcp_runtime import DispatchBudget
 from drlink_control_db import ConnectionWriter, ControlPlaneError, Turns, resolve_root
 from drlink_control_plane import (
+    ai_housekeeping,
     clamp_claim_wait_ms,
     AI_CAPABILITIES,
     FILE_CAPABILITIES,
@@ -1700,12 +1701,13 @@ class MCPBridge:
                 # The request is non-blocking and still revalidates the job's
                 # owner, host, and grant through the normal follow-up path.
                 try:
-                    self._managed_job_followup(principal, "job_poll", {
-                        "job_id": job_id,
-                        "stdout_cursor": 1024 * 1024,
-                        "stderr_cursor": 1024 * 1024,
-                        "wait_ms": 0,
-                    })
+                    with ai_housekeeping():
+                        self._managed_job_followup(principal, "job_poll", {
+                            "job_id": job_id,
+                            "stdout_cursor": 1024 * 1024,
+                            "stderr_cursor": 1024 * 1024,
+                            "wait_ms": 0,
+                        })
                 except Exception as exc:
                     _log_internal_error(exc, tool="job_poll", job_id=job_id,
                                         what="managed job state observation failed")

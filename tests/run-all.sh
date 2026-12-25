@@ -311,6 +311,8 @@ python3 tests/test-ai-access-rule-discovery.py
 ./tests/test-frpctl-pty-prompt-backspace.sh
 ./tests/test-frpctl-pty-create-confirm.sh
 ./tests/test-installer-dns-prompt-pty.sh
+./tests/test-installer-failure-reporting.sh
+./tests/test-agent-maintenance-failures.sh
 ./tests/test-frp-compat-gate.sh
 ./tests/test-create-zero-touch.sh
 python3 tests/test-bounded-zero-touch.py
@@ -560,6 +562,9 @@ python3 tests/test-ai-permission-names.py
 python3 tests/test-slow-connections.py
 python3 tests/test-recovery-details.py
 python3 tests/test-agent-service-state.py
+python3 tests/test-agent-lifecycle-worker.py
+python3 tests/test-diagnosis-sources.py
+python3 tests/test-policy-edit-review.py
 python3 tests/test-repository-scans.py
 python3 tests/test-install-precautions.py
 python3 tests/test-allocator-ca-single-certificate.py

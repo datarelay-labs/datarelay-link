@@ -825,7 +825,7 @@ def find(tokens, role=None, include_aliases=False):
                                  "move":["start","finish","cancel"],"hostname":["auto"],
                                  "enabled": False, "disabled": False}
                     if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
-                    confirmation="none" if setting else "y_n",
+                    confirmation="y_n",
                     summary=("Create or edit" if setting else "Delete") + " an owned Remote Service from the Server",
                     detail="Port requests are applied by the authenticated owning Agent. "
                            "A service published by hostname takes effect on the Server at once. "
@@ -834,6 +834,8 @@ def find(tokens, role=None, include_aliases=False):
                     examples=(("set managed-host ubuntu-prod remote-service https",
                                "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled")
                               if setting else ("unset managed-host ubuntu-prod remote-service https",)))
+    if best is not None and best["path"] == ("set", "ai-identity") and len(tokens) >= 4 and tokens[3] in ("rotate", "revoke"):
+        best = dict(best, destructive=True, risk="outage", confirmation="y_n")
     if best is not None and best["path"] == ("set", "managed-host") and len(tokens) >= 4 and tokens[3] == "group":
         # Asks only when AI Access Rules use the group: they cover the host afterwards.
         best = dict(best, confirmation="y_n")
@@ -1266,7 +1268,7 @@ def to_internal(tokens):
             # Never write a (diagnostic) bundle named after the help token.
             return ["support-bundle", "--help"]
         if rest:
-            return ["support-bundle", "--output", rest[0]] + list(rest[1:])
+            return ["support-bundle", "--output"] + list(rest[1:] if rest[0] == "--output" else rest)
         return ["support-bundle"]
     if path == ("system", "audit"):
         return ["show", "audit"] + rest
@@ -2082,7 +2084,8 @@ _RISK_PLAIN = {
     "metadata": "changes labels or descriptions only",
 }
 # These ask only in a terminal: they stop the product, or replace all of its state.
-_ASKS_ONLY_IN_A_TERMINAL = {("system", "restore"), ("system", "uninstall"), ("system", "update", "rollback")}
+_ASKS_ONLY_IN_A_TERMINAL = {("system", "restore"), ("system", "uninstall"), ("system", "update", "rollback"),
+                            ("system", "execution")}
 
 
 def accepts_yes(cmd):
@@ -2213,6 +2216,26 @@ _CHOICE_SUMMARY = {
     ("system", "certificate"): {
         "remote-service": "Certificates of the web services published by hostname",
     },
+    ("system", "backup"): {
+        "encrypted": "Encrypt the archive with a passphrase you type",
+    },
+    ("system", "restore"): {
+        "withdraw-execution": "Restore without any approval for AI commands; approve again afterwards",
+    },
+    ("system", "certificate", "remote-service", "issue"): {
+        "auto-renew": "Renew it by itself before it expires",
+    },
+    ("system", "certificate", "remote-service", "renew"): {
+        "auto-renew": "Renew it by itself from now on",
+    },
+    ("system", "certificate", "remote-service", "wildcard", "set"): {
+        "cloudflare": "The DNS provider of the domain; it asks for the API token",
+        "staging": "Use the test certificate authority; browsers do not trust it",
+    },
+    ("show", "network-object"): {"references": "What uses it"},
+    ("show", "network-group"): {"references": "What uses it"},
+    ("show", "service-object"): {"references": "What uses it"},
+    ("show", "service-group"): {"references": "What uses it"},
     ("system", "execution"): {
         "status": "Show which OS accounts are approved; not a live test",
         "configure": "Choose and approve existing OS accounts; asks before it applies",
@@ -2259,6 +2282,7 @@ _FIELD_SUMMARY = {
     ("set", "ai-access", "permission"): "Permission Object or Permission Group",
     ("set", "ai-access", "paths"): "absolute paths files may be used in, such as '/srv/**', separated by commas",
     ("set", "ai-access", "accounts"): "OS accounts commands may run as, separated by commas",
+    ("set", "ai-access", "job-timeout"): "seconds an asynchronous job may run, 1 to 86400, or inherit",
     ("set", "ai-access", "default-account"): "the one of these accounts used when none is named",
     ("set", "network-object", "value"): "address, prefix (192.0.2.0/24) or name, as the type says",
     ("set", "service-object", "port"): "TCP or UDP port, 1 to 65535",

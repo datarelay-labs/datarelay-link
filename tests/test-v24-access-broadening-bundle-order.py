@@ -307,7 +307,7 @@ class AccessBroadeningBundleOrder(unittest.TestCase):
         self.assertIsNone(v24.get_permission_group(self.plane, "ops"))
         self.assertGreater(self.plane.current_revision(), rev_before)
 
-    def test_second_blacklist_rule_delete_no_confirm(self):
+    def test_second_blacklist_rule_delete_needs_confirmation(self):
         self._seed_remote_blacklist("block-a")
         v24.set_access_rule(
             self.plane,
@@ -320,8 +320,10 @@ class AccessBroadeningBundleOrder(unittest.TestCase):
             oneshot=True,
         )
         os.environ.pop("DRLINK_CONFIRM", None)
-        # Deleting one of two enabled BLACKLIST rules is not last-rule broadening
-        v24.unset_access_rule(self.plane, "remote", "block-a")
+        # What only the deleted rule blocked is allowed afterwards, also when another one stays.
+        with self.assertRaises(ConfirmationRequired):
+            v24.unset_access_rule(self.plane, "remote", "block-a")
+        v24.unset_access_rule(self.plane, "remote", "block-a", confirm=True)
         self.assertIsNone(self.plane._get_rule("remote", "block-a"))
         self.assertIsNotNone(self.plane._get_rule("remote", "block-b"))
 

@@ -135,10 +135,20 @@ class Move(Publications, unittest.TestCase):
         self.assertEqual((self.row(), publication.moving(self.plane)), (before, {}))
         self.assertIsNone(self.conn.execute("SELECT 1 FROM managed_remote_service_requests WHERE name='portal'").fetchone())
 
+    def test_a_finish_that_the_agent_has_not_received_can_be_cancelled(self):
+        publication.start_move(self.plane, "agent1", "portal")
+        publication.finish_move(self.plane, "agent1", "portal")
+        publication.cancel_move(self.plane, "agent1", "portal")
+        self.assertEqual(publication.moving(self.plane), {})
+        self.assertEqual([tuple(row) for row in self.conn.execute(
+            "SELECT status, reason FROM managed_remote_service_requests")], [("FAILED", "CANCELLED")])
+
     def test_a_finishing_move_can_be_repeated_but_not_cancelled(self):
         publication.start_move(self.plane, "agent1", "portal")
         publication.finish_move(self.plane, "agent1", "portal")
         self.assertEqual(publication.finish_move(self.plane, "agent1", "portal")["state"], "FINISHING")
+        with self.change():
+            self.conn.execute("UPDATE managed_remote_service_requests SET delivered_at='now'")
         with self.assertRaisesRegex(ControlPlaneError, "no longer be cancelled"):
             publication.cancel_move(self.plane, "agent1", "portal")
 

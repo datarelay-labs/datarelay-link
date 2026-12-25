@@ -87,6 +87,15 @@ class LineEditor:
             "service_profiles": self.service_profiles,
         }
 
+    def _typed(self, candidate, text):
+        """A name with a space needs quotes, unless the operator began with one."""
+        quoted = self.grammar.quote_token(candidate)
+        line = readline.get_line_buffer() if readline else ""
+        before = line[:len(line) - len(text or "")] if text else line
+        if quoted != candidate and before.endswith('"'):
+            return candidate + '" '
+        return quoted + " "
+
     def completer(self, text, state):
         if state == 0:
             line = readline.get_line_buffer() if readline else (text or "")
@@ -123,7 +132,7 @@ class LineEditor:
                         sys.stdout.write("\n%s\n\n%s%s" % (body, self.prompt, line))
                         sys.stdout.flush()
             elif len(cands) == 1:
-                self._matches = [cands[0] + " "]
+                self._matches = [self._typed(cands[0], text)]
                 self._last_display_key = None
             else:
                 shared = cands[0]
@@ -512,6 +521,7 @@ def run_repl(frpctl_bin, payload):
             continue
         env = os.environ.copy()
         env["FRP_CTL_REPL"] = "1"
+        env.pop("FRP_CTL_GRAMMAR_PAYLOAD", None)  # as it was at the start; a host may have come or gone
         env.pop("FRP_CTL_SOURCED", None)
         env.pop("FRP_CTL_TEST_INPUT", None)
         note = _new_failure_note()

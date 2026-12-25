@@ -155,7 +155,7 @@ class SliceAConfigurationConfirmationTests(unittest.TestCase):
     def test_tty_no_cancels(self):
         sys.stdin = _Tty("n\n")
         rc, out, err = self._apply()
-        self.assertEqual(rc, 0, err)
+        self.assertEqual(rc, 1, err)
         self.assertIn("Cancelled", out)
         self.assertIsNone(self.plane.get_object("uxverify-confirm"))
 
@@ -349,30 +349,16 @@ class SliceAInternetCommandTests(unittest.TestCase):
         self.assertIn("Enforcement : -", ai_test)
         self.assertIn("Readiness   : FAIL CLOSED (NO POLICY)", ai_test)
 
-    def test_test_internet_evaluates_policy_and_dns_without_connection(self):
-        real_getaddrinfo = __import__("socket").getaddrinfo
-
-        def _fake_getaddrinfo(host, port, *args, **kwargs):
-            if host == "archive.ubuntu.com":
-                return [(2, 1, 6, "", ("1.2.3.4", 0))]
-            return real_getaddrinfo(host, port, *args, **kwargs)
-
-        import socket
-
-        socket.getaddrinfo = _fake_getaddrinfo
-        try:
-            rc, out, err = self._run(
-                ["test", "internet-access", "10.10.20.25", "archive.ubuntu.com", "443", "https"]
-            )
-        finally:
-            socket.getaddrinfo = real_getaddrinfo
-        self.assertEqual(rc, 0, err + out)
-        self.assertIn("Internet Access Policy Evaluation", out)
-        self.assertIn("Resolution: not executed (explain only)", out)
-        self.assertIn("server-side DNS required at runtime", out)
-        self.assertIn("DENY", out)
-        self.assertIn("No Policy (DENY)", out)
-        self.assertNotIn("frp-egress", out + err)
+    def test_a_wrong_first_word_names_the_present_fields(self):
+        for command in (["test", "internet-access", "10.10.20.25", "archive.ubuntu.com", "443", "https"],
+                        ["test", "remote-access", "src", "office", "destination", "web"],
+                        ["test", "ai-access", "file", "/tmp", "source", "bot"]):
+            with self.subTest(command=command):
+                rc, out, err = self._run(command)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("does not accept", out + err)
+                self.assertIn("source, destination", out + err)
+                self.assertNotIn("SOURCE_IP", out + err)
 
 
 class SliceADiagnosticsScopeTests(unittest.TestCase):

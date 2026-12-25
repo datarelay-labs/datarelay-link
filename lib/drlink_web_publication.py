@@ -136,8 +136,13 @@ def cancel_move(plane, client_id, name) -> dict:
 
     def write():
         row = _moving_row(plane, client_id, name)
-        if moving(plane)[row["id"]]["state"] == "FINISHING" and _release_pending(plane, row):
-            raise ControlPlaneError("The Agent is releasing the Port now, so the move can no longer be cancelled")
+        request = _release_pending(plane, row)
+        if moving(plane)[row["id"]]["state"] == "FINISHING" and request is not None:
+            if request["delivered_at"] is not None:
+                raise ControlPlaneError("The Agent is releasing the Port now, so the move can no longer be cancelled")
+            import drlink_transitions
+            drlink_transitions.transition(plane.conn, "managed_remote_service_requests", request["id"],
+                                          frm="PENDING", to="FAILED", reason="CANCELLED")
         plane.conn.execute("DELETE FROM system_meta WHERE key=?", (MIGRATION_KEY + row["id"],))
         result.update(id=row["id"], name=row["name"], port=row["public_port"])
         return {"entity": {"type": "published-service", "id": row["id"], "name": row["name"]},
@@ -147,9 +152,9 @@ def cancel_move(plane, client_id, name) -> dict:
     return result
 
 
-def _release_pending(plane, row) -> bool:
-    return plane.conn.execute("SELECT 1 FROM managed_remote_service_requests WHERE client_id=? AND name=? COLLATE NOCASE "
-                              "AND status='PENDING'", (row["client_id"], row["name"])).fetchone() is not None
+def _release_pending(plane, row):
+    return plane.conn.execute("SELECT id, delivered_at FROM managed_remote_service_requests WHERE client_id=? "
+                              "AND name=? COLLATE NOCASE AND status='PENDING'", (row["client_id"], row["name"])).fetchone()
 
 
 def finish_move(plane, client_id, name, *, verify=None) -> dict:

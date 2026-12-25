@@ -167,10 +167,7 @@ def _configuration_apply(plane: ControlPlane, rest):
     # A stale Bundle can only fail with REVISION_CONFLICT; do not ask the
     # operator to confirm something the apply path will certainly reject (F-007).
     if _bundle_has_mutation(plan) and not stale:
-        decision = _approve_configuration_mutation()
-        if decision == "cancel":
-            return 0
-        if decision == "refuse":
+        if _approve_configuration_mutation() != "apply":
             return 1
         confirm = True
     result = _run(apply_v24_plan, plane, plan, confirm=confirm)
@@ -182,7 +179,17 @@ def _configuration_apply(plane: ControlPlane, rest):
     sys.stdout.write("Apply result: APPLIED\n")
     if isinstance(result, dict):
         sys.stdout.write("Revision: %s\n" % result.get("revision"))
-    return 0
+    return _policies_in_use(plane, "The configuration was applied")
+
+
+def _policies_in_use(plane: ControlPlane, what: str) -> int:
+    """Success is told after the running services have taken the policy over, as for a single Rule."""
+    from drlink_v24 import detect_cli_role
+    from drlink_v24_cli import policy_change_result
+
+    if detect_cli_role(plane.root) == "agent":
+        return 0
+    return policy_change_result(plane, ("remote-access", "internet-access"), what)
 
 
 def _read_config_input(source: str):
@@ -414,80 +421,6 @@ def _dispatch(plane: ControlPlane, verb: str, tokens, client_sel):
     raise SystemExit("Unknown command")
 
 
-def _show_internet_status(plane: ControlPlane) -> int:
-    """Product Internet Access status without the removed frp-egress tool."""
-    import json
-    from pathlib import Path
-
-    import drlink_v24 as v24
-    from frp_egress_control import listen_bind
-
-    pol = v24.get_access_policy(plane, "internet")
-    rules = plane.list_rules("internet")
-    enabled = sum(1 for rule in rules if rule.get("enabled"))
-    mode = pol.get("mode")
-    enforcement = str(pol.get("enforcement") or "enabled")
-    if mode is None:
-        default = "DENY ALL"
-        readiness = "FAIL CLOSED (NO POLICY)"
-    elif enforcement.lower() == "disabled":
-        default = "DENY ALL"
-        readiness = "DISABLED (DENY ALL)"
-    elif str(mode).lower() == "whitelist":
-        default = "DENY"
-        readiness = "READY"
-    else:
-        default = "DENY ALL"
-        readiness = "FAIL CLOSED (UNSUPPORTED MODE)"
-    cfg = {}
-    root = getattr(plane, "root", None) or ""
-    cfg_path = Path(str(root)) / "etc/drlink/config.json" if root else Path("/etc/drlink/config.json")
-    if cfg_path.is_file():
-        try:
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                cfg = loaded
-        except (OSError, ValueError):
-            cfg = {}
-    proxy_error = None
-    try:
-        host, port = listen_bind(cfg or None)
-        proxy = "%s:%s" % (host, port)
-    except Exception as exc:
-        proxy = "unavailable (%s)" % exc
-        proxy_error = str(exc)
-    sys.stdout.write(
-        "\n".join(
-            [
-                "Internet Access",
-                "===============",
-                "",
-                "Readiness       : %s" % readiness,
-                "Policy mode     : %s" % (mode or "none"),
-                "Enforcement     : %s" % enforcement,
-                "Rules           : %s enabled / %s total" % (enabled, len(rules)),
-                "Implicit default: %s" % default,
-                "Proxy endpoint  : %s" % proxy,
-                "",
-            ]
-        )
-        + "\n"
-    )
-    import drlink_service_diagnosis as diag
-
-    sys.stdout.write(
-        diag.render_diagnosis(
-            diag.internet_access_stages(
-                mode=mode,
-                enforcement=enforcement,
-                enabled_rules=enabled,
-                proxy_error=proxy_error,
-            )
-        ).lstrip("\n")
-    )
-    return 0
-
-
 def _internet_dns(destination: str) -> dict:
     """Resolve and safety-check a destination. Does not open a connection."""
     import ipaddress
@@ -680,8 +613,6 @@ def _show(plane: ControlPlane, rest):
             raise SystemExit("Rule not found")
         sys.stdout.write(plane.format_rule_impact("remote", rest[1]))
         return 0
-    if res == "internet":
-        return _show_internet_status(plane)
     if res == "internet-access":
         if len(rest) == 1:
             sys.stdout.write(plane.format_rulebase("internet"))
@@ -1304,26 +1235,8 @@ def _test(plane: ControlPlane, rest):
     handled = v24cli.handle_test(plane, rest)
     if handled is not None:
         return handled
-    if rest[0] == "remote-access":
-        _need(rest, 5, "test remote-access <SOURCE_IP> <DESTINATION> <PROTOCOL> <PORT>")
-        result = plane.evaluate_remote_access(rest[1], rest[2], rest[3], int(rest[4]))
-        sys.stdout.write(plane.format_remote_explain(result))
-        return 0
     if rest[0] == "internet":
         return _test_internet(plane, rest[1:])
-    if rest[0] == "internet-access":
-        _need(rest, 5, "test internet-access <SOURCE_IP> <DESTINATION> <PORT> <PROTOCOL>")
-        result = plane.evaluate_internet_access(rest[1], rest[2], int(rest[3]), rest[4])
-        sys.stdout.write(
-            plane.format_internet_explain(
-                result,
-                dns={
-                    "status": "not executed (explain only)",
-                    "security": "server-side DNS required at runtime",
-                },
-            )
-        )
-        return 0
     raise SystemExit(
         "Unknown test target.\n\n"
         "Usage:\n"
@@ -1453,10 +1366,7 @@ def _system_revision_rollback(plane: ControlPlane, value: str) -> int:
         sys.stdout.write("Rollback result: NO CHANGE\n")
         return 0
 
-    decision = _approve_configuration_mutation("system rollback")
-    if decision == "cancel":
-        return 1
-    if decision == "refuse":
+    if _approve_configuration_mutation("system rollback") != "apply":
         return 1
 
     result = _run(
@@ -1473,7 +1383,7 @@ def _system_revision_rollback(plane: ControlPlane, value: str) -> int:
     sys.stdout.write("Rollback result: APPLIED\n")
     if isinstance(result, dict):
         sys.stdout.write("New revision: %s\n" % result.get("revision"))
-    return 0
+    return _policies_in_use(plane, "The configuration was restored")
 
 
 def _system(plane: ControlPlane, rest):
@@ -1957,7 +1867,12 @@ def _system_certificate(plane: ControlPlane, rest):
                 sys.stdout.write("Renewal not applied (%s).\n" % result.get("reason"))
                 if result.get("failure_class"):
                     sys.stdout.write("Failure class: %s\n" % result["failure_class"])
-                    sys.stdout.write("Previous valid certificate retained.\n")
+                    if result.get("detail"):
+                        sys.stdout.write("Reason: %s\n" % result["detail"])
+                    sys.stdout.write(
+                        "The present certificate stays in use.\n"
+                        if mcp_tls.status_view(plane, root).get("certificate") in (mcp_tls.STATUS_VALID, mcp_tls.STATUS_RENEWAL_DUE)
+                        else "There is no valid certificate now.\n")
             sys.stdout.write(mcp_tls.format_status(mcp_tls.status_view(plane, root)))
             return 0 if result.get("renewed") or result.get("reason") in ("not_due", "backoff", "renewal_not_applicable", "renewal_disabled") else 1
         raise SystemExit("Unknown certificate operation: %s" % op)

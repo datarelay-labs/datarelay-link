@@ -965,11 +965,10 @@
     "roles": "any",
     "category": "System",
     "summary": "Run read-only health diagnostics",
-    "detail": "",
+    "detail": "On the Server also: system diagnostics mcp (AI connections) and system diagnostics control-plane (stored state).",
     "examples": [
       "system diagnostics",
-      "system diagnostics mcp",
-      "system diagnostics control-plane"
+      "system diagnostics runtime"
     ],
     "args": [
       {
@@ -1669,7 +1668,7 @@
     "roles": "server",
     "category": "AI Access",
     "summary": "Create or edit an AI Access rule",
-    "detail": "Bare set ai-access opens the guided Rule name prompt; a new name creates a Rule and an existing name edits it. set ai-access enabled/disabled controls global enforcement for the entire policy; the Rule-local set ai-access <RULE> enabled/disabled form changes only that Rule. The global tokens enabled and disabled are reserved and cannot be Rule names. A named Rule edits or creates one rule; selecting a new destination replaces the old one. Use execution host-default for an explicitly reviewed nonadministrative target-local default, or accounts and default-account together for This Server or one negotiated Managed Host. Stored intent does not establish local execution eligibility; unqualified hosts deny the new binding. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
+    "detail": "Bare set ai-access opens the guided Rule name prompt; a new name creates a Rule and an existing name edits it. set ai-access enabled/disabled controls global enforcement for the entire policy; the Rule-local set ai-access <RULE> enabled/disabled form changes only that Rule. The global tokens enabled and disabled are reserved and cannot be Rule names. A named Rule edits or creates one rule; selecting a new destination replaces the old one. Use execution host-default for an explicitly reviewed nonadministrative target-local default, or accounts and default-account together for This Server or one negotiated Managed Host. Stored intent does not establish local execution eligibility; unqualified hosts deny the new binding. job-timeout <seconds|inherit> limits asynchronous jobs of this Rule. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
     "examples": [
       "set ai-access",
       "set ai-access <RULE>",
@@ -1707,7 +1706,10 @@
       ],
       "expires": null,
       "enabled": false,
-      "disabled": false
+      "disabled": false,
+      "job-timeout": [
+        "inherit"
+      ]
     }
   },
   {
@@ -4189,7 +4191,7 @@
     "roles": "any",
     "category": "System",
     "summary": "Review local execution account approval",
-    "detail": "Configure existing OS accounts on this host or explicitly withdraw approval. The installer account (which only installs) is separate from the host-approved accounts chosen here and from the accounts an AI Access Rule allows per AI; a job needs an account in both, and root only when the host approval and the Rule both name it, in a separate job. The local administrator reviews default account, approved alternatives, administrative opt-in and directories. Status reports stored approval, not a live execution test. Linux native provider only. On the Server, exception status lists every Managed Host with its approval or the missing step; exception approve <HOST> lets a host whose Agent is from before execution approvals run AI operations for 1 to 14 days as the account of that Agent (root), with the account, permissions and days typed by the administrator; exception withdraw <HOST> ends it at once.",
+    "detail": "Configure existing OS accounts on this host or explicitly withdraw approval. The installer account (which only installs) is separate from the host-approved accounts chosen here and from the accounts an AI Access Rule allows per AI; a job needs an account in both, and root only when the host approval and the Rule both name it, in a separate job. The local administrator reviews default account, approved alternatives, administrative opt-in and directories. Status reports stored approval, not a live execution test. Linux native provider only. On the Server, exception status lists every Managed Host with its approval or the missing step; exception approve <HOST> lets a host whose Agent is from before execution approvals run AI operations for 1 to 14 days as the account of that Agent (root), with the account, permissions and days typed by the administrator; exception withdraw <HOST> refuses new operations at once; one that already runs ends at its deadline at the latest, and its AI client can stop it earlier with job_stop.",
     "examples": [
       "system execution",
       "system execution status",

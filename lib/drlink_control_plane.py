@@ -118,6 +118,12 @@ class OAuthScopeError(ControlPlaneError):
     oauth_error = "invalid_scope"
 
 
+class CimdUnavailableError(ControlPlaneError):
+    """The description of an application could not be read now. It says nothing about the application."""
+
+    oauth_error = "temporarily_unavailable"
+
+
 class OAuthPendingCapacityError(ControlPlaneError):
     """Live pending OAuth transactions are at the admission cap."""
 
@@ -295,6 +301,23 @@ PKCE_CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 PKCE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 CIMD_FETCH_TIMEOUT = 8
 _CIMD_FETCHES = threading.BoundedSemaphore(4)
+_CIMD_SOURCES: set = set()  # who has a lookup at work; one each
+_CIMD_SOURCES_LOCK = threading.Lock()
+_HOUSEKEEPING = threading.local()
+REVISION_CONFLICT = ("REVISION_CONFLICT\nExpected revision %s but current revision is %s.\n"
+                     "No changes were applied.\nReview current state and retry.")
+
+
+@contextlib.contextmanager
+def ai_housekeeping():
+    """The Server itself looks after jobs here. That is no activity of an AI, unless something is denied."""
+    _HOUSEKEEPING.active = True
+    try:
+        yield
+    finally:
+        _HOUSEKEEPING.active = False
+
+
 CIMD_REFRESH_SECONDS = 24 * 3600
 CIMD_FETCH_MAX_BYTES = 5 * 1024  # IETF CIMD draft recommended maximum
 # Extra special-use destinations beyond ipaddress "public" flags (CGNAT, docs, etc.).
@@ -1751,6 +1774,9 @@ class ControlPlane:
             savepoint = "drlink_operate_%d" % next(_SAVEPOINT_IDS)
             self.conn.execute("SAVEPOINT " + savepoint)
         try:
+            expected = self._public_expected_revision()
+            if expected is not None and expected != self.current_revision():
+                raise ConcurrencyError(REVISION_CONFLICT % (expected, self.current_revision()))
             result = writer()
             entity = (result.get("entity") if isinstance(result, dict) else None) or {}
             self._audit(
@@ -1850,13 +1876,7 @@ class ControlPlane:
             if public_expected_revision is not None:
                 current = self.current_revision()
                 if current != public_expected_revision:
-                    raise ConcurrencyError(
-                        "REVISION_CONFLICT\n"
-                        "Expected revision %s but current revision is %s.\n"
-                        "No changes were applied.\n"
-                        "Review current state and retry."
-                        % (public_expected_revision, current)
-                    )
+                    raise ConcurrencyError(REVISION_CONFLICT % (public_expected_revision, current))
             if expected:
                 for table, entity_id, version in expected.get("rows") or ():
                     row = self.conn.execute(
@@ -5741,7 +5761,7 @@ class ControlPlane:
         try:
             infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
         except OSError as exc:
-            raise ControlPlaneError("CIMD metadata fetch failed") from exc
+            raise CimdUnavailableError("CIMD metadata fetch failed") from exc
         allowed: list[str] = []
         seen: set[str] = set()
         for info in infos:
@@ -5772,7 +5792,7 @@ class ControlPlane:
             return True
         return ctype.startswith("application/") and ctype.endswith("+json")
 
-    def _cimd_https_get_pinned(self, parsed, peer_ip: str) -> tuple[int, dict[str, str], bytes]:
+    def _cimd_https_get_pinned(self, parsed, peer_ip: str, seconds: Optional[float] = None) -> tuple[int, dict[str, str], bytes]:
         """HTTPS GET connecting only to a previously validated peer IP (anti-rebinding)."""
         import http.client
         import socket
@@ -5791,8 +5811,9 @@ class ControlPlane:
             raise ControlPlaneError("CIMD destination is not allowed")
 
         context = self._cimd_ssl_context()
-        deadline = time.monotonic() + CIMD_FETCH_TIMEOUT
-        sock = socket.create_connection((peer, port), timeout=CIMD_FETCH_TIMEOUT)
+        seconds = CIMD_FETCH_TIMEOUT if seconds is None else seconds
+        deadline = time.monotonic() + seconds
+        sock = socket.create_connection((peer, port), timeout=seconds)
         try:
             ssock = context.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
         except Exception:
@@ -5813,7 +5834,7 @@ class ControlPlane:
             limit.cancel()
             ssock.close()
             raise
-        conn = http.client.HTTPSConnection(host, port, timeout=CIMD_FETCH_TIMEOUT, context=context)
+        conn = http.client.HTTPSConnection(host, port, timeout=seconds, context=context)
         conn.sock = ssock
         try:
             host_header = host if port == 443 else "%s:%s" % (host, port)
@@ -5831,7 +5852,7 @@ class ControlPlane:
             total = 0
             while True:
                 if time.monotonic() > deadline:
-                    raise ControlPlaneError("CIMD metadata fetch took too long")
+                    raise CimdUnavailableError("CIMD metadata fetch took too long")
                 chunk = resp.read1(8192)
                 if not chunk:
                     break
@@ -5849,14 +5870,28 @@ class ControlPlane:
                 LOG.debug("CIMD HTTPS connection close failed", exc_info=True)
                 pass
 
-    def _fetch_cimd_document(self, url: str) -> dict:
+    def _fetch_cimd_document(self, url: str, source: str = "") -> dict:
         """Fetch the document in one of a few places, within one time limit from the first lookup to the last byte.
 
         The address is chosen by whoever asks. A peer that answers slowly must not take
-        the workers that sign-ins and tokens of others need.
+        the workers that sign-ins and tokens of others need, and one source gets one place.
         """
-        if not _CIMD_FETCHES.acquire(blocking=False):
-            raise ControlPlaneError("too many applications are being looked up; try again in a moment")
+        busy = "too many applications are being looked up; try again in a moment"
+        with contextlib.suppress(ValueError):
+            address = ipaddress.ip_address(source)
+            source = str(ipaddress.ip_network((address, 64), strict=False)) if address.version == 6 else source
+        with _CIMD_SOURCES_LOCK:
+            if source and source in _CIMD_SOURCES:
+                raise CimdUnavailableError(busy)
+            if not _CIMD_FETCHES.acquire(blocking=False):
+                raise CimdUnavailableError(busy)
+            _CIMD_SOURCES.add(source)
+
+        def leave():
+            with _CIMD_SOURCES_LOCK:
+                _CIMD_SOURCES.discard(source)
+                _CIMD_FETCHES.release()
+
         done: queue.SimpleQueue = queue.SimpleQueue()
 
         def fetch():
@@ -5865,17 +5900,17 @@ class ControlPlane:
             except Exception as exc:
                 done.put((None, exc))
             finally:
-                _CIMD_FETCHES.release()
+                leave()
 
         try:
             threading.Thread(target=fetch, name="drlink-cimd", daemon=True).start()
         except BaseException:
-            _CIMD_FETCHES.release()
+            leave()
             raise
         try:
             document, failure = done.get(timeout=CIMD_FETCH_TIMEOUT + 2)
         except queue.Empty:
-            raise ControlPlaneError("CIMD metadata fetch took too long") from None
+            raise CimdUnavailableError("CIMD metadata fetch took too long") from None
         if failure is not None:
             raise failure
         return document
@@ -5884,17 +5919,27 @@ class ControlPlane:
         """Fetch CIMD JSON with SSRF-safe destination pinning (no redirect follow)."""
         requested = self._cimd_exact_identifier(url)
         parsed = self._cimd_validate_request_url(requested)
-        peers = self._cimd_resolve_validated_ips(parsed.hostname)
-        for peer in peers[:3]:
+        deadline = time.monotonic() + CIMD_FETCH_TIMEOUT
+        peers = self._cimd_resolve_validated_ips(parsed.hostname)[:3]
+        failure = None
+        for index, peer in enumerate(peers):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise CimdUnavailableError("CIMD metadata fetch took too long") from failure
             try:
-                status, headers, raw = self._cimd_https_get_pinned(parsed, peer)
+                # An address that does not answer leaves time for the ones after it.
+                status, headers, raw = self._cimd_https_get_pinned(parsed, peer, left / (len(peers) - index))
                 break
+            except CimdUnavailableError as exc:
+                failure = exc
             except ControlPlaneError:
                 raise
             except Exception as exc:
                 failure = exc
         else:
-            raise ControlPlaneError("CIMD metadata fetch failed") from failure
+            raise CimdUnavailableError("CIMD metadata fetch failed") from failure
+        if status >= 500:
+            raise CimdUnavailableError("CIMD metadata fetch failed")
         if 300 <= status < 400:
             raise ControlPlaneError("CIMD metadata redirect is not allowed")
         if status != 200:
@@ -6182,7 +6227,13 @@ class ControlPlane:
                 if full:
                     raise OAuthPendingCapacityError(full)
         if fetch:
-            cimd_doc = self._fetch_cimd_document(client_id)
+            try:
+                cimd_doc = self._fetch_cimd_document(client_id, str(source or "").strip())
+            except CimdUnavailableError:
+                # A known application signs in with what it last said, for one more period at most.
+                # An answer that withdraws or changes something is not this error.
+                if known is None or known["created_at"] <= self._iso_plus_seconds(-2 * CIMD_REFRESH_SECONDS):
+                    raise
         pending_id = _new_id("oap")
         completion_token = secrets.token_urlsafe(32)
         now = utc_now_iso()
@@ -9049,6 +9100,8 @@ class ControlPlane:
         operand: Optional[str] = None,
         correlation_id: Optional[str] = None,
     ) -> None:
+        if getattr(_HOUSEKEEPING, "active", False) and result != "DENY":
+            return
         p = self.get_principal(principal)
         summary = str(operand or "")
         if len(summary) > 200:

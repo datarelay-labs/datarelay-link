@@ -94,7 +94,7 @@ The selected runtime performs implementation, deterministic testing, and termina
 
 ## Public product and user tests
 
-- **Owner product deployment scope (2026-12-06):** Server deployment is native Linux/systemd and Agent deployment uses supported native platforms. Docker/Compose/container deployment is out of product scope, not a later-release deliverable. Do not create or use containers as substitute E2E hosts. Test-only container distro matrices and security fixtures remain test infrastructure and cannot qualify native product behavior.
+- **Owner product deployment scope (2026-12-06):** Server deployment is native Linux/systemd and Agent deployment uses supported native platforms. Docker/Compose/container deployment is out of product scope, not a later-release deliverable. Do not create or use containers as substitute E2E hosts or test infrastructure.
 - Actual installed `drlink help commands` and the tested HEAD define public CLI truth, then the current CLI Master/reference documents. Do not use an old FRP or other-repository copy as a command oracle.
 - `docs/FULL_USER_E2E_SCENARIOS.md` is the authoritative **116-ID** live user contract. An E2E request starts the independent runnable criteria immediately without a prerequisite FCS, global lab readiness or preliminary code audit.
 - **No virtual machines (owner decision 2026-12-24):** never create, download, start or keep a QEMU/KVM or other virtual machine for development or tests, on the development server or on any other host, also not a temporary one. Use the test hosts registered in the SSH Config of the development server. If none of them can run a test, record it as NOT_RUN with the reason; a VM is not a substitute.

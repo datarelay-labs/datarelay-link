@@ -89,6 +89,8 @@ bash tests/test-frp-update.sh
 bash tests/test-cli-information-architecture.sh
 python3 tests/test-worktree-audit.py
 bash tests/test-server-install-config.sh
+bash tests/test-installer-failure-reporting.sh
+bash tests/test-agent-maintenance-failures.sh
 bash tests/test-http-readiness.sh
 ./tests/test-cli-catalog-parity.sh
 python3 tests/test-public-cli-grammar-parity.py
@@ -191,6 +193,9 @@ python3 tests/test-ai-permission-names.py
 python3 tests/test-slow-connections.py
 python3 tests/test-recovery-details.py
 python3 tests/test-agent-service-state.py
+python3 tests/test-agent-lifecycle-worker.py
+python3 tests/test-diagnosis-sources.py
+python3 tests/test-policy-edit-review.py
 python3 tests/test-repository-scans.py
 python3 tests/test-install-precautions.py
 python3 tests/test-allocator-ca-single-certificate.py

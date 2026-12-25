@@ -21,13 +21,15 @@ except ImportError:  # pragma: no cover
 
 def _verify_access_rule_runtime(
     plane: ControlPlane, resource: str, *, after: Optional[float] = None,
-    max_freshness_wait_seconds: float = 4.5,
+    max_freshness_wait_seconds: float = 4.5, idle_ok: bool = False,
 ) -> Optional[str]:
     """Bounded post-commit observation, not a policy commit/rollback primitive.
 
     A generated policy JSON is not proof that a stopped or frozen enforcement
     process actually applies it. Test-root simulations have no systemd and
     are intentionally not promoted to live activation evidence.
+
+    ``idle_ok``: nothing has to run, because no rule is left that lets anything through.
     """
     import os
     import subprocess
@@ -65,7 +67,7 @@ def _verify_access_rule_runtime(
         http_status = service_status("drlink-egress.service")
         tcp_status = service_status("drlink-tcp-egress.service")
         if http_status != "active" and tcp_status != "active":
-            return "drlink-egress is %s; drlink-tcp-egress is %s" % (
+            return None if idle_ok else "drlink-egress is %s; drlink-tcp-egress is %s" % (
                 http_status, tcp_status
             )
         paths = []
@@ -84,7 +86,7 @@ def _verify_access_rule_runtime(
             if refreshed:
                 # Recheck unit state, worker health and every expected listener
                 # AFTER the generation-freshness barrier.
-                return _verify_access_rule_runtime(plane, resource)
+                return _verify_access_rule_runtime(plane, resource, idle_ok=idle_ok)
             if time.monotonic() >= until:
                 return "effective policy snapshots were not refreshed after the rule was saved"
             time.sleep(0.25)
@@ -171,9 +173,32 @@ def _verify_access_rule_runtime(
             expected = "%s:%s" % (address, relay["listen_port"])
             if (str(rid), expected) not in listeners:
                 return "Fixed TCP relay %s has no verified live listener" % rid
-    elif http_status != "active":
+    elif http_status != "active" and not idle_ok:
         return "No active HTTP egress or configured Fixed TCP listeners"
     return None
+
+
+def policy_change_result(plane: ControlPlane, resources, what: str) -> int:
+    """0 when the running services apply the policy that was just stored; 1 with the reason otherwise."""
+    import time
+    code = 0
+    after = time.time()
+    for resource in resources:
+        if resource == "ai-access":
+            continue  # read from the database for every request
+        family = "internet" if resource == "internet-access" else "remote"
+        policy = v24.get_access_policy(plane, family)
+        idle = str(policy["enforcement"]).lower() == "disabled" or not plane.conn.execute(
+            "SELECT 1 FROM policy_rules WHERE plane = ? AND enabled = 1", (family,)).fetchone()
+        reason = _verify_access_rule_runtime(
+            plane, resource, after=after if resource == "internet-access" else None, idle_ok=idle)
+        if reason:
+            code = 1
+            sys.stderr.write(
+                "ERROR: %s, but it was NOT verified that the running %s uses it: %s.\n"
+                "The change stays saved; the earlier policy may still apply.\n"
+                "Run: sudo drlink system diagnostics\n" % (what, _policy_resource_label(resource), reason))
+    return code
 
 
 def _access_rule_activation_result(plane: ControlPlane, resource: str, name: str) -> int:
@@ -650,23 +675,6 @@ def _guided_create_available() -> bool:
     from drlink_v24_wizard import wizard_available
 
     return wizard_available()
-
-
-def _v24_named_kv(tokens: list[str]) -> bool:
-    """True when tokens look like the v2.4 named-key oneshot form."""
-    if not tokens:
-        return False
-    return str(tokens[0]).strip().lower() in (
-        "mode",
-        "source",
-        "destination",
-        "service",
-        "permission",
-        "type",
-        "value",
-        "members",
-        "port",
-    )
 
 
 def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
@@ -1350,6 +1358,10 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
 def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
     pol = v24.get_access_policy(plane, family)
     title = "Remote Access" if family == "remote" else "Internet Access"
+    if len(rest) > 2:
+        raise ControlPlaneError(v24.cli_error(
+            "Unexpected arguments after the Rule name: %s" % " ".join(rest[2:]),
+            expected="  show %s-access [<RULE>]" % family))
     if len(rest) == 1:
         sys.stdout.write("%s\n%s\n\n" % (title, "=" * len(title)))
         if pol["mode"] is None:
@@ -1412,6 +1424,12 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
                 sys.stdout.write("Run: sudo drlink system diagnostics\n")
             if recovery:
                 sys.stdout.write("Recovery    : %s\n" % recovery)
+            import drlink_service_diagnosis as diag
+            sys.stdout.write(diag.render_diagnosis(diag.internet_access_stages(
+                mode=pol["mode"], enforcement=pol["enforcement"],
+                enabled_rules=sum(rx.rule_in_effect(row) for row in plane.conn.execute(
+                    "SELECT enabled, expires_at FROM policy_rules WHERE plane = ?", (family,))),
+                proxy_error="" if endpoint_configured else "check the Server configuration")))
         sys.stdout.write("\nRules:\n")
         rows = list(
             plane.conn.execute(
@@ -1592,7 +1610,7 @@ def _show_identity_access(plane, principal) -> None:
         destination, permission = _ai_rule_labels(plane, row)
         paths = v24.list_ai_policy_path_scopes(plane, row["name"])
         capabilities = v24._ai_rule_permissions(plane, row)
-        active = (identity_verified and bool(row["enabled"]) and bool(capabilities)
+        active = (identity_verified and rx.rule_in_effect(row) and bool(capabilities)
                   and v24.effective_policy_result(policy["mode"], policy["enforcement"], True, plane="ai") == "ALLOW")
         matched_hosts = []
         if active and (capabilities - v24.FILE_PERMISSIONS or paths):
@@ -1606,7 +1624,7 @@ def _show_identity_access(plane, principal) -> None:
         if row["destination_ref_kind"] == "server":
             sys.stdout.write("    Server-self rule: %s (separate runtime controls apply)\n" % ("enabled by policy" if active else "not enabled by policy"))
         if not active:
-            sys.stdout.write("    Effective policy: DENY (inactive Identity, Rule, permission or enforcement)\n")
+            sys.stdout.write("    Effective policy: DENY (inactive Identity, Rule, permission or enforcement, or an expired Rule)\n")
     sys.stdout.write("Policy-matched current trusted Managed Hosts: %d\n" % len(authorized))
     sys.stdout.write("Unmatched access: DENY. File operations require matching canonical paths; OS permissions and host connectivity still apply.\n")
     if not rows:
@@ -1656,6 +1674,19 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
         sys.stdout.write("Only the latest %d entries are shown. Narrow the list with identity, destination or permission.\n"
                          % plane.AI_ACTIVITY_LIMIT)
     return 0
+
+
+def _confirmed(question: str) -> bool:
+    """Ask before a change. Without an answer nothing is changed, and that is said."""
+    from drlink_control_cli import _confirm_from_stdin, _stdin_is_interactive
+    if not _stdin_is_interactive():
+        sys.stderr.write("ERROR: This command requires confirmation.\n"
+                         "Run interactively and answer y, or add --yes.\nNo changes were applied.\n")
+        return False
+    if _confirm_from_stdin(question):
+        return True
+    sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+    return False
 
 
 def _sync_web(plane):
@@ -1784,7 +1815,6 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             raise ControlPlaneError("Usage: set managed-host <HOST> remote-service <NAME>")
         host, name = rest[1], rest[3]
         if len(rest) > 4 and rest[4] == "move":
-            from drlink_control_cli import _confirm_from_stdin
             from frp_hostname import WEB_ORIGIN_CLI_FIELDS
             owner = plane.require_client(host)["id"]
             fields = v24.parse_kv_tokens(rest[4:], allowed={"move", "hostname", "origin-host", "origin-tls-name", "origin-trust"},
@@ -1803,12 +1833,12 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     text += "To do: %s\n" % result["advice"]
                 text += "Finish or cancel the move later. It can be finished once the hostname is verified from outside.\n"
             elif operation == "cancel":
-                if not _confirm_from_stdin("Withdraw the hostname of %s and end its connections? The Port stays. [y/N]:" % name):
+                if not _confirmed("Withdraw the hostname of %s and end its connections? The Port stays. [y/N]:" % name):
                     return 1
                 result = web_publication.cancel_move(plane, owner, name)
                 text = "%s is published on Port %s only.\n" % (result["name"], result["port"])
             else:
-                if not _confirm_from_stdin("Release the Port of %s and keep only the hostname? [y/N]:" % name):
+                if not _confirmed("Release the Port of %s and keep only the hostname? [y/N]:" % name):
                     return 1
                 result = web_publication.finish_move(plane, owner, name)
                 text = "%s keeps https://%s. Port %s is released as soon as the Agent has removed it.\n" % (
@@ -1870,7 +1900,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             if rest[1] == "enabled"
             else "Cancelled.\nNo changes were applied.\n"
         )
-        return 0
+        return policy_change_result(plane, [res], "The enforcement was changed")
     if res == "network-object":
         _require_server(plane, "Network Objects")
         if len(rest) < 2:
@@ -2183,6 +2213,10 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         from drlink_v24_wizard import run_wizard
         if len(rest) >= 3:
             from drlink_control_cli import _ai_identity_action
+            question = {"rotate": "Replace the credential of %s? The present one stops working at once. [y/N]:",
+                        "revoke": "Revoke the credential of %s? Its AI client loses access at once. [y/N]:"}.get(rest[2])
+            if question and len(rest) == 3 and plane.get_principal(rest[1]) and not _confirmed(question % rest[1]):
+                return 1
             return _ai_identity_action(plane, rest[1], rest[2:])
         return run_wizard(plane, "ai-identity", rest[1] if len(rest) == 2 else None)
     if res == "remote-service":
@@ -2260,7 +2294,7 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
         sys.stdout.write("%s policy reset.\nEffective access: %s\n" % (res, "DENY" if res in ("internet-access", "ai-access") else "ALLOW"))
-        return 0
+        return policy_change_result(plane, [res], "The policy was reset")
     if res == "network-object":
         _require_server(plane, "Network Objects")
         if len(rest) < 2:
@@ -2333,7 +2367,7 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
         sys.stdout.write("Rule deleted: %s\n" % rest[1])
-        return 0
+        return policy_change_result(plane, [res], "The Rule was deleted")
     if res == "ai-access":
         _require_server(plane, "AI Access policy")
         if len(rest) < 2:
@@ -2475,9 +2509,12 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             v24.unset_remote_service_agent(
                 plane, name, root=plane.root, server_reachable=reachable
             )
+        # The Server can answer the first question and not the second: what is stored counts.
+        waits = plane.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name = ? COLLATE NOCASE AND delete_pending = 1", (name,)).fetchone()
         sys.stdout.write(
             "Remote Service deleted: %s\n" % name
-            if reachable
+            if not waits
             else "Remote Service local configuration deleted: %s\nDeletion will synchronize when the Server is reachable.\n"
             % name
         )
@@ -2490,11 +2527,10 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         return None
     res = rest[0]
     extra = rest[1:]
-    if extra and not _v24_named_kv(extra):
-        return None
     if res == "remote-access":
         _require_server(plane, "Remote Access policy")
-        kv = v24.parse_kv_tokens(rest[1:])
+        kv = v24.parse_kv_tokens(extra, allowed={"source", "destination", "service"},
+                                 resource="Remote Access test", allowed_hint="source, destination, service")
         for req in ("source", "destination", "service"):
             if req not in kv:
                 raise ControlPlaneError(
@@ -2517,7 +2553,8 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         return 0
     if res == "internet-access":
         _require_server(plane, "Internet Access policy")
-        kv = v24.parse_kv_tokens(rest[1:])
+        kv = v24.parse_kv_tokens(extra, allowed={"source", "destination", "service"},
+                                 resource="Internet Access test", allowed_hint="source, destination, service")
         for req in ("source", "destination", "service"):
             if req not in kv:
                 raise ControlPlaneError(
