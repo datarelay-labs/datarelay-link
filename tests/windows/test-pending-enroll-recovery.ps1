@@ -62,6 +62,8 @@ try {
     $script:RedeemCalls = 0
     $script:EnrollCalls = 0
     $script:EnrollShouldFail = $false
+    $script:EnrollRejections = 0
+    $script:EnrollRejection = '{"error":"enrollment code expired","error_class":"AUTH_FAILED"}'
     $script:EnrollOperationIds = New-Object 'System.Collections.Generic.List[string]'
 
     # Mocked allocator: /bootstrap/redeem and /enroll only (no real network).
@@ -84,6 +86,10 @@ try {
             $script:EnrollCalls++
             $sent = $Body | ConvertFrom-Json
             $script:EnrollOperationIds.Add([string]$sent.operation_id)
+            if ($script:EnrollRejections -gt 0) {
+                $script:EnrollRejections--
+                return $script:EnrollRejection
+            }
             if ($script:EnrollShouldFail) {
                 throw 'ERROR: simulated allocator unreachable (test)'
             }
@@ -230,6 +236,49 @@ try {
     $stateText = Get-Content -LiteralPath (Get-FrpStatePath) -Raw
     Assert-FrpTrue (-not ($stateText -match '(?i)secret')) 'client-state.json never contains the word secret'
     Write-FrpTestPass 'PENDING_FILE_SECRET_NEVER_IN_CLIENT_STATE'
+
+    # -----------------------------------------------------------------------
+    # 3b. An unfinished setup that the Server refuses for good, or that belongs
+    #     to another Server, gives way to a new command; a wrong clock does not.
+    # -----------------------------------------------------------------------
+    foreach ($case in @('expired', 'clock', 'other-server')) {
+        New-FrpScenarioRoot | Out-Null
+        $caSha = Install-FrpTestPinnedCa
+        $script:RedeemCalls = 0
+        $script:EnrollCalls = 0
+        $script:EnrollShouldFail = $true
+        try {
+            Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha `
+                -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload | Out-Null
+        } catch { }
+        $script:EnrollShouldFail = $false
+        Assert-FrpTrue (Test-FrpPendingEnrollExists) "$case leaves an unfinished setup"
+        $error1 = if ($case -eq 'clock') { 'request timestamp outside allowed window' } else { 'enrollment code expired' }
+        $script:EnrollRejection = '{"error":"' + $error1 + '","error_class":"AUTH_FAILED"}'
+        if ($case -eq 'other-server') {
+            Assert-FrpTrue (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl 'https://example.test/enroll' -AllocatorUrl 'https://new.example.test/enroll' -CaSha256 $caSha) 'another address'
+            Assert-FrpTrue (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl 'https://example.test/enroll' -AllocatorUrl 'https://example.test/enroll' -CaSha256 ('ab' * 32)) 'another certificate'
+            Assert-FrpTrue (-not (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl 'https://example.test/enroll' -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha)) 'the same Server'
+            continue
+        }
+        $script:EnrollRejections = 1
+        $failed = $false
+        $rc = 1
+        try {
+            $rc = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha `
+                -BootstrapTicket 'bt1.cafecafe.cafecafe' -SkipStart -SkipDownload
+        } catch { $failed = $true }
+        if ($case -eq 'clock') {
+            Assert-FrpTrue $failed 'a wrong clock is reported'
+            Assert-FrpEqual 1 $script:RedeemCalls 'the new command is not used up'
+        } else {
+            Assert-FrpEqual 0 $rc 'the new command completes the setup'
+            Assert-FrpEqual 2 $script:RedeemCalls 'the new command was used'
+            Assert-FrpTrue (Test-FrpIsEnrolled) 'state is committed'
+            Assert-FrpTrue (-not (Test-FrpPendingEnrollExists)) 'no unfinished setup remains'
+        }
+    }
+    Write-FrpTestPass 'STALE_PENDING_GIVES_WAY_TO_A_NEW_COMMAND'
 
     # -----------------------------------------------------------------------
     # 4. Pending write/read/clear helper round-trip (unit-level, independent

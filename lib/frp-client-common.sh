@@ -3043,6 +3043,19 @@ PY
   return 0
 }
 
+frp_pending_enroll_is_for_another_server() {
+  # The Server of this command (address and certificate) is not the one that the
+  # unfinished setup talked to. Not once the Agent state of that setup is written.
+  local ours theirs pinned
+  frp_client_has_enrolled_local_state && return 1
+  ours="$(frp_allocator_origin_url "${FRP_ALLOCATOR_URL:-}" 2>/dev/null)" || return 1
+  theirs="$(frp_allocator_origin_url "$(frp_pending_enroll_allocator_url)" 2>/dev/null)" || return 1
+  [[ "$(printf '%s' "$ours" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$theirs" | tr '[:upper:]' '[:lower:]')" ]] || return 0
+  [[ -n "${FRP_ALLOCATOR_CA_SHA256:-}" && -f "$(frp_allocator_ca_path)" ]] || return 1
+  pinned="$(frp_ca_fingerprint_file "$(frp_allocator_ca_path)" 2>/dev/null)" || return 1
+  [[ "$pinned" != "$(frp_normalize_ca_fingerprint "$FRP_ALLOCATOR_CA_SHA256")" ]]
+}
+
 frp_pending_enroll_allocator_url() {
   # Best-effort fallback so a bare resume (no re-supplied environment) can
   # still find the same allocator without requiring the admin to remember
@@ -3156,7 +3169,7 @@ frp_redeem_bootstrap_ticket() {
     return 1
   }
   redeem_url="${origin}/bootstrap/redeem"
-  req_dir="$(frp_secure_mktemp_dir)"
+  req_dir="$(frp_secure_mktemp_dir)" || return 1
   req_file="${req_dir}/redeem.json"
   resp_file="${req_dir}/redeem-resp.json"
   curl_err="${req_dir}/curl.err"
@@ -3829,6 +3842,7 @@ frp_enroll_services() {
   local auth_mode="${9:-${FRP_MGMT_AUTH:-enrollment}}"
   local recovery_mode="${10:-0}" compensation_meta="${11:-}"
   local expected_prior_services_sha256="${12:-}"
+  FRP_ENROLL_REJECTED=0
   if [[ "$recovery_mode" != 0 ]]; then
     [[ "$auth_mode" == identity ]] || return 1
   fi
@@ -4153,6 +4167,9 @@ if not isinstance(d, dict):
     raise SystemExit(1)
 if d.get('error'):
     print(f"ERROR: allocator rejected enrollment: {d.get('error')}", file=sys.stderr)
+    if 'timestamp' in str(d.get('error')):
+        print('Set the time of this host (NTP), then run the same command again.', file=sys.stderr)
+        raise SystemExit(4)
     if d.get('error_class') in ('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'ENROLLMENT_CODE_USED', 'ENROLLMENT_CODE_BOUND'):
         raise SystemExit(3)
     raise SystemExit(1)
@@ -4190,7 +4207,9 @@ PY
     :
   else
     verify_rc=$?
-    [[ "$verify_rc" -eq 3 ]] && return 3
+    # 3: refused for good. 4: refused, but the same request can succeed later.
+    [[ "$verify_rc" -eq 3 ]] && FRP_ENROLL_REJECTED=1
+    [[ "$verify_rc" -eq 3 || "$verify_rc" -eq 4 ]] && return 3
     return 1
   fi
   if [[ -n "$pubkey_pem" ]]; then
@@ -6091,16 +6110,32 @@ frp_client_install_grant_python() {
   fi
 }
 
+frp_client_install_grant_before_enrollment() {
+  [[ "$(frp_identity_status 2>/dev/null)" != enrolled ]]
+}
+
 frp_client_install_grant_open() {
   # IE-1/IE-2: ask the Server for a scoped, expiring download grant and persist
   # its one-time relay credential in a mode-0600 temporary config file.
   # Prints only "<grant id><TAB><private config path>"; never print the secret.
-  local module config python
+  local module config python locator="" key="" name=""
   module="$(frp_client_install_grant_py)" || return 1
   python="$(frp_client_install_grant_python)" || return 1
+  if [[ -n "${FRP_BOOTSTRAP_LOCATOR:-}" ]] && frp_client_install_grant_before_enrollment; then
+    # The setup command is bound to the key of this host; nothing is enrolled yet.
+    if ! frp_identity_ensure; then
+      echo "ERROR: python3 and openssl are needed before anything else can be installed through the DRLink Server." >&2
+      echo "Install them with the package manager of this host and run the same command again." >&2
+      return 1
+    fi
+    locator="$FRP_BOOTSTRAP_LOCATOR"
+    key="$(frp_client_identity_key_path)"
+    name="$(frp_short_hostname)"
+  fi
   config="$(mktemp "${TMPDIR:-/tmp}/drlink-install-grant.XXXXXX")" || return 1
   chmod 600 "$config" || { rm -f "$config"; return 1; }
   if ! MACHINE_ID="${MACHINE_ID:-}" FRP_BOOTSTRAP_TICKET="${FRP_BOOTSTRAP_TICKET:-}" \
+      ENTRY_LOCATOR="$locator" ENTRY_KEY="$key" ENTRY_HOSTNAME="$name" \
       "$python" - "$module" "$config" "$@" <<'PY'
 import importlib.util
 import json
@@ -6118,11 +6153,14 @@ spec.loader.exec_module(module)
 try:
     grant = None
     if repositories == ["__SERVER_DEFAULTS__"]:
-        family = module._install_os_family()
-        repositories = list(module.DEFAULT_INSTALL_REPOSITORIES.get(family) or ())
-        if not repositories:
-            raise module.MgmtSyncError("The Server has no default install repository scope for this OS")
-    if os.environ.get("FRP_BOOTSTRAP_TICKET"):
+        repositories = None  # what the Server allows for this OS
+    if os.environ.get("ENTRY_LOCATOR"):
+        grant = module.open_entry_install_grant_on_server(
+            locator=os.environ["ENTRY_LOCATOR"], machine_id=os.environ["MACHINE_ID"],
+            hostname=os.environ["ENTRY_HOSTNAME"], key_path=os.environ["ENTRY_KEY"],
+            os_family=module._install_os_family(),
+        )
+    elif os.environ.get("FRP_BOOTSTRAP_TICKET"):
         grant = module.open_bootstrap_install_grant_on_server(
             ticket=os.environ["FRP_BOOTSTRAP_TICKET"],
             machine_id=os.environ.get("MACHINE_ID") or
@@ -6181,6 +6219,8 @@ PY
 frp_client_install_grant_close() {
   local module grant_id="${1:-}"
   [[ -n "$grant_id" ]] || return 0
+  # Before enrollment this host cannot sign for it; the Server closes the grant with the enrollment.
+  [[ -z "${FRP_BOOTSTRAP_LOCATOR:-}" ]] || ! frp_client_install_grant_before_enrollment || return 0
   module="$(frp_client_install_grant_py)" || return 1
   local python
   python="$(frp_client_install_grant_python)" || return 1

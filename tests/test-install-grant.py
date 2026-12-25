@@ -137,7 +137,7 @@ class GrantLifecycle(PolicyCase):
 
         class FakeGateway:
             cache = FakeCache()
-            dns = type("DNS", (), {"resolve_validated": lambda self, _host: ["203.0.113.9"]})()
+            dns = type("DNS", (), {"resolve_validated": lambda self, _host, _source="": ["203.0.113.9"]})()
             def __init__(self): self.acquired = 0; self.released = 0
             def try_acquire(self): self.acquired += 1; return True
             def release(self): self.released += 1
@@ -215,7 +215,7 @@ class GrantLifecycle(PolicyCase):
 
         class GW:
             cache = Cache()
-            dns = type("DNS", (), {"resolve_validated": lambda _self, _host: ["93.184.216.34"]})()
+            dns = type("DNS", (), {"resolve_validated": lambda _self, _host, _source="": ["93.184.216.34"]})()
             def try_acquire(self): return True
             def try_acquire_source(self, _source): return True
             def bump_active(self, _delta): pass

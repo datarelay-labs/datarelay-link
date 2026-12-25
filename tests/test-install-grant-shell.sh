@@ -57,7 +57,8 @@ def _log(line):
         fh.write(line + "\n")
 
 
-def open_install_grant_on_server(*, root=None, repositories, lifetime_sec=None):
+def open_install_grant_on_server(*, root=None, repositories=None, lifetime_sec=None):
+    repositories = ["the-server-decides"] if repositories is None else repositories
     _log("open " + ",".join(repositories))
     if os.environ.get("IG_OPEN_FAILS"):
         raise MgmtSyncError("Server refused the installation grant")
@@ -172,7 +173,7 @@ pass "missing command is refused before a grant is requested"
 # 6. Native dependency package commands are also inside the scoped grant.
 : >"$CALLS"
 frp_install_package_manager_command /bin/true update || fail "granted package command failed"
-grep -qx 'open archive.ubuntu.com:80,security.ubuntu.com:443' "$CALLS" \
+grep -qx 'open the-server-decides' "$CALLS" \
   || fail "dependency package path did not request the Server OS scope"
 grep -qx 'close ig_stub' "$CALLS" || fail "dependency package grant was not closed"
 pass "dependency package command uses the server-selected OS repository scope"

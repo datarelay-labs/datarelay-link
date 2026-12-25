@@ -106,10 +106,10 @@ def parse_proxy_url(text):
 
 def load_customer_proxy(root=None):
     base = Path(root) if root else Path("/")
-    candidates = [base / "etc/frp/agent-proxy.json", base / "etc/drlink/agent-proxy.json"]
+    # The last one is the state directory of the macOS Agent.
+    candidates = [base / directory / "agent-proxy.json"
+                  for directory in ("etc/frp", "etc/drlink", "Library/Application Support/drlink")]
     try:
-        for directory in (base / "Library/Application Support/DataRelayLink",):
-            candidates.append(directory / "agent-proxy.json")
         path = next((p for p in candidates if os.path.lexists(str(p))), None)
         if path is None:
             return None

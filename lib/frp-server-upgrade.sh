@@ -715,14 +715,18 @@ frp_server_report_identity() {
 
 frp_server_upgrade_stage() {
   local source="$1" staged="$2" rel mode src
-  mkdir -p "$staged"
+  if [[ "$staged" != /?* ]]; then
+    echo "ERROR: the update has no directory to prepare the files in; nothing was changed." >&2
+    return 1
+  fi
+  mkdir -p "$staged" || return 1
   while IFS=: read -r rel mode src; do
     [[ -f "${source}/${src}" ]] || {
       echo "ERROR: update source is missing ${src}" >&2
       return 1
     }
-    mkdir -p "$(dirname "${staged}/${rel}")"
-    install -m "$mode" "${source}/${src}" "${staged}/${rel}"
+    mkdir -p "$(dirname "${staged}/${rel}")" || return 1
+    install -m "$mode" "${source}/${src}" "${staged}/${rel}" || return 1
   done < <(frp_server_upgrade_destinations "$source")
 }
 
@@ -1857,7 +1861,7 @@ frp_server_apply_project_upgrade() {
     fi
   fi
 
-  staged="$(frp_secure_mktemp_dir)"
+  staged="$(frp_secure_mktemp_dir)" || return 1
   trap 'rm -rf "'"$staged"'"' RETURN
   frp_server_upgrade_stage "$source" "$staged" || return 1
   if ! frp_server_upgrade_validate_staged "$staged"; then

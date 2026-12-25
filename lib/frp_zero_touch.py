@@ -231,7 +231,7 @@ def render_entry_command(authority, locator, platform, proxy=None, *, digest, pi
 
 def entry_claim_message(action, payload):
     """Domain-separated signed claim; never includes a credential."""
-    if action not in ('request', 'redeem'):
+    if action not in ('request', 'redeem', 'install-grant'):
         raise ValueError('invalid entry action')
     fields = {name: payload[name] for name in (
         'locator', 'machine_id', 'hostname', 'public_key', 'nonce', 'timestamp')}

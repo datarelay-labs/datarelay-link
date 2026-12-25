@@ -287,6 +287,54 @@ class InstallGrantApi(unittest.TestCase):
         self.assertEqual(code, 400, payload)
         self.assertEqual(self.profiles(), [])
 
+    def test_the_server_grants_its_own_list_when_none_is_named(self):
+        self.allocator.cfg["install_repository_allowlist"] = {"ubuntu": ["mirror.example.test:443"]}
+        code, payload = self.call(OPEN_PATH, {"os_family": "ubuntu"}, op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
+        self.assertEqual((code, payload.get("repositories")), (200, ["mirror.example.test:443"]), payload)
+
+    def test_a_setup_command_with_a_locator_gets_a_grant_before_enrollment(self):
+        machine, name = "machine-entry-01", "entry-host"
+        self.allocator.cfg["install_repository_allowlist"] = {"ubuntu": ["mirror.example.test:443"]}
+        issued = self.allocator.issue_bootstrap_ticket([], 600, entry_platform="linux")
+        values = [value for part in issued for value in (part.values() if isinstance(part, dict) else [part])]
+        locator = next(value for value in values if isinstance(value, str) and self.mod.ZT.is_bootstrap_locator(value))
+        key, _pub, _mac = _write_identity(Path(self.tmp.name) / "entry", machine, name)
+        other, _pub, _mac = _write_identity(Path(self.tmp.name) / "other", machine, name)
+
+        def post(_root, path, payload):
+            if path == "/bootstrap/entry/request":
+                return self.allocator.request_entry_registration(payload)[1]
+            return self.allocator.open_bootstrap_install_grant(
+                json.dumps(payload).encode(), peer_host="203.0.113.77", plane=self.plane)[1]
+
+        def grant(key_path=key, machine_id=machine, **patched):
+            with mock.patch.object(mgmt, "_bootstrap_post", patched.get("post", post)), \
+                    mock.patch.object(mgmt, "resolve_mgmt_base_url", return_value="https://server.example.test"):
+                return mgmt.open_entry_install_grant_on_server(locator=locator, machine_id=machine_id, hostname=name,
+                                                               key_path=key_path, os_family="ubuntu")
+
+        opened = grant()
+        self.assertEqual(opened["repositories"], ["mirror.example.test:443"])
+        ticket = next(iter(Path(self.allocator.bootstrap_dir).glob("*.json")))
+        record = json.loads(ticket.read_text())
+        self.assertIsNone(record.get("bound_machine_id") or None, "the command is not used up")
+        self.assertFalse(record.get("completed_at"))
+        self.assertTrue(record["install_grant_holder_id"].startswith("bootstrap:"))
+        # Another key or machine, or a claim that was made for something else, gets nothing.
+        with self.assertRaises(mgmt.MgmtSyncError):
+            grant(key_path=other)
+        with self.assertRaises(mgmt.MgmtSyncError):
+            grant(machine_id="machine-entry-02")
+
+        def replayed(root, path, payload):
+            return post(root, path, payload) if path.endswith("request") else post(root, path, dict(payload, nonce="0" * 64))
+        with self.assertRaises(mgmt.MgmtSyncError):
+            grant(post=replayed)
+        record["revoked_at"] = "2026-01-01T00:00:00Z"
+        ticket.write_text(json.dumps(record))
+        with self.assertRaises(mgmt.MgmtSyncError):
+            grant()
+
     def test_close_removes_the_grant_and_is_idempotent(self):
         code, payload = self.call(OPEN_PATH, {"repositories": REPOS},
                                   op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)

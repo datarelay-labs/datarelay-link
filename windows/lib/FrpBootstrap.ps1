@@ -764,7 +764,12 @@ function Invoke-FrpEnroll {
     $respText = Invoke-FrpHttpsJson -Method POST -Url $AllocatorUrl -Body $body -Headers $headers
     $data = ConvertFrom-FrpJson -Json $respText
     if ($data.error) {
-        throw ("ERROR: allocator rejected enrollment: {0}" -f [string]$data.error)
+        $rejection = New-Object System.InvalidOperationException(("ERROR: allocator rejected enrollment: {0}" -f [string]$data.error))
+        # Refused for good: the same request cannot succeed later (a wrong clock can be set right).
+        $rejection.Data['FrpEnrollRejected'] = (
+            @('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'ENROLLMENT_CODE_USED', 'ENROLLMENT_CODE_BOUND') -contains [string]$data.error_class -and
+            [string]$data.error -notmatch 'timestamp')
+        throw $rejection
     }
     # Verify response HMAC over payload without response_hmac field
     $received = [string]$data.response_hmac
@@ -1770,6 +1775,68 @@ function Invoke-FrpClientSync {
     }
 }
 
+function New-FrpZeroTouchEnrollment {
+    <# Use the one-time command: identity, authorized services and the enrollment that belongs to it. #>
+    param(
+        [string]$AllocatorUrl, [string]$BootstrapLocator, [string]$BootstrapTicket,
+        [string]$MachineId, [string]$Hostname, [string]$ServicesJson
+    )
+    if ($BootstrapLocator) {
+        if (Test-Path -LiteralPath (Get-FrpIdentityKeyPath)) {
+            $privatePem = Read-FrpIdentityKey
+            $publicPem = Get-FrpPublicKeyPem -PrivatePem $privatePem
+        } else {
+            $id = New-FrpEcdsaIdentity
+            $privatePem = $id.PrivatePem
+            $publicPem = $id.PublicPem
+            Save-FrpIdentityKey -PrivatePem $privatePem | Out-Null
+        }
+        Save-FrpIdentityPublic -PublicPem $publicPem | Out-Null
+        $redeem = Invoke-FrpEntryRegistration -AllocatorUrl $AllocatorUrl -Locator $BootstrapLocator -MachineId $MachineId -Hostname $Hostname -PrivatePem $privatePem -PublicPem $publicPem
+    } else {
+        Write-Host 'Redeeming bootstrap ticket...'
+        $redeem = Invoke-FrpBootstrapRedeem -AllocatorUrl $AllocatorUrl -Ticket $BootstrapTicket `
+            -MachineId $MachineId -Hostname $Hostname
+    }
+
+    # Ticket redeem is authoritative and the allocator enforces that
+    # scope at /enroll. Local input (-ServicesJson / FRP_SERVICES_JSON)
+    # must never widen it, including for a management-only (empty)
+    # ticket. Get-FrpDefaultServices stays for the explicit local
+    # guided UX only.
+    $services = @($redeem.Services)
+    if (-not [string]::IsNullOrWhiteSpace($ServicesJson)) {
+        Write-Host 'NOTE: local service input is ignored; the setup command defines the authorized services.'
+    }
+
+    if (-not $BootstrapLocator) {
+        Write-Host 'Generating management identity...'
+        $id = New-FrpEcdsaIdentity
+        Save-FrpIdentityKey -PrivatePem $id.PrivatePem | Out-Null
+        Save-FrpIdentityPublic -PublicPem $id.PublicPem | Out-Null
+        $publicPem = $id.PublicPem
+    }
+
+    return @{
+        Services         = $services
+        PublicPem        = $publicPem
+        EnrollmentId     = $redeem.EnrollmentId
+        EnrollmentSecret = $redeem.EnrollmentSecret
+        OperationId      = [guid]::NewGuid().ToString('N').ToLowerInvariant()
+    }
+}
+
+function Test-FrpPendingEnrollIsForAnotherServer {
+    <# The command names a Server (address, certificate) that the unfinished setup did not talk to. #>
+    param([string]$PendingUrl, [string]$AllocatorUrl, [string]$CaSha256)
+    if ($AllocatorUrl -notmatch '^https://' -or $PendingUrl -notmatch '^https://') { return $false }
+    if (([Uri]$AllocatorUrl).Authority -ne ([Uri]$PendingUrl).Authority) { return $true }
+    $caPath = Get-FrpAllocatorCaPath
+    if ([string]::IsNullOrWhiteSpace($CaSha256) -or -not (Test-Path -LiteralPath $caPath)) { return $false }
+    $pinned = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($caPath)
+    return ((Get-FrpSha256Hex -Bytes $pinned.RawData) -ne ($CaSha256 -replace '[^0-9a-fA-F]', ''))
+}
+
 function Invoke-FrpZeroTouch {
     <#
     .NOTES
@@ -1848,10 +1915,18 @@ function Invoke-FrpZeroTouch {
 
         $resumePending = $false
         $pending = $null
+        $newCommand = -not ([string]::IsNullOrWhiteSpace($BootstrapTicket) -and [string]::IsNullOrWhiteSpace($BootstrapLocator))
         if (Test-FrpPendingEnrollMatches -MachineId $machineId) {
-            $resumePending = $true
             $pending = Read-FrpPendingEnroll
-            if (-not $AllocatorUrl) { $AllocatorUrl = $pending.AllocatorUrl }
+            if ($newCommand -and (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl $pending.AllocatorUrl -AllocatorUrl $AllocatorUrl -CaSha256 $CaSha256)) {
+                Write-Host 'An unfinished setup belongs to another DRLink Server; this command starts over.'
+                # Its certificate is public and comes again with that Server's own command.
+                Remove-Item -LiteralPath (Get-FrpAllocatorCaPath) -Force -ErrorAction SilentlyContinue
+                $pending = $null
+            } else {
+                $resumePending = $true
+                if (-not $AllocatorUrl) { $AllocatorUrl = $pending.AllocatorUrl }
+            }
         }
 
         if ($AllocatorUrl -notmatch '^https://') {
@@ -1905,45 +1980,13 @@ function Invoke-FrpZeroTouch {
             }
             $publicPem = [System.IO.File]::ReadAllText((Get-FrpIdentityPubPath))
         } else {
-            if ($BootstrapLocator) {
-                if (Test-Path -LiteralPath (Get-FrpIdentityKeyPath)) {
-                    $privatePem = Read-FrpIdentityKey
-                    $publicPem = Get-FrpPublicKeyPem -PrivatePem $privatePem
-                } else {
-                    $id = New-FrpEcdsaIdentity
-                    $privatePem = $id.PrivatePem
-                    $publicPem = $id.PublicPem
-                    Save-FrpIdentityKey -PrivatePem $privatePem | Out-Null
-                }
-                Save-FrpIdentityPublic -PublicPem $publicPem | Out-Null
-                $redeem = Invoke-FrpEntryRegistration -AllocatorUrl $AllocatorUrl -Locator $BootstrapLocator -MachineId $machineId -Hostname $Hostname -PrivatePem $privatePem -PublicPem $publicPem
-            } else {
-                Write-Host 'Redeeming bootstrap ticket...'
-                $redeem = Invoke-FrpBootstrapRedeem -AllocatorUrl $AllocatorUrl -Ticket $BootstrapTicket `
-                    -MachineId $machineId -Hostname $Hostname
-            }
-
-            # Ticket redeem is authoritative and the allocator enforces that
-            # scope at /enroll. Local input (-ServicesJson / FRP_SERVICES_JSON)
-            # must never widen it, including for a management-only (empty)
-            # ticket. Get-FrpDefaultServices stays for the explicit local
-            # guided UX only.
-            $services = @($redeem.Services)
-            if (-not [string]::IsNullOrWhiteSpace($ServicesJson)) {
-                Write-Host 'NOTE: local service input is ignored; the setup command defines the authorized services.'
-            }
-
-            if (-not $BootstrapLocator) {
-                Write-Host 'Generating management identity...'
-                $id = New-FrpEcdsaIdentity
-                Save-FrpIdentityKey -PrivatePem $id.PrivatePem | Out-Null
-                Save-FrpIdentityPublic -PublicPem $id.PublicPem | Out-Null
-                $publicPem = $id.PublicPem
-            }
-
-            $enrollmentId = $redeem.EnrollmentId
-            $enrollmentSecret = $redeem.EnrollmentSecret
-            $operationId = [guid]::NewGuid().ToString('N').ToLowerInvariant()
+            $new = New-FrpZeroTouchEnrollment -AllocatorUrl $AllocatorUrl -BootstrapLocator $BootstrapLocator `
+                -BootstrapTicket $BootstrapTicket -MachineId $machineId -Hostname $Hostname -ServicesJson $ServicesJson
+            $services = @($new.Services)
+            $publicPem = $new.PublicPem
+            $enrollmentId = $new.EnrollmentId
+            $enrollmentSecret = $new.EnrollmentSecret
+            $operationId = $new.OperationId
         }
 
         $enrollResult = $null
@@ -1974,10 +2017,31 @@ function Invoke-FrpZeroTouch {
                 -Services $services -OperationId $operationId | Out-Null
 
             Write-Host 'Enrolling with allocator...'
-            $enrollResult = Invoke-FrpEnroll -AllocatorUrl $AllocatorUrl `
-                -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `
-                -MachineId $machineId -Hostname $Hostname -Services $services -PublicPem $publicPem `
-                -OperationId $operationId
+            try {
+                $enrollResult = Invoke-FrpEnroll -AllocatorUrl $AllocatorUrl `
+                    -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `
+                    -MachineId $machineId -Hostname $Hostname -Services $services -PublicPem $publicPem `
+                    -OperationId $operationId
+            } catch {
+                if (-not ($resumePending -and $newCommand -and $_.Exception.Data['FrpEnrollRejected'])) { throw }
+                # The Server will never accept the unfinished setup again. Only now is the
+                # new command used; the old record stays until the new one replaces it.
+                Write-Host 'The unfinished setup is no longer valid; continuing with the new command.'
+                $new = New-FrpZeroTouchEnrollment -AllocatorUrl $AllocatorUrl -BootstrapLocator $BootstrapLocator `
+                    -BootstrapTicket $BootstrapTicket -MachineId $machineId -Hostname $Hostname -ServicesJson $ServicesJson
+                $services = @($new.Services)
+                $publicPem = $new.PublicPem
+                $enrollmentId = $new.EnrollmentId
+                $enrollmentSecret = $new.EnrollmentSecret
+                $operationId = $new.OperationId
+                Save-FrpPendingEnroll -Phase 'redeemed' -MachineId $machineId -Hostname $Hostname `
+                    -AllocatorUrl $AllocatorUrl -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `
+                    -Services $services -OperationId $operationId | Out-Null
+                $enrollResult = Invoke-FrpEnroll -AllocatorUrl $AllocatorUrl `
+                    -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `
+                    -MachineId $machineId -Hostname $Hostname -Services $services -PublicPem $publicPem `
+                    -OperationId $operationId
+            }
 
             $enrollMeta = @{
                 frp_server       = $enrollResult.FrpServer

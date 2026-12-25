@@ -2621,8 +2621,11 @@ frp_atomic_write() {
 
 frp_secure_mktemp_dir() {
   local dir
-  dir="$(mktemp -d)"
-  chmod 700 "$dir"
+  # Callers write below this directory: an empty name would mean the system itself.
+  if ! dir="$(mktemp -d)" || [[ -z "$dir" || ! -d "$dir" ]] || ! chmod 700 "$dir"; then
+    echo "ERROR: no temporary directory could be created in ${TMPDIR:-/tmp}; nothing was changed." >&2
+    return 1
+  fi
   printf '%s' "$dir"
 }
 

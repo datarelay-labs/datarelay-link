@@ -368,6 +368,61 @@ fi
 pass "PENDING_FILE_MODE_0600"
 pass "PENDING_FILE_SECRET_NEVER_IN_CLIENT_STATE"
 
+# ---------------------------------------------------------------------------
+# 3b. An unfinished setup that the Server refuses for good, or that belongs to
+#     another Server, gives way to a new command. A wrong clock does not count.
+# ---------------------------------------------------------------------------
+stale_setup() {
+  # stale_setup TREE MACHINE NAME: leaves an unfinished setup before /enroll
+  issue_ticket "customer-$3" >"$WORKDIR/$3-create.out"
+  if run_client "$1" "$(extract_bootstrap_ticket "$WORKDIR/$3-create.out")" "$2" "$WORKDIR/$3-a.out" \
+      "FRP_CLIENT_HOOK_ENROLL_FAIL=1"; then
+    fail "$3: first attempt unexpectedly succeeded"
+  fi
+  [[ -f "$(pending_path "$1")" ]] || fail "$3: no unfinished setup"
+}
+change_pending() { python3 - "$(pending_path "$1")" "$LIVE_TREE/var/lib/drlink/enrollments" "$2" <<'PY'
+import json, sys
+from pathlib import Path
+pending, enrollments, what = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+data = json.loads(pending.read_text())
+if what == 'expire':
+    path = enrollments / (data['enroll_id'] + '.json')
+    record = json.loads(path.read_text())
+    record['expires_at'] = 1
+    path.write_text(json.dumps(record))
+    path.chmod(0o600)
+else:
+    data['allocator_url'] = 'https://old-server.example.test/enroll'
+    pending.write_text(json.dumps(data))
+    pending.chmod(0o600)
+PY
+}
+for reason in expire other-server; do
+  STALE_TREE="$WORKDIR/client-stale-$reason"
+  STALE_MACHINE="$(printf '%s' "$reason" | sha256sum | cut -c1-32)"
+  stale_setup "$STALE_TREE" "$STALE_MACHINE" "stale-$reason"
+  change_pending "$STALE_TREE" "$reason"
+  before="$(sha256sum "$(pending_path "$STALE_TREE")")"
+  if [[ "$reason" == expire ]]; then
+    # The old command again: refused, and nothing is lost or half replaced.
+    if run_client "$STALE_TREE" "$(extract_bootstrap_ticket "$WORKDIR/stale-$reason-create.out")" "$STALE_MACHINE" \
+        "$WORKDIR/stale-$reason-old.out"; then
+      fail "an expired setup was accepted"
+    fi
+    grep -q 'Create a new setup command' "$WORKDIR/stale-$reason-old.err" || fail "no way out was shown"
+    [[ -f "$(pending_path "$STALE_TREE")" ]] || fail "the record was lost before a new one existed"
+  fi
+  issue_ticket "customer-again-$reason" >"$WORKDIR/again-$reason-create.out"
+  if ! run_client "$STALE_TREE" "$(extract_bootstrap_ticket "$WORKDIR/again-$reason-create.out")" "$STALE_MACHINE" \
+      "$WORKDIR/again-$reason.out"; then
+    cat "$WORKDIR/again-$reason.out" "$WORKDIR/again-$reason.err" >&2
+    fail "$reason: the new command did not replace the unfinished setup"
+  fi
+  [[ -s "$STALE_TREE/etc/frp/client-state.json" && ! -e "$(pending_path "$STALE_TREE")" ]] || fail "$reason: not completed"
+done
+pass "STALE_PENDING_GIVES_WAY_TO_A_NEW_COMMAND"
+
 # The live allocator is only needed by scenarios 1-3. Reap it here instead
 # of relying solely on the script EXIT trap so later helper-only scenarios
 # cannot leave a test-owned allocator visible to subsequent run-all gates.

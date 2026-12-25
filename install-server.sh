@@ -518,6 +518,14 @@ frp_distro_nginx_is_enabled() {
   frp_server_systemctl is-enabled --quiet nginx.service
 }
 
+frp_distro_nginx_unit_exists() {
+  if frp_server_skip_systemd; then
+    return 1
+  fi
+  command -v systemctl >/dev/null 2>&1 || return 1
+  frp_server_systemctl cat nginx.service >/dev/null 2>&1
+}
+
 frp_nginx_is_single443_reinstall() {
   local existing
   existing="$(frp_normalize_deployment_mode "${EXISTING_DEPLOYMENT_MODE:-direct}")" || existing=direct
@@ -536,6 +544,11 @@ frp_nginx_snapshot_state() {
   fi
   if frp_distro_nginx_is_enabled; then
     FRP_NGINX_SERVICE_WAS_ENABLED=1
+  fi
+  # nginx-core, nginx-extras, a vendor package or a build of the operator: an
+  # nginx.service that is there now is not ours, whatever its package is called.
+  if [[ "$FRP_NGINX_SERVICE_WAS_ACTIVE$FRP_NGINX_SERVICE_WAS_ENABLED" != "00" ]] || frp_distro_nginx_unit_exists; then
+    FRP_NGINX_PACKAGE_WAS_INSTALLED=1
   fi
 }
 
@@ -2464,6 +2477,16 @@ frp_server_enable_units() {
   frp_server_systemctl enable --now drlink-mcp-tls-renew.timer >/dev/null 2>&1 || true
 }
 
+frp_server_stop_frontend() {
+  # Before its unit file is removed: systemd does not stop a unit that it no longer knows.
+  if frp_server_skip_systemd; then
+    frp_server_record_action "stop drlink-frontend"
+    return 0
+  fi
+  frp_server_systemctl disable --now drlink-frontend >/dev/null 2>&1 || true
+  ! frp_server_systemctl is-active --quiet drlink-frontend
+}
+
 frp_server_note_runtime_generation() {
   # Record the bytes the restarted process loaded. Later updates compare this
   # stamp to the file on disk so a rewrite with the same content is not stale.
@@ -3095,6 +3118,10 @@ PY
     rm -f "$frontend_candidate"
     write_frontend_unit "$unit_frontend"
   else
+    if ! frp_server_stop_frontend; then
+      frp_server_fail_after_mutation SERVICE_START_FAILED "drlink-frontend still runs and keeps its port; the previous configuration was restored."
+      return 1
+    fi
     rm -f "$unit_frontend" "$frontend_conf"
   fi
 
