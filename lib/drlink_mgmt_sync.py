@@ -2850,6 +2850,13 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         ).fetchone()
         if existing is not None and existing["publication_mode"] == "fqdn":
             raise MgmtSyncError("Pending FQDN publication requires the web publication protocol")
+        if existing is None:
+            from drlink_runtime_policy import service_sharing_connection_name
+            other = service_sharing_connection_name(plane, client["id"], name)
+            if other:
+                raise MgmtSyncError(
+                    "The names %s and %s are too alike: both Remote Services would use the same connection name. "
+                    "Choose another name. No changes were applied." % (name, other))
         from frp_hostname import normalize_public_hostname_change
         hostname_input = (
             body.get("public_hostname") if "public_hostname" in body

@@ -209,8 +209,38 @@ def parse_remote_addr(remote_addr: str) -> str:
     return str(canonical_ip(text))
 
 
+def connection_names(name: str) -> set:
+    """The names under which the Agent may connect one Remote Service: the current one and that of its enrollment."""
+    from drlink_v24_runtime import remote_service_proxy_id
+
+    return {remote_service_proxy_id(name), str(name).strip().lower()}
+
+
+def service_sharing_connection_name(plane: ControlPlane, client_id: str, name: str) -> Optional[str]:
+    """Another Remote Service of this Managed Host that ``name`` could not be told apart from."""
+    wanted = connection_names(name)
+    for row in plane.conn.execute(
+            "SELECT name FROM published_services WHERE client_id=? AND released=0 AND name<>? COLLATE NOCASE "
+            "ORDER BY name", (client_id, name)):
+        if wanted & connection_names(row["name"]):
+            return row["name"]
+    return None
+
+
 def build_proxy_map(plane: ControlPlane) -> dict[str, dict]:
-    """Map FRP proxy_name → published service metadata from SQLite."""
+    """``proxy_map`` for a caller that needs every name to be unique."""
+    mapping, collisions = proxy_map(plane)
+    if collisions:
+        raise ControlPlaneError(
+            "derived proxy name collision (fail closed): %s" % "; ".join(collisions[name] for name in sorted(collisions)))
+    return mapping
+
+
+def proxy_map(plane: ControlPlane) -> tuple[dict[str, dict], dict[str, str]]:
+    """Map FRP proxy_name → published service metadata from SQLite, and each ambiguous name → its owners.
+
+    An ambiguous name stands for no service, so it is refused. It says nothing about any other name.
+    """
     mapping: dict[str, dict] = {}
     collisions: dict[str, list] = {}
     try:
@@ -276,19 +306,11 @@ def build_proxy_map(plane: ControlPlane) -> dict[str, dict]:
                 collisions.setdefault(proxy_name, [mapping.pop(proxy_name, None)]).append(entry)
                 continue
             mapping[proxy_name] = entry
-    if collisions:
-        owners = []
-        for name, entries in sorted(collisions.items()):
-            parts = []
-            for e in entries:
-                if not e:
-                    continue
-                parts.append("%s/%s" % (e.get("client_id"), e.get("service_id")))
-            owners.append("%s => %s" % (name, ", ".join(parts)))
-        raise ControlPlaneError(
-            "derived proxy name collision (fail closed): %s" % "; ".join(owners)
-        )
-    return mapping
+    owners = {}
+    for name, entries in collisions.items():
+        parts = ["%s/%s" % (e.get("client_id"), e.get("service_id")) for e in entries if e]
+        owners[name] = "%s => %s" % (name, ", ".join(parts))
+    return mapping, owners
 
 
 def _destination_for_service(plane: ControlPlane, mapped: dict) -> str:
@@ -367,11 +389,15 @@ def authorize_remote(
         return result
 
     try:
-        mapped = build_proxy_map(plane).get(proxy_name)
+        proxies, ambiguous = proxy_map(plane)
     except ControlPlaneError as exc:
         result["reason"] = str(exc)
         return result
+    if proxy_name in ambiguous:
+        result["reason"] = "derived proxy name collision (fail closed): %s" % ambiguous[proxy_name]
+        return result
 
+    mapped = proxies.get(proxy_name)
     if mapped is None:
         result["reason"] = REASON_UNMAPPED_PROXY
         return result

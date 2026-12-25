@@ -28,6 +28,11 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   `internal error` for every such command from a moment of overlapping requests until the MCP service was restarted.
 - AI file tools read files up to their limit of 1 MiB. Files larger than about 770 KB ended in a time-out or in
   `control plane unavailable`.
+- A Remote Access Rule for one Managed Host no longer covers other Managed Hosts behind the same public address. Rules
+  that relied on this must name the other hosts as well. Rules for an address or network work as before.
+- Two Remote Services of one Managed Host whose names would share a connection name (for example `web` and `rs-web`, or
+  long names that differ only after 29 characters) are refused when created. An existing pair is refused by itself and
+  no longer affects other services.
 - Connections refused without a decision under overload are recorded, one line per port, source and
   reason every 10 seconds.
 

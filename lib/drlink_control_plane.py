@@ -3704,6 +3704,12 @@ class ControlPlane:
                     "public_hostname=?,publication_intent_json=?,row_version=row_version+1,updated_at=? WHERE id=?",
                     (target["target_host"],target["target_port"],target["target_mode"],assigned,raw,now,sid))
             else:
+                from drlink_runtime_policy import service_sharing_connection_name
+                other = service_sharing_connection_name(self, owner_id, name)
+                if other:
+                    raise ControlPlaneError(
+                        "The names %s and %s are too alike: both Remote Services would use the same connection name. "
+                        "Choose another name" % (name, other))
                 self.conn.execute("INSERT INTO published_services(id,client_id,name,service_type,target_mode,"
                     "target_host,target_port,public_hostname,enabled,released,publication_mode,publication_intent_json,"
                     "created_at,updated_at) VALUES(?,?,?,'tcp',?,?,?,?,0,0,'fqdn',?,?,?)",
@@ -4611,6 +4617,25 @@ class ControlPlane:
                 return True
         return False
 
+    def _ref_covers_destination(self, kind: str, ref_id: str, address: str, named: Optional[sqlite3.Row]) -> bool:
+        """Whether a Rule destination covers one service host.
+
+        ``named`` is the host itself. A Managed Host is known by its identity: the address the Server saw it under
+        belongs to its site, and other Managed Hosts behind the same address are other hosts.
+        """
+        if kind == "object":
+            row = self.conn.execute("SELECT * FROM objects WHERE id = ?", (ref_id,)).fetchone()
+            members = [row] if row else []
+        else:
+            group = self.conn.execute("SELECT id FROM object_groups WHERE id = ?", (ref_id,)).fetchone()
+            members = self._expand_group_members(group["id"], set()) if group else []
+        host = named is not None and named["type"] == "managed_endpoint"
+        return any(
+            (named is not None and obj["id"] == named["id"])
+            or (not (host and obj["type"] == "managed_endpoint")
+                and self._object_matches_ip(obj, address, role="destination"))
+            for obj in members)
+
     def _ref_contains_managed_endpoint(self, kind: str, ref_id: str) -> bool:
         """Return whether a Network selector contains a Managed Host leaf."""
         if kind == "object":
@@ -4713,6 +4738,10 @@ class ControlPlane:
         src_matches = self.matching_objects_for_ip(source_ip, role="source")
         dst_matches = self.matching_objects_for_ip(dest_ip, role="destination")
         dest_obj = self.get_object(destination)
+        if dest_obj and dest_obj["type"] == "managed_endpoint":
+            others = {row["name"] for row in self.conn.execute(
+                "SELECT name FROM objects WHERE type='managed_endpoint' AND id<>?", (dest_obj["id"],))}
+            dst_matches = [name for name in dst_matches if name not in others]
         if dest_obj and dest_obj["name"] not in dst_matches:
             dst_matches.append(dest_obj["name"])
         pol = get_access_policy(self, "remote")
@@ -4751,10 +4780,7 @@ class ControlPlane:
                     break
             dst_ok = False
             for s in self.conn.execute("SELECT ref_kind, ref_id FROM rule_destinations WHERE rule_id = ?", (rule_row["id"],)):
-                if self._ref_matches_ip(s["ref_kind"], s["ref_id"], dest_ip, role="destination"):
-                    dst_ok = True
-                    break
-                if dest_obj and s["ref_kind"] == "object" and s["ref_id"] == dest_obj["id"]:
+                if self._ref_covers_destination(s["ref_kind"], s["ref_id"], dest_ip, dest_obj):
                     dst_ok = True
                     break
             svc_ok = rule_matches_service(self, rule_row["id"], proto, port)
@@ -4830,8 +4856,7 @@ class ControlPlane:
                     self, rule["id"], wire, port):
                 continue
             if not any(
-                self._ref_matches_ip(d["ref_kind"], d["ref_id"], address, role="destination")
-                or (named and d["ref_kind"] == "object" and d["ref_id"] == named["id"])
+                self._ref_covers_destination(d["ref_kind"], d["ref_id"], address, named)
                 for d in self.conn.execute(
                     "SELECT ref_kind, ref_id FROM rule_destinations WHERE rule_id = ?", (rule["id"],))
             ):

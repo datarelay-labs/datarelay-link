@@ -342,7 +342,7 @@ def publications(plane) -> list:
     ``id`` is the publication. ``key`` is one name of it at run time: while a
     name replaces another, both serve, each with connections of its own.
     """
-    from drlink_runtime_policy import build_proxy_map, expected_proxy_name
+    from drlink_runtime_policy import expected_proxy_name, proxy_map
     from drlink_v24_runtime import remote_service_proxy_id
     from drlink_upgrade_reconcile import server_target_projection_reason
     from frp_hostname import normalize_public_hostname
@@ -381,7 +381,7 @@ def publications(plane) -> list:
             if changed:
                 raise ValueError(changed)
             proxy = expected_proxy_name(row["owner_hostname"] or "", row["client_id"], remote_service_proxy_id(row["name"]))
-            proxies = build_proxy_map(plane) if proxies is None else proxies
+            proxies = proxy_map(plane)[0] if proxies is None else proxies
             if (proxies.get(proxy) or {}).get("published_id") != row["id"]:
                 raise ValueError("Remote Service has no unique runtime name")
             # The Agent tells its services apart by the end of this name.
