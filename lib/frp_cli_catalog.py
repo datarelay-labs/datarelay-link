@@ -1623,7 +1623,11 @@ def root_command_overview(role, detailed=False):
                     "  help service-objects",
                     "  help remote-access",
                     "  help internet-access",
+                    "  help proxy-users",
                     "  help ai-access",
+                    "  help temporary-access",
+                    "  help emergency-cutoff",
+                    "  help automation",
                 ]
             )
         if client or not server:
@@ -1743,6 +1747,73 @@ def domain_help(topic, role):
             "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled\n"
             "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
         )
+    if topic in ("temporary-access", "emergency-cutoff", "live-access", "automation",
+                 "service-accounts", "webhooks", "policy-tests", "connection"):
+        if not server:
+            return "This help is available on a Data Relay Link server.\n"
+        from drlink_v30_cli import USAGE
+
+        title, note, names = {
+            "temporary-access": (
+                "Temporary Access",
+                "Give a WHITELIST rule an end. After it, the rule allows no new access. Connections\n"
+                "that are already open are not closed.",
+                ("temporary-access",),
+            ),
+            "emergency-cutoff": (
+                "Emergency Cutoff",
+                "Deny all new access in a scope at once, whatever the rules say. Clearing it brings\n"
+                "the unchanged rules back. Connections that are already open are not closed.",
+                ("emergency-cutoff", "live-access"),
+            ),
+            "automation": (
+                "Automation: Service Accounts and Webhooks",
+                "A Service Account calls the Automation API with only the permissions you name. A\n"
+                "Webhook sends signed events to an HTTPS address. Secrets are shown once.",
+                ("service-account", "webhook"),
+            ),
+            "policy-tests": (
+                "Policy tests",
+                "Save what must stay allowed or denied. A change that breaks a required test is\n"
+                "refused.",
+                ("policy-test", "connection"),
+            ),
+        }[
+            {
+                "live-access": "emergency-cutoff",
+                "service-accounts": "automation",
+                "webhooks": "automation",
+                "connection": "policy-tests",
+            }.get(topic, topic)
+        ]
+        return "%s\n%s\n\n%s\n\nCommands:\n%s\n" % (
+            title, "=" * len(title), note,
+            "\n".join("  " + line for name in names for line in USAGE[name].split("\n")),
+        )
+    if topic in ("proxy-user", "proxy-users"):
+        if not server:
+            return "Proxy User help is available on a Data Relay Link server.\n"
+        return (
+            "Proxy Users\n"
+            "===========\n\n"
+            "An Internet Access rule can require a user name and password in addition to\n"
+            "its source, destination and service. A valid password never opens anything\n"
+            "the rule does not list.\n\n"
+            "Clients sign in through the TLS proxy port (https://<SERVER>:6104). It opens\n"
+            "only while an enabled rule requires a Proxy User. The plain proxy port never\n"
+            "accepts a password. Clients must trust the server CA.\n\n"
+            "Everyday commands:\n"
+            "  show proxy-users\n"
+            "  set proxy-user <USER>\n"
+            "  set proxy-user <USER> password\n"
+            "  set proxy-user <USER> enabled|disabled|revoked\n"
+            "  unset proxy-user <USER>\n"
+            "  set internet-access <RULE> proxy-users <USER[,USER]>\n"
+            "  set internet-access <RULE> proxy-users none\n"
+            "  test internet-access source <SRC> destination <DST> service <SVC> proxy-user <USER>\n\n"
+            "A revoked user cannot be used again. Delete a user after its rules stop\n"
+            "naming it.\n"
+        )
     if topic == "internet-access":
         if not server:
             return "Internet Access help is available on a Data Relay Link server.\n"
@@ -1756,7 +1827,8 @@ def domain_help(topic, role):
             "Everyday commands:\n"
             "  show internet-access\n"
             "  set internet-access <RULE>\n"
-            "  test internet-access source <SRC> destination <DST> service <SVC>\n"
+            "  test internet-access source <SRC> destination <DST> service <SVC>\n\n"
+            "To require a user name and password: help proxy-users\n"
         )
     if topic in ("ai-access", "mcp", "ai-identity", "ai-identities"):
         if not server:
@@ -1776,6 +1848,15 @@ def domain_help(topic, role):
             "Everyday commands:\n"
             "  set ai-identity <NAME>\n"
             "  show ai-identities\n"
+            "\nSeveral people on one MCP endpoint, each with their own access:\n"
+            "  set ai-identity <NAME> mcp-account\n"
+            "  show ai-requests\n"
+            "  system credential approve-oauth <REQUEST> <NAME>\n"
+            "  show ai-connections\n"
+            "  unset ai-connection <CONNECTION>\n"
+            "  set ai-identity <NAME> enabled|disabled\n"
+            "  set ai-identity <NAME> expires <ISO-8601>|never\n"
+            "  set ai-identity <NAME> command-timeout <SECONDS>|default\n"
             "  set permission-object <NAME> permissions <PERM>[,PERM...]\n"
             "  set permission-group <NAME> members <PO>[,PO...]\n"
             "  set ai-access <RULE> mode <blacklist|whitelist> source <IDENTITY> \\\n"
@@ -2390,6 +2471,7 @@ NAVIGATION_TREE = {
         ("server_ia_list", "Rules", "", "command", "show internet-access"),
         ("server_ia_create", "Create Internet Access rule", "", "command", "set internet-access"),
         ("server_ia_test", "Test / Explain", "", "command", "test internet-access"),
+        ("server_ia_users", "Proxy Users", "", "command", "show proxy-users"),
         ("back", "Back", "", "back", None),
     ),
     "server.internet.tcp": (
@@ -2690,6 +2772,8 @@ COMPLETION_DOMAIN_GROUPS = (
         "Internet Access",
         (
             "internet-access",
+            "proxy-users",
+            "proxy-user",
             "internet",
             "internet-profiles",
             "internet-profile",
@@ -2709,6 +2793,20 @@ COMPLETION_DOMAIN_GROUPS = (
             "ai-access",
             "ai-identities",
             "ai-identity",
+            "ai-requests",
+            "ai-connections",
+            "ai-connection",
+            "temporary-access",
+            "emergency-cutoffs",
+            "emergency-cutoff",
+            "live-access",
+            "policy-tests",
+            "policy-test",
+            "connection",
+            "service-accounts",
+            "service-account",
+            "webhooks",
+            "webhook",
             "ai-principals",
             "ai-principal",
             "ai-activity",

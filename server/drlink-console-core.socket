@@ -1,0 +1,11 @@
+[Unit]
+Description=Data Relay Link console Core socket
+PartOf=drlink-web.service
+
+[Socket]
+ListenStream=/run/drlink-console/core.sock
+SocketUser=root
+SocketGroup=drlink-console
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes

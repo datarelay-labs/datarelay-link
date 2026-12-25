@@ -133,10 +133,28 @@ frp_test_stop_pid() {
   return 0
 }
 
+# Another checkout may run its own tests as the same user at the same time. Its
+# allocators also use a /tmp config, so only those of this checkout are listed.
+FRP_TEST_CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+
 frp_test_tmp_allocator_pids() {
-  python3 - <<'PY'
+  python3 - "$FRP_TEST_CHECKOUT" <<'PY'
 import os
+import sys
 from pathlib import Path
+
+checkout = sys.argv[1]
+
+def of_this_checkout(entry, parts):
+    """Started from this checkout: by its script path or by its working directory."""
+    inside = checkout + '/'
+    if any(part.startswith(inside) for part in parts if part.endswith('frp-port-allocator.py')):
+        return True
+    try:
+        cwd = os.readlink(entry / 'cwd')
+    except OSError:
+        return False
+    return cwd == checkout or cwd.startswith(inside)
 
 roots = []
 for key in ('TMPDIR', 'TMP', 'TEMP'):
@@ -173,7 +191,7 @@ if proc.is_dir():
             if arg.startswith('--config='):
                 cfg = arg.split('=', 1)[1]
                 break
-        if cfg and is_tmp(cfg):
+        if cfg and is_tmp(cfg) and of_this_checkout(entry, parts):
             pids.append(entry.name)
 print('\n'.join(pids))
 PY

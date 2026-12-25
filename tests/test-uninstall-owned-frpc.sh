@@ -11,9 +11,11 @@ if grep -E 'pkill[[:space:]]+-x[[:space:]]+frpc' "$ROOT/uninstall-client.sh"; th
 fi
 
 mkdir -p "$WORKDIR/unrelated" "$WORKDIR/tree/usr/local/bin"
-cp /bin/sleep "$WORKDIR/unrelated/frpc"
-chmod +x "$WORKDIR/unrelated/frpc"
-"$WORKDIR/unrelated/frpc" 60 &
+# A shell, not sleep: on hosts whose coreutils is one multi-call binary a
+# renamed copy refuses to run. Opening the FIFO keeps it waiting.
+cp "$(command -v bash)" "$WORKDIR/unrelated/frpc"
+mkfifo "$WORKDIR/wait"
+"$WORKDIR/unrelated/frpc" -c 'read -r _ <"$1"' frpc "$WORKDIR/wait" &
 UNRELATED_PID=$!
 sleep 0.2
 kill -0 "$UNRELATED_PID"

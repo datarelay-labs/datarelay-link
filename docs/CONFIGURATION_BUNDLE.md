@@ -283,6 +283,32 @@ configurationBundle:
 
 Equivalent reset semantics apply to `internetAccess` and `aiAccess`.
 
+### DRLink 3.0 development — expiry and Proxy Users
+
+Access rules can carry two more fields:
+
+```yaml
+internetAccess:
+  mode: whitelist
+  rules:
+    - name: github-https
+      source: ubuntu-prod
+      destination: github
+      service: https
+      enabled: true
+      expiresAt: "2030-01-01T00:00:00Z"
+      proxyUsers: [alice, build-server]
+```
+
+- `expiresAt` (Remote, Internet and AI Access) is the Temporary Access expiry;
+  `null` means no expiry. Export and rollback keep it, so a temporary rule never
+  comes back as a permanent one.
+- `proxyUsers` (Internet Access only) lists the Proxy Users that may use the
+  rule, or is the word `none`.
+- Leaving out either field on an existing rule keeps its current value.
+- Accounts and passwords are never in a bundle. Applying a rule that names a user
+  who does not exist on the Server fails and changes nothing.
+
 ## 9. Reference and context validation
 
 The whole document is parsed before mutation.

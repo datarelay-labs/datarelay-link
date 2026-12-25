@@ -5,6 +5,7 @@ TMP="$(mktemp -d)"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
 
+python3 "$ROOT/scripts/stage-core-fixture.py" "$TMP"
 PYTHONPATH="$ROOT/lib" python3 - "$TMP" <<'PY'
 import sys
 from datetime import datetime, timezone
@@ -34,8 +35,18 @@ DRLINK_WEB_INSTALL_ROOT="$TMP" "$ROOT/install-web.sh" >/tmp/drlink-web-install-t
 
 for f in \
   /usr/local/lib/drlink/drlink_web_auth.py \
+  /usr/local/lib/drlink/drlink_foundation_security.py \
+  /usr/local/lib/drlink/datarelay_onprem_security-0.10.0.dev0-py3-none-any.whl \
   /usr/local/lib/drlink/drlink_web_service.py \
+  /usr/local/lib/drlink/drlink_web_management_policy.py \
+  /usr/local/lib/drlink/drlink_web_connectivity.py \
+  /usr/local/lib/drlink/drlink_web_config_history.py \
   /usr/local/lib/drlink/drlink-web.py \
+  /usr/local/lib/drlink/drlink-console-core.py \
+  /usr/local/lib/drlink/drlink_console_frontend.py \
+  /usr/local/lib/drlink/drlink_console_install.py \
+  /etc/systemd/system/drlink-console-core.socket \
+  /etc/systemd/system/drlink-console-core.service \
   /usr/local/share/drlink-web/index.html \
   /usr/local/share/drlink-web/app.js \
   /usr/local/share/drlink-web/styles.css \
@@ -47,6 +58,28 @@ for f in \
   /etc/systemd/system/drlink-web.service; do
   [[ -f "$TMP$f" ]] || { echo "FAIL missing installed Web file: $f" >&2; exit 1; }
 done
+
+# The new private policy loader must be importable from actual temporary-root
+# optional Web package bytes, not accidentally from the source checkout.
+# Only installed bytes are on the path: Web and Core exactly as on a host.
+PYTHONPATH="$TMP/usr/local/lib/drlink" python3 - "$TMP/usr/local/lib/drlink" <<'PY'
+import pathlib
+import sys
+import drlink_web_management_policy as loader
+from drlink_foundation_security import FOUNDATION_VERSION
+import drlink_web_connectivity as connectivity
+assert callable(connectivity.collect_link_connectivity)
+assert pathlib.Path(connectivity.__file__).resolve().parent == pathlib.Path(sys.argv[1]).resolve()
+import drlink_web_config_history as history
+assert callable(history.compare_product_revisions)
+assert pathlib.Path(history.__file__).resolve().parent == pathlib.Path(sys.argv[1]).resolve()
+assert pathlib.Path(loader.__file__).resolve().parent == pathlib.Path(sys.argv[1]).resolve()
+assert FOUNDATION_VERSION == "0.10.0.dev0"
+assert callable(loader.load_management_ingress)
+import drlink_web_service
+assert callable(drlink_web_service.core_main)
+print("WEB_INGRESS_INSTALLED_IMPORT=PASS")
+PY
 
 grep -q 'Welcome to Data Relay Link' "$TMP/usr/local/share/drlink-web/app.js" || {
   echo "FAIL DR Control-aligned login UI missing from built Web app" >&2; exit 1;
@@ -117,6 +150,11 @@ fi
 DRLINK_WEB_INSTALL_ROOT="$TMP" "$ROOT/uninstall-web.sh" >/tmp/drlink-web-uninstall-test.log
 
 [[ ! -e "$TMP/etc/systemd/system/drlink-web.service" ]] || { echo "FAIL Web service survived uninstall" >&2; exit 1; }
+[[ ! -e "$TMP/usr/local/lib/drlink/drlink_foundation_security.py" ]] || { echo "FAIL Foundation bootstrap survived uninstall" >&2; exit 1; }
+[[ ! -e "$TMP/usr/local/lib/drlink/drlink_web_management_policy.py" ]] || { echo "FAIL Web ingress policy parser survived uninstall" >&2; exit 1; }
+[[ ! -e "$TMP/usr/local/lib/drlink/drlink_web_connectivity.py" ]] || { echo "FAIL optional Web PF11B connectivity module survived uninstall" >&2; exit 1; }
+[[ ! -e "$TMP/usr/local/lib/drlink/drlink_web_config_history.py" ]] || { echo "FAIL optional Web PF12A module survived uninstall" >&2; exit 1; }
+[[ ! -e "$TMP/usr/local/lib/drlink/datarelay_onprem_security-0.10.0.dev0-py3-none-any.whl" ]] || { echo "FAIL pinned Foundation wheel survived uninstall" >&2; exit 1; }
 [[ ! -e "$TMP/usr/local/share/drlink-web" ]] || { echo "FAIL Web static assets survived uninstall" >&2; exit 1; }
 [[ -f "$TMP/var/lib/drlink/drlink.db" ]] || { echo "FAIL Web uninstall removed Core DB" >&2; exit 1; }
 [[ -f "$TMP/var/lib/drlink/web-auth.key" ]] || { echo "FAIL Web uninstall removed protected recovery key" >&2; exit 1; }

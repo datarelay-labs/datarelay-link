@@ -80,8 +80,12 @@ Optional Full Web Management is not:
 Browser
    │
    ▼
-drlink-web
-HTTP/API adapter + compiled static UI
+drlink-web.service            account drlink-console
+TCP, TLS and HTTP framing     cannot read Core state
+   │  private Unix socket
+   ▼
+drlink-console-core.service   root, no network listener
+sign-in, roles, HTTP/API adapter + compiled static UI
    │
    ▼
 Shared Core Application Service
@@ -122,7 +126,17 @@ Core remains authoritative for:
 
 ### 6.2 Web backend
 
-`drlink-web` is an optional service that provides:
+The Web backend is two processes. `drlink-web.service` faces the network as the
+unprivileged `drlink-console` account: it parses requests, rebuilds them from a fixed
+header list and forwards them. It holds no session, role or Core access.
+`drlink-console-core.service` runs beside Core and is reachable only through
+`/run/drlink-console/core.sock`, which accepts that account and root. Starting and
+stopping `drlink-web.service` starts and stops both.
+
+If the Core process is unavailable the console answers 503. If a reply to a change is
+lost it answers 502 with `Outcome UNKNOWN`: check the current state before retrying.
+
+Together they provide:
 
 - browser authentication/session handling;
 - a versioned HTTP API for the bundled frontend;
@@ -288,9 +302,26 @@ frontend            bundled static assets
 Core dependency     one-way: Web depends on Core, Core never depends on Web
 ```
 
-The exact installer/CLI grammar is defined during implementation and must follow the
-then-current CLI authority. The implementation must not require a general dynamic plugin
-loader merely to install this first-party add-on.
+Install, upgrade and removal use the package's own scripts:
+
+```text
+sudo ./install-web.sh      install, or upgrade in place
+sudo ./uninstall-web.sh    remove; Core state, operators and MFA records stay
+```
+
+Before changing anything the installer refuses:
+
+- a Core of another version, database schema, or without a function the Web package uses;
+- a damaged or incomplete package, or one without an exact source identity;
+- a host without Python 3.10 or newer in `/usr/bin`. Core itself still runs on 3.7;
+- a destination that is a symbolic link.
+
+It then either completes or restores the previous files, services and account. An install
+cut off by a crash or power loss is undone by the next install or uninstall. A running
+console is restarted and must answer before the upgrade counts; a stopped one stays
+stopped. `drlink_product_update` runs the same installer after it has updated Core.
+
+Uninstalling Core removes the optional Web package first.
 ## 9. Network exposure and transport security
 
 Default:
@@ -640,6 +671,15 @@ The UI must not invent ordered-rule or per-rule ALLOW/DENY semantics.
 Rule forms use selectable Objects/Groups and explain invalid selector contexts before
 Apply.
 
+### 19.0 Proxy Users
+
+Admins manage Proxy Users on **Access → Proxy users**: create, change password,
+enable, disable, revoke and delete. The page shows the state of the TLS proxy
+port and the rules that name each user. The same Core functions serve the CLI
+and the Web; the Web keeps no credential store and has no way to read a password
+back. An Internet Access rule names its Proxy Users in the guided rule change,
+through the normal preview, test and apply steps.
+
 ### 19.1 Blast Radius Preview
 
 Every security-relevant Draft/Change Plan shows a human-readable impact preview from the
@@ -792,6 +832,15 @@ DRL3-4 implementation contract:
   Plugin/MCP capability in this slice.
 
 ## 21. AI Access
+
+### 21.0 AI accounts
+
+Admins manage MCP accounts on **Access → AI accounts**: create an account, choose the
+account for a waiting sign-in or deny it, set an end date and a command time limit,
+disable or enable, and disconnect one client. No account is preselected for a sign-in.
+The page shows the rules that give each account access and links to AI Access. It uses
+the same Core functions as the CLI and never receives a token or authorization code.
+
 AI Access Web Management includes:
 
 - AI Identity inventory and verification state;
@@ -1262,6 +1311,8 @@ Every supported management capability must be classified during implementation:
 | Remote Access policy | Required | Full parity + visual explain |
 | Internet Access policy | Required | Full parity + visual explain |
 | AI Identity / AI Access | Required | Full parity + auth-state UX |
+| MCP accounts, sign-in approval, connections | Required | Full Admin parity; creating a static credential stays in the CLI |
+| Proxy Users | Required | Full Admin parity, no password readback |
 | ConfigurationBundle | Required | Test/diff/apply/export UX |
 | Audit / revisions / diff / rollback | Required | Full parity + explorer |
 | Doctor / health / support bundle | Required | Full parity + structured visualization |

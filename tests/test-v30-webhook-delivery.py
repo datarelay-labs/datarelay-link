@@ -95,6 +95,105 @@ class WebhookDeliveryTests(unittest.TestCase):
         client_context = ssl.create_default_context(cafile=str(cert_path))
         return server, thread, client_context
 
+    def test_untrusted_or_wrong_hostname_tls_cert_never_delivers_payload(self):
+        """Real TLS handshake must authenticate the destination hostname."""
+        server, thread, trusted_context = self._tls_server()
+        public = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                   "", ("8.8.8.8", 443))]
+        port = server.server_address[1]
+        def dial_disposable_server(conn):
+            self.assertEqual(conn.selected[4], ("8.8.8.8", 443))
+            raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            raw.settimeout(5)
+            raw.connect(("127.0.0.1", port))
+            conn.sock = conn._context.wrap_socket(raw, server_hostname=conn.host)
+
+        try:
+            for label, host, context in (
+                ("untrusted-ca", "hooks.example.com", ssl.create_default_context()),
+                ("wrong-hostname", "wrong.example.com", trusted_context),
+            ):
+                with self.subTest(tls_failure=label):
+                    with WebhookStore(self.root) as store:
+                        hook = store.create(label, "https://" + host + "/drlink",
+                                            ["attention"])
+                        event = store.enqueue(hook["id"], "attention",
+                                              {"kind": "tls-rejection"})
+                    with patch("drlink_webhook_delivery.socket.getaddrinfo",
+                               return_value=public), \
+                         patch("drlink_webhook_delivery.ssl.create_default_context",
+                               return_value=context), \
+                         patch.object(PinnedHTTPSConnection, "connect",
+                                      dial_disposable_server):
+                        result = delivery_tick(self.root)
+                    self.assertEqual(result, {"claimed": 1, "delivered": 0, "failed": 1})
+                    # A failed TLS handshake must not send the HTTP payload,
+                    # expose the signing secret, or silently follow a redirect.
+                    self.assertEqual(Receiver.requests, [])
+                    with WebhookStore(self.root) as store:
+                        row = store.conn.execute(
+                            "SELECT status,attempts FROM management_webhook_outbox "
+                            "WHERE event_id=?", (event["event_id"],)
+                        ).fetchone()
+                        self.assertEqual((row["status"], row["attempts"]),
+                                         ("PENDING", 1))
+                        self.assertEqual(store.claim_due(), [])
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+            server.server_close()
+
+    def test_https_redirect_never_retransmits_a_signed_event(self):
+        """A valid TLS peer cannot redirect our signed payload to a new URL."""
+        hook, event = self._event()
+        server, thread, trusted_context = self._tls_server()
+        port = server.server_address[1]
+        public = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                   "", ("8.8.8.8", 443))]
+        dial_count = []
+
+        def dial_disposable_server(conn):
+            self.assertEqual(conn.selected[4], ("8.8.8.8", 443))
+            dial_count.append(conn.host)
+            raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            raw.settimeout(5)
+            raw.connect(("127.0.0.1", port))
+            conn.sock = conn._context.wrap_socket(raw, server_hostname=conn.host)
+
+        def respond_with_redirect(handler):
+            body = handler.rfile.read(int(handler.headers["Content-Length"]))
+            Receiver.requests.append((handler.path, dict(handler.headers), body))
+            handler.send_response(302)
+            handler.send_header("Location", "http://127.0.0.1:1/exfiltrate")
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        try:
+            with patch("drlink_webhook_delivery.socket.getaddrinfo",
+                       return_value=public), \
+                 patch("drlink_webhook_delivery.ssl.create_default_context",
+                       return_value=trusted_context), \
+                 patch.object(PinnedHTTPSConnection, "connect",
+                              dial_disposable_server), \
+                 patch.object(Receiver, "do_POST", respond_with_redirect):
+                result = delivery_tick(self.root)
+
+            self.assertEqual(result, {"claimed": 1, "delivered": 0, "failed": 1})
+            self.assertEqual(dial_count, ["hooks.example.com"])
+            self.assertEqual(len(Receiver.requests), 1)
+            self.assertEqual(Receiver.requests[0][0], "/drlink")
+            with WebhookStore(self.root) as store:
+                row = store.conn.execute(
+                    "SELECT status,attempts FROM management_webhook_outbox "
+                    "WHERE event_id=?", (event["event_id"],)
+                ).fetchone()
+                self.assertEqual((row["status"], row["attempts"]), ("PENDING", 1))
+                self.assertEqual(store.claim_due(), [])
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+            server.server_close()
+
     def test_real_https_delivery_has_valid_hmac_stable_event_id_and_no_secrets(self):
         hook, event = self._event()
         server, thread, client_context = self._tls_server()
@@ -157,6 +256,38 @@ class WebhookDeliveryTests(unittest.TestCase):
             self.assertEqual((row["status"], row["attempts"]), ("PENDING", 1))
             self.assertGreater(row["next_attempt_at"], event["timestamp"])
             self.assertEqual(store.claim_due(), [])  # no retry storm
+
+    def test_worker_cli_rejects_invalid_limit_before_running_delivery(self):
+        import contextlib
+        import io
+        from drlink_webhook_delivery import main
+        for invalid in ("0", "-1", "not-an-integer"):
+            with self.subTest(limit=invalid):
+                errors = io.StringIO()
+                with patch("drlink_webhook_delivery.delivery_tick",
+                           side_effect=AssertionError("must not send")), \
+                     contextlib.redirect_stderr(errors), \
+                     self.assertRaises(SystemExit) as raised:
+                    main(["--root", self.root, "--limit", invalid])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("limit", errors.getvalue().lower())
+                self.assertNotIn("Traceback", errors.getvalue())
+
+    def test_nonpositive_or_nonnumeric_tick_limit_does_not_claim_or_send(self):
+        hook, event = self._event()
+        with patch("drlink_webhook_delivery.send_signed_event",
+                   side_effect=AssertionError("unexpected delivery")):
+            for invalid in (0, -1, False, True, "0", 1.5):
+                with self.subTest(limit=invalid), self.assertRaises(ControlPlaneError):
+                    delivery_tick(self.root, limit=invalid)
+        with WebhookStore(self.root) as store:
+            row = store.conn.execute(
+                "SELECT status, attempts, lease_token FROM management_webhook_outbox "
+                "WHERE event_id=?", (event["event_id"],),
+            ).fetchone()
+            self.assertEqual((row["status"], row["attempts"], row["lease_token"]),
+                             ("PENDING", 0, ""))
+            self.assertEqual(store.pending()[0]["event_id"], event["event_id"])
 
     def test_secret_key_loss_and_private_address_denied(self):
         hook, _ = self._event()

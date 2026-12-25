@@ -364,12 +364,12 @@ fi
 CMD_LINE="$(grep -E '^sudo bash -c ' "$WORKDIR/oneline.out" | head -n1)"
 [[ -n "$CMD_LINE" ]] || fail "missing pinned-CA install command"
 [[ "$(grep -cE '^sudo bash -c ' "$WORKDIR/oneline.out")" == "1" ]] || fail "more than one install command"
-printf '%s' "$CMD_LINE" | grep -q "bash -s --" || fail "missing short package runner"
-printf '%s' "$CMD_LINE" | grep -q "zt1\." || fail "missing opaque package"
-printf '%s' "$CMD_LINE" | grep -q "/ca.crt" || fail "missing CA bootstrap URL"
-printf '%s' "$CMD_LINE" | grep -q -- "--cacert" || fail "installer fetch missing --cacert"
-printf '%s' "$CMD_LINE" | grep -q "FRP_SERVICES_JSON=" && fail "services JSON in command"
-if printf '%s' "$CMD_LINE" | grep -qiE 'curl -fsSL --insecure|curl -k .*/bootstrap-client'; then
+grep <<<"$CMD_LINE" -q "bash -s --" || fail "missing short package runner"
+grep <<<"$CMD_LINE" -q "zt1\." || fail "missing opaque package"
+grep <<<"$CMD_LINE" -q "/ca.crt" || fail "missing CA bootstrap URL"
+grep <<<"$CMD_LINE" -q -- "--cacert" || fail "installer fetch missing --cacert"
+grep <<<"$CMD_LINE" -q "FRP_SERVICES_JSON=" && fail "services JSON in command"
+if grep <<<"$CMD_LINE" -qiE 'curl -fsSL --insecure|curl -k .*/bootstrap-client'; then
   fail "insecure TLS on installer fetch"
 fi
 echo "$CMD_LINE" | python3 -c 'import sys; line=sys.stdin.read(); assert "\n" not in line.strip()' || fail "command not one line"

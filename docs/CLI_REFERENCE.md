@@ -230,6 +230,31 @@ set ai-access disabled
 
 Rule disable excludes only that Rule from evaluation.
 
+### DRLink 3.0 development — Proxy Users
+
+```text
+show proxy-users
+show proxy-user <USER>
+set proxy-user <USER>                    create; asks for the password twice
+set proxy-user <USER> password           change the password; asks for it twice
+set proxy-user <USER> password-stdin     create or change, reading one line of stdin
+set proxy-user <USER> description <TEXT>
+set proxy-user <USER> enabled|disabled|revoked
+unset proxy-user <USER>
+
+set internet-access <RULE> proxy-users <USER[,USER]>|none
+test internet-access source <SOURCE> destination <DESTINATION> service <SERVICE> [proxy-user <USER>]
+```
+
+- A password is never accepted as a command argument.
+- `proxy-users none` makes the rule source-only. Leaving the field out keeps the
+  current requirement.
+- Removing the requirement, adding a user to a rule, enabling a user that an
+  enabled rule names, and revoking a user need confirmation.
+- `revoked` is final. `unset` is refused while a rule names the user.
+
+Behavior, ports and client setup: `docs/CONTROLLED_EGRESS.md`, section 27A.
+
 ## 5. Policy semantics
 
 Initial state:
@@ -463,11 +488,73 @@ show ai-identity <NAME>
 unset ai-identity <NAME>
 ```
 
+Accounts for several people on one MCP endpoint (3.0):
+
+```text
+set ai-identity <NAME> mcp-account
+set ai-identity <NAME> enabled|disabled
+set ai-identity <NAME> expires <ISO-8601>|never
+set ai-identity <NAME> command-timeout <SECONDS>|default
+show ai-requests
+system credential approve-oauth <REQUEST> <NAME>
+system credential deny-oauth <REQUEST>
+show ai-connections
+unset ai-connection <CONNECTION>
+```
+
+An MCP account has no access until an AI Access WHITELIST rule names it. See
+`AI_ACCESS_MCP.md`.
+
 Interactive AI binds through OAuth Authorization Code verification.
 
 Automation / Custom AI binds through OAuth Client Credentials verification.
 
 Authentication is distinct from AI Access authorization.
+
+## 13A. Temporary Access, Emergency Cutoff, policy tests and automation (3.0)
+
+These work on the Server with or without the optional Web. They use the same preview,
+confirmation and audit as the Web.
+
+```text
+show temporary-access
+set temporary-access <remote|internet|ai> <RULE> for <N>m|h|d
+set temporary-access <remote|internet|ai> <RULE> until <ISO-8601>
+unset temporary-access <remote|internet|ai> <RULE>
+
+show emergency-cutoffs
+set emergency-cutoff <remote|internet|ai> all [reason <TEXT>]
+set emergency-cutoff remote remote-service <ID> [reason <TEXT>]
+set emergency-cutoff internet managed-host <HOST> [reason <TEXT>]
+set emergency-cutoff ai ai-identity <NAME> [reason <TEXT>]
+unset emergency-cutoff <the same scope>
+show live-access <remote|internet|ai>
+
+show policy-tests
+set policy-test <NAME> plane <remote|internet|ai> source <S> destination <D> service <V>|permission <P> expect allow|deny [optional]
+unset policy-test <NAME>
+test policy-tests
+test connection <remote|internet> source <S> destination <D> service <V>
+test connection ai source <IDENTITY> destination <HOST> permission <P>
+
+show service-accounts
+set service-account <NAME> permissions <P[,P]> [expires <ISO-8601>]
+set service-account <NAME> rotate
+unset service-account <NAME>
+show webhooks
+set webhook <NAME> url <HTTPS-URL> events <EVENT[,EVENT]>
+set webhook <NAME> enabled|disabled|rotate|test
+```
+
+- An ended rule and an Emergency Cutoff deny new access only. Open connections are not
+  closed.
+- An Emergency Cutoff asks you to type `CONFIRM CUTOFF`. Other changes ask `y/N`.
+  Without a terminal, set `DRLINK_CONFIRM=yes`.
+- `test policy-tests` and `test connection` return a non-zero code when a test fails or a
+  recorded state blocks the connection. `test connection` opens no connection.
+- Credentials and signing secrets are shown once, when they are created or replaced.
+- Two-person access requests need two signed-in people and are part of the Web. Web
+  operators and their recovery are managed with `drlink-web-operator` of the Web package.
 
 ## 14. ConfigurationBundle
 

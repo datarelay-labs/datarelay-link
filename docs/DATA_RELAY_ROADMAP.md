@@ -1,6 +1,7 @@
 # Data Relay Link Roadmap
 
-> **Role:** Forward-looking product roadmap and implementation ordering
+> **ONE current 3.0 execution schedule:** [GitHub #184, unified R1–R7](https://github.com/datarelay-labs/datarelay-link/issues/184); source-readable pointer: `WEB_USER_JOURNEY_UX_ROADMAP.md`. Supersedes old UXB/L-CI, B1–B5 and separate PF B2–B6 queues. Historical generation scopes and accepted test contracts below remain normative; do not restart completed source steps.
+> **Role:** Product generations, scope constraints and historical acceptance requirements. This document's older milestone statuses are not the active Work Packet queue.
 > **Product authority:** `PRODUCT_MASTER.md`
 > **Version authority:** `VERSION_POLICY.md`
 > **3.0 Web/management design:** `WEB_MANAGEMENT.md`
@@ -289,6 +290,8 @@ The additional 3.0 security/operations features are intentionally split by prior
 | P0 Must Ship | Managed Update / Staged Rollout | Bounded manual canary/wave Agent rollout with pause-on-failure and canonical rollback where supported |
 | P1 Must Ship | Public Automation API + Service Accounts | Supported versioned automation surface with scoped non-human principals and full audit |
 | P1 Must Ship | Signed Event Webhook | Generic optional signed HTTPS event delivery with bounded retry/health; direct vendor connectors remain later |
+| P1 Must Ship | Controlled Egress Proxy User Authentication | Optional TLS-protected proxy sign-in with local Proxy Users; user AND source AND destination. Implemented in the 3.0 development candidate, not released |
+| P1 Must Ship | MCP accounts for several users | Each person signs in to the same MCP endpoint with their own AI Identity, connection and least-privilege AI Access. Implemented in the 3.0 development candidate, not released; needs qualification with real separate accounts |
 | P1 Must Ship | Access Hygiene Recommendations | Read-only evidence-qualified stale/unused/orphaned/expiring access findings; no automatic mutation |
 | P2 stretch | Lightweight JIT Access Request / Approval | One local requester→Admin flow that creates normal Temporary Access; not a GA blocker |
 | P2 conditional | Active connection termination | Ship only per plane where deterministic lifecycle control is proven; not a 3.0 GA blocker |

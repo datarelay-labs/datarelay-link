@@ -88,7 +88,9 @@ class ServiceAccountStore:
             (now, actor, event_type, "service-account", account_id,
              operation or event_type, result, "evt_sa_" + secrets.token_hex(16), 1, "SECURITY_LIFECYCLE",
              event_type, now, "drlink-core", "SERVICE_ACCOUNT" if actor.startswith("msa_")
-             else "WEB_OPERATOR", actor, "AUTOMATION" if actor.startswith("msa_") else "WEB"),
+             else "operator" if actor.startswith("cli:") else "WEB_OPERATOR", actor,
+             "AUTOMATION" if actor.startswith("msa_")
+             else "CLI" if actor.startswith("cli:") else "WEB"),
         )
 
     def list_accounts(self) -> dict[str, Any]:
@@ -209,8 +211,19 @@ class ServiceAccountStore:
             ).fetchone()
             if not row or not int(row["enabled"]):
                 raise ControlPlaneError("Service Account was not found.")
-            if row["expires_at"] and str(row["expires_at"]) <= now:
-                raise ControlPlaneError("Expired Service Account cannot be rotated.")
+            if row["expires_at"]:
+                try:
+                    expiry = datetime.fromisoformat(
+                        str(row["expires_at"]).replace("Z", "+00:00")
+                    )
+                    active = (
+                        expiry.tzinfo is not None
+                        and expiry.astimezone(timezone.utc) > datetime.now(timezone.utc)
+                    )
+                except ValueError:
+                    active = False
+                if not active:
+                    raise ControlPlaneError("Expired Service Account cannot be rotated.")
             self.conn.execute(
                 "UPDATE management_service_account_credentials SET revoked_at=?"
                 " WHERE account_id=? AND revoked_at IS NULL", (now, account_id),

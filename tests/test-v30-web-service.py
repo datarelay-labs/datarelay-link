@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -129,6 +130,328 @@ class V30WebServiceTests(unittest.TestCase):
         self.assertNotIn("session_token", json.dumps(payload))
         return payload
 
+    def test_pf11b_connectivity_queries_are_singleflight_and_30s_cached(self):
+        # A valid admin session must not turn each page reload into a
+        # proliferation of DNS resolver children / OS status commands.
+        self.login()
+        target = "/api/v1/system/connectivity"
+        report = {
+            "status": "unknown", "read_only": True,
+            "findings": [], "authoritative_mutation": False,
+        }
+        calls = []
+        def fake_collection(root):
+            calls.append(root)
+            time.sleep(.12)
+            return dict(report)
+        results = []
+        with mock.patch(
+            "drlink_web_service.collect_link_connectivity",
+            side_effect=fake_collection,
+        ) as collection:
+            threads = [
+                threading.Thread(
+                    target=lambda: results.append(self.request("GET", target)[0]),
+                    daemon=True,
+                )
+                for _ in range(4)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=8)
+            self.assertEqual(sorted(results), [200] * 4, results)
+            collection.assert_called_once_with(self.tmp)
+            self.assertEqual(calls, [self.tmp])
+            # Expired snapshots are not promoted to a current PASS report.
+            self.server.app._connectivity_snapshot = (
+                time.monotonic() - 31, dict(report)
+            )
+            self.assertEqual(self.request("GET", target)[0], 200)
+            self.assertEqual(collection.call_count, 2)
+
+    def test_pf11b_admin_only_connectivity_is_redacted_and_no_fixture_host_probe(self):
+        endpoint = "/api/v1/system/connectivity"
+        self.assertEqual(self.request("GET", endpoint)[0], 401)
+        self.login()
+        import drlink_mcp_tls as native_tls
+        from unittest import mock
+        plane = ControlPlane(self.tmp)
+        try:
+            state = native_tls.default_state()
+            state["hostname"] = "mcp.example.test"
+            state["mode"] = native_tls.MODE_PRIVATE_CA
+            native_tls.save_state(plane, state)
+        finally:
+            plane.close()
+        with mock.patch(
+            "drlink_web_connectivity._probe_dns",
+            side_effect=AssertionError("synthetic Web must not probe real DNS"),
+        ) as dns, mock.patch(
+            "drlink_web_connectivity._probe_ntp",
+            side_effect=AssertionError("synthetic Web must not run host commands"),
+        ) as ntp:
+            code, _, report = self.request("GET", endpoint)
+            self.assertEqual(code, 200, report)
+            self.assertEqual(report["status"], "unknown")
+            self.assertEqual(
+                [row["area"] for row in report["findings"]],
+                ["dns", "ntp", "proxy", "trusted_ca", "certificate"],
+            )
+            self.assertFalse(report["all_required_checks_verified"])
+            self.assertTrue(report["read_only"])
+            self.assertFalse(report["authoritative_mutation"])
+            self.assertFalse(report["proxy_and_ca_trust_verified"])
+            encoded = json.dumps(report)
+            self.assertNotIn("mcp.example.test", encoded)
+            self.assertNotIn("http://", encoded)
+            self.assertNotIn("private_key", encoded)
+            dns.assert_not_called()
+            ntp.assert_not_called()
+        with WebAuthService(self.tmp) as auth:
+            auth.create_operator_local(
+                username="viewer", role="Read Only", password="ReaderPass1",
+            )
+        response, headers, _ = self.request(
+            "POST", "/api/v1/auth/login/start",
+            {"username": "viewer", "password": "ReaderPass1"},
+        )
+        self.assertEqual(response, 200)
+        self.cookie = headers["set-cookie"].split(";", 1)[0]
+        with mock.patch(
+            "drlink_web_service.collect_link_connectivity",
+            side_effect=AssertionError("non-admin must not run probes"),
+        ) as forbidden:
+            self.assertEqual(self.request("GET", endpoint)[0], 403)
+            forbidden.assert_not_called()
+
+    def test_pf12a_admin_only_config_history_is_count_only_and_never_rolls_back(self):
+        endpoint = "/api/v1/system/configuration/history?from_revision=201&to_revision=202"
+        self.assertEqual(self.request("GET", endpoint)[0], 401)
+        self.login()
+
+        def fake_bundle(revision, network_objects):
+            return json.dumps({"configurationBundle": {
+                "context": "server", "sourceRevision": revision,
+                "networkObjects": [
+                    {"name": "api-key-secret-%d" % i,
+                     "value": "192.0.2.%d" % (i + 15), "type": "ip"}
+                    for i in range(network_objects)
+                ],
+                "remoteAccess": {
+                    "mode": "whitelist",
+                    "rules": [{"enabled": True, "name": "SECRET.JWT.TOKEN"}],
+                },
+            }})
+        plane = ControlPlane(self.tmp)
+        try:
+            for revision, quantity in ((201, 1), (202, 2)):
+                plane.conn.execute(
+                    "INSERT INTO config_revisions("
+                    "revision,actor,command,created_at,summary) VALUES (?,?,?,?,?)",
+                    (revision, "secret.operator@example.test", "api-key", "2026-10-10T00:00:00Z",
+                     "token=TOPSECRET"),
+                )
+                plane.conn.execute(
+                    "INSERT INTO revision_snapshots(revision,snapshot_json) VALUES (?,?)",
+                    (revision, json.dumps({
+                        "snapshot_format": "drlink-revision-configuration-v1",
+                        "configuration_bundle": fake_bundle(revision, quantity),
+                    })),
+                )
+            plane.conn.commit()
+        finally:
+            plane.close()
+
+        code, headers, report = self.request("GET", endpoint)
+        self.assertEqual(code, 200, report)
+        self.assertNotIn("set-cookie", headers)
+        self.assertEqual(report["from_revision"], 201)
+        self.assertEqual(report["to_revision"], 202)
+        self.assertEqual(report["counts"]["from"]["network_objects"], 1)
+        self.assertEqual(report["counts"]["to"]["network_objects"], 2)
+        self.assertFalse(report["semantic_equivalence_proven"])
+        self.assertFalse(report["rollback_preview"]["may_submit_to_product_authority"])
+        self.assertFalse(report["authoritative_mutation"])
+        for forbidden in (
+            "192.0.2.", "TOPSECRET", "JWT.TOKEN", "secret.operator",
+            "configurationBundle", "api-key-secret", "token=",
+        ):
+            self.assertNotIn(forbidden, json.dumps(report))
+        for invalid in (
+            "/api/v1/system/configuration/history?from_revision=0&to_revision=201",
+            "/api/v1/system/configuration/history?from_revision=201&to_revision=201",
+            "/api/v1/system/configuration/history?from_revision=201%3BDROP&to_revision=202",
+            "/api/v1/system/configuration/history?from_revision=201&from_revision=200&to_revision=202",
+            "/api/v1/system/configuration/history?from_revision=201&to_revision=202&raw=1",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.request("GET", invalid)[0], 400)
+        with WebAuthService(self.tmp) as auth:
+            auth.create_operator_local(
+                username="history-reader", role="Read Only", password="ReaderPass1",
+            )
+        code, h, _ = self.request(
+            "POST", "/api/v1/auth/login/start",
+            {"username": "history-reader", "password": "ReaderPass1"},
+        )
+        self.assertEqual(code, 200)
+        self.cookie = h["set-cookie"].split(";", 1)[0]
+        with mock.patch(
+            "drlink_web_service.compare_product_revisions",
+            side_effect=AssertionError("no non-admin history read"),
+        ) as guarded:
+            self.assertEqual(self.request("GET", endpoint)[0], 403)
+            guarded.assert_not_called()
+
+    def test_admin_management_ingress_status_is_read_only_and_role_guarded(self):
+        # The shared Web ACL must be inspectable by a genuine current Admin
+        # session, but not by anonymous or lower-privilege Web operators.
+        status, _, _ = self.request("GET", "/api/v1/admin/management-ingress/status")
+        self.assertEqual(status, 401)
+        self.login()
+        status, _, report = self.request(
+            "GET", "/api/v1/admin/management-ingress/status"
+        )
+        self.assertEqual(status, 200, report)
+        self.assertEqual(report["web"]["status"], "DISABLED")
+        self.assertEqual(report["web"]["source_count"], 0)
+        self.assertIsNone(report["web"]["policy_revision"])
+        self.assertEqual(report["ssh_host"]["status"], "UNAVAILABLE")
+        self.assertFalse(report["apply_available"])
+        self.assertNotIn("password", json.dumps(report).lower())
+        self.assertNotIn("secret", json.dumps(report).lower())
+
+        # MFA-OFF read-only user still receives a normal user session, but
+        # cannot inspect the Administrator-only ingress configuration.
+        with WebAuthService(self.tmp) as auth:
+            auth.create_operator_local(
+                username="reader", role="Read Only", password="ReaderPass1",
+            )
+        code, hdr, _ = self.request(
+            "POST", "/api/v1/auth/login/start",
+            {"username": "reader", "password": "ReaderPass1"},
+        )
+        self.assertEqual(code, 200)
+        self.assertIn("set-cookie", hdr)
+        self.cookie = hdr["set-cookie"].split(";", 1)[0]
+        status, _, _ = self.request(
+            "GET", "/api/v1/admin/management-ingress/status"
+        )
+        self.assertEqual(status, 403)
+
+    def test_staged_login_http_requires_otp_before_cookie(self):
+        status, headers, pending = self.request(
+            "POST", "/api/v1/auth/login/start",
+            {"username": "admin", "password": "ValidPass1"},
+        )
+        self.assertEqual(status, 200, pending)
+        self.assertTrue(pending.get("mfa_challenge_required"))
+        self.assertNotIn("set-cookie", headers)
+        self.assertNotIn("csrf_token", pending)
+        self.assertNotIn("session_id", pending)
+        with WebAuthService(self.tmp) as auth:
+            self.assertEqual(auth.conn.execute(
+                "SELECT COUNT(*) FROM web_sessions"
+            ).fetchone()[0], 0)
+
+        # A challenge alone has no authenticated privileges; bad factor
+        # consumes it without ever producing an HTTP session cookie.
+        bad, bad_headers, _ = self.request(
+            "POST", "/api/v1/auth/login/complete",
+            {"challenge_token": pending["challenge_token"], "totp": "invalid"},
+        )
+        self.assertEqual(bad, 401)
+        self.assertNotIn("set-cookie", bad_headers)
+
+        status, headers, again = self.request(
+            "POST", "/api/v1/auth/login/start",
+            {"username": "admin", "password": "ValidPass1"},
+        )
+        self.assertEqual(status, 200, again)
+        done, final_headers, full = self.request(
+            "POST", "/api/v1/auth/login/complete",
+            {
+                "challenge_token": again["challenge_token"],
+                "recovery_code": self.recovery_code,
+            },
+        )
+        self.assertEqual(done, 200, full)
+        self.assertIn("csrf_token", full)
+        self.assertIn("set-cookie", final_headers)
+        self.assertIn("HttpOnly", final_headers["set-cookie"])
+        self.assertNotIn("session_token", full)
+
+        reuse, reuse_headers, _ = self.request(
+            "POST", "/api/v1/auth/login/complete",
+            {
+                "challenge_token": again["challenge_token"],
+                "recovery_code": self.recovery_code,
+            },
+        )
+        self.assertEqual(reuse, 401)
+        self.assertNotIn("set-cookie", reuse_headers)
+
+    def test_staged_login_cancel_and_bad_password_are_unprivileged(self):
+        bad, hdr, _ = self.request(
+            "POST", "/api/v1/auth/login/start",
+            {"username": "admin", "password": "wrong"},
+        )
+        self.assertEqual(bad, 401)
+        self.assertNotIn("set-cookie", hdr)
+        st, hdr, challenge = self.request(
+            "POST", "/api/v1/auth/login/start",
+            {"username": "admin", "password": "ValidPass1"},
+        )
+        self.assertEqual(st, 200, challenge)
+        self.assertNotIn("set-cookie", hdr)
+        cancel, _, cancelled = self.request(
+            "POST", "/api/v1/auth/login/cancel",
+            {"challenge_token": challenge["challenge_token"]},
+        )
+        self.assertEqual(cancel, 200)
+        self.assertTrue(cancelled["cancelled"])
+        verify, vh, _ = self.request(
+            "POST", "/api/v1/auth/login/complete",
+            {
+                "challenge_token": challenge["challenge_token"],
+                "recovery_code": self.recovery_code,
+            },
+        )
+        self.assertEqual(verify, 401)
+        self.assertNotIn("set-cookie", vh)
+
+    def test_staged_login_source_agent_binding_and_default_off_session(self):
+        status, headers, pending = self.request(
+            "POST", "/api/v1/auth/login/start",
+            {"username": "admin", "password": "ValidPass1"},
+            headers={"User-Agent": "fixture-browser-one"},
+        )
+        self.assertEqual(status, 200, pending)
+        self.assertNotIn("set-cookie", headers)
+        denied, denied_headers, _ = self.request(
+            "POST", "/api/v1/auth/login/complete",
+            {"challenge_token": pending["challenge_token"], "recovery_code": self.recovery_code},
+            headers={"User-Agent": "fixture-browser-two"},
+        )
+        self.assertEqual(denied, 401)
+        self.assertNotIn("set-cookie", denied_headers)
+
+        # A user without an MFA requirement still gets an authenticated
+        # session on the password stage; no dummy OTP challenge is created.
+        with WebAuthService(self.tmp) as auth:
+            auth.create_operator_local(
+                username="operator", role="Operator", password="OperatorPass1",
+            )
+        succeeded, cookie_headers, data = self.request(
+            "POST", "/api/v1/auth/login/start",
+            {"username": "operator", "password": "OperatorPass1"},
+        )
+        self.assertEqual(succeeded, 200, data)
+        self.assertIn("set-cookie", cookie_headers)
+        self.assertIn("csrf_token", data)
+        self.assertFalse(data.get("mfa_challenge_required", False))
+
     def test_loopback_health_static_and_security_headers(self):
         status, headers, payload = self.request("GET", "/healthz")
         self.assertEqual(status, 200)
@@ -197,6 +520,66 @@ class V30WebServiceTests(unittest.TestCase):
         validate_web_bind("127.0.0.1")
         validate_web_bind("::1")
 
+    def test_admin_webhook_test_delivery_is_csrf_guarded_and_audited(self):
+        from drlink_webhooks import WebhookStore
+        self.login()
+        status, _, created = self.request(
+            "POST", "/api/v1/webhooks",
+            {"name": "test-sink", "url": "https://hooks.example.org/events",
+             "event_classes": ["security.lifecycle"]},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(status, 200, created)
+        self.assertTrue(created["secret"])
+        identifier = created["id"]
+        status, _, _ = self.request(
+            "POST", "/api/v1/webhooks/test", {"webhook_id": identifier},
+        )
+        self.assertEqual(status, 403)
+        status, _, queued = self.request(
+            "POST", "/api/v1/webhooks/test", {"webhook_id": identifier},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(status, 200, queued)
+        self.assertEqual(queued["status"], "QUEUED")
+        self.assertNotIn(created["secret"], json.dumps(queued))
+        with WebhookStore(self.tmp) as store:
+            row = store.conn.execute(
+                "SELECT status FROM management_webhook_outbox WHERE event_id=?",
+                (queued["event_id"],),
+            ).fetchone()
+            self.assertEqual(row["status"], "PENDING")
+            audit = store.conn.execute(
+                "SELECT actor_id FROM audit_events WHERE "
+                "event_type='management_webhook.test_requested' AND entity_id=?",
+                (identifier,),
+            ).fetchone()
+            self.assertTrue(audit["actor_id"].startswith("web:wop_"))
+            self.assertNotIn(created["secret"], audit["actor_id"])
+        status, _, result = self.request(
+            "POST", "/api/v1/webhooks/disable", {"webhook_id": identifier},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(status, 200, result)
+        self.assertFalse(result["enabled"])
+        status, _, _ = self.request(
+            "POST", "/api/v1/webhooks/enable", {"webhook_id": identifier},
+        )
+        self.assertEqual(status, 403)
+        status, _, result = self.request(
+            "POST", "/api/v1/webhooks/enable", {"webhook_id": identifier},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["enabled"])
+        with WebhookStore(self.tmp) as store:
+            audit = store.conn.execute(
+                "SELECT actor_id FROM audit_events WHERE "
+                "event_type='management_webhook.enabled' AND entity_id=?",
+                (identifier,),
+            ).fetchone()
+            self.assertTrue(audit["actor_id"].startswith("web:wop_"))
+
     def test_agent_rollout_preview_is_admin_csrf_guarded_and_does_not_enqueue(self):
         self.login()
         from drlink_v30_jobs import ManagementJobEngine
@@ -225,6 +608,10 @@ class V30WebServiceTests(unittest.TestCase):
         self.assertEqual(preview["artifact_qualification"], "NOT_VERIFIED")
         self.assertFalse(preview["creates_job"])
         self.assertEqual(preview["canary_targets"], ["host-a"])
+        self.assertEqual(preview["failure_threshold_percent"], 0)
+        self.assertEqual(preview["planned_batches"], [
+            {"phase": "CANARY", "batch": 1, "targets": ["host-a"]},
+        ])
         self.assertTrue(preview["requires_fresh_validation_on_apply"])
         with ManagementJobEngine(self.tmp) as engine:
             after = engine.conn.execute(
@@ -244,6 +631,49 @@ class V30WebServiceTests(unittest.TestCase):
                 engine.conn.execute("SELECT COUNT(*) FROM management_jobs").fetchone()[0],
                 before,
             )
+
+    def test_rollout_job_detail_reports_recovery_without_claiming_live_update(self):
+        self.login()
+        from drlink_v30_jobs import ManagementJobEngine, FAILED
+        artifact = {
+            "version": "3.0.0-rc.1",
+            "source_ref": "a" * 40,
+            "sha256": "b" * 64,
+        }
+        with ManagementJobEngine(self.tmp) as engine:
+            job = engine.enqueue_rollout(
+                targets=("host-a",), canary_targets=("host-a",),
+                artifact=artifact, requested_by="local-fixture",
+                wave_size=1,
+            )
+            claims = engine.claim_targets(worker_id="fixture-only", limit=1)
+            self.assertEqual(len(claims), 1)
+            engine.complete_target(
+                job_id=job["id"], target_id="host-a",
+                claim_token=claims[0]["claim_token"], status=FAILED,
+                error="SIMULATED_CANARY_FAILURE",
+            )
+        status, _, detail = self.request("GET", "/api/v1/jobs/" + job["id"])
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(detail["job_type"], "agent-update-rollout")
+        progress = detail["rollout_progress"]
+        self.assertEqual(progress["phase"], "HALTED")
+        self.assertEqual(progress["halt_reason"], "CANARY_FAILED")
+        self.assertEqual(progress["update_outcome_qualification"], "NOT_VERIFIED")
+        self.assertFalse(progress["signed_agent_update_verified"])
+        self.assertFalse(progress["post_update_health_verified"])
+        self.assertFalse(progress["rollback_verified"])
+        self.assertTrue(progress["operator_reconciliation_required"])
+        self.assertIn("rollback", progress["recovery_guidance"])
+        self.assertNotIn("artifact", progress)
+        self.assertNotIn("source_ref", progress)
+        self.assertIn("SIMULATED_CANARY_FAILURE", detail["targets"][0]["error"])
+        # A deliberately simulated Job status is never proof of a signed
+        # Agent install and must not enable Web/public rollout Apply.
+        with ManagementJobEngine(self.tmp) as engine:
+            self.assertEqual(engine.claim_targets(
+                worker_id="following-wave", limit=1,
+            ), [])
 
     def test_auth_required_on_loopback_and_read_views(self):
         status, _, _ = self.request("GET", "/api/v1/overview")
@@ -1416,6 +1846,96 @@ class V30WebServiceTests(unittest.TestCase):
             )
         finally:
             plane.close()
+
+    def test_ui06_two_person_temporary_access_request_review_and_revoke(self):
+        # Seed one eligible WHITELIST rule without granting Temporary Access.
+        plane = ControlPlane(self.tmp)
+        try:
+            v24.set_network_object(plane, "ui06-src", type="ip", value="198.51.100.40", oneshot=True)
+            v24.set_network_object(plane, "ui06-dst", type="ip", value="198.51.100.41", oneshot=True)
+            v24.set_service_object(plane, "ui06-ssh", type="tcp", port=22, oneshot=True)
+            v24.set_access_rule(
+                plane, "remote", "ui06-rule", mode="whitelist",
+                source="ui06-src", destination="ui06-dst", service="ui06-ssh",
+                enabled=True, oneshot=True, confirm=True,
+            )
+            before = plane.current_revision()
+        finally:
+            plane.close()
+
+        # Create a distinct Operator requester using the already-established local Admin root.
+        auth = WebAuthService(self.tmp)
+        try:
+            auth.create_operator_local(
+                username="requester", role="Operator", password="RequesterPass1"
+            )
+        finally:
+            auth.close()
+
+        status, headers, payload = self.request(
+            "POST", "/api/v1/auth/login",
+            {"username":"requester","password":"RequesterPass1"},
+        )
+        self.assertEqual(status, 200, payload)
+        requester_cookie = (headers.get("set-cookie") or "").split(";",1)[0]
+        requester_csrf = payload["csrf_token"]
+        self.cookie = requester_cookie
+        self.csrf = requester_csrf
+
+        status, _, denied = self.request(
+            "POST", "/api/v1/temporary-access-requests",
+            {"plane":"remote","rule":"ui06-rule","purpose":"incident work","duration_seconds":900},
+        )
+        self.assertEqual(status, 403, denied)
+
+        status, _, request_row = self.request(
+            "POST", "/api/v1/temporary-access-requests",
+            {"plane":"remote","rule":"ui06-rule","purpose":"incident work","duration_seconds":900},
+            headers={"X-CSRF-Token": requester_csrf},
+        )
+        self.assertEqual(status, 200, request_row)
+        self.assertEqual(request_row["status"], "PENDING")
+        request_id = request_row["id"]
+        plane = ControlPlane(self.tmp)
+        try:
+            self.assertEqual(plane.current_revision(), before)
+            self.assertIsNone(plane._get_rule("remote", "ui06-rule")["expires_at"])
+        finally:
+            plane.close()
+
+        status, _, own = self.request("GET", "/api/v1/temporary-access-requests")
+        self.assertEqual(status, 200, own)
+        self.assertEqual([item["id"] for item in own["items"]], [request_id])
+
+        # Operator cannot review, even if they own the request.
+        status, _, blocked = self.request(
+            "POST", f"/api/v1/temporary-access-requests/{request_id}/review",
+            {"decision":"approve","approved_duration_seconds":600,"reason":"self","row_version":request_row["row_version"]},
+            headers={"X-CSRF-Token": requester_csrf},
+        )
+        self.assertEqual(status, 403, blocked)
+
+        # Login as the independent Admin reviewer.
+        self.cookie = ""; self.csrf = ""; self.login()
+        status, _, approved = self.request(
+            "POST", f"/api/v1/temporary-access-requests/{request_id}/review",
+            {"decision":"approve","approved_duration_seconds":600,"reason":"approved","row_version":request_row["row_version"]},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(status, 200, approved)
+        self.assertEqual(approved["status"], "APPROVED")
+        self.assertEqual(approved["approved_duration_seconds"], 600)
+        self.assertEqual(approved["applied_revision"], before + 1)
+
+        # Original requester can revoke early; the canonical rule becomes expired/narrowed.
+        self.cookie = requester_cookie; self.csrf = requester_csrf
+        status, _, revoked = self.request(
+            "POST", f"/api/v1/temporary-access-requests/{request_id}/revoke",
+            {"row_version": approved["row_version"]},
+            headers={"X-CSRF-Token": requester_csrf},
+        )
+        self.assertEqual(status, 200, revoked)
+        self.assertEqual(revoked["status"], "REVOKED")
 
     def test_audit_export_and_retention_web_routes_are_csrf_and_role_guarded(self):
         self.login()

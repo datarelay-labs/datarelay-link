@@ -500,6 +500,19 @@ elif [[ -z "${FRP_UNINSTALL_HOOK_SYSTEMCTL:-}" ]] && ! command -v systemctl >/de
   SKIP_SYSTEMD=1
 fi
 
+# The optional Web package cannot work without Core. Its own uninstaller knows
+# its files, services and account; leaving them would strand a broken console.
+_web_uninstaller="$(frp_u_path /usr/local/lib/drlink/drlink_console_install.py)"
+if [[ -f "$_web_uninstaller" && ! -L "$_web_uninstaller" ]]; then
+  if ! DRLINK_WEB_INSTALL_ROOT="${FRP_UNINSTALL_TEST_ROOT:-}" \
+      DRLINK_WEB_INSTALL_SKIP_SYSTEMD="$SKIP_SYSTEMD" \
+      python3 -I "$_web_uninstaller" uninstall; then
+    echo "ERROR: optional Web Management could not be removed; Core was not changed." >&2
+    echo "FAILURE_CLASS=WEB_UNINSTALL_FAILED" >&2
+    exit 1
+  fi
+fi
+
 if [[ "$SKIP_SYSTEMD" != "1" ]]; then
   if ! frp_u_stop_product_units; then
     exit 1
@@ -568,7 +581,7 @@ else
   if [[ -d "$libdir" && ! -L "$libdir" ]]; then
     for f in frp-port-allocator.py frp-access-plugin.py frp-egress-gateway.py drlink-tcp-egress.py drlink-audit-ingest.py frp_access_control.py frp_egress_control.py frp_egress_runtime.py frp_pki.py frp_frontend.py frp_client_registry.py \
       frp_enrollment_lifecycle.py frp_audit.py frp_zero_touch.py drlink_qualified_artifacts.py \
-      drlink_v30_temporal.py drlink_v30_cutoff.py drlink_v30_audit.py drlink_v30_live.py drlink_v30_jobs.py drlink_v30_capability.py drlink_v30_readmodels.py drlink_management_catalog.py drlink_management_service.py drlink_management_change.py drlink_management_drafts.py drlink_management_guided.py drlink_management_core.py drlink_management_mcp_adapter.py drlink_management_web_adapter.py \
+      drlink_proxy_tls.py drlink_v30_temporal.py drlink_v30_cutoff.py drlink_v30_audit.py drlink_v30_live.py drlink_v30_jobs.py drlink_v30_capability.py drlink_v30_readmodels.py drlink_management_catalog.py drlink_management_service.py drlink_management_change.py drlink_management_drafts.py drlink_management_guided.py drlink_management_core.py drlink_management_mcp_adapter.py drlink_management_web_adapter.py \
       frp_install_txn.py frp_health_check.py frp_service_profiles.py \
       frp-server-upgrade.sh frp_project_files.py frp_control_locks.py frp_server_config.py \
       frp-role-ownership.sh \
@@ -687,6 +700,7 @@ else
   try_rm_rf "$(frp_u_path /etc/frp)"
 fi
 try_rm_rf "$(frp_u_path /etc/drlink/pki)"
+try_rm_rf "$(frp_u_path /etc/drlink/egress-tls)"
 try_rm_file "$(frp_u_path /etc/drlink/config.json)"
 try_rm_rf "$(frp_u_path /var/log/drlink)"
 if [[ "$CLIENT_PRESENT" != "1" && ! -f "$(frp_u_path /etc/drlink/allocator-ca.crt)" ]]; then
@@ -712,6 +726,13 @@ if [[ "$PURGE_FAILED" == "1" ]]; then
   echo "Remaining paths:" >&2
   printf '%s\n' "$PURGE_REMAINING" >&2
   exit 1
+fi
+
+# The gateway account belongs to the Server role only. The Agent does not use it.
+if [[ "$SKIP_SYSTEMD" != "1" && ${EUID} -eq 0 && -z "$(frp_u_path '')" ]] \
+    && getent passwd drlink-egress >/dev/null 2>&1; then
+  userdel drlink-egress >/dev/null 2>&1 \
+    || echo "NOTE: the account drlink-egress is still in use and was left in place." >&2
 fi
 
 if [[ "$CLIENT_PRESENT" == "1" ]]; then

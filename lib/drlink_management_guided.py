@@ -6,7 +6,8 @@ import json
 from typing import Any, Optional
 
 from drlink_control_db import ControlPlaneError
-from drlink_control_plane import ConcurrencyError
+from drlink_proxy_users import parse_rule_users
+from drlink_control_plane import ConcurrencyError, actor_interface
 from drlink_management_change import (
     CONFIRM_CHANGE,
     ManagementChangeService,
@@ -110,6 +111,8 @@ class GuidedChangeService(ManagementChangeService):
                 allowed = common | {
                     "mode", "source", "destination", "service", "enabled", "expires_at",
                 }
+                if kind == "internet-access-rule":
+                    allowed = allowed | {"proxy_users"}
             _reject_unknown(data, allowed, kind)
             name = _text(data.get("name"), field="Access Rule name", max_len=128)
             normalized: dict[str, Any] = {"operation": operation, "name": name}
@@ -133,8 +136,14 @@ class GuidedChangeService(ManagementChangeService):
                     normalized["permission"] = _text(data.get("permission"), field="permission", max_len=128)
                 if "paths" in data:
                     normalized["paths"] = _list_strings(data.get("paths"), field="AI Access paths")
-            elif "service" in data:
-                normalized["service"] = _text(data.get("service"), field="service", max_len=128)
+            else:
+                if "service" in data:
+                    normalized["service"] = _text(data.get("service"), field="service", max_len=128)
+                if "proxy_users" in data:
+                    # "none" makes the rule source-only; names require one of them.
+                    if data["proxy_users"] is None:
+                        raise ControlPlaneError("proxy_users must list Proxy Users or be 'none'.")
+                    normalized["proxy_users"] = parse_rule_users(data["proxy_users"]) or "none"
             return kind, normalized
 
         if kind == "managed-host-metadata":
@@ -242,10 +251,17 @@ class GuidedChangeService(ManagementChangeService):
                 normalized["type"] = _text(
                     data.get("type"), field="Service Object type", max_len=32
                 ).lower()
-            if "port" not in data or isinstance(data.get("port"), bool):
+            port = data.get("port")
+            if "port" not in data or isinstance(port, bool):
                 raise ControlPlaneError("Service Object port is required.")
+            if isinstance(port, str):
+                port = port.strip()
+                if not port.isascii() or not port.isdecimal():
+                    raise ControlPlaneError("Service Object port must be an integer.")
+            elif not isinstance(port, int):
+                raise ControlPlaneError("Service Object port must be an integer.")
             try:
-                normalized["port"] = int(data["port"])
+                normalized["port"] = int(port)
             except (TypeError, ValueError) as exc:
                 raise ControlPlaneError("Service Object port must be an integer.") from exc
         elif kind == "service-group":
@@ -328,7 +344,10 @@ class GuidedChangeService(ManagementChangeService):
                 return v24.unset_access_rule(self.plane, family, name, confirm=True)
             kwargs = {
                 key: payload[key]
-                for key in ("mode", "source", "destination", "service", "enabled", "expires_at")
+                for key in (
+                    "mode", "source", "destination", "service", "enabled", "expires_at",
+                    "proxy_users",
+                )
                 if key in payload
             }
             return v24.set_access_rule(
@@ -486,6 +505,7 @@ class GuidedChangeService(ManagementChangeService):
                         service=payload.get("service"),
                         enabled=payload.get("enabled"),
                         expires_at=payload.get("expires_at") if "expires_at" in payload else None,
+                        proxy_users=parse_rule_users(payload.get("proxy_users")),
                     )
                 if result:
                     return dict(result)
@@ -989,7 +1009,7 @@ class GuidedChangeService(ManagementChangeService):
                 confirm=True,
                 compile_runtime=False,
                 actor=actor_id,
-                interface="WEB",
+                interface=actor_interface(actor_id) or "WEB",
             )
         except ConcurrencyError:
             self._mark_plan(change_plan_id, "stale")
@@ -1166,7 +1186,7 @@ class GuidedChangeService(ManagementChangeService):
                 impact=impact,
                 confirm=True,
                 actor=actor_id,
-                interface="WEB",
+                interface=actor_interface(actor_id) or "WEB",
             )
         except ConcurrencyError:
             self._mark_plan(change_plan_id, "stale")

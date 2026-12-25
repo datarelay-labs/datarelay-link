@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sqlite3
+import sys
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import quote
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 APPLICATION_ID = 0x44524C4B  # 'DRLK'
 DEFAULT_DB_REL = "var/lib/drlink/drlink.db"
 BUSY_TIMEOUT_MS = 5000
@@ -659,6 +663,98 @@ def integrity_check(conn: sqlite3.Connection) -> None:
         raise DatabaseCorruptError("foreign key check failed (%s rows)" % len(fk))
 
 
+# integrity_check reads the whole file, and the audit history may hold millions of
+# events. A service that ran it for each connection got slower with every event.
+# Each process therefore checks a database file once and again every hour, in the
+# background. A failed check is never remembered as good: it is repeated, and the
+# caller fails closed until it passes. Diagnostics, backup and restore always run
+# the full check.
+INTEGRITY_RECHECK_SECONDS = 3600.0
+INTEGRITY_STAMP_KEY = "integrity_checked_at"
+INTEGRITY_STAMP_SECONDS = 86400.0
+_integrity_lock = threading.Lock()
+_integrity_state: dict = {}
+
+
+def _integrity_key(conn: sqlite3.Connection) -> Optional[tuple]:
+    """Identify the database file, so that a replaced file is checked at once."""
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main" and row[2]:
+            try:
+                stat = os.stat(row[2])
+            except OSError:
+                return None
+            return (row[2], stat.st_dev, stat.st_ino)
+    return None
+
+
+def forget_integrity(path: Any) -> None:
+    """The content of this file was replaced: the next caller checks it again."""
+    with _integrity_lock:
+        for key in [key for key in _integrity_state if key[0] == str(path)]:
+            del _integrity_state[key]
+
+
+def _recent_integrity_stamp(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT value FROM system_meta WHERE key=?", (INTEGRITY_STAMP_KEY,)).fetchone()
+    try:
+        return bool(row) and 0 <= time.time() - float(row[0]) < INTEGRITY_STAMP_SECONDS
+    except (TypeError, ValueError):
+        return False
+
+
+def _stamp_integrity(conn: sqlite3.Connection) -> None:
+    """Tell short-lived commands that a full check passed. Best effort."""
+    try:
+        if not conn.in_transaction and not conn.execute("PRAGMA query_only").fetchone()[0]:
+            conn.execute(
+                "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
+                (INTEGRITY_STAMP_KEY, "%d" % time.time()),
+            )
+    except sqlite3.Error:
+        pass
+
+
+def _background_integrity(key: tuple) -> None:
+    passed = False
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % quote(key[0], safe="/:"), uri=True, isolation_level=None)
+        try:
+            integrity_check(conn)
+            passed = True
+        finally:
+            conn.close()
+    except Exception as exc:
+        sys.stderr.write("[drlink] control database check failed: %s\n" % exc)
+    with _integrity_lock:
+        if passed and key in _integrity_state:
+            _integrity_state[key] = {"at": time.monotonic(), "running": False}
+        else:
+            _integrity_state.pop(key, None)
+
+
+def verify_integrity(conn: sqlite3.Connection) -> None:
+    """Raise unless the database passed a full check recently enough."""
+    key = _integrity_key(conn)
+    if key is None:
+        integrity_check(conn)
+        return
+    start = False
+    with _integrity_lock:
+        state = _integrity_state.get(key)
+        if state is None and _recent_integrity_stamp(conn):
+            state = _integrity_state[key] = {"at": time.monotonic(), "running": False}
+        if state is None:
+            integrity_check(conn)
+            _integrity_state[key] = {"at": time.monotonic(), "running": False}
+        elif not state["running"] and time.monotonic() - state["at"] > INTEGRITY_RECHECK_SECONDS:
+            state["running"] = start = True
+    if start:
+        threading.Thread(target=_background_integrity, args=(key,), daemon=True).start()
+    elif state is None:
+        _stamp_integrity(conn)
+
+
 def connect(path: Optional[Path] = None, root: Optional[str] = None, *, create: bool = True) -> sqlite3.Connection:
     target = Path(path) if path else db_path(root)
     if create:
@@ -1127,6 +1223,182 @@ CREATE INDEX IF NOT EXISTS idx_management_drafts_actor_status
 """
 
 
+TEMPORARY_ACCESS_REQUESTS_SQL = """
+CREATE TABLE IF NOT EXISTS temporary_access_requests (
+  id TEXT PRIMARY KEY,
+  server_id TEXT NOT NULL,
+  requester_actor_id TEXT NOT NULL,
+  requester_role TEXT NOT NULL,
+  plane TEXT NOT NULL CHECK(plane IN ('remote','internet','ai')),
+  resource_type TEXT NOT NULL,
+  resource_ref TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  requested_duration_seconds INTEGER NOT NULL
+    CHECK(requested_duration_seconds BETWEEN 300 AND 86400),
+  approved_duration_seconds INTEGER
+    CHECK(approved_duration_seconds IS NULL OR approved_duration_seconds BETWEEN 300 AND 86400),
+  requested_revision INTEGER NOT NULL CHECK(requested_revision >= 0),
+  status TEXT NOT NULL
+    CHECK(status IN ('PENDING','APPROVED','REJECTED','EXPIRED','REVOKED')),
+  created_at TEXT NOT NULL,
+  reviewed_at TEXT,
+  reviewer_actor_id TEXT,
+  decision_reason TEXT NOT NULL DEFAULT '',
+  approved_expires_at TEXT,
+  applied_revision INTEGER,
+  revoked_at TEXT,
+  revoked_by_actor_id TEXT,
+  revoked_revision INTEGER,
+  row_version INTEGER NOT NULL DEFAULT 1 CHECK(row_version >= 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_temp_access_requests_requester_time
+  ON temporary_access_requests(requester_actor_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_temp_access_requests_status_time
+  ON temporary_access_requests(status, created_at DESC, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_temp_access_requests_one_pending
+  ON temporary_access_requests(requester_actor_id, plane, resource_type, resource_ref)
+  WHERE status='PENDING';
+"""
+
+
+def ensure_temporary_access_request_schema(conn: sqlite3.Connection) -> None:
+    """Install UI06 state without implicitly committing an outer migration."""
+    for statement in TEMPORARY_ACCESS_REQUESTS_SQL.split(";"):
+        sql = statement.strip()
+        if sql:
+            conn.execute(sql)
+
+
+def ensure_proxy_user_schema(conn: sqlite3.Connection) -> None:
+    """Install Proxy User identities without implicitly committing a migration.
+
+    ``policy_rules.proxy_auth`` is stored apart from the binding rows on purpose:
+    a rule whose bindings are missing still requires a Proxy User and therefore
+    matches nobody, instead of falling back to source-only access.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS proxy_users ("
+        "id TEXT PRIMARY KEY, "
+        "name TEXT NOT NULL UNIQUE COLLATE NOCASE, "
+        "description TEXT NOT NULL DEFAULT '', "
+        "status TEXT NOT NULL CHECK (status IN ('active','disabled','revoked')), "
+        "password_verifier TEXT NOT NULL DEFAULT '', "
+        "credential_version INTEGER NOT NULL DEFAULT 1, "
+        "password_changed_at TEXT, "
+        "row_version INTEGER NOT NULL DEFAULT 1, "
+        "created_at TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS rule_proxy_users ("
+        "rule_id TEXT NOT NULL, "
+        "proxy_user_id TEXT NOT NULL, "
+        "PRIMARY KEY (rule_id, proxy_user_id), "
+        "FOREIGN KEY (rule_id) REFERENCES policy_rules(id) ON DELETE CASCADE, "
+        "FOREIGN KEY (proxy_user_id) REFERENCES proxy_users(id) ON DELETE RESTRICT)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rule_proxy_users_user "
+        "ON rule_proxy_users(proxy_user_id)"
+    )
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(policy_rules)")}
+    if columns and "proxy_auth" not in columns:
+        conn.execute(
+            "ALTER TABLE policy_rules ADD COLUMN proxy_auth INTEGER NOT NULL DEFAULT 0"
+        )
+
+
+def ensure_mcp_account_schema(conn: sqlite3.Connection) -> None:
+    """Install per-sign-in MCP connections without implicitly committing.
+
+    Before this, tokens were grouped by client and identity, and a shared client
+    registration was bound to the first identity approved through it. Sign-ins
+    that are live at upgrade keep working as one connection for each group they
+    had; the shared bindings are dropped, so the next sign-in names an identity.
+    """
+    tables = {
+        str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    if not {"ai_principals", "ai_oauth_tokens", "ai_oauth_codes"} <= tables:
+        return
+    first = "ai_oauth_connections" not in tables
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS ai_oauth_connections ("
+        "id TEXT PRIMARY KEY, "
+        "principal_id TEXT NOT NULL, "
+        "client_id TEXT NOT NULL, "
+        "client_name TEXT NOT NULL DEFAULT '', "
+        "client_source TEXT NOT NULL DEFAULT '', "
+        "resource TEXT NOT NULL DEFAULT '', "
+        "redirect_host TEXT NOT NULL DEFAULT '', "
+        "approved_by TEXT NOT NULL DEFAULT '', "
+        "created_at TEXT NOT NULL, "
+        "last_used_at TEXT, "
+        "revoked_at TEXT, "
+        "revoked_by TEXT NOT NULL DEFAULT '', "
+        "revoke_reason TEXT NOT NULL DEFAULT '', "
+        "FOREIGN KEY (principal_id) REFERENCES ai_principals(id) ON DELETE CASCADE)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ai_oauth_connections_principal "
+        "ON ai_oauth_connections(principal_id, revoked_at)"
+    )
+    for table, name, ddl in (
+        ("ai_principals", "kind", "TEXT NOT NULL DEFAULT 'identity'"),
+        ("ai_principals", "access_expires_at", "TEXT"),
+        ("ai_principals", "command_timeout_seconds", "INTEGER"),
+        ("ai_oauth_tokens", "connection_id", "TEXT NOT NULL DEFAULT ''"),
+        ("ai_oauth_codes", "connection_id", "TEXT NOT NULL DEFAULT ''"),
+        ("ai_oauth_codes", "approved_by", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(%s)" % table)}
+        if name not in columns:
+            conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, name, ddl))
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ai_oauth_tokens_connection "
+        "ON ai_oauth_tokens(connection_id)"
+    )
+    if not first:
+        return
+    now = utc_now_iso()
+    for row in conn.execute(
+        "SELECT principal_id, client_id, resource, MIN(created_at) FROM ai_oauth_tokens "
+        "WHERE revoked_at IS NULL AND expires_at > ? "
+        "GROUP BY principal_id, client_id, resource",
+        (now,),
+    ).fetchall():
+        ident = "aic_" + secrets.token_hex(8)
+        conn.execute(
+            "INSERT INTO ai_oauth_connections(id, principal_id, client_id, client_name, "
+            "client_source, resource, created_at) VALUES (?, ?, ?, ?, 'before-upgrade', ?, ?)",
+            (ident, row[0], row[1] or "", row[1] or "", row[2] or "", row[3] or now),
+        )
+        conn.execute(
+            "UPDATE ai_oauth_tokens SET connection_id = ? WHERE principal_id = ? "
+            "AND client_id IS ? AND resource = ? AND revoked_at IS NULL",
+            (ident, row[0], row[1], row[2]),
+        )
+    if "ai_oauth_clients" in tables:
+        shared = "client_id LIKE 'https://%'"
+        if "ai_oauth_dcr_clients" in tables:
+            shared += " OR client_id IN (SELECT client_id FROM ai_oauth_dcr_clients)"
+        conn.execute("DELETE FROM ai_oauth_clients WHERE " + shared)
+        if "ai_oauth_pending" in tables:
+            conn.execute("DELETE FROM ai_oauth_pending WHERE " + shared)
+
+
+# A row that the 3.0 envelope can still complete from its 2.x columns.
+AUDIT_INCOMPLETE_SQL = (
+    "(schema_version IS NULL OR category IS NULL OR source IS NULL OR actor_type IS NULL "
+    "OR interface IS NULL OR (event_type IS NULL AND operation IS NOT NULL) "
+    "OR (occurred_at IS NULL AND timestamp IS NOT NULL) "
+    "OR (actor_id IS NULL AND actor IS NOT NULL) "
+    "OR (revision_after IS NULL AND revision IS NOT NULL) "
+    "OR (revision_before IS NULL AND revision > 0))"
+)
+
+
 def ensure_v30_schema(conn: sqlite3.Connection) -> None:
     """Install additive 3.0 management primitives on the authoritative DB."""
     client_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(clients)")}
@@ -1195,6 +1467,21 @@ def ensure_v30_schema(conn: sqlite3.Connection) -> None:
 
     # Existing 2.x control audit remains queryable through the 3.0 envelope.
     # event_id stays NULL for historical rows; new writes receive stable IDs.
+    # Only rows that still lack a value are touched. The partial index holds just
+    # those, so opening the database costs the same with one event or a million.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_events_incomplete ON audit_events(id) WHERE "
+        + AUDIT_INCOMPLETE_SQL
+    )
+    # Both lookups of converge_legacy_ai_activity, for each row of the 2.x history.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_events_legacy_ai "
+        "ON audit_events(source_sequence) WHERE source='legacy-ai_activity'"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_events_without_id "
+        "ON audit_events(timestamp) WHERE event_id IS NULL"
+    )
     conn.execute(
         "UPDATE audit_events SET "
         "schema_version=COALESCE(schema_version,1),"
@@ -1207,7 +1494,8 @@ def ensure_v30_schema(conn: sqlite3.Connection) -> None:
         "interface=COALESCE(interface,'LEGACY'),"
         "revision_after=COALESCE(revision_after,revision),"
         "revision_before=COALESCE("
-        "revision_before,CASE WHEN revision > 0 THEN revision - 1 ELSE NULL END)"
+        "revision_before,CASE WHEN revision > 0 THEN revision - 1 ELSE NULL END) WHERE "
+        + AUDIT_INCOMPLETE_SQL
     )
 
     conn.executescript(V30_SCHEMA_SQL)
@@ -1284,16 +1572,34 @@ def ensure_v30_schema(conn: sqlite3.Connection) -> None:
 LEGACY_AI_ACTIVITY_CONVERGENCE_BATCH = 200
 
 
+AI_ACTIVITY_CONVERGED_KEY = "v30_ai_activity_converged_id"
+
+
+def _mark_ai_activity_converged(conn: sqlite3.Connection, newest: int) -> None:
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO system_meta(key,value) VALUES (?,?)",
+            (AI_ACTIVITY_CONVERGED_KEY, str(newest)),
+        )
+    except sqlite3.OperationalError:
+        pass  # busy: the next open records it
+
+
 def converge_legacy_ai_activity(
     conn: sqlite3.Connection,
     *,
     limit: int = LEGACY_AI_ACTIVITY_CONVERGENCE_BATCH,
+    before: Optional[int] = None,
+    remaining: Optional[int] = None,
 ) -> dict:
     """Boundedly converge legacy ai_activity rows into unified v3 audit_events.
 
     ai_activity remains a compatibility migration source only. New 3.0 activity
     is written directly to audit_events; this routine adopts the legacy
     companion audit row when one exists, avoiding duplicate history.
+
+    A caller that takes over a long history passes the ``before`` and ``remaining`` of the
+    last batch, so that each batch does not read the finished part again.
     """
     tables = {
         str(row[0])
@@ -1328,16 +1634,28 @@ def converge_legacy_ai_activity(
     if not required <= columns:
         return {"processed": 0, "remaining": 0}
 
+    # 3.0 does not write ai_activity. Rows up to this ID were taken over once. They
+    # must not come back after audit retention removed the copy in audit_events.
+    done = conn.execute(
+        "SELECT value FROM system_meta WHERE key=?", (AI_ACTIVITY_CONVERGED_KEY,)
+    ).fetchone()
+    converged = int(done[0]) if done and str(done[0]).isdigit() else 0
+    newest = int(conn.execute("SELECT COALESCE(MAX(id),0) FROM ai_activity").fetchone()[0])
+    if newest <= converged:
+        return {"processed": 0, "remaining": 0}
+
     batch = max(1, min(int(limit), 1000))
     rows = conn.execute(
         "SELECT a.* FROM ai_activity a "
-        "WHERE NOT EXISTS ("
+        "WHERE a.id > ? AND a.id < ? AND NOT EXISTS ("
         "SELECT 1 FROM audit_events e "
         "WHERE e.source='legacy-ai_activity' AND e.source_sequence=a.id"
         ") ORDER BY a.id DESC LIMIT ?",
-        (batch,),
+        (converged, newest + 1 if before is None else int(before), batch),
     ).fetchall()
     if not rows:
+        if before is None:
+            _mark_ai_activity_converged(conn, newest)
         return {"processed": 0, "remaining": 0}
 
     processed = 0
@@ -1467,16 +1785,20 @@ def converge_legacy_ai_activity(
             pass
         raise
 
-    remaining = int(
-        conn.execute(
-            "SELECT COUNT(*) FROM ai_activity a "
-            "WHERE NOT EXISTS ("
-            "SELECT 1 FROM audit_events e "
-            "WHERE e.source='legacy-ai_activity' AND e.source_sequence=a.id"
-            ")"
-        ).fetchone()[0]
-        or 0
-    )
+    if remaining is None:
+        remaining = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM ai_activity a "
+                "WHERE a.id > ? AND NOT EXISTS ("
+                "SELECT 1 FROM audit_events e "
+                "WHERE e.source='legacy-ai_activity' AND e.source_sequence=a.id"
+                ")",
+                (converged,),
+            ).fetchone()[0]
+            or 0
+        )
+    else:
+        remaining = max(0, int(remaining) - processed)
     conn.execute(
         "INSERT OR REPLACE INTO system_meta(key,value) VALUES (?,?)",
         (
@@ -1484,10 +1806,38 @@ def converge_legacy_ai_activity(
             "complete" if remaining == 0 else "in-progress",
         ),
     )
-    return {"processed": processed, "remaining": remaining}
+    return {"processed": processed, "remaining": remaining, "before": int(rows[-1]["id"])}
+
+
+def converge_all_legacy_ai_activity(conn: sqlite3.Connection) -> None:
+    """Take over the whole legacy history, one bounded write transaction at a time."""
+    before = remaining = None
+    previous = None
+    while True:
+        state = converge_legacy_ai_activity(conn, before=before, remaining=remaining)
+        if not state["processed"]:
+            if before is None:
+                return
+            # The pass is over. A new one finds nothing, or rows written meanwhile.
+            before = remaining = None
+            continue
+        if before is None:
+            left = state["processed"] + state["remaining"]
+            if previous is not None and left >= previous:
+                raise ControlPlaneError("Legacy AI activity convergence made no progress.")
+            previous = left
+        before, remaining = state["before"], state["remaining"]
 
 
 def initialize(conn: sqlite3.Connection) -> None:
+    changed = current_schema_version(conn) != SCHEMA_VERSION
+    _initialize(conn)
+    if changed:
+        # Creating and migrating a database end with a full check.
+        _stamp_integrity(conn)
+
+
+def _initialize(conn: sqlite3.Connection) -> None:
     from drlink_v24 import ensure_v2_schema
 
     found = current_schema_version(conn)
@@ -1498,7 +1848,10 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_v2_schema(conn)
         ensure_v30_schema(conn)
         ensure_agent_lifecycle_schema(conn)
-        integrity_check(conn)
+        ensure_temporary_access_request_schema(conn)
+        ensure_proxy_user_schema(conn)
+        ensure_mcp_account_schema(conn)
+        verify_integrity(conn)
         return
 
     if found == 0:
@@ -1506,6 +1859,9 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_v2_schema(conn)
         ensure_v30_schema(conn)
         ensure_agent_lifecycle_schema(conn)
+        ensure_temporary_access_request_schema(conn)
+        ensure_proxy_user_schema(conn)
+        ensure_mcp_account_schema(conn)
         now = utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1513,6 +1869,8 @@ def initialize(conn: sqlite3.Connection) -> None:
                 (1, "initial_control_plane"),
                 (2, "v24_canonical_objects_policy"),
                 (3, "v30_management_foundation"),
+                (4, "ui06_two_person_temporary_access"),
+                (5, "proxy_users_and_mcp_accounts"),
             ):
                 conn.execute(
                     "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
@@ -1552,12 +1910,17 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_v2_schema(conn)
         ensure_v30_schema(conn)
         ensure_agent_lifecycle_schema(conn)
+        ensure_temporary_access_request_schema(conn)
+        ensure_proxy_user_schema(conn)
+        ensure_mcp_account_schema(conn)
         now = utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
         try:
             for version, name in (
                 (2, "v24_canonical_objects_policy"),
                 (3, "v30_management_foundation"),
+                (4, "ui06_two_person_temporary_access"),
+                (5, "proxy_users_and_mcp_accounts"),
             ):
                 conn.execute(
                     "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
@@ -1583,12 +1946,90 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_v30_schema(conn)
         ensure_agent_lifecycle_schema(conn)
         ensure_ai_auth_schema(conn)
+        ensure_temporary_access_request_schema(conn)
+        ensure_proxy_user_schema(conn)
+        ensure_mcp_account_schema(conn)
         now = utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute(
                 "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                 (3, "v30_management_foundation", now),
+            )
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                (4, "ui06_two_person_temporary_access", now),
+            )
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                (5, "proxy_users_and_mcp_accounts", now),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
+                ("schema_version", str(SCHEMA_VERSION)),
+            )
+            integrity_check(conn)
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        return
+
+    if found == 3:
+        # UI06 is an additive, owner-approved authorization workflow. Keep
+        # the migration transaction bounded so a failed table/index change
+        # cannot leave schema version 4 partially applied.
+        ensure_v2_schema(conn)
+        ensure_v30_schema(conn)
+        ensure_agent_lifecycle_schema(conn)
+        ensure_ai_auth_schema(conn)
+        now = utc_now_iso()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ensure_temporary_access_request_schema(conn)
+            ensure_proxy_user_schema(conn)
+            ensure_mcp_account_schema(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                (4, "ui06_two_person_temporary_access", now),
+            )
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                (5, "proxy_users_and_mcp_accounts", now),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
+                ("schema_version", str(SCHEMA_VERSION)),
+            )
+            integrity_check(conn)
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        return
+
+    if found == 4:
+        # An older Core must never open a DB whose rules can require a Proxy
+        # User: it would ignore the requirement. The version bump refuses it.
+        ensure_v2_schema(conn)
+        ensure_v30_schema(conn)
+        ensure_agent_lifecycle_schema(conn)
+        ensure_ai_auth_schema(conn)
+        now = utc_now_iso()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ensure_temporary_access_request_schema(conn)
+            ensure_proxy_user_schema(conn)
+            ensure_mcp_account_schema(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                (5, "proxy_users_and_mcp_accounts", now),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
@@ -1612,13 +2053,11 @@ def open_control_db(root: Optional[str] = None, *, create: bool = True) -> sqlit
     initialize(conn)
     # Fully converge legacy AI activity before returning the writable Core DB,
     # but keep every writer hold bounded to one migration batch.
-    while True:
-        state = converge_legacy_ai_activity(conn)
-        if int(state.get("remaining") or 0) == 0:
-            break
-        if int(state.get("processed") or 0) == 0:
-            conn.close()
-            raise ControlPlaneError("Legacy AI activity convergence made no progress.")
+    try:
+        converge_all_legacy_ai_activity(conn)
+    except ControlPlaneError:
+        conn.close()
+        raise
     return conn
 
 

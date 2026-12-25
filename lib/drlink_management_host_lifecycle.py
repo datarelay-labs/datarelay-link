@@ -5,7 +5,7 @@ import json
 from typing import Any, Optional
 
 from drlink_control_db import ControlPlaneError
-from drlink_control_plane import ConfirmationRequired, ConcurrencyError
+from drlink_control_plane import ConcurrencyError, ConfirmationRequired, actor_interface
 from drlink_management_change import ManagementChangeService
 
 CONFIRM_REVOKE = "REVOKE"
@@ -224,7 +224,7 @@ class ManagedHostLifecycleService(ManagementChangeService):
                     revoke_only=True,
                     expected_revision=expected_revision,
                     actor=actor_id,
-                    interface="WEB",
+                    interface=actor_interface(actor_id) or "WEB",
                 )
             else:
                 result = self.plane.unset_managed_host(
@@ -232,7 +232,7 @@ class ManagedHostLifecycleService(ManagementChangeService):
                     confirm=True,
                     expected_revision=expected_revision,
                     actor=actor_id,
-                    interface="WEB",
+                    interface=actor_interface(actor_id) or "WEB",
                 )
         except ConcurrencyError:
             self._mark_plan(change_plan_id, "stale")
@@ -352,6 +352,25 @@ class ManagedHostAdmissionService(ManagementChangeService):
             if self.plane.current_revision() != expected_revision:
                 self._mark_plan(change_plan_id, "stale")
                 raise ConcurrencyError("REVISION_CONFLICT; no changes were applied.")
+            # Operational state can change without advancing the global
+            # configuration revision. A prior NO_CHANGE preview must never
+            # certify a Host whose approval or management trust has drifted.
+            try:
+                current_host = self.plane.require_client(host_id)
+            except ControlPlaneError as exc:
+                self._mark_plan(change_plan_id, "stale")
+                raise ControlPlaneError(
+                    "Host admission/trust state changed; no changes applied."
+                ) from exc
+            if (previous != target
+                or str(current_host["admission_state"]) != target
+                or str(current_host["trust_status"]) != "trusted"
+                or str(current_host["status"] or "").lower()
+                    in ("retired", "removed", "deleted")):
+                self._mark_plan(change_plan_id, "stale")
+                raise ControlPlaneError(
+                    "Host admission/trust state changed; no changes applied."
+                )
             self._mark_plan(change_plan_id, "applied")
             return {
                 "status": "NO_CHANGE", "admission_operation": action,
@@ -388,7 +407,7 @@ class ManagedHostAdmissionService(ManagementChangeService):
                 # Core revision must converge with all policy generations.
                 # Without activation even a benign admission update could
                 # globally fail closed on generation mismatch.
-                compile_runtime=True, actor=actor_id, interface="WEB",
+                compile_runtime=True, actor=actor_id, interface=actor_interface(actor_id) or "WEB",
             )
         except ConcurrencyError:
             self._mark_plan(change_plan_id, "stale")

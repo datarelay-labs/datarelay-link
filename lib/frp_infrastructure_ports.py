@@ -15,6 +15,8 @@ from typing import Any, Iterable, Optional, Set
 
 # Outside default published service pool 6000-6098; adjacent to access plugin 6101.
 DEFAULT_EGRESS_LISTEN_PORT = 6102
+# TLS proxy port for Proxy Users; opened only while a rule needs it.
+DEFAULT_EGRESS_TLS_LISTEN_PORT = 6104
 DEFAULT_ACCESS_PLUGIN_ADDR = "127.0.0.1:6101"
 DEFAULT_PORT_START = 6000
 DEFAULT_PORT_END = 6098
@@ -83,6 +85,11 @@ def cfg_egress_listen_port(cfg: Optional[dict]) -> Optional[int]:
     return DEFAULT_EGRESS_LISTEN_PORT
 
 
+def cfg_egress_tls_listen_port(cfg: Optional[dict]) -> int:
+    port = coerce_port((cfg or {}).get("egress_tls_listen_port"))
+    return port if port is not None else DEFAULT_EGRESS_TLS_LISTEN_PORT
+
+
 def cfg_access_plugin_port(cfg: Optional[dict]) -> Optional[int]:
     if not cfg:
         return parse_host_port(DEFAULT_ACCESS_PLUGIN_ADDR)
@@ -137,6 +144,7 @@ def infrastructure_ports(cfg: Optional[dict] = None) -> Set[int]:
         cfg_frp_control_listen_port(cfg),
         coerce_port((cfg or {}).get("listen_port")) if cfg else None,
         cfg_egress_listen_port(cfg),
+        cfg_egress_tls_listen_port(cfg),
         cfg_access_plugin_port(cfg),
         cfg_frontend_listen_port(cfg),
     ):

@@ -129,6 +129,22 @@ assert_product_preserved() {
   done <<<"$PRODUCT_BEFORE"
 }
 
+# A second checkout tests at the same time as the same user. Its allocator has a /tmp
+# config too, and this suite must neither count nor stop it.
+mkdir -p "$WORKDIR/other-checkout/server"
+printf 'import time\ntime.sleep(600)\n' >"$WORKDIR/other-checkout/server/frp-port-allocator.py"
+(cd "$WORKDIR/other-checkout" && exec python3 "$WORKDIR/other-checkout/server/frp-port-allocator.py" --config "$WORKDIR/other-checkout/config.json") &
+OTHER_PID=$!
+sleep 0.5
+frp_test_pid_alive "$OTHER_PID" || fail "the other checkout's allocator did not start"
+if grep -qx "$OTHER_PID" <<<"$(frp_test_tmp_allocator_pids)"; then
+  kill "$OTHER_PID"; fail "another checkout's allocator is listed as ours"
+fi
+frp_test_stop_tmp_allocators
+frp_test_pid_alive "$OTHER_PID" || fail "another checkout's allocator was stopped"
+kill "$OTHER_PID"; wait "$OTHER_PID" 2>/dev/null || true
+pass "another checkout's test allocator is left alone"
+
 write_fixture "$WORKDIR/fixture.sh" success
 "$WORKDIR/fixture.sh"
 wait_ready || true

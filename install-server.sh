@@ -46,6 +46,9 @@ for f in \
   "$BASE_DIR/lib/drlink_control_db.py" \
   "$BASE_DIR/lib/drlink_control_plane.py" \
   "$BASE_DIR/lib/drlink_control_cli.py" \
+  "$BASE_DIR/lib/drlink_proxy_users.py" \
+  "$BASE_DIR/lib/drlink_mcp_accounts.py" \
+  "$BASE_DIR/lib/drlink_proxy_tls.py" \
   "$BASE_DIR/lib/drlink_v30_temporal.py" \
   "$BASE_DIR/lib/drlink_v30_cutoff.py" \
   "$BASE_DIR/lib/drlink_v30_audit.py" \
@@ -752,17 +755,25 @@ frp_print_unit_diagnostics() {
 
 frp_wait_unit_active() {
   local unit="$1"
-  local timeout interval start now
+  local timeout interval start now pid
   timeout="$(frp_allocator_ready_timeout_sec)"
   interval="$(frp_allocator_ready_interval_sec)"
   start="$(date +%s)"
   while true; do
     if frp_server_systemctl is-active --quiet "$unit"; then
-      return 0
+      # systemd calls a service active as soon as its process exists. One that cannot
+      # open its port or its files ends a moment later and is started again, so the
+      # same process must still be there.
+      pid="$(frp_server_systemctl show -p MainPID "$unit" 2>/dev/null || true)"
+      frp_server_sleep "${FRP_UNIT_STABLE_SEC:-3}"
+      if frp_server_systemctl is-active --quiet "$unit" &&
+        [[ "$(frp_server_systemctl show -p MainPID "$unit" 2>/dev/null || true)" == "$pid" ]]; then
+        return 0
+      fi
     fi
     now="$(date +%s)"
     if (( now - start >= timeout )); then
-      echo "ERROR: ${unit} did not become active within ${timeout} seconds" >&2
+      echo "ERROR: ${unit} did not stay active within ${timeout} seconds" >&2
       frp_print_unit_diagnostics "$unit"
       return 1
     fi
@@ -1522,6 +1533,12 @@ try:
     egress_listen_port = int(egress_listen_port_raw)
 except (TypeError, ValueError):
     egress_listen_port = 6102
+try:
+    egress_tls_listen_port = int(_preserved(
+        'egress_tls_listen_port', 'FRP_EGRESS_TLS_LISTEN_PORT', '6104'
+    ))
+except (TypeError, ValueError):
+    egress_tls_listen_port = 6104
 cfg = {
     'public_host': host,
     'public_ip': host,
@@ -1554,6 +1571,7 @@ cfg = {
         'egress_listen_addr', 'FRP_EGRESS_LISTEN_ADDR', '0.0.0.0'
     )),
     'egress_listen_port': egress_listen_port,
+    'egress_tls_listen_port': egress_tls_listen_port,
     'access_plugin_addr': '127.0.0.1:6101',
     'access_plugin_path': '/access-auth',
     'client_installer_url': sys.argv[10],
@@ -1562,6 +1580,10 @@ cfg = {
     'tls_server_cert': pki.rstrip('/') + '/server.crt',
     'tls_server_key': pki.rstrip('/') + '/server.key',
 }
+for key in ('egress_tls_cert', 'egress_tls_key'):
+    # Set only when an administrator uses their own proxy certificate.
+    if existing.get(key):
+        cfg[key] = existing[key]
 if hostname:
     cfg['public_hostname'] = hostname
 if bootstrap_hostname:
@@ -1957,6 +1979,16 @@ PY
   fi
 }
 
+frp_ensure_egress_tls() {
+  # TLS certificate of the Proxy User port. The port itself opens only while an
+  # Internet Access rule requires a Proxy User, and stays closed (those rules
+  # deny) if this fails, so a failure does not stop the installation.
+  python3 "$BASE_DIR/lib/frp_pki.py" ensure-egress-leaf \
+    --config "$(frp_server_fs /etc/drlink/config.json)" \
+    --root "${FRP_SERVER_TEST_ROOT:-}" >/dev/null \
+    || echo "WARNING: the TLS proxy certificate was not issued; Internet Access rules that require a Proxy User will deny." >&2
+}
+
 frp_print_nat_summary() {
   local control_target alloc_target frontend_note=""
   if [[ -n "${FRP_INTERNAL_IP:-}" ]]; then
@@ -2180,6 +2212,24 @@ frp_server_ensure_sandbox_dirs() {
       fi
     fi
   fi
+}
+
+frp_server_open_program_dirs() {
+  # Services with accounts of their own import their modules from here by name, for which
+  # Python lists the directory. With a strict umask the installer makes it for root only,
+  # and 2.4 lets drlink-egress pass through it but not list it. It holds public program
+  # code and nothing else, so it gets the usual mode and no access list.
+  local lib_dir
+  lib_dir="$(frp_server_fs /usr/local/lib/drlink)"
+  python3 - "$lib_dir" "$lib_dir/data" "$lib_dir/data/egress-recipes" <<'PY'
+import os, sys
+for path in sys.argv[1:]:
+    if not os.path.isdir(path) or os.path.islink(path):
+        continue
+    if "system.posix_acl_access" in os.listxattr(path):
+        os.removexattr(path, "system.posix_acl_access")
+    os.chmod(path, 0o755)
+PY
 }
 
 frp_service_user_can_traverse() {
@@ -2897,6 +2947,11 @@ PY
   fi
 
   frp_server_ensure_sandbox_dirs
+  frp_server_open_program_dirs || {
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "the program directory could not be opened for the services"
+    return 1
+  }
+  frp_ensure_egress_tls
   if ! frp_server_skip_systemd; then
     systemctl daemon-reload || {
       frp_server_fail_after_mutation SYSTEMD_RELOAD_FAILED "systemd daemon-reload failed"

@@ -8,6 +8,8 @@ run-egress-benchmark-worker.py
 run-short-url-e2e.sh
 run-server-local-artifacts-e2e.sh
 run-v230-to-v240-upgrade-e2e.sh
+run-v240-to-v300-upgrade-e2e.sh
+run-v30-native-install-acceptance.sh
 run-production-realistic-qualification.sh
 run-prod-qual-extended.sh
 run-distro-matrix.sh

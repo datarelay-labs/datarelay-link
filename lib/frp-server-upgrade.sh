@@ -31,6 +31,8 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   drlink_ai_agent.py
   drlink_control_db.py
   drlink_control_plane.py
+  drlink_proxy_users.py
+  drlink_mcp_accounts.py
   frp_client_registry.py
   drlink_v24.py
   drlink_mcp_tls.py
@@ -700,6 +702,9 @@ frp_server_upgrade_verify_rollback_health() {
     return 0
   fi
 
+  # The simulated failure is one of the new version, not of the restored one.
+  local FRP_INSTALL_HOOK_HEALTH_FAIL=0
+
   # A prior-stable rollback restores the legacy supervisor generation. Verify
   # that generation directly instead of calling canonical drlink-* helpers.
   if [[ -f "$(frp_server_fs /etc/systemd/system/frp-access-plugin.service)" && \
@@ -775,6 +780,45 @@ raise SystemExit(1)
 PY
 }
 
+# Units that open the control database. Those not running are left alone.
+FRP_CONTROL_DB_UNITS=(
+  drlink-audit-ingest.timer drlink-webhook-delivery.timer
+  drlink-audit-ingest.service drlink-webhook-delivery.service drlink-automation.service
+  drlink-console-core.socket drlink-console-core.service
+  drlink-mcp-bridge.service drlink-allocator.service
+  drlink-access.service drlink-egress.service drlink-tcp-egress.service
+)
+
+# An upgrade that changed the schema and then failed must return the database as
+# well, because the earlier version refuses a newer schema and would not work.
+# The caller restarts the Core services afterwards.
+frp_server_upgrade_restore_control_db() {
+  local dest="$1" py="$2" root unit
+  local -a stopped=()
+  root="$(frp_server_snapshot_root)"
+  python3 "$py" db-changed --root "$root" --dest "$dest" || return 0
+  if ! frp_server_skip_systemd && ! frp_server_test_mode; then
+    for unit in "${FRP_CONTROL_DB_UNITS[@]}"; do
+      if systemctl is-active --quiet "$unit"; then
+        frp_server_systemctl stop "$unit" || return 1
+        stopped+=("$unit")
+      fi
+    done
+  fi
+  python3 "$py" restore-db --root "$root" --dest "$dest" || return 1
+  echo "CONTROL_DB_RESTORED=YES"
+  # Start what the Core restart below does not cover, if the version has it.
+  for unit in ${stopped[@]+"${stopped[@]}"}; do
+    case "$unit" in
+      *.timer|*.socket|drlink-automation.service)
+        if [[ -f "$(frp_server_fs "/etc/systemd/system/$unit")" ]]; then
+          frp_server_systemctl start "$unit" || return 1
+        fi
+        ;;
+    esac
+  done
+}
+
 frp_server_upgrade_restore_snapshot_files() {
   # Prior-stable v2.3 snapshots contain legacy supervisor names. For those
   # snapshots restore the captured service generation atomically; the txn helper
@@ -812,6 +856,7 @@ frp_server_upgrade_restore_snapshot_files() {
   if ! frp_server_skip_systemd && ! frp_server_test_mode; then
     frp_server_systemctl daemon-reload || true
   fi
+  frp_server_upgrade_restore_control_db "$dest" "$py" || return 1
   frp_server_restart_unit drlink-access || return 1
   frp_server_restart_unit drlink-egress || return 1
   if [[ -f "$(frp_server_fs /etc/systemd/system/drlink-tcp-egress.service)" ]]; then
@@ -1181,6 +1226,13 @@ mod.reapply_egress_runtime_permissions(
 print("CONTROL_PERMS_OK")
 PY
   fi
+  # TLS certificate of the Proxy User port (closed until a rule requires one).
+  local pki_mod="${eg_mod%/*}/frp_pki.py"
+  if [[ -f "$pki_mod" && -f "$cfg_file" ]]; then
+    python3 "$pki_mod" ensure-egress-leaf --config "$cfg_file" \
+      --root "${FRP_SERVER_TEST_ROOT:-}" \
+      || echo "WARNING: the TLS proxy certificate was not issued; Internet Access rules that require a Proxy User will deny." >&2
+  fi
   if [[ "$created" == "1" ]]; then
     echo "CONTROL_PLANE_BOOTSTRAP=created"
   else
@@ -1352,6 +1404,13 @@ frp_server_apply_project_upgrade() {
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_runtime_policy.py && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_db.py && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_plane.py && restart_egress=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_users.py && restart_access=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_mcp_accounts.py && restart_access=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_users.py && restart_egress=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_mcp_accounts.py && restart_egress=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_users.py && restart_tcp_egress=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_mcp_accounts.py && restart_tcp_egress=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_tls.py && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_runtime_policy.py && restart_tcp_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_db.py && restart_tcp_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_plane.py && restart_tcp_egress=1
@@ -1385,7 +1444,7 @@ frp_server_apply_project_upgrade() {
     frp_emit_failure_class FILE_COMMIT_FAILED
     return 1
   fi
-  if ! frp_install_qualified_artifacts_from "$source"; then
+  if ! frp_server_open_program_dirs || ! frp_install_qualified_artifacts_from "$source"; then
     frp_server_upgrade_rollback "$snapshot"
     frp_emit_failure_class FILE_COMMIT_FAILED
     return 1
@@ -1412,7 +1471,7 @@ frp_server_apply_project_upgrade() {
     return 1
   fi
   printf '%s\n' "$control_bootstrap_out"
-  if printf '%s\n' "$control_bootstrap_out" | grep -q 'CONTROL_PLANE_BOOTSTRAP=created'; then
+  if [[ "$control_bootstrap_out" == *CONTROL_PLANE_BOOTSTRAP=created* ]]; then
     restart_access=1
     restart_egress=1
     restart_tcp_egress=1
@@ -1554,6 +1613,16 @@ frp_server_apply_project_upgrade() {
   frp_txn_clear server
   FRP_INSTALL_SNAPSHOT=""
   frp_migrate_legacy_systemd_units || true
+  # An earlier version may not have had these timers.
+  if frp_server_skip_systemd; then
+    frp_server_record_action "enable drlink-audit-ingest.timer"
+  elif ! frp_server_systemctl enable --now drlink-audit-ingest.timer >/dev/null 2>&1; then
+    echo "WARNING: the audit timer did not start. Run: sudo systemctl enable --now drlink-audit-ingest.timer" >&2
+  fi
+  if ! python3 "$BASE_DIR/lib/frp_install_txn.py" db-changed --root "$(frp_server_snapshot_root)" --dest "$snapshot"; then
+    # Same schema: the copy has no use, and it can be large.
+    rm -f "$snapshot/control-db.sqlite"
+  fi
   frp_audit_emit project_update.completed
   echo "Server project update completed successfully."
   echo "Project version : ${previous} -> ${target}"

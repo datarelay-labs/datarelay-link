@@ -65,6 +65,67 @@ The release gate requires retained owner/UI evidence that a real ChatGPT Plus us
 
 Machine-side OAuth discovery, token exchange, MCP initialize, tools/list, and direct allow/deny tests remain required evidence, but they do not replace this real-user acceptance gate.
 
+### Several people on one MCP endpoint (3.0)
+
+Give each person who connects ChatGPT, Claude or another MCP client an account of
+their own. An account is an AI Identity made for one MCP user:
+
+```text
+set ai-identity alice mcp-account
+set ai-access alice-logs mode whitelist source alice destination host-a permission read-only paths /var/log/app/** enabled
+```
+
+1. The person adds the MCP server address in their client. The client opens a page
+   that waits for approval.
+2. An Admin sees the request in `show ai-requests` or in the Web console under
+   **AI accounts**, checks with the person, and approves it for their account:
+   `system credential approve-oauth <REQUEST> alice`.
+3. The client signs in. `show ai-connections` lists the connection.
+
+What this guarantees:
+
+- **The Admin chooses the identity, every time.** Everybody who uses the same MCP
+  client shares its registration, so the registration never decides who signs in.
+  Data Relay Link cannot verify a name, e-mail or subject that a client sends, so it
+  ignores them, and shows the client name as "not verified".
+- **An account starts with no access.** It needs an AI Access WHITELIST rule. BLACKLIST
+  mode, or AI Access enforcement turned off, gives it nothing. Other AI Identities
+  follow the policy mode as before.
+- **Each sign-in is one connection.** Refreshing, signing out or disconnecting one
+  leaves the person's other connections and everybody else alone.
+- **Every call is checked again.** A changed rule, a disabled or expired account and a
+  closed connection apply to the next call. A command that already runs on the host is
+  not stopped.
+- **The log names the person.** AI activity records the identity, the connection, the
+  client and why a call was denied. Approvals, denials, new and closed connections, and
+  refused sign-ins of known connections are security events. Tokens and codes are never
+  recorded.
+
+- **One busy person does not block the others.** Each connection may make 300 calls a
+  minute, even when everybody reaches the server through the same hosted client. Beyond
+  that the server answers 429.
+
+Changing an account:
+
+```text
+set ai-identity alice disabled                       every connection ends now
+set ai-identity alice expires 2027-01-31T00:00:00Z   or: never
+set ai-identity alice command-timeout 60             or: default
+unset ai-connection <CONNECTION>                     disconnect one client
+system credential revoke ai-identity alice           refuse this identity; to pause it, use disabled
+unset ai-identity alice                              after its rules are gone
+```
+
+Enabling an account again, or giving it more time, asks for confirmation and does not
+bring old connections back.
+
+After an upgrade, clients that are signed in stay signed in. Approvals that were
+remembered for a shared client are dropped, so the next sign-in through it asks an
+Admin to choose the identity.
+
+An MCP client's own subscription or workspace may limit which users can add a server.
+Data Relay Link does not control that.
+
 ## 3. Permission Objects
 
 Permission Objects contain reusable DRLink operation permissions such as:

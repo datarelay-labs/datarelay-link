@@ -105,6 +105,13 @@ pre-upgrade consistent backup
 
 An older binary encountering an unsupported newer schema fails closed rather than guessing.
 
+A Server update copies the control database before it replaces any file. If the update fails after the
+schema has changed, the rollback stops the services, puts that copy back and starts the earlier version.
+Log entries and changes written between the copy and the rollback are lost, so change nothing while an
+update runs. When the schema did not change, the live database stays as it is.
+The copy of a successful update is kept only if the schema changed (`/var/lib/drlink/backups/project-update-*`,
+readable by root only).
+
 ## 7. Backup before risky upgrade
 
 Release qualification and significant migration paths require a consistent backup.

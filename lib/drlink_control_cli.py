@@ -382,6 +382,8 @@ def dispatch(tokens, *, root=None, plane: Optional[ControlPlane] = None, client_
     if plane is None:
         plane = ControlPlane(root, read_only=_public_command_is_read_only(tokens))
     client_sel = client_sel or os.environ.get("DRLINK_LOCAL_CLIENT")
+    if not plane.audit_interface and not os.environ.get("DRLINK_INTERFACE"):
+        plane.audit_interface = "CLI"
     if not tokens:
         return 0
     verb = tokens[0]
@@ -827,7 +829,8 @@ def _show(plane: ControlPlane, rest):
             sys.stdout.write("  %s %s\n" % (m["id"][:8], m["label"] or "-"))
         return 0
     if res in ("ai-principals",):
-        for p in plane.conn.execute("SELECT name, enabled, credential_status FROM ai_principals ORDER BY name"):
+        for p in plane.conn.execute("SELECT name, enabled, credential_status FROM ai_principals "
+            "WHERE name <> '__oauth_unbound__' ORDER BY name"):
             sys.stdout.write("%s enabled=%s credential=%s\n" % (p["name"], p["enabled"], p["credential_status"]))
         return 0
     if res == "ai-principal":

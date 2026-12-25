@@ -169,7 +169,7 @@ pq_macos_listener_owned() {
   fi
   local cmdline=""
   cmdline="$(ps -p "$pid" -o args= 2>/dev/null || true)"
-  if printf '%s' "$cmdline" | grep -Eqi \
+  if grep <<<"$cmdline" -Eqi \
     'frp-e2e-macos|macos.*2222|2222.*(ssh|autossh)|reverse.?ssh|sshd.*:2222|ssh.*-R.*2222'; then
     return 0
   fi
@@ -178,7 +178,7 @@ pq_macos_listener_owned() {
     owner="$(ps -p "$pid" -o user= 2>/dev/null | tr -d '[:space:]' || true)"
     if [[ -n "$owner" && "$owner" == "$expect_user" ]]; then
       # User match alone is insufficient without a tunnel-ish cmdline.
-      if printf '%s' "$cmdline" | grep -Eqi 'ssh|autossh|sshd|reverse'; then
+      if grep <<<"$cmdline" -Eqi 'ssh|autossh|sshd|reverse'; then
         return 0
       fi
     fi

@@ -412,6 +412,98 @@ Legacy `internet-profile`, Egress Profile, and authoritative `egress-control.jso
 
 The implementation phase migrates or replaces them without dual authoritative state.
 
+## 27A. Proxy Users (3.0)
+
+An Internet Access WHITELIST rule can require a **Proxy User**: a local name and
+password for the caller. It is a data-plane identity, separate from Web
+operators, Managed Hosts, AI Identities and Service Accounts.
+
+A request that falls into such a rule is allowed only when all of these hold:
+
+```text
+valid, active Proxy User that the rule names
+allowed source, destination and service of the same rule
+```
+
+A valid password never opens a source, destination or port that the rule does
+not list.
+
+### Which rule applies
+
+| Situation | Result |
+|---|---|
+| No matching rule needs a Proxy User | Unchanged source-only behavior |
+| A matching rule needs one | Only a rule that names the signed-in user can allow the request. An overlapping source-only rule does not bypass it |
+| A rule selects by IP or CIDR and the request uses a hostname | Decided for each resolved address. A user is asked for before DNS unless a source-only rule already allows the hostname |
+| A rule needs a user but names none, or its state is unreadable | DENY |
+| BLACKLIST policy | A rule cannot name Proxy Users |
+| Fixed TCP | Cannot sign in, so a rule that needs a Proxy User denies it |
+
+### Where clients sign in
+
+Basic credentials are readable on a plain HTTP proxy connection. They are
+accepted only on a separate TLS proxy port (default `6104`,
+`egress_tls_listen_port`). The port is open only while an enabled rule needs a
+Proxy User. On the plain port the gateway neither asks for a password nor
+checks one that was sent.
+
+TLS ends at the proxy for that hop only. The application TLS inside a CONNECT
+tunnel is still end to end.
+
+The installer issues the port's certificate from the project CA into
+`/etc/drlink/egress-tls` with its own key. Clients must trust the server CA. To
+use your own certificate, set `egress_tls_cert` and `egress_tls_key` in
+`config.json`; the files must be readable by the `drlink-egress` group.
+
+```bash
+curl --proxy https://relay.example.com:6104 --proxy-cacert ca.crt \
+     --proxy-user alice https://example.com/
+```
+
+### Answers
+
+| Condition | Answer |
+|---|---|
+| Missing, wrong, unknown, disabled or revoked credential on the TLS port | `407` with `Proxy-Authenticate: Basic` |
+| The same request on the plain port | `403` |
+| Valid user, but source, destination, port or rule does not match | `403` |
+| Too many failures (5 for one source and name, 30 for one source, in 5 minutes) | `429` |
+| Verification capacity exhausted | `503` |
+
+None of these causes DNS, a connection or any other upstream traffic.
+
+After the first request without credentials the connection stays open once, so the client can
+sign in on it. git always asks first, and curl 8.18 cannot connect to an HTTPS proxy again
+after a `407` that closes the connection. A second `407` closes it.
+
+### Passwords
+
+- Core stores one salted PBKDF2-HMAC-SHA256 verifier (600,000 iterations) for
+  each user. The password itself is never stored, listed, exported, logged or
+  audited.
+- A password change, disable or revoke applies to the next request. An open
+  CONNECT tunnel of a disabled or revoked user ends at the next policy check.
+- Revoking erases the verifier and is final. A user can be deleted when no rule
+  names it.
+- `Proxy-Authorization` is removed before anything is forwarded or logged.
+  Logs and audit records carry the user name only for accounts that exist.
+
+### Limits
+
+- Clients must support an HTTPS proxy together with Basic authentication.
+  Checked one by one with the clients of Ubuntu 24.04 and 26.04 against real loopback HTTP
+  and HTTPS origins (`tests/test-v30-proxy-auth-traffic.py`):
+
+  | Client | Result |
+  |---|---|
+  | curl 8.5 and 8.18 (OpenSSL) | Works for HTTP and HTTPS |
+  | git 2.43 and 2.53 (libcurl-gnutls 8.5 and 8.18) | Works for HTTPS |
+  | apt 2.8 | Works for HTTP and HTTPS |
+  | wget 1.21 | Not supported: it accepts only `http://` proxy addresses |
+
+- A 2.4 or older Core refuses to open a database that has Proxy Users, so a
+  downgrade cannot drop the requirement.
+
 ## 28. Real E2E
 
 Minimum final qualification includes:

@@ -461,6 +461,18 @@ def reapply_egress_runtime_permissions(
             pass
         return _setfacl_user(path, perms)
 
+    def _grant_database_file(path: Path) -> None:
+        # By group, not by ACL: SQLite gives its side files the owner and mode of the
+        # database when it makes them again, but no ACL.
+        if gid is None:
+            _acl_grant_file(path, "r--")
+            return
+        try:
+            os.chown(path, 0, gid)
+            os.chmod(path, 0o640)
+        except OSError:
+            pass
+
     # Probe ACL support on a real path (parent or target file).
     probe = None
     if parent_dirs:
@@ -493,7 +505,7 @@ def reapply_egress_runtime_permissions(
             Path(str(control_db_path) + "-shm"),
         ):
             if path.is_file():
-                _acl_grant_file(path, "r--")
+                _grant_database_file(path)
         # Runtime contains mixed-sensitivity projections.  The client inventory
         # is critical allocator state and must remain root-only.  Egress only
         # needs the Internet Access projection; grant traverse-only on the
@@ -2002,6 +2014,9 @@ def emit_conn_log(event: dict, path: Optional[Path] = None, cfg: Optional[dict] 
         observed_sni = event.get("observed_sni")
         if observed_sni is not None:
             record["observed_sni"] = str(observed_sni)[:253]
+        # Name of a known Proxy User. The credential itself never gets here.
+        if event.get("proxy_user"):
+            record["proxy_user"] = str(event.get("proxy_user"))[:64]
         # Drop None keys for compact logs.
         record = {k: v for k, v in record.items() if v is not None}
         line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
@@ -2057,7 +2072,8 @@ def emit_durable_access_audit(event: dict, cfg: Optional[dict] = None) -> dict:
         resource_id=resource_id,
         action="authorize",
         reason_code=str(event.get("reason") or ""),
-        actor_type="network-client",
+        actor_type="proxy-user" if event.get("proxy_user") else "network-client",
+        actor_id=str(event.get("proxy_user") or ""),
         interface="EGRESS_GATEWAY",
         correlation_id=str(event.get("connection_id") or ""),
         session_id=str(event.get("session_id") or ""),

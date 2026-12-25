@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import secrets
 import sqlite3
+import stat
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -21,6 +23,7 @@ from drlink_control_db import ControlPlaneError, resolve_root, utc_now_iso
 AUDIT_SCHEMA_VERSION = 1
 ACCESS_DECISION = "ACCESS_DECISION"
 MAX_EVENT_BYTES = 8 * 1024
+MAX_STATE_BYTES = 4 * 1024
 DEFAULT_SEGMENT_BYTES = 256 * 1024
 DEFAULT_HIGH_WATER_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_SEGMENTS_PER_INGEST = 4
@@ -55,11 +58,18 @@ def legacy_connection_evidence_contract(root: Optional[str] = None) -> dict[str,
 
 SOURCE_META_KEYS = frozenset({
     "ip", "managed_host_id", "managed_host_name",
-    "ai_identity", "relay_id", "relay_name",
+    "ai_identity", "client_id", "relay_id", "relay_name",
 })
 DESTINATION_META_KEYS = frozenset({
     "host", "ip", "port", "protocol", "service_id",
     "service_name", "observed_sni",
+})
+ACCESS_EVENT_KEYS = frozenset({
+    "schema_version", "category", "event_type", "occurred_at", "source",
+    "actor_type", "actor_id", "delegated_actor_id", "interface", "action",
+    "resource_type", "resource_id", "result", "reason_code", "correlation_id",
+    "request_id", "session_id", "matched_policy", "source_meta",
+    "destination_meta", "event_id", "source_sequence",
 })
 
 
@@ -173,14 +183,29 @@ def build_access_decision_event(
 
 
 def _fsync_dir(path: Path) -> None:
+    """An audit journal is not durable if its directory entry cannot be synced."""
+    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")):
+        raise AuditUnavailable("Secure audit spool directory sync is unavailable.")
     try:
-        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    except OSError:
-        return
+        fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise AuditUnavailable("Audit spool directory sync cannot open directory.") from exc
     try:
         os.fsync(fd)
+    except OSError as exc:
+        raise AuditUnavailable("Audit spool directory sync failed.") from exc
     finally:
         os.close(fd)
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    """Never acknowledge a durable write until every byte was accepted."""
+    remaining = memoryview(payload)
+    while remaining:
+        written = os.write(fd, remaining)
+        if written <= 0:
+            raise OSError("Durable audit spool write made no progress.")
+        remaining = remaining[written:]
 
 
 class DurableAuditSpool:
@@ -196,25 +221,63 @@ class DurableAuditSpool:
         create: bool = True,
     ):
         self.root = Path(root)
+        # Reject directory aliases *before* mkdir/chmod: a linked parent/root
+        # could redirect this writer and its mode changes outside the spool.
+        if any(path.is_symlink() for path in (self.root, *self.root.parents)):
+            raise AuditUnavailable("Audit spool root must not traverse a symlink.")
         self.source = _safe_text(source, limit=128)
         if not self.source:
             raise ValueError("audit spool source is required")
         self.segment_bytes = max(MAX_EVENT_BYTES * 2, int(segment_bytes))
         self.high_water_bytes = max(self.segment_bytes * 2, int(high_water_bytes))
         if create:
-            self.root.mkdir(parents=True, exist_ok=True)
+            # A failed mode transition is not harmless: other users could
+            # replace the journal/lock under a writable spool directory.
             try:
-                os.chmod(self.root, 0o700)
-            except OSError:
-                pass
+                self.root.mkdir(parents=True, exist_ok=True)
+                if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")):
+                    raise AuditUnavailable("Secure audit spool directory open is unavailable.")
+                fd = os.open(
+                    str(self.root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                )
+                try:
+                    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                        raise AuditUnavailable("Audit spool root is not a directory.")
+                    os.fchmod(fd, 0o700)
+                    if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+                        raise AuditUnavailable("Audit spool root is not private.")
+                finally:
+                    os.close(fd)
+            except OSError as exc:
+                raise AuditUnavailable("Audit spool root cannot be secured.") from exc
         self.lock_path = self.root / ".lock"
         self.state_path = self.root / "state.json"
         self.active_path = self.root / "active.jsonl"
 
     def _lock(self):
-        fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        return fd
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise AuditUnavailable("Secure audit spool lock file-open is unavailable.")
+        fd = None
+        try:
+            fd = os.open(
+                str(self.lock_path),
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+                | getattr(os, "O_NONBLOCK", 0),
+                0o600,
+            )
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise AuditUnavailable("Audit spool lock must be a standalone regular file.")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            return fd
+        except OSError as exc:
+            if fd is not None:
+                os.close(fd)
+            raise AuditUnavailable("Audit spool lock is unavailable.") from exc
+        except Exception:
+            if fd is not None:
+                os.close(fd)
+            raise
 
     @staticmethod
     def _unlock(fd: int) -> None:
@@ -223,19 +286,63 @@ class DurableAuditSpool:
         finally:
             os.close(fd)
 
+    def _read_state_file_locked(self) -> str:
+        # The sequence authority may never be read through a filesystem alias,
+        # unbounded file, or special device. Locking only protects our writers.
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise AuditUnavailable("Secure audit state file-open is unavailable.")
+        fd = os.open(
+            str(self.state_path),
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        )
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or not 0 < info.st_size <= MAX_STATE_BYTES
+            ):
+                raise ValueError("Audit state is not a bounded standalone file.")
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                payload = handle.read(MAX_STATE_BYTES + 1)
+            if len(payload) != info.st_size:
+                raise ValueError("Audit state changed during read.")
+            return payload.decode("utf-8")
+        finally:
+            os.close(fd)
+
     def _load_state_locked(self) -> dict[str, Any]:
         try:
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
-            next_sequence = int(data.get("next_sequence") or 1)
-            if next_sequence < 1:
+            data = json.loads(
+                self._read_state_file_locked(),
+                object_pairs_hook=_unique_audit_object,
+                parse_constant=_reject_nonfinite_audit_constant,
+            )
+            # An existing state file is authoritative. Missing, zero, or
+            # coerced sequence numbers could reuse a committed audit sequence.
+            next_sequence = data.get("next_sequence")
+            if type(next_sequence) is not int or next_sequence < 1:
                 raise ValueError("invalid sequence")
+            # A corrupt counter cannot be coerced to a seemingly healthy
+            # zero/positive value: it would hide lost audit evidence.
+            failures = data.get("enqueue_failures", 0)
+            dropped_denies = data.get("dropped_deny_count", 0)
+            if (
+                type(failures) is not int or failures < 0
+                or type(dropped_denies) is not int or dropped_denies < 0
+            ):
+                raise ValueError("invalid audit spool failure counters")
             return {
                 "next_sequence": next_sequence,
-                "enqueue_failures": int(data.get("enqueue_failures") or 0),
-                "dropped_deny_count": int(data.get("dropped_deny_count") or 0),
+                "enqueue_failures": failures,
+                "dropped_deny_count": dropped_denies,
                 "last_error_at": str(data.get("last_error_at") or ""),
             }
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            # Only a genuinely fresh spool may begin at sequence 1. Losing
+            # authoritative state with queued events must not replay IDs.
+            if self.active_path.exists() or self.segments():
+                raise AuditUnavailable("Audit spool sequence state is missing.") from exc
             return {
                 "next_sequence": 1,
                 "enqueue_failures": 0,
@@ -248,42 +355,71 @@ class DurableAuditSpool:
     def _store_state_locked(self, state: dict[str, Any]) -> None:
         tmp = self.root / (".state.%s.tmp" % secrets.token_hex(6))
         payload = json.dumps(state, sort_keys=True, separators=(",", ":")) + "\n"
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(fd, payload.encode("utf-8"))
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except OSError as exc:
+            raise AuditUnavailable("Durable audit spool state open failed.") from exc
+        persisted = False
+        try:
+            _write_all(fd, payload.encode("utf-8"))
             os.fsync(fd)
+            persisted = True
+        except OSError as exc:
+            raise AuditUnavailable("Durable audit spool state write failed.") from exc
         finally:
             os.close(fd)
-        os.replace(tmp, self.state_path)
-        _fsync_dir(self.root)
+            if not persisted:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        try:
+            os.replace(tmp, self.state_path)
+            _fsync_dir(self.root)
+        except OSError as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise AuditUnavailable("Durable audit spool state commit failed.") from exc
 
     def spool_bytes(self) -> int:
         total = 0
         for path in self.root.glob("*.jsonl"):
             try:
-                total += path.stat().st_size
-            except OSError:
-                pass
+                info = path.lstat()
+            except OSError as exc:
+                raise AuditUnavailable("Audit spool backlog is unreadable.") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise AuditUnavailable("Audit spool backlog contains an unsafe file.")
+            total += info.st_size
         return total
 
     def segments(self) -> list[Path]:
-        return sorted(
-            (p for p in self.root.glob("segment-*.jsonl") if p.is_file()),
-            key=lambda p: p.name,
-        )
+        # Do not silently omit a dangling symlink or other suspicious entry.
+        # Missing sequence state + ignored segment could reuse sequence one.
+        return sorted(self.root.glob("segment-*.jsonl"), key=lambda p: p.name)
 
     def _seal_active_locked(self, last_sequence: Optional[int] = None) -> Optional[Path]:
         try:
-            if not self.active_path.is_file() or self.active_path.stat().st_size <= 0:
-                return None
-        except OSError:
+            info = self.active_path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise AuditUnavailable("Audit spool active file is unreadable.") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise AuditUnavailable("Audit spool active file is not a standalone regular file.")
+        if info.st_size <= 0:
             return None
         suffix = int(last_sequence or 0)
         segment = self.root / (
             "segment-%020d-%s.jsonl" % (suffix, secrets.token_hex(6))
         )
-        os.replace(self.active_path, segment)
-        _fsync_dir(self.root)
+        try:
+            os.replace(self.active_path, segment)
+            _fsync_dir(self.root)
+        except OSError as exc:
+            raise AuditUnavailable("Audit spool segment sealing failed.") from exc
         return segment
 
     def seal_active(self) -> Optional[Path]:
@@ -300,8 +436,6 @@ class DurableAuditSpool:
         try:
             state = self._load_state_locked()
             sequence = int(state["next_sequence"])
-            state["next_sequence"] = sequence + 1
-            self._store_state_locked(state)
 
             record = dict(event or {})
             if record.get("category") != ACCESS_DECISION:
@@ -313,22 +447,43 @@ class DurableAuditSpool:
             )
             record["source_sequence"] = sequence
             validate_access_event(record)
-            line = (
-                json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-                + "\n"
-            ).encode("utf-8")
+            try:
+                line = (
+                    json.dumps(
+                        record, sort_keys=True, separators=(",", ":"),
+                        ensure_ascii=False, allow_nan=False,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise AuditEventInvalid("Audit event is not finite JSON.") from exc
             if len(line) > MAX_EVENT_BYTES:
                 raise AuditEventInvalid("Audit event exceeds maximum encoded size.")
             if self.spool_bytes() + len(line) > self.high_water_bytes:
                 raise AuditUnavailable("Audit spool high-water limit reached.")
 
-            out = os.open(
-                str(self.active_path),
-                os.O_WRONLY | os.O_APPEND | os.O_CREAT,
-                0o600,
-            )
+            # Reject an invalid envelope without consuming a durable sequence.
+            # Persist the next sequence before the append so a failed write or
+            # crash cannot reuse an already reserved event identity.
+            state["next_sequence"] = sequence + 1
+            self._store_state_locked(state)
+
             try:
-                os.write(out, line)
+                out = os.open(
+                    str(self.active_path),
+                    os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+                    | getattr(os, "O_NONBLOCK", 0),
+                    0o600,
+                )
+            except OSError as exc:
+                raise AuditUnavailable("Durable audit spool active file is unavailable.") from exc
+            try:
+                info = os.fstat(out)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise AuditUnavailable(
+                        "Audit spool active file is not a standalone regular file."
+                    )
+                _write_all(out, line)
                 os.fsync(out)
             except Exception as exc:
                 raise AuditUnavailable("Durable audit spool append failed.") from exc
@@ -371,48 +526,119 @@ class DurableAuditSpool:
                 oldest_age = max(0, int(time.time() - min(p.stat().st_mtime for p in segments)))
             except OSError:
                 oldest_age = 0
-        size = self.spool_bytes()
+        try:
+            size = self.spool_bytes()
+            backlog_readable = True
+        except AuditUnavailable:
+            # Unknown backlog is not an empty backlog. Surface a critical
+            # unhealthy state instead of erasing evidence or crashing Attention.
+            size = None
+            backlog_readable = False
         try:
             state = self._load_state_locked()
+            state_readable = backlog_readable
+            if not backlog_readable:
+                state = {}
         except Exception:
-            state = {
-                "enqueue_failures": 0,
-                "dropped_deny_count": 0,
-                "last_error_at": "",
-            }
+            # A corrupt or missing authoritative sequence state is not
+            # healthy, and its lost-event counters are UNKNOWN, never zero.
+            state = {}
+            state_readable = False
         return {
             "source": self.source,
             "spool_bytes": size,
             "high_water_bytes": self.high_water_bytes,
-            "high_water": size >= self.high_water_bytes,
+            "high_water": size is None or size >= self.high_water_bytes,
             "segment_count": len(segments),
             "oldest_segment_age_seconds": oldest_age,
-            "enqueue_failures": int(state.get("enqueue_failures") or 0),
-            "dropped_deny_count": int(state.get("dropped_deny_count") or 0),
-            "last_error_at": str(state.get("last_error_at") or ""),
+            "state_status": "OK" if state_readable else "UNREADABLE",
+            "enqueue_failures": (
+                int(state.get("enqueue_failures") or 0) if state_readable else None
+            ),
+            "dropped_deny_count": (
+                int(state.get("dropped_deny_count") or 0) if state_readable else None
+            ),
+            "last_error_at": (
+                str(state.get("last_error_at") or "") if state_readable else None
+            ),
         }
 
 
 def validate_access_event(event: dict[str, Any]) -> None:
     if not isinstance(event, dict):
         raise AuditEventInvalid("Audit event must be an object.")
-    if int(event.get("schema_version") or 0) != AUDIT_SCHEMA_VERSION:
+    # Builder sanitization is not an authorization boundary: direct spool writers
+    # and imported JSONL must never persist unapproved secret-bearing fields.
+    if set(event) - ACCESS_EVENT_KEYS:
+        raise AuditEventInvalid("Audit event contains unapproved fields.")
+    for key, allowed in (
+        ("source_meta", SOURCE_META_KEYS),
+        ("destination_meta", DESTINATION_META_KEYS),
+    ):
+        metadata = event.get(key)
+        if metadata is None:
+            continue
+        if not isinstance(metadata, dict):
+            raise AuditEventInvalid("Audit metadata must be an object.")
+        if set(metadata) - allowed:
+            raise AuditEventInvalid("Audit metadata contains unapproved fields.")
+        if any(isinstance(value, (dict, list, tuple, bool)) for value in metadata.values()):
+            raise AuditEventInvalid("Audit metadata values must be scalar.")
+        if any(
+            isinstance(value, float) and not math.isfinite(value)
+            for value in metadata.values()
+        ):
+            raise AuditEventInvalid("Audit metadata values must be finite.")
+        # Builders normalize ports to an integer. Imported JSONL must not
+        # silently coerce strings or fractional evidence to a different port.
+        if (
+            key == "destination_meta"
+            and metadata.get("port") is not None
+            and type(metadata["port"]) is not int
+        ):
+            raise AuditEventInvalid("Audit destination port must be an integer.")
+    if (
+        type(event.get("schema_version")) is not int
+        or event["schema_version"] != AUDIT_SCHEMA_VERSION
+    ):
         raise AuditEventInvalid("Unsupported audit schema version.")
     if event.get("category") != ACCESS_DECISION:
         raise AuditEventInvalid("Unsupported audit category for access spool.")
     for key in ("event_id", "event_type", "occurred_at", "source"):
         if not _safe_text(event.get(key), limit=1024):
             raise AuditEventInvalid("Audit event missing required field: %s" % key)
-    try:
-        sequence = int(event.get("source_sequence"))
-    except (TypeError, ValueError) as exc:
-        raise AuditEventInvalid("Audit source_sequence is invalid.") from exc
-    if sequence < 1:
+    sequence = event.get("source_sequence")
+    if type(sequence) is not int or sequence < 1:
         raise AuditEventInvalid("Audit source_sequence is invalid.")
+    policies = event.get("matched_policy", [])
+    if (
+        not isinstance(policies, list)
+        or len(policies) > 32
+        or any(
+            not isinstance(name, str)
+            or not name.strip()
+            or len(name) > 256
+            for name in policies
+        )
+    ):
+        raise AuditEventInvalid("Audit matched_policy must be a bounded list of rule names.")
     if str(event.get("result") or "").upper() not in ("ALLOW", "DENY"):
         raise AuditEventInvalid("Audit result is invalid.")
     _safe_meta(event.get("source_meta") or {}, SOURCE_META_KEYS)
     _safe_meta(event.get("destination_meta") or {}, DESTINATION_META_KEYS)
+
+
+def _unique_audit_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate key in audit event JSON.")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite_audit_constant(value: str) -> None:
+    raise ValueError("Non-finite number in audit event JSON: %s" % value)
 
 
 class AuditIngestor:
@@ -423,18 +649,49 @@ class AuditIngestor:
         self.spool = spool
 
     def _load_segment(self, path: Path) -> list[dict[str, Any]]:
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise AuditUnavailable("Secure audit segment file-open is unavailable.")
         try:
-            payload = path.read_bytes()
+            fd = os.open(
+                str(path),
+                os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+            )
         except OSError as exc:
             raise AuditUnavailable("Audit spool segment is unreadable.") from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise AuditUnavailable(
+                    "Audit spool segment is not a standalone regular file."
+                )
+            limit = self.spool.segment_bytes + MAX_EVENT_BYTES
+            if info.st_size > limit:
+                raise AuditEventInvalid("Audit spool segment exceeds bounded size.")
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                payload = handle.read(limit + 1)
+            if len(payload) != info.st_size:
+                raise AuditUnavailable("Audit spool segment changed while reading.")
+        except OSError as exc:
+            raise AuditUnavailable("Audit spool segment is unreadable.") from exc
+        finally:
+            os.close(fd)
         if len(payload) > self.spool.segment_bytes + MAX_EVENT_BYTES:
             raise AuditEventInvalid("Audit spool segment exceeds bounded size.")
+        # Only a newline-terminated JSONL record is a complete event. A
+        # crash between writing a valid JSON object and its newline must
+        # not advance the checkpoint or discard the uncommitted evidence.
+        if not payload or not payload.endswith(b"\n"):
+            raise AuditEventInvalid("Audit spool segment is empty or incomplete.")
         events: list[dict[str, Any]] = []
         for lineno, raw in enumerate(payload.splitlines(), start=1):
             if not raw.strip():
                 continue
             try:
-                event = json.loads(raw.decode("utf-8"))
+                event = json.loads(
+                    raw.decode("utf-8"),
+                    object_pairs_hook=_unique_audit_object,
+                    parse_constant=_reject_nonfinite_audit_constant,
+                )
             except Exception as exc:
                 raise AuditEventInvalid(
                     "Audit segment %s line %s is invalid JSON." % (path.name, lineno)
@@ -443,6 +700,8 @@ class AuditIngestor:
             if str(event["source"]) != self.spool.source:
                 raise AuditEventInvalid("Audit segment contains the wrong source.")
             events.append(event)
+        if not events:
+            raise AuditEventInvalid("Audit segment contains no committed events.")
         return events
 
     def _insert_event(self, event: dict[str, Any]) -> bool:
@@ -507,7 +766,15 @@ class AuditIngestor:
         same flock, copy pending spool state, then snapshot SQLite without an
         event moving from the spool into the database between those two copies.
         """
-        limit = max(1, min(int(max_segments), 32))
+        # Reject malformed batch size before sealing the active spool or
+        # advancing the ingestion checkpoint. Do not coerce booleans or floats.
+        if (
+            isinstance(max_segments, bool)
+            or not isinstance(max_segments, int)
+            or max_segments < 1
+        ):
+            raise ValueError("Audit ingest max_segments must be a positive integer.")
+        limit = min(max_segments, 32)
         inserted = 0
         deduplicated = 0
         last_sequence = None

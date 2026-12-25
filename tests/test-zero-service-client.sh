@@ -30,6 +30,8 @@ cfg.write_text(json.dumps({
     'enrollments_dir': str(enroll),
     'bootstrap_dir': str(work / 'bootstrap'),
     'token_file': str(token),
+    # Real allocator Core authority must remain inside the disposable fixture.
+    'control_plane_root': str(work),
 }) + '\n')
 a = mod.Allocator(str(cfg))
 mod.port_is_available = lambda port: True

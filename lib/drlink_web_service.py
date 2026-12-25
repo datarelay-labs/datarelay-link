@@ -3,29 +3,49 @@
 from __future__ import annotations
 
 import argparse
+import io
 import ipaddress
 import json
 import mimetypes
 import os
+import pwd
+import socket
+import socketserver
 import ssl
+import struct
+import sys
 import threading
+import time
+from copy import deepcopy
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
+from drlink_console_frontend import PEER_HEADER, TLS_HEADER
 from drlink_control_db import ControlPlaneError
-from drlink_management_core import ManagementActor
+from drlink_foundation_security import (
+    FoundationIngressDecision, FoundationManagementPolicy,
+    foundation_authorize_management, foundation_canonical_network,
+    foundation_resolve_web_source,
+)
+from drlink_management_core import ManagementActor, ManagementAuthorizationError
 from drlink_management_service import ManagementQueryService
+from drlink_web_connectivity import collect_link_connectivity
+from drlink_web_config_history import compare_product_revisions
+from drlink_web_management_policy import load_management_ingress
 from drlink_management_web_adapter import ManagementWebApiAdapter
-from drlink_web_auth import ROLE_ADMIN, WebAuthService, WebMfaEnrollmentChallenge, WebPrincipal
+from drlink_web_auth import ROLE_ADMIN, WebAuthService, WebMfaEnrollmentChallenge, WebMfaLoginChallenge, WebPrincipal
 
 DEFAULT_WEB_LISTEN = "127.0.0.1"
 DEFAULT_WEB_PORT = 8741
 SESSION_COOKIE = "drlink_session"
 MAX_REQUEST_BYTES = 64 * 1024
 WEB_API_PREFIX = "/api/v1"
+ADMIN_WEB_INGRESS_STATUS_PATH = "/api/v1/admin/management-ingress/status"
+ADMIN_CONNECTIVITY_STATUS_PATH = "/api/v1/system/connectivity"
+ADMIN_CONFIG_HISTORY_PATH = "/api/v1/system/configuration/history"
 
 CSP = (
     "default-src 'self'; "
@@ -84,6 +104,8 @@ class WebApplication:
         *,
         static_root: Optional[str] = None,
         secure_cookie: bool = False,
+        management_acl: FoundationManagementPolicy | None = FoundationManagementPolicy(),
+        trusted_proxy_cidrs: tuple[str, ...] = (),
     ):
         self.root = root
         self.static_root = Path(
@@ -95,10 +117,95 @@ class WebApplication:
             )
         )
         self.secure_cookie = bool(secure_cookie)
+        if management_acl is not None and not isinstance(
+            management_acl, FoundationManagementPolicy
+        ):
+            raise ValueError("invalid management ingress policy")
+        if type(trusted_proxy_cidrs) is not tuple or any(
+            type(item) is not str for item in trusted_proxy_cidrs
+        ):
+            raise ValueError("invalid trusted proxy CIDRs")
+        # Only the product installer/backend may inject this immutable policy.
+        # None fails closed; the fresh-install default is explicitly OFF.
+        self._management_acl = management_acl
+        self._trusted_proxy_cidrs = tuple(
+            foundation_canonical_network(cidr) for cidr in trusted_proxy_cidrs
+        )
+        # Single-flight, short-lived read-only probe evidence. An Admin-only
+        # status GET must not spawn unbounded DNS/time subprocesses.
+        self._connectivity_lock = threading.Lock()
+        self._connectivity_snapshot: tuple[float, dict[str, Any]] | None = None
         self.auth = WebAuthService(root)
         self.adapter = ManagementWebApiAdapter(root)
         self._restore_lock = threading.RLock()
         self._restore_in_progress = False
+
+    @property
+    def web_ingress_active(self) -> bool:
+        """Strict header validation applies only to enforced Web policy."""
+        return self._management_acl is None or self._management_acl.web.enabled
+
+    def authorize_web_ingress(
+        self,
+        direct_peer: str | None,
+        x_forwarded_for: str | None = None,
+        *,
+        now: int | None = None,
+    ) -> FoundationIngressDecision:
+        """Check an actual Web peer through pinned Foundation, not FRP ACL.
+
+        Direct socket peer is authoritative unless a trusted product-owned
+        reverse proxy is explicitly configured. No request may set policy.
+        """
+        return foundation_authorize_management(
+            self._management_acl, "web",
+            direct_peer=direct_peer,
+            x_forwarded_for=x_forwarded_for,
+            trusted_proxy_cidrs=self._trusted_proxy_cidrs,
+            now=now,
+        )
+
+    def effective_source(self, direct_peer: str, x_forwarded_for: str | None) -> str:
+        """Address that login throttling and sessions are bound to.
+
+        Behind a trusted proxy this is the client, not the proxy: otherwise one
+        client's failed sign-ins would lock out every user of that proxy.
+        """
+        return foundation_resolve_web_source(
+            direct_peer, x_forwarded_for,
+            trusted_proxy_cidrs=self._trusted_proxy_cidrs,
+        ) or direct_peer
+
+    def connectivity_status(self) -> dict[str, Any]:
+        """One 30-second product snapshot at a time; never cache exceptions."""
+        with self._connectivity_lock:
+            now = time.monotonic()
+            cached = self._connectivity_snapshot
+            if cached is not None and 0 <= now - cached[0] < 30:
+                return deepcopy(cached[1])
+            observed = collect_link_connectivity(self.root)
+            self._connectivity_snapshot = (time.monotonic(), observed)
+            return deepcopy(observed)
+
+    def management_ingress_status(self) -> dict[str, Any]:
+        """Actual startup policy status only; no raw CIDRs or secrets."""
+        source = self._management_acl
+        web = None if source is None else source.web
+        return {
+            "web": {
+                "status": (
+                    "UNAVAILABLE" if web is None
+                    else "ENABLED" if web.enabled else "DISABLED"
+                ),
+                "policy_revision": (web.revision or None) if web is not None else None,
+                "source_count": len(web.sources) if web is not None else 0,
+                "trusted_proxy_count": len(self._trusted_proxy_cidrs),
+                "surfaces": ["static_ui", "login", "management_api", "automation_api", "health"],
+            },
+            "ssh_host": {"status": "UNAVAILABLE", "enforcement_supported": False},
+            "apply_available": False,
+            "configuration_mutation_supported": False,
+        }
 
     def close(self) -> None:
         self.auth.close()
@@ -140,6 +247,54 @@ class WebApplication:
                 },
             }
         return self._session_payload(issued)
+
+    def begin_password_login(
+        self, body: dict[str, Any], *, source_addr: str, user_agent: str,
+    ) -> dict[str, Any]:
+        """Password-first route, no authenticated cookie before enrolled MFA."""
+        issued = self.auth.begin_password_login(
+            username=str(body.get("username") or ""),
+            password=str(body.get("password") or ""),
+            source_addr=source_addr, user_agent=user_agent,
+        )
+        if isinstance(issued, WebMfaLoginChallenge):
+            return {
+                "mfa_challenge_required": True,
+                "challenge_token": issued.challenge_token,
+                "expires_at": issued.expires_at,
+            }
+        if isinstance(issued, WebMfaEnrollmentChallenge):
+            return {
+                "mfa_setup_required": True,
+                "enrollment_token": issued.enrollment_token,
+                "totp_secret": issued.totp_secret,
+                "otpauth_uri": issued.otpauth_uri,
+                "expires_at": issued.expires_at,
+                "operator": {
+                    "id": issued.operator_id,
+                    "username": issued.username,
+                    "role": issued.role,
+                },
+            }
+        return self._session_payload(issued)
+
+    def complete_password_login(
+        self, body: dict[str, Any], *, source_addr: str, user_agent: str,
+    ) -> dict[str, Any]:
+        issued = self.auth.complete_password_login(
+            challenge_token=str(body.get("challenge_token") or ""),
+            totp_value=str(body.get("totp") or ""),
+            recovery_code=str(body.get("recovery_code") or ""),
+            source_addr=source_addr, user_agent=user_agent,
+        )
+        return self._session_payload(issued)
+
+    def cancel_password_login(self, body: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "cancelled": self.auth.cancel_password_login(
+                str(body.get("challenge_token") or ""),
+            )
+        }
 
     @staticmethod
     def _session_payload(issued, *, recovery_codes: Optional[list[str]] = None) -> dict[str, Any]:
@@ -247,6 +402,26 @@ class WebApplication:
         principal: WebPrincipal,
     ) -> dict[str, Any]:
         actor = self._actor(principal)
+        if path == ADMIN_CONNECTIVITY_STATUS_PATH:
+            if principal.role != ROLE_ADMIN or "management-diagnose" not in actor.permissions:
+                raise ControlPlaneError("Administrator diagnosis permission required.")
+            return self.connectivity_status()
+        if path == ADMIN_CONFIG_HISTORY_PATH:
+            if principal.role != ROLE_ADMIN or "management-diagnose" not in actor.permissions:
+                raise ControlPlaneError("Administrator diagnosis permission required.")
+            if set(query) != {"from_revision", "to_revision"} or any(
+                len(query[name]) != 1 for name in ("from_revision", "to_revision")
+            ):
+                raise ControlPlaneError("Two explicit revision numbers are required.")
+            return compare_product_revisions(
+                self.root,
+                query["from_revision"][0],
+                query["to_revision"][0],
+            )
+        if path == ADMIN_WEB_INGRESS_STATUS_PATH:
+            if principal.role != ROLE_ADMIN:
+                raise ControlPlaneError("Administrator role required.")
+            return self.management_ingress_status()
         if path == "/api/v1/session":
             return {
                 "operator": {
@@ -398,6 +573,18 @@ class WebApplication:
             if len(parts) == 2 and parts[1] == "export":
                 return self.adapter.draft_export(draft_id, actor=actor)
             raise ControlPlaneError("Web API route was not found.")
+        if path == "/api/v1/temporary-access-requests":
+            return self.adapter.temporary_access_request_list(
+                actor=actor,
+                status=_first(query, "status"),
+                limit=_int_arg(_first(query, "limit"), 50, high=100),
+                cursor=_first(query, "cursor"),
+            )
+        if path.startswith("/api/v1/temporary-access-requests/"):
+            request_id = path[len("/api/v1/temporary-access-requests/") :].strip()
+            if not request_id or "/" in request_id:
+                raise ControlPlaneError("Temporary Access request was not found.")
+            return self.adapter.temporary_access_request_get(request_id, actor=actor)
         if path == "/api/v1/jobs":
             payload: dict[str, Any] = {
                 "limit": _int_arg(_first(query, "limit"), 50)
@@ -432,6 +619,33 @@ class WebApplication:
             from drlink_webhooks import WebhookStore
             with WebhookStore(self.root) as store:
                 return store.list_webhooks()
+        if path == "/api/v1/proxy-users":
+            if principal.role != ROLE_ADMIN:
+                raise ControlPlaneError("Admin role is required for Proxy User management.")
+            from drlink_control_plane import ControlPlane
+            from drlink_proxy_tls import proxy_endpoint
+            from drlink_proxy_users import list_proxy_users
+            plane = ControlPlane(self.root)
+            try:
+                return {"items": list_proxy_users(plane), "endpoint": proxy_endpoint(self.root)}
+            finally:
+                plane.close()
+        if path == "/api/v1/ai-accounts":
+            if principal.role != ROLE_ADMIN:
+                raise ControlPlaneError("Admin role is required for AI account management.")
+            import drlink_mcp_accounts as accounts
+            from drlink_control_plane import ControlPlane
+            plane = ControlPlane(self.root)
+            try:
+                url = plane.mcp_public_url()
+                return {
+                    "accounts": accounts.list_accounts(plane),
+                    "connections": accounts.list_connections(plane),
+                    "requests": accounts.list_requests(plane),
+                    "endpoint": url if str(url or "").startswith("https://") else "",
+                }
+            finally:
+                plane.close()
         if path == "/api/v1/operators":
             if principal.role != ROLE_ADMIN:
                 raise ControlPlaneError("Admin role is required for Web operator management.")
@@ -441,6 +655,117 @@ class WebApplication:
         if path == "/api/v1/sessions":
             return {"items": self.auth.list_sessions(principal.operator_id)}
         raise ControlPlaneError("Web API route was not found.")
+
+    def _write_proxy_user(
+        self, path: str, body: dict[str, Any], principal: WebPrincipal
+    ) -> dict[str, Any]:
+        """Proxy User changes. A password goes in and is never part of an answer."""
+        import drlink_proxy_users as users
+        from drlink_control_plane import ConfirmationRequired, ControlPlane
+
+        who = {"actor": "web:" + principal.operator_id, "interface": "WEB"}
+        plane = ControlPlane(self.root)
+        try:
+            if path == "/api/v1/proxy-users":
+                result = users.create_proxy_user(
+                    plane, body.get("name"), body.get("password"),
+                    description=body.get("description") or "", **who,
+                )
+            else:
+                user_id = body.get("id")
+                if not isinstance(user_id, str) or not user_id.startswith("pxu_"):
+                    raise ControlPlaneError("Proxy User ID is required.")
+                name = users.proxy_user_name(plane, user_id)
+                if path == "/api/v1/proxy-users/password":
+                    result = users.set_proxy_user_password(
+                        plane, name, body.get("password"), **who
+                    )
+                elif path == "/api/v1/proxy-users/status":
+                    result = users.set_proxy_user_status(
+                        plane, name, str(body.get("status") or ""),
+                        confirm=body.get("confirm") is True, **who,
+                    )
+                elif path == "/api/v1/proxy-users/delete":
+                    result = users.delete_proxy_user(plane, name, **who)
+                else:
+                    raise ControlPlaneError("Proxy User operation was not found.")
+        except ConfirmationRequired as exc:
+            raise ControlPlaneError(
+                str(exc.impact.get("warning") or "This change must be confirmed.")
+                + " Confirm the change and try again. No changes were applied."
+            ) from exc
+        finally:
+            plane.close()
+        entity = result["entity"]
+        return {
+            "id": entity["id"],
+            "name": entity["name"],
+            "operation": result["operation"],
+            "revision": result.get("revision"),
+        }
+
+    def _write_ai_account(
+        self, path: str, body: dict[str, Any], principal: WebPrincipal
+    ) -> dict[str, Any]:
+        """MCP account changes and sign-in decisions. No token or code is returned."""
+        import drlink_mcp_accounts as accounts
+        from drlink_control_plane import ConfirmationRequired, ControlPlane
+
+        who = {"actor": "web:" + principal.operator_id, "interface": "WEB"}
+        plane = ControlPlane(self.root)
+
+        def identity() -> str:
+            return accounts.identity_name(plane, body.get("id"))
+
+        try:
+            if path in ("/api/v1/ai-accounts/approve", "/api/v1/ai-accounts/deny"):
+                request_id = str(body.get("request_id") or "")
+                if request_id not in {row["id"] for row in accounts.list_requests(plane)}:
+                    raise ControlPlaneError(
+                        "This sign-in request is no longer waiting. No changes were applied."
+                    )
+                if path.endswith("/approve"):
+                    name = identity()
+                    done = plane.approve_oauth_pending(request_id, name, **who)
+                else:
+                    name = ""
+                    done = plane.deny_oauth_pending(request_id, **who)
+                return {"request_id": request_id, "status": done["status"], "name": name}
+            if path == "/api/v1/ai-accounts":
+                result = accounts.create_account(
+                    plane, body.get("name"), description=body.get("description") or "",
+                    expires_at=body.get("expires_at"), **who,
+                )
+            elif path == "/api/v1/ai-accounts/update":
+                enabled = body.get("enabled")
+                if enabled is not None and not isinstance(enabled, bool):
+                    raise ControlPlaneError("enabled must be a boolean.")
+                result = accounts.update_account(
+                    plane, identity(), enabled=enabled, expires_at=body.get("expires_at"),
+                    command_timeout=body.get("command_timeout"),
+                    confirm=body.get("confirm") is True, **who,
+                )
+            elif path == "/api/v1/ai-accounts/disconnect":
+                ident = str(body.get("connection_id") or "")
+                if not ident.startswith("aic_"):
+                    raise ControlPlaneError("Connection ID is required.")
+                result = accounts.disconnect(plane, connection_id=ident, **who)
+            else:
+                raise ControlPlaneError("AI account operation was not found.")
+        except ConfirmationRequired as exc:
+            raise ControlPlaneError(
+                str(exc.impact.get("warning") or "This change must be confirmed.")
+                + " Confirm the change and try again. No changes were applied."
+            ) from exc
+        finally:
+            plane.close()
+        entity = result["entity"]
+        return {
+            "id": entity["id"],
+            "name": entity["name"],
+            "operation": result["operation"],
+            "revision": result.get("revision"),
+        }
 
     def write_api(
         self,
@@ -465,9 +790,14 @@ class WebApplication:
                     raise ControlPlaneError("Webhook ID is required.")
                 if path == "/api/v1/webhooks/rotate":
                     return store.rotate_secret(webhook_id, actor_id="web:" + principal.operator_id)
+                if path == "/api/v1/webhooks/test":
+                    return store.test_delivery(webhook_id, actor_id="web:" + principal.operator_id)
                 if path == "/api/v1/webhooks/disable":
                     store.disable(webhook_id, actor_id="web:" + principal.operator_id)
                     return {"id": webhook_id, "enabled": False}
+                if path == "/api/v1/webhooks/enable":
+                    store.enable(webhook_id, actor_id="web:" + principal.operator_id)
+                    return {"id": webhook_id, "enabled": True}
             raise ControlPlaneError("Webhook operation was not found.")
         if path.startswith("/api/v1/service-accounts"):
             if principal.role != ROLE_ADMIN:
@@ -489,6 +819,14 @@ class WebApplication:
                     store.revoke(account_id, actor_id="web:" + principal.operator_id)
                     return {"id": account_id, "enabled": False}
             raise ControlPlaneError("Service Account operation was not found.")
+        if path == "/api/v1/proxy-users" or path.startswith("/api/v1/proxy-users/"):
+            if principal.role != ROLE_ADMIN:
+                raise ControlPlaneError("Admin role is required for Proxy User management.")
+            return self._write_proxy_user(path, body, principal)
+        if path == "/api/v1/ai-accounts" or path.startswith("/api/v1/ai-accounts/"):
+            if principal.role != ROLE_ADMIN:
+                raise ControlPlaneError("Admin role is required for AI account management.")
+            return self._write_ai_account(path, body, principal)
         if path == "/api/v1/operators":
             if principal.role != ROLE_ADMIN:
                 raise ControlPlaneError("Admin role is required for Web operator management.")
@@ -539,7 +877,7 @@ class WebApplication:
                 actor=self._actor(principal),
                 targets=targets, canary_targets=canaries, artifact=artifact,
                 wave_size=body.get("wave_size", 10),
-                failure_threshold_percent=body.get("failure_threshold_percent", 20),
+                failure_threshold_percent=body.get("failure_threshold_percent", 0),
             )
         if path == "/api/v1/jobs/agent-update-rollout":
             if principal.role != ROLE_ADMIN:
@@ -670,6 +1008,45 @@ class WebApplication:
                 },
                 actor=self._actor(principal),
             )
+        if path == "/api/v1/temporary-access-requests":
+            duration = body.get("duration_seconds")
+            if isinstance(duration, bool) or not isinstance(duration, int):
+                raise ControlPlaneError("duration_seconds must be an integer.")
+            return self.adapter.temporary_access_request_create(
+                actor=self._actor(principal),
+                plane=str(body.get("plane") or ""),
+                rule=str(body.get("rule") or ""),
+                purpose=str(body.get("purpose") or ""),
+                duration_seconds=duration,
+            )
+        if path.startswith("/api/v1/temporary-access-requests/"):
+            suffix = path[len("/api/v1/temporary-access-requests/") :]
+            parts = [item for item in suffix.split("/") if item]
+            if len(parts) != 2:
+                raise ControlPlaneError("Temporary Access request operation was not found.")
+            request_id, action = parts
+            row_version = body.get("row_version")
+            if isinstance(row_version, bool) or not isinstance(row_version, int):
+                raise ControlPlaneError("row_version must be an integer.")
+            if action == "review":
+                approved = body.get("approved_duration_seconds")
+                if approved is not None and (isinstance(approved, bool) or not isinstance(approved, int)):
+                    raise ControlPlaneError("approved_duration_seconds must be an integer.")
+                return self.adapter.temporary_access_request_review(
+                    request_id,
+                    actor=self._actor(principal),
+                    decision=str(body.get("decision") or ""),
+                    approved_duration_seconds=approved,
+                    reason=str(body.get("reason") or ""),
+                    row_version=row_version,
+                )
+            if action == "revoke":
+                return self.adapter.temporary_access_request_revoke(
+                    request_id,
+                    actor=self._actor(principal),
+                    row_version=row_version,
+                )
+            raise ControlPlaneError("Temporary Access request operation was not found.")
         if path == "/api/v1/temporary-access/preview":
             payload = {
                 "plane": str(body.get("plane") or ""),
@@ -957,6 +1334,10 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
     def app(self) -> WebApplication:
         return self.server.app  # type: ignore[attr-defined]
 
+    @property
+    def _secure(self) -> bool:
+        return self.app.secure_cookie
+
     def log_message(self, fmt: str, *args) -> None:
         if os.environ.get("DRLINK_WEB_QUIET") == "1":
             return
@@ -1026,7 +1407,28 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
             require_csrf=csrf,
         )
 
+    def _check_web_ingress(self) -> bool:
+        forwarded_headers = self.headers.get_all("X-Forwarded-For") or []
+        # Ambiguous duplicate proxy chains are not an identity assertion.
+        if len(forwarded_headers) > 1 and self.app.web_ingress_active:
+            self._error(403, "management ingress denied")
+            return False
+        decision = self.app.authorize_web_ingress(
+            str(self.client_address[0]) if self.client_address else None,
+            forwarded_headers[0] if forwarded_headers else None,
+        )
+        if decision.allowed:
+            self._source_addr = self.app.effective_source(
+                str(self.client_address[0]),
+                forwarded_headers[0] if len(forwarded_headers) == 1 else None,
+            )
+            return True
+        self._error(403, "management ingress denied")
+        return False
+
     def do_GET(self) -> None:
+        if not self._check_web_ingress():
+            return
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/automation/v1/"):
             self._error(405, "Automation API uses POST.")
@@ -1046,11 +1448,19 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
             if principal is None:
                 self._error(401, "authentication required")
                 return
+            if parsed.path in (
+                ADMIN_WEB_INGRESS_STATUS_PATH, ADMIN_CONNECTIVITY_STATUS_PATH,
+                ADMIN_CONFIG_HISTORY_PATH,
+            ) and principal.role != ROLE_ADMIN:
+                self._error(403, "Administrator role required.")
+                return
             try:
                 payload = self.app.read_api(
                     parsed.path, parse_qs(parsed.query, keep_blank_values=True), principal
                 )
                 self._json(200, payload)
+            except ManagementAuthorizationError as exc:
+                self._error(403, str(exc))
             except ControlPlaneError as exc:
                 self._error(400, str(exc))
             except Exception:
@@ -1059,6 +1469,8 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
         self._static(parsed.path)
 
     def do_POST(self) -> None:
+        if not self._check_web_ingress():
+            return
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/automation/v1/"):
             from drlink_automation_api import AutomationApi
@@ -1092,19 +1504,53 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
             except Exception:
                 self._error(500, "internal error")
             return
+        if parsed.path in ("/api/v1/auth/login/start", "/api/v1/auth/login/complete"):
+            try:
+                body = self._body_json()
+                if parsed.path.endswith("/start"):
+                    payload = self.app.begin_password_login(
+                        body,
+                        source_addr=self._source_addr,
+                        user_agent=self.headers.get("User-Agent") or "",
+                    )
+                else:
+                    payload = self.app.complete_password_login(
+                        body,
+                        source_addr=self._source_addr,
+                        user_agent=self.headers.get("User-Agent") or "",
+                    )
+                token = payload.pop("_session_token", None)
+                self._json(
+                    200, payload,
+                    cookie=_session_cookie(str(token), secure=self._secure)
+                    if token else None,
+                )
+            except ControlPlaneError:
+                self._error(401, "invalid credentials or MFA")
+            except Exception:
+                self._error(500, "internal error")
+            return
+        if parsed.path == "/api/v1/auth/login/cancel":
+            try:
+                self._json(200, self.app.cancel_password_login(self._body_json()))
+            except ControlPlaneError:
+                self._error(400, "invalid login challenge")
+            except Exception:
+                self._error(500, "internal error")
+            return
         if parsed.path == "/api/v1/auth/login":
             try:
                 body = self._body_json()
                 payload = self.app.authenticate(
                     body,
-                    source_addr=str(self.client_address[0]),
+                    source_addr=self._source_addr,
                     user_agent=self.headers.get("User-Agent") or "",
                 )
                 token = payload.pop("_session_token", None)
                 self._json(
                     200,
                     payload,
-                    cookie=_session_cookie(str(token), secure=self.app.secure_cookie)
+                    cookie=_session_cookie(str(token), secure=self._secure)
                     if token
                     else None,
                 )
@@ -1127,14 +1573,14 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
                 body = self._body_json()
                 payload = self.app.confirm_mfa_enrollment(
                     body,
-                    source_addr=str(self.client_address[0]),
+                    source_addr=self._source_addr,
                     user_agent=self.headers.get("User-Agent") or "",
                 )
                 token = str(payload.pop("_session_token"))
                 self._json(
                     200,
                     payload,
-                    cookie=_session_cookie(token, secure=self.app.secure_cookie),
+                    cookie=_session_cookie(token, secure=self._secure),
                 )
             except ControlPlaneError as exc:
                 self._error(400, str(exc))
@@ -1155,10 +1601,12 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
             self._json(
                 200,
                 payload,
-                cookie=_clear_session_cookie(secure=self.app.secure_cookie)
+                cookie=_clear_session_cookie(secure=self._secure)
                 if clear
                 else None,
             )
+        except ManagementAuthorizationError as exc:
+            self._error(403, str(exc))
         except ControlPlaneError as exc:
             self._error(400, str(exc))
         except Exception:
@@ -1223,6 +1671,141 @@ class DrlinkWebServer(ThreadingHTTPServer):
             super().server_close()
 
 
+class ConsoleCoreHandler(DrlinkWebHandler):
+    """The same routes, reached only through the unprivileged frontend."""
+
+    disable_nagle_algorithm = False
+
+    def setup(self) -> None:
+        # AF_UNIX has no peer address; the frontend states the real TCP peer.
+        self.client_address = ("console-frontend", 0)
+        super().setup()
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        peers = self.headers.get_all(PEER_HEADER) or []
+        tls = self.headers.get_all(TLS_HEADER) or []
+        try:
+            if len(peers) != 1 or tls not in (["0"], ["1"]):
+                raise ValueError("missing frontend context")
+            self.client_address = (str(ipaddress.ip_address(peers[0])), 0)
+        except ValueError:
+            self.close_connection = True
+            self._error(400, "invalid console frontend request")
+            return False
+        self._frontend_tls = tls == ["1"]
+        # Take the whole request before answering. Closing with unread data
+        # resets the socket, and an early refusal would then reach the client
+        # as "outcome unknown".
+        length = self.headers.get("Content-Length") or "0"
+        if not length.isdigit() or int(length) > MAX_REQUEST_BYTES:
+            self.close_connection = True
+            self._error(400, "invalid console frontend request")
+            return False
+        body = self.rfile.read(int(length))
+        self.rfile.close()
+        self.rfile = io.BytesIO(body)
+        self.close_connection = True
+        return True
+
+    @property
+    def _secure(self) -> bool:
+        return self._frontend_tls
+
+
+class ConsoleCoreServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """Private console Core endpoint. Only the frontend account may connect."""
+
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, app: WebApplication, *, allowed_uids, path: str = "", inherited=None):
+        self.app = app
+        self.allowed_uids = frozenset(int(uid) for uid in allowed_uids)
+        super().__init__(path, ConsoleCoreHandler, bind_and_activate=False)
+        if inherited is not None:
+            self.socket.close()
+            self.socket = inherited
+            return
+        try:
+            self.server_bind()
+            os.chmod(path, 0o600)
+            self.server_activate()
+        except BaseException:
+            self.server_close()
+            raise
+
+    def verify_request(self, request, client_address) -> bool:
+        # File permissions already limit the socket; the kernel-reported peer
+        # keeps a wrong mode or group from becoming a management entry point.
+        size = struct.calcsize("3i")
+        raw = request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size)
+        return struct.unpack("3i", raw)[1] in self.allowed_uids
+
+    def handle_error(self, request, client_address) -> None:
+        # The frontend hung up; its own client did, or it was restarted.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+    def server_close(self) -> None:
+        try:
+            self.app.close()
+        finally:
+            super().server_close()
+
+
+def _systemd_socket():
+    """The one socket systemd passed to this process, if any."""
+    if os.environ.pop("LISTEN_PID", "") != str(os.getpid()):
+        return None
+    count = os.environ.pop("LISTEN_FDS", "")
+    if count != "1":
+        raise ControlPlaneError("Console Core expects exactly one systemd socket.")
+    inherited = socket.socket(fileno=3)
+    if inherited.family != socket.AF_UNIX:
+        raise ControlPlaneError("Console Core accepts only a Unix socket.")
+    return inherited
+
+
+def core_main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Data Relay Link console Core process")
+    parser.add_argument("--root")
+    parser.add_argument("--static-root")
+    parser.add_argument("--management-acl-file")
+    parser.add_argument("--frontend-user", default="drlink-console")
+    parser.add_argument("--socket", help="own socket path when systemd passes none")
+    args = parser.parse_args(argv)
+    try:
+        frontend_uid = pwd.getpwnam(args.frontend_user).pw_uid
+    except KeyError:
+        print("ERROR: console account %s does not exist." % args.frontend_user, file=sys.stderr)
+        return 1
+    inherited = _systemd_socket()
+    if inherited is None and not args.socket:
+        print("ERROR: no systemd socket and no --socket path.", file=sys.stderr)
+        return 1
+    policy, proxies = FoundationManagementPolicy(), ()
+    if args.management_acl_file:
+        loaded = load_management_ingress(args.management_acl_file)
+        policy, proxies = loaded.policy, loaded.trusted_proxy_cidrs
+    app = WebApplication(
+        args.root, static_root=args.static_root,
+        management_acl=policy, trusted_proxy_cidrs=proxies,
+    )
+    # uid 0 already owns Core state; it is allowed so the installer can probe.
+    server = ConsoleCoreServer(
+        app, allowed_uids={0, frontend_uid}, path=args.socket or "", inherited=inherited,
+    )
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def create_server(
     *,
     root: Optional[str] = None,
@@ -1231,10 +1814,22 @@ def create_server(
     static_root: Optional[str] = None,
     tls_cert: Optional[str] = None,
     tls_key: Optional[str] = None,
+    management_acl: FoundationManagementPolicy | None = FoundationManagementPolicy(),
+    trusted_proxy_cidrs: tuple[str, ...] = (),
+    management_acl_file: Optional[str] = None,
 ) -> DrlinkWebServer:
+    if management_acl_file is not None:
+        if management_acl != FoundationManagementPolicy() or trusted_proxy_cidrs:
+            raise ValueError("cannot combine file and injected ingress policy")
+        loaded = load_management_ingress(management_acl_file)
+        management_acl = loaded.policy
+        trusted_proxy_cidrs = loaded.trusted_proxy_cidrs
     validate_web_bind(listen, tls_cert=tls_cert, tls_key=tls_key)
     use_tls = bool(tls_cert and tls_key)
-    app = WebApplication(root, static_root=static_root, secure_cookie=use_tls)
+    app = WebApplication(
+        root, static_root=static_root, secure_cookie=use_tls,
+        management_acl=management_acl, trusted_proxy_cidrs=trusted_proxy_cidrs,
+    )
     server = DrlinkWebServer((listen, int(port)), app)
     if use_tls:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -1252,6 +1847,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--static-root")
     parser.add_argument("--tls-cert")
     parser.add_argument("--tls-key")
+    parser.add_argument("--management-acl-file")
     args = parser.parse_args(argv)
     server = create_server(
         root=args.root,
@@ -1260,6 +1856,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         static_root=args.static_root,
         tls_cert=args.tls_cert,
         tls_key=args.tls_key,
+        management_acl_file=args.management_acl_file,
     )
     try:
         server.serve_forever(poll_interval=0.5)

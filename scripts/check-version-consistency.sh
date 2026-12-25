@@ -28,6 +28,9 @@ want() { # want <label> <file> <literal>
 
 # --- Code defaults -----------------------------------------------------------
 want "COMMON_SH_PROJECT_VERSION" lib/frp-common.sh "PROJECT_VERSION:-${PROJECT_VERSION}"
+want "CLIENT_COMMON_SH_PROJECT_VERSION" lib/frp-client-common.sh "PROJECT_VERSION:-${PROJECT_VERSION}"
+want "ARTIFACT_PIN_VERSION" lib/drlink_qualified_artifacts.py "DRLINK_VERSION = \"${PROJECT_VERSION}\""
+want "MCP_SERVER_VERSION" lib/drlink_mcp_bridge.py "MCP_SERVER_VERSION = \"${PROJECT_VERSION}\""
 
 # --- release-manifest.json ---------------------------------------------------
 if PROJECT_VERSION="$PROJECT_VERSION" FRP_VERSION="$FRP_VERSION" TAG="$TAG" \

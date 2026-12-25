@@ -1,9 +1,19 @@
 # Data Relay Link optional Web package manifest
 # source dest mode kind
 lib/drlink_web_auth.py usr/local/lib/drlink/drlink_web_auth.py 0644 python
+lib/drlink_foundation_security.py usr/local/lib/drlink/drlink_foundation_security.py 0644 python
+lib/datarelay_onprem_security-0.10.0.dev0-py3-none-any.whl usr/local/lib/drlink/datarelay_onprem_security-0.10.0.dev0-py3-none-any.whl 0644 python
 lib/drlink_web_service.py usr/local/lib/drlink/drlink_web_service.py 0644 python
+lib/drlink_web_management_policy.py usr/local/lib/drlink/drlink_web_management_policy.py 0644 python
+lib/drlink_web_connectivity.py usr/local/lib/drlink/drlink_web_connectivity.py 0644 python
+lib/drlink_web_config_history.py usr/local/lib/drlink/drlink_web_config_history.py 0644 python
+lib/drlink_console_install.py usr/local/lib/drlink/drlink_console_install.py 0755 python
+lib/drlink_console_frontend.py usr/local/lib/drlink/drlink_console_frontend.py 0644 python
 server/drlink-web.py usr/local/lib/drlink/drlink-web.py 0755 python
+server/drlink-console-core.py usr/local/lib/drlink/drlink-console-core.py 0755 python
 server/drlink-web.service etc/systemd/system/drlink-web.service 0644 systemd
+server/drlink-console-core.socket etc/systemd/system/drlink-console-core.socket 0644 systemd
+server/drlink-console-core.service etc/systemd/system/drlink-console-core.service 0644 systemd
 tools/drlink-web-bootstrap usr/local/bin/drlink-web-bootstrap 0755 python
 tools/drlink-web-recovery usr/local/bin/drlink-web-recovery 0755 python
 tools/drlink-web-operator usr/local/bin/drlink-web-operator 0755 python

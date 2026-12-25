@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pinned v2.4.0 Server-local Agent and qualified FRP artifacts.
+"""Pinned v3.0.0 Server-local Agent and qualified FRP artifacts.
 
 FRP remains upstream fatedier/frp. This module does not modify FRP and does
 not treat upstream source as DataRelay Labs proprietary code.
@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-DRLINK_VERSION = "2.4.0"
+DRLINK_VERSION = "3.0.0"
 FRP_VERSION = "0.71.0"
 FRP_UPSTREAM_TAG = "v0.71.0"
 FRP_UPSTREAM_COMMIT = "4a23aa181c1d7e28eecaa8216024ed753b9d27c8"

@@ -42,12 +42,12 @@ out="$("$TMP/prefix/bin/frpctl" help 2>&1)" || {
   echo "FAIL: frpctl help exited nonzero on Darwin layout" >&2
   exit 1
 }
-printf '%s\n' "$out" | grep -Eq 'Grammar: <action> <resource>|show[[:space:]]|View current clients, services' || {
+grep <<<"$out" -Eq 'Grammar: <action> <resource>|show[[:space:]]|View current clients, services' || {
   printf '%s\n' "$out" >&2
   echo "FAIL: frpctl help missing grammar text" >&2
   exit 1
 }
-if printf '%s\n' "$out" | grep -q 'missing frp_ctl_grammar.py'; then
+if grep <<<"$out" -q 'missing frp_ctl_grammar.py'; then
   echo "FAIL: grammar still unresolved" >&2
   exit 1
 fi

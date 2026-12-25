@@ -10,6 +10,7 @@ if sys.version_info < (3, 7):
     raise SystemExit(1)
 
 import argparse
+import json
 import hashlib
 import importlib.util
 import ipaddress
@@ -37,6 +38,7 @@ def durable_replace(tmp, path):
 
 CA_DAYS = 3650
 SERVER_DAYS = 3650
+LEAF_RENEW_SECONDS = 30 * 24 * 3600
 RSA_BITS = 2048
 HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 
@@ -464,6 +466,111 @@ def ensure_pki(pki_dir, public_host, extra_hosts=None):
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def _leaf_is_current(paths, crt, key, dns, ips):
+    """A leaf is reused only while it is complete, ours, matching and not near expiry."""
+    if not crt.is_file() or not key.is_file():
+        return False
+    openssl = openssl_bin()
+    try:
+        _run([openssl, 'x509', '-in', str(crt), '-noout', '-checkend', str(LEAF_RENEW_SECONDS)])
+        verify_cert_signed_by_ca(paths['ca_crt'], crt)
+        crt_key = _run([openssl, 'x509', '-in', str(crt), '-noout', '-pubkey']).stdout
+        own_key = _run([openssl, 'pkey', '-in', str(key), '-pubout']).stdout
+    except PkiError:
+        return False
+    if crt_key.strip() != own_key.strip():
+        return False
+    return cert_covers_identities(crt, dns, ips)
+
+
+def ensure_leaf(pki_dir, out_dir, public_host, extra_hosts=None, group=''):
+    """Issue a separate server certificate from the project CA for one service.
+
+    The Controlled Egress gateway runs without root, so it cannot read the
+    allocator key and must not share it. It gets its own key, readable by its
+    group only. The project CA itself is never created or replaced here.
+    """
+    paths = pki_paths(pki_dir)
+    if not paths['ca_crt'].is_file() or not paths['ca_key'].is_file():
+        raise PkiError('the project CA is missing from %s' % paths['dir'])
+    dns, ips = collect_identities(public_host, extra_hosts)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    crt, key = out / 'server.crt', out / 'server.key'
+    action = 'reused'
+    if not _leaf_is_current(paths, crt, key, dns, ips):
+        workdir = tempfile.mkdtemp(prefix='frp-pki-leaf.')
+        try:
+            leaf = dict(paths)
+            leaf['server_crt'] = Path(workdir) / 'server.crt'
+            leaf['server_key'] = Path(workdir) / 'server.key'
+            issue_server_cert(leaf, dns, ips, workdir)
+            verify_cert_signed_by_ca(paths['ca_crt'], leaf['server_crt'])
+            _write_mode(key, leaf['server_key'].read_bytes(), 0o600)
+            _write_mode(crt, leaf['server_crt'].read_bytes(), 0o644)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        action = 'issued'
+    gid = -1
+    if group and os.geteuid() == 0:
+        import grp
+
+        try:
+            gid = grp.getgrnam(group).gr_gid
+        except KeyError as exc:
+            raise PkiError('group %s does not exist' % group) from exc
+    if os.geteuid() == 0:
+        for path in (out, key, crt):
+            os.chown(str(path), 0, gid if gid >= 0 else 0)
+    shared = gid >= 0
+    os.chmod(str(out), 0o750 if shared else 0o700)
+    os.chmod(str(key), 0o640 if shared else 0o600)
+    os.chmod(str(crt), 0o644)
+    return {'action': action, 'server_crt': str(crt), 'server_key': str(key)}
+
+
+EGRESS_TLS_DIR = '/etc/drlink/egress-tls'
+
+
+def ensure_egress_leaf(config_path, group='drlink-egress', root=''):
+    """Issue the TLS proxy certificate for the names clients already use.
+
+    Names and the PKI location come from the installed config, so a server whose
+    public address changes gets a matching certificate on the next install or
+    update. An administrator's own certificate is left alone.
+    """
+    cfg = json.loads(Path(config_path).read_text(encoding='utf-8'))
+
+    def rooted(value):
+        value = str(value)
+        if root and value.startswith('/') and not value.startswith(str(root)):
+            return str(root).rstrip('/') + value
+        return value
+
+    default = EGRESS_TLS_DIR + '/server.crt'
+    if str(cfg.get('egress_tls_cert') or default) != default:
+        return {'action': 'external'}
+    host = str(cfg.get('public_host') or cfg.get('public_ip') or '').strip()
+    if not host:
+        raise PkiError('config.json has no public_host')
+    extra = [
+        cfg.get(key)
+        for key in ('public_ip', 'public_hostname', 'public_url_host', 'bootstrap_hostname')
+    ]
+    listen = str(cfg.get('egress_listen_addr') or '').strip()
+    if is_ip_address(listen) and listen not in ('0.0.0.0', '::'):
+        extra.append(listen)
+    ca = rooted(cfg.get('tls_ca_cert') or '/etc/drlink/pki/ca.crt')
+    if group:
+        import grp
+
+        try:
+            grp.getgrnam(group)
+        except KeyError:
+            group = ''
+    return ensure_leaf(str(Path(ca).parent), rooted(EGRESS_TLS_DIR), host, extra, group)
+
+
 def atomic_install_trusted_ca(src_pem_path, dest_path, expected_fingerprint=None, downloaded=False):
     dest = Path(dest_path)
     actual = fingerprint_from_cert_file(src_pem_path, downloaded=downloaded)
@@ -490,6 +597,17 @@ def main(argv=None):
     p_ensure.add_argument('--url-host', default='')
     p_ensure.add_argument('--extra-host', action='append', default=[])
 
+    p_leaf = sub.add_parser('ensure-leaf')
+    p_leaf.add_argument('--pki-dir', required=True)
+    p_leaf.add_argument('--out-dir', required=True)
+    p_leaf.add_argument('--public-host', required=True)
+    p_leaf.add_argument('--extra-host', action='append', default=[])
+    p_leaf.add_argument('--group', default='')
+
+    p_egress = sub.add_parser('ensure-egress-leaf')
+    p_egress.add_argument('--config', required=True)
+    p_egress.add_argument('--root', default='')
+
     p_fp = sub.add_parser('fingerprint')
     p_fp.add_argument('--cert', required=True)
 
@@ -508,6 +626,16 @@ def main(argv=None):
             sys.stdout.write('TLS_CA_CERT=%s\n' % result['ca_crt'])
             sys.stdout.write('TLS_SERVER_CERT=%s\n' % result['server_crt'])
             sys.stdout.write('TLS_SERVER_KEY=%s\n' % result['server_key'])
+            return 0
+        if args.cmd == 'ensure-leaf':
+            result = ensure_leaf(
+                args.pki_dir, args.out_dir, args.public_host, args.extra_host, args.group
+            )
+            sys.stdout.write('LEAF_ACTION=%s\n' % result['action'])
+            return 0
+        if args.cmd == 'ensure-egress-leaf':
+            result = ensure_egress_leaf(args.config, root=args.root)
+            sys.stdout.write('EGRESS_TLS=%s\n' % result['action'])
             return 0
         if args.cmd == 'fingerprint':
             sys.stdout.write(fingerprint_from_cert_file(args.cert) + '\n')

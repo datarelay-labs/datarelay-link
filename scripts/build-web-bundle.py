@@ -22,16 +22,10 @@ BUILD_FILES = (
     "web/package.json",
     "web/package-lock.json",
     "web/foundation.lock.json",
-    "web/src/main.tsx",
-    "web/src/foundation-administration.ts",
-    "web/src/p0-access-policy.tsx",
-    "web/src/p0-enrollment.tsx",
-    "web/src/uxb-navigation.ts",
-    "web/src/uxb-home.tsx",
-    "web/src/uxb-remote-service.tsx",
-    "web/src/uxb-core-choices.tsx",
-    "web/src/uxb-setup.tsx",
 )
+# The console imports most of its own modules, so ship all of them: a partial
+# list produces a package whose source cannot rebuild the shipped app.js.
+WEB_SOURCE_GLOBS = ("web/src/*.ts", "web/src/*.tsx")
 
 
 def manifest_sources() -> tuple[str, ...]:
@@ -112,7 +106,7 @@ def foundation_pack_sources(root: Path = ROOT) -> tuple[str, ...]:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise SystemExit("foundation-archive-unsafe:" + name)
         with archive.open("rb") as file:
-            actual = hashlib.file_digest(file, "sha256").hexdigest()
+            actual = hashlib.sha256(file.read()).hexdigest()
         if actual != archive_sha:
             raise SystemExit("foundation-archive-sha-mismatch:" + name)
         paths.append(relative)
@@ -121,8 +115,15 @@ def foundation_pack_sources(root: Path = ROOT) -> tuple[str, ...]:
     return tuple(paths)
 
 
+def web_sources() -> tuple[str, ...]:
+    return tuple(sorted(
+        path.relative_to(ROOT).as_posix()
+        for pattern in WEB_SOURCE_GLOBS for path in ROOT.glob(pattern)
+    ))
+
+
 def package_files() -> tuple[str, ...]:
-    return tuple(dict.fromkeys((*BUILD_FILES, *foundation_pack_sources(), *manifest_sources())))
+    return tuple(dict.fromkeys((*BUILD_FILES, *web_sources(), *foundation_pack_sources(), *manifest_sources())))
 
 
 FILES = package_files()
@@ -140,6 +141,7 @@ def normalized(info: tarfile.TarInfo) -> tarfile.TarInfo:
                 "install-web.sh",
                 "uninstall-web.sh",
                 "drlink-web.py",
+                "drlink-console-core.py",
                 "drlink-web-bootstrap",
                 "drlink-web-recovery",
                 "drlink-web-operator",

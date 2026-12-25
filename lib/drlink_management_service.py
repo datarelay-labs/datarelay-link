@@ -155,7 +155,8 @@ _RESOURCE_SPECS: dict[str, dict[str, str]] = {
         ),
     },
     "ai-identity": {
-        "from": "ai_principals a",
+        # Without the internal placeholder that unnamed sign-in requests point to.
+        "from": "(SELECT * FROM ai_principals WHERE name <> '__oauth_unbound__') a",
         "id": "a.id",
         "name": "a.name",
         "select": (
@@ -174,10 +175,9 @@ def supported_inventory_types() -> tuple[str, ...]:
 def _bounded_limit(value: Optional[int]) -> int:
     if value is None:
         return DEFAULT_PAGE_SIZE
-    try:
-        limit = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ControlPlaneError("Management query limit must be an integer.") from exc
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ControlPlaneError("Management query limit must be an integer.")
+    limit = value
     if limit < 1:
         raise ControlPlaneError("Management query limit must be at least 1.")
     return min(limit, MAX_PAGE_SIZE)
@@ -197,17 +197,36 @@ def _encode_cursor(resource_type: str, name_key: str, resource_id: str) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _decode_cursor(
-    cursor: Optional[str], resource_type: str
-) -> Optional[tuple[str, str]]:
-    if cursor is None or not str(cursor).strip():
+MAX_CURSOR_LENGTH = 4096
+
+
+def _cursor_payload(cursor: Optional[str], *, message: str) -> Optional[dict[str, Any]]:
+    """Reject malformed/oversized client cursors before decoding or SQL reads."""
+    if cursor is None:
         return None
-    text = str(cursor).strip()
+    if not isinstance(cursor, str):
+        raise ControlPlaneError(message)
+    text = cursor.strip()
+    if not text:
+        return None
+    if len(text) > MAX_CURSOR_LENGTH:
+        raise ControlPlaneError(message)
     try:
         padded = text + "=" * (-len(text) % 4)
         payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
     except Exception as exc:
-        raise ControlPlaneError("Invalid management query cursor.") from exc
+        raise ControlPlaneError(message) from exc
+    if not isinstance(payload, dict):
+        raise ControlPlaneError(message)
+    return payload
+
+
+def _decode_cursor(
+    cursor: Optional[str], resource_type: str
+) -> Optional[tuple[str, str]]:
+    payload = _cursor_payload(cursor, message="Invalid management query cursor.")
+    if payload is None:
+        return None
     if (
         payload.get("v") != _CURSOR_VERSION
         or payload.get("resource") != resource_type
@@ -233,19 +252,15 @@ def _encode_audit_cursor(occurred_at: str, row_id: int) -> str:
 
 
 def _decode_audit_cursor(cursor: Optional[str]) -> Optional[tuple[str, int]]:
-    if cursor is None or not str(cursor).strip():
+    payload = _cursor_payload(cursor, message="Invalid audit query cursor.")
+    if payload is None:
         return None
-    text = str(cursor).strip()
-    try:
-        padded = text + "=" * (-len(text) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
-        row_id = int(payload.get("id"))
-    except Exception as exc:
-        raise ControlPlaneError("Invalid audit query cursor.") from exc
+    row_id = payload.get("id")
     if (
         payload.get("v") != _CURSOR_VERSION
         or payload.get("resource") != "audit"
         or not isinstance(payload.get("time"), str)
+        or type(row_id) is not int
         or row_id < 1
     ):
         raise ControlPlaneError("Audit query cursor is invalid.")
@@ -267,14 +282,9 @@ def _encode_job_cursor(created_at: str, job_id: str) -> str:
 
 
 def _decode_job_cursor(cursor: Optional[str]) -> Optional[tuple[str, str]]:
-    if cursor is None or not str(cursor).strip():
+    payload = _cursor_payload(cursor, message="Invalid management Job cursor.")
+    if payload is None:
         return None
-    text = str(cursor).strip()
-    try:
-        padded = text + "=" * (-len(text) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
-    except Exception as exc:
-        raise ControlPlaneError("Invalid management Job cursor.") from exc
     if (
         payload.get("v") != _CURSOR_VERSION
         or payload.get("resource") != "management-job"
@@ -312,14 +322,9 @@ def _encode_live_cursor(plane: str, started_at: str, observation_id: str) -> str
 def _decode_live_cursor(
     cursor: Optional[str], plane: str
 ) -> Optional[tuple[str, str]]:
-    if cursor is None or not str(cursor).strip():
+    payload = _cursor_payload(cursor, message="Invalid live-access cursor.")
+    if payload is None:
         return None
-    text = str(cursor).strip()
-    try:
-        padded = text + "=" * (-len(text) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
-    except Exception as exc:
-        raise ControlPlaneError("Invalid live-access cursor.") from exc
     if (
         payload.get("v") != _CURSOR_VERSION
         or payload.get("resource") != "live:%s" % plane
@@ -412,6 +417,69 @@ class ManagementQueryService:
                 })
         return {"query": needle, "items": results, "limit": total_limit}
 
+    def _attach_policy_names(self, items: list[dict[str, Any]]) -> None:
+        """Add the names each rule refers to: source, destination and
+        service (or permission). Read-only labels, never an evaluation."""
+        tables = {
+            "object": "objects", "group": "object_groups", "object_group": "object_groups",
+            "service_object": "service_objects", "service_group": "service_groups",
+            "permission_object": "permission_objects", "permission_group": "permission_groups",
+            "identity": "ai_principals",
+        }
+        wanted: list[tuple[dict[str, Any], str, str, str]] = []
+        core = {item["id"]: item for item in items if item["plane"] != "ai"}
+        for item in core.values():
+            item.update(sources=[], destinations=[], services=[])
+            if item["plane"] == "internet":
+                item.update(proxy_auth_required=False, proxy_users=[])
+        marks = ",".join("?" * len(core))
+        if core:
+            for row in self.conn.execute(
+                "SELECT id FROM policy_rules WHERE id IN (%s) "
+                "AND CAST(proxy_auth AS TEXT) <> '0'" % marks, tuple(core),
+            ):
+                core[row["id"]]["proxy_auth_required"] = True
+            for row in self.conn.execute(
+                "SELECT b.rule_id AS rule_id,u.name AS name FROM rule_proxy_users b "
+                "JOIN proxy_users u ON u.id=b.proxy_user_id WHERE b.rule_id IN (%s) "
+                "ORDER BY u.name COLLATE NOCASE" % marks, tuple(core),
+            ):
+                core[row["rule_id"]]["proxy_users"].append(str(row["name"]))
+        for table, key in (("rule_sources", "sources"), ("rule_destinations", "destinations"),
+                           ("rule_service_refs", "services")):
+            if core:
+                for row in self.conn.execute(
+                    "SELECT rule_id,ref_kind,ref_id FROM %s WHERE rule_id IN (%s) ORDER BY rule_id,rowid"
+                    % (table, marks), tuple(core),
+                ):
+                    kind = str(row["ref_kind"])
+                    if key == "services" and not kind.startswith("service"):
+                        kind = "service_" + kind
+                    wanted.append((core[row["rule_id"]], key, kind, str(row["ref_id"])))
+        for item in items:
+            if item["plane"] == "ai":
+                item.update(sources=[], destinations=[], permissions=[])
+                wanted.append((item, "sources", "identity", str(item["source_identity_id"] or "")))
+                wanted.append((item, "destinations", str(item["destination_ref_kind"] or ""),
+                               str(item["destination_ref_id"] or "")))
+                kind = str(item["permission_ref_kind"] or "")
+                wanted.append((item, "permissions",
+                               kind if kind.startswith("permission") else "permission_" + kind,
+                               str(item["permission_ref_id"] or "")))
+        names: dict[tuple[str, str], str] = {}
+        for table in {tables[kind] for _, _, kind, _ in wanted if kind in tables}:
+            idents = sorted({ident for _, _, kind, ident in wanted if tables.get(kind) == table})
+            for start in range(0, len(idents), 400):
+                part = idents[start:start + 400]
+                for row in self.conn.execute(
+                    "SELECT id,name FROM %s WHERE id IN (%s)" % (table, ",".join("?" * len(part))), part,
+                ):
+                    names[(table, str(row["id"]))] = str(row["name"])
+        for item, key, kind, ident in wanted:
+            name = names.get((tables.get(kind, ""), ident))
+            if name is not None:
+                item[key].append(name)
+
     def policy_list(
         self, *, plane: Optional[str] = None, limit: Optional[int] = None,
         cursor: Optional[str] = None,
@@ -482,6 +550,7 @@ class ManagementQueryService:
             if family == "ai":
                 for item in items:
                     item["plane"] = "ai"
+            self._attach_policy_names(items)
             next_cursor = None
             if has_more and items:
                 last = items[-1]
@@ -518,6 +587,7 @@ class ManagementQueryService:
                 item = {key: row[key] for key in row.keys()}
                 item["plane"] = "ai"
                 items.append(item)
+        self._attach_policy_names(items)
         return {"items": items[:page_limit], "limit": page_limit, "plane": "all"}
 
     def list_inventory(
@@ -587,16 +657,17 @@ class ManagementQueryService:
         """Return descending configuration revisions with bounded keyset pagination."""
         page_limit = _bounded_limit(limit)
         before: Optional[int] = None
-        if cursor:
-            text = str(cursor).strip()
-            try:
-                padded = text + "=" * (-len(text) % 4)
-                payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
-                if payload.get("v") != _CURSOR_VERSION or payload.get("resource") != "revision":
-                    raise ValueError("cursor mismatch")
-                before = int(payload["revision"])
-            except Exception as exc:
-                raise ControlPlaneError("Invalid revision cursor.") from exc
+        payload = _cursor_payload(cursor, message="Invalid revision cursor.")
+        if payload is not None:
+            revision = payload.get("revision")
+            if (
+                payload.get("v") != _CURSOR_VERSION
+                or payload.get("resource") != "revision"
+                or type(revision) is not int
+                or revision < 1
+            ):
+                raise ControlPlaneError("Invalid revision cursor.")
+            before = revision
         where = " WHERE revision < ?" if before is not None else ""
         args: list[Any] = [before] if before is not None else []
         args.append(page_limit + 1)
@@ -1345,7 +1416,8 @@ class ManagementQueryService:
             one["plane"] = plane
             health.append(one)
             unhealthy = bool(
-                one.get("high_water")
+                one.get("state_status") != "OK"
+                or one.get("high_water")
                 or int(one.get("enqueue_failures") or 0) > 0
                 or int(one.get("dropped_deny_count") or 0) > 0
                 or (
@@ -1419,8 +1491,17 @@ class ManagementQueryService:
         findings: list[dict[str, Any]] = []
         for row in self.conn.execute(
             "SELECT id,COALESCE(NULLIF(label,''),NULLIF(hostname,''),id) AS name,last_seen "
-            "FROM clients WHERE last_seen IS NULL OR last_seen<? ORDER BY id LIMIT 100",
-            (stale_before,),
+            # Compare actual UTC instants, not lexical text. Invalid timestamps
+            # also need operator review as UNKNOWN_EVIDENCE even when their
+            # unparseable prefix sorts after a normal ISO-8601 cutoff.
+            # A future heartbeat is evidence of clock skew, not proof of
+            # recent activity. Classify it UNKNOWN_EVIDENCE in the read-only
+            # projection rather than silently treating the Host as healthy.
+            "FROM clients WHERE last_seen IS NULL "
+            "OR julianday(last_seen) IS NULL "
+            "OR julianday(last_seen)<julianday(?) "
+            "OR julianday(last_seen)>julianday(?) ORDER BY id LIMIT 100",
+            (stale_before, self._attention_utc_text(current)),
         ):
             observed = self._parse_attention_timestamp(str(row["last_seen"] or ""))
             age_days = (
@@ -1573,9 +1654,15 @@ class ManagementQueryService:
         row = self.conn.execute(
             "SELECT "
             "COALESCE(SUM(CASE WHEN o.status='PENDING' THEN 1 ELSE 0 END),0) AS pending,"
-            "COALESCE(SUM(CASE WHEN o.status='FAILED' THEN 1 ELSE 0 END),0) AS failed,"
+            "COALESCE(SUM(CASE WHEN o.status='FAILED' "
+            "AND o.last_error<>'webhook disabled' THEN 1 ELSE 0 END),0) AS failed,"
+            # Worker recovery considers a missing lease timestamp stale as
+            # well. Never hide a stranded SENDING delivery from Attention.
             "COALESCE(SUM(CASE WHEN o.status='SENDING' "
-            "AND o.last_attempt_at<? THEN 1 ELSE 0 END),0) AS stale_lease "
+            "AND (o.last_attempt_at IS NULL "
+            "OR julianday(o.last_attempt_at) IS NULL "
+            "OR julianday(o.last_attempt_at)<julianday(?)) "
+            "THEN 1 ELSE 0 END),0) AS stale_lease "
             "FROM management_webhook_outbox o JOIN management_webhooks w "
             "ON w.id=o.webhook_id WHERE w.enabled=1",
             (stale_before,),
@@ -1826,6 +1913,53 @@ class ManagementQueryService:
         finally:
             core.close()
 
+    def _attach_audit_names(self, items: list[dict[str, Any]]) -> None:
+        """Add today's name of each actor and resource beside its stable ID.
+
+        The recorded event is unchanged. A deleted resource has no name; its ID
+        and the recorded summaries remain the evidence."""
+        def bare(value: Any) -> str:
+            """An actor is recorded with the surface it used, such as web:<id>."""
+            text = str(value or "")
+            return text.split(":", 1)[1] if text.startswith(("web:", "ai:")) else text
+
+        idents = sorted({bare(item[key]) for item in items
+                         for key in ("actor_id", "resource_id") if item[key]})
+        if not idents:
+            return
+        marks = ",".join("?" * len(idents))
+        found: dict[str, str] = {}
+        present = {
+            str(row[0])
+            for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        for table, column in (
+            ("clients", "label"), ("published_services", "name"), ("policy_rules", "name"),
+            ("ai_policy_rules", "name"), ("objects", "name"), ("object_groups", "name"),
+            ("service_objects", "name"), ("service_groups", "name"), ("permission_objects", "name"),
+            ("permission_groups", "name"), ("ai_principals", "name"), ("client_groups", "name"),
+            ("web_operators", "username"), ("proxy_users", "name"),
+            ("ai_oauth_connections", "client_name"), ("management_service_accounts", "name"),
+            ("management_webhooks", "name"),
+        ):
+            if table not in present:
+                continue
+            for row in self.conn.execute(
+                "SELECT id,%s AS name FROM %s WHERE id IN (%s)" % (column, table, marks), idents,
+            ):
+                if row["name"]:
+                    found[str(row["id"])] = str(row["name"])
+        for row in self.conn.execute(
+            "SELECT s.id,o.username FROM web_sessions s JOIN web_operators o ON o.id=s.operator_id "
+            "WHERE s.id IN (%s)" % marks, idents,
+        ):
+            found[str(row["id"])] = "session of " + str(row["username"])
+        for item in items:
+            for key, label in (("actor_id", "actor_name"), ("resource_id", "resource_name")):
+                name = found.get(bare(item[key]))
+                if name and name != item[key]:
+                    item[label] = name
+
     def audit_query(
         self,
         *,
@@ -1939,6 +2073,7 @@ class ManagementQueryService:
                     "legacy": row["event_id"] is None,
                 }
             )
+        self._attach_audit_names(items)
 
         next_cursor = None
         if has_more and page_rows:
@@ -2073,9 +2208,10 @@ class ManagementQueryService:
         """Read a bounded keyset page of management Jobs."""
         from drlink_v30_jobs import JOB_STATUSES
 
-        self._reconcile_management_job_deadlines()
         page_limit = _bounded_limit(limit)
         after = _decode_job_cursor(cursor)
+        # Invalid pagination must never trigger an incidental recovery write.
+        self._reconcile_management_job_deadlines()
         where: list[str] = []
         args: list[Any] = []
         status_text = str(status or "").strip().upper()

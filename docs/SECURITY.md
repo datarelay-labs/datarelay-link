@@ -48,8 +48,16 @@ PRAGMA trusted_schema = OFF;
 ```
 
 Database and secret files are root-owned with restrictive modes appropriate to their contents.
+Of the service accounts, only `drlink-egress` may read the database, and only read it: the
+gateway decides each connection from it. `drlink-console` cannot read it and asks the Console
+Core over its socket.
 
 An unsupported newer schema, failed integrity check, or corruption that prevents safe interpretation fails closed.
+
+A full integrity check reads the whole file, so it is not part of each request. A service
+checks the database when it starts, when the file is replaced, and once an hour in the
+background. A command relies on a check of the last 24 hours. Diagnostics, backup and restore
+always check in full. After a failed check nothing is allowed until a check passes.
 
 ## 4. Runtime generation integrity
 
@@ -174,6 +182,18 @@ Ambiguous parsing or unsafe resolution fails closed.
 
 Internet Access does not turn Managed Host enrollment identity into a proxy authentication credential. A Managed Host used as an Internet Access source remains an address-backed selector: the observed proxy peer IP must match an eligible active address reported for that Managed Host. If a BLACKLIST rule otherwise matches destination/service but that source identity cannot be proven, the request is denied fail-closed rather than treated as unmatched/ALLOW. This preserves the separate durable Managed Host identity model while refusing to invent per-host identity across NAT.
 
+### 11.1 Proxy User credentials (3.0)
+
+```text
+credentials accepted only on the TLS proxy port
+valid user AND source AND destination AND service
+no DNS, connect or upstream I/O before sign-in succeeds
+missing, corrupt or empty identity state denies
+salted slow verifier; no cleartext at rest, in export, logs or audit
+bounded verification, failure limits per source+name and per source
+separate TLS key; the gateway account cannot read the project CA key
+```
+
 ## 12. Object context validation
 
 Objects are neutral but context validation is mandatory.
@@ -296,6 +316,23 @@ audit attribution
 ```
 
 Do not assume that a network source IP is sufficient AI identity.
+
+### 18.1 MCP accounts and connections (3.0)
+
+```text
+a shared MCP client registration never selects an identity
+an Admin names the identity for every new sign-in
+client-supplied names, e-mail addresses and subjects are not identity
+one sign-in = one connection = its own access and refresh tokens
+refresh rotation and revocation stay inside the connection
+identity disabled, expired or revoked, or connection closed → next request denied
+MCP accounts are denied unless an AI Access WHITELIST rule names them
+tokens and codes are stored as hashes and never listed, logged or exported
+```
+
+The MCP Bridge serves all identities from one process and one database connection.
+Every use of that connection takes one lock, so concurrent requests cannot see each
+other's rows.
 
 ## 19. AI capability authorization
 

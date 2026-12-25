@@ -22,6 +22,7 @@ from drlink_control_plane import (
     ConcurrencyError,
     ControlPlane,
     NAME_RE,
+    RuntimeActivationError,
     normalize_object_value,
 )
 
@@ -521,7 +522,7 @@ def export_configuration(plane: ControlPlane) -> str:
         spec["fixedTcp"] = fixed
 
     principals = []
-    for row in plane.conn.execute("SELECT * FROM ai_principals ORDER BY name"):
+    for row in plane.conn.execute("SELECT * FROM ai_principals WHERE name <> '__oauth_unbound__' ORDER BY name"):
         principals.append(
             {
                 "name": row["name"],
@@ -1838,6 +1839,7 @@ def apply_change_plan(
 
     ordered = sorted(plan.mutating_changes, key=_apply_order)
 
+    earlier = None
     plane.conn.execute("BEGIN IMMEDIATE")
     try:
         current = plane.current_revision()
@@ -1916,24 +1918,14 @@ def apply_change_plan(
                 sort_keys=True,
             )[:2000],
         )
+        earlier = plane.activate_in_transaction()
         plane.conn.execute("COMMIT")
         plane._batch_results = []
-    except ConfirmationRequired:
-        plane.conn.execute("ROLLBACK")
-        raise
-    except ConcurrencyError:
-        plane.conn.execute("ROLLBACK")
-        raise
+    except RuntimeActivationError as exc:
+        plane.raise_activation_failure(exc)
     except Exception:
-        plane.conn.execute("ROLLBACK")
+        plane.undo_activation(earlier)
         raise
-    try:
-        plane.compile_runtime()
-    except Exception as exc:
-        plane._mark_generation_failed(str(exc))
-        raise BundleError(
-            "Configuration committed but runtime activation failed: %s" % exc
-        ) from exc
     return {
         "status": "APPLIED",
         "revision": rev,

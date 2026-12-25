@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from drlink_control_db import ControlPlaneError
-from drlink_control_plane import ConcurrencyError, ControlPlane
+from drlink_control_plane import ConcurrencyError, ControlPlane, actor_interface
 from drlink_v30_temporal import ACTIVE, canonical_expiry, temporary_access_state
 
 PLAN_VALIDITY_SECONDS = 300
@@ -394,6 +394,8 @@ class ManagementChangeService:
                 "Temporary Access apply requires explicit confirmation 'APPLY'."
             )
         row = self._load_plan(actor_id, change_plan_id, now=now)
+        self.plane.audit_actor = str(actor_id)
+        self.plane.audit_interface = actor_interface(actor_id) or None
         if str(row["operation_class"]) != "CHANGE" or not str(row["operation"]).startswith(
             "temporary-access."
         ):
@@ -404,6 +406,23 @@ class ManagementChangeService:
         except Exception as exc:
             self._mark_plan(change_plan_id, "invalid", now=now)
             raise ControlPlaneError("Change Plan payload is invalid.") from exc
+
+        if not isinstance(payload, dict):
+            self._mark_plan(change_plan_id, "invalid", now=now)
+            raise ControlPlaneError("Change Plan payload is invalid.")
+        family = str(payload.get("plane") or "")
+        rule_name = str(payload.get("rule") or "")
+        action = str(payload.get("operation") or "")
+        if (
+            payload.get("kind") != "temporary-access"
+            or family not in ("remote", "internet", "ai")
+            or action not in ("set", "clear")
+            or str(row["operation"]) != "temporary-access.%s" % action
+            or str(row["resource_type"]) != "%s-access-rule" % family
+            or str(row["resource_ref"]) != rule_name
+        ):
+            self._mark_plan(change_plan_id, "invalid", now=now)
+            raise ControlPlaneError("Change Plan operation or resource does not match preview.")
 
         expected_revision = int(row["expected_revision"])
         if payload.get("no_change"):
@@ -645,6 +664,8 @@ class ManagementChangeService:
                 "Emergency Cutoff requires explicit confirmation 'CONFIRM CUTOFF'."
             )
         row = self._load_plan(actor_id, change_plan_id, now=now)
+        self.plane.audit_actor = str(actor_id)
+        self.plane.audit_interface = actor_interface(actor_id) or None
         if str(row["operation_class"]) != "INCIDENT_CHANGE" or not str(
             row["operation"]
         ).startswith("emergency-cutoff."):
