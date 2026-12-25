@@ -144,20 +144,15 @@ function Get-FrpCaCertificate {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
         }
         $tmpOut = Join-Path $dir ("allocator-ca.crt." + [guid]::NewGuid().ToString('N') + '.tmp')
-        # Prefer PEM text if original looks like PEM; otherwise write DER-as-exported cert PEM.
-        $text = [System.Text.Encoding]::ASCII.GetString($bytes)
-        if ($text -match 'BEGIN CERTIFICATE') {
-            [System.IO.File]::WriteAllBytes($tmpOut, $bytes)
-        } else {
-            $pem = "-----BEGIN CERTIFICATE-----`n"
-            $b64 = [Convert]::ToBase64String($bytes)
-            for ($i = 0; $i -lt $b64.Length; $i += 64) {
-                $len = [Math]::Min(64, $b64.Length - $i)
-                $pem += $b64.Substring($i, $len) + "`n"
-            }
-            $pem += "-----END CERTIFICATE-----`n"
-            [System.IO.File]::WriteAllText($tmpOut, $pem)
+        # Only the certificate that was checked: whatever else the file holds would be trusted as well.
+        $pem = "-----BEGIN CERTIFICATE-----`n"
+        $b64 = [Convert]::ToBase64String($cert.RawData)
+        for ($i = 0; $i -lt $b64.Length; $i += 64) {
+            $len = [Math]::Min(64, $b64.Length - $i)
+            $pem += $b64.Substring($i, $len) + "`n"
         }
+        $pem += "-----END CERTIFICATE-----`n"
+        [System.IO.File]::WriteAllText($tmpOut, $pem)
         Move-Item -LiteralPath $tmpOut -Destination $DestinationPath -Force
         return $DestinationPath
     } finally {

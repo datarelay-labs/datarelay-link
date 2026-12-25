@@ -1818,8 +1818,8 @@ def read_active_material(root: Optional[str | Path] = None) -> Optional[dict]:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except Exception:
             meta = {}
-    parsed = parse_cert_meta(cert_pem)
-    parsed.update(meta)
+    # The file says how the certificate was obtained; what the certificate says is read from it every time.
+    parsed = {**meta, **parse_cert_meta(cert_pem)}
     parsed["cert_path"] = str(cert_path)
     parsed["key_path"] = str(key_path)
     return parsed
@@ -1842,7 +1842,6 @@ def _stage_material(root, fullchain: bytes | str, key_pem: bytes | str, meta: di
             "subject_cn",
             "not_before",
             "not_after",
-            "days_remaining",
             "sans",
             "mode",
             "hostname",

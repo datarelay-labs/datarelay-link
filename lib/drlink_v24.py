@@ -4012,6 +4012,7 @@ def set_permission_object(
         if perm not in PERMISSIONS:
             raise ControlPlaneError("Unknown permission: %s" % p)
         cleaned.append(perm)
+    _refuse_misleading_permission_name(name, "Permission Object", set(cleaned))
 
     impact = referenced_selector_mutation_security_impact(
         plane_db, kind="permission-object", name=name, permissions=cleaned
@@ -4078,6 +4079,7 @@ def set_permission_group(
     name = validate_public_name(name, "Permission Group name")
     if members is None:
         raise ControlPlaneError(cli_error("Permission Group is incomplete.", expected="  members"))
+    _refuse_misleading_permission_name(name, "Permission Group", set())
 
     impact = referenced_selector_mutation_security_impact(
         plane_db, kind="permission-group", name=name, members=list(members)
@@ -4161,6 +4163,31 @@ def expand_permissions(plane_db, token: str) -> set[str]:
         ):
             out.add(r["permission"])
     return out
+
+
+def asked_permissions(plane_db, token: str) -> set[str]:
+    """The base permissions a question is about. A base permission means itself, whatever an Object of that name holds."""
+    text = str(token or "").strip()
+    if text.lower() in PERMISSIONS:
+        return {text.lower()}
+    if get_permission_object(plane_db, text) or get_permission_group(plane_db, text):
+        return expand_permissions(plane_db, text)
+    return {text.lower()}
+
+
+def _refuse_misleading_permission_name(name: str, kind: str, permissions: set[str]) -> None:
+    if name.lower() in PERMISSIONS and permissions != {name.lower()}:
+        raise ControlPlaneError(cli_error(
+            "'%s' is the name of a permission. A %s of that name would have to hold exactly that permission." % (name, kind),
+            next_step="Choose another name"))
+
+
+def misleading_permission_names(plane_db) -> list[str]:
+    """Permission Objects and Groups from earlier versions that carry the name of a permission and hold something else."""
+    return sorted({row["name"] for table in ("permission_objects", "permission_groups")
+                   for row in plane_db.conn.execute("SELECT name FROM %s" % table)
+                   if row["name"].lower() in PERMISSIONS
+                   and expand_permissions(plane_db, row["name"]) != {row["name"].lower()}})
 
 
 def expand_permissions_ordered(plane_db, token: str) -> list[str]:
@@ -5937,7 +5964,7 @@ def evaluate_ai_access_v24(
         if _include_reference_versions:
             result["policy_row_version"] = int(policy_row["row_version"]) if policy_row else 1
         return result
-    wanted_perms = expand_permissions(plane_db, permission) if get_permission_object(plane_db, permission) or get_permission_group(plane_db, permission) else {permission}
+    wanted_perms = asked_permissions(plane_db, permission)
     matched = []
     # Every call evaluates the current rules. Only reads made for this one
     # evaluation are shared between its rules; nothing is kept for later calls.
@@ -5964,7 +5991,7 @@ def evaluate_ai_access_v24(
         if perms is None:
             perms = _ai_rule_permissions(plane_db, row)
             perms_by_ref[perm_key] = perms
-        if wanted_perms & perms or permission.lower() in {p.lower() for p in perms}:
+        if wanted_perms & perms:
             matched.append(row["name"])
     # AI Access is deny-by-default; authentication is necessary but never sufficient.
     result = effective_policy_result(pol["mode"], pol["enforcement"], bool(matched), plane="ai")
@@ -6074,11 +6101,7 @@ def parse_ai_paths_field(raw: Optional[str]) -> list[str]:
 
 def permission_includes_file_capability(plane_db, permission: str) -> bool:
     try:
-        wanted = (
-            expand_permissions(plane_db, permission)
-            if get_permission_object(plane_db, permission) or get_permission_group(plane_db, permission)
-            else {str(permission or "").strip().lower()}
-        )
+        wanted = asked_permissions(plane_db, permission)
     except ControlPlaneError:
         wanted = {str(permission or "").strip().lower()}
     return bool(wanted & FILE_PERMISSIONS)
@@ -6116,11 +6139,7 @@ def _test_ai_access_atomic_v24(
         return evaluation
     # Map tested permission atoms to a representative file capability.
     try:
-        wanted = (
-            expand_permissions(plane_db, permission)
-            if get_permission_object(plane_db, permission) or get_permission_group(plane_db, permission)
-            else {str(permission or "").strip().lower()}
-        )
+        wanted = asked_permissions(plane_db, permission)
     except ControlPlaneError:
         wanted = {str(permission or "").strip().lower()}
     file_perm = next((p for p in sorted(wanted) if p in FILE_PERMISSIONS), None)
@@ -6159,8 +6178,9 @@ def test_ai_access_v24(
     top-level ALLOW only when every atomic member allows. File members retain
     Finding-AA path-aware fail-closed behavior.
     """
-    pobj = get_permission_object(plane_db, permission)
-    pgrp = get_permission_group(plane_db, permission)
+    base = str(permission or "").strip().lower() in PERMISSIONS
+    pobj = None if base else get_permission_object(plane_db, permission)
+    pgrp = None if base else get_permission_group(plane_db, permission)
     if pobj is not None and pgrp is not None:
         raise ControlPlaneError(
             _ambiguous_public_name_error(permission, "Permission Object", "Permission Group")

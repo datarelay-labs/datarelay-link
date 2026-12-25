@@ -362,7 +362,12 @@ frp_atomic_install_allocator_ca() {
   dir="$(dirname "$dest")"
   mkdir -p "$dir"
   tmp="$(mktemp "${dir}/allocator-ca.crt.XXXXXX")"
-  cp "$src" "$tmp"
+  # Only the certificate that was checked: whatever else the file holds would be trusted as well.
+  if ! openssl x509 -in "$src" -out "$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    echo "ERROR: allocator CA is not a valid X.509 certificate" >&2
+    return 1
+  fi
   chmod 644 "$tmp"
   if [[ "$(id -u)" == "0" ]]; then
     chown root:root "$tmp" 2>/dev/null || true
@@ -412,6 +417,9 @@ frp_bootstrap_allocator_ca() {
         echo "ERROR: CA fingerprint mismatch" >&2
         return 1
       fi
+    fi
+    if [[ "$(grep -c -e '-----BEGIN ' "$dest")" != 1 ]]; then
+      frp_atomic_install_allocator_ca "$dest" "$expected" || return 1
     fi
     return 0
   fi

@@ -3830,6 +3830,10 @@ def check_client(report, paths, facts, skip_network):
         if not info.get('ok'):
             report.add('client_ca', FAIL, 'allocator CA is not a valid X.509 certificate', info.get('error') or '', 'replace allocator-ca.crt from a trusted server copy', 'security')
             ca_ok = False
+        elif Path(paths.p(ca_path)).read_bytes().count(b'-----BEGIN ') > 1:
+            report.add('client_ca', FAIL, 'allocator CA file holds more than the certificate of the Server',
+                       'every certificate in this file is trusted',
+                       'compare the fingerprint with the Server, then run sudo drlink system update product, which keeps only that certificate', 'security')
         else:
             report.add('client_ca', info.get('status') or PASS, 'Allocator CA — %s' % info.get('message'), '', '', 'security')
             ca_ok = info.get('status') != FAIL
@@ -4120,7 +4124,20 @@ def check_mcp_tls(report, paths):
                     report.add('mcp_native_executor', severity,
                                native['readiness'] + ' — ' + native['reason'], '',
                                'Run sudo drlink system diagnostics without a scope to verify installation and Bridge health; review set mcp-server for optional Server execution.', 'security')
-                    from drlink_v24 import unusable_path_scopes
+                    from drlink_v24 import misleading_permission_names, unusable_path_scopes
+                    misleading = misleading_permission_names(plane)
+                    if misleading:
+                        report.add('ai_permission_names', WARN,
+                                   '%d Permission Object(s) or Group(s) carry the name of a permission and hold something else'
+                                   % len(misleading), ', '.join(misleading[:20]),
+                                   'Create one with another name, use it in the AI Access Rules and delete this one', 'security')
+                    from drlink_runtime_policy import proxy_map
+                    colliding = proxy_map(plane)[1]
+                    if colliding:
+                        report.add('remote_service_names', FAIL,
+                                   '%d Remote Service connection name(s) stand for more than one service; those services are refused'
+                                   % len(colliding), ', '.join(sorted(colliding)[:20]),
+                                   'Rename one Remote Service of each pair on its Managed Host', 'security')
                     unusable = unusable_path_scopes(plane)
                     if unusable:
                         report.add('ai_path_scopes', WARN,

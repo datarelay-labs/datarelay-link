@@ -33,6 +33,14 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 - Two Remote Services of one Managed Host whose names would share a connection name (for example `web` and `rs-web`, or
   long names that differ only after 29 characters) are refused when created. An existing pair is refused by itself and
   no longer affects other services.
+- Access policy taken over from version 2.3 is taken over once. Afterwards the rules on the Server count: a rule that was
+  disabled, deleted or narrowed stays that way through restarts and updates, a new Remote Service gets no rule by itself,
+  and own rules no longer stop an update. **Review the Remote Access and Internet Access rules after this update** if the
+  Server came from 2.3: earlier 2.4 builds could have restored rules.
+- The public MCP certificate is renewed 30 days before it expires.
+- An Agent keeps exactly the pinned certificate of the Server.
+- A Permission Object or Group may not carry the name of a permission unless it holds exactly that permission.
+  `system diagnostics` names existing ones; they no longer influence other rules.
 - Connections refused without a decision under overload are recorded, one line per port, source and
   reason every 10 seconds.
 

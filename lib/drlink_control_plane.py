@@ -9657,8 +9657,7 @@ class ControlPlane:
         settings = self._native_mcp_runtime_settings()
         record,approved_accounts=self._native_mcp_approved_snapshot()
         status = self.native_mcp_runtime_status() if record is not None else self._native_mcp_profile_status(settings)
-        atoms = v24.expand_permissions(self, permission) if (
-            v24.get_permission_object(self, permission) or v24.get_permission_group(self, permission)) else {permission}
+        atoms = v24.asked_permissions(self, permission)
         result = []
         for atom in sorted(atoms):
             if atom == "host-info":

@@ -347,6 +347,8 @@ def _private_ca_pin_shell(allocator_url, ca_sha256):
         'fp=$(openssl dgst -sha256 $d/ca.der | awk "{print \\$NF}" | tr A-F a-f); '
         'test "$fp" = %s || { echo "ERROR: CA fingerprint mismatch (pinned %s, '
         'got $fp). Nothing was installed." >&2; exit 1; }; '
+        # From here on only the checked certificate counts, not what else came with the download.
+        "openssl x509 -inform DER -in $d/ca.der -out $d/ca.crt; "
     ) % (shell_quote(ca_url), shell_quote(fp), fp)
 
 
