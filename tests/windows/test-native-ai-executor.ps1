@@ -139,6 +139,15 @@ try {
     $cycle=Invoke-FrpLifecycleWorkerCycle -AiDue
     Assert-FrpEqual 'INTEGRITY_FAILED' $cycle.Ai 'bounded error class'
     Assert-FrpTrue (($cycle | ConvertTo-Json -Compress) -notmatch 'SECRET_FIXTURE') 'no raw exception or credentials in worker status'
+    $working=${function:Invoke-FrpNativeAiWorkerStep}
+    function Invoke-FrpNativeAiWorkerStep { throw 'ERROR: Server management request failed: server is busy; retry later' }
+    Assert-FrpEqual 'SERVER_BUSY' (Invoke-FrpLifecycleWorkerCycle -AiDue).Ai 'a refusal under load is not a failure'
+    ${function:Invoke-FrpNativeAiWorkerStep}=$working
+    foreach ($refused in 1..12) {
+        $longest=[Math]::Min(5000, 250*[Math]::Pow(2,[Math]::Min(10,$refused-1)))
+        $wait=Get-FrpBusyRetryMilliseconds -Refused $refused
+        Assert-FrpTrue ($wait -ge [int]($longest/2) -and $wait -le $longest) "busy retry $refused waits $wait ms"
+    }
     $script:cycleProfile=$false
     $cycle=Invoke-FrpLifecycleWorkerCycle -AiDue
     Assert-FrpEqual 'LOCAL_PROFILE_UNAVAILABLE' $cycle.Ai 'missing local grant fails closed'

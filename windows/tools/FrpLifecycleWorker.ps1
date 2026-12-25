@@ -22,6 +22,7 @@ $idle = 30
 $retry = 5
 $lifecycleBackoff = $retry
 $aiBackoff = $retry
+$aiRefused = 0
 $nextLifecycle = [DateTimeOffset]::MinValue
 $nextAi = [DateTimeOffset]::MinValue
 $nextReceipt = [DateTimeOffset]::MinValue
@@ -71,7 +72,10 @@ while ($true) {
     if ($aiDue) {
         $changed = $changed -or ($lastAi -ne $cycle.Ai)
         $lastAi = $cycle.Ai
-        if ($lastAi -eq 'CLAIM_OK') {
+        if ($lastAi -eq 'SERVER_BUSY') { $aiRefused++ } else { $aiRefused = 0 }
+        if ($lastAi -eq 'SERVER_BUSY') {
+            $nextAi = $now.AddMilliseconds((Get-FrpBusyRetryMilliseconds -Refused $aiRefused))
+        } elseif ($lastAi -eq 'CLAIM_OK') {
             $aiBackoff = $retry
             $nextAi = $now.AddMilliseconds(250)
         } elseif ($lastAi -in @('LOCAL_PROFILE_UNAVAILABLE','NOT_ENROLLED')) {

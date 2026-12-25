@@ -137,6 +137,42 @@ class AgentHeldClaimTests(unittest.TestCase):
         # Without a hold the old idle poll applies.
         self.assertEqual(plain._next_delay(0, False, 0.02), agent.AI_AGENT_IDLE_POLL_SECONDS)
 
+    def test_a_busy_server_is_asked_again_soon_and_later_each_time(self):
+        import drlink_mgmt_sync as mgmt
+        stop = _Stop(rounds=8)
+        loop = agent.AgentLoop("http://x", "tok", stop_event=stop, wait_ms=25000)
+        with mock.patch.object(loop, "run_once", side_effect=mgmt.MgmtUnavailableError("busy")):
+            loop.run()
+        first, idle = agent.AI_AGENT_REFUSED_FIRST_SECONDS, agent.AI_AGENT_IDLE_POLL_SECONDS
+        for turn, waited in enumerate(stop.waits):
+            longest = min(idle, first * 2 ** turn)
+            self.assertGreaterEqual(waited, longest / 2)
+            self.assertLessEqual(waited, longest)
+        self.assertLessEqual(sum(stop.waits[:3]), 0.7)
+
+    def test_agents_refused_together_do_not_return_together(self):
+        import drlink_mgmt_sync as mgmt
+        waits = set()
+        for _ in range(20):
+            stop = _Stop(rounds=1)
+            loop = agent.AgentLoop("http://x", "tok", stop_event=stop, wait_ms=25000)
+            with mock.patch.object(loop, "run_once", side_effect=mgmt.MgmtUnavailableError("busy")):
+                loop.run()
+            waits.update(stop.waits)
+        self.assertGreater(len(waits), 10)
+
+    def test_a_claim_that_was_served_ends_the_short_pauses(self):
+        import drlink_mgmt_sync as mgmt
+        busy = mgmt.MgmtUnavailableError("busy")
+        stop = _Stop(rounds=5)
+        loop = agent.AgentLoop("http://x", "tok", stop_event=stop, wait_ms=25000)
+        with mock.patch.object(loop, "run_once", side_effect=[busy, busy, 0, busy, RuntimeError("lost"), 0]):
+            loop.run()
+        first, idle = agent.AI_AGENT_REFUSED_FIRST_SECONDS, agent.AI_AGENT_IDLE_POLL_SECONDS
+        self.assertEqual(stop.waits[2], idle)
+        self.assertLessEqual(stop.waits[3], first)
+        self.assertEqual(stop.waits[4], idle)
+
     def test_run_never_spins_on_fast_empty_claims(self):
         stop = _Stop(rounds=3)
         loop = agent.AgentLoop("http://x", "tok", stop_event=stop, wait_ms=25000)

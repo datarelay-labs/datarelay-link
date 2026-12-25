@@ -734,10 +734,20 @@ function Invoke-FrpNativeAiWorkerStep {
 function Get-FrpWorkerFailureClass {
     param($Failure)
     $message = [string]$Failure.Exception.Message
+    if ($message -match 'server is busy') { return 'SERVER_BUSY' }
     if ($message -match 'HMAC|integrity verification|Malformed signed AI job|missing signed AI job') { return 'INTEGRITY_FAILED' }
     if ($message -match 'rejected|401|403|not enrolled|identity is incomplete') { return 'AUTH_OR_REQUEST_REJECTED' }
     if ($message -match 'allocator request failed|trusted allocator CA|management URL|certificate|timed out') { return 'TRANSPORT_FAILED' }
     return 'WORKER_FAILED'
+}
+
+# A Server with too many claims at one moment refuses the next one before it does anything
+# for it. The worker asks again soon, later each time and not at the same moment as other
+# Agents: the pause after a failure would keep a queued command waiting for seconds.
+function Get-FrpBusyRetryMilliseconds {
+    param([int]$Refused)
+    $longest = [int][Math]::Min(5000, 250 * [Math]::Pow(2, [Math]::Min(10, [Math]::Max(0, $Refused - 1))))
+    return (Get-Random -Minimum ([int]($longest / 2)) -Maximum ($longest + 1))
 }
 
 function Invoke-FrpLifecycleWorkerCycle {

@@ -11,6 +11,7 @@ import binascii
 import json
 import locale
 import os
+import random
 import signal
 import stat
 import subprocess
@@ -450,6 +451,11 @@ def _agent_post(url: str, token: str, body: dict, timeout: float = 10) -> dict:
 # so a queued job is still picked up inside the MCP wait.
 AI_AGENT_IDLE_POLL_SECONDS = 2.0
 AI_AGENT_BUSY_POLL_SECONDS = 0.05
+# A Server with too many claims at one moment refuses the next one before it does
+# anything for it. That passes within a moment, so the Agent asks again soon, later each
+# time and never at the same moment as the others. A pause as after a failure would
+# keep a command that is already queued waiting for the whole of it.
+AI_AGENT_REFUSED_FIRST_SECONDS = 0.1
 
 # Held claim (AUD-21 step 2): the production Agent asks the Server to hold an
 # empty claim for this long and answer the moment a job is queued. Idle load
@@ -579,6 +585,7 @@ class AgentLoop:
         self.wait_ms = max(0, min(int(chosen or 0), AI_AGENT_CLAIM_WAIT_MS))
         self._claim_hold_ms = None  # hold of the last account-bound claim
         self._unapproved_reported = None  # when the Server last accepted "no approval"
+        self._refused = 0  # claims in a row that a busy Server refused
 
     def _claim(self) -> list:
         if self.agent_root:
@@ -1018,16 +1025,27 @@ class AgentLoop:
             started = time.monotonic()
             try:
                 found = int(self.run_once() or 0)
-            except Exception:
+                self._refused = 0
+            except Exception as exc:
                 found = 0
                 failed = True
+                self._refused = self._refused + 1 if self._refused_as_busy(exc) else 0
             publish_runtime_metrics()
             delay = self._next_delay(found, failed, time.monotonic() - started)
             if delay > 0:
                 self.stop_event.wait(delay)
 
+    @staticmethod
+    def _refused_as_busy(exc) -> bool:
+        from drlink_mgmt_sync import MgmtUnavailableError
+        return isinstance(exc, MgmtUnavailableError)
+
     def _next_delay(self, found: int, failed: bool, claim_seconds: float) -> float:
         """Seconds to wait before the next claim."""
+        if self._refused:
+            longest = min(AI_AGENT_IDLE_POLL_SECONDS,
+                          AI_AGENT_REFUSED_FIRST_SECONDS * 2 ** min(self._refused - 1, 10))
+            return random.uniform(longest / 2, longest)
         if found:
             # With a held claim the next claim returns at once when more jobs are
             # queued and otherwise waits for work, so no pause is needed between

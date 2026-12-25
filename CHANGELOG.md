@@ -21,6 +21,11 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   their state before the update, and returns to the earlier version when they do not come back.
 - `system backup [FILE] encrypted` protects a backup with a passphrase.
 - `--json` on commands that read, `--yes` on commands that ask, and fixed exit codes.
+- A busy Server no longer delays an AI command by seconds. An Agent whose request for work was refused for the moment
+  asks again after 0.1 to 2 seconds (Windows: 0.25 to 5) instead of a fixed pause of 2 (Windows: 5 to 60) seconds, and
+  the MCP server answers `busy` with a retry time instead of `control plane unavailable`. Update the Agents to get this.
+- An AI command that ran out of time is answered with `TIMEOUT` again. Earlier versions could answer
+  `internal error` for every such command from a moment of overlapping requests until the MCP service was restarted.
 - Connections refused without a decision under overload are recorded, one line per port, source and
   reason every 10 seconds.
 
