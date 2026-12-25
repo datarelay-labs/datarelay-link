@@ -34,7 +34,10 @@ OUTBOUND_CONNECT_ATTEMPTS = int(
 _OUTBOUND_CONNECT_SEM = threading.BoundedSemaphore(max(1, OUTBOUND_CONNECT_ATTEMPTS))
 # One destination that does not answer leaves the other attempts to the others.
 DESTINATION_CONNECT_SHARE = 4
-DEFAULT_DNS_PENDING_LIMIT = 64
+# One source gets a quarter of these places and of the connections being set up. That has to be as many as the
+# connections one source may have (32), or a browser that opens them together is refused.
+DEFAULT_DNS_PENDING_LIMIT = 128
+SETUP_WORKERS = 128
 DEFAULT_DNS_WORKERS = 8
 DNS_TIMEOUT = 5.0
 DNS_POSITIVE_TTL = 30.0
@@ -290,7 +293,7 @@ def _native_worker_module(load_module):
 def open_native_worker(load_module, executable, max_sessions):
     """Explicit native selection; legacy startup remains independent."""
     return _native_worker_module(load_module).NativeWorker(
-        executable, max_sessions=max_sessions, setup_workers=min(32, max_sessions),
+        executable, max_sessions=max_sessions, setup_workers=min(SETUP_WORKERS, max_sessions),
         revalidate_ms=int(SESSION_REVALIDATE_INTERVAL * 1000), idle_ms=int(IDLE_TIMEOUT * 1000))
 
 

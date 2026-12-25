@@ -703,11 +703,35 @@ class HandoffTests(unittest.TestCase):
             spec.loader.exec_module(module)
             native = MagicMock()
             with patch.object(module,"_load_module",return_value=native):
-                for limit,want in ((1,1),(8,8),(21,21),(32,32),(256,32)):
+                for limit,want in ((1,1),(8,8),(21,21),(32,32),(256,128)):
                     with self.subTest(service=filename,limit=limit):
                         module._open_native_worker("/unused",limit)
                         self.assertEqual(native.NativeWorker.call_args.kwargs["max_sessions"],limit)
                         self.assertEqual(native.NativeWorker.call_args.kwargs["setup_workers"],want)
+
+    def test_one_source_sets_up_all_connections_that_it_may_have(self):
+        """The part of one source holds as many connections as its limit allows, and leaves room for others."""
+        import importlib.util
+        import threading
+        from unittest.mock import patch, MagicMock
+        from drlink_egress_broker import SetupPool
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("nra_setup_share", root / "server/frp-egress-gateway.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        native = MagicMock()
+        with patch.object(module, "_load_module", return_value=native):
+            module._open_native_worker("/unused", module.DEFAULT_MAX_CONCURRENT)
+        pool = SetupPool(native.NativeWorker.call_args.kwargs["setup_workers"])
+        self.addCleanup(pool.close)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        def silent():
+            release.wait(10)
+        limit = module.DEFAULT_PER_SOURCE_LIMIT
+        self.assertEqual([pool.submit(silent, source="192.0.2.1") for _ in range(limit)], [True] * limit)
+        self.assertFalse(pool.submit(silent, source="192.0.2.1"))
+        self.assertEqual([pool.submit(silent, source="192.0.2.2") for _ in range(limit)], [True] * limit)
 
     def test_connect_setup_pool_saturation_releases_global_slot(self):
         import importlib.util

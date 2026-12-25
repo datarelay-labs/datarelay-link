@@ -2069,6 +2069,35 @@ class EgressHardeningFeatureTests(unittest.TestCase):
         self.assertEqual(dns.resolve_validated("new.test", "10.0.0.2"), ["1.2.3.4"])
         self.assertEqual(dns.pending_count, 1)  # nobody waits for the others any more
 
+    def test_one_source_looks_up_a_name_for_each_connection_that_it_may_have(self):
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def lookup(_host):
+            go.wait(5)
+            return ["93.184.216.34"]
+
+        dns = self.GW.DnsResolver(resolve_fn=lookup, pending_limit=self.GW.DEFAULT_DNS_PENDING_LIMIT,
+                                  worker_limit=self.GW.DEFAULT_DNS_WORKERS, timeout=10.0)
+        answers = []
+
+        def ask(n):
+            try:
+                answers.append(dns.resolve_validated("name%d.example.com" % n, "192.0.2.1"))
+            except Exception as exc:  # noqa: BLE001 - the refusal is what this test looks for
+                answers.append(str(exc))
+        limit = self.GW.DEFAULT_PER_SOURCE_LIMIT
+        threads = [threading.Thread(target=ask, args=(n,)) for n in range(limit)]
+        for thread in threads:
+            thread.start()
+        end = time.monotonic() + 5
+        while dns.pending_count + len(answers) < limit and time.monotonic() < end:
+            time.sleep(0.01)
+        go.set()
+        for thread in threads:
+            thread.join(15)
+        self.assertEqual(answers, [["93.184.216.34"]] * limit)
+
     def test_one_source_leaves_lookups_to_the_others(self):
         release = threading.Event()
         self.addCleanup(release.set)
