@@ -2991,8 +2991,8 @@ The current product documents do not define universal numeric throughput/CPS/lat
 - if no numeric thresholds are defined, report PERFORMANCE_NUMERIC_QUALIFICATION=MEASURED_NOT_QUALIFIED rather than inventing a PASS threshold;
 - functional failures under load are always FAIL regardless of numeric SLO.
 
-One numeric profile is approved: the response times of AI/MCP commands, owner decision of 2026-12-25,
-[performance/MCP_ACCEPTANCE.md](performance/MCP_ACCEPTANCE.md). It applies to P-011 and to the AI/MCP part of P-013.
+One numeric profile is approved (owner decision of 2026-12-25). P-011 names it and its limits; it applies to P-011 and to
+the same calls in P-013, and to no other scenario.
 
 Required performance evidence:
 
