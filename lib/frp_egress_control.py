@@ -8,6 +8,8 @@ Agentless authorization is source IP/CIDR + FQDN:port allowlists.
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import fcntl
 import functools
 import importlib.util
@@ -16,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import struct
 import sys
 import tempfile
@@ -323,22 +326,38 @@ def _share(path: Path, gid: int, mode: int) -> None:
     database, so readers keep their access when those files are made again. A
     named ACL would not be copied. Named entries that exist are left alone, but
     with an ACL chmod changes its mask and not what the owning group may do.
+
+    A service can put anything into its own log directory. Only a plain file
+    with one name, or a directory, is changed; a link is refused.
     """
-    info = path.lstat()
-    name = "system.posix_acl_access"
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
-        acl = os.getxattr(path, name, follow_symlinks=False) if name in os.listxattr(path, follow_symlinks=False) else b""
-    except (AttributeError, OSError):
-        acl = b""               # no extended attributes, so no ACL either
-    wanted = acl[:4] + b"".join(
-        struct.pack("<HHI", tag, mode >> 3 & 7 if tag == _ACL_GROUP_OBJ else perm, who)
-        for tag, perm, who in struct.iter_unpack("<HHI", acl[4:]))
-    if acl == wanted and (info.st_uid, info.st_gid, info.st_mode & 0o7777) == (0, gid, mode):
-        return
-    os.chown(path, 0, gid)
-    if acl != wanted:
-        os.setxattr(path, name, wanted, follow_symlinks=False)
-    os.chmod(path, mode)
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1):
+            raise OSError(errno.EPERM, "neither a directory nor a plain file with one name")
+        name = "system.posix_acl_access"
+        try:
+            acl = os.getxattr(fd, name) if name in os.listxattr(fd) else b""
+        except (AttributeError, OSError):
+            acl = b""               # no extended attributes, so no ACL either
+        wanted = acl[:4] + b"".join(
+            struct.pack("<HHI", tag, mode >> 3 & 7 if tag == _ACL_GROUP_OBJ else perm, who)
+            for tag, perm, who in struct.iter_unpack("<HHI", acl[4:]))
+        if acl == wanted and (info.st_uid, info.st_gid, info.st_mode & 0o7777) == (0, gid, mode):
+            return
+        os.fchown(fd, 0, gid)
+        if acl != wanted:
+            os.setxattr(fd, name, wanted)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _share_connection_log(path: Path, gid: int) -> None:
+    """The gateway writes its log and may replace it, so nothing here follows a link that is in its place."""
+    with contextlib.suppress(FileExistsError):
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, 0o600))
+    _share(path, gid, 0o660)
 
 
 def share_program_files(directories, group: str = "drlink-run") -> None:
@@ -442,11 +461,10 @@ def _reapply_state_group(shared_gid, egress_gid, *, directories, config_path, co
     if egress_gid is not None and egress_log_dir.is_dir():
         wanted.append((egress_log_dir, egress_gid, 0o770))
         if conn_log_path.parent.is_dir():
-            conn_log_path.touch(exist_ok=True)
-            wanted.append((conn_log_path, egress_gid, 0o660))
+            wanted.append((conn_log_path, egress_gid, None))
     for path, gid, mode in wanted:
         try:
-            _share(path, gid, mode)
+            _share_connection_log(path, gid) if mode is None else _share(path, gid, mode)
         except OSError as exc:
             if not path.exists():
                 continue        # a -wal or -shm file that was just removed
@@ -602,12 +620,8 @@ def reapply_egress_runtime_permissions(
         if internet_runtime_path.is_file():
             _acl_grant_file(internet_runtime_path, "r--")
         if conn_log_path.parent.is_dir():
-            try:
-                conn_log_path.touch(exist_ok=True)
-            except OSError:
-                pass
-            if conn_log_path.is_file():
-                _acl_grant_file(conn_log_path, "rw-")
+            with contextlib.suppress(OSError):
+                _share_connection_log(conn_log_path, gid or 0)
         return
 
     if gid is None:
@@ -670,12 +684,8 @@ def reapply_egress_runtime_permissions(
         except OSError:
             pass
     if conn_log_path.parent.is_dir():
-        try:
-            conn_log_path.touch(exist_ok=True)
-            os.chown(conn_log_path, 0, gid)
-            os.chmod(conn_log_path, 0o660)
-        except OSError:
-            pass
+        with contextlib.suppress(OSError):
+            _share_connection_log(conn_log_path, gid)
 
 
 def atomic_write_json(path: Path, data: dict, mode: int = 0o600) -> None:

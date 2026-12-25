@@ -642,8 +642,8 @@ class CallbackServer:
                         self._accept()
                     elif key.data is self._woken:
                         self._drain_wakeups()
-                    else:
-                        self._receive(key.data)
+                    elif key.data in self._incomplete:  # not given up earlier in this turn
+                        self._receive_or_drop(key.data)
                 now = time.monotonic()
                 self._expire_incomplete(now)
                 wait = self.application.tick(now)
@@ -731,6 +731,17 @@ class CallbackServer:
         else:
             close_quietly(req.sock)
         return True
+
+    def _receive_or_drop(self, req):
+        """Whatever goes wrong with one connection ends that connection and not the service."""
+        try:
+            self._receive(req)
+        except Exception as exc:
+            _LOG.warning("callback connection dropped (%s)", type(exc).__name__)
+            self._incomplete.pop(req, None)
+            with contextlib.suppress(KeyError, ValueError, OSError):
+                self._selector.unregister(req.sock)
+            close_quietly(req.sock)
 
     def _hand_over(self, req):
         req.buffer = None

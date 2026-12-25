@@ -2351,7 +2351,7 @@ PY
       echo "ERROR: system group drlink-run is missing" >&2
       return 1
     fi
-    touch "$var_log/access/connections.jsonl" || return 1
+    (set -C; : >"$var_log/access/connections.jsonl") 2>/dev/null || true  # only a new file; never through a link
     chown -R drlink-access:drlink-access "$var_log/access" || return 1
     chmod 0750 "$var_log/access" || return 1
     mkdir -p "$run_dir/egress"
