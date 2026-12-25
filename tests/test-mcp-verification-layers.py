@@ -8,7 +8,9 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -84,6 +86,57 @@ class VerificationLayers(unittest.TestCase):
             text = self.plane.diagnostics_mcp()
         self.assertIn("1 Endpoint / TLS          : Critical", text)
         self.assertIn("5 Command execution       : UNVERIFIED", text)
+
+
+class ServiceState(unittest.TestCase):
+    """A configured MCP service that does not answer is an outage, not Healthy."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.plane = ControlPlane(self.tmp.name)
+        self.addCleanup(self.plane.close)
+
+    def state(self, port):
+        with mock.patch.object(self.plane, "root", None):
+            return self.plane._mcp_backend_state("127.0.0.1:%d" % port)
+
+    def test_the_service_is_asked(self):
+        code = [200]
+
+        class Health(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(code[0])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Health)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            self.assertEqual(self.state(port), "Healthy")
+            code[0] = 503
+            self.assertEqual(self.state(port), "Not ready (HTTP 503)")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(self.state(port), "Not answering")
+        self.assertEqual(self.plane._mcp_backend_state("127.0.0.1:%d" % port), "Configured (not checked)")
+
+    def test_an_outage_is_shown_by_status_and_diagnostics(self):
+        down = dict(MCP_OK, backend="Not answering", remote_ready=False)
+        with mock.patch.object(self.plane, "mcp_endpoint_status", return_value=down):
+            text = self.plane.diagnostics_mcp()
+            Path(self.tmp.name, "etc/drlink").mkdir(parents=True, exist_ok=True)
+            Path(self.tmp.name, "etc/drlink/config.json").write_text("{}")
+            status = self.plane.format_status()
+        for shown in (text, status):
+            self.assertRegex(shown, r"MCP Public Endpoint : Critical \(the MCP service is not serving")
+        self.assertRegex(text, r"1 Endpoint / TLS +: Critical")
 
 
 if __name__ == "__main__":

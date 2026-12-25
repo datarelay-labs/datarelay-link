@@ -116,6 +116,10 @@ def _accept_record(channel, expected, count):
             os.close(fd)
 
 
+class PeerGone(ConnectionAbortedError):
+    """One accepted connection that ended before anybody could serve it; not a fault of the listener."""
+
+
 class NativeIngress:
     """One private credit channel for a single owner-bound listener."""
     def __init__(self, channel, listener, *, on_call=None):
@@ -153,11 +157,20 @@ class NativeIngress:
                     or local[1] != self.address[1]
                     or (not bound.is_unspecified and local != self.address)):
                 raise OSError("native accept listener identity mismatch")
-            peer = accepted.getpeername()
+            try:
+                peer = accepted.getpeername()
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTCONN, errno.EINVAL):
+                    raise
+                # This peer is gone already; the channel is fine and takes the next one.
+                self._credit()
+                raise PeerGone("the peer closed the connection before it was served") from None
             accepted.setblocking(True)
             self._credit()
             result, accepted = accepted, None
             return result, peer
+        except PeerGone:
+            raise
         except (OSError, ValueError) as exc:
             # socketserver normally swallows OSError from get_request; a
             # broken native accept channel must instead stop acceptance.

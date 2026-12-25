@@ -2017,6 +2017,174 @@ class EgressHardeningFeatureTests(unittest.TestCase):
                 except OSError:
                     pass
 
+    def _withdraw_access(self):
+        from drlink_control_plane import ControlPlane
+        import drlink_v24 as v24
+
+        plane = ControlPlane(str(self.root))
+        try:
+            for name in ("allow-http", "allow-https", "allow-https-alt", "allow-dual-https"):
+                # Last enabled Internet WHITELIST disable → DENY ALL requires confirm.
+                v24.set_access_rule(plane, "internet", name, enabled=False, confirm=True)
+            plane.compile_runtime()
+        finally:
+            plane.close()
+        self.gw_state.cache.reload(force=True)
+
+    def test_withdrawn_access_ends_an_http_answer_under_way(self):
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+
+        def endless(conn):
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                try:
+                    while not stop.wait(0.05):
+                        conn.sendall(b"more ")
+                except OSError:
+                    pass
+
+        self.origin._handle = endless
+        with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5) as s:
+            s.sendall(b"GET http://allowed.test/stream HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
+            self.assertTrue(s.recv(4096).startswith(b"HTTP/1.1 200"))
+            unchanged = time.monotonic() + 1.5 * self.GW.SESSION_REVALIDATE_INTERVAL
+            while time.monotonic() < unchanged:
+                self.assertTrue(s.recv(4096), "an allowed answer goes on")
+            self._withdraw_access()
+            deadline = time.monotonic() + self.GW.SESSION_REVALIDATE_INTERVAL + 2
+            try:
+                while s.recv(4096):
+                    self.assertLess(time.monotonic(), deadline, "still receiving after the access was withdrawn")
+            except ConnectionResetError:
+                pass
+        deadline = time.monotonic() + 2
+        while "POLICY_REVOKED" not in self._conn_log() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIn("POLICY_REVOKED", self._conn_log())
+        self.assertFalse(self.gw_state._sessions)
+
+    def test_a_source_without_a_rule_makes_no_lookup(self):
+        asked = []
+        resolve = self.gw_state.dns.resolve_fn
+        self.gw_state.dns.resolve_fn = lambda host: asked.append(host) or resolve(host)
+        for request in (b"CONNECT data.attacker.test:443 HTTP/1.1\r\nHost: data.attacker.test:443\r\n\r\n",
+                        b"GET http://data.attacker.test/ HTTP/1.1\r\nHost: data.attacker.test\r\n\r\n"):
+            with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5) as s:
+                s.sendall(request)
+                self.assertTrue(s.recv(4096).startswith(b"HTTP/1.1 403"))
+        self.assertEqual(asked, [])
+
+    def test_a_rule_for_a_network_covers_names_in_it(self):
+        from drlink_control_plane import ControlPlane
+        import drlink_v24 as v24
+
+        plane = ControlPlane(str(self.root))
+        try:
+            source = plane.conn.execute(
+                "SELECT o.name FROM rule_sources s JOIN policy_rules r ON r.id=s.rule_id JOIN objects o ON o.id=s.ref_id "
+                "WHERE r.name='allow-http'").fetchone()[0]
+            service = plane.conn.execute(
+                "SELECT o.name FROM rule_service_refs s JOIN policy_rules r ON r.id=s.rule_id JOIN service_objects o "
+                "ON o.id=s.ref_id WHERE r.name='allow-http'").fetchone()[0]
+            v24.set_network_object(plane, "a-network", type="cidr", value="93.184.216.0/24", oneshot=True)
+            v24.set_access_rule(plane, "internet", "allow-network", mode="whitelist", source=source,
+                                destination="a-network", service=service, enabled=True, oneshot=True, confirm=True)
+            plane.compile_runtime()
+        finally:
+            plane.close()
+        self.gw_state.cache.reload(force=True)
+        answers = {"inside.test": ["93.184.216.7"], "outside.test": ["93.184.217.7"]}
+
+        def resolve(host):
+            if host not in answers:
+                raise OSError("DNS resolution failed")
+            return answers[host]
+
+        class Peer(socket.socket):  # the fixture's origin, seen at the address that was asked for
+            def getpeername(self):
+                return self.address
+
+        def connect(ip, port, host, timeout, plain=self.gw_state.connect_fn):
+            peer = Peer(fileno=plain(ip, port, host, timeout).detach())
+            peer.address = (ip, port)
+            return peer
+
+        self.gw_state.dns.resolve_fn = resolve
+        self.gw_state.connect_fn = connect
+        for host, status in (("inside.test", b"200"), ("outside.test", b"403"), ("unknown.test", b"502")):
+            with self.subTest(host=host):
+                with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5) as s:
+                    s.sendall(b"GET http://%s/ HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % ((host.encode(),) * 2))
+                    reply = s.recv(4096)
+                self.assertIn(status, reply.split(b"\r\n", 1)[0])
+
+    def test_one_source_leaves_lookups_to_the_others(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        dns = self.GW.DnsResolver(resolve_fn=lambda host: (host.startswith("dead") and release.wait(5)) or ["1.2.3.4"],
+                                  worker_limit=4, timeout=3)
+        dead = [threading.Thread(target=lambda i=i: self._quiet(dns.resolve_validated, "dead%d.test" % i, "10.0.0.1"), daemon=True)
+                for i in range(10)]
+        for thread in dead:
+            thread.start()
+        end = time.monotonic() + 2
+        while dns.pending_count < 10 and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(dns.workers_busy, 2)
+        started = time.monotonic()
+        self.assertEqual(dns.resolve_validated("fine.test", "10.0.0.2"), ["1.2.3.4"])
+        self.assertLess(time.monotonic() - started, 1)
+        release.set()
+        for thread in dead:
+            thread.join(5)
+        self.assertEqual((dns.pending_count, dns.workers_busy, dns._running), (0, 0, {}))
+
+    @staticmethod
+    def _quiet(function, *args):
+        try:
+            function(*args)
+        except Exception:
+            pass
+
+    def test_one_dead_destination_leaves_connections_to_the_others(self):
+        from unittest import mock
+        import frp_egress_runtime as RT
+
+        def connect(ip, port, _host, timeout):
+            if ip == "192.0.2.1":
+                time.sleep(timeout)
+                raise OSError("no answer")
+            return mock.sentinel.connection
+
+        total = threading.BoundedSemaphore(8)
+        with mock.patch.object(RT, "OUTBOUND_CONNECT_ATTEMPTS", 8):
+            place = RT.destination_place(total, "dead.test", 443, 8)
+            self.assertEqual(place.places.limit, 2)
+            errors = []
+
+            def dead():
+                try:
+                    RT.happy_eyeballs_connect(connect, ["192.0.2.1"], 443, "dead.test", total_timeout=1, connect_sem=total)
+                except OSError as exc:
+                    errors.append(type(exc))
+
+            threads = [threading.Thread(target=dead) for _ in range(10)]
+            for thread in threads:
+                thread.start()
+            time.sleep(0.2)
+            started = time.monotonic()
+            self.assertIs(RT.happy_eyeballs_connect(connect, ["192.0.2.2"], 443, "fine.test", connect_sem=total),
+                          mock.sentinel.connection)
+            self.assertLess(time.monotonic() - started, 0.5)
+            for thread in threads:
+                thread.join(5)
+        self.assertEqual(errors.count(RT.ConnectBudgetError), 8)
+        self.assertEqual(place.places.used, {})
+        for _ in range(8):
+            self.assertTrue(total.acquire(blocking=False), "every place was given back")
+
     def test_option_b_policy_revoked_closes_session(self):
         hello = build_client_hello("allowed.test")
         s = socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5)
@@ -2027,20 +2195,7 @@ class EgressHardeningFeatureTests(unittest.TestCase):
             s.settimeout(3)
             first = s.recv(4096)
             self.assertTrue(first.startswith(b"HTTP/1.1 200"), first[:80])
-            from drlink_control_plane import ControlPlane
-            import drlink_v24 as v24
-
-            plane = ControlPlane(str(self.root))
-            try:
-                for name in ("allow-http", "allow-https", "allow-https-alt", "allow-dual-https"):
-                    # Last enabled Internet WHITELIST disable → DENY ALL requires confirm.
-                    v24.set_access_rule(
-                        plane, "internet", name, enabled=False, confirm=True
-                    )
-                plane.compile_runtime()
-            finally:
-                plane.close()
-            self.gw_state.cache.reload(force=True)
+            self._withdraw_access()
             # Wait for revalidation interval and expect peer close.
             s.settimeout(3)
             deadline = time.time() + 3.0

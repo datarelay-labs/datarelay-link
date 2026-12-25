@@ -181,12 +181,17 @@ def _recovery_for_operation(operation, role):
     )
 
 
+# Name and password in front of the host of any URL, for example of the customer proxy.
+_URL_LOGIN_RE = re.compile(r'(\b[a-z][a-z0-9+.-]*://)[^/\s"\'<>]*@', re.IGNORECASE)
+
+
 def redact(text):
     if not text:
         return ''
     text = str(text)
     text = _PEM_BLOCK_RE.sub('[redacted private key]', text)
     text = _redact_orphan_key_ends(text)
+    text = _URL_LOGIN_RE.sub(r'\1[redacted]@', text)
     text = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + '[redacted]', text)
     text = _BEARER_RE.sub(lambda m: m.group(1) + ' [redacted]', text)
     text = _FIELD_QUOTED_RE.sub(lambda m: m.group(1) + '"[redacted]"', text)

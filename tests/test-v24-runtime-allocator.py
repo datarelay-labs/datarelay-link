@@ -504,6 +504,22 @@ class RuntimeApplyRemoveTests(unittest.TestCase):
                 self.assertNotIn("rs-web", json.loads(state_path.read_text())["services"])
                 self.assertIn("remotePort = 6003", config.read_text())
 
+    def test_the_restricted_configuration_keeps_the_customer_proxy(self):
+        from drlink_control_db import ControlPlaneError
+        store = Path(self.tmp, "etc/frp/agent-proxy.json")
+        store.write_text(json.dumps({"version": 1, "url": "http://proxy.example.test:3128"}))
+        store.chmod(0o600)
+        self.assertTrue(runtime.apply_agent_runtime(self.plane, root=self.tmp)["ok"])
+        self.plane.conn.execute("UPDATE agent_remote_services SET delete_pending=1 WHERE name='web'")
+        self.plane.conn.commit()
+        with mock.patch.object(runtime, "_restart_frpc", side_effect=ControlPlaneError("activation failed")), \
+             mock.patch.object(runtime, "_stop_frpc_for_recovery"), \
+             mock.patch.object(runtime, "_supervised_invocation", return_value=""):
+            self.assertFalse(runtime.apply_agent_runtime(self.plane, root=self.tmp)["ok"])
+        written = Path(self.tmp, "etc/frp/frpc.toml").read_text()
+        self.assertNotIn("remotePort = 6010", written)
+        self.assertIn('transport.proxyURL = "http://proxy.example.test:3128"', written)
+
     def test_restrictive_hot_reload_failure_stops_without_old_reload(self):
         from drlink_control_db import ControlPlaneError
         config = Path(self.tmp, "etc/frp/frpc.toml")

@@ -334,7 +334,7 @@ def _native_server_runtime(root,unit,parent_pid):
     # A withdrawn/absent approval is valid but denies execution. Malformed
     # or foreign records must not be accepted at startup.
     _load_server_approval(base)
-    supervisor=JobSupervisor(str(jobroot))
+    supervisor=JobSupervisor(str(jobroot),keep_latest_output=True)
     try:
         supervisor._assert_native_root()
         supervisor.recover()
@@ -446,6 +446,7 @@ def serve_control_socket(path: str, root: str | None = None, *,
     for signum in (signal.SIGTERM, signal.SIGINT):
         previous_handlers[signum] = signal.signal(signum, request_shutdown)
     try:
+        bridge.start_job_sweeper()
         server.serve_forever(poll_interval=0.25)
     finally:
         for signum, handler in previous_handlers.items():

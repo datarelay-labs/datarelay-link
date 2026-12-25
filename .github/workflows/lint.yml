@@ -51,10 +51,14 @@ jobs:
       - name: Fast deterministic PR gate
         if: github.event_name == 'pull_request'
         run: bash tests/run-fast-pr.sh
-      - name: Live OS-account churn on the ephemeral runner (root)
+      - name: Tests that need root, systemd and the real relay binaries
         # Creates and deletes real local accounts. Runs only on this disposable hosted
-        # runner, never on a shared Link host; the test refuses to run where Link is installed.
-        run: sudo -E env "PATH=$PATH" GITHUB_ACTIONS=true DRLINK_REQUIRE_LIVE_ACCOUNT_TEST=1 python3 tests/test-approval-account-drift.py -v
+        # runner, never on a shared Link host. A skipped test fails here.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nginx libnginx-mod-stream
+          sudo systemctl disable --now nginx
+          sudo -E env "PATH=$PATH" GITHUB_ACTIONS=true bash tests/run-privileged.sh
       - name: Full local regression suite
         if: github.event_name != 'pull_request'
         run: ./tests/run-all.sh

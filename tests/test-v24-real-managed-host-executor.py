@@ -330,13 +330,17 @@ class RealManagedHostExecutorTests(unittest.TestCase):
             return job
         job=claim();lease=_RunningExecutionLease(self.agent_a_tmp,job,job['execution'],profile)
         lease.renew();self.assertTrue(lease.valid());self.assertEqual(lease.request['sequence'],1)
+        # The Agent whose answer was lost asks again with the same number.
+        self.assertEqual(mgmt.renew_uei_running_job_on_server(root=self.agent_a_tmp,request=lease.request)['state'],'active')
         with self.assertRaisesRegex(Exception,'digest or sequence'):
-            mgmt.renew_uei_running_job_on_server(root=self.agent_a_tmp,request=lease.request)
+            mgmt.renew_uei_running_job_on_server(root=self.agent_a_tmp,request=dict(lease.request,sequence=3))
         with self.assertRaisesRegex(Exception,'attempt unavailable'):
             mgmt.renew_uei_running_job_on_server(root=self.agent_b_tmp,request=dict(lease.request,sequence=2))
         with self.assertRaisesRegex(Exception,'digest or sequence'):
             mgmt.renew_uei_running_job_on_server(root=self.agent_a_tmp,request=dict(lease.request,sequence=2,grant_digest='0'*64))
         lease.renew();self.assertEqual(lease.request['sequence'],2)
+        with self.assertRaisesRegex(Exception,'digest or sequence'):
+            mgmt.renew_uei_running_job_on_server(root=self.agent_a_tmp,request=dict(lease.request,sequence=1))
         self.plane.conn.execute('UPDATE ai_policy_rules SET row_version=row_version+1 WHERE id=?',(rule,));self.plane.commit_if_autonomous()
         with self.assertRaisesRegex(Exception,'revoked or expired'):lease.renew()
         self.assertFalse(lease.valid())

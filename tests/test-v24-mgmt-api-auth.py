@@ -12,8 +12,10 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -1329,6 +1331,46 @@ class MgmtApiAuthTests(unittest.TestCase):
         )
         code, _payload = self._http("GET", "/v1/catalog", headers=headers, body=body)
         self.assertEqual(code, 403)
+
+    def test_a_wrong_clock_is_named_on_both_sides(self):
+        for shift, words in ((-10_020, "behind"), (10_020, "ahead")):
+            with self.subTest(shift=shift):
+                mgmt._AUTH_FAILURES_REPORTED.clear()
+                headers, *_ = _signed_headers(self.key_a, MACHINE_A, b"", MGMT.MGMT_OP_CATALOG_READ, "GET",
+                                              "/v1/catalog", ts=int(time.time()) + shift)
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code, answer = self._http("GET", "/v1/catalog", headers=headers, body=b"")
+                self.assertEqual((code, answer["error_class"]), (403, "CLOCK_SKEW"))
+                self.assertIn("timestamp outside allowed window", out.getvalue())
+                local = mgmt.datetime.now(mgmt.timezone.utc) + timedelta(seconds=shift)
+                clock = mock.Mock(wraps=mgmt.datetime)
+                clock.now.return_value = local
+                with mock.patch.object(mgmt, "datetime", clock), self.assertRaises(mgmt.MgmtSyncError) as raised:
+                    mgmt._raise_http_auth_error(code, answer["error"])
+                self.assertIn("clock of this host differs from the DRLink Server by 167 minutes (it is %s)" % words,
+                              str(raised.exception))
+                self.assertNotIn("may need to be re-enrolled", str(raised.exception))
+
+    def test_refusals_are_logged_once_per_reason(self):
+        mgmt._AUTH_FAILURES_REPORTED.clear()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            for reason in ("invalid signature", "invalid signature", "unknown client\nidentity"):
+                self.assertEqual(mgmt._public_auth_error(reason)["error_class"], "AUTH_FAILED")
+        self.assertEqual(out.getvalue().splitlines(), ["WARNING: management request refused: invalid signature",
+                                                       "WARNING: management request refused: unknown client identity"])
+
+    def test_a_local_problem_is_not_a_refusal_of_the_server(self):
+        with mock.patch.object(mgmt, "_agent_identity", return_value={}), self.assertRaises(mgmt.MgmtSyncError) as raised:
+            mgmt._sign_request_headers("GET", "https://server.test/v1/catalog", b"")
+        self.assertIn("client-state.json", str(raised.exception))
+        with mock.patch.object(mgmt, "_agent_identity", return_value={"machine_id": MACHINE_A}), \
+                mock.patch.object(mgmt, "_identity_key_path", return_value=Path("/nonexistent/key")), \
+                self.assertRaises(mgmt.MgmtSyncError) as raised:
+            mgmt._sign_request_headers("GET", "https://server.test/v1/catalog", b"")
+        self.assertIn("/nonexistent/key", str(raised.exception))
+        self.assertNotIn("re-enroll", str(raised.exception))
 
     def test_MGMT_AUTH_TIMESTAMP_FUTURE_REJECT(self):
         body = b""

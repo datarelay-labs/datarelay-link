@@ -86,6 +86,13 @@ ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC = float(
     os.environ.get('FRP_ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC', '8')
 )
 ALLOCATOR_MAX_CONCURRENT = 32
+# One address, also a large site behind NAT, leaves a quarter of the places to the others.
+ALLOCATOR_MAX_PER_SOURCE = 24
+# A download has half of the places at most and the time that the installers allow for it.
+ALLOCATOR_ARTIFACT_DOWNLOADS = threading.BoundedSemaphore(ALLOCATOR_MAX_CONCURRENT // 2)
+ALLOCATOR_ARTIFACT_TIMEOUT_SEC = 130
+# Slowest request body that is accepted, in bytes per second.
+ALLOCATOR_MIN_BODY_RATE = 32 * 1024
 _REQUEST_SLOTS = threading.BoundedSemaphore(ALLOCATOR_MAX_CONCURRENT)
 # Installer relays are long-lived and share the allocator worker pool with
 # enrollment and management APIs. Keep a fixed part of that pool available to
@@ -3308,10 +3315,11 @@ class Allocator:
         return script
 
     def open_bootstrap_install_grant(self, body, *, peer_host, plane):
-        """Issue pre-Python installer authority from one live Zero-Touch ticket.
+        """Issue installer authority before enrollment from one live Zero-Touch command.
 
-        The ticket is checked and bound to this machine but not consumed. The
-        grant scope comes only from Server configuration for the selected OS
+        Its ticket is checked and bound to this machine but not consumed; a
+        command with a locator needs the signed claim of the key that registered
+        with it. The grant scope comes only from Server configuration for the OS
         family; caller-provided repositories are deliberately ignored.
         """
         if INSTALL_GRANT is None or MGMT_SYNC is None:
@@ -3320,12 +3328,17 @@ class Allocator:
             payload = json.loads(body.decode('utf-8'))
             if not isinstance(payload, dict):
                 raise ValueError('invalid JSON')
-            presented = str(payload.get('ticket') or '')
-            parsed = parse_bootstrap_ticket(presented)
-            if not parsed:
+            claim = {key: value for key, value in payload.items() if key != 'os_family'} if 'locator' in payload else None
+            parsed = parse_bootstrap_ticket(str(payload.get('ticket') or ''))
+            if not parsed and claim is None:
                 return self._invalid_ticket_response()
             raw_machine_id = str(payload.get('machine_id') or '').strip()
-            if MID is not None:
+            if claim is not None:
+                try:
+                    machine_id, _hostname, _pem, fingerprint = self._entry_claim_identity('install-grant', claim)
+                except (ValueError, TypeError, KeyError, RuntimeError):
+                    return self._invalid_ticket_response()
+            elif MID is not None:
                 machine_id = MID.validate_machine_id(raw_machine_id, required=True)
             else:
                 machine_id = raw_machine_id
@@ -3346,23 +3359,34 @@ class Allocator:
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             return 400, api_error(str(exc) or 'invalid installation grant request', 'AUTH_FAILED')
 
-        ticket_id, ticket_secret = parsed
         now = int(time.time())
-        holder_id = 'bootstrap:' + hashlib.sha256(
-            (ticket_id + ':' + machine_id).encode('utf-8')
-        ).hexdigest()
         try:
             with LOCK:
                 with self.registry_lock():
-                    self.cleanup_expired_bootstrap_tickets(
-                        keep_id=ticket_id, force=True, already_locked=True
-                    )
-                    record, path = self.load_bootstrap(ticket_id)
-                    if not bootstrap_wrap_matches_record(
-                            'bt1.%s.%s' % (ticket_id, ticket_secret), record):
-                        return self._invalid_ticket_response()
-                    if 'entry_approval' in record or not isinstance(record.get('bt1_wrapped'), dict):
-                        return self._invalid_ticket_response()
+                    if claim is not None:
+                        record, path = self._entry_active_ticket(claim['locator'])
+                        if record is None:
+                            return self._invalid_ticket_response()
+                        approval = record['entry_approval']
+                        candidate = (approval.get('candidates') or {}).get(fingerprint)
+                        if (approval.get('approved') != {'machine_id': machine_id, 'fingerprint': fingerprint} or
+                                not isinstance(candidate, dict) or candidate.get('challenge') != claim['nonce']):
+                            return self._invalid_ticket_response()
+                        ticket_id = record['id']
+                    else:
+                        ticket_id, ticket_secret = parsed
+                        self.cleanup_expired_bootstrap_tickets(
+                            keep_id=ticket_id, force=True, already_locked=True
+                        )
+                        record, path = self.load_bootstrap(ticket_id)
+                        if not bootstrap_wrap_matches_record(
+                                'bt1.%s.%s' % (ticket_id, ticket_secret), record):
+                            return self._invalid_ticket_response()
+                        if 'entry_approval' in record or not isinstance(record.get('bt1_wrapped'), dict):
+                            return self._invalid_ticket_response()
+                    holder_id = 'bootstrap:' + hashlib.sha256(
+                        (ticket_id + ':' + machine_id).encode('utf-8')
+                    ).hexdigest()
                     if record.get('revoked_at'):
                         return 403, api_error('bootstrap ticket has been revoked',
                                               'BOOTSTRAP_TICKET_REVOKED')
@@ -3396,7 +3420,7 @@ class Allocator:
                     if enrollment_bound and enrollment_bound != machine_id:
                         return 409, api_error('enrollment authority is bound to another machine',
                                               'BOOTSTRAP_TICKET_BOUND')
-                    if not bound:
+                    if not bound and claim is None:
                         record['bound_machine_id'] = machine_id
                         self.save_bootstrap(path, record)
                     store = INSTALL_GRANT.store_path_for(plane)
@@ -5123,6 +5147,24 @@ def make_handler(allocator):
             except OSError:
                 pass
 
+        def _transfer_must_end_in(self, seconds):
+            limit = getattr(self.server, 'transfer_must_end_in', None)
+            if limit is not None:
+                limit(seconds)
+
+        def handle_one_request(self):
+            self._transfer_must_end_in(ALLOCATOR_REQUEST_TIMEOUT_SEC)
+            super().handle_one_request()
+
+        def parse_request(self):
+            accepted = super().parse_request()
+            size = self.headers.get('Content-Length', '') if accepted else ''
+            # Until the body is here; without one the request is complete.
+            self._transfer_must_end_in(
+                ALLOCATOR_REQUEST_TIMEOUT_SEC + min(int(size), 1 << 26) / ALLOCATOR_MIN_BODY_RATE
+                if size.isascii() and size.isdigit() and int(size) else None)
+            return accepted
+
         def finish(self):
             if not getattr(self, '_deferred_response', False):
                 super().finish()
@@ -5197,6 +5239,7 @@ def make_handler(allocator):
                     else self.rfile.read(length))
             if len(body) != length:
                 raise OSError("incomplete management request body")
+            self._transfer_must_end_in(None)
             return body
 
         def _reject_request_body(self, code, data, declared_length,
@@ -5392,14 +5435,29 @@ def make_handler(allocator):
                 msg = QA.missing_artifact_error()
                 self._send_bootstrap_headers(404, 'text/plain; charset=utf-8', msg)
                 return True
-            data = file_path.read_bytes()
-            self.send_response(200)
-            self.send_header('Content-Type', QA.content_type_for(file_path))
-            self.send_header('Content-Length', str(len(data)))
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('Cache-Control', 'no-store')
-            self.end_headers()
-            self.wfile.write(data)
+            if not ALLOCATOR_ARTIFACT_DOWNLOADS.acquire(blocking=False):
+                with (BOUNDED.parked_slot() if BOUNDED is not None else nullcontext(True)) as waiting:
+                    if not (waiting and ALLOCATOR_ARTIFACT_DOWNLOADS.acquire(timeout=20)):
+                        waiting = False
+                if not waiting:
+                    self.send_response(503)
+                    self.send_header('Retry-After', '10')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return True
+            try:
+                data = file_path.read_bytes()
+                self._transfer_must_end_in(ALLOCATOR_ARTIFACT_TIMEOUT_SEC)
+                self.send_response(200)
+                self.send_header('Content-Type', QA.content_type_for(file_path))
+                self.send_header('Content-Length', str(len(data)))
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(data)
+                self._transfer_must_end_in(None)
+            finally:
+                ALLOCATOR_ARTIFACT_DOWNLOADS.release()
             return True
 
         def _with_slot(self, fn):
@@ -5967,6 +6025,7 @@ def make_allocator_server(allocator, host, port, context):
 
     class AllocatorServer(BOUNDED.BoundedThreadingMixIn, HTTPServer):
         max_concurrent = ALLOCATOR_MAX_CONCURRENT
+        max_per_source = ALLOCATOR_MAX_PER_SOURCE
         request_timeout = float(ALLOCATOR_REQUEST_TIMEOUT_SEC)
         handshake_timeout = float(ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC)
         daemon_threads = True

@@ -288,8 +288,8 @@ def _validate_service_object_item(item: dict) -> dict:
             % (name, item.get("type"))
         )
     result = {"name": name, "type": stype, "port": _parse_port(item.get("port"), name)}
-    if "application" in item:
-        result["application"] = v24.validate_service_application(stype, item["application"])
+    if "application" in item:  # null takes the application away
+        result["application"] = None if item["application"] is None else v24.validate_service_application(stype, item["application"])
     return result
 
 
@@ -676,7 +676,7 @@ def _validate_access_rule(item: dict, *, family: str) -> dict:
             out["job_timeout_seconds"] = cap
         if "execution" in item:
             try:
-                out["execution"] = v24.normalize_uei_execution_binding(item["execution"])
+                out["execution"] = None if item["execution"] is None else v24.normalize_uei_execution_binding(item["execution"])
             except ControlPlaneError as exc:
                 _bundle_error("Rule '%s': %s" % (name, exc))
         if "paths" in item:
@@ -1311,13 +1311,21 @@ _APPLY_DELETE_ORDER = {
 
 
 def _ordered_v24_changes(changes: Iterable[dict]) -> list[dict]:
-    """Return the exact dependency order used by dry-run and real Apply."""
+    """Return the exact dependency order used by dry-run and real Apply.
+
+    Rules and services go first and objects and groups last: what still uses one
+    may be changed to another in the same Bundle. Only a name that is used again
+    for something else has to be free before.
+    """
     items = list(changes)
-    delete_first = [c for c in items if c.get("op") in ("DELETE", "RESET")]
-    delete_first.sort(key=lambda c: _APPLY_DELETE_ORDER.get(c.get("kind"), 100))
+    deletes = [c for c in items if c.get("op") in ("DELETE", "RESET")]
+    deletes.sort(key=lambda c: _APPLY_DELETE_ORDER.get(c.get("kind"), 100))
     others = [c for c in items if c.get("op") not in ("DELETE", "RESET")]
     others.sort(key=lambda c: _APPLY_CREATE_ORDER.get(c.get("kind"), 100))
-    return delete_first + others
+    reused = {str(c.get("name") or "").lower() for c in others}
+    late = [c for c in deletes if _APPLY_DELETE_ORDER.get(c.get("kind"), 0) >= _APPLY_DELETE_ORDER["permission-group"]
+            and str(c.get("name") or "").lower() not in reused]
+    return [c for c in deletes if c not in late] + others + late
 
 
 def _refresh_agent_bundle_catalog(plane: ControlPlane) -> None:
@@ -2619,7 +2627,8 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
         else:
             v24.set_service_object(
                 plane, name, type=item.get("type"), port=int(item.get("port")),
-                application=item.get("application"), oneshot=True
+                application=item.get("application"), oneshot=True,
+                clear_application="application" in item and item["application"] is None,
             )
     elif kind == "service-group":
         if op == "DELETE":
@@ -2685,6 +2694,7 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                     permission=item.get("permission"),
                     paths=item.get("paths") if "paths" in item else None,
                     execution=item.get("execution"),
+                    clear_execution="execution" in item and item["execution"] is None,
                     **({"job_timeout_seconds": item["job_timeout_seconds"]}
                        if "job_timeout_seconds" in item else {}),
                     enabled=bool(enabled),
@@ -2863,6 +2873,17 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str, *, pending_
         ):
             reconcile_named_list(key)
 
+        # An export omits what is not set. Rolling back means taking it away again.
+        def clear_later_additions(target_items, current_items, cleared):
+            now = {str(item.get("name") or "").lower(): item for item in current_items or [] if isinstance(item, dict)}
+            for item in target_items or []:
+                if isinstance(item, dict) and str(item.get("state") or "").strip().lower() != "absent":
+                    present = now.get(str(item.get("name") or "").lower(), {})
+                    for field, nothing in cleared.items():
+                        if field in present:
+                            item.setdefault(field, nothing)
+
+        clear_later_additions(body.get("serviceObjects"), current_body.get("serviceObjects"), {"application": None})
         for key in ("remoteAccess", "internetAccess", "aiAccess"):
             target_section = body.get(key)
             current_section = current_body.get(key)
@@ -2878,6 +2899,8 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str, *, pending_
             if isinstance(current_section, dict):
                 current_rules = list(current_section.get("rules") or [])
             target_rules = list(target_section.get("rules") or [])
+            clear_later_additions(target_rules, current_rules,
+                                  {"expires": "never", **({"execution": None, "job_timeout_seconds": None} if key == "aiAccess" else {})})
             target_names = {
                 str(item.get("name") or "").strip().lower()
                 for item in target_rules

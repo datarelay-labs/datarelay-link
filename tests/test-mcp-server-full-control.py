@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -805,6 +806,34 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         self.assertTrue(self.bridge.call_tool(self.principal,"server_run",args).get("isError"))
         print("UEI Server-self: public Bridge, selected UID, literal argv, file operations, durable reopen, stdin/EOF, stop, owner/rule/profile denial PASS",flush=True)
 
+    def test_a_command_may_remove_the_directory_it_started_in(self):
+        import drlink_v24 as v24
+        from types import SimpleNamespace
+        started=self.root/"work"/"job"
+        started.mkdir(parents=True)
+        account=SimpleNamespace(name="ops",uid=1000,approved_identity="id",roots=(str(self.root/"work"),))
+        runtime=full.NativeServerRuntime(supervisor=mock.Mock(),profile_reader=lambda:{},policy_root=str(self.root))
+        runtime.profile_snapshot=lambda:({},{"ops":account})
+        patterns=[[str(self.root)+"/work/**"]]
+        def grant(_plane,**request):
+            allowed=request["validate_operand"]("ops",patterns[0],request["operand"])
+            return {"action":"ALLOW" if allowed else "DENY","winner":{"id":"rule","row_version":1},
+                    "patterns":patterns[0],"execution_identity":None}
+        with mock.patch.object(v24,"resolve_ai_execution_grant",side_effect=grant):
+            owner=self.principal["id"]
+            evidence=dict(rule_id="rule",rule_version=1,patterns=patterns[0],execution_identity=None)
+            binding={"version":1,"kind":"server-self","account":"ops","uid":1000,"identity":"id",
+                     "profile_digest":full.identity_digest({}),"capability":"exec","operand":str(started),**evidence}
+            self.assertTrue(runtime._current(owner,binding))
+            started.rmdir()
+            self.assertFalse(runtime._current(owner,binding),"a new command needs its directory")
+            self.assertTrue(runtime._current(owner,binding,launched=True))
+            self.assertFalse(runtime._current(owner,dict(binding,operand="/elsewhere"),launched=True))
+            patterns[0]=["/elsewhere/**"]
+            self.assertFalse(runtime._current(owner,dict(binding,patterns=patterns[0]),launched=True))
+            patterns[0]=evidence["patterns"];account.roots=("/elsewhere",)
+            self.assertFalse(runtime._current(owner,binding,launched=True))
+
     @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
                          "protected Server approval fixture requires Linux root")
     def test_uei_server_approval_transaction_and_legacy_fence(self):
@@ -1028,7 +1057,8 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
                     "execution_recovery_epoch":"b"*64}))
                 evidence=journal.read_bytes()
                 with self.assertRaisesRegex(restore.RestoreError,"interrupted UEI restore"):
-                    restore.assert_execution_restore_floor(self.root,candidate,withdraw=True)
+                    restore.assert_execution_restore_floor(self.root,candidate)
+                self.assertTrue(restore.assert_execution_restore_floor(self.root,candidate,withdraw=True))
                 result=subprocess.run(["bash",str(repo/"tools/frp-project-update"),
                     "--source",str(repo),"--check"],env=dict(os.environ,
                     FRP_SERVER_TEST_ROOT=str(self.root),FRP_RELEASE_CHANNEL="development"),
@@ -1043,13 +1073,13 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
                 installed.mkdir(parents=True)
                 shutil.copy2(repo/"lib/drlink_control_db.py",installed)
                 with self.assertRaisesRegex(restore.RestoreError,"current UEI execution history is missing"):
-                    restore.assert_execution_restore_floor(lost,candidate,withdraw=True)
+                    restore.assert_execution_restore_floor(lost,candidate)
+                self.assertTrue(restore.assert_execution_restore_floor(lost,candidate,withdraw=True))
                 broken=lost/"var/lib/drlink/drlink.db";broken.parent.mkdir(parents=True)
                 broken.write_bytes(b"not sqlite")
-                with self.assertRaisesRegex(restore.RestoreError,"execution recovery preflight unavailable"):
-                    restore.assert_execution_restore_floor(lost,candidate,withdraw=True)
-                with self.assertRaisesRegex(restore.RestoreError,"RECOVERY_REQUIRED"):
-                    restore._assert_execution_quiescent(lost)
+                with self.assertRaisesRegex(restore.RestoreError,"missing or unreadable"):
+                    restore.assert_execution_restore_floor(lost,candidate)
+                self.assertTrue(restore.assert_execution_restore_floor(lost,candidate,withdraw=True))
                 self.assertEqual(broken.read_bytes(),b"not sqlite")
             finally:candidate_plane.close()
 

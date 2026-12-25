@@ -16,6 +16,7 @@ import drlink_transitions as _transitions
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -293,6 +294,7 @@ OAUTH_REFRESH_RETRY_SECONDS = 60  # a repeated request whose answer got lost, no
 PKCE_CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 PKCE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 CIMD_FETCH_TIMEOUT = 8
+_CIMD_FETCHES = threading.BoundedSemaphore(4)
 CIMD_REFRESH_SECONDS = 24 * 3600
 CIMD_FETCH_MAX_BYTES = 5 * 1024  # IETF CIMD draft recommended maximum
 # Extra special-use destinations beyond ipaddress "public" flags (CGNAT, docs, etc.).
@@ -1836,6 +1838,8 @@ class ControlPlane:
                 self.conn.execute("RELEASE SAVEPOINT " + savepoint)
             raise
 
+    _reviewed_impacts = None  # a list while a wizard collects what its batch would have asked
+
     def _mutate(
         self,
         command: str,
@@ -1856,6 +1860,8 @@ class ControlPlane:
             )
             if needs_confirm and not self._batch_mode:
                 raise ConfirmationRequired(self._format_impact(impact), impact)
+            if needs_confirm and self._reviewed_impacts is not None:
+                self._reviewed_impacts.append(impact)
         if self._batch_mode:
             owns_transaction = not self.conn.in_transaction
             if owns_transaction:
@@ -2116,13 +2122,6 @@ class ControlPlane:
         if row:
             return row
         rows = self.conn.execute(
-            "SELECT * FROM clients WHERE id LIKE ?", (text + "%",)
-        ).fetchall()
-        if len(rows) == 1:
-            return rows[0]
-        if len(rows) > 1:
-            raise ControlPlaneError("multiple clients matched")
-        rows = self.conn.execute(
             "SELECT * FROM clients WHERE lower(label) = lower(?)", (text,)
         ).fetchall()
         if len(rows) == 1:
@@ -2146,7 +2145,15 @@ class ControlPlane:
                 return self.conn.execute(
                     "SELECT * FROM clients WHERE id = ?", (ep["client_id"],)
                 ).fetchone()
-        return None
+        # A name comes first. What is left may be the beginning of a Host ID.
+        if not re.fullmatch(r"[0-9A-Za-z-]{8,}", text):
+            return None
+        rows = self.conn.execute(
+            "SELECT * FROM clients WHERE substr(id, 1, ?) = ?", (len(text), text)
+        ).fetchall()
+        if len(rows) > 1:
+            raise ControlPlaneError("multiple clients matched")
+        return rows[0] if rows else None
 
     def require_client(self, selector: str) -> sqlite3.Row:
         row = self.get_client(selector)
@@ -2971,6 +2978,10 @@ class ControlPlane:
                     other_client = bool(link and link["client_id"] and link["client_id"] != client_id)
                     if existing_named["status"] == "orphaned" or other_client:
                         name = client_id[:8] if client_id[:8] != endpoint_name else ("ep-" + client_id[:10])
+                elif existing_named or self.get_object_group(endpoint_name):
+                    # The operator uses this name for a Network Object or Group. It
+                    # keeps it; an installation must not fail on that.
+                    name = "%s-%s" % (endpoint_name, client_id[:8])
                 if self.get_object_group(name):
                     raise ControlPlaneError(
                         "ERROR:\nPublic name '%s' is already used by a Network Group.\n\n"
@@ -4294,35 +4305,6 @@ class ControlPlane:
 
         return self._mutate("set %s-access order" % plane, "move rule", write)
 
-    def unset_rule_ref(self, plane: str, name: str, field: str, token: str) -> dict:
-        rule = self._require_rule(plane, name)
-        kind, ref = self.resolve_ref(token)
-        table = "rule_sources" if field == "source" else "rule_destinations"
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM %s WHERE rule_id = ? AND ref_kind = ? AND ref_id = ?" % table,
-                (rule["id"], kind, ref["id"]),
-            )
-            return {"entity": {"type": "%s-access" % plane, "id": rule["id"], "name": name}, "operation": "unset-%s" % field}
-
-        return self._mutate("unset %s-access %s" % (plane, field), "unset rule ref", write)
-
-    def unset_rule_service(self, plane: str, name: str, protocol: str, port: int) -> dict:
-        rule = self._require_rule(plane, name)
-        proto = str(protocol).lower()
-        if proto in ("https", "http"):
-            proto = "tcp"
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM rule_services WHERE rule_id = ? AND protocol = ? AND port = ?",
-                (rule["id"], proto, int(port)),
-            )
-            return {"entity": {"type": "%s-access" % plane, "id": rule["id"], "name": name}, "operation": "unset-service"}
-
-        return self._mutate("unset %s-access service" % plane, "unset service", write)
-
     def unset_rule(
         self, plane: str, name: str, *, confirm: Optional[bool] = None
     ) -> dict:
@@ -5247,7 +5229,21 @@ class ControlPlane:
             "implicit": winner is None,
             "reason": reason,
             "effective": action,
+            # Without its addresses a name cannot match these rules; with them it might.
+            "address_rules": bool(
+                action == "DENY" and normalized_candidates is None and str(pol["mode"]).lower() == "whitelist"
+                and str(pol["enforcement"]).lower() == "enabled" and any(
+                    src_ok and svc_ok and self._rule_has_address_destination(rule_row["id"])
+                    for rule_row, (_view, src_ok, svc_ok, _managed) in facts)),
         }
+
+    def _rule_has_address_destination(self, rule_id: str) -> bool:
+        for ref in self.conn.execute("SELECT ref_kind, ref_id FROM rule_destinations WHERE rule_id = ?", (rule_id,)).fetchall():
+            objects = (self.conn.execute("SELECT * FROM objects WHERE id = ?", (ref["ref_id"],)).fetchall()
+                       if ref["ref_kind"] == "object" else self._expand_group_members(ref["ref_id"], set()))
+            if any(obj["type"] != "fqdn" for obj in objects):
+                return True
+        return False
 
     def format_internet_explain(self, result: dict, *, dns: Optional[dict] = None) -> str:
         lines = [
@@ -5880,9 +5876,24 @@ class ControlPlane:
         deadline = time.monotonic() + CIMD_FETCH_TIMEOUT
         sock = socket.create_connection((peer, port), timeout=CIMD_FETCH_TIMEOUT)
         try:
-            ssock = context.wrap_socket(sock, server_hostname=host)
+            ssock = context.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
         except Exception:
             sock.close()
+            raise
+
+        def give_up():
+            with contextlib.suppress(OSError):
+                socket.socket.shutdown(ssock, socket.SHUT_RDWR)
+
+        # A timeout counts from the last byte; this one counts from the start.
+        limit = threading.Timer(max(0.0, deadline - time.monotonic()), give_up)
+        limit.daemon = True
+        limit.start()
+        try:
+            ssock.do_handshake()
+        except Exception:
+            limit.cancel()
+            ssock.close()
             raise
         conn = http.client.HTTPSConnection(host, port, timeout=CIMD_FETCH_TIMEOUT, context=context)
         conn.sock = ssock
@@ -5913,6 +5924,7 @@ class ControlPlane:
             headers = {str(k).lower(): str(v) for k, v in resp.getheaders()}
             return int(resp.status), headers, b"".join(chunks)
         finally:
+            limit.cancel()
             try:
                 conn.close()
             except OSError:
@@ -5920,6 +5932,37 @@ class ControlPlane:
                 pass
 
     def _fetch_cimd_document(self, url: str) -> dict:
+        """Fetch the document in one of a few places, within one time limit from the first lookup to the last byte.
+
+        The address is chosen by whoever asks. A peer that answers slowly must not take
+        the workers that sign-ins and tokens of others need.
+        """
+        if not _CIMD_FETCHES.acquire(blocking=False):
+            raise ControlPlaneError("too many applications are being looked up; try again in a moment")
+        done: queue.SimpleQueue = queue.SimpleQueue()
+
+        def fetch():
+            try:
+                done.put((self._read_cimd_document(url), None))
+            except Exception as exc:
+                done.put((None, exc))
+            finally:
+                _CIMD_FETCHES.release()
+
+        try:
+            threading.Thread(target=fetch, name="drlink-cimd", daemon=True).start()
+        except BaseException:
+            _CIMD_FETCHES.release()
+            raise
+        try:
+            document, failure = done.get(timeout=CIMD_FETCH_TIMEOUT + 2)
+        except queue.Empty:
+            raise ControlPlaneError("CIMD metadata fetch took too long") from None
+        if failure is not None:
+            raise failure
+        return document
+
+    def _read_cimd_document(self, url: str) -> dict:
         """Fetch CIMD JSON with SSRF-safe destination pinning (no redirect follow)."""
         requested = self._cimd_exact_identifier(url)
         parsed = self._cimd_validate_request_url(requested)
@@ -6180,6 +6223,16 @@ class ControlPlane:
 
         return self._mutate("set ai-identity %s oauth-redirect" % name, "configure credential", write)
 
+    def _oauth_pending_full(self, client_id: str, source: str) -> str:
+        """Whose limit allows no further waiting request, or "". Empty ``source`` (not HTTP) has no limit of its own."""
+        waiting = lambda where="", *values: int(self.conn.execute(  # noqa: E731
+            "SELECT COUNT(*) FROM ai_oauth_pending" + where, values).fetchone()[0])
+        if waiting(" WHERE client_id = ?", client_id) >= OAUTH_PENDING_MAX_PER_CLIENT:
+            return "client"
+        if source and waiting(" WHERE source_addr = ?", source) >= OAUTH_PENDING_MAX_PER_SOURCE:
+            return "source"
+        return "global" if waiting() >= OAUTH_PENDING_MAX_GLOBAL else ""
+
     def create_oauth_pending(
         self,
         *,
@@ -6204,7 +6257,13 @@ class ControlPlane:
             # A client that describes itself at its URL can change or withdraw a redirect there.
             dcr_known = known is not None and (
                 not known["metadata_url"] or known["created_at"] > self._iso_plus_seconds(-CIMD_REFRESH_SECONDS))
-        if not dcr_known and str(client_id).startswith("https://"):
+            fetch = not dcr_known and str(client_id).startswith("https://")
+            if fetch:
+                self._sweep_expired_oauth_pending()
+                full = self._oauth_pending_full(client_id, str(source or "").strip())
+                if full:
+                    raise OAuthPendingCapacityError(full)
+        if fetch:
             cimd_doc = self._fetch_cimd_document(client_id)
         pending_id = _new_id("oap")
         completion_token = secrets.token_urlsafe(32)
@@ -6225,35 +6284,11 @@ class ControlPlane:
             self.conn.execute("BEGIN IMMEDIATE")
             try:
                 self._sweep_expired_oauth_pending()
-                per_client = int(
-                    self.conn.execute(
-                        "SELECT COUNT(*) AS n FROM ai_oauth_pending WHERE client_id = ?",
-                        (client_id,),
-                    ).fetchone()["n"]
-                )
-                per_source = 0
-                if admission_source:
-                    per_source = int(
-                        self.conn.execute(
-                            "SELECT COUNT(*) AS n FROM ai_oauth_pending WHERE source_addr = ?",
-                            (admission_source,),
-                        ).fetchone()["n"]
-                    )
-                total = int(self.conn.execute("SELECT COUNT(*) AS n FROM ai_oauth_pending").fetchone()["n"])
-                if (
-                    per_client >= OAUTH_PENDING_MAX_PER_CLIENT
-                    or (admission_source and per_source >= OAUTH_PENDING_MAX_PER_SOURCE)
-                    or total >= OAUTH_PENDING_MAX_GLOBAL
-                ):
+                full = self._oauth_pending_full(client_id, admission_source)
+                if full:
                     # Persist expiry reclamation even when the new row is refused.
                     self._commit_open_transaction()
-                    if per_client >= OAUTH_PENDING_MAX_PER_CLIENT:
-                        scope = "client"
-                    elif admission_source and per_source >= OAUTH_PENDING_MAX_PER_SOURCE:
-                        scope = "source"
-                    else:
-                        scope = "global"
-                    raise OAuthPendingCapacityError(scope)
+                    raise OAuthPendingCapacityError(full)
                 self.conn.execute(
                     "INSERT INTO ai_oauth_pending(id, principal_id, client_id, redirect_uri, code_challenge, resource, scope, state, "
                     "created_at, completion_token, status, expires_at, decision_at, consumed_at, code_plain, source_addr) "
@@ -6433,7 +6468,9 @@ class ControlPlane:
             now = utc_now_iso()
             self.conn.execute(
                 "UPDATE ai_principals SET auth_mode = 'oauth', oauth_subject = COALESCE(NULLIF(oauth_subject, ''), ?), "
-                "row_version = row_version + 1, updated_at = ? WHERE id = ?",
+                "row_version = row_version + 1, updated_at = ? WHERE id = ? "
+                # What does not change must not end the running jobs of this identity.
+                "AND (auth_mode IS NOT 'oauth' OR COALESCE(oauth_subject, '') = '')",
                 (target["name"], now, target["id"]),
             )
             principal_id = target["id"]
@@ -6783,31 +6820,29 @@ class ControlPlane:
     ) -> Optional[dict]:
         self._assert_oauth_client_secret(client_id, client_secret)
         digest = hashlib.sha256(str(refresh_token or "").encode("utf-8")).hexdigest()
-        now = utc_now_iso()
+        # The old token ends, and the new ones exist, together or not at all.
+        with self._db_lock, self.batch():
+            return self._exchange_refresh_token(digest, client_id, resource, utc_now_iso())
+
+    def _exchange_refresh_token(self, digest: str, client_id: str, resource: str, now: str) -> Optional[dict]:
         row = self.conn.execute(
             "SELECT t.* FROM ai_oauth_tokens t "
             "JOIN ai_principals p ON p.id = t.principal_id "
-            "WHERE t.token_hash = ? AND t.kind = 'refresh' AND t.revoked_at IS NULL "
+            "WHERE t.token_hash = ? AND t.kind = 'refresh' AND t.client_id = ? "
             "AND t.expires_at > ? AND p.enabled = 1 "
             "AND lower(p.credential_status) IN ('verified', 'active')",
-            (digest, now),
+            (digest, str(client_id or ""), now),
         ).fetchone()
+        if row is not None and row["revoked_at"] is not None and not self._answer_was_lost(row):
+            row = None
         if row is None:
             self._end_replayed_oauth_family(digest, client_id)
             return None
-        if str(row["client_id"] or "") != str(client_id or ""):
-            return None
         stored = str(row["resource"] or "")
-        wanted = str(resource or stored)
-        if wanted != stored:
+        if str(resource or stored) != stored:
             return None
-        # Claim the presented refresh token atomically before anything is issued. The SELECT
-        # above only validates; two requests (threads or Bridge worker processes) can both
-        # pass it, and only one of them may redeem the token (AUD-21 D7).
-        claimed = self._claim_oauth_row(
-            "ai_oauth_tokens", "token_hash", digest, "revoked_at", "kind = 'refresh' AND revoked_at IS NULL", now)
-        if claimed is None:
-            return None
+        if row["revoked_at"] is None:
+            self.conn.execute("UPDATE ai_oauth_tokens SET revoked_at = ? WHERE token_hash = ?", (now, digest))
         # Rotate: the tokens of this sign-in end, not those of another one of the same application.
         self._revoke_oauth_family(row, now)
         return self.issue_oauth_access_token(
@@ -6819,6 +6854,22 @@ class ControlPlane:
             rotated_from=digest,
             scope="drlink.ai offline_access",
         )
+
+    def _answer_was_lost(self, row) -> bool:
+        """A client repeats an exchange at once when no answer arrived; what was issued then is still unused.
+
+        It gets new tokens and the unused ones end. After that moment, or when one of
+        the issued tokens has been used or revoked, the old one is worth nothing.
+        """
+        if row["family"] is None or row["revoked_at"] < self._iso_plus_seconds(-OAUTH_REFRESH_RETRY_SECONDS):
+            return False
+        issued = self.conn.execute(
+            "SELECT 1 FROM ai_oauth_tokens WHERE rotated_from = ? AND kind = 'refresh' AND revoked_at IS NULL",
+            (row["token_hash"],)).fetchone()
+        used = self.conn.execute(
+            "SELECT 1 FROM ai_oauth_tokens WHERE family = ? AND kind = 'access' AND created_at >= ? AND used_at IS NOT NULL",
+            (row["family"], row["revoked_at"])).fetchone()
+        return issued is not None and used is None
 
     def _revoke_oauth_family(self, row, now: str) -> None:
         """End one sign-in: every token that goes back to the same authorization."""
@@ -6875,6 +6926,9 @@ class ControlPlane:
         stored = str(row["resource"] or "")
         if str(resource or "") != stored:
             return None
+        if row["used_at"] is None:  # proves that the answer with this token arrived
+            self.conn.execute("UPDATE ai_oauth_tokens SET used_at = ? WHERE token_hash = ?", (now, digest))
+            self.commit_if_autonomous()
         return self.conn.execute("SELECT * FROM ai_principals WHERE id = ?", (row["principal_id"],)).fetchone()
 
     def authenticate_principal(self, token: str, resource: Optional[str] = None) -> Optional[sqlite3.Row]:
@@ -7559,7 +7613,9 @@ class ControlPlane:
             envelope=dict(grant,job_id=row['id'],attempt_id=row['attempt_id'],claim_token=row['claim_token'],
                           deadline_at=row['deadline_at'],issued_at=row['claimed_at'])
             digest=hashlib.sha256(json.dumps(envelope,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest()
-            if digest!=request['grant_digest'] or request['sequence']!=row['uei_lease_sequence']+1:
+            if digest!=request['grant_digest'] or not (
+                    # An Agent that lost the answer asks again with the number that was already accepted.
+                    max(1,row['uei_lease_sequence'])<=request['sequence']<=row['uei_lease_sequence']+1):
                 raise ControlPlaneError('Execution renewal digest or sequence changed')
             now=datetime.now(timezone.utc);until=row['uei_lease_until']
             try:
@@ -9109,16 +9165,23 @@ class ControlPlane:
                 ),
             )
 
-    def list_ai_activity(self, *, principal: Optional[str] = None, endpoint: Optional[str] = None) -> list[dict]:
+    AI_ACTIVITY_LIMIT = 200
+
+    def list_ai_activity(self, *, principal: Optional[str] = None, endpoint: Optional[str] = None,
+                         capabilities=None) -> list[dict]:
+        """The latest entries that match, newest first; at most ``AI_ACTIVITY_LIMIT``."""
         sql = "SELECT * FROM ai_activity WHERE 1=1"
         args: list[Any] = []
+        if capabilities is not None:
+            sql += " AND capability IN (%s)" % ",".join("?" * len(capabilities))
+            args.extend(capabilities)
         if principal:
             sql += " AND principal_name = ?"
             args.append(principal)
         if endpoint:
             sql += " AND endpoint_name = ?"
             args.append(endpoint)
-        sql += " ORDER BY id DESC LIMIT 200"
+        sql += " ORDER BY id DESC LIMIT %d" % self.AI_ACTIVITY_LIMIT
         out = []
         for row in self.conn.execute(sql, args):
             out.append(dict(row))
@@ -9387,7 +9450,8 @@ class ControlPlane:
             mcp = self.mcp_endpoint_status()
             extra.append("MCP Public Endpoint : %s" % (
                 "Healthy" if mcp["remote_ready"] else (
-                    "Not configured" if mcp["public_url"] == "Not configured" else "Warning"
+                    "Not configured" if mcp["public_url"] == "Not configured" else (
+                        self._mcp_service_problem(mcp) or "Warning")
                 )
             ))
             extra.append("Authentication      : %s" % mcp["authentication"])
@@ -9463,12 +9527,31 @@ class ControlPlane:
             return "https://%s/mcp" % host
         return "https://%s:%s/mcp" % (host, port)
 
+    MCP_UNCHECKED = "Configured (not checked)"
+
+    def _mcp_backend_state(self, bind: str) -> str:
+        """Whether the MCP service answers now. Configured says nothing about a service that stopped."""
+        import http.client
+        if self.root and str(self.root) != "/":
+            return self.MCP_UNCHECKED  # the files of another system; its service is not here
+        host, _, port = bind.rpartition(":")
+        connection = http.client.HTTPConnection(host, int(port), timeout=2)
+        try:
+            connection.request("GET", "/healthz")
+            status = connection.getresponse().status
+        except (OSError, http.client.HTTPException) as exc:
+            LOG.debug("MCP service check failed (%s)", type(exc).__name__)
+            return "Not answering"
+        finally:
+            connection.close()
+        return "Healthy" if status == 200 else "Not ready (HTTP %d)" % status
+
     def mcp_endpoint_status(self) -> dict:
         st = self.status()
         cfg = self._read_server_config()
         public_url = self.mcp_public_url(cfg)
         bind = "127.0.0.1:6103"
-        backend = "Healthy" if st.get("mcp_configured") else "Not configured"
+        backend = self._mcp_backend_state(bind) if st.get("mcp_configured") else "Not configured"
         frontend_conf = None
         if self.root:
             frontend_conf = Path(self.root) / "etc" / "drlink" / "frontend.conf"
@@ -9506,7 +9589,7 @@ class ControlPlane:
             "authentication": " / ".join(modes) or "Not configured",
             "auth_model": MCP_AUTH_MODEL,
             "frontend_routed": routed,
-            "remote_ready": bool(routed and public_url != "Not configured" and st.get("mcp_configured")),
+            "remote_ready": bool(routed and public_url != "Not configured" and backend in ("Healthy", self.MCP_UNCHECKED)),
         }
 
     def _native_mcp_runtime_settings(self) -> dict | None:
@@ -9725,6 +9808,12 @@ class ControlPlane:
         lines.append("Operator settings   : see docs/SERVER_NATIVE_MCP.md; explicit local opt-in required")
         return lines
 
+    def _mcp_service_problem(self, mcp: dict) -> str:
+        """What is wrong when the MCP service itself does not serve; empty otherwise."""
+        if mcp["backend"] in ("Healthy", "Not configured", self.MCP_UNCHECKED):
+            return ""
+        return "Critical (the MCP service is not serving: %s; see: systemctl status drlink-mcp-bridge)" % mcp["backend"]
+
     def _mcp_verification_layers(self, mcp: dict, status: dict) -> list[str]:
         """Separate what was checked from what was only stored, and what is next to run (read-only)."""
         routed = bool(mcp.get("frontend_routed"))
@@ -9735,6 +9824,8 @@ class ControlPlane:
             endpoint = "Critical (/mcp is not routed by the HTTPS frontend)"
         elif not configured:
             endpoint = "Warning (public URL is not configured)"
+        elif self._mcp_service_problem(mcp):
+            endpoint = self._mcp_service_problem(mcp)
         else:
             endpoint = "Healthy"
         readiness = str(status.get("readiness") or "Unknown")
@@ -9782,7 +9873,8 @@ class ControlPlane:
             lines.append("MCP Public Endpoint : Warning")
             lines.append("Reason              : Public URL is not configured (direct mode has no 443 MCP frontend)")
         else:
-            lines.append("MCP Public Endpoint : %s" % ("Healthy" if public_ok else "Warning"))
+            lines.append("MCP Public Endpoint : %s" % (
+                self._mcp_service_problem(mcp) or ("Healthy" if public_ok else "Warning")))
         lines.append("Backend             : %s" % mcp["backend"])
         lines.append("Backend Bind        : %s" % mcp["bind"])
         lines.append("Public URL          : %s" % mcp["public_url"])

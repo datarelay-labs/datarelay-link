@@ -32,6 +32,8 @@ OUTBOUND_CONNECT_ATTEMPTS = int(
     os.environ.get("FRP_EGRESS_OUTBOUND_CONNECT_ATTEMPTS", "64")
 )
 _OUTBOUND_CONNECT_SEM = threading.BoundedSemaphore(max(1, OUTBOUND_CONNECT_ATTEMPTS))
+# One destination that does not answer leaves the other attempts to the others.
+DESTINATION_CONNECT_SHARE = 4
 DEFAULT_DNS_PENDING_LIMIT = 64
 DEFAULT_DNS_WORKERS = 8
 DNS_TIMEOUT = 5.0
@@ -245,6 +247,66 @@ def default_connect(ip: str, port: int, hostname: str, timeout: float) -> socket
     return sock
 
 
+class ConnectBudgetError(OSError):
+    """No connection attempt was made: all places were taken until the deadline."""
+
+
+class _DestinationPlaces:
+    """The process-wide connection attempts, of which one destination gets a part."""
+
+    def __init__(self, total, limit):
+        self.total, self.limit = total, limit
+        self.changed = threading.Condition()
+        self.used: dict = {}
+
+    def place(self, destination):
+        return _DestinationPlace(self, destination)
+
+
+class _DestinationPlace:
+    def __init__(self, places, destination):
+        self.places, self.destination = places, destination
+
+    def acquire(self, blocking=True, timeout=None):
+        places, key = self.places, self.destination
+        end = None if timeout is None else time.monotonic() + timeout
+        with places.changed:
+            free = lambda: places.used.get(key, 0) < places.limit  # noqa: E731
+            if not (free() or (blocking and places.changed.wait_for(free, timeout))):
+                return False
+            places.used[key] = places.used.get(key, 0) + 1
+        left = None if end is None else max(0, end - time.monotonic())
+        if places.total.acquire(blocking=blocking, timeout=left if blocking else None):
+            return True
+        self._leave()
+        return False
+
+    def _leave(self):
+        places = self.places
+        with places.changed:
+            places.used[self.destination] -= 1
+            if not places.used[self.destination]:
+                del places.used[self.destination]
+            places.changed.notify_all()
+
+    def release(self):
+        self.places.total.release()
+        self._leave()
+
+
+_DESTINATION_PLACES: dict = {}
+_DESTINATION_PLACES_LOCK = threading.Lock()
+
+
+def destination_place(total, hostname, port, attempts=OUTBOUND_CONNECT_ATTEMPTS):
+    """The part of ``total`` that attempts to reach one destination may use."""
+    with _DESTINATION_PLACES_LOCK:
+        known = _DESTINATION_PLACES.get("places")
+        if known is None or known.total is not total:
+            known = _DESTINATION_PLACES["places"] = _DestinationPlaces(total, max(1, attempts // DESTINATION_CONNECT_SHARE))
+    return known.place((str(hostname).lower(), int(port)))
+
+
 class DnsResolver:
     """Bounded DNS worker pool with coalescing and validated-only caches.
 
@@ -273,7 +335,8 @@ class DnsResolver:
         self._lock = threading.Lock()
         self._pending = 0
         self._workers_busy = 0
-        self._queue: deque[str] = deque()
+        self._queue: deque[tuple[str, str]] = deque()
+        self._running: dict[str, int] = {}  # lookups at work for each source
         self._inflight: dict[str, threading.Event] = {}
         self._inflight_result: dict[str, object] = {}
         self._pos: dict[str, tuple[float, list[str]]] = {}
@@ -299,7 +362,13 @@ class DnsResolver:
         with self._lock:
             return len(self._neg)
 
-    def resolve_validated(self, hostname: str) -> list[str]:
+    def known(self, hostname: str) -> bool:
+        """True when an answer is at hand, so that nothing would be asked."""
+        with self._lock:
+            pos = self._pos.get(str(hostname).lower().strip())
+            return bool(pos and pos[0] > time.monotonic())
+
+    def resolve_validated(self, hostname: str, source: str = "") -> list[str]:
         host = str(hostname).lower().strip()
         now = time.monotonic()
         ev: Optional[threading.Event] = None
@@ -324,7 +393,7 @@ class DnsResolver:
                 self._inflight[host] = ev
                 self._inflight_result.pop(host, None)
                 self._pending += 1
-                self._queue.append(host)
+                self._queue.append((host, source))
                 self._dispatch_unlocked()
 
         assert ev is not None
@@ -345,14 +414,39 @@ class DnsResolver:
                 return list(result)
         raise EG.EgressError("DNS resolution failed")
 
+    def _next_unlocked(self) -> Optional[tuple[str, str]]:
+        """The oldest lookup of the source with the fewest at work. No source gets more than half of the workers."""
+        best = None
+        for item in self._queue:
+            busy = self._running.get(item[1], 0)
+            if (not item[1] or busy < max(1, self.worker_limit // 2)) and (best is None or busy < best[0]):
+                best = (busy, item)
+        if best is None:
+            return None
+        self._queue.remove(best[1])
+        return best[1]
+
+    def _finished_unlocked(self, source: str) -> None:
+        self._workers_busy = max(0, self._workers_busy - 1)
+        self._pending = max(0, self._pending - 1)
+        left = self._running.get(source, 0) - 1
+        if left > 0:
+            self._running[source] = left
+        else:
+            self._running.pop(source, None)
+
     def _dispatch_unlocked(self) -> None:
-        while self._queue and self._workers_busy < self.worker_limit:
-            host = self._queue.popleft()
+        while self._workers_busy < self.worker_limit:
+            item = self._next_unlocked()
+            if item is None:
+                return
+            host, source = item
             self._workers_busy += 1
+            self._running[source] = self._running.get(source, 0) + 1
             try:
                 threading.Thread(
                     target=self._run_job,
-                    args=(host,),
+                    args=(host, source),
                     name=f"drlink-dns-{host[:48]}",
                     daemon=True,
                 ).start()
@@ -360,8 +454,7 @@ class DnsResolver:
                 # Thread creation can fail under OS resource pressure.
                 # Release the reservation and wake every coalesced waiter
                 # with a bounded negative result; never leave a dead slot.
-                self._workers_busy -= 1
-                self._pending -= 1
+                self._finished_unlocked(source)
                 self._cache_negative_unlocked(host, "DNS worker unavailable")
                 self._inflight_result.pop(host, None)
                 event = self._inflight.pop(host, None)
@@ -374,7 +467,7 @@ class DnsResolver:
             for k, _ in sorted(self._neg.items(), key=lambda kv: kv[1][0])[:64]:
                 self._neg.pop(k, None)
 
-    def _run_job(self, host: str) -> None:
+    def _run_job(self, host: str, source: str = "") -> None:
         err: Optional[BaseException] = None
         validated: Optional[list[str]] = None
         try:
@@ -383,8 +476,7 @@ class DnsResolver:
         except Exception as exc:  # noqa: BLE001 — surface to waiters fail-closed
             err = exc
         with self._lock:
-            self._workers_busy = max(0, self._workers_busy - 1)
-            self._pending = max(0, self._pending - 1)
+            self._finished_unlocked(source)
             ev = self._inflight.pop(host, None)
             if err is not None:
                 self._cache_negative_unlocked(host, str(err))
@@ -415,11 +507,16 @@ def happy_eyeballs_connect(
     """Race validated IPv6/IPv4 candidates only. First success wins; losers closed."""
     if not validated_ips:
         raise OSError("no validated addresses")
-    sem = connect_sem if connect_sem is not None else _OUTBOUND_CONNECT_SEM
+    sem = destination_place(connect_sem if connect_sem is not None else _OUTBOUND_CONNECT_SEM, hostname, port)
     if native_io is not None and connect_fn is default_connect:
-        return native_io.connect(validated_ips, port, timeout=total_timeout,
-            stagger=stagger, max_candidates=max_candidates, semaphore=sem,
-            cancelled=cancelled)
+        try:
+            return native_io.connect(validated_ips, port, timeout=total_timeout,
+                stagger=stagger, max_candidates=max_candidates, semaphore=sem,
+                cancelled=cancelled)
+        except OSError as exc:
+            if "budget exhausted" in str(exc):
+                raise ConnectBudgetError(str(exc)) from exc
+            raise
     # Explicit internal fixture connectors are not replaced with real network
     # dials. Installed native mode always uses the canonical default connector.
     v6 = [ip for ip in validated_ips if ":" in ip]
@@ -450,15 +547,16 @@ def happy_eyeballs_connect(
         if not acquired:
             with lock:
                 winner.setdefault("errors", []).append(
-                    OSError("outbound connect attempt budget exhausted")
+                    ConnectBudgetError("outbound connect attempt budget exhausted")
                 )
             return
         try:
             if stop.is_set():
                 return
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining < 0.05:  # too late for an attempt that could succeed
                 return
+            winner["attempted"] = True
             sock = connect_fn(ip, port, hostname, remaining)
             with lock:
                 if "sock" not in winner and not stop.is_set():
@@ -502,6 +600,8 @@ def happy_eyeballs_connect(
         if "sock" in winner:
             return winner["sock"]
         errs = winner.get("errors") or []
+    if not winner.get("attempted"):
+        raise ConnectBudgetError("outbound connect attempt budget exhausted")
     if errs:
         raise errs[-1]
     raise OSError("connect failed")
@@ -750,6 +850,20 @@ def session_still_authorized(
     return True
 
 
+def emit_policy_revoked(cache: Optional[PolicyCache], session: Optional[dict], cfg: Optional[dict]) -> None:
+    """Record that a connection was ended because the policy no longer allows it."""
+    if session is None or cfg is None:
+        return
+    snap = cache.engine.snapshot() if cache is not None else None
+    EG.emit_conn_log({
+        "timestamp": EG.utc_now_iso(),
+        **{key: session.get(key) for key in (
+            "connection_id", "session_id", "source_ip", "hostname", "port", "protocol", "method", "profile_id", "relay_id")},
+        "decision": EG.DECISION_DENY, "reason": EG.REASON_POLICY_REVOKED, "outcome": EG.AUDIT_POLICY_REVOKED,
+        "policy_generation": int(snap.generation) if snap is not None else -1,
+    }, cfg=cfg)
+
+
 def relay_bidirectional(
     client: socket.socket,
     upstream: socket.socket,
@@ -823,28 +937,7 @@ def relay_bidirectional(
                     pass
         if code == 3:
             outcome = EG.AUDIT_POLICY_REVOKED
-            if cache is not None and session is not None and cfg is not None:
-                snap = cache.engine.snapshot()
-                cur_gen = int(snap.generation) if snap is not None else -1
-                EG.emit_conn_log(
-                    {
-                        "timestamp": EG.utc_now_iso(),
-                        "connection_id": session.get("connection_id"),
-                        "session_id": session.get("session_id"),
-                        "source_ip": session.get("source_ip"),
-                        "hostname": session.get("hostname"),
-                        "port": session.get("port"),
-                        "protocol": session.get("protocol"),
-                        "method": session.get("method"),
-                        "profile_id": session.get("profile_id"),
-                        "relay_id": session.get("relay_id"),
-                        "decision": EG.DECISION_DENY,
-                        "reason": EG.REASON_POLICY_REVOKED,
-                        "outcome": outcome,
-                        "policy_generation": cur_gen,
-                    },
-                    cfg=cfg,
-                )
+            emit_policy_revoked(cache, session, cfg)
             return outcome
         if code == 1:
             return EG.AUDIT_UPSTREAM_CLOSED
@@ -895,28 +988,7 @@ def relay_bidirectional(
                     last_revalidate = now
                     if not _still_ok():
                         outcome = EG.AUDIT_POLICY_REVOKED
-                        if cfg is not None and session is not None:
-                            snap = cache.engine.snapshot() if cache is not None else None
-                            cur_gen = int(snap.generation) if snap is not None else -1
-                            EG.emit_conn_log(
-                                {
-                                    "timestamp": EG.utc_now_iso(),
-                                    "connection_id": session.get("connection_id"),
-                                    "session_id": session.get("session_id"),
-                                    "source_ip": session.get("source_ip"),
-                                    "hostname": session.get("hostname"),
-                                    "port": session.get("port"),
-                                    "protocol": session.get("protocol"),
-                                    "method": session.get("method"),
-                                    "profile_id": session.get("profile_id"),
-                                    "relay_id": session.get("relay_id"),
-                                    "decision": EG.DECISION_DENY,
-                                    "reason": EG.REASON_POLICY_REVOKED,
-                                    "outcome": EG.AUDIT_POLICY_REVOKED,
-                                    "policy_generation": cur_gen,
-                                },
-                                cfg=cfg,
-                            )
+                        emit_policy_revoked(cache, session, cfg)
                         return outcome
             elif cache is not None and session is not None:
                 now = time.monotonic()

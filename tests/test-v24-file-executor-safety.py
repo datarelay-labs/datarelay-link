@@ -287,5 +287,56 @@ class ServerLocalExecutorTests(_TempTree):
         self.assertEqual(target.read_bytes(), b"")
 
 
+class ReplacedFileTests(_TempTree):
+    """A write replaces the content. Who may read or run the file stays as it was."""
+
+    def replace(self, name, mode):
+        path = self.scope / name
+        if mode is not None:
+            path.write_text("old")
+            path.chmod(mode)
+        agent.write_file(str(path), b"new", [str(self.scope) + "/**"])
+        self.assertEqual(path.read_bytes(), b"new")
+        return path.stat()
+
+    def test_permissions_stay_and_a_new_file_is_private(self):
+        with patch.object(agent, "open_native_file_ops", return_value=None):
+            self.assertEqual(self.replace("page", 0o644).st_mode & 0o7777, 0o644)
+            self.assertEqual(self.replace("script", 0o755).st_mode & 0o7777, 0o755)
+            self.assertEqual(self.replace("new", None).st_mode & 0o7777, 0o600)
+
+    def test_a_group_of_the_account_stays(self):
+        others = [group for group in os.getgroups() if group != os.getegid()]
+        if not others:
+            self.skipTest("the account has one group")
+        path = self.scope / "shared"
+        path.write_text("old")
+        os.chown(path, -1, others[0])
+        with patch.object(agent, "open_native_file_ops", return_value=None):
+            agent.write_file(str(path), b"new", [str(self.scope) + "/**"])
+        self.assertEqual(path.stat().st_gid, others[0])
+
+    def test_an_owner_that_cannot_be_kept_refuses_the_write(self):
+        path = self.scope / "theirs"
+        path.write_text("old")
+        real = os.stat
+
+        def theirs(name, *args, **kwargs):
+            info = real(name, *args, **kwargs)
+            if name == "theirs":
+                values = list(info)
+                values[4] = info.st_uid + 1
+                info = os.stat_result(values, {"st_mode": info.st_mode})
+            return info
+
+        with patch.object(agent, "open_native_file_ops", return_value=None), \
+                patch.object(agent.os, "stat", theirs), \
+                patch.object(agent.os, "fchown", side_effect=PermissionError):
+            with self.assertRaisesRegex(ControlPlaneError, "nothing was written"):
+                agent.write_file(str(path), b"new", [str(self.scope) + "/**"])
+        self.assertEqual(path.read_text(), "old")
+        self.assertEqual(sorted(p.name for p in self.scope.iterdir()), ["theirs"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

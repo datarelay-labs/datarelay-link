@@ -1496,7 +1496,8 @@ def _apply_agent_runtime_serialized(
                 safe_toml = render_frpc_toml_text(
                     server=server, server_port=server_port, token=token,
                     host_id=host_id, services=safe_services, transport=transport,
-                    ca_file=ca_file, reload_admin=hot_reload_admin)
+                    ca_file=ca_file, reload_admin=hot_reload_admin,
+                    customer_proxy=customer_proxy)
                 validate_frpc_toml_text(safe_toml)
                 _atomic_write_text(prev_toml, safe_toml)
                 _write_agent_state_keeping_approval(prev_state_path, safe_state)

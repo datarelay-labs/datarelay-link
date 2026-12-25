@@ -391,7 +391,7 @@ def handle_tcp_client(
         hostname = decision.get("hostname")
         port = int(decision.get("port"))
         try:
-            validated = state.dns.resolve_validated(hostname)
+            validated = state.dns.resolve_validated(hostname, source_ip)
             if state.native_broker is not None:
                 current, cfg = _authorize_fixed_tcp_isolated(
                     state, relay_id, source_ip, candidate_ips=validated)
@@ -452,7 +452,8 @@ def handle_tcp_client(
                 cfg=cfg,
             )
             return
-        except OSError:
+        except OSError as exc:
+            busy = isinstance(exc, RT.ConnectBudgetError)
             EG.emit_conn_log(
                 {
                     "timestamp": EG.utc_now_iso(),
@@ -464,8 +465,8 @@ def handle_tcp_client(
                     "profile_id": decision.get("profile_id"),
                     "relay_id": relay_id,
                     "decision": EG.DECISION_DENY,
-                    "reason": EG.REASON_CONNECT_FAILURE,
-                    "outcome": EG.AUDIT_CONNECT_FAILURE,
+                    "reason": EG.REASON_RESOURCE_LIMIT if busy else EG.REASON_CONNECT_FAILURE,
+                    "outcome": EG.AUDIT_RESOURCE_LIMIT if busy else EG.AUDIT_CONNECT_FAILURE,
                     "policy_generation": decision.get("policy_generation"),
                 },
                 cfg=cfg,
@@ -602,16 +603,27 @@ def ipaddress_compress(ip: str) -> str:
 def _session_still_authorized(state: TcpEgressState, session: dict) -> bool:
     # Revalidation shares the same isolated authorization path as initial
     # admission; concurrent session checks must never reuse one SQLite cursor.
-    decision, _cfg = _authorize_fixed_tcp_isolated(
-        state, session.get("relay_id") or "", session["source_ip"], admitted=True,
-    )
-    if decision.get("decision") != RP.DECISION_ALLOW:
+    decision = _connected_target_decision(state, session)
+    if decision is None:
         return False
     gen = decision.get("policy_generation")
     if gen is not None:
         state.update_session_generation(session["session_id"], int(gen))
         session["policy_generation"] = int(gen)
     return True
+
+
+def _connected_target_decision(state: TcpEgressState, session: dict):
+    """The current decision for the address this session is connected to; None when it is no longer the relay's."""
+    peer = session.get("connected_ip")
+    decision, _cfg = _authorize_fixed_tcp_isolated(
+        state, session.get("relay_id") or "", session["source_ip"], admitted=True, candidate_ips=[peer] if peer else [])
+    if (not peer or decision.get("decision") != EG.DECISION_ALLOW
+            or decision.get("hostname") != session["hostname"]
+            or decision.get("port") != session["port"]
+            or peer not in {RT.normalize_ip(ip) for ip in decision.get("authorized_candidates") or []}):
+        return None
+    return decision
 
 
 def _native_fixed_tcp_revision(state, session, client_peer, upstream_peer, revision):
@@ -622,14 +634,8 @@ def _native_fixed_tcp_revision(state, session, client_peer, upstream_peer, revis
         or RT.normalize_ip(upstream_peer[0]) != session.get("connected_ip")
         or upstream_peer[1] != session["port"]):
         return None
-    decision, _cfg = _authorize_fixed_tcp_isolated(
-        state, session["relay_id"], session["source_ip"], admitted=True,
-        candidate_ips=[session["connected_ip"]])
-    if (decision.get("decision") != EG.DECISION_ALLOW
-        or decision.get("hostname") != session["hostname"]
-        or decision.get("port") != session["port"]
-        or session["connected_ip"] not in {
-            RT.normalize_ip(ip) for ip in decision.get("authorized_candidates") or []}):
+    decision = _connected_target_decision(state, session)
+    if decision is None:
         return None
     generation = decision.get("policy_generation")
     return generation if type(generation) is int and generation >= revision else None

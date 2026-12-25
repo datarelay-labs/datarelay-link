@@ -731,6 +731,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
             "session_id": "test-revocation",
             "relay_id": self.relay_id,
             "source_ip": "127.0.0.1",
+            "hostname": "fixed.test", "port": 443, "connected_ip": "8.8.8.8",
         }
         self.state.register_session(session)
         try:
@@ -749,6 +750,14 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
             self.assertFalse(TCP._session_still_authorized(self.state, session))
         finally:
             self.state.unregister_session(session["session_id"])
+
+    def test_a_session_ends_when_the_relay_gets_another_destination(self):
+        session = {"session_id": "moved", "relay_id": self.relay_id, "source_ip": "127.0.0.1",
+                   "hostname": "fixed.test", "port": 443, "connected_ip": "8.8.8.8", "policy_generation": 0}
+        self.assertTrue(TCP._session_still_authorized(self.state, dict(session)))
+        for change in ({"hostname": "former.test"}, {"port": 444}, {"connected_ip": ""}):
+            with self.subTest(change=change):
+                self.assertFalse(TCP._session_still_authorized(self.state, dict(session, **change)))
 
     def test_native_fixed_tcp_revalidates_pinned_target_against_real_policy(self):
         session = {"session_id": "native-fixture", "relay_id": self.relay_id,
@@ -808,6 +817,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
             "session_id": "test-expiry",
             "relay_id": self.relay_id,
             "source_ip": "127.0.0.1",
+            "hostname": "fixed.test", "port": 443, "connected_ip": "8.8.8.8",
         }
         self.state.register_session(session)
         try:

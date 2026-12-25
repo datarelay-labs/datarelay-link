@@ -87,6 +87,15 @@ class Store(unittest.TestCase):
         self.assertEqual(transport.load_customer_proxy(self.root), cfg)
         self.assertEqual(AP.parse_proxy_url, transport.parse_proxy_url)
 
+    def test_the_macos_agent_setting_is_found_by_the_management_connection(self):
+        import drlink_install_transport as transport
+        state = Path(self.root) / "Library/Application Support/drlink"
+        state.mkdir(parents=True)
+        (state / "client-state.json").write_text("{}")
+        cfg = AP.parse_proxy_url("http://proxy.example:3128")
+        self.assertEqual(AP.save_proxy(cfg, self.root).parent, state)
+        self.assertEqual(transport.load_customer_proxy(self.root), cfg)
+
     def test_recovery_transport_rejects_invalid_store(self):
         import drlink_install_transport as transport
         (Path(self.root) / "etc/frp/agent-proxy.json").write_text('{"version":1,"url":"socks5://proxy:5"}')

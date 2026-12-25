@@ -10,7 +10,9 @@ import base64
 import binascii
 import json
 import locale
+import logging
 import os
+import queue
 import random
 import signal
 import stat
@@ -127,13 +129,17 @@ def prepare_native_file_path(action, path, patterns):
     return resolved
 
 
+FILE_OWNER_ERROR = "the file belongs to another account or group, and this account cannot keep that; nothing was written"
+
+
 def native_file_result(action, path, payload, status, data, truncated):
     if status == -2 and action in ("read_file","download_file","delete_file"):
         raise LocalFileNotFound("File does not exist")
     if status:
         reason = {-3:"file too large",-4:"not a regular file",
                   -5:"file or directory changed while validating operation",
-                  -6:"hard-linked file denied",-7:"unsafe overwrite denied"}.get(
+                  -6:"hard-linked file denied",-7:"unsafe overwrite denied",
+                  -8:FILE_OWNER_ERROR}.get(
                       status,"file cannot be opened safely")
         raise ControlPlaneError(reason)
     if action in ("read_file","download_file"):
@@ -220,6 +226,15 @@ def write_file(path: str, content: bytes, patterns: list[str]) -> dict:
                 while view:
                     view = view[os.write(fd, view):]
                 os.fsync(fd)
+                if existing is not None:
+                    # Same file for everybody else: its owner, group and permissions stay.
+                    own = os.fstat(fd)
+                    if (own.st_uid, own.st_gid) != (existing.st_uid, existing.st_gid):
+                        try:
+                            os.fchown(fd, existing.st_uid, existing.st_gid)
+                        except OSError:
+                            raise ControlPlaneError(FILE_OWNER_ERROR) from None
+                    os.fchmod(fd, existing.st_mode & 0o777)
             finally:
                 os.close(fd)
             if existing is not None:
@@ -482,6 +497,11 @@ AI_AGENT_HOLD_HONOURED_FRACTION = 0.5
 LAUNCH_SETTLE_SECONDS = 5.0
 
 
+SHORT_WORKERS = 8
+SHORT_WORKERS_FOR_FOLLOW_UPS = 2
+SHORT_WORKER_IDLE_SECONDS = 5.0  # shorter than the Server keeps an idle connection
+
+
 def _renewable_worker_name(job_id):
     return 'drlink-renewable-attempt:%s' % job_id
 
@@ -520,6 +540,7 @@ class _RunningExecutionLease:
         with self.lock:self.revoked=True
 
     def renew(self):
+        """Ask the Server to go on. No answer ends nothing while the last one still holds: the next check asks again."""
         import drlink_mgmt_sync as mgmt
         with self.lock:
             started=time.monotonic()
@@ -544,6 +565,13 @@ class _RunningExecutionLease:
                 self.request=request
                 self.deadline=end
                 self.next_check=min(started+2,now+(end-now)/2)
+        except (mgmt.MgmtUnavailableError,mgmt.MgmtNoAnswerError):
+            with self.lock:
+                now=time.monotonic()
+                if self.revoked or now>=self.deadline:
+                    self.revoked=True
+                    raise
+                self.next_check=now+min(.5,(self.deadline-now)/2)
         except BaseException:
             self.revoke()
             raise
@@ -569,11 +597,19 @@ class AgentLoop:
         wait_ms: Optional[int] = None,
         job_supervisor=None,
         require_account_bound=False,
+        concurrent=False,
     ):
+        # Commands and file operations of one host do not wait for each other.
+        self._concurrent = bool(concurrent)
+        self._setup_lock = threading.Lock()
         self._job_supervisor = job_supervisor
         # Only bounded transport-task handles; durable job identity, process
         # ownership, quotas and receipts remain in the existing supervisor.
         self._renewable_workers = set()
+        self._short_workers = set()
+        self._short_idle = 0
+        self._short_jobs = queue.SimpleQueue()
+        self._short_lock = threading.Lock()
         self.base_url = (base_url or "").rstrip("/")
         self.token = token or ""
         self.agent_root = agent_root
@@ -797,7 +833,7 @@ class AgentLoop:
         path,_,_=runtime._read_protected_execution_state(self.agent_root)
         # Serialize setup changes through the existing owner lock while the
         # bounded one-shot operation executes; never hold across transport I/O.
-        with ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
+        with self._setup_lock,ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
             _,state,machine=runtime._read_protected_execution_state(self.agent_root)
             profile=runtime._approved_profile_from_state(state,machine)
             if profile is None or grant.get('client')!=machine:
@@ -895,7 +931,7 @@ class AgentLoop:
                 or not self._job_supervisor.owner_watchdog_ready()):
             raise ControlPlaneError('Native continuation unavailable')
         path,_,_=runtime._read_protected_execution_state(self.agent_root)
-        with ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
+        with self._setup_lock,ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
             _,state,machine=runtime._read_protected_execution_state(self.agent_root)
             profile=runtime._approved_profile_from_state(state,machine)
             public=mgmt.MGMT.canonicalize_pubkey_from_private(mgmt._identity_key_path(self.agent_root))
@@ -935,11 +971,11 @@ class AgentLoop:
         pending=(None,) if action=='job_poll' else (None,'STARTING')
         while (time.monotonic()<deadline and not self.stop_event.is_set()
                and any(worker.name==_renewable_worker_name(job_id) and worker.is_alive()
-                       for worker in self._renewable_workers)
+                       for worker in tuple(self._renewable_workers))
                and self._job_supervisor.launch_state(job_id) in pending):
             time.sleep(.05)
 
-    def _run_renewable_attempt(self,job):
+    def _run_attempt(self,job):
         # A distinct bounded transport task keeps signed renewals flowing
         # while the existing claim loop services other requests. It has no
         # authority to start another attempt or persist a second job record.
@@ -948,7 +984,7 @@ class AgentLoop:
             with agent_management_transport():
                 self._execute_claim(job)
         except Exception:
-            self._complete_with_retry(job['id'],{'result':'ERROR','error':'Renewable attempt transport unavailable'},
+            self._complete_with_retry(job['id'],{'result':'ERROR','error':'Attempt transport unavailable'},
                 claim_token=job.get('claim_token'),attempt_id=job.get('attempt_id'),deadline_at=job.get('deadline_at'))
 
     def run_once(self) -> int:
@@ -963,13 +999,52 @@ class AgentLoop:
                     self._complete_with_retry(job['id'],{'result':'DENY','error':'Renewable executor capacity unavailable'},
                         claim_token=job.get('claim_token'),attempt_id=job.get('attempt_id'),deadline_at=job.get('deadline_at'))
                     continue
-                worker=threading.Thread(target=self._run_renewable_attempt,args=(job,),
+                worker=threading.Thread(target=self._run_attempt,args=(job,),
                                         name=_renewable_worker_name(job['id']),daemon=True)
                 worker.start()
                 self._renewable_workers.add(worker)
-            else:
+            elif not (self._concurrent and self._account_bound_execution and self._hand_to_short_worker(job)):
                 self._execute_claim(job)
         return len(jobs)
+
+    def _hand_to_short_worker(self,job):
+        """False when all places are taken; the claim loop then does the work itself.
+
+        The last places are for reading, feeding and stopping jobs.
+        """
+        grant=job.get('execution')
+        follow_up=isinstance(grant,dict) and 'continuation' in grant
+        with self._short_lock:
+            self._short_workers={worker for worker in self._short_workers if worker.is_alive()}
+            if len(self._short_workers)-self._short_idle>=SHORT_WORKERS-(0 if follow_up else SHORT_WORKERS_FOR_FOLLOW_UPS):
+                return False
+            if self._short_idle:
+                self._short_idle-=1
+                self._short_jobs.put(job)
+            else:
+                worker=threading.Thread(target=self._run_short_attempts,args=(job,),name='drlink-short-attempts',daemon=True)
+                worker.start()
+                self._short_workers.add(worker)
+        return True
+
+    def _run_short_attempts(self,job):
+        """One attempt after the other over one connection, until there is nothing to do for a moment."""
+        from drlink_mgmt_sync import agent_management_transport
+        with agent_management_transport():
+            while True:
+                try:self._execute_claim(job)
+                except Exception:
+                    # The attempt ends at its deadline on the Server; the next one is unaffected.
+                    logging.getLogger("drlink.agent").warning("an attempt could not be reported")
+                with self._short_lock:self._short_idle+=1
+                try:job=self._short_jobs.get(timeout=SHORT_WORKER_IDLE_SECONDS)
+                except queue.Empty:
+                    with self._short_lock:
+                        if self._short_idle:
+                            self._short_idle-=1
+                            self._short_workers.discard(threading.current_thread())
+                            return
+                    job=self._short_jobs.get()  # handed over at the last moment
 
     def _execute_claim(self,job):
         job_id = job.get("id")
@@ -1014,7 +1089,7 @@ class AgentLoop:
         finally:
             self.stop_event.set()
             deadline=time.monotonic()+18
-            for worker in self._renewable_workers:
+            for worker in (*self._renewable_workers,*self._short_workers):
                 worker.join(timeout=max(0,deadline-time.monotonic()))
 
     def _run_loop(self) -> None:
@@ -1101,7 +1176,7 @@ def main(argv=None):
                 raise SystemExit("ERROR: installed watchdog requires the native Agent root")
             supervisor=default_supervisor(owner_watchdog=SystemdOwnerWatchdog())
         AgentLoop(agent_root=agent_root, wait_ms=AI_AGENT_CLAIM_WAIT_MS,job_supervisor=supervisor,
-                  require_account_bound=True).run()
+                  require_account_bound=True,concurrent=True).run()
         return
     if not args.url:
         raise SystemExit("ERROR: bearer-token mode requires --url / DRLINK_MCP_URL")

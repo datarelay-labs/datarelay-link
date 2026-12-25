@@ -562,6 +562,7 @@ def authorize_internet(
     base["candidate_ips"] = list(evaluation.get("candidate_ips") or [])
     base["authorized_candidates"] = list(evaluation.get("authorized_candidates") or [])
     base["candidate_results"] = list(evaluation.get("candidate_results") or [])
+    base["address_rules"] = bool(evaluation.get("address_rules"))
     base["ambiguous_managed_source_rules"] = list(
         evaluation.get("ambiguous_managed_source_rules") or []
     )

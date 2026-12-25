@@ -13,6 +13,7 @@ import contextlib
 import concurrent.futures
 from collections import OrderedDict, deque
 import http.client
+import ipaddress
 import json
 import logging
 import select
@@ -50,9 +51,15 @@ class BoundedThreadingMixIn:
     max_parked = DEFAULT_MAX_PARKED
     request_timeout = 30.0
     reject_callback = None
+    # Places one address can have at the same time, so that it cannot keep all others out (None: all).
+    max_per_source = None
 
     def __init__(self, *args, **kwargs):
         self._slot_sem = threading.BoundedSemaphore(int(self.max_concurrent))
+        self._sources_lock = threading.Lock()
+        self._sources = {}
+        self._transfers_lock = threading.Lock()
+        self._transfers = {}
         self._parked_lock = threading.Lock()
         self._parked = 0
         super().__init__(*args, **kwargs)
@@ -111,7 +118,48 @@ class BoundedThreadingMixIn:
         if gate is not None:
             gate.release()
 
+    def _count_source(self, source, step, limit=None):
+        """Count a place for ``source``; False when it already has ``limit`` of them."""
+        if source is None:
+            return True
+        with self._sources_lock:
+            count = self._sources.get(source, 0) + step
+            if limit is not None and count > limit:
+                return False
+            if count > 0:
+                self._sources[source] = count
+            else:
+                self._sources.pop(source, None)
+        return True
+
+    @staticmethod
+    def transfer_must_end_in(seconds):
+        """Cut this worker's connection off when the peer needs longer; None: the transfer is over.
+
+        A socket timeout starts again with each byte, so a peer could keep a place for hours.
+        """
+        server, sock = getattr(_current, "server", None), getattr(_current, "sock", None)
+        if server is None or sock is None:
+            return
+        with server._transfers_lock:
+            if seconds is None:
+                server._transfers.pop(sock, None)
+            else:
+                server._transfers[sock] = time.monotonic() + float(seconds)
+
+    def _cut_off_slow_transfers(self):
+        now = time.monotonic()
+        with self._transfers_lock:  # a worker takes its socket out before it closes it
+            for sock in [sock for sock, end in self._transfers.items() if end <= now]:
+                del self._transfers[sock]
+                try:
+                    # Not SSLSocket.shutdown: the worker is still using the TLS object.
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                except OSError as exc:
+                    _LOG.debug("slow transfer was already closed (%s)", type(exc).__name__)
+
     def service_actions(self):
+        self._cut_off_slow_transfers()
         from drlink_mcp_runtime import publish_runtime_metrics
         publish_runtime_metrics()
         deferred = getattr(self, "native_deferred", None)
@@ -184,7 +232,11 @@ class BoundedThreadingMixIn:
                 _LOG.warning("bounded server close after timeout setup failure also failed (%s)",
                              type(close_exc).__name__)
             return
-        acquired = self._slot_sem.acquire(blocking=False)
+        source = source_of(client_address) if self.max_per_source else None
+        acquired = self._count_source(source, 1, self.max_per_source)
+        if acquired and not self._slot_sem.acquire(blocking=False):
+            self._count_source(source, -1)
+            acquired = False
         if not acquired:
             try:
                 cb = getattr(self, "reject_callback", None)
@@ -198,6 +250,7 @@ class BoundedThreadingMixIn:
         def run():
             sock = request
             _current.server = self
+            _current.source = source
             _current.deferred = None
             completed = False
             try:
@@ -209,7 +262,12 @@ class BoundedThreadingMixIn:
                         close_quietly(sock)
                     return
                 try:
-                    self.finish_request(sock, client_address)
+                    _current.sock = sock
+                    try:
+                        self.finish_request(sock, client_address)
+                    finally:
+                        self.transfer_must_end_in(None)
+                        _current.sock = None
                 except Exception:
                     try:
                         self.handle_error(sock, client_address)
@@ -229,7 +287,9 @@ class BoundedThreadingMixIn:
                 deferred = _current.deferred
                 _current.deferred = None
                 _current.server = None
+                _current.source = None
                 self._slot_sem.release()
+                self._count_source(source, -1)
                 if deferred is not None:
                     activate, abort = deferred
                     if completed:
@@ -241,6 +301,7 @@ class BoundedThreadingMixIn:
         if pool is not None:
             if not pool.submit(run):
                 self._slot_sem.release()
+                self._count_source(source, -1)
                 close_quietly(request)
             return
 
@@ -251,6 +312,7 @@ class BoundedThreadingMixIn:
         except Exception:
             # run() never executes, so its finally-release never happens: give
             # the slot back here or capacity shrinks permanently.
+            self._count_source(source, -1)
             try:
                 self._slot_sem.release()
             except ValueError as exc:
@@ -524,14 +586,31 @@ def parked_slot() -> Iterator[bool]:
     if not server._try_park():
         yield False
         return
+    source = getattr(_current, "source", None)
     server._slot_sem.release()
+    server._count_source(source, -1)
     try:
         yield True
     finally:
         # Take the slot again before the caller continues. run()'s final
         # release then matches this acquire, so the count stays exact.
         server._slot_sem.acquire()
+        server._count_source(source, 1)
         server._unpark()
+
+
+def source_of(client_address):
+    """The address a limit is counted for: IPv6 by /64. None for this host, where a frontend speaks for everybody."""
+    try:
+        address = ipaddress.ip_address(str(client_address[0]).split("%", 1)[0])
+    except (ValueError, IndexError, TypeError):
+        return None
+    address = getattr(address, "ipv4_mapped", None) or address
+    if address.is_loopback:
+        return None
+    if address.version == 6:
+        return ipaddress.ip_network((address, 64), strict=False)
+    return address
 
 
 def close_quietly(sock: Optional[socket.socket]) -> None:

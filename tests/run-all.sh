@@ -557,8 +557,13 @@ python3 tests/test-mcp-overload-answer.py
 python3 tests/test-file-size-limit-transport.py
 python3 tests/test-remote-access-identity.py
 python3 tests/test-ai-permission-names.py
+python3 tests/test-slow-connections.py
+python3 tests/test-recovery-details.py
+python3 tests/test-install-precautions.py
 python3 tests/test-allocator-ca-single-certificate.py
 python3 tests/test-mcp-certificate-age.py
+python3 tests/test-agent-attempts.py
+python3 tests/test-managed-host-selection.py
 python3 tests/test-callback-server-overload.py
 python3 tests/test-service-log-links.py
 python3 tests/test-mcp-acceptance-contract.py

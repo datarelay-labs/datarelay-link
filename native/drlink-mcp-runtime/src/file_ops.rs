@@ -19,6 +19,7 @@ pub const UNSAFE: i32 = -4;
 pub const CHANGED: i32 = -5;
 pub const HARD_LINK: i32 = -6;
 pub const UNSAFE_OVERWRITE: i32 = -7;
+pub const OWNER: i32 = -8;
 
 type Result<T> = std::result::Result<T, i32>;
 
@@ -254,6 +255,18 @@ pub fn operate(op: u8, path: &[u8], input: &[u8]) -> Result<Output> {
             still_parent(&parts, fd)?;
             check_entry(fd, leaf, previous.as_ref(), true)?;
             check_entry(fd, &tmp, Some(&written), true)?;
+            if let Some(old) = previous.as_ref() {
+                // Same file for everybody else: its owner, group and permissions stay.
+                let raw = file.as_raw_fd();
+                if (written.st_uid, written.st_gid) != (old.st_uid, old.st_gid)
+                    && unsafe { libc::fchown(raw, old.st_uid, old.st_gid) } < 0
+                {
+                    return Err(OWNER);
+                }
+                if unsafe { libc::fchmod(raw, old.st_mode & 0o777) } < 0 {
+                    return Err(DENIED);
+                }
+            }
             if unsafe { libc::renameat(fd, tmp.as_ptr(), fd, leaf.as_ptr()) } < 0 {
                 return Err(DENIED);
             }
@@ -321,5 +334,38 @@ pub unsafe extern "C" fn drlink_file_op_v1(
             0
         }
         Err(code) => code,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_replaced_file_keeps_its_permissions_and_a_new_one_is_private() {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("drlink-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (leaf, before, after) in [
+            ("script", Some(0o755), 0o755),
+            ("page", Some(0o644), 0o644),
+            ("new", None, 0o600),
+        ] {
+            let path = dir.join(leaf);
+            if let Some(mode) = before {
+                std::fs::write(&path, "old").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            assert!(operate(WRITE, path.to_str().unwrap().as_bytes(), b"new").is_ok());
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+                after,
+                "{leaf}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Tests that need root, systemd, nginx and the real relay and frp binaries. In the other runs they
+# are skipped, and a skipped test is not a result. Here every skip is a failure.
+#
+# Creates accounts and system units. Only for a disposable host without an installed Data Relay Link.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+[[ "${GITHUB_ACTIONS:-}" == true || "${DRLINK_DISPOSABLE_HOST:-}" == 1 ]] || {
+  echo "ERROR: run this on a disposable host only (DRLINK_DISPOSABLE_HOST=1)." >&2; exit 2; }
+[[ "$(id -u)" == 0 && "$(uname -s)" == Linux && ! -e /usr/local/lib/drlink ]] || {
+  echo "ERROR: needs root on a Linux host without an installed Data Relay Link." >&2; exit 2; }
+umask 022
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+case "$(uname -m)" in
+  x86_64) arch=amd64 ;;
+  aarch64) arch=arm64 ;;
+  *) echo "ERROR: no relay binaries for $(uname -m)" >&2; exit 2 ;;
+esac
+tar -xzf "third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_${arch}.tar.gz" -C "$work" --strip-components=1
+export DRLINK_TEST_FRPS="$work/frps" DRLINK_TEST_FRPC="$work/frpc"
+export DRLINK_TEST_RELAY="$ROOT/lib/native/$(uname -m)-unknown-linux-gnu/drlink-relay"
+export DRLINK_REQUIRE_LIVE_ACCOUNT_TEST=1 PYTHONDONTWRITEBYTECODE=1
+
+failed=0
+for name in web-relay-dataplane mcp-server-full-control v24-managed-host-long-jobs v24-real-managed-host-executor \
+    execution-approval-migration restore-corrupt-current umcp-rust-server approval-account-drift; do
+  echo "=== test-$name (root) ==="
+  python3 "tests/test-$name.py" -v >"$work/log" 2>&1 && rc=0 || rc=$?
+  skipped="$(grep -E '\.\.\. skipped ' "$work/log" || true)"
+  if [[ "$rc" != 0 || -n "$skipped" ]]; then
+    failed=1
+    if [[ "$rc" != 0 ]]; then cat "$work/log"; else printf 'NOT_RUN:\n%s\n' "$skipped"; fi
+  fi
+  tail -n 3 "$work/log"
+done
+[[ "$failed" == 0 ]] && echo "PRIVILEGED_TESTS=PASS" || { echo "PRIVILEGED_TESTS=FAIL"; exit 1; }

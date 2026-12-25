@@ -268,3 +268,18 @@ async fn frps_is_answered_only_for_what_was_published_and_admitted() {
     assert!(ask(a, "NewUserConn", user.clone()));
     assert!(!ask(a, "NewUserConn", user), "one admission is answered once");
 }
+
+#[tokio::test]
+async fn sources_that_are_not_admitted_take_no_place_of_the_others() {
+    let router = router(100, 40);
+    send(&router, json!({"op": "begin", "epoch": "e"})).await;
+    assert_eq!(publish(&router, "a", 2000, json!([route("a1", "a.example", 2001)])).await["ok"], true);
+    let open = |ip, outer| router.admit("a.example", Serve::Http, ip, outer);
+    let strangers: Vec<_> = (0..40 / STRANGER_SHARE).map(|_| open(OUT, true).ok().unwrap()).collect();
+    assert_eq!(open(OUT, true).err(), Some(Refusal::Busy));
+    let admitted: Vec<_> = (0..40).map(|_| open(IN, true).ok().unwrap()).collect();
+    assert_eq!(open(IN, true).err(), Some(Refusal::Busy));
+    drop(strangers);
+    assert!(open(OUT, true).is_ok());
+    drop(admitted);
+}

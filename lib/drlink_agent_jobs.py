@@ -14,7 +14,7 @@ removed after a retention TTL. Windows ConPTY/PTY are not implemented here.
 from __future__ import annotations
 
 import base64
-import errno
+import contextlib
 import hashlib
 import json
 import logging
@@ -34,7 +34,7 @@ import sys
 from pathlib import Path
 from typing import Dict, Optional
 
-from drlink_mcp_runtime import write_bounded_input, drain_process, free_process_watch
+from drlink_mcp_runtime import drain_process, free_process_watch
 
 _LOG = logging.getLogger("drlink.agent.jobs")
 _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -43,6 +43,7 @@ TERMINAL_STATES = ("DONE", "TIMEOUT", "STOPPED", "OUTPUT_LIMIT", "UNKNOWN")
 MAX_COMMAND_BYTES = 64 * 1024
 MAX_INPUT_CHUNK = 64 * 1024
 MAX_INPUT_TOTAL = 1024 * 1024
+INPUT_SECONDS = 5.0  # for a command to read one input
 MAX_POLL_WAIT_MS = 5000
 DEFAULT_RETENTION_TTL = 3600
 MAX_RETENTION_TTL = 86400
@@ -433,6 +434,13 @@ def _signal_group(pgid: int, sig: int) -> None:
         pass
 
 
+def _output_total(path, limit: int) -> int:
+    """Bytes a stream has produced. A file that keeps the latest output ends with the total once it has wrapped."""
+    with open(path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        return size if size <= limit else int.from_bytes(os.pread(fh.fileno(), 8, limit), "big")
+
+
 class _NativeOutputSpool:
     """One bounded pipe drain per native submission; no policy or job authority.
 
@@ -440,7 +448,9 @@ class _NativeOutputSpool:
     Even when the monitor or this drain stalls, disk growth is bounded by the
     prefix limit and backpressure by the kernel pipe capacity.
     """
-    def __init__(self,proc,out_fd,err_fd,limit,timeout,stdio=None):
+    def __init__(self,proc,out_fd,err_fd,limit,timeout,stdio=None,keep_latest=False):
+        self.keep_latest=keep_latest
+        self.lock=threading.Lock()  # a reader never sees half of a wrapped write
         self.proc=proc
         self.stdio=stdio
         self.fds=(out_fd,err_fd)
@@ -452,7 +462,23 @@ class _NativeOutputSpool:
         self.error=None
         self.thread=threading.Thread(target=self._run,name='drlink-native-output',daemon=True)
 
+    def _append_latest(self,index,data):
+        view=memoryview(data)[-self.limit:]
+        with self.lock:
+            total=self.sizes[index]+len(data)-len(view)
+            while view:
+                offset=total%self.limit
+                written=os.pwrite(self.fds[index],view[:self.limit-offset],offset)
+                if written<=0:raise OSError('Native output write made no progress')
+                total+=written
+                view=view[written:]
+            if total>self.limit:os.pwrite(self.fds[index],total.to_bytes(8,'big'),self.limit)
+            self.sizes[index]=total
+
     def _append(self,index,data):
+        if self.keep_latest:
+            self._append_latest(index,data)
+            return
         available=max(0,self.limit-self.sizes[index])
         if len(data)>available:
             self.overflow.set()
@@ -514,7 +540,8 @@ class _NativeOutputSpool:
 class JobSupervisor:
     def __init__(self, root: str, *, max_concurrent: int = 8, max_per_owner: Optional[int] = None,
                  output_limit: int = 1024 * 1024, page_limit: int = 64 * 1024,
-                 max_execution_seconds: int = 24 * 3600, monitor_interval: float = 0.1):
+                 max_execution_seconds: int = 24 * 3600, monitor_interval: float = 0.1,
+                 keep_latest_output: bool = False):
         self.root = Path(root).absolute()
         if self.root.is_symlink():
             raise JobError("configuration","Job state root cannot be a symbolic link")
@@ -523,9 +550,14 @@ class JobSupervisor:
         self.max_concurrent = int(max_concurrent)
         self.max_per_owner = int(max_per_owner if max_per_owner is not None else max_concurrent)
         self.output_limit = int(output_limit)
+        # More output than the limit ends the job, or only its oldest part is dropped.
+        self.keep_latest_output = bool(keep_latest_output)
         self.page_limit = int(page_limit)
         self.max_execution_seconds = int(max_execution_seconds)
         self._lock = threading.RLock()
+        self._input_wait = threading.Condition(self._lock)
+        self._input_active = set()
+        self._terminal_records = {}
         # One condition per currently observed job, shared by its long polls.
         self._poll_waiters = {}
         self._procs: Dict[str, subprocess.Popen] = {}
@@ -633,8 +665,7 @@ class JobSupervisor:
         if waiter is None:
             return
         try:
-            sizes = tuple(min((self._dir(key) / name).stat().st_size, self.output_limit)
-                          for name in ("stdout", "stderr"))
+            sizes = tuple(self._output_size(key, name) for name in ("stdout", "stderr"))
         except OSError:
             self._notify_pollers(key)
             return
@@ -750,9 +781,13 @@ class JobSupervisor:
             if native:
                 # Preserve launch intent even on ambiguous submission; never
                 # delete its durable record and invite replay.
-                return self._spawn_native(key,workload,owner,host_id,execution_timeout,
-                    retention_ttl,fingerprint,account,cwd,authority,authority_deadline,authority_check,
-                    launch_deadline,owner_binding,renewable,lease_deadline)
+                try:
+                    return self._spawn_native(key,workload,owner,host_id,execution_timeout,
+                        retention_ttl,fingerprint,account,cwd,authority,authority_deadline,authority_check,
+                        launch_deadline,owner_binding,renewable,lease_deadline)
+                except BaseException:
+                    with contextlib.suppress(OSError):self._discard_unrecorded(key)
+                    raise
             try:
                 return self._spawn(key, command, owner, host_id, execution_timeout,
                                    retention_ttl, fingerprint)
@@ -943,7 +978,7 @@ class JobSupervisor:
                     raise
                 proc.stdin,proc.stdout,proc.stderr=stdio.stdin,stdio.stdout,stdio.stderr
                 self._procs[key]=proc;self._stdin_open[key]=True;self._native_submissions.add(key)
-                spool=_NativeOutputSpool(proc,out_fd,err_fd,self.output_limit,remaining+10,stdio)
+                spool=_NativeOutputSpool(proc,out_fd,err_fd,self.output_limit,remaining+10,stdio,self.keep_latest_output)
                 self._native_output[key]=spool
                 try:spool.thread.start()
                 except BaseException:
@@ -1110,11 +1145,33 @@ class JobSupervisor:
         except Exception:valid=False
         if not valid:
             return self._native_finish(meta,'STOPPED',reason='authority_revoked',observed=observed)
-        if any((self._dir(key)/name).stat().st_size>self.output_limit for name in ('stdout','stderr')):
+        if not self.keep_latest_output and any(
+                (self._dir(key)/name).stat().st_size>self.output_limit for name in ('stdout','stderr')):
             return self._native_finish(meta,'OUTPUT_LIMIT',reason='output_limit',observed=observed)
         return meta
 
     # ---- state machine -----------------------------------------------
+    def _discard_unrecorded(self, key: str) -> None:
+        """Remove a job folder that ended before its first record. The record comes before any launch."""
+        path = self._dir(key)
+        if path.is_dir() and not path.is_symlink() and {entry.name for entry in path.iterdir()} <= {"meta.tmp", "receipt.pending"}:
+            shutil.rmtree(str(path))
+
+    def _recorded(self, key: str) -> dict:
+        """The record of a job. One that ended does not change any more and is read once."""
+        try:
+            info = os.stat(self._dir(key) / "meta.json")
+        except OSError as exc:
+            raise JobError("not_found", "job not found") from exc
+        stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+        known = self._terminal_records.get(key)
+        if known is not None and known[0] == stamp:
+            return dict(known[1])
+        meta = self._load(key)
+        if meta.get("state") in TERMINAL_STATES:
+            self._terminal_records[key] = (stamp, meta)
+        return dict(meta)
+
     def _all_meta(self) -> list:
         out = []
         try:
@@ -1133,14 +1190,16 @@ class JobSupervisor:
                 # Recovery may resume a partially removed retired tree.
                 continue
             try:
-                out.append(self._load(name))
+                out.append(self._recorded(name))
             except JobError as exc:
                 # A corrupt/stale record may still represent a live child. Do
                 # not omit it from quota accounting or report a complete view.
                 raise JobError(
                     "recovery_required",
-                    "persisted Agent job metadata is unreadable; refusing job admission",
+                    "persisted Agent job metadata is unreadable (%s); refusing job admission" % self._dir(name),
                 ) from exc
+        for name in set(self._terminal_records).difference(names):
+            self._terminal_records.pop(name, None)
         return out
 
     def _close_stdin(self, key: str) -> None:
@@ -1183,19 +1242,26 @@ class JobSupervisor:
 
     def _terminate_tree(self, pgid: int, grace: float = KILL_GRACE_SECONDS) -> int:
         """TERM, wait up to ``grace``, then KILL; returns the signal that ended the group."""
+        def alive():
+            for proc in self._procs.values():
+                if proc.pid == pgid:
+                    proc.poll()  # an ended child counts as alive until somebody asks for its status
+            return _group_alive(pgid)
         _signal_group(pgid, signal.SIGTERM)
         end = time.monotonic() + grace
         while time.monotonic() < end:
-            if not _group_alive(pgid):
+            if not alive():
                 return signal.SIGTERM
             time.sleep(0.02)
         _signal_group(pgid, signal.SIGKILL)
         end = time.monotonic() + 3
-        while time.monotonic() < end and _group_alive(pgid):
+        while time.monotonic() < end and alive():
             time.sleep(0.02)
         return signal.SIGKILL
 
     def _truncate_outputs(self, key: str) -> None:
+        if self.keep_latest_output:
+            return
         for name in ("stdout", "stderr"):
             path = self._dir(key) / name
             try:
@@ -1297,11 +1363,12 @@ class JobSupervisor:
                             self._notify_output_change(key)
                         if not self._native_storage_fault:
                             watchdog.completed_sweep(started)
-                        continue
-                for key in keys:
-                    with self._lock:
-                        self._refresh(key)
-                        self._notify_output_change(key)
+                if watchdog is None:
+                    for key in keys:
+                        with self._lock:
+                            self._refresh(key)
+                            self._notify_output_change(key)
+                self.reap_expired(limit=1)  # one at a time: others need the lock as well
             except Exception as exc:  # noqa: BLE001 - monitor must survive a bad job; keep it visible
                 self.monitor_errors += 1
                 self.last_monitor_error = "%s: %s" % (type(exc).__name__, exc)
@@ -1369,9 +1436,34 @@ class JobSupervisor:
             raise JobError('invalid','Unknown native job continuation')
 
     # ---- poll / input / stop -----------------------------------------
+    def _output_size(self, key: str, name: str) -> int:
+        path = self._dir(key) / name
+        return _output_total(path, self.output_limit) if self.keep_latest_output else min(
+            path.stat().st_size, self.output_limit)
+
+    def _latest_page(self, key: str, name: str, cursor: int) -> dict:
+        spool = self._native_output.get(key)
+        data, total, limit = b"", 0, self.output_limit
+        with spool.lock if spool is not None else contextlib.nullcontext(), contextlib.suppress(FileNotFoundError):
+            path = self._dir(key) / name
+            total = _output_total(path, limit)
+            first = max(0, total - limit)
+            cursor = min(total, max(cursor, first))
+            with open(path, "rb") as fh:
+                while len(data) < min(self.page_limit, total - cursor):
+                    offset = (cursor + len(data)) % limit
+                    part = os.pread(fh.fileno(), min(self.page_limit, total - cursor, limit - offset + len(data)) - len(data), offset)
+                    if not part:
+                        break
+                    data += part
+        return {"data_b64": base64.b64encode(data).decode("ascii"),
+                "next_cursor": cursor + len(data), "size": total, "truncated_before": max(0, total - limit)}
+
     def _page(self, key: str, name: str, cursor) -> dict:
         if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
             raise JobError("invalid", "cursor must be a non-negative integer")
+        if self.keep_latest_output:
+            return self._latest_page(key, name, cursor)
         path = self._dir(key) / name
         try:
             size = min(path.stat().st_size, self.output_limit)
@@ -1447,21 +1539,25 @@ class JobSupervisor:
                 raise JobError("closed", "job stdin is closed or unavailable")
             if not isinstance(data, (bytes, bytearray)):
                 raise JobError("invalid", "input must be bytes")
+            deadline=time.monotonic()+INPUT_SECONDS
+            while key in self._input_active:
+                if time.monotonic()>=deadline:
+                    raise JobError("busy", "an earlier input of this job is still being written")
+                self._input_wait.wait(.02)
+            meta = self._owned(key, owner)
+            if not self._stdin_open.get(key):
+                raise JobError("closed", "job stdin is closed or unavailable")
             if len(data) > MAX_INPUT_CHUNK or meta["input_total"] + len(data) > MAX_INPUT_TOTAL:
                 raise JobError("too_large", "input exceeds the bounded stdin quota")
             fd = proc.stdin.fileno()
             raw = bytes(data)
             os.set_blocking(fd, False)
-            # Use one bounded native write when available; the compatibility
-            # path has the same deadline and exact partial-byte accounting.
             written = 0
             status = 0
             native=bool(meta.get('native'))
-            # Never hand a renewable native pipe to a five-second blocking
-            # writer. Check the original lease/account before each atomic
+            # Check the original lease/account before each atomic
             # nonblocking write and before EOF. The input deadline cannot
             # grow during one request even if a fresh lease arrives.
-            deadline=time.monotonic()+5
             if native:
                 authority=self._native_authorities.get(key)
                 lease=self._native_input_deadlines.get(key)
@@ -1475,56 +1571,39 @@ class JobSupervisor:
                     self._native_storage_failure(key)
                     self._close_stdin(key)
                     raise JobError('recovery_required','Native stdin intent durability unconfirmed') from exc
+            def current():
+                return not native or self._native_input_current(key,deadline)
+            # Waiting for the command to read gives the lock back: other jobs, their
+            # supervision and a stop of this one go on. A stop closes the stream.
+            self._input_active.add(key)
             try:
-                if native:
-                    if not self._native_input_current(key,deadline):
+                if not current():status=5
+                while status==0 and written<len(raw):
+                    if not self._stdin_open.get(key) or self._procs.get(key) is not proc:
+                        raise BrokenPipeError
+                    if not current():
                         status=5
-                    while status==0 and written<len(raw):
-                        if not self._native_input_current(key,deadline):
-                            status=5;break
-                        _,ready,_=select.select([], [fd], [], min(.02,max(0,deadline-time.monotonic())))
-                        if not ready:continue
-                        if not self._native_input_current(key,deadline):
-                            status=5;break
+                    elif time.monotonic()>=deadline:
+                        status=1
+                    elif not select.select([], [fd], [], 0)[1]:
+                        self._input_wait.wait(.02)
+                    else:
                         try:n=os.write(fd,raw[written:written+4096])
-                        except BlockingIOError:n=None
-                        if n is None:continue  # retry within the same checked lease
-                        if not n:status=2;break
-                        written+=n
-                    if status==0 and not self._native_input_current(key,deadline):status=5
-                    receipt=(status,written)
-                else:
-                    receipt = write_bounded_input(fd, raw)
-                if receipt is not None:
-                    status, written = receipt
-                else:
-                    deadline = time.monotonic() + 5
-                    while written < len(raw):
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            status = 1
-                            break
-                        _, ready, _ = select.select([], [fd], [], min(.2, remaining))
-                        if ready:
-                            try:
-                                n = os.write(fd, raw[written:written+4096])
-                            except BlockingIOError as exc:
-                                # Readiness can change before a nonblocking
-                                # write. Retry only an explicit would-block.
-                                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                                    raise
-                                n = None
-                            if n is None:
-                                continue
-                            if not n:
-                                status = 2
-                                break
-                            written += n
+                        except BlockingIOError:  # readiness can change before the write
+                            self._input_wait.wait(.02)
+                            continue
+                        if n:written+=n
+                        else:status=2
+                if status==0 and not current():status=5
             except BrokenPipeError:
                 status = 3
             except (OSError, RuntimeError):
                 # No fallback after an uncertain or failed native exchange.
                 status = 2
+            finally:
+                self._input_active.discard(key)
+                self._input_wait.notify_all()
+            meta = self._owned(key, owner)
             meta["input_total"] += written
             if status != 0:
                 # A failed input must never invite blind replay or evade the
@@ -1586,6 +1665,17 @@ class JobSupervisor:
             return self._public(self._finalize(meta, "STOPPED", sig=int(sig), reason="stop_requested"))
 
     # ---- lifecycle ---------------------------------------------------
+    def _loaded_native_units(self) -> set:
+        """Job units systemd still knows, asked once for all recorded jobs."""
+        if not any(meta.get('native') for meta in self._all_meta()):
+            return set()
+        try:
+            listed=subprocess.run(['/usr/bin/systemctl','list-units','--all','--plain','--no-legend','--no-pager',
+                                   'drlink-uei-job-*'],capture_output=True,text=True,timeout=10,check=True).stdout
+        except (OSError,subprocess.SubprocessError) as exc:
+            raise JobError('recovery_required','Native job units cannot be listed') from exc
+        return {line.split()[0] for line in listed.splitlines() if line.split()}
+
     def recover(self) -> dict:
         """Reconcile jobs left by a previous Agent process; never guess an outcome."""
         adopted, unknown, completed = [], [], []
@@ -1601,6 +1691,9 @@ class JobSupervisor:
                         if not fsync_dir(retired):
                             raise JobError('recovery_required','Retired attempt durability unconfirmed')
                         self._remove_retired_payload(key)
+            for entry in list(self.root.iterdir()):
+                if entry.name!='.retired':self._discard_unrecorded(entry.name)
+            present=self._loaded_native_units()
             for meta in self._all_meta():
                 if meta.get('native') and self._pending_receipt(meta['job_key']).exists():
                     key=meta['job_key']
@@ -1618,7 +1711,8 @@ class JobSupervisor:
                     unknown.append(key)
                     continue
                 if meta.get("state") not in ACTIVE_STATES:
-                    if meta.get('native') and not self._cleanup_native_unit(meta):
+                    if (meta.get('native') and self._native_unit(meta) in present
+                            and not self._cleanup_native_unit(meta)):
                         self._native_storage_failure(meta['job_key'])
                         raise JobError('recovery_required','Native terminal unit absence unconfirmed during recovery')
                     continue
@@ -1694,11 +1788,13 @@ class JobSupervisor:
         if not fsync_dir(self.root):
             raise OSError('native retention directory fsync failed')
 
-    def reap_expired(self, now: Optional[float] = None) -> list:
+    def reap_expired(self, now: Optional[float] = None, *, limit: Optional[int] = None) -> list:
         now = _now() if now is None else now
         removed = []
         with self._lock:
             for meta in self._all_meta():
+                if limit is not None and len(removed) >= limit:
+                    break
                 if (meta.get("state") in ACTIVE_STATES or not meta.get("finished_at")
                         or meta["job_key"] in self._native_unconfirmed_receipts
                         or (meta.get('native') and self._pending_receipt(meta['job_key']).exists())):

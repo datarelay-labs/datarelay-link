@@ -6,6 +6,9 @@ import json
 import shutil
 import sys
 import tempfile
+import sqlite3
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -184,7 +187,8 @@ class CodeAndTokenTests(Base):
         first, elsewhere = self.sign_in(client), self.sign_in(client)
         second = self.refresh(client, first["refresh_token"])
         self.assertFalse(self.works(first))
-        # A repeated request whose answer got lost is refused and harms nothing ...
+        self.assertTrue(self.works(second))
+        # The answer has arrived, so nobody has a reason to repeat the request; it harms nothing ...
         self.assertIsNone(self.refresh(client, first["refresh_token"]))
         self.assertTrue(self.works(second))
         # ... the same token long after it was exchanged is a copy.
@@ -195,6 +199,79 @@ class CodeAndTokenTests(Base):
         self.assertFalse(self.works(second))
         self.assertIsNone(self.refresh(client, second["refresh_token"]))
         self.assertTrue(self.works(elsewhere), "another sign-in of the same application goes on")
+
+    def test_a_lost_answer_does_not_end_the_sign_in(self):
+        client = self.register()["client_id"]
+        first = self.sign_in(client)
+        lost = self.refresh(client, first["refresh_token"])
+        self.assertIsNone(self.refresh("another-client", first["refresh_token"]))
+        again = self.refresh(client, first["refresh_token"])
+        self.assertTrue(self.works(again))
+        self.assertFalse(self.works(lost), "the tokens nobody received end")
+        self.assertIsNone(self.refresh(client, lost["refresh_token"]))
+        self.assertTrue(self.works(again))
+        self.assertTrue(self.works(self.refresh(client, again["refresh_token"])))
+
+    def test_a_lost_answer_counts_for_a_moment_only(self):
+        client = self.register()["client_id"]
+        for end in ("later", "signed out"):
+            with self.subTest(end=end):
+                first = self.sign_in(client)
+                lost = self.refresh(client, first["refresh_token"])
+                if end == "later":
+                    self.later(cp.OAUTH_REFRESH_RETRY_SECONDS + 5)
+                else:
+                    self.plane.revoke_oauth_credential(lost["refresh_token"])
+                self.assertIsNone(self.refresh(client, first["refresh_token"]))
+                self.assertFalse(self.works(lost))
+
+    def test_a_failure_while_issuing_leaves_the_old_token(self):
+        client = self.register()["client_id"]
+        first = self.sign_in(client)
+        with mock.patch.object(self.plane, "issue_oauth_access_token", side_effect=sqlite3.OperationalError("disk full")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.refresh(client, first["refresh_token"])
+        self.assertTrue(self.works(first))
+        self.assertTrue(self.works(self.refresh(client, first["refresh_token"])))
+
+    def test_another_sign_in_leaves_running_jobs_of_the_identity_alone(self):
+        self.sign_in(self.register()["client_id"])
+        version = self.plane.get_principal("ops")["row_version"]
+        self.sign_in(self.register()["client_id"])
+        self.assertEqual(self.plane.get_principal("ops")["row_version"], version)
+
+    def test_slow_descriptions_of_applications_take_few_places_and_end(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        outcomes = []
+
+        def ask(number):
+            try:
+                self.plane._fetch_cimd_document("https://app%d.example.test/app" % number)
+            except cp.ControlPlaneError as exc:
+                outcomes.append(str(exc))
+
+        with mock.patch.object(self.plane, "_read_cimd_document", side_effect=lambda _url: release.wait(10)), \
+                mock.patch.object(cp, "CIMD_FETCH_TIMEOUT", -1.5):
+            callers = [threading.Thread(target=ask, args=(i,)) for i in range(6)]
+            for caller in callers:
+                caller.start()
+            for caller in callers:
+                caller.join(5)
+            self.assertEqual(sorted(text.split(";")[0] for text in outcomes),
+                             ["CIMD metadata fetch took too long"] * 4 + ["too many applications are being looked up"] * 2)
+            release.set()
+            end = time.monotonic() + 5
+            while cp._CIMD_FETCHES._value < 4 and time.monotonic() < end:
+                time.sleep(.01)
+        self.assertEqual(cp._CIMD_FETCHES._value, 4)
+
+    def test_no_lookup_for_a_request_that_could_not_wait(self):
+        with mock.patch.object(self.plane, "_fetch_cimd_document") as fetch, \
+                mock.patch.object(self.plane, "_oauth_pending_full", return_value="source"):
+            with self.assertRaises(cp.OAuthPendingCapacityError):
+                self.pending("https://app.example.test/app", source="203.0.113.9")
+        fetch.assert_not_called()
 
     def test_two_sign_ins_of_one_application_do_not_end_each_other(self):
         client = self.register()["client_id"]

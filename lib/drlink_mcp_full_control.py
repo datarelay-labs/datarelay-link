@@ -41,7 +41,7 @@ from drlink_ai_agent import (LocalFileNotFound, execute_local, prepare_native_fi
                              decode_file_content, native_file_result, process_list_result)
 
 _LOG = logging.getLogger(__name__)
-from drlink_control_plane import path_allowed, ControlPlaneError
+from drlink_control_plane import path_allowed, remote_path_allowed, ControlPlaneError
 from drlink_mcp_runtime import (
     capture_process,
     drain_process,
@@ -1513,7 +1513,7 @@ class NativeServerRuntime:
         return profile,{name:account for name,account in accounts.items()
                         if account.uid!=0 or (account.approved_administrative and root_allowed)}
 
-    def _grant(self, owner, account, profile, rule_id, capability, operand):
+    def _grant(self, owner, account, profile, rule_id, capability, operand, *, launched=False):
         import drlink_v24 as v24
         from drlink_control_plane import ControlPlane
         if not owner or not rule_id:
@@ -1525,6 +1525,10 @@ class NativeServerRuntime:
                 raise FullControlDenied("Native Server execution identity changed")
             def validate(_name,patterns,value):
                 try:
+                    if capability=="exec" and launched:
+                        # The command may have removed or renamed the directory it started in.
+                        return (value==operand and remote_path_allowed(value,patterns)
+                                and any(value==root or value.startswith(root.rstrip("/")+"/") for root in account.roots))
                     if capability=="exec":
                         return allowed_cwd(value,patterns,account)==operand
                     if capability!="list_processes":
@@ -1559,7 +1563,7 @@ class NativeServerRuntime:
             "uid":account.uid,"identity":account.approved_identity,"profile_digest":identity_digest(profile),
             "capability":capability,"operand":operand,**self._evidence(grant)}
 
-    def _current(self,owner,binding):
+    def _current(self,owner,binding,*,launched=False):
         try:
             profile,accounts=self.profile_snapshot()
             account=accounts.get(binding["account"])
@@ -1567,7 +1571,8 @@ class NativeServerRuntime:
                     or account.uid!=binding["uid"] or account.approved_identity!=binding["identity"]
                     or identity_digest(profile)!=binding["profile_digest"]):
                 return False
-            grant=self._grant(owner,account,profile,binding["rule_id"],binding["capability"],binding["operand"])
+            grant=self._grant(owner,account,profile,binding["rule_id"],binding["capability"],binding["operand"],
+                              launched=launched)
             return all(binding[key]==value for key,value in self._evidence(grant).items())
         except (FullControlDenied,ControlPlaneError,OSError,ValueError,TypeError,KeyError):
             return False
@@ -1586,7 +1591,7 @@ class NativeServerRuntime:
                 or binding.get("job_id")!=identifier
                 or record["account"]!=binding.get("account") or record["identity"]!=binding.get("identity")):
             raise FullControlDenied("Native Server job binding unavailable")
-        if current and not self._current(owner,binding):
+        if current and not self._current(owner,binding,launched=True):
             # The owner sweep independently fences the process even if this
             # request cannot stop a pending or uncertain submission.
             raise FullControlDenied("AI Access: Native Server job grant revoked")
@@ -1631,22 +1636,22 @@ class NativeServerRuntime:
         # independently contain stalled/revoked jobs.
         self._supervisor_call("start",identifier,command,owner=owner,host_id=self.host_id,
             execution_timeout=timeout,retention_ttl=600,account=account,cwd=cwd,patterns=patterns,
-            authority=binding,authority_deadline=deadline,authority_check=lambda:self._current(owner,binding),
+            authority=binding,authority_deadline=deadline,authority_check=lambda:self._current(owner,binding,launched=True),
             launch_deadline=min(deadline,now+8),renewable=True,native_argv=argv)
         return self.poll(owner,identifier,wait_ms=wait_ms)
 
     @staticmethod
-    def _page(page):
+    def _page(page,cursor):
         raw=base64.b64decode(page["data_b64"],validate=True)
         return {"text":raw.decode("utf-8","replace"),"data_b64":page["data_b64"],
                 "next_cursor":page["next_cursor"],"total_bytes":page["size"],
-                "truncated_before":page["truncated_before"],"cursor_was_evicted":False}
+                "truncated_before":page["truncated_before"],"cursor_was_evicted":cursor<page["truncated_before"]}
 
     def poll(self,owner,identifier,*,stdout_cursor=0,stderr_cursor=0,wait_ms=0):
         record=self._record(owner,identifier)
+        cursors=_integer(stdout_cursor,0,2**63-1),_integer(stderr_cursor,0,2**63-1)
         result=self._supervisor_call("poll",identifier,owner,
-            stdout_cursor=_integer(stdout_cursor,0,2**63-1),
-            stderr_cursor=_integer(stderr_cursor,0,2**63-1),wait_ms=_integer(wait_ms,0,5000))
+            stdout_cursor=cursors[0],stderr_cursor=cursors[1],wait_ms=_integer(wait_ms,0,5000))
         self._record(owner,identifier)
         binding=record["authority"]
         active=result["state"] in ("STARTING","RUNNING")
@@ -1658,7 +1663,7 @@ class NativeServerRuntime:
             "exit_status":exit_status,"timed_out":result["state"]=="TIMEOUT",
             "output_complete":not active and not incomplete,
             "error":result["reason"] if incomplete else None,
-            "stdout":self._page(result["stdout"]),"stderr":self._page(result["stderr"]),
+            "stdout":self._page(result["stdout"],cursors[0]),"stderr":self._page(result["stderr"],cursors[1]),
             "execution_user":binding["account"],"cwd":binding["operand"],
             "fingerprint":record["fingerprint"][:16],
             "duration_ms":max(0,int(((result["finished_at"] or time.time())-result["started_at"])*1000))}

@@ -1847,8 +1847,9 @@ def _apply_legacy_policy(plane: ControlPlane, registry: dict) -> None:
             _apply_rule_set(plane, family, plan[family + "_rules"], restrictive=True)
         elif family == "remote" and plan is not None:
             _correct_lan_destinations(plane, plan["remote_rules"])
-        plane.conn.execute("INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, '1')",
-                           (LEGACY_POLICY_MARKER + family,))
+        with plane.batch():
+            plane.conn.execute("INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, '1')",
+                               (LEGACY_POLICY_MARKER + family,))
 
 
 def legacy_enrolled_lan_projection_repairs(plane: ControlPlane, registry: dict) -> list:

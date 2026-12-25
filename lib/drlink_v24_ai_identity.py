@@ -50,11 +50,14 @@ def _mark_verified(plane: ControlPlane, name: str, *, subject: str, grant: str) 
         raise ControlPlaneError("AI Identity '%s' was not found." % name)
 
     def write():
+        # A client secret authenticates only while its status is active: having
+        # checked it must not take it out of use.
+        status = "active" if grant == "client_credentials" else "verified"
         plane.conn.execute(
-            "UPDATE ai_principals SET credential_status = 'verified', auth_mode = 'oauth', "
+            "UPDATE ai_principals SET credential_status = ?, auth_mode = 'oauth', "
             "oauth_subject = ?, enabled = 1, row_version = row_version + 1, updated_at = datetime('now') "
             "WHERE id = ?",
-            (subject, principal["id"]),
+            (status, subject, principal["id"]),
         )
         return {
             "entity": {"type": "ai-identity", "id": principal["id"], "name": name},

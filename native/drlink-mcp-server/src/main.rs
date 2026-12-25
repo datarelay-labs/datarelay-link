@@ -32,13 +32,16 @@ const PROTOCOL_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPS_META: &str = "io.modelcontextprotocol/clientCapabilities";
 const INSTRUCTIONS: &str = "Data Relay Link MCP Bridge. Tools operate on authorized Managed Hosts; the Server-self target is optional and separately authorized by AI Access. OAuth authenticates the AI Identity but never grants permissions. DRLink re-evaluates AI Identity and AI Access on each tools/call.";
 
+/// Sources tracked for each purpose.
 const RATE_TABLE_MAX: usize = 4096;
+/// Purpose -> source -> (start of the window, requests in it, its length).
+type Rates = HashMap<String, HashMap<String, (u64, u32, u64)>>;
 
 #[derive(Clone)]
 struct AppState {
     control: ControlTransport,
     public_base: String,
-    rates: Arc<Mutex<HashMap<String, (u64, u32, u64)>>>,
+    rates: Arc<Mutex<Rates>>,
 }
 
 fn rpc_error(id: &Value, code: i64, message: &str, data: Option<Value>) -> Value {
@@ -79,7 +82,8 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 }
 
 fn requested_protocol(body: &Value, headers: &HeaderMap) -> Option<String> {
-    let params = body.get("params")?;
+    // A request without parameters leaves "params" out.
+    let params = body.get("params").unwrap_or(&Value::Null);
     if let Some(version) = params.get("protocolVersion").and_then(Value::as_str) {
         if !version.trim().is_empty() {
             return Some(version.trim().to_string());
@@ -212,7 +216,12 @@ fn validate_protocol(body: &Value, headers: &HeaderMap) -> Result<(), (StatusCod
         .as_deref()
         .is_some_and(|v| HANDSHAKE_VERSIONS.contains(&v));
     let legacy_shape = requested.is_none()
-        && params_value.is_some_and(|p| !p.get("_meta").is_some_and(Value::is_object));
+        && match body.get("params") {
+            None => true,
+            Some(params) => params
+                .as_object()
+                .is_some_and(|p| !p.get("_meta").is_some_and(Value::is_object)),
+        };
     if classic || legacy_shape {
         let proto = header(headers, "MCP-Protocol-Version");
         if !proto.is_empty() && !HANDSHAKE_VERSIONS.contains(&proto) {
@@ -415,8 +424,16 @@ fn parse_form(input: &[u8]) -> HashMap<String, String> {
     fields
 }
 
+/// One IPv6 host commonly has a whole /64, so its addresses count together.
+fn rate_source(source: &str) -> String {
+    match source.parse::<std::net::Ipv6Addr>() {
+        Ok(ip) => format!("{:x}/64", u128::from(ip) >> 64),
+        Err(_) => source.to_string(),
+    }
+}
+
 fn rate_limited(state: &AppState, bucket: &str, source: &str, limit: u32, window_s: u64) -> bool {
-    let key = format!("{bucket}:{source}");
+    let key = rate_source(source);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|v| v.as_secs())
@@ -424,13 +441,17 @@ fn rate_limited(state: &AppState, bucket: &str, source: &str, limit: u32, window
     let Ok(mut rates) = state.rates.lock() else {
         return true;
     };
+    let rates = rates.entry(bucket.to_string()).or_default();
     // Only a source that is not tracked yet needs a free slot. Entries are evicted
-    // by their own window; if the table is still full of live windows, refuse the
-    // new source (fail closed) but keep enforcing the limit of tracked sources.
+    // by their own window. A table full of live windows forgets the oldest: many
+    // sources at once must not shut everybody else out.
     if !rates.contains_key(&key) && rates.len() >= RATE_TABLE_MAX {
         rates.retain(|_, (started, _, window)| now.saturating_sub(*started) < *window);
         if rates.len() >= RATE_TABLE_MAX {
-            return true;
+            let oldest = rates.iter().min_by_key(|(_, entry)| entry.0).map(|(source, _)| source.clone());
+            if let Some(source) = oldest {
+                rates.remove(&source);
+            }
         }
     }
     let entry = rates.entry(key).or_insert((now, 0, window_s));
@@ -1683,6 +1704,24 @@ mod tests {
     }
 
     #[test]
+    fn a_classic_request_may_leave_params_out() {
+        let body = json!({"jsonrpc":"2.0","id":2,"method":"tools/list"});
+        assert!(validate_protocol(&body, &HeaderMap::new()).is_ok());
+        for version in HANDSHAKE_VERSIONS {
+            let headers = forwarded("mcp-protocol-version", version);
+            assert!(validate_protocol(&body, &headers).is_ok(), "{version}");
+        }
+        for version in [MCP_VERSION, "future"] {
+            let headers = forwarded("mcp-protocol-version", version);
+            assert!(validate_protocol(&body, &headers).is_err(), "{version}");
+        }
+        for params in [json!(null), json!([]), json!("x")] {
+            let body = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":params});
+            assert!(validate_protocol(&body, &HeaderMap::new()).is_err());
+        }
+    }
+
+    #[test]
     fn modern_call_requires_all_headers_and_envelope() {
         let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","_meta":{(PROTOCOL_VERSION_META):MCP_VERSION,(CLIENT_CAPS_META):{}}}});
         assert!(validate_protocol(&body, &modern_headers("tools/call", Some("ping"))).is_ok());
@@ -1798,8 +1837,9 @@ mod tests {
 
     /// Seed a limiter entry that started `age_s` seconds ago.
     fn seed_entry(state: &AppState, key: &str, age_s: u64, count: u32, window_s: u64) {
-        state.rates.lock().unwrap().insert(
-            key.to_string(),
+        let (bucket, source) = key.split_once(':').unwrap();
+        state.rates.lock().unwrap().entry(bucket.into()).or_default().insert(
+            source.to_string(),
             (unix_now().saturating_sub(age_s), count, window_s),
         );
     }
@@ -1828,11 +1868,29 @@ mod tests {
     }
 
     #[test]
-    fn a_full_table_of_live_windows_still_refuses_new_sources() {
+    fn many_live_sources_do_not_shut_out_a_new_one() {
         let state = limiter_state();
-        fill_table(&state, 0);
+        fill_table(&state, 10);
+        seed_entry(&state, "authorize:198.51.100.7", 30, 12, 60);
+        for _ in 0..12 {
+            assert!(!rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
+        }
         assert!(rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
-        assert_eq!(state.rates.lock().unwrap().len(), 4096);
+        assert!(!rate_limited(&state, "token", "203.0.113.9", 12, 60), "each purpose has its own table");
+        let rates = state.rates.lock().unwrap();
+        assert_eq!(rates["authorize"].len(), 4096);
+        assert!(!rates["authorize"].contains_key("198.51.100.7"), "the oldest made room");
+    }
+
+    #[test]
+    fn addresses_of_one_ipv6_network_count_together() {
+        let state = limiter_state();
+        for i in 0..3 {
+            assert!(!rate_limited(&state, "token", &format!("2001:db8:1:2::{i:x}"), 3, 60));
+        }
+        assert!(rate_limited(&state, "token", "2001:db8:1:2:ffff::1", 3, 60));
+        assert!(!rate_limited(&state, "token", "2001:db8:1:3::1", 3, 60));
+        assert_eq!(state.rates.lock().unwrap()["token"].len(), 2);
     }
 
     #[test]
@@ -1846,17 +1904,17 @@ mod tests {
             assert!(!rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
         }
         assert!(rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
-        assert_eq!(state.rates.lock().unwrap().len(), 4096);
+        assert_eq!(state.rates.lock().unwrap()["authorize"].len(), 4096);
     }
 
     #[test]
     fn eviction_honours_each_entrys_own_window() {
         let state = limiter_state();
         for i in 0..4095 {
-            seed_entry(&state, &format!("authorize:198.51.100.{i}"), 120, 1, 60);
+            seed_entry(&state, &format!("slow:198.51.100.{i}"), 120, 1, 60);
         }
         seed_entry(&state, "slow:203.0.113.5", 120, 99, 3600);
-        assert!(!rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
-        assert!(state.rates.lock().unwrap().contains_key("slow:203.0.113.5"));
+        assert!(!rate_limited(&state, "slow", "203.0.113.9", 12, 60));
+        assert!(state.rates.lock().unwrap()["slow"].contains_key("203.0.113.5"));
     }
 }

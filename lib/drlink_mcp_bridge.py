@@ -1604,7 +1604,7 @@ class MCPBridge:
         if found is None:
             return None, False
         principal = dict(found)
-        if not principal.get("enabled") or principal.get("credential_status") != "active":
+        if not principal.get("enabled") or principal.get("credential_status") not in ("active", "verified"):
             return principal, False
         decision = self._authorize(principal, endpoint_name, "exec", command)
         return principal, decision["action"] == "ALLOW"
@@ -1623,8 +1623,10 @@ class MCPBridge:
 
         def _loop() -> None:
             while not self._sweep_stop.wait(interval):
+                scope = getattr(self.plane, "request_scope", None)
                 try:
-                    self.sweep_managed_jobs()
+                    with scope() if scope is not None else contextlib.nullcontext():
+                        self.sweep_managed_jobs()
                 except Exception as exc:
                     _log_internal_error(exc, tool="job_stop", what="managed job sweep failed")
 
@@ -1643,6 +1645,8 @@ class MCPBridge:
         if callable(spool_sweep):
             spool_sweep()
         now = now or datetime.now(timezone.utc)
+        if self.plane.conn.execute("SELECT 1 FROM managed_job_reservations WHERE terminal_state IS NULL").fetchone() is None:
+            return 0
         # Signed renewable attempts self-revoke on lease loss. Existing
         # reservation cleanup observes the same durable original row.
         with self._lock, self.plane.batch():

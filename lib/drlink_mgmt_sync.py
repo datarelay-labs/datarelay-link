@@ -38,6 +38,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import nullcontext, contextmanager
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Optional
@@ -100,6 +101,14 @@ AUTH_REVOKED = (
 AUTH_NONCE_BUSY = (
     "ERROR:\nThe DRLink Server management path is temporarily busy.\n\n"
     "Retry the operation. Do not re-enroll this Agent.\n\nNo changes were applied."
+)
+AUTH_LOCAL = (
+    "ERROR:\nThe management identity of this Agent cannot be read: %s\n\n"
+    "The DRLink Server was not contacted. Run this as root, or restore the file.\n\nNo changes were applied."
+)
+AUTH_CLOCK = (
+    "ERROR:\nThe clock of this host differs from the DRLink Server%s.\n\n"
+    "Set the time (NTP), then retry. Do not re-enroll this Agent.\n\nNo changes were applied."
 )
 TLS_INSECURE_WARNING = (
     "WARNING: management TLS certificate verification is disabled.\n"
@@ -598,12 +607,13 @@ def _sign_request_headers(method: str, url: str, body: bytes, root: Optional[str
     identity = _agent_identity(root)
     machine_id = str(identity.get("machine_id") or "").strip()
     if not machine_id:
-        raise MgmtSyncError(AUTH_REJECTED)
+        raise MgmtSyncError(AUTH_LOCAL % "client-state.json has no machine ID")
     key_path = _identity_key_path(root)
     try:
         signer = MGMT.management_request_signer(key_path)
-    except Exception:
-        raise MgmtSyncError(AUTH_REJECTED) from None
+    except Exception as exc:
+        # The file is named; what is in it is not.
+        raise MgmtSyncError(AUTH_LOCAL % ("%s (%s)" % (key_path, type(exc).__name__))) from None
     parsed = urlparse(url)
     path = parsed.path or "/"
     bound = _canonical_operation(method, path)
@@ -688,6 +698,14 @@ def _raise_http_auth_error(code: int, detail: str) -> None:
         raise MgmtSyncError(AUTH_REVOKED)
     if code in (401, 403) and ("nonce store full" in text or "nonce_store_full" in text):
         raise MgmtSyncError(AUTH_NONCE_BUSY)
+    if code in (401, 403) and "clock differs" in text:
+        there = re.search(r"server time is (\d{4}-\d\d-\d\dt\d\d:\d\d:\d\d)z", text)
+        minutes = 0
+        if there:
+            server_time = datetime.strptime(there.group(1), "%Y-%m-%dt%H:%M:%S").replace(tzinfo=timezone.utc)
+            minutes = round((datetime.now(timezone.utc) - server_time).total_seconds() / 60)
+        raise MgmtSyncError(AUTH_CLOCK % (
+            " by %d minutes (it is %s)" % (abs(minutes), "ahead" if minutes > 0 else "behind") if minutes else ""))
     if code in (401, 403):
         raise MgmtSyncError(AUTH_REJECTED)
     raise MgmtSyncError(
@@ -1350,17 +1368,19 @@ def _install_os_family(root=None):
 
 
 def open_install_grant_on_server(
-    *, root: Optional[str] = None, repositories, lifetime_sec: Optional[int] = None,
+    *, root: Optional[str] = None, repositories=None, lifetime_sec: Optional[int] = None,
     os_family: Optional[str] = None,
 ) -> dict:
     """Open a scoped, expiring installation grant for this Agent's downloads.
+
+    Without ``repositories`` the grant covers what the Server allows for this OS.
 
     The grant is authorized by the existing signed management channel and is
     served by the Server's existing Controlled Egress listener; the Agent never
     receives a general-purpose proxy and never falls back to a direct route.
     """
     repos = [str(item).strip() for item in (repositories or []) if str(item).strip()]
-    if not repos:
+    if not repos and repositories is not None:
         raise MgmtSyncError(
             "At least one repository host:port is required for an installation grant"
         )
@@ -1370,7 +1390,9 @@ def open_install_grant_on_server(
     family = str(os_family or _install_os_family(root)).strip().lower()
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", family):
         raise MgmtSyncError("Invalid OS family for installation grant")
-    body: dict = {"repositories": repos, "os_family": family}
+    body: dict = {"os_family": family}
+    if repositories is not None:
+        body["repositories"] = repos
     if lifetime_sec is not None:
         try:
             body["lifetime_sec"] = int(lifetime_sec)
@@ -1400,20 +1422,37 @@ def open_bootstrap_install_grant_on_server(
     machine = str(machine_id or "").strip()
     if not presented or not machine:
         raise MgmtSyncError("A bootstrap ticket and machine identity are required")
+    return _bootstrap_install_grant(root, {"ticket": presented, "machine_id": machine}, os_family)
+
+
+def open_entry_install_grant_on_server(
+    *, root: Optional[str] = None, locator: str, machine_id: str, hostname: str, key_path,
+    os_family: Optional[str] = None,
+) -> dict:
+    """The grant before enrollment for a command with a locator: signed by the key that is being registered."""
+    public = MGMT.canonicalize_pubkey_from_private(key_path)
+
+    def claim(action, nonce):
+        fields = {"locator": locator, "machine_id": machine_id, "hostname": hostname, "public_key": public,
+                  "nonce": nonce, "timestamp": int(time.time())}
+        message = MGMT.canonical_json(dict(fields, domain="drlink-entry-v1", action=action))
+        return dict(fields, signature=MGMT.sign_message(key_path, message))
+
+    registered = _bootstrap_post(root, "/bootstrap/entry/request", claim("request", MGMT.new_nonce()))
+    challenge = str(registered.get("challenge") or "")
+    if registered.get("status") != "approved" or not re.fullmatch(r"[0-9a-f]{64}", challenge):
+        raise MgmtSyncError("The Server did not accept the setup command (%s)" % (
+            registered.get("error_class") or "no challenge"))
+    return _bootstrap_install_grant(root, claim("install-grant", challenge), os_family)
+
+
+def _bootstrap_post(root, path, payload) -> dict:
     base = resolve_mgmt_base_url(root)
     if not base:
         raise MgmtSyncError(INSTALL_GRANT_NO_URL)
-    family = str(os_family or _install_os_family(root)).strip().lower()
-    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", family):
-        raise MgmtSyncError("Invalid OS family for the bootstrap installation grant")
-    url = base + "/bootstrap/install-grant"
-    body = json.dumps({
-        "ticket": presented,
-        "machine_id": machine,
-        "os_family": family,
-    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    url = base + path
     req = urllib.request.Request(
-        url, data=body,
+        url, data=json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
         headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
@@ -1421,7 +1460,7 @@ def open_bootstrap_install_grant_on_server(
         proxy = _customer_proxy_for_management(root)
         with _management_opener(proxy, _tls_context(url, root)).open(req, timeout=8.0) as response:
             raw = response.read()
-        grant = json.loads(raw.decode("utf-8"))
+        answer = json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
             detail = exc.read().decode("utf-8", errors="replace")
@@ -1431,9 +1470,17 @@ def open_bootstrap_install_grant_on_server(
                             (exc.code, detail[:512])) from exc
     except Exception as exc:
         raise MgmtSyncError("Bootstrap installation grant request failed: %s" % exc) from exc
-    if not isinstance(grant, dict) or not grant.get("grant_id") or not grant.get("session_secret"):
+    return answer if isinstance(answer, dict) else {}
+
+
+def _bootstrap_install_grant(root, payload, os_family) -> dict:
+    family = str(os_family or _install_os_family(root)).strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", family):
+        raise MgmtSyncError("Invalid OS family for the bootstrap installation grant")
+    grant = _bootstrap_post(root, "/bootstrap/install-grant", dict(payload, os_family=family))
+    if not grant.get("grant_id") or not grant.get("session_secret"):
         raise MgmtSyncError("The Server did not return an authenticated bootstrap grant")
-    parsed = urlparse(base)
+    parsed = urlparse(resolve_mgmt_base_url(root) or "")
     if parsed.scheme != "https" or not parsed.hostname:
         raise MgmtSyncError("Bootstrap installation transport requires management HTTPS")
     grant["management_url"] = "https://%s:%d" % (parsed.hostname, parsed.port or 443)
@@ -1600,8 +1647,30 @@ def complete_ai_job_on_server(
 # ---------------------------------------------------------------------------
 
 
+_AUTH_FAILURES_REPORTED: dict = {}
+
+
+def _report_auth_failure(reason: str) -> None:
+    """Why requests are refused, for the operator of the Server: each reason once in ten minutes."""
+    now = time.monotonic()
+    if now - _AUTH_FAILURES_REPORTED.get(reason, -600.0) < 600:
+        return
+    if len(_AUTH_FAILURES_REPORTED) >= 32:
+        _AUTH_FAILURES_REPORTED.clear()
+    _AUTH_FAILURES_REPORTED[reason] = now
+    print("WARNING: management request refused: %s" % reason, flush=True)
+
+
 def _public_auth_error(internal: str) -> dict:
     text = str(internal or "").lower()
+    _report_auth_failure(" ".join(str(internal or "unknown reason").split())[:160])
+    if "timestamp outside allowed window" in text:
+        # Checked before the signature, and every HTTP answer carries the time as well.
+        return {
+            "error": "management request clock differs; Server time is %s" % datetime.now(
+                timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "error_class": "CLOCK_SKEW",
+        }
     if "revoked" in text:
         return {
             "error": "management identity revoked",
@@ -3893,8 +3962,9 @@ def server_open_install_grant(plane, auth, data: dict, *, peer_host: str) -> dic
     if not isinstance(allowed, (list, tuple)) or not allowed:
         raise MgmtSyncError("The Server has no installation repository scope for this OS family")
     try:
-        requested = INSTALL_GRANT._validate_repositories(data.get("repositories"))
         authorized = INSTALL_GRANT._validate_repositories(allowed)
+        requested = (INSTALL_GRANT._validate_repositories(data["repositories"])
+                     if "repositories" in data else authorized)
     except INSTALL_GRANT.GrantError as exc:
         raise MgmtSyncError(str(exc)) from None
     if not requested or not set(requested).issubset(set(authorized)):

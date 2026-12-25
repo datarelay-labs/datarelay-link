@@ -1681,6 +1681,8 @@ def _ensure_ai_auth_schema_in_batch(conn: sqlite3.Connection) -> bool:
         conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN rotated_from TEXT")
     if tok_cols and "family" not in tok_cols:
         conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN family TEXT")  # one per sign-in; NULL: from an older release
+    if tok_cols and "used_at" not in tok_cols:
+        conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN used_at TEXT")  # first use of an access token
     unmarked = bool(dcr_cols) and "used_at" not in dcr_cols
     if unmarked:
         conn.execute("ALTER TABLE ai_oauth_dcr_clients ADD COLUMN used_at TEXT NOT NULL DEFAULT ''")

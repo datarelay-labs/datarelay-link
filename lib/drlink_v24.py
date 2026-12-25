@@ -74,6 +74,12 @@ for _perm, _caps in PERMISSION_TO_CAPS.items():
     for _cap in _caps:
         CAP_TO_PERMISSION[_cap] = _perm
 
+
+def capabilities_of(permission: str) -> list[str]:
+    """The operations that need ``permission``, and the name itself for entries that carry it directly."""
+    return sorted({permission, *PERMISSION_TO_CAPS.get(permission, ())})
+
+
 POLICY_PLANES = ("remote", "internet", "ai")
 POLICY_MODES = ("blacklist", "whitelist")
 
@@ -1892,7 +1898,8 @@ def _semantic_network_ref(conn: sqlite3.Connection, kind: str, ref_id: str) -> s
     if kind_l == TRUSTED_MANAGED_HOSTS_KIND:
         return TRUSTED_MANAGED_HOSTS_TARGET if ref_id == TRUSTED_MANAGED_HOSTS_REF_ID else _unresolvable_semantic(kind_l, ref_id)
     if kind_l == MANAGED_HOST_GROUP_KIND:
-        return MANAGED_HOST_GROUP_PREFIX + str(ref_id)
+        members = conn.execute("SELECT client_id FROM client_group_members WHERE group_id = ? ORDER BY client_id", (ref_id,))
+        return "%s%s{%s}" % (MANAGED_HOST_GROUP_PREFIX, ref_id, ",".join(str(row["client_id"]) for row in members))
     if kind_l == "server":
         return SERVER_SELF_TARGET if ref_id == SERVER_SELF_REF_ID else _unresolvable_semantic(kind_l, ref_id)
     if kind_l == "object":
@@ -1983,6 +1990,14 @@ def _semantic_permission_ref(conn: sqlite3.Connection, kind: str, ref_id: str) -
     return _unresolvable_semantic(kind_l, ref_id, "unknown-kind")
 
 
+def _rule_time_semantics(row) -> str:
+    """How long a rule stands: a restored rule without its later expiry opens what has ended."""
+    expires = row["expires_at"] if "expires_at" in row.keys() else None
+    if not expires:
+        return ""
+    return "|expires=%s%s" % (expires, "" if _rule_expiry_in_effect(row) else " (over)")
+
+
 def _enabled_rule_fingerprints(conn: sqlite3.Connection, plane: str) -> set[str]:
     """Effective-semantics fingerprints of enabled Rules for restore comparison.
 
@@ -2027,7 +2042,9 @@ def _enabled_rule_fingerprints(conn: sqlite3.Connection, plane: str) -> set[str]
                 row["name"], src, dst, perm, ",".join(paths) or "-")
             if "execution_json" in row.keys() and row["execution_json"] is not None:
                 fingerprint += "|execution=" + str(row["execution_json"])
-            out.add(fingerprint)
+            if "job_timeout_seconds" in row.keys() and row["job_timeout_seconds"] is not None:
+                fingerprint += "|job_timeout=" + str(row["job_timeout_seconds"])
+            out.add(fingerprint + _rule_time_semantics(row))
         return out
 
     rows = conn.execute(
@@ -2076,6 +2093,7 @@ def _enabled_rule_fingerprints(conn: sqlite3.Connection, plane: str) -> set[str]
                 ",".join(destinations) or "-",
                 ",".join(services) or "-",
             )
+            + _rule_time_semantics(row)
         )
     return out
 
@@ -3135,6 +3153,7 @@ def set_service_object(
     type: Optional[str] = None,
     port: Optional[int] = None,
     application: Optional[str] = None,
+    clear_application: bool = False,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
 ) -> dict:
@@ -3183,7 +3202,7 @@ def set_service_object(
         if application is not None:
             app = validate_service_application(stype, application)
         else:
-            app = existing["application"] if existing and stype == "tcp" else None
+            app = existing["application"] if existing and stype == "tcp" and not clear_application else None
         if existing:
             refs = service_object_references(plane_db, name)
             if existing["type"] != stype and refs:
@@ -5353,6 +5372,7 @@ def set_ai_access_rule(
     permission: Optional[str] = None,
     paths: Optional[list[str]] = None,
     execution: Optional[dict] = None,
+    clear_execution: bool = False,
     job_timeout_seconds: Any = _UNSET_JOB_TIMEOUT,
     enabled: Optional[bool] = None,
     oneshot: bool = False,
@@ -5378,7 +5398,7 @@ def set_ai_access_rule(
     server_target = (destination == SERVER_SELF_TARGET if destination is not None else
                      existing is not None and existing["destination_ref_kind"] == "server"
                      and existing["destination_ref_id"] == SERVER_SELF_REF_ID)
-    prior_execution=ai_rule_execution(existing) if existing is not None else None
+    prior_execution=ai_rule_execution(existing) if existing is not None and not clear_execution else None
     if prior_execution is not None and destination is not None:
         # A binding belongs to one reviewed destination, never an implicit retarget.
         if not server_target or existing["destination_ref_kind"]!="server":
@@ -5540,6 +5560,10 @@ def set_ai_access_rule(
                 "UPDATE ai_policy_rules SET execution_json=?, row_version=row_version+1, updated_at=? WHERE id=?",
                 (json.dumps(execution, sort_keys=True, separators=(",", ":")), now, rule_id),
             )
+        if clear_execution and execution is None:
+            plane_db.conn.execute(
+                "UPDATE ai_policy_rules SET execution_json=NULL, execution_carried=0, row_version=row_version+1, "
+                "updated_at=? WHERE id=? AND execution_json IS NOT NULL", (now, rule_id))
         if job_timeout_seconds is not _UNSET_JOB_TIMEOUT:
             plane_db.conn.execute(
                 "UPDATE ai_policy_rules SET job_timeout_seconds=?, row_version=row_version+1, updated_at=? WHERE id=?",
@@ -10181,7 +10205,7 @@ def set_remote_service_agent(
                     raise ControlPlaneError("Stale publication cleanup was not confirmed; recovery required") from exc
         return {"operation": "skipped", "skipped": True,
                 "reason": "Remote Service changed during synchronization"}
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         # Server mutation already happened on the live path; compensate before re-raising.
         if live_mgmt and getattr(plane_db, "_agent_mgmt_side_effects", None):
             msg = str(exc)
@@ -10288,8 +10312,8 @@ def set_remote_service_agent(
                 runtime_ok = True
             else:
                 runtime_error = applied.get("error") or "Runtime activation failed"
-        except Exception as exc:
-            runtime_error = str(exc)
+        except (Exception, KeyboardInterrupt) as exc:
+            runtime_error = str(exc) or "interrupted"
         service_status, service_reason = (
             runtime.verified_remote_service_status(plane_db, name, root=root)
             if runtime_ok else ('DEGRADED', runtime_error)
@@ -10617,7 +10641,7 @@ def unset_remote_service_agent(plane_db, name: str, *, root: Optional[str] = Non
 
     try:
         result = plane_db._mutate("unset remote-service %s" % name, "delete remote service", write)
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         if live_mgmt and getattr(plane_db, "_agent_mgmt_side_effects", None):
             msg = str(exc)
             if "Previous configuration was restored" in msg or "rollback was not fully successful" in msg:
@@ -10652,7 +10676,7 @@ def unset_remote_service_agent(plane_db, name: str, *, root: Optional[str] = Non
         applied = runtime.apply_agent_runtime(plane_db, root=root)
         if not isinstance(applied, dict) or not applied.get("ok"):
             raise RuntimeError("runtime refresh did not confirm success")
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         _clear_agent_mgmt_side_effects(plane_db)
         raise ControlPlaneError(
             "ERROR:\nRemote Service deletion was saved, but runtime deactivation "

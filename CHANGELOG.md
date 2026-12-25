@@ -43,6 +43,33 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   `system diagnostics` names existing ones; they no longer influence other rules.
 - Connections refused without a decision under overload are recorded, one line per port, source and
   reason every 10 seconds.
+- Internet Access answers over HTTP end when the rule that allowed them is withdrawn, as other connections already did.
+  Names are looked up only when a rule could allow the connection.
+- A Managed Host is selected by its name first and by the beginning of its ID from eight characters on. A command that
+  used a shorter part of an ID must name the host.
+- The output kept for a long AI command on the Server is its latest 1 MiB, with the total size, instead of the first part.
+- A database that is missing or damaged can be restored: `system restore FILE withdraw-execution` brings the configuration
+  back with every AI approval, credential and rule withdrawn. The same command completes a restore that was interrupted.
+  Ctrl-C or a lost terminal during a restore returns to the state before it.
+- `show status` and `system diagnostics mcp` ask the MCP service whether it answers.
+- An Agent names a wrong clock or an unreadable identity file as the cause instead of asking to be enrolled again.
+- A setup command replaces an unfinished setup that the Server no longer accepts or that belongs to another Server.
+- An AI file tool that replaces a file keeps its owner, group and permissions, or refuses when it cannot.
+- `system update engine` on an Agent waits until the Agent is connected again and returns to the earlier engine when it is
+  not. It works with the Bash 3.2 of macOS.
+- Ctrl-C in the interactive CLI lets a command return to the earlier state before it ends; a second Ctrl-C ends it at once.
+- A Managed Host Group that an AI Access Rule uses cannot be deleted, and adding a host to one asks first, because the rule
+  then covers that host too.
+- The wizards show the current members of a group and the rules that a change affects, and ask before access changes. The
+  Remote Service wizard on an Agent starts the connection, as the one-line command does.
+- `unset remote-access RULE` and `unset internet-access RULE` take the rule name only. A command that was interrupted no
+  longer says that nothing changed; its exit code is 130.
+- Checking an AI Identity with its existing client credentials keeps the secret valid. A secret that stopped working after
+  such a check needs `credential rotate`.
+- A host can be enrolled when a Network Object or Group has its name; its policy name then carries the beginning of its ID.
+- A setup command can install missing packages through the Server before the enrollment. `install_repository_allowlist` in
+  the Server configuration decides which repositories an installation may use, also for a mirror of your own.
+- A Server installation with the shared HTTPS port refuses to take over any running `nginx.service`, whatever its package.
 
 ### Planned — UEI P0 (owner 2026-12-16)
 

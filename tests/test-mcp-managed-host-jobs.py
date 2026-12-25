@@ -18,6 +18,7 @@ import base64
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -651,6 +652,38 @@ class ManagedHostJobTests(_JobFixture):
                                           stderr_cursor=0, wait_ms=0)
         self.assertFalse(is_error, caller_poll)
         self.assertIn(b"TERMINAL_SWEEP_OK", base64.b64decode(caller_poll["stdout"]["data_b64"]))
+
+    def test_sweeper_leaves_jobs_of_an_identity_connected_by_oauth_alone(self):
+        self.plane.conn.execute("UPDATE ai_principals SET credential_status = 'verified' WHERE name = 'ops'")
+        self.plane.commit_if_autonomous()
+        self.principal = self.plane.get_principal("ops")
+        job_id = self.start("sleep 60")["job_id"]
+        self.assertEqual(self.bridge.sweep_managed_jobs(), 0)
+        self.assertEqual(self._supervisor_state(job_id), "RUNNING")
+        self.call("job_stop", job_id=job_id)
+
+    def test_the_control_service_releases_finished_jobs_nobody_asks_about(self):
+        job_id = self.start("true")["job_id"]
+        self.plane.conn.execute(
+            "UPDATE ai_jobs SET status='done', payload_json=json_set(payload_json, '$.authz.execution', "
+            "json('{\"execution_timeout\": 30}')) WHERE json_extract(payload_json, '$.arguments.job_key') = ? "
+            "AND json_extract(payload_json, '$.arguments.op') = 'job_start'", (job_id,))
+        self.plane.commit_if_autonomous()
+        with tempfile.TemporaryDirectory(prefix="drlink-ctl-") as folder:
+            service = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().parents[1] / "lib/drlink_mcp_control.py"), "--socket", folder + "/c.sock", "--root", self.tmp],
+                env={**os.environ, "DRLINK_MCP_JOB_SWEEP_SECONDS": "0.2"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                end = time.monotonic() + 15
+                state = None
+                while state is None and time.monotonic() < end and service.poll() is None:
+                    time.sleep(0.1)
+                    state = self.plane.conn.execute(
+                        "SELECT terminal_state FROM managed_job_reservations WHERE job_id=?", (job_id,)).fetchone()[0]
+            finally:
+                service.terminate()
+                output = service.communicate(timeout=15)[0]
+        self.assertEqual(state, "RECONCILED", output[-500:])
 
     def test_sweeper_stops_jobs_of_a_disabled_principal(self):
         job_id = self.start("sleep 60")["job_id"]

@@ -7,11 +7,14 @@ Windows ConPTY/PTY and real-host runs are NOT covered here (recorded NOT_RUN).
 """
 
 import base64
+import errno
 import json
 import os
+import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -892,8 +895,7 @@ else:
                 if len(attempted) == 1:
                     raise BlockingIOError(errno.EAGAIN,"fixture pipe backpressure")
             return original_write(fd,data)
-        with mock.patch.object(drlink_agent_jobs,"write_bounded_input",return_value=None), \
-                mock.patch.object(drlink_agent_jobs.os,"write",side_effect=write):
+        with mock.patch.object(drlink_agent_jobs.os,"write",side_effect=write):
             self.sup.input("j-backpressure","p1",data=b"hello",eof=True)
         self.assertEqual(attempted,[b"hello",b"hello"])
         self.assertEqual(self.sup._load("j-backpressure")["input_total"],5)
@@ -901,13 +903,126 @@ else:
         self.assertEqual(res["state"],"DONE")
         self.assertEqual(out,b"hello")
 
+    def test_input_nobody_reads_does_not_hold_up_the_others(self):
+        import drlink_agent_jobs
+        self.sup.start("j-deaf","sleep 30",owner="p1",host_id="h1",execution_timeout=40)
+        results = []
+        def feed():
+            try:
+                for _ in range(3):
+                    self.sup.input("j-deaf","p1",data=b"x"*65536)
+            except JobError as exc:
+                results.append(exc.code)
+        with mock.patch.object(drlink_agent_jobs,"INPUT_SECONDS",4.0):
+            feeder = threading.Thread(target=feed)
+            feeder.start()
+            end = time.monotonic()+2
+            while not self.sup._input_active and time.monotonic()<end:
+                time.sleep(.01)
+            time.sleep(.2)  # the pipe is full now
+            self.assertTrue(self.sup._input_active)
+            started = time.monotonic()
+            self.sup.start("j-other","printf ok",owner="p1",host_id="h1",execution_timeout=10)
+            self.assertEqual(drain(self.sup,"j-other","p1")[1],b"ok")
+            self.assertEqual(self.sup.stop("j-deaf","p1",grace_seconds=.1)["state"],"STOPPED")
+            self.assertLess(time.monotonic()-started,2)
+            feeder.join(5)
+        self.assertEqual(results,["closed"])
+        self.assertFalse(self.sup._input_active)
+
+    def test_a_folder_without_a_record_does_not_stop_the_service(self):
+        self.sup.shutdown_children()
+        for name, files in (("j-empty",()),("j-begun",("receipt.pending","meta.tmp"))):
+            (self.root/name).mkdir(mode=0o700)
+            for item in files:
+                (self.root/name/item).write_text("")
+        (self.root/"j-output").mkdir(mode=0o700)
+        (self.root/"j-output"/"stdout").write_text("this one may have run")
+        again = JobSupervisor(str(self.root))
+        self.addCleanup(again.shutdown_children)
+        with self.assertRaisesRegex(JobError,"j-output"):
+            again.recover()
+        shutil.rmtree(self.root/"j-output")
+        self.assertEqual(again.recover(),{"adopted":[],"unknown":[],"completed":[]})
+        again.start("j-empty","printf again",owner="p1",host_id="h1",execution_timeout=10)
+        self.assertEqual(drain(again,"j-empty","p1")[1],b"again")
+
+    def test_finished_jobs_are_removed_after_their_time_without_being_asked(self):
+        for index in range(3):
+            self.sup.start("j-%d"%index,"true",owner="p1",host_id="h1",execution_timeout=10,retention_ttl=1)
+            drain(self.sup,"j-%d"%index,"p1")
+        end = time.monotonic()+5
+        while any(self.root.glob("j-*")) and time.monotonic()<end:
+            time.sleep(.05)
+        self.assertEqual(list(self.root.glob("j-*")),[])
+
+    def test_recovery_asks_the_service_manager_once_for_all_finished_jobs(self):
+        import drlink_agent_jobs
+        self.sup.shutdown_children()
+        for index in range(20):
+            folder = self.root/("j-%d"%index)
+            folder.mkdir(mode=0o700)
+            (folder/"meta.json").write_text(json.dumps({"job_key":folder.name,"state":"DONE","finished_at":time.time(),
+                "retention_ttl":600,"native":{"nonce":"%032x"%index,"invocation":"0"*32,"boot":"x"}}))
+        asked = []
+        def systemctl(argv,**_):
+            asked.append(argv)
+            return mock.Mock(returncode=0,stdout="")
+        with mock.patch.object(drlink_agent_jobs.subprocess,"run",side_effect=systemctl):
+            again = JobSupervisor(str(self.root),monitor_interval=60)
+            self.addCleanup(again.detach)
+            again.recover()
+        self.assertEqual(len(asked),1,asked[:3])
+
+    def test_the_latest_output_is_kept_instead_of_ending_the_job(self):
+        import drlink_agent_jobs
+        limit, produced = 4096, bytes(i*7%251 for i in range(3*4096+517))
+        sup = JobSupervisor(str(self.root.parent/"latest"),output_limit=limit,page_limit=1000,keep_latest_output=True)
+        self.addCleanup(sup.detach)
+        folder = sup._dir("j-latest")
+        folder.mkdir()
+        fds = [os.open(str(folder/name),os.O_RDWR|os.O_CREAT,0o600) for name in ("stdout","stderr")]
+        spool = drlink_agent_jobs._NativeOutputSpool(None,*fds,limit,5,keep_latest=True)
+        sup._native_output["j-latest"] = spool
+        def read(cursor):
+            data = b""
+            while True:
+                page = sup._page("j-latest","stdout",cursor)
+                cursor = page["next_cursor"]
+                if not page["data_b64"]:
+                    return data, page
+                data += base64.b64decode(page["data_b64"])
+        self.assertEqual(read(0)[0],b"")
+        sent = 0
+        for size in (100,3000,996,1,limit,limit+20,2*limit):
+            spool._append(0,produced[sent:sent+size])
+            sent = min(len(produced),sent+size)
+            data, page = read(0)
+            self.assertEqual((page["size"],page["truncated_before"]),(sent,max(0,sent-limit)))
+            self.assertEqual(data,produced[max(0,sent-limit):sent])
+            self.assertEqual(read(sent-50)[0],produced[sent-50:sent])
+        self.assertEqual(sent,len(produced))
+        self.assertFalse(spool.overflow.is_set())
+        self.assertEqual((folder/"stdout").stat().st_size,limit+8)
+        self.assertEqual(sup._page("j-latest","stderr",0)["size"],0)
+        for fd in fds:
+            os.close(fd)
+
     def test_partial_native_input_is_accounted_and_never_replayed(self):
         import drlink_agent_jobs
         self.sup.start("j-partial","cat",owner="p1",host_id="h1",execution_timeout=20)
+        original_write = os.write
+        input_fd = self.sup._procs["j-partial"].stdin.fileno()
+        written = []
         def partial(fd,data):
-            self.assertEqual(os.write(fd,data[:3]),3)
-            return 1,3
-        with mock.patch.object(drlink_agent_jobs,"write_bounded_input",side_effect=partial):
+            if fd != input_fd:
+                return original_write(fd,data)
+            if written:
+                raise BlockingIOError(errno.EAGAIN,"the command does not read")
+            written.append(original_write(fd,bytes(data[:3])))
+            return 3
+        with mock.patch.object(drlink_agent_jobs.os,"write",side_effect=partial), \
+                mock.patch.object(drlink_agent_jobs,"INPUT_SECONDS",.2):
             with self.assertRaises(JobError) as ctx:
                 self.sup.input("j-partial","p1",data=b"abcdef")
         self.assertEqual(ctx.exception.code,"timeout")

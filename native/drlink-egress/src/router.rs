@@ -48,6 +48,8 @@ const PREAMBLE: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(5);
 const SETTLE: Duration = Duration::from_secs(5);
 const VERIFY: Duration = Duration::from_secs(2);
+/// Sources a service does not admit get this part of the connection limits.
+const STRANGER_SHARE: usize = 20;
 const CONTROL_IDLE: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
@@ -244,6 +246,8 @@ enum Kind {
     Control,
     /// Visitor TLS on its way to nginx; each request inside is admitted again.
     Outer(String),
+    /// The same of a source the service does not admit; it still gets its refusal page.
+    Stranger(String),
     /// An admitted visitor connection or request.
     Visitor(String, IpAddr),
 }
@@ -434,7 +438,7 @@ impl State {
                 }
                 match &active.kind {
                     Kind::Control => false,
-                    Kind::Outer(id) => lane.routes.get(id).map_or(true, |r| r.route.serve != Serve::Http),
+                    Kind::Outer(id) | Kind::Stranger(id) => lane.routes.get(id).map_or(true, |r| r.route.serve != Serve::Http),
                     Kind::Visitor(id, ip) => lane.routes.get(id).map_or(true, |r| !r.allows(*ip, true)),
                 }
             })
@@ -602,17 +606,19 @@ impl Router {
     }
 
     /// Visitor TLS and admitted connections have the same limits separately, so
-    /// a request is not counted twice. An Agent's own tunnel is what makes its
-    /// services reachable and is never refused here.
-    fn room(&self, state: &State, lane: &str, outer: bool) -> bool {
+    /// a request is not counted twice. Sources that are not admitted have few
+    /// places of their own and never take one of the others. An Agent's own
+    /// tunnel is what makes its services reachable and is never refused here.
+    fn room(&self, state: &State, lane: &str, kind: &Kind) -> bool {
+        let share = if matches!(kind, Kind::Stranger(_)) { STRANGER_SHARE } else { 1 };
         let (mut total, mut own) = (0, 0);
         for active in state.active.values() {
-            if active.kind != Kind::Control && matches!(active.kind, Kind::Outer(_)) == outer {
+            if std::mem::discriminant(&active.kind) == std::mem::discriminant(kind) {
                 total += 1;
                 own += usize::from(active.lane == lane);
             }
         }
-        total < self.config.max_connections && own < self.config.max_per_lane
+        total < self.config.max_connections.div_ceil(share) && own < self.config.max_per_lane.div_ceil(share)
     }
 
     fn admit(self: &Arc<Self>, host: &str, serve: Serve, source: IpAddr, outer: bool) -> Result<Ticket, Refusal> {
@@ -622,13 +628,15 @@ impl Router {
         if found.route.serve != serve {
             return Err(Refusal::Unknown);
         }
-        if !outer && !found.allows(source, false) {
-            return Err(Refusal::Denied);
-        }
-        if !self.room(&state, &lane, outer) {
+        let kind = match (outer, found.allows(source, false)) {
+            (false, false) => return Err(Refusal::Denied),
+            (false, true) => Kind::Visitor(id.clone(), source),
+            (true, false) => Kind::Stranger(id.clone()),
+            (true, true) => Kind::Outer(id.clone()),
+        };
+        if !self.room(&state, &lane, &kind) {
             return Err(Refusal::Busy);
         }
-        let kind = if outer { Kind::Outer(id.clone()) } else { Kind::Visitor(id.clone(), source) };
         Ok(self.register(&mut state, &lane, kind, Some(&id)))
     }
 
@@ -727,7 +735,11 @@ impl Router {
                 Self::relay(ticket, client, upstream).await;
             }
             Err(Refusal::Unknown) => {
-                let ticket = self.admit(&name, Serve::Http, source, true).map_err(refused)?;
+                let ticket = self.admit(&name, Serve::Http, source, true);
+                if let Err(Refusal::Busy) = ticket {
+                    self.record(&name, source, Some(Refusal::Busy));
+                }
+                let ticket = ticket.map_err(refused)?;
                 let mut inner = Self::while_allowed(&ticket, UnixStream::connect(&self.config.inner_tls)).await?;
                 Self::while_allowed(&ticket, inner.write_all(&line)).await?;
                 Self::while_allowed(&ticket, inner.write_all(&hello)).await?;

@@ -719,6 +719,20 @@ def _new_ids() -> tuple[str, str]:
     return secrets.token_hex(8), secrets.token_hex(8)
 
 
+def _dns_refusal(exc: Exception) -> tuple[str, str]:
+    """(reason, outcome) of a lookup that gave no usable address."""
+    text = str(exc).lower()
+    if isinstance(exc, OSError):
+        return EG.REASON_DNS_FAILURE, EG.AUDIT_DNS_FAILURE
+    if "pending limit" in text:
+        return EG.REASON_RESOURCE_LIMIT, EG.AUDIT_RESOURCE_LIMIT
+    if "unsafe" in text:
+        return EG.REASON_DNS_UNSAFE, EG.AUDIT_DNS_UNSAFE
+    if any(word in text for word in ("dns", "resolution", "no addresses", "timeout")):
+        return EG.REASON_DNS_FAILURE, EG.AUDIT_DNS_FAILURE
+    return EG.REASON_UNSAFE_DESTINATION, EG.AUDIT_DNS_UNSAFE
+
+
 def _authorize_policy_only(
     gw: GatewayState,
     *,
@@ -823,8 +837,19 @@ def _authorize_and_connect(
             EG.emit_conn_log(decision, cfg=cfg)
             return None, decision
     else:
+        if not gw.dns.known(host_token):
+            # A source without a rule that could allow this must not make the Server ask
+            # for a name of its choice, nor learn from the answer whether the name exists.
+            decision, cfg = _authorize_policy_only(
+                gw, source_ip=source_ip, hostname=host_token, port=port, method=method,
+                protocol=protocol, connection_id=connection_id,
+            )
+            if decision.get("decision") != EG.DECISION_ALLOW and not decision.get("address_rules"):
+                decision["outcome"] = EG.AUDIT_POLICY_DENY
+                EG.emit_conn_log(decision, cfg=cfg)
+                return None, decision
         try:
-            validated = gw.dns.resolve_validated(host_token)
+            validated = gw.dns.resolve_validated(host_token, source_ip)
         except EG.EgressError as exc:
             decision = {
                 "decision": EG.DECISION_DENY,
@@ -837,19 +862,7 @@ def _authorize_and_connect(
             }
             if connection_id:
                 decision["connection_id"] = connection_id
-            msg = str(exc).lower()
-            if "pending limit" in msg:
-                decision["reason"] = EG.REASON_RESOURCE_LIMIT
-                decision["outcome"] = EG.AUDIT_RESOURCE_LIMIT
-            elif "unsafe" in msg:
-                decision["reason"] = EG.REASON_DNS_UNSAFE
-                decision["outcome"] = EG.AUDIT_DNS_UNSAFE
-            elif "dns" in msg or "resolution" in msg or "no addresses" in msg or "timeout" in msg:
-                decision["reason"] = EG.REASON_DNS_FAILURE
-                decision["outcome"] = EG.AUDIT_DNS_FAILURE
-            else:
-                decision["reason"] = EG.REASON_UNSAFE_DESTINATION
-                decision["outcome"] = EG.AUDIT_DNS_UNSAFE
+            decision["reason"], decision["outcome"] = _dns_refusal(exc)
             EG.emit_conn_log(decision, cfg=cfg)
             return None, decision
         except OSError:
@@ -949,7 +962,7 @@ def handle_install_connect(
     registered = False
     try:
         try:
-            candidates = gw.dns.resolve_validated(canonical)
+            candidates = gw.dns.resolve_validated(canonical, source_key)
         except (EG.EgressError, OSError):
             _send_simple_sock(request, 502, "Bad Gateway", b"destination unavailable\n")
             return True
@@ -1089,11 +1102,12 @@ def _connect_authorized(
         decision["outcome"] = EG.AUDIT_CONNECTED
         EG.emit_conn_log(decision, cfg=cfg)
         return sock, decision
-    except OSError:
+    except OSError as exc:
         decision = dict(decision)
         decision["decision"] = EG.DECISION_DENY
-        decision["reason"] = EG.REASON_CONNECT_FAILURE
-        decision["outcome"] = EG.AUDIT_CONNECT_FAILURE
+        busy = isinstance(exc, RT.ConnectBudgetError)
+        decision["reason"] = EG.REASON_RESOURCE_LIMIT if busy else EG.REASON_CONNECT_FAILURE
+        decision["outcome"] = EG.AUDIT_RESOURCE_LIMIT if busy else EG.AUDIT_CONNECT_FAILURE
         decision["timestamp"] = EG.utc_now_iso()
         EG.emit_conn_log(decision, cfg=cfg)
         return None, decision
@@ -1114,23 +1128,11 @@ def _connect_after_authorize(
             gw, decision, hostname=hostname, port=port, connect_ips=authorized, cfg=cfg
         )
     try:
-        validated = gw.dns.resolve_validated(hostname)
+        validated = gw.dns.resolve_validated(hostname, str(decision.get("source_ip") or ""))
     except EG.EgressError as exc:
         decision = dict(decision)
         decision["decision"] = EG.DECISION_DENY
-        msg = str(exc).lower()
-        if "pending limit" in msg:
-            decision["reason"] = EG.REASON_RESOURCE_LIMIT
-            decision["outcome"] = EG.AUDIT_RESOURCE_LIMIT
-        elif "unsafe" in msg:
-            decision["reason"] = EG.REASON_DNS_UNSAFE
-            decision["outcome"] = EG.AUDIT_DNS_UNSAFE
-        elif "dns" in msg or "resolution" in msg or "no addresses" in msg or "timeout" in msg:
-            decision["reason"] = EG.REASON_DNS_FAILURE
-            decision["outcome"] = EG.AUDIT_DNS_FAILURE
-        else:
-            decision["reason"] = EG.REASON_UNSAFE_DESTINATION
-            decision["outcome"] = EG.AUDIT_DNS_UNSAFE
+        decision["reason"], decision["outcome"] = _dns_refusal(exc)
         decision["timestamp"] = EG.utc_now_iso()
         EG.emit_conn_log(decision, cfg=cfg)
         return None, decision
@@ -1400,12 +1402,13 @@ def _relay_bidirectional(
     )
 
 
-def _relay_upstream_response(client: socket.socket, upstream: socket.socket) -> None:
+def _relay_upstream_response(client: socket.socket, upstream: socket.socket, authorize_fn=None) -> bool:
     """One-request HTTP model: only forward upstream → client; never client → upstream.
 
     Client write half-close (SHUT_WR) is normal after a single request and must not
     busy-spin: once client read-side EOF is observed, stop polling the client fd.
     Idle timeout is evaluated whenever select returns with no ready descriptors.
+    True when ``authorize_fn`` ended it: an answer still under way stops when its access is withdrawn.
     """
     client.setblocking(False)
     upstream.setblocking(False)
@@ -1413,11 +1416,15 @@ def _relay_upstream_response(client: socket.socket, upstream: socket.socket) -> 
     upstream_open_r = True
     client_open_r = True
     client_open_w = True
-    last_data = time.monotonic()
+    last_data = last_check = time.monotonic()
     try:
         while True:
+            if authorize_fn is not None and time.monotonic() - last_check >= SESSION_REVALIDATE_INTERVAL:
+                if not authorize_fn():
+                    return True
+                last_check = time.monotonic()
             if not upstream_open_r and not u2c:
-                return
+                return False
             rlist = []
             wlist = []
             # Detect pipelined second request — read & discard, do not forward.
@@ -1433,18 +1440,18 @@ def _relay_upstream_response(client: socket.socket, upstream: socket.socket) -> 
                 # error set only so the idle deadline can still advance.
                 _, _, errored = select.select([], [], [client, upstream], 1.0)
                 if errored:
-                    return
+                    return False
                 if time.monotonic() - last_data > IDLE_TIMEOUT:
-                    return
+                    return False
                 continue
             readable, writable, errored = select.select(
                 rlist, wlist, [client, upstream], 1.0
             )
             if errored:
-                return
+                return False
             if not readable and not writable:
                 if time.monotonic() - last_data > IDLE_TIMEOUT:
-                    return
+                    return False
                 continue
             for sock in readable:
                 if sock is client:
@@ -1453,7 +1460,7 @@ def _relay_upstream_response(client: socket.socket, upstream: socket.socket) -> 
                     except BlockingIOError:
                         continue
                     except OSError:
-                        return
+                        return False
                     if not extra:
                         client_open_r = False
                         continue
@@ -1468,7 +1475,7 @@ def _relay_upstream_response(client: socket.socket, upstream: socket.socket) -> 
                 except BlockingIOError:
                     continue
                 except OSError:
-                    return
+                    return False
                 if not data:
                     upstream_open_r = False
                     continue
@@ -1482,7 +1489,7 @@ def _relay_upstream_response(client: socket.socket, upstream: socket.socket) -> 
                 except BlockingIOError:
                     continue
                 except OSError:
-                    return
+                    return False
                 if sent:
                     del u2c[:sent]
                     last_data = time.monotonic()
@@ -1492,7 +1499,7 @@ def _relay_upstream_response(client: socket.socket, upstream: socket.socket) -> 
                 except OSError:
                     pass
                 client_open_w = False
-                return
+                return False
     finally:
         for sock in (client, upstream):
             try:
@@ -1822,12 +1829,23 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
         protocol=EG.PROTOCOL_HTTP,
         connection_id=connection_id,
     )
+    if decision.get("decision") != EG.DECISION_ALLOW and decision.get("address_rules"):
+        # A rule for an address or network may cover the name: ask for its addresses, then decide.
+        try:
+            decision, cfg = _authorize_policy_only(
+                gw, source_ip=source_ip, hostname=host, port=port, method=method, protocol=EG.PROTOCOL_HTTP,
+                connection_id=connection_id, candidate_ips=gw.dns.resolve_validated(host, source_ip),
+            )
+        except (EG.EgressError, OSError) as exc:
+            decision["reason"], decision["dns_outcome"] = _dns_refusal(exc)
     if decision.get("decision") != EG.DECISION_ALLOW:
-        decision["outcome"] = EG.AUDIT_POLICY_DENY
+        decision["outcome"] = decision.pop("dns_outcome", EG.AUDIT_POLICY_DENY)
         EG.emit_conn_log(decision, cfg=cfg)
         reason = decision.get("reason")
         if reason == EG.REASON_RESOURCE_LIMIT:
             code, label = 503, "Service Unavailable"
+        elif reason == EG.REASON_DNS_FAILURE:
+            code, label = 502, "Bad Gateway"
         else:
             code, label = 403, "Forbidden"
         _send_denial_with_bounded_upload_drain(
@@ -1899,21 +1917,32 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             _send_simple_sock(request, code, label, b"denied\n")
             return
 
+        # The HTTP request body was completely framed and spooled. Before
+        # sending any bytes, reauthorize the actual connected peer.
+        try:
+            cp, up = request.getpeername(), upstream.getpeername()
+        except OSError:
+            upstream.close()
+            return
+        session = {
+            "session_id": _new_ids()[1], "connection_id": connection_id,
+            "source_ip": source_ip, "hostname": host, "port": port,
+            "protocol": EG.PROTOCOL_HTTP, "method": method,
+            "profile_id": decision.get("profile_id"),
+            "policy_generation": int(decision.get("policy_generation") or 0),
+            "connected_ip": RT.normalize_ip(up[0]),
+            "start_time": time.time(),
+        }
         native_session = None
-        if gw.native_broker is not None:
-            # The HTTP request body was completely framed and spooled. Before
-            # sending any bytes, reauthorize the actual connected peer.
+        if gw.native_broker is None:
+            if not _session_still_authorized(gw, session):
+                RT.emit_policy_revoked(gw.cache, session, cfg)
+                upstream.close()
+                _send_simple_sock(request, 403, "Forbidden", b"denied\n")
+                return
+        else:
             try:
-                cp, up = request.getpeername(), upstream.getpeername()
-                native_session = {
-                    "session_id": _new_ids()[1], "connection_id": connection_id,
-                    "source_ip": source_ip, "hostname": host, "port": port,
-                    "protocol": EG.PROTOCOL_HTTP, "method": method,
-                    "profile_id": decision.get("profile_id"),
-                    "policy_generation": int(decision.get("policy_generation") or 0),
-                    "connected_ip": RT.normalize_ip(up[0]),
-                    "start_time": time.time(),
-                }
+                native_session = session
                 generation = _native_connect_revision(
                     gw, native_session, cp, up, native_session["policy_generation"])
                 if generation is None or release_native is None:
@@ -1990,7 +2019,12 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
                     if not deferred:
                         gw.unregister_session(sid)
                         upstream.close()
-            _relay_upstream_response(request, upstream)
+            gw.register_session(session)
+            try:
+                if _relay_upstream_response(request, upstream, lambda: _session_still_authorized(gw, session)):
+                    RT.emit_policy_revoked(gw.cache, session, cfg)
+            finally:
+                gw.unregister_session(session["session_id"])
         except EG.EgressError:
             try:
                 upstream.close()
