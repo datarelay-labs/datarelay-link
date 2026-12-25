@@ -1309,6 +1309,7 @@ def test_native_include_stream_coexistence(stream_module=None):
     """
     from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
     from threading import Thread
+    from unittest import mock
     import ssl
     module=stream_module or frp_frontend.find_stream_module_path()
     if not module:
@@ -1321,8 +1322,11 @@ def test_native_include_stream_coexistence(stream_module=None):
             self.wfile.write((self.headers.get('X-Real-IP','missing')+'|'+self.headers.get('Host','')).encode())
         def log_message(self,*args):
             return
-    with tempfile.TemporaryDirectory(prefix='drlink-stream-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='drlink-stream-') as tmp, \
+            mock.patch.object(frp_frontend,'WEB_FRONTEND_RUNTIME',tmp+'/web'):
         base=Path(tmp)
+        for name in ('body','proxy','fastcgi','uwsgi','scgi'):  # the service has these under /run
+            (base/'web/tmp'/name).mkdir(parents=True)
         host='control.example.test'
         app='app.example.test'
         control_pki=frp_pki.ensure_pki(str(base/'control'),host)
@@ -1380,7 +1384,8 @@ def test_native_include_stream_coexistence(stream_module=None):
         assert backend.server_port in plan['backend_ports']
         check=base/'syntax.conf'
         frp_frontend.write_syntax_check_conf(dest,check,listen_port=49152)
-        subprocess.run([nginx_bin(),'-t','-c',str(check)],check=True,capture_output=True)
+        checked=subprocess.run([nginx_bin(),'-t','-c',str(check)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        assert checked.returncode==0,checked.stdout
         def request(name,ca,public_port,*,http_host=None,source=None):
             context=ssl.create_default_context(cafile=ca)
             with socket.create_connection(('127.0.0.1',public_port),timeout=2,
@@ -1418,8 +1423,9 @@ def test_native_include_stream_coexistence(stream_module=None):
             isolated=base/'source.conf'
             isolated.write_text('load_module %s;\ndaemon off;\npid %s;\nerror_log stderr;\n'
                 'events {}\nstream { server { listen %d; proxy_pass %s; proxy_protocol on; } }\n'
-                'http { access_log off; client_body_temp_path %s; proxy_temp_path %s; %s }\n'%
-                (module,base/'source.pid',proxy_port,tls_socket,temp/'body',temp/'proxy',projected))
+                'http { access_log off; client_body_temp_path %s; %s %s }\n'%
+                (module,base/'source.pid',proxy_port,tls_socket,temp/'body',
+                 ' '.join('%s_temp_path %s;'%(name,temp/name) for name in ('proxy','fastcgi','uwsgi','scgi')),projected))
             child=subprocess.Popen([nginx_bin(),'-c',str(isolated)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
             try:
                 assert wait_request(app,app_pki['ca_crt'],proxy_port,source=source)==(200,(source+'|'+app).encode())
