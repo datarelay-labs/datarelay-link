@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -1241,6 +1242,7 @@ class FullControlRuntime:
             job.done.wait(3)
 
 
+AUTHORITY_CHECK_SECONDS = 0.25
 _FILE_WORKER_VERIFIED = None
 _FILE_WORKER_VERIFY_LOCK = threading.Lock()
 
@@ -1313,38 +1315,77 @@ def _worker_time_left(timeout, authority_deadline):
     return remaining
 
 
-def _capture_file_worker(argv, account, encoded, timeout=35, authority_deadline=None):
+@contextlib.contextmanager
+def _while_authorized(proc, authority_check):
+    """End the worker when the approval it started with is gone; the caller holds no lock meanwhile."""
+    if authority_check is None:
+        yield
+        return
+    done, withdrawn = threading.Event(), threading.Event()
+
+    def watch():
+        while not done.wait(AUTHORITY_CHECK_SECONDS):
+            try:
+                valid = authority_check()
+            except Exception:
+                valid = False
+            if not valid:
+                withdrawn.set()
+                proc.kill()
+                return
+
+    if not authority_check():
+        proc.kill()
+        proc.communicate()
+        raise FullControlDenied("Native file operation approval withdrawn")
+    watcher = threading.Thread(target=watch, name="drlink-file-authority", daemon=True)
+    watcher.start()
+    try:
+        yield
+    except FullControlDenied:
+        if not withdrawn.is_set():
+            raise
+        raise FullControlDenied("Native file operation approval withdrawn") from None
+    finally:
+        done.set()
+    if withdrawn.is_set() and proc.returncode != 0:  # one that had already ended has its result
+        raise FullControlDenied("Native file operation approval withdrawn")
+
+
+def _capture_file_worker(argv, account, encoded, timeout=35, authority_deadline=None, authority_check=None):
     options=account.launch_options()
     timeout=_worker_time_left(timeout,authority_deadline)
     proc = subprocess.Popen(argv,cwd="/",env=account.environment(),
                             stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                             start_new_session=True,close_fds=True,**options)
-    native = capture_process(proc,input_data=encoded,timeout_seconds=timeout,
-                             stdout_limit=2*WINDOW,stderr_limit=0)
-    if native is not None:
-        if native["timed_out"]:
-            raise FullControlDenied("Native file operation timed out")
-        raw = native["stdout"]
-        truncated = native["stdout_truncated"]
-    else:
-        try:
-            raw,_ = proc.communicate(encoded,timeout=timeout)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid,signal.SIGKILL)
-            proc.communicate()
-            raise FullControlDenied("Native file operation timed out") from None
-        truncated = len(raw)>2*WINDOW
+    with _while_authorized(proc,authority_check):
+        native = capture_process(proc,input_data=encoded,timeout_seconds=timeout,
+                                 stdout_limit=2*WINDOW,stderr_limit=0)
+        if native is not None:
+            if native["timed_out"]:
+                raise FullControlDenied("Native file operation timed out")
+            raw = native["stdout"]
+            truncated = native["stdout_truncated"]
+        else:
+            try:
+                raw,_ = proc.communicate(encoded,timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid,signal.SIGKILL)
+                proc.communicate()
+                raise FullControlDenied("Native file operation timed out") from None
+            truncated = len(raw)>2*WINDOW
     if proc.returncode:
         raise FullControlDenied("Native file worker failed")
     return raw,truncated
 
 
-def _execute_native_file_action(binary, action, arguments, patterns, account, timeout=35, authority_deadline=None):
+def _execute_native_file_action(binary, action, arguments, patterns, account, timeout=35, authority_deadline=None,
+                                authority_check=None):
     try:
         if action == "list_processes":
             # Same ps columns/locale and five-second timeout; no Python
             # interpreter child merely to launch ps and slice the first 200 lines.
-            raw,truncated = _capture_file_worker(["ps","-eo","pid,user,comm"],account,b"",min(5,timeout),authority_deadline)
+            raw,truncated = _capture_file_worker(["ps","-eo","pid,user,comm"],account,b"",min(5,timeout),authority_deadline,authority_check)
             return process_list_result(raw, truncated, encoding="utf-8")
         target = prepare_native_file_path(action,arguments.get("path") or "",patterns)
         allowed_path(str(target),patterns,account)
@@ -1354,7 +1395,7 @@ def _execute_native_file_action(binary, action, arguments, patterns, account, ti
             raise FullControlDenied("Native file request too large")
         op = 1 if action in ("read_file","download_file") else 2 if action in ("write_file","upload_file") else 3
         frame = b"DRF1"+struct.pack("!BII",op,len(path),len(content))+path+content
-        raw,overflow = _capture_file_worker([str(binary),"--file-worker-v1"],account,frame,timeout,authority_deadline)
+        raw,overflow = _capture_file_worker([str(binary),"--file-worker-v1"],account,frame,timeout,authority_deadline,authority_check)
         if overflow or len(raw)<9 or raw[:4]!=b"DRF1" or raw[8]>1 or len(raw)>9+WINDOW:
             raise FullControlDenied("Invalid Native worker response")
         code = struct.unpack("!i",raw[4:8])[0]
@@ -1373,7 +1414,8 @@ def execute_file_action(action: str, arguments: dict, patterns: list[str],
     return execute_account_file_action(configured_account(account_name), action, arguments, patterns)
 
 
-def execute_account_file_action(account: Account, action: str, arguments: dict, patterns: list[str], *, timeout=35, authority_deadline=None) -> dict:
+def execute_account_file_action(account: Account, action: str, arguments: dict, patterns: list[str], *, timeout=35, authority_deadline=None,
+                                authority_check=None) -> dict:
     """Shared account-scoped File/Process Worker; account is executor-owned."""
     account.launch_options()
     if action not in FILE_ACTIONS:
@@ -1404,7 +1446,7 @@ def execute_account_file_action(account: Account, action: str, arguments: dict, 
         raise
     if binary is not None:
         record_file_worker_path("direct_ps" if action == "list_processes" else "native_binary")
-        return _execute_native_file_action(binary,action,arguments,patterns,account,timeout,authority_deadline)
+        return _execute_native_file_action(binary,action,arguments,patterns,account,timeout,authority_deadline,authority_check)
     if not compatible:
         record_file_worker_path("python_account_alias")
     elif os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "python":
@@ -1417,23 +1459,24 @@ def execute_account_file_action(account: Account, action: str, arguments: dict, 
                             cwd="/", env=account.environment(), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=True, close_fds=True, **options)
-    native = capture_process(
-        proc, input_data=encoded, timeout_seconds=timeout,
-        stdout_limit=2 * WINDOW, stderr_limit=0,
-    )
-    if native is not None:
-        raw = native["stdout"]
-        if native["timed_out"]:
-            raise FullControlDenied("Native file operation timed out") from None
-        if native["stdout_truncated"]:
-            raise FullControlDenied("Native file worker response too large")
-    else:
-        try:
-            raw, _ = proc.communicate(encoded, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.communicate()
-            raise FullControlDenied("Native file operation timed out") from None
+    with _while_authorized(proc, authority_check):
+        native = capture_process(
+            proc, input_data=encoded, timeout_seconds=timeout,
+            stdout_limit=2 * WINDOW, stderr_limit=0,
+        )
+        if native is not None:
+            raw = native["stdout"]
+            if native["timed_out"]:
+                raise FullControlDenied("Native file operation timed out") from None
+            if native["stdout_truncated"]:
+                raise FullControlDenied("Native file worker response too large")
+        else:
+            try:
+                raw, _ = proc.communicate(encoded, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                raise FullControlDenied("Native file operation timed out") from None
     if proc.returncode or len(raw) > 2 * WINDOW:
         raise FullControlDenied("Native file worker failed")
     try:

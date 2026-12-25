@@ -47,7 +47,7 @@ class ExecutionApprovalMigrationTests(unittest.TestCase):
                  "host-info,process-read,file-read,file-write,file-upload,file-download,command-exec")
         for name in ("approved-id", "revoked-id", "disabled-id", "stranger-id"):
             self.plane.set_ai_principal(name, enabled=True)
-            self.cli("set", "ai-identity", name, "rotate")
+            self.cli("set", "ai-identity", name, "rotate", "--yes")
         for name in ("approved", "revoked", "disabled"):
             self.cli("set", "ai-access", name + "-rule", "source", name + "-id", "destination",
                      "server:self", "permission", "fixture-all", "paths", str(self.work) + "/**", "enabled")

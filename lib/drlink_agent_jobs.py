@@ -735,7 +735,8 @@ class JobSupervisor:
             raise JobError('forbidden','Renewable jobs require native account-bound authority')
         if native:
             from drlink_mcp_full_control import allowed_cwd, identity_digest
-            hard_cap=min(execution_timeout,self.max_execution_seconds,86400) if renewable else 30
+            from drlink_control_plane import UEI_JOB_OVERHEAD_SECONDS
+            hard_cap=execution_timeout+UEI_JOB_OVERHEAD_SECONDS if renewable else 30
             if (os.geteuid()!=0 or not sys.platform.startswith('linux') or not account.approved_identity
                     or not isinstance(authority,dict) or not callable(authority_check)
                     or not isinstance(authority_deadline,(int,float)) or isinstance(authority_deadline,bool)

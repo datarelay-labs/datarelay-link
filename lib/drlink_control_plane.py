@@ -383,6 +383,9 @@ UEI_FILE_CAPABILITIES = FILE_CAPABILITIES | {"list_processes"}
 UEI_SHORT_CAPABILITIES = UEI_FILE_CAPABILITIES | {"exec"}
 UEI_WORKERS = frozenset({"file-v1", "native-short-v1", "native-job-v1"})
 UEI_RUNNING_LEASE_SECONDS = 8
+# On top of the time of a long job itself: its start and stop (2), and what the claim time, in
+# whole seconds, leaves out (1). The Agent and the Server count the same.
+UEI_JOB_OVERHEAD_SECONDS = 3
 AI_MUTATING_CAPABILITIES = frozenset({"exec", "write_file", "delete_file", "upload_file"})
 AI_TERMINAL_JOB_STATUSES = frozenset(
     {"done", "timeout", "cancelled", "expired", "recovery_required"}
@@ -7533,7 +7536,7 @@ class ControlPlane:
                 if (type(duration) is not int or not 1<=duration<=86400
                         or row['timeout_seconds']!=duration or payload.get('timeout')!=duration):
                     raise ControlPlaneError('Execution renewal duration changed')
-                hard=min(_parse_ai_job_ts(row['deadline_at']),claimed+timedelta(seconds=duration))
+                hard=min(_parse_ai_job_ts(row['deadline_at']),claimed+timedelta(seconds=duration+UEI_JOB_OVERHEAD_SECONDS))
                 if grant['rule_expiry'] is not None:hard=min(hard,_parse_ai_job_ts(grant['rule_expiry']))
                 # Initial long-job authorization must arrive within the
                 # same short admission window as a normal Command.

@@ -326,6 +326,7 @@ class RustNativeMcpE2E(unittest.TestCase):
                 "DRLINK_MCP_SERVER_SELF_ENABLED": "1",
                 "DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED": "1",
                 "DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED": "1",
+                "DRLINK_MCP_SERVER_ADMIN_ENABLED": "1" if os.geteuid() == 0 else "0",
                 "DRLINK_MCP_SERVER_EXEC_USER": pwd.getpwuid(os.geteuid()).pw_name,
                 "DRLINK_MCP_SERVER_ALLOWED_ROOTS": root,
                 "DRLINK_MCP_SERVER_DEFAULT_CWD": root,
@@ -659,12 +660,14 @@ class RustNativeMcpE2E(unittest.TestCase):
                     "code_verifier": "x" * 43, "resource": resource,
                 })
                 self.assertEqual(status, 400)
-                status, _, token_body = token_request({
+                status, token_headers, token_body = token_request({
                     "grant_type": "authorization_code", "code": query["code"][0],
                     "redirect_uri": registration["redirect_uris"][0], "client_id": client_id,
                     "code_verifier": verifier, "resource": resource,
                 })
                 self.assertEqual(status, 200)
+                # RFC 6749 section 5.1: nothing on the way may keep the tokens.
+                self.assertEqual(token_headers.get("Cache-Control"), "no-store")
                 issued = json.loads(token_body)
                 self.assertIn("access_token", issued)
                 self.assertIn("refresh_token", issued)
@@ -787,6 +790,16 @@ class RustNativeMcpE2E(unittest.TestCase):
                 )
                 self.assertEqual(status, 200)
                 self.assertFalse(cimd_allowed["result"].get("isError"))
+
+                # The waiting page may ask 120 times a minute from one address. Last, because
+                # the requests above count too: at most 121 more are enough to be refused.
+                for _ in range(121):
+                    status, limited, _ = open_request("/oauth/continue?t=unknown", redirects=False)
+                    if status == 429:
+                        break
+                    self.assertEqual(status, 400)
+                self.assertEqual(status, 429)
+                self.assertEqual(limited.get("Retry-After"), "60")
             finally:
                 proc.terminate()
                 try:

@@ -1421,6 +1421,20 @@ class MCPBridge:
             self._observe_managed_job_state(job_id, payload.get("state"))
         return finished
 
+    def _granted_uid(self,grant):
+        """UID of the account that was granted; None once the Managed Host has reported another approval.
+
+        A grant names its account by a digest, and the approved profile has the rest.
+        """
+        row=self.plane.conn.execute('SELECT ai_execution_profile_json FROM clients WHERE id=?',(grant['client'],)).fetchone()
+        try:
+            profile=json.loads(row[0])
+            if profile['generation']==grant['identity']['generation']:
+                return profile['accounts'][grant['account']]['identity']['uid']
+        except (KeyError,TypeError,ValueError):
+            pass
+        return None
+
     def _uei_managed_job_start(self,principal,target,client,command,timeout):
         # The durable ai_jobs row is the original attempt; the existing public
         # mhj key is just its opaque handle and existing quota reservation.
@@ -1437,7 +1451,7 @@ class MCPBridge:
                         client_id=client['id'],capability='exec',arguments=args,correlation_id=correlation_id)
                     self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
                         capability='exec',result='DISPATCHING',correlation_id=correlation_id,
-                        operand=_audit_operand(grant['account'],grant['identity']['uid'],grant['operand'],command))
+                        operand=_audit_operand(grant['account'],self._granted_uid(grant),grant['operand'],command))
         except ControlPlaneError as exc:
             return self._uei_refusal(principal,target,client,'exec',exc)
         # Queue admission is not proof of a running process; do not wait for
@@ -2088,7 +2102,7 @@ class MCPBridge:
             safe = dict(payload)
             grant = self.plane.ai_job_execution(job_id)
             if grant:
-                operand = _audit_operand(grant['account'],grant['identity']['uid'],grant['operand'],_command_text(arguments))
+                operand = _audit_operand(grant['account'],self._granted_uid(grant),grant['operand'],_command_text(arguments))
             try:
                 self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
                     capability=capability,result=result,operand=operand,correlation_id=correlation_id,

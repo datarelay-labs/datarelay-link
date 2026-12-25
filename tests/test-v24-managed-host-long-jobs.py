@@ -74,6 +74,26 @@ class LongJobTests(unittest.TestCase):
             self._tmp.cleanup()
 
     @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'native authority check requires Linux root')
+    def test_uei_renewable_authority_has_time_for_start_and_stop(self):
+        from types import SimpleNamespace
+        from drlink_control_plane import UEI_JOB_OVERHEAD_SECONDS
+        account=SimpleNamespace(name='a',approved_identity='i',launch_options=lambda:{})
+        def start(key,extra):
+            now=time.monotonic()
+            return self.sup.start(key,'true',owner='o',host_id='h',execution_timeout=1,account=account,cwd='/',
+                patterns=['/**'],authority={},authority_deadline=now+1+extra,authority_check=lambda:True,
+                launch_deadline=now+1,renewable=True)
+        with mock.patch.object(self.sup,'owner_watchdog_ready',return_value=True), \
+                mock.patch.object(self.sup,'_assert_native_root'), \
+                mock.patch.object(self.sup,'_owner_watchdog',mock.Mock()), \
+                mock.patch.object(self.sup,'_spawn_native',return_value='started'), \
+                mock.patch('drlink_mcp_full_control.allowed_cwd',return_value='/'):
+            self.assertEqual(start('short-job',UEI_JOB_OVERHEAD_SECONDS),'started')
+            with self.assertRaisesRegex(JobError,'bounded native execution'):
+                start('long-job',UEI_JOB_OVERHEAD_SECONDS+5)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
                          'native account/cgroup fixture requires Linux root')
     def test_uei_native_job_supervisor(self):
         import pwd,subprocess

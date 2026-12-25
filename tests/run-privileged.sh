@@ -14,6 +14,14 @@ umask 022
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+chmod 0755 "$work"
+
+# An installed product belongs to root, and root refuses to run files that another account can change.
+mkdir "$work/product"
+tar --exclude=./.git --exclude='./native/*/target/*/build' --exclude='./native/*/target/*/deps' \
+  --exclude='./native/*/target/*/incremental' -cf - . | tar --no-same-owner -xf - -C "$work/product"
+ROOT="$work/product"
+cd "$ROOT"
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
   aarch64) arch=arm64 ;;
@@ -24,9 +32,15 @@ export DRLINK_TEST_FRPS="$work/frps" DRLINK_TEST_FRPC="$work/frpc"
 export DRLINK_TEST_RELAY="$ROOT/lib/native/$(uname -m)-unknown-linux-gnu/drlink-relay"
 export DRLINK_REQUIRE_LIVE_ACCOUNT_TEST=1 PYTHONDONTWRITEBYTECODE=1
 
+# The egress tests need this service account. They check the rights of drlink-egress itself,
+# so the shared groups drlink-state and drlink-run are not made here.
+id drlink-egress >/dev/null 2>&1 ||
+  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin drlink-egress
+
 failed=0
 for name in web-relay-dataplane mcp-server-full-control v24-managed-host-long-jobs v24-real-managed-host-executor \
-    execution-approval-migration restore-corrupt-current umcp-rust-server approval-account-drift; do
+    execution-approval-migration restore-corrupt-current umcp-rust-server approval-account-drift \
+    egress-runtime-permissions native-runtime-package-selection; do
   echo "=== test-$name (root) ==="
   python3 "tests/test-$name.py" -v >"$work/log" 2>&1 && rc=0 || rc=$?
   skipped="$(grep -E '\.\.\. skipped ' "$work/log" || true)"

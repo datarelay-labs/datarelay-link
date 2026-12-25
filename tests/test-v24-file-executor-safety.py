@@ -14,6 +14,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -306,6 +307,25 @@ class ReplacedFileTests(_TempTree):
             self.assertEqual(self.replace("page", 0o644).st_mode & 0o7777, 0o644)
             self.assertEqual(self.replace("script", 0o755).st_mode & 0o7777, 0o755)
             self.assertEqual(self.replace("new", None).st_mode & 0o7777, 0o600)
+
+    def test_a_cut_off_write_does_not_block_the_next_one(self):
+        left = self.scope / ".drlink-ai-page.tmp"
+        with patch.object(agent, "open_native_file_ops", return_value=None):
+            left.write_text("half")
+            with self.assertRaises(FileExistsError):  # another write may be at it
+                self.replace("page", 0o644)
+            self.assertEqual(left.read_text(), "half")
+            os.utime(left, (time.time() - 90,) * 2)
+            self.replace("page", 0o644)
+            self.assertFalse(left.exists())
+            # A name that leads to another file is not ours to remove.
+            (self.scope / "other").write_text("kept")
+            os.link(self.scope / "other", left)
+            os.utime(left, (time.time() - 90,) * 2)
+            with self.assertRaises(FileExistsError):
+                self.replace("page", 0o644)
+        self.assertEqual((self.scope / "other").read_text(), "kept")
+        self.assertTrue(left.exists())
 
     def test_a_group_of_the_account_stays(self):
         others = [group for group in os.getgroups() if group != os.getegid()]

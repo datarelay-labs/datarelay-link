@@ -7,6 +7,7 @@ The server-side MCP Bridge dispatches authorized jobs here over the agent RPC.
 from __future__ import annotations
 
 import base64
+import contextlib
 import binascii
 import errno
 import itertools
@@ -29,7 +30,8 @@ from typing import Optional
 
 from datetime import datetime, timezone, timedelta
 
-from drlink_control_plane import ControlPlaneError, path_allowed, path_refusal, validate_safe_path
+from drlink_control_plane import (UEI_JOB_OVERHEAD_SECONDS, ControlPlaneError, path_allowed, path_refusal,
+                                  validate_safe_path)
 from drlink_agent_jobs import JOB_OPERATIONS, JobError, SystemdOwnerWatchdog, default_supervisor
 from drlink_mcp_runtime import capture_process, open_native_file_ops
 
@@ -246,6 +248,13 @@ def write_file(path: str, content: bytes, patterns: list[str]) -> dict:
         if existing is not None and (not stat.S_ISREG(existing.st_mode)
                                      or existing.st_nlink != 1):
             raise ControlPlaneError("unsafe overwrite denied")
+        with contextlib.suppress(FileNotFoundError):
+            # What a write that was cut off left behind. Anything else under this name stays and refuses,
+            # also the file of a write that may still run: none runs as long as a minute.
+            left = os.stat(tmp_name, dir_fd=dir_fd, follow_symlinks=False)
+            if (stat.S_ISREG(left.st_mode) and left.st_nlink == 1 and left.st_uid == os.geteuid()
+                    and time.time() - left.st_mtime > 60):
+                os.unlink(tmp_name, dir_fd=dir_fd)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
         try:
@@ -631,6 +640,7 @@ class AgentLoop:
         # Commands and file operations of one host do not wait for each other.
         self._concurrent = bool(concurrent)
         self._setup_lock = threading.Lock()
+        self._changing_files = {}  # path -> [lock, attempts that hold or want it]
         self._job_supervisor = job_supervisor
         # Only bounded transport-task handles; durable job identity, process
         # ownership, quotas and receipts remain in the existing supervisor.
@@ -809,6 +819,26 @@ class AgentLoop:
                 if self.stop_event.wait(min(0.2 * 2 ** attempt, 5.0)):
                     return
 
+    @contextlib.contextmanager
+    def _file_turn(self,capability,path,deadline):
+        """Two attempts that change the same file go one after the other; everything else runs side by side."""
+        if capability not in ('write_file','upload_file','delete_file'):
+            yield
+            return
+        # Another spelling of the same name may lead to the same file.
+        key=os.path.join(os.path.realpath(os.path.dirname(path)),os.path.basename(path)).casefold()
+        with self._short_lock:
+            turn=self._changing_files.setdefault(key,[threading.Lock(),0]);turn[1]+=1
+        try:
+            if not turn[0].acquire(timeout=max(0,deadline-time.monotonic())):
+                raise ControlPlaneError('Another operation on this file did not end in time')
+            try:yield
+            finally:turn[0].release()
+        finally:
+            with self._short_lock:
+                turn[1]-=1
+                if not turn[1]:del self._changing_files[key]
+
     def _execute_account_bound_operation(self,job):
         """The authenticated claim is the only input to the selected-account worker."""
         import hashlib
@@ -862,8 +892,8 @@ class AgentLoop:
             lease=_RunningExecutionLease(self.agent_root,job,grant,initial_profile)
             lease.renew()
         path,_,_=runtime._read_protected_execution_state(self.agent_root)
-        # Serialize setup changes through the existing owner lock while the
-        # bounded one-shot operation executes; never hold across transport I/O.
+        # Read and check the approval under the existing owner lock. The operation itself runs
+        # after it: a slow one must not hold up a setup change, another operation or a stop.
         with self._setup_lock,ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
             _,state,machine=runtime._read_protected_execution_state(self.agent_root)
             profile=runtime._approved_profile_from_state(state,machine)
@@ -889,37 +919,40 @@ class AgentLoop:
                 if parsed.tzinfo is None:raise ControlPlaneError('Invalid execution deadline')
                 return parsed
             issued=moment(grant.get('issued_at'))
-            end=min(moment(job['deadline_at']),issued+timedelta(seconds=duration))
+            allowed=duration+(UEI_JOB_OVERHEAD_SECONDS if renewable else 0)
+            end=min(moment(job['deadline_at']),issued+timedelta(seconds=allowed))
             if grant.get('rule_expiry') is not None:end=min(end,moment(grant['rule_expiry']))
             remaining=(end-now).total_seconds()
             if issued>now or remaining<=0:
                 raise ControlPlaneError('Execution authority expired')
-            deadline=time.monotonic()+min(duration,remaining)
-            if not command:
-                return full.execute_account_file_action(account,job['capability'],args,patterns,timeout=min(30,remaining),
-                    authority_deadline=deadline)
-            supervisor=self._job_supervisor
-            if (supervisor is None or not supervisor.native_short_ready()
-                    or (Path(self.agent_root).resolve()==Path('/') and not supervisor.owner_watchdog_ready())):
-                raise ControlPlaneError('Account-bound native command not ready')
-            cwd=full.allowed_cwd(args.get('cwd',account.default_directory),patterns,account)
-            if profile!=initial_profile or not lease.valid():
-                raise ControlPlaneError('Execution renewal expired or approval changed before launch')
-            def current():
-                if not lease.valid():return False
+            deadline=time.monotonic()+min(allowed,remaining)
+            def approved():
                 _,current_state,current_machine=runtime._read_protected_execution_state(self.agent_root)
                 current_profile=runtime._approved_profile_from_state(current_state,current_machine)
-                if self.stop_event.is_set() or current_machine!=machine or current_profile!=profile:
-                    return False
-                return full.approved_execution_account(current_profile,name)==account
-            # Same durable JobSupervisor as Async Job, with owner-held
-            # receipts and no inherited shell. Release the configuration lock
-            # immediately after admission so local withdrawal can stop work.
-            receipt=supervisor.start(job['id'],args.get('command'),owner=grant['principal'],host_id=machine,
-                execution_timeout=duration,account=account,cwd=cwd,patterns=patterns,
-                authority={'job_id':job['id'],'attempt_id':job['attempt_id'],'grant_digest':full.identity_digest(grant)},
-                authority_deadline=deadline,authority_check=current,launch_deadline=min(deadline,lease.deadline),
-                renewable=renewable,lease_deadline=lease.input_deadline)
+                return (current_machine==machine and current_profile==profile
+                        and full.approved_execution_account(current_profile,name)==account)
+            supervisor=self._job_supervisor
+            if command:
+                if (supervisor is None or not supervisor.native_short_ready()
+                        or (Path(self.agent_root).resolve()==Path('/') and not supervisor.owner_watchdog_ready())):
+                    raise ControlPlaneError('Account-bound native command not ready')
+                cwd=full.allowed_cwd(args.get('cwd',account.default_directory),patterns,account)
+                if profile!=initial_profile or not lease.valid():
+                    raise ControlPlaneError('Execution renewal expired or approval changed before launch')
+                def current():
+                    return lease.valid() and not self.stop_event.is_set() and approved()
+                # Same durable JobSupervisor as Async Job, with owner-held
+                # receipts and no inherited shell. Release the configuration lock
+                # immediately after admission so local withdrawal can stop work.
+                receipt=supervisor.start(job['id'],args.get('command'),owner=grant['principal'],host_id=machine,
+                    execution_timeout=duration,account=account,cwd=cwd,patterns=patterns,
+                    authority={'job_id':job['id'],'attempt_id':job['attempt_id'],'grant_digest':full.identity_digest(grant)},
+                    authority_deadline=deadline,authority_check=current,launch_deadline=min(deadline,lease.deadline),
+                    renewable=renewable,lease_deadline=lease.input_deadline)
+        if not command:
+            with self._file_turn(job['capability'],str(args.get('path') or ''),deadline):
+                return full.execute_account_file_action(account,job['capability'],args,patterns,timeout=min(30,remaining),
+                    authority_deadline=deadline,authority_check=approved)
         # Only the bounded synchronous command closes stdin immediately.
         # A renewable Job preserves the existing interactive input contract.
         if not renewable and receipt['state'] in ('STARTING','RUNNING'):

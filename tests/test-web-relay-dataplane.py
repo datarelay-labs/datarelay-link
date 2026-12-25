@@ -231,7 +231,9 @@ class WebRelayDataPlane(unittest.TestCase):
     @classmethod
     def start_nginx(cls):
         d = cls.dir
-        (d / "n.conf").write_text(("load_module %s;\n" % MODULE if MODULE else "") + """
+        # The relay accepts its frontend by UID, and nginx started by root gives its workers another one.
+        (d / "n.conf").write_text(("load_module %s;\n" % MODULE if MODULE else "")
+                                  + ("user root;" if os.getuid() == 0 else "") + """
 worker_processes 2; pid %(d)s/n.pid; error_log %(d)s/nginx.log warn; daemon on;
 events { worker_connections 4096; }
 stream { map $ssl_preread_server_name $to { default unix:%(d)s/tls.sock; }

@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -356,6 +357,153 @@ class RealManagedHostExecutorTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception,'revoked or expired'):late.renew()
         self.assertFalse(late.valid())
         with self.assertRaisesRegex(Exception,'expired'):late.renew()
+
+    def test_uei_one_second_job_has_time_to_start(self):
+        import pwd
+        import drlink_mcp_full_control as full
+        user=pwd.getpwuid(os.geteuid())
+        profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{
+            'administrative':True,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
+        self._approve(profile)
+        rule=self.plane.conn.execute('SELECT id FROM ai_policy_rules WHERE name=?',('ops-'+HOST_A,)).fetchone()[0]
+        self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE id=?',
+            (json.dumps({'default':user.pw_name,'accounts':[user.pw_name]}),rule));self.plane.commit_if_autonomous()
+        report={'version':1,'profile':profile,'worker':'native-job-v1'}
+        mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)
+        self.plane.enqueue_uei_job(principal_id=self.principal['id'],endpoint_object_id=self.plane.get_object(HOST_A)['id'],
+            client_id=MACHINE_A,capability='exec',arguments={'command':'true','execution_timeout':1})
+        job=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)['jobs'][0]
+        seen={}
+        class Supervisor:
+            max_execution_seconds=86400
+            native_short_ready=owner_watchdog_ready=lambda self:True
+            def start(self,*args,**kwargs):
+                seen.update(kwargs,left=kwargs['launch_deadline']-time.monotonic());raise RuntimeError('seen')
+        # The claim time has whole seconds: up to one of them is gone at once.
+        with self.assertRaisesRegex(RuntimeError,'seen'):
+            AgentLoop(agent_root=self.agent_a_tmp,job_supervisor=Supervisor())._execute_account_bound_operation(job)
+        self.assertEqual(seen['execution_timeout'],1)
+        # The supervisor keeps 2 seconds for the stop, on the time of the Agent and on that of the Server.
+        self.assertGreater(seen['authority_deadline']-time.monotonic(),2)
+        self.assertGreater(seen['left'],2)
+
+    def test_uei_jobs_start_and_their_audit_names_the_approved_account(self):
+        # The grant names the account by a digest. The audit asked it for a UID that it never had, so
+        # job_start always failed and every other operation failed after it had been carried out.
+        import pwd
+        user=pwd.getpwuid(os.geteuid())
+        self._file_jobs()
+        who='account=%s uid=%d'%(user.pw_name,user.pw_uid)
+        profile=json.loads(self.plane.conn.execute('SELECT ai_execution_profile_json FROM clients WHERE id=?',(MACHINE_A,)).fetchone()[0])
+        mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution={'version':1,'profile':profile,'worker':'native-job-v1'})
+        def audited(capability):
+            return str(dict(self.plane.conn.execute(
+                'SELECT * FROM ai_activity WHERE capability=? ORDER BY rowid DESC',(capability,)).fetchone()))
+        started=self.bridge.call_tool(self.principal,'job_start',{'endpoint':HOST_A,'command':'true','execution_timeout':30})
+        self.assertFalse(started.get('isError'),started)
+        self.assertEqual(json.loads(self._text(started))['state'],'STARTING')
+        self.assertIn(who,audited('exec'))
+        path=str(self.agent_a_root/'audited')
+        def answer(**kwargs):
+            job=self.plane.enqueue_uei_job(principal_id=kwargs['principal']['id'],endpoint_object_id=kwargs['endpoint_object_id'],
+                client_id=kwargs['client_id'],capability=kwargs['capability'],arguments=kwargs['arguments'])
+            return job,{'result':'ALLOW','bytes':1}
+        with unittest.mock.patch.object(self.bridge,'_dispatch_endpoint',side_effect=answer):
+            written=self.bridge.call_tool(self.principal,'write_file',{'endpoint':HOST_A,'path':path,'content':'1'})
+        self.assertFalse(written.get('isError'),written)
+        self.assertIn(who,audited('write_file'))
+        # Another approval has another account: a UID that may be wrong is not written.
+        grant=self.plane.ai_job_execution(self.plane.conn.execute(
+            'SELECT id FROM ai_jobs WHERE capability=? ORDER BY rowid DESC',('write_file',)).fetchone()[0])
+        self.assertEqual(self.bridge._granted_uid(grant),user.pw_uid)
+        self.assertIsNone(self.bridge._granted_uid({**grant,'identity':{**grant['identity'],'generation':'0'*64}}))
+
+    def _store_approval(self,profile):
+        """What the local operator confirms as root, under the lock that the setup takes."""
+        from frp_control_locks import ExclusiveFileLock
+        path=Path(self.agent_a_tmp,'etc/frp/client-state.json')
+        with ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
+            state=json.loads(path.read_text())
+            state['execution_identity']={'machine_id':MACHINE_A,'profile':profile,
+                'generation':profile['generation'] if profile else 'f'*64}
+            path.write_text(json.dumps(state));path.chmod(0o600)
+
+    def _approve(self,profile):
+        """Store the first approval, and read this state although it does not belong to root."""
+        import drlink_v24_runtime as runtime
+        from unittest.mock import patch
+        path=Path(self.agent_a_tmp,'etc/frp/client-state.json')
+        reader=patch.object(runtime,'_read_protected_execution_state',
+            lambda _root=None:(path,json.loads(path.read_text()),MACHINE_A))
+        reader.start();self.addCleanup(reader.stop)
+        self._store_approval(profile)
+
+    def _file_jobs(self,*calls):
+        """An approved account of this user, and one claimed attempt for each (capability, arguments)."""
+        import pwd
+        import drlink_mcp_full_control as full
+        user=pwd.getpwuid(os.geteuid())
+        profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{
+            'administrative':True,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
+        self._approve(profile)
+        rule=self.plane.conn.execute('SELECT id FROM ai_policy_rules WHERE name=?',('ops-'+HOST_A,)).fetchone()[0]
+        self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE id=?',
+            (json.dumps({'default':user.pw_name,'accounts':[user.pw_name]}),rule));self.plane.commit_if_autonomous()
+        report={'version':1,'profile':profile,'worker':'file-v1'}
+        mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)
+        jobs=[]
+        for capability,arguments in calls:
+            self.plane.enqueue_uei_job(principal_id=self.principal['id'],endpoint_object_id=self.plane.get_object(HOST_A)['id'],
+                client_id=MACHINE_A,capability=capability,arguments=arguments)
+            jobs+=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)['jobs']
+        self.assertEqual(len(jobs),len(calls))
+        return profile,jobs
+
+    def test_uei_a_slow_file_operation_does_not_hold_up_others_or_a_withdrawal(self):
+        import drlink_mcp_full_control as full
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        slow,quick=str(self.agent_a_root/'slow'),str(self.agent_a_root/'hostname')
+        _profile,(first,other,same)=self._file_jobs(('write_file',{'path':slow,'content':'1'}),
+            ('read_file',{'path':quick}),('write_file',{'path':slow,'content':'2'}))
+        started,go,order=threading.Event(),threading.Event(),[]
+        def run(_account,_capability,arguments,_patterns,**kwargs):
+            if arguments.get('content')=='1':
+                started.set();go.wait(20)
+                order.append(('1',kwargs['authority_check']()))
+            else:order.append(arguments.get('content') or 'read')
+            return {'path':arguments['path']}
+        loop=AgentLoop(agent_root=self.agent_a_tmp)
+        with patch.object(full,'execute_account_file_action',run),ThreadPoolExecutor(3) as pool:
+            try:
+                one=pool.submit(loop._execute_account_bound_operation,first)
+                self.assertTrue(started.wait(10))
+                two=pool.submit(loop._execute_account_bound_operation,same)
+                self.assertEqual(pool.submit(loop._execute_account_bound_operation,other).result(10),{'path':quick})
+                # A second change of the same file waits for the first one.
+                time.sleep(.3)
+                self.assertFalse(two.done())
+                # The withdrawal takes the setup lock at once, and the running operation sees it.
+                self._store_approval(None)
+            finally:go.set()
+            one.result(10);two.result(10)
+        self.assertEqual(order,['read',('1',False),'2'])
+        self.assertEqual(loop._changing_files,{})
+
+    def test_uei_a_withdrawn_approval_ends_a_running_file_worker(self):
+        import drlink_mcp_full_control as full
+        from unittest.mock import patch
+        profile,_jobs=self._file_jobs()
+        account=full.approved_execution_account(profile)
+        worker=self.agent_a_root/'worker'
+        worker.write_text('#!/bin/sh\nexec sleep 20\n');worker.chmod(0o755)
+        until=time.monotonic()+1
+        began=time.monotonic()
+        with patch.object(full,'_native_file_worker',return_value=worker), \
+                self.assertRaisesRegex(full.FullControlDenied,'denied|withdrawn'):
+            full.execute_account_file_action(account,'read_file',{'path':str(self.agent_a_root/'hostname')},
+                [str(self.agent_a_root)+'/**'],timeout=15,authority_check=lambda:time.monotonic()<until)
+        self.assertLess(time.monotonic()-began,6)
 
     def test_uei_claim_is_held_and_ends_when_the_agent_reports_another_approval(self):
         """Installed Agents asked every 2-3 s, so each command waited for the next request."""
