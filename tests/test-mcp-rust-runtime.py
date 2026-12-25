@@ -560,43 +560,6 @@ class RustDispatchBudgetTests(unittest.TestCase):
                 proc.stdout.close()
                 proc.stderr.close()
 
-    def test_native_input_reports_partial_deadline_and_closed_pipe(self):
-        with mock.patch.dict(os.environ, {
-            "DRLINK_MCP_RUNTIME":"rust",
-            "DRLINK_MCP_NATIVE_LIBRARY":str(LIBRARY),
-        }):
-            read_fd, write_fd = os.pipe()
-            try:
-                os.set_blocking(write_fd,False)
-                # Fill the actual pipe, then free exactly one atomic chunk.
-                # Do not assume the host's default pipe capacity.
-                filled = 0
-                while True:
-                    try:
-                        filled += os.write(write_fd,b"F"*4096)
-                    except BlockingIOError:
-                        break
-                self.assertGreaterEqual(filled,4096)
-                self.assertEqual(os.read(read_fd,4096),b"F"*4096)
-                payload = bytes(range(256))*256
-                status, written = runtime.write_bounded_input(write_fd,payload,.05)
-                self.assertEqual(status,1)
-                self.assertGreater(written,0)
-                self.assertLess(written,len(payload))
-                remaining = filled-4096+written
-                captured = bytearray()
-                while len(captured)<remaining:
-                    captured.extend(os.read(read_fd,remaining-len(captured)))
-                self.assertEqual(captured,b"F"*(filled-4096)+payload[:written])
-                os.close(read_fd)
-                read_fd = -1
-                self.assertEqual(runtime.write_bounded_input(write_fd,b"closed",.1),(3,0))
-                self.assertFalse(os.get_blocking(write_fd))
-            finally:
-                if read_fd>=0:
-                    os.close(read_fd)
-                os.close(write_fd)
-
     def test_native_capture_pumps_large_input_and_both_outputs_without_writer_thread(self):
         with mock.patch.dict(os.environ, {
             "DRLINK_MCP_RUNTIME":"rust",

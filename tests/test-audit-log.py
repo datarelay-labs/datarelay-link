@@ -83,16 +83,6 @@ class AuditLogTests(unittest.TestCase):
         self.assertTrue(Path(str(path) + ".1").is_file())
         self.assertFalse(Path(str(path) + ".3").exists())
 
-    def test_installed_module_path(self):
-        installed = Path(self.root) / "usr" / "local" / "lib" / "frp-auto-deploy"
-        installed.mkdir(parents=True)
-        src = Path(__file__).resolve().parents[1] / "lib" / "frp_audit.py"
-        (installed / "frp_audit.py").write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-        tool = Path(self.root) / "usr" / "local" / "sbin" / "frp-backup"
-        tool.parent.mkdir(parents=True, exist_ok=True)
-        path = self.audit.discover_audit_path(str(tool))
-        self.assertEqual(path, installed / "frp_audit.py")
-
     def test_public_audit_marks_legacy_failed_records_as_failure(self):
         path = Path(self.root) / "var/log/drlink/audit.jsonl"
         path.parent.mkdir(parents=True)

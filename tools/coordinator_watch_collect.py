@@ -17,7 +17,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from work_admission import AdmissionFactsError, canonicalize_worktree
 
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ISSUE_RE = re.compile(r"^[0-9]+$")
@@ -372,20 +371,6 @@ def _observe_admission(resource: str, repository: str, workstream: str, intent_r
     if matched:
         return {"decision": "ALLOW"}
     return {"decision": "UNKNOWN"}
-
-
-def _canonical_claim_worktree(payload: dict[str, Any]) -> str | None:
-    """Canonical claim worktree, or None when missing, invalid, or not already canonical."""
-    raw = payload.get("worktree")
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        canonical = canonicalize_worktree(raw)
-    except AdmissionFactsError:
-        return None
-    if raw.strip().replace("\\", "/") != canonical:
-        return None
-    return canonical
 
 
 def _with_check_runs(state: str, document: Any) -> str:

@@ -116,9 +116,6 @@ project usr/local/lib/drlink/frp_public_suffix.py 0644 lib/frp_public_suffix.py 
 project usr/local/lib/drlink/frp_hostname.py 0644 lib/frp_hostname.py python
 project usr/local/lib/drlink/frp_policy_fingerprint.py 0644 lib/frp_policy_fingerprint.py python
 project usr/local/lib/drlink/data/public_suffix_list.dat 0644 lib/data/public_suffix_list.dat none
-optional usr/local/lib/drlink/data/egress-recipes/https-api.json 0644 lib/data/egress-recipes/https-api.json none
-optional usr/local/lib/drlink/data/egress-recipes/http-update.json 0644 lib/data/egress-recipes/http-update.json none
-optional usr/local/lib/drlink/data/egress-recipes/tcp-fixed.json 0644 lib/data/egress-recipes/tcp-fixed.json none
 project usr/local/lib/drlink/frp_install_txn.py 0644 lib/frp_install_txn.py python
 project usr/local/lib/drlink/frp_software_rollback.py 0644 lib/frp_software_rollback.py python
 project usr/local/lib/drlink/frp-server-upgrade.sh 0644 lib/frp-server-upgrade.sh bash

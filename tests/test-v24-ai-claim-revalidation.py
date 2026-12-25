@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import drlink_ai_agent as agent  # noqa: E402
 import drlink_control_plane as cp  # noqa: E402
 import drlink_rule_expiry as rx  # noqa: E402
+import ai_rule_fixtures  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 
@@ -229,7 +230,7 @@ class ClaimRevalidation(unittest.TestCase):
                 self.plane, name, expires="1h", oneshot=True, confirm=True)),
             ("paths", lambda name: v24.set_ai_access_rule(
                 self.plane, name, paths=[], oneshot=True, confirm=True)),
-            ("direct paths", lambda name: v24.set_ai_policy_path_scopes(
+            ("direct paths", lambda name: ai_rule_fixtures.set_ai_policy_path_scopes(
                 self.plane, name, [])),
         )
         for index, (field, edit) in enumerate(edits):

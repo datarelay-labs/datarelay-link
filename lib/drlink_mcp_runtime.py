@@ -422,36 +422,6 @@ def drain_process(process, *, on_stdout, on_stderr, timeout_seconds: float = 0,
     if result == 0:
         free_process_watch(process)
     return result
-def write_bounded_input(fd: int, data: bytes, timeout_seconds: float = 5.0):
-    """Borrow a nonblocking input pipe; return (status, written), or None.
-
-    Only select the native routine before writing. Never retry partial
-    writes through another implementation. Caller owns quota and closure.
-    """
-    if _native_process_drain() is None:
-        return None
-    writer = getattr(_PROCESS_LIBRARY, "drlink_mcp_write_input_v1", None)
-    if writer is None:
-        if os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "rust":
-            raise RuntimeError("Rust MCP input helper is unavailable")
-        return None
-    if not isinstance(data, bytes) or len(data) > 65536 or not 0 < timeout_seconds <= 5:
-        raise ValueError("invalid bounded process input")
-    # Python normally ignores SIGPIPE. Do not invoke an unsafe native write
-    # in a process which changed that policy.
-    if signal.getsignal(signal.SIGPIPE) != signal.SIG_IGN:
-        raise OSError("native input requires ignored SIGPIPE")
-    writer.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t,
-                       ctypes.c_uint64, ctypes.POINTER(ctypes.c_size_t)]
-    writer.restype = ctypes.c_int
-    written = ctypes.c_size_t()
-    result = writer(fd, data, len(data), max(1, int(timeout_seconds*1000)),
-                    ctypes.byref(written))
-    if written.value > len(data) or result not in (0, 1, 2, 3, 4):
-        raise OSError("invalid native input receipt")
-    if result == 0 and written.value != len(data):
-        raise OSError("incomplete native input receipt")
-    return result, written.value
 
 
 def free_process_watch(process) -> None:

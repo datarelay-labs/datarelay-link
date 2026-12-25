@@ -23,52 +23,13 @@ C_CLIENT_SERVICE = "client-services"
 C_PROFILE = "service-profiles"
 C_EGRESS = "egress-profiles"
 C_ACCESS_LIST = "access-lists"
-C_PATH = "path"
 C_OBJECT = "objects"
 C_OBJECT_GROUP = "object-groups"
-C_CLIENT_GROUP = "client-groups"
-C_ENDPOINT = "managed-endpoints"
 C_REMOTE_RULE = "remote-access-rules"
 C_INTERNET_RULE = "internet-access-rules"
-C_RA_SOURCE = "remote-access-sources"
-C_RA_DEST = "remote-access-destinations"
-C_IA_SOURCE = "internet-access-sources"
-C_IA_DEST = "internet-access-destinations"
-C_PRESET = "service-presets"
-C_FIXED_TCP = "fixed-tcp"
 C_AI_PRINCIPAL = "ai-principals"
 C_AI_RULE = "ai-access-rules"
 C_NONE = None
-
-CLIENT_PROPS = ("label", "note", "tag")
-SERVER_SETTINGS = (
-    "public-hostname",
-    "bootstrap-hostname",
-)
-GROUP_PROPS = ("name", "description")
-SERVICE_PROPS = (
-    "target-host",
-    "target-port",
-    "name",
-    "health-type",
-    "health-timeout",
-    "health-interval",
-    "health-max-failed",
-    "health-path",
-)
-PROFILE_PROPS = (
-    "name",
-    "description",
-    "preset",
-    "target-host",
-    "target-port",
-    "health-type",
-    "health-timeout",
-    "health-interval",
-    "health-max-failed",
-    "health-path",
-)
-CLIENT_VIEWS = ("services", "tags", "groups")
 
 
 def _arg(name, complete=C_NONE, required=True):
@@ -135,147 +96,6 @@ def _flag(
     return out
 
 
-ENROLL_FLAGS = (
-    _flag(
-        "--one-line",
-        arity=0,
-        description="Print a one-line zero-touch client install command",
-        effect="Emits installer/bootstrap output instead of interactive manual steps",
-        risk="metadata",
-    ),
-    _flag(
-        "--ssh",
-        arity=0,
-        description="Seed an SSH convenience service (127.0.0.1:22)",
-        effect="Requires --one-line; mutually exclusive with --rdp and --services-file",
-        risk="metadata",
-        platform="linux",
-    ),
-    _flag(
-        "--ssh-port",
-        arity=1,
-        metavar="PORT",
-        description="Local SSH listen port (default 22)",
-        type="integer",
-        unit="port",
-        default=22,
-        risk="metadata",
-    ),
-    _flag(
-        "--ttl",
-        arity=1,
-        metavar="DURATION|SECONDS",
-        description=(
-            "Enrollment lifetime as duration (30m|1h|4h|1d) or raw seconds "
-            "(maximum 30d / 2592000 seconds)"
-        ),
-        examples=("4h", "600"),
-        default=600,
-        maximum=2592000,
-        effect="Credential expires automatically after TTL",
-        risk="metadata",
-        type="duration",
-        unit="s|m|h|d|seconds",
-        role="enrollment",
-    ),
-    _flag("--note", arity=1, metavar="TEXT", description="Operator note", risk="metadata"),
-    _flag(
-        "--label",
-        arity=1,
-        metavar="NAME",
-        hidden=True,
-        description="Alias for --client-name",
-        risk="metadata",
-    ),
-    _flag(
-        "--client-name",
-        arity=1,
-        metavar="NAME",
-        description="Administrator label seeded at enrollment",
-        effect="Display metadata only; does not replace client hostname",
-        risk="metadata",
-    ),
-    _flag(
-        "--services-file",
-        arity=1,
-        metavar="PATH",
-        description="JSON service list (same schema as FRP_SERVICES_JSON)",
-        effect="Requires --one-line; mutually exclusive with --ssh and --rdp",
-        risk="metadata",
-        type="path",
-    ),
-    _flag(
-        "--platform",
-        arity=1,
-        choices=("linux", "windows"),
-        default="linux",
-        description="Client platform for the one-line installer command",
-        effect="Windows uses qualified Server-local Agent artifacts",
-        risk="metadata",
-        type="enum",
-    ),
-    _flag(
-        "--rdp",
-        arity=0,
-        description="Windows RDP convenience service (127.0.0.1:3389)",
-        effect="Requires --one-line and --platform windows",
-        risk="metadata",
-        platform="windows",
-    ),
-    _flag(
-        "--rdp-port",
-        arity=1,
-        metavar="PORT",
-        description="Local RDP listen port (default 3389)",
-        effect="Requires --rdp",
-        type="integer",
-        unit="port",
-        default=3389,
-        risk="metadata",
-        platform="windows",
-    ),
-)
-BULK_FLAGS = (
-    "--count",
-    "--csv",
-    "--label-prefix",
-    "--note",
-    _flag(
-        "--ttl",
-        arity=1,
-        hidden=True,
-        metavar="30m|1h|4h|24h",
-        description="Zero-Touch bulk enrollment lifetime (default 1h, maximum 24h / 86400 seconds)",
-        examples=("30m", "1h", "4h", "24h"),
-        effect="Every ticket in the batch expires automatically after the TTL",
-        risk="metadata",
-        type="duration",
-        unit="s|m|h|d|seconds",
-        default=3600,
-        maximum=86400,
-        role="zero-touch",
-    ),
-)
-PROFILE_CREATE_FLAGS = (
-    "--preset",
-    "--target-host",
-    "--target-port",
-    "--description",
-    "--health-type",
-    "--health-timeout",
-    "--health-interval",
-    "--health-max-failed",
-    "--health-path",
-)
-SERVICE_ADD_FLAGS = (
-    "--profile",
-    "--preset",
-    "--id",
-    "--name",
-    "--target-host",
-    "--target-port",
-)
-
 # --- root actions ---------------------------------------------------------
 # (name, roles, category, summary)
 # Categories are display-only groupings for help/menu discoverability.
@@ -288,14 +108,6 @@ ROOTS = (
     ("menu", "any", "Session", "Open the guided menu"),
     ("help", "any", "Session", "Show help"),
     ("exit", "any", "Session", "Exit Data Relay Link"),
-)
-
-CATEGORY_ORDER = (
-    "View",
-    "Change",
-    "Validate",
-    "System",
-    "Session",
 )
 
 
@@ -570,12 +382,6 @@ def _cmd(
     }
 
 
-# Historical inline command table removed. Current product surface is
-# loaded from frp_cli_final_commands.json via _load_final_commands().
-# Prior-release migration fixtures live under tests/fixtures only.
-_MIGRATION_SOURCE_COMMANDS = ()
-
-
 # --- FINAL PUBLIC COMMAND SSOT (v2.4.0) -----------------------------------
 # Public grammar is the literal command tree in frp_cli_final_commands.json.
 # Migration source above is retained only as a private reference for internals;
@@ -739,10 +545,6 @@ def _root_has_commands(root, role):
     return False
 
 
-def commands_for_role(role):
-    return [cmd for cmd in COMMANDS if role_allows(cmd["roles"], role)]
-
-
 def subcommands(root, role):
     """Ordered (action, summary) pairs under one root resource."""
     rows = []
@@ -893,7 +695,6 @@ def usage_line(cmd):
 # compatibility spellings are intentionally not rewritten into canonical
 # action-first commands.
 REWRITES = {}
-AMBIGUOUS_ROOTS = ()
 
 
 def canonical_actions(root):
@@ -2285,15 +2086,6 @@ def workflow_help(role):
     return "\n".join(lines).rstrip() + "\n"
 
 
-def parity_paths(role):
-    """Canonical command paths that discovery surfaces must expose."""
-    return [
-        " ".join(cmd["path"])
-        for cmd in COMMANDS
-        if role_allows(cmd["roles"], role) and not cmd.get("hidden")
-    ]
-
-
 def suggestion_roots(role):
     """Root tokens used for 'Did you mean' suggestions (canonical first)."""
     return list(roots_for_role(role))
@@ -2850,23 +2642,6 @@ def _guided_menu_key(role):
     return _nav_key_for_role(role)
 
 
-def _guided_menu_sections(role):
-    key = _guided_menu_key(role)
-    entries = navigation_entries(key)
-    yield None, tuple((a, label, desc) for a, label, desc, _k, _t in entries)
-
-
-def guided_menu_entries(role):
-    """Ordered guided-menu rows for role: list of (n, action_id, label, hint)."""
-    rows = []
-    n = 0
-    for _category, entries in _guided_menu_sections(role):
-        for action_id, label, hint in entries:
-            n += 1
-            rows.append((n, action_id, label, hint))
-    return rows
-
-
 def render_guided_menu(role):
     """Text block for the numbered guided menu (root domains only)."""
     key = _guided_menu_key(role)
@@ -2876,14 +2651,6 @@ def render_guided_menu(role):
         "Agent Host" if key == "client" else "DRLink Server"
     )
     return render_navigation_menu(key, title=title)
-
-
-def guided_menu_action(role, choice):
-    """Resolve a numeric root-menu choice to action_id, or None."""
-    resolved = navigation_resolve(_guided_menu_key(role), choice)
-    if not resolved:
-        return None
-    return resolved[0]
 
 
 # Resource-domain grouping for large Tab / context candidate lists.

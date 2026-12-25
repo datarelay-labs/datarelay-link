@@ -100,15 +100,9 @@ EOF
     >"$tree/var/lib/drlink/service-profiles.json"
   # Current-product fixtures already have Controlled Egress state so project
   # update preserves config.json. Pre-egress bootstrap is covered separately.
-  python3 - "$tree/var/lib/drlink/egress-control.json" "$ROOT/lib/frp_egress_control.py" <<'PY'
-import importlib.util, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-spec = importlib.util.spec_from_file_location("frp_egress_control", sys.argv[2])
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-mod.save_egress_state(mod.empty_egress_state(), path=path)
-PY
+  printf '{\n  "egress_profiles": {},\n  "schema_version": 3,\n  "tcp_relays": {}\n}\n' \
+    >"$tree/var/lib/drlink/egress-control.json"
+  chmod 0640 "$tree/var/lib/drlink/egress-control.json"
   cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=2.0.0
 FRP_VERSION=0.71.0

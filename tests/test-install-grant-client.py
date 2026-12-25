@@ -235,22 +235,5 @@ class AgentPayloadImport(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
 
 
-class InstallerProxyEnv(unittest.TestCase):
-    def test_env_covers_downloader_processes_only(self):
-        env = mgmt.installer_proxy_env(dict(GRANT, proxy_url="http://h.test:18080"))
-        self.assertEqual(sorted(env), ["HTTPS_PROXY", "HTTP_PROXY", "http_proxy", "https_proxy"])
-        self.assertEqual(set(env.values()), {"http://h.test:18080"})
-
-    def test_credentials_are_never_accepted_in_the_endpoint(self):
-        with self.assertRaises(mgmt.MgmtSyncError):
-            mgmt.installer_proxy_env({"proxy_url": "http://user:pw@h.test:18080"})
-
-    def test_missing_endpoint_is_refused(self):
-        for grant in ({}, {"proxy_url": ""}, {"proxy_url": "ftp://h.test:21"}):
-            with self.subTest(grant=grant):
-                with self.assertRaises(mgmt.MgmtSyncError):
-                    mgmt.installer_proxy_env(grant)
-
-
 if __name__ == "__main__":
     unittest.main()

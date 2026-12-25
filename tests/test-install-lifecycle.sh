@@ -200,17 +200,9 @@ PY
 # ---------------------------------------------------------------------------
 # Path deletion safety
 # ---------------------------------------------------------------------------
-if frp_safe_rm_rf "" 2>"$WORKDIR/empty.err"; then
-  fail "empty path should be refused"
-fi
-grep -q 'FAILURE_CLASS=PATH_DELETION_REFUSED' "$WORKDIR/empty.err" || fail "empty path class"
-if frp_safe_rm_rf "/" 2>"$WORKDIR/root.err"; then
-  fail "/ should be refused"
-fi
-grep -q 'FAILURE_CLASS=PATH_DELETION_REFUSED' "$WORKDIR/root.err" || fail "/ class"
-if frp_safe_rm_rf "." 2>"$WORKDIR/dot.err"; then
-  fail ". should be refused"
-fi
+for path in "" / .; do
+  frp_is_unsafe_delete_path "$path" || fail "'$path' should be refused"
+done
 # Verify the test harness refuses an empty root without invoking a real uninstall.
 if FRP_UNINSTALL_TEST_ROOT= run_test_uninstaller server --purge --yes 2>"$WORKDIR/empty-root.err"; then
   fail "empty test root must be refused"
@@ -218,18 +210,6 @@ fi
 grep -q 'TEST_UNINSTALL_ROOT_REFUSED' "$WORKDIR/empty-root.err" || fail "test root guard"
 pass "TEST_UNINSTALL_ROOT_GUARD"
 pass "PATH_DELETION_SAFETY"
-
-SYMLINK_TREE="$WORKDIR/symlink-target"
-mkdir -p "$SYMLINK_TREE/keep"
-echo precious >"$SYMLINK_TREE/keep/data"
-LINK_PATH="$WORKDIR/symlink-etc-frp"
-ln -s "$SYMLINK_TREE" "$LINK_PATH"
-if frp_safe_rm_rf "$LINK_PATH" 2>"$WORKDIR/symlink.err"; then
-  fail "symlink recursive delete should be refused"
-fi
-[[ -f "$SYMLINK_TREE/keep/data" ]] || fail "symlink delete followed into target"
-grep -q 'FAILURE_CLASS=SYMLINK_REFUSED' "$WORKDIR/symlink.err" || fail "symlink class"
-pass "SYMLINK_SAFETY"
 
 # ---------------------------------------------------------------------------
 # Archive extraction

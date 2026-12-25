@@ -130,10 +130,9 @@ class NavigationSemantics(unittest.TestCase):
         self.assertEqual(catalog.navigation_classify("server", "abc")[0], "invalid")
         self.assertEqual(catalog.navigation_classify("server", "")[0], "invalid")
 
-    def test_legacy_resolve_and_guided_action_unchanged(self):
+    def test_help_and_zero_are_no_menu_entries(self):
         self.assertIsNone(catalog.navigation_resolve("server", "?"))
         self.assertIsNone(catalog.navigation_resolve("server", "0"))
-        self.assertEqual(catalog.guided_menu_action("server", "9"), "exit")
 
     def test_menus_advertise_help_and_back(self):
         top = catalog.render_navigation_menu("server")

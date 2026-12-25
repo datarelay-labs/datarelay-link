@@ -96,7 +96,6 @@ class RolloutTests(unittest.TestCase):
             self.assertEqual(plane.native_mcp_local_accounts(),[])
             self.assertEqual(plane.native_mcp_account_details(),[])
             self.assertFalse(plane.native_mcp_reader_ready())
-            self.assertEqual(plane.native_mcp_configured_profile()["accounts"],[self.account.pw_name])
             with patch("drlink_v24.resolve_ai_execution_grant") as resolve:
                 grants=plane.native_mcp_grant_test("fixture","command-exec")
                 self.assertEqual(grants[0]["result"],"NOT TESTED")

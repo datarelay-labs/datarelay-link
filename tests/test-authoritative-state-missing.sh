@@ -45,30 +45,10 @@ try:
     raise SystemExit("expected missing ACL error")
 except acl.AccessError as exc:
     assert "missing" in str(exc).lower()
-# mutate must not create
-try:
-    acl.mutate_access_state(lambda s: s, path=path)
-    raise SystemExit("mutate should fail when missing")
-except acl.AccessError:
-    pass
 assert not path.exists(), "ACL file must not be recreated"
 print("acl-ok")
 PY
 pass "ACL missing refuse recreate"
-
-# Populate then remove ACL
-python3 - <<'PY'
-import importlib.util
-from pathlib import Path
-import os
-root = Path(os.environ["FRP_DEPLOY_TEST_ROOT"])
-spec = importlib.util.spec_from_file_location("acl", root / "usr/local/lib/drlink/frp_access_control.py")
-acl = importlib.util.module_from_spec(spec); spec.loader.exec_module(acl)
-path = root / "var/lib/drlink/access-control.json"
-acl.initialize_access_state(path=path)
-assert path.exists()
-path.rename(path.with_suffix(".json.bak"))
-PY
 
 python3 - <<'PY' || fail "profiles require missing"
 import importlib.util, os
@@ -80,11 +60,6 @@ path = root / "var/lib/drlink/service-profiles.json"
 try:
     prof.require_profiles_state(path=path)
     raise SystemExit("expected missing profiles error")
-except prof.ProfileError:
-    pass
-try:
-    prof.mutate_profiles_state(lambda s: s, path=path)
-    raise SystemExit("mutate should fail")
 except prof.ProfileError:
     pass
 assert not path.exists()
@@ -183,43 +158,5 @@ assert "var/lib/drlink/service-profiles.json" not in rels
 print("backup-ok")
 PY
 pass "backup missing required control DB"
-
-# Restore original ACL path after rename
-mv "$WORKDIR/var/lib/drlink/access-control.json.bak" \
-  "$WORKDIR/var/lib/drlink/access-control.json" 2>/dev/null || true
-
-# Profile SSH atomic transition + health old_value
-python3 - <<'PY' || fail "profile ssh/audit"
-import importlib.util, os
-from pathlib import Path
-root = Path(os.environ["FRP_DEPLOY_TEST_ROOT"])
-spec = importlib.util.spec_from_file_location("prof", root / "usr/local/lib/drlink/frp_service_profiles.py")
-prof = importlib.util.module_from_spec(spec); spec.loader.exec_module(prof)
-path = root / "var/lib/drlink/service-profiles.json"
-prof.initialize_profiles_state(path=path)
-state = prof.require_profiles_state(path=path)
-pid, _ = prof.create_profile(state, "Web", preset="http", local_ip="127.0.0.1", local_port=80)
-# Atomic SSH transition must follow the current profile contract: SSH account
-# names belong to the user connection, never to a reusable Service Profile.
-import copy
-before = copy.deepcopy(state)
-try:
-    prof.update_profile(state, pid, "preset", "ssh:ops")
-    raise AssertionError("retired ssh:user preset was accepted")
-except prof.ProfileError:
-    pass
-assert state == before, "rejected legacy preset changed authoritative state"
-pid2, profile, old = prof.update_profile(state, pid, "preset", "ssh")
-assert pid2 == pid and old == "http"
-assert profile["preset"] == "ssh" and "ssh_user" not in profile
-prof.validate_profiles_state(state)
-# health old_value
-profile["health_check"] = {"type": "tcp", "timeout_seconds": 3, "interval_seconds": 10, "max_failed": 1}
-pid3, profile2, old_to = prof.update_profile(state, pid, "health-timeout", "7")
-assert old_to == "3", old_to
-assert int(profile2["health_check"]["timeout_seconds"]) == 7
-print("profile-ok")
-PY
-pass "profile ssh transition and health audit old_value"
 
 echo "ALL authoritative-state missing checks passed"

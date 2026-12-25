@@ -584,11 +584,6 @@ PY
   return 0
 }
 
-frp_is_official_main_installer_url() {
-  local url="${1:-}"
-  [[ "$url" == "https://${FRP_GITHUB_RAW_HOST}/${FRP_GITHUB_OWNER}/${FRP_GITHUB_REPO}/main/dist/bootstrap-client.sh" ]]
-}
-
 frp_validate_release_source_metadata() {
   # Validate VERSION + release-manifest.json agreement.
   # Prints: project_version<TAB>channel<TAB>git_ref
@@ -1435,110 +1430,12 @@ print(json.dumps({
 PY
 }
 
-frp_registry_readiness() {
-  local registry="$1"
-  python3 - "$registry" <<'PY'
-import json, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-if not p.is_file():
-    print("none")
-    print("missing")
-    raise SystemExit(0)
-try:
-    state = json.loads(p.read_text(encoding="utf-8"))
-except Exception:
-    print("unknown")
-    print("invalid")
-    raise SystemExit(0)
-if not isinstance(state, dict):
-    print("unknown")
-    print("invalid")
-    raise SystemExit(0)
-version = state.get("schema_version")
-if version is None:
-    print("1")
-    print("incompatible")
-    raise SystemExit(0)
-print(str(version))
-if version != 2:
-    print("incompatible")
-    raise SystemExit(0)
-clients = state.get("clients", {}) or {}
-if not isinstance(clients, dict):
-    print("incompatible")
-    raise SystemExit(0)
-for client in clients.values():
-    if not isinstance(client, dict) or "ssh_port" in client or "https_port" in client:
-        print("incompatible")
-        raise SystemExit(0)
-print("ready")
-PY
-}
-
-frp_registry_counts() {
-  local registry="$1"
-  python3 - "$registry" <<'PY'
-import json, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-if not p.is_file():
-    print("0 0")
-    raise SystemExit(0)
-state = json.loads(p.read_text(encoding="utf-8"))
-clients = state.get("clients") or {}
-used = set()
-for item in state.get("reserved") or []:
-    try:
-        used.add(int(item))
-    except Exception:
-        pass
-for client in clients.values():
-    if not isinstance(client, dict):
-        continue
-    services = client.get("services") or {}
-    if not isinstance(services, dict):
-        continue
-    for svc in services.values():
-        if not isinstance(svc, dict):
-            continue
-        value = svc.get("remote_port")
-        if value:
-            try:
-                used.add(int(value))
-            except Exception:
-                pass
-print(f"{len(clients)} {len(used)}")
-PY
-}
-
 frp_valid_version() {
   local v="$1"
   printf '%s' "$v" | python3 -c '
 import re,sys
 sys.exit(0 if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", sys.stdin.read().strip()) else 1)
 '
-}
-
-frp_upstream_latest() {
-  if [[ "${FRP_STATUS_SKIP_UPSTREAM:-}" == "1" ]]; then
-    printf '%s' "unavailable"
-    return 0
-  fi
-  python3 - <<'PY'
-import json, sys, urllib.request
-url = "https://api.github.com/repos/fatedier/frp/releases/latest"
-req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "data-relay-link"})
-try:
-    with urllib.request.urlopen(req, timeout=3) as resp:
-        data = json.loads(resp.read().decode())
-    tag = str(data.get("tag_name") or "").strip()
-    if tag.startswith("v"):
-        tag = tag[1:]
-    sys.stdout.write(tag if tag else "unavailable")
-except Exception:
-    sys.stdout.write("unavailable")
-PY
 }
 
 frp_has_disk_kb() {
@@ -2496,29 +2393,6 @@ frp_require_safe_write_path() {
     fi
   fi
   return 0
-}
-
-frp_safe_rm_rf() {
-  local path="${1:-}"
-  if frp_is_unsafe_delete_path "$path"; then
-    echo "ERROR: refusing unsafe recursive deletion" >&2
-    frp_emit_failure_class PATH_DELETION_REFUSED
-    return 1
-  fi
-  if [[ -L "$path" ]]; then
-    echo "ERROR: refusing to recursively delete through a symlink" >&2
-    frp_emit_failure_class SYMLINK_REFUSED
-    return 1
-  fi
-  if [[ ! -e "$path" ]]; then
-    return 0
-  fi
-  if [[ ! -d "$path" ]]; then
-    echo "ERROR: refusing recursive deletion of a non-directory" >&2
-    frp_emit_failure_class PATH_DELETION_REFUSED
-    return 1
-  fi
-  rm -rf "$path"
 }
 
 frp_durable_replace() {

@@ -293,8 +293,6 @@ class UpgradeReconcileTests(unittest.TestCase):
             (IDS["rocky8"],),
         ).fetchone()
         self.assertEqual(int(rocky["public_port"]), 6001)
-        problems = UR.invariant_reservations_match_registry(self.plane, self.registry)
-        self.assertEqual(problems, [])
 
     def test_UPGRADE_VALID_ENDPOINT_STABILITY(self):
         self._apply()

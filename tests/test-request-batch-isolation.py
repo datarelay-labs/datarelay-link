@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_db import ensure_ai_jobs_safety_schema  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 from drlink_mcp_bridge import MCPBridge  # noqa: E402
+import ai_rule_fixtures  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 
 MACHINE = "b2" * 16
@@ -60,7 +61,7 @@ class RequestBatchIsolationTests(unittest.TestCase):
             self.plane, "ops-overlap", mode="whitelist", source="ops", destination=HOST,
             permission="full", enabled=True, oneshot=True)
         self.patterns = [self.root + "/**"]
-        v24.set_ai_policy_path_scopes(self.plane, "ops-overlap", self.patterns)
+        ai_rule_fixtures.set_ai_policy_path_scopes(self.plane, "ops-overlap", self.patterns)
         self.bridge = MCPBridge(root=self.root, plane=self.plane, auto_agents=False)
         # The jobs exist before the requests overlap: creating one needs a sound plane.
         self.jobs = [self._running_job() for _ in range(3)]

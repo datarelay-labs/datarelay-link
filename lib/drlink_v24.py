@@ -4953,13 +4953,9 @@ def evaluate_selector_policy(
     plane_db,
     family: str,
     *,
-    source_ip: Optional[str] = None,
-    destination: Optional[str] = None,
-    protocol: Optional[str] = None,
-    port: Optional[int] = None,
-    source_name: Optional[str] = None,
-    destination_name: Optional[str] = None,
-    service_name: Optional[str] = None,
+    source_name: Optional[str],
+    destination_name: Optional[str],
+    service_name: Optional[str],
     resolve_fn: Optional[Callable[[str], list[str]]] = None,
 ) -> dict:
     """Evaluate Remote/Internet Access using runtime-equivalent semantics.
@@ -4977,158 +4973,87 @@ def evaluate_selector_policy(
     plane = _plane_key(family)
 
     # Public CLI path: named selectors → resolve → same evaluators as runtime.
-    if source_name is not None or destination_name is not None or service_name is not None:
-        if source_name is None or destination_name is None or service_name is None:
-            raise ControlPlaneError(
-                cli_error(
-                    "Policy test requires source, destination, and service.",
-                    expected="  source\n  destination\n  service",
-                )
+    if source_name is None or destination_name is None or service_name is None:
+        raise ControlPlaneError(
+            cli_error(
+                "Policy test requires source, destination, and service.",
+                expected="  source\n  destination\n  service",
             )
-        src_is_group, src_leaves = _network_test_leaves(
-            plane_db, source_name, role="source"
         )
-        dst_is_group, dst_leaves = _network_test_leaves(
-            plane_db, destination_name, role="destination"
-        )
-        svc_is_group, svc_leaves = _service_test_leaves(plane_db, service_name)
-        def evaluate_leaves(src_leaf, dst_leaf, svc_leaf):
-            """One result for each part of the tested ranges with a result of its own."""
-            proto, prt = _resolve_test_service(plane_db, svc_leaf)
-            src_points = _test_points(plane_db, src_leaf, _resolve_test_source_ip(plane_db, src_leaf))
-            dst_points = _test_points(plane_db, dst_leaf, _resolve_test_destination(plane_db, dst_leaf, plane=plane))
-            found = [(src_label, dst_label, _evaluate_resolved_access(
-                plane_db, plane, src=src, dest=dest, proto=proto, prt=prt, resolve_fn=resolve_fn))
-                for src_label, src in src_points for dst_label, dest in dst_points]
-            if len({(one["result"], tuple(one["matched_rules"])) for _s, _d, one in found}) == 1:
-                return [(src_leaf, dst_leaf, found[0][2])]
-            return found
+    src_is_group, src_leaves = _network_test_leaves(
+        plane_db, source_name, role="source"
+    )
+    dst_is_group, dst_leaves = _network_test_leaves(
+        plane_db, destination_name, role="destination"
+    )
+    svc_is_group, svc_leaves = _service_test_leaves(plane_db, service_name)
+    def evaluate_leaves(src_leaf, dst_leaf, svc_leaf):
+        """One result for each part of the tested ranges with a result of its own."""
+        proto, prt = _resolve_test_service(plane_db, svc_leaf)
+        src_points = _test_points(plane_db, src_leaf, _resolve_test_source_ip(plane_db, src_leaf))
+        dst_points = _test_points(plane_db, dst_leaf, _resolve_test_destination(plane_db, dst_leaf, plane=plane))
+        found = [(src_label, dst_label, _evaluate_resolved_access(
+            plane_db, plane, src=src, dest=dest, proto=proto, prt=prt, resolve_fn=resolve_fn))
+            for src_label, src in src_points for dst_label, dest in dst_points]
+        if len({(one["result"], tuple(one["matched_rules"])) for _s, _d, one in found}) == 1:
+            return [(src_leaf, dst_leaf, found[0][2])]
+        return found
 
-        group_test = src_is_group or dst_is_group or svc_is_group
-        if not group_test:
-            found = evaluate_leaves(src_leaves[0], dst_leaves[0], svc_leaves[0])
-            if len(found) == 1:
-                return found[0][2]
+    group_test = src_is_group or dst_is_group or svc_is_group
+    if not group_test:
+        found = evaluate_leaves(src_leaves[0], dst_leaves[0], svc_leaves[0])
+        if len(found) == 1:
+            return found[0][2]
 
-        member_results: list[dict] = []
-        matched_union: list[str] = []
-        matched_seen = set()
-        mode = None
-        enforcement = None
-        for src_leaf in src_leaves:
-            for dst_leaf in dst_leaves:
-                for svc_leaf in svc_leaves:
-                    for src_label, dst_label, one in evaluate_leaves(src_leaf, dst_leaf, svc_leaf):
-                        if mode is None:
-                            mode = one.get("mode")
-                            enforcement = one.get("enforcement")
-                        rules = list(one.get("matched_rules") or [])
-                        for rule in rules:
-                            key = str(rule).lower()
-                            if key in matched_seen:
-                                continue
-                            matched_seen.add(key)
-                            matched_union.append(rule)
-                        member_results.append(
-                            {
-                                "source": src_label,
-                                "destination": dst_label,
-                                "service": svc_leaf,
-                                "result": one["result"],
-                                "matched_rules": rules,
-                            }
-                        )
-        aggregate, mixed = _aggregate_group_test_result(member_results)
-        out = {
-            "mode": mode,
-            "enforcement": enforcement,
-            "matched_rules": matched_union,
-            "result": aggregate,
-            "plane": plane,
-            "member_results": member_results,
-            "group_test": True,
-            "mixed": mixed,
-            "authorized_candidates": [],
-            "candidate_ips": [],
-        }
-        if mixed:
-            out["reason"] = (
-                "mixed group member outcomes; aggregate DENY "
-                "(ALLOW only when every member combination allows)" if group_test else
-                "parts of the tested range have different results; aggregate DENY "
-                "(ALLOW only when the whole range is allowed)"
-            )
-        return out
-
-    # Direct IP/protocol/port path (internal / legacy callers).
-    import time
-    from drlink_control_plane import install_grant_rule_is_live
-
-    pol = get_access_policy(plane_db, plane)
-    matched_rules = []
-    decided_at = time.time()
-    for rule_row in plane_db.conn.execute(
-        "SELECT * FROM policy_rules WHERE plane = ? ORDER BY name", (plane,)
-    ):
-        import drlink_rule_expiry
-
-        if not drlink_rule_expiry.rule_in_effect(rule_row):
-            continue
-        # Same expiry rule as the primary decision path (drlink_control_plane).
-        if plane == "internet" and not install_grant_rule_is_live(
-                rule_row["name"], rule_row["description"], decided_at,
-                rule_row["action"]):
-            continue
-        view = plane_db._rule_view(rule_row)
-        src_ok = False
-        if source_ip:
-            for s in plane_db.conn.execute(
-                "SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id = ?", (rule_row["id"],)
-            ):
-                if plane_db._ref_matches_ip(s["ref_kind"], s["ref_id"], source_ip, role="source"):
-                    src_ok = True
-                    break
-        else:
-            src_ok = True
-        dst_ok = False
-        if destination:
-            dest_obj = plane_db.get_object(destination)
-            for s in plane_db.conn.execute(
-                "SELECT ref_kind, ref_id FROM rule_destinations WHERE rule_id = ?", (rule_row["id"],)
-            ):
-                if plane == "internet":
-                    if plane_db._ref_matches_host(s["ref_kind"], s["ref_id"], destination):
-                        dst_ok = True
-                        break
-                else:
-                    try:
-                        dest_ip = str(ipaddress.ip_address(destination))
-                    except ValueError:
-                        dest_ip = destination
-                    if plane_db._ref_matches_ip(s["ref_kind"], s["ref_id"], dest_ip, role="destination"):
-                        dst_ok = True
-                        break
-                    if dest_obj and s["ref_kind"] == "object" and s["ref_id"] == dest_obj["id"]:
-                        dst_ok = True
-                        break
-        else:
-            dst_ok = True
-        svc_ok = False
-        if protocol is not None and port is not None:
-            svc_ok = rule_matches_service(plane_db, rule_row["id"], protocol, port)
-        else:
-            svc_ok = True
-        if src_ok and dst_ok and svc_ok:
-            matched_rules.append(view["name"])
-    matched = bool(matched_rules)
-    result = effective_policy_result(pol["mode"], pol["enforcement"], matched, plane=plane)
-    return {
-        "mode": pol["mode"],
-        "enforcement": pol["enforcement"],
-        "matched_rules": matched_rules,
-        "result": result,
+    member_results: list[dict] = []
+    matched_union: list[str] = []
+    matched_seen = set()
+    mode = None
+    enforcement = None
+    for src_leaf in src_leaves:
+        for dst_leaf in dst_leaves:
+            for svc_leaf in svc_leaves:
+                for src_label, dst_label, one in evaluate_leaves(src_leaf, dst_leaf, svc_leaf):
+                    if mode is None:
+                        mode = one.get("mode")
+                        enforcement = one.get("enforcement")
+                    rules = list(one.get("matched_rules") or [])
+                    for rule in rules:
+                        key = str(rule).lower()
+                        if key in matched_seen:
+                            continue
+                        matched_seen.add(key)
+                        matched_union.append(rule)
+                    member_results.append(
+                        {
+                            "source": src_label,
+                            "destination": dst_label,
+                            "service": svc_leaf,
+                            "result": one["result"],
+                            "matched_rules": rules,
+                        }
+                    )
+    aggregate, mixed = _aggregate_group_test_result(member_results)
+    out = {
+        "mode": mode,
+        "enforcement": enforcement,
+        "matched_rules": matched_union,
+        "result": aggregate,
         "plane": plane,
+        "member_results": member_results,
+        "group_test": True,
+        "mixed": mixed,
+        "authorized_candidates": [],
+        "candidate_ips": [],
     }
+    if mixed:
+        out["reason"] = (
+            "mixed group member outcomes; aggregate DENY "
+            "(ALLOW only when every member combination allows)" if group_test else
+            "parts of the tested range have different results; aggregate DENY "
+            "(ALLOW only when the whole range is allowed)"
+        )
+    return out
 
 
 def _managed_host_group_inventory(plane_db) -> dict:
@@ -6206,25 +6131,6 @@ def _replace_ai_policy_path_scopes(plane_db, rule_id: str, patterns: list[str]) 
             "UPDATE ai_policy_rules SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
             (utc_now_iso(), rule_id),
         )
-    return cleaned
-
-
-def set_ai_policy_path_scopes(plane_db, rule_name: str, patterns: list[str]) -> list[str]:
-    """Bind canonical path scopes to an AI Access rule.
-
-    Public v2.4 CLI / Wizard / ConfigurationBundle use the ``paths`` field on
-    ``set ai-access`` / Bundle rules. This helper remains for direct callers
-    (tests, exact translation). MCP file capabilities fail closed when no
-    scopes are bound.
-    """
-    ensure_v2_schema(plane_db.conn)
-    row = plane_db.conn.execute(
-        "SELECT id FROM ai_policy_rules WHERE name = ? COLLATE NOCASE", (rule_name,)
-    ).fetchone()
-    if not row:
-        raise ControlPlaneError(cli_error("Rule '%s' was not found." % rule_name))
-    cleaned = _replace_ai_policy_path_scopes(plane_db, row["id"], patterns)
-    _commit_if_autonomous(plane_db)
     return cleaned
 
 

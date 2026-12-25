@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
+import ai_rule_fixtures
 from drlink_control_plane import ControlPlane, ControlPlaneError
 import drlink_control_cli as cli
 import drlink_v24 as v24
@@ -95,12 +96,10 @@ class AiAccessReferenceIntegrity(unittest.TestCase):
     def test_shared_inventory_reports_legacy_client_group_policy_dependencies(self):
         _seed_whitelist_rule(self.plane)
         self.plane.set_client_group("production")
-        self.plane.set_ai_rule("legacy-group")
-        self.plane.set_ai_rule_principal("legacy-group", "bot")
-        self.plane.set_ai_rule_target("legacy-group", "client-group", "production")
         group = self.plane.conn.execute(
             "SELECT id FROM client_groups WHERE name='production'"
         ).fetchone()
+        ai_rule_fixtures.seed_legacy_ai_rule(self.plane, "legacy-group", "bot", "client-group", group["id"])
         refs = references_of(self.plane.conn, "client_group", group["id"])
         self.assertEqual([r["kind"] for r in refs], ["legacy_ai_access_rule"])
 

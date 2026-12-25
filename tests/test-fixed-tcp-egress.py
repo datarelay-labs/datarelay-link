@@ -29,6 +29,9 @@ def _load(name: str, path: Path):
 
 
 EG = _load("frp_egress_control", ROOT / "lib" / "frp_egress_control.py")
+import egress_state  # noqa: E402
+
+egress_state.attach(EG)
 RT = _load("frp_egress_runtime", ROOT / "lib" / "frp_egress_runtime.py")
 TCP = _load("drlink_tcp_egress", ROOT / "server" / "drlink-tcp-egress.py")
 
@@ -251,34 +254,6 @@ class FixedTcpSchemaTests(unittest.TestCase):
         with self.assertRaises(EG.EgressError):
             EG.mutate_egress_state(mut, cfg=self.cfg)
 
-    def test_authorize_tcp_relay_source_and_dns(self):
-        def mut(state):
-            EG.create_profile(state, "vendor", enabled=False)
-            EG.add_source(state, "vendor", "10.20.30.0/24")
-            EG.add_destination(
-                state, "vendor", "license.example.com", 443, protocol="tcp"
-            )
-            EG.set_profile_enabled(state, "vendor", True)
-            return EG.create_tcp_relay(
-                state,
-                "vendor-license",
-                profile_selector="vendor",
-                destination_selector="license.example.com:443",
-            )
-
-        rid, _relay = EG.mutate_egress_state(mut, cfg=self.cfg)
-        EG.mutate_egress_state(lambda s: EG.set_tcp_relay_enabled(s, rid, True), cfg=self.cfg)
-        state = EG.load_egress_state(cfg=self.cfg)
-
-        allow = EG.authorize_tcp_relay(state, relay_selector=rid, source_ip="10.20.30.5")
-        self.assertEqual(allow["decision"], EG.DECISION_ALLOW)
-
-        deny = EG.authorize_tcp_relay(state, relay_selector=rid, source_ip="192.0.2.10")
-        self.assertEqual(deny["decision"], EG.DECISION_DENY)
-        self.assertEqual(deny["reason"], EG.REASON_SOURCE_NOT_ALLOWED)
-
-        self.assertNotEqual(allow.get("hostname"), "1.2.3.4")
-
     def test_dns_unsafe_and_mixed_deny(self):
         with self.assertRaises(EG.EgressError):
             EG.validate_resolved_addresses(["127.0.0.1"])
@@ -292,47 +267,6 @@ class FixedTcpSchemaTests(unittest.TestCase):
             EG.validate_resolved_addresses(["8.8.8.8", "10.0.0.1"])
         ok = EG.validate_resolved_addresses(["8.8.8.8", "1.1.1.1"])
         self.assertEqual(ok, ["8.8.8.8", "1.1.1.1"])
-
-    def test_recipe_apply_disabled(self):
-        recipes = EG.list_recipes()
-        self.assertGreaterEqual(len(recipes), 1)
-        self.assertLessEqual(len(recipes), 3)
-
-        def mut(state):
-            return EG.apply_recipe(
-                state, "tcp-fixed", source_cidr="10.0.0.0/24", cfg=self.cfg
-            )
-
-        EG.mutate_egress_state(mut, cfg=self.cfg)
-        state = EG.load_egress_state(cfg=self.cfg)
-        for _pid, prof in (state.get("egress_profiles") or {}).items():
-            self.assertFalse(prof.get("enabled"))
-        for _rid, relay in (state.get("tcp_relays") or {}).items():
-            self.assertFalse(relay.get("enabled"))
-
-    def test_explain_no_mutation(self):
-        def mut(state):
-            EG.create_profile(state, "vendor", enabled=False)
-            EG.add_source(state, "vendor", "10.20.30.0/24")
-            EG.add_destination(
-                state, "vendor", "license.example.com", 443, protocol="tcp"
-            )
-            return EG.create_tcp_relay(
-                state,
-                "vendor-license",
-                profile_selector="vendor",
-                destination_selector="license.example.com:443",
-            )
-
-        rid, _ = EG.mutate_egress_state(mut, cfg=self.cfg)
-        before = self.path.read_text(encoding="utf-8")
-        state = EG.load_egress_state(cfg=self.cfg)
-        decision = EG.authorize_tcp_relay(
-            state, relay_selector=rid, source_ip="10.20.30.5", preview=True
-        )
-        self.assertIn(decision["decision"], (EG.DECISION_ALLOW, EG.DECISION_DENY))
-        after = self.path.read_text(encoding="utf-8")
-        self.assertEqual(before, after)
 
 
 class FixedTcpRuntimeTests(unittest.TestCase):
@@ -464,32 +398,6 @@ class FixedTcpRuntimeTests(unittest.TestCase):
                 except Exception:
                     pass
             st._servers.clear()
-
-    def test_disabled_relay_denies(self):
-        def mut(state):
-            EG.create_profile(state, "vendor", enabled=False)
-            EG.add_source(state, "vendor", "127.0.0.0/8")
-            EG.add_destination(
-                state, "vendor", "license.example.com", 443, protocol="tcp"
-            )
-            EG.set_profile_enabled(state, "vendor", True)
-            return EG.create_tcp_relay(
-                state,
-                "vendor-license",
-                profile_selector="vendor",
-                destination_selector="license.example.com:443",
-                listen_addr="127.0.0.1",
-                listen_port=6211,
-            )
-
-        rid, _ = EG.mutate_egress_state(mut, cfg=self.cfg)
-        # Relay remains disabled — connections deny.
-        state = EG.load_egress_state(cfg=self.cfg)
-        decision = EG.authorize_tcp_relay(
-            state, relay_selector=rid, source_ip="127.0.0.1"
-        )
-        self.assertEqual(decision["decision"], EG.DECISION_DENY)
-        self.assertEqual(decision["reason"], EG.REASON_RELAY_DISABLED)
 
 
 class SQLiteFixedTcpRuntimeTests(unittest.TestCase):

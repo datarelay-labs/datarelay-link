@@ -223,15 +223,6 @@ frp_u_rm_file() {
   rm -f "$path"
 }
 
-frp_u_pid_executable() {
-  local pid="$1"
-  if [[ -e "/proc/${pid}/exe" ]]; then
-    readlink -f "/proc/${pid}/exe" 2>/dev/null || true
-    return 0
-  fi
-  ps -p "$pid" -ww -o command= 2>/dev/null | awk '{print $1}'
-}
-
 frp_u_stop_owned_frpc() {
   local canonical pid exe still
   canonical="$(frp_u_path /usr/local/bin/frpc)"
@@ -341,10 +332,6 @@ frp_u_unit_is_active() {
   [[ "$st" == "active" || "$st" == "activating" || "$st" == "reloading" ]]
 }
 
-frp_u_legacy_unit_is_active() {
-  frp_u_unit_is_active frpc.service
-}
-
 frp_u_unit_owns_product_frpc() {
   local unit="$1"
   local main_pid="" exe=""
@@ -365,10 +352,6 @@ frp_u_unit_owns_product_frpc() {
     return 1
   fi
   return 0
-}
-
-frp_u_legacy_unit_owns_product_frpc() {
-  frp_u_unit_owns_product_frpc frpc.service
 }
 
 frp_u_retire_unit_fail_closed() {

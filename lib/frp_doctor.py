@@ -47,14 +47,6 @@ FAIL = 'FAIL'
 NOT_APPLICABLE = 'NOT_APPLICABLE'
 NOT_TESTED = 'NOT_TESTED'
 
-SEVERITY_RANK = {
-    PASS: 0,
-    INFO: 1,
-    NOT_APPLICABLE: 1,
-    NOT_TESTED: 2,
-    WARN: 3,
-    FAIL: 4,
-}
 
 MONTHS = {
     'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
@@ -126,10 +118,6 @@ MACOS_LAUNCHD_LABEL_DEFAULT = 'com.datarelay.drlink.frpc'
 MACOS_LIFECYCLE_LABEL_DEFAULT = 'com.datarelay.drlink.lifecycle'
 MACOS_MIN_PRODUCT_MAJOR_DEFAULT = 11
 MACOS_OS_IDS = {'macos', 'darwin'}
-
-
-class DoctorError(Exception):
-    pass
 
 
 MARKER_NOTE = 'Do not delete the pending marker by hand unless recovering from a known-good backup. doctor does not delete the marker.'
@@ -329,16 +317,6 @@ def _doctor_macos_prefix():
     if recorded.startswith('/'):
         return recorded.rstrip('/')
     return '/opt/homebrew' if Path('/opt/homebrew/bin/frp-client').is_file() else '/usr/local'
-
-
-def client_has_enabled_services(state):
-    services = (state or {}).get('services') if isinstance(state, dict) else None
-    if not isinstance(services, dict):
-        return False
-    for rec in services.values():
-        if isinstance(rec, dict) and rec.get('enabled', True) is not False:
-            return True
-    return False
 
 
 def agent_runtime_required(paths, state):
@@ -2172,7 +2150,6 @@ def check_port_collision(report, facts, listen_port, unit_state, check_id, label
         report.add(check_id, WARN, '%s is active but the listen port is not reachable locally' % label, 'port=%s' % listen_port, '', 'runtime')
     else:
         report.add(check_id, NOT_TESTED, '%s listen port is not in use' % label, 'port=%s unit_state=%s' % (listen_port, unit_state), '', 'runtime')
-
 
 
 def report_unused_file(report, paths, cfg, key, name, instead):

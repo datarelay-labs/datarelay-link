@@ -634,8 +634,7 @@ class StoreWriteIsSerialised(PolicyCase):
         lock = self.store.with_name(self.store.name + ".lock")
         self.assertTrue(lock.is_file())
         self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
-        self.assertEqual(sorted(IG.read_store(self.store)["grants"]),
-                         sorted(g["id"] for g in IG.list_grants(store_path=self.store)))
+        self.assertEqual(len(IG.read_store(self.store)["grants"]), 1)
 
     def test_other_process_cannot_write_while_lock_is_held(self):
         import subprocess

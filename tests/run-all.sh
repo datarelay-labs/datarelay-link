@@ -199,7 +199,6 @@ python3 tests/test-canonical-runtime-policy.py
 ./tests/test-zero-service-client.sh
 ./tests/test-client-groups.sh
 python3 tests/test-client-registry.py
-python3 tests/test-control-state-concurrency.py
 python3 tests/test-control-state-global-lock.py
 python3 tests/test-restore-preflight.py
 python3 tests/test-restore-readiness.py
@@ -530,7 +529,6 @@ python3 tests/test-v24-bundle-stale-plan-safety.py
 python3 tests/test-v24-bundle-omitted-enabled-preservation.py
 python3 tests/test-v24-bundle-incomplete-access-rule-message.py
 python3 tests/test-enrollment-active-state-wording.py
-python3 tests/test-ai-identity-stage-redirect-validation.py
 python3 tests/test-v24-bundle-duplicate-mapping-keys.py
 python3 tests/test-v24-public-name-namespace-ambiguity.py
 python3 tests/test-v24-rule-mutation-security-impact.py

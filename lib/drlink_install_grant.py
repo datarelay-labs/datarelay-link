@@ -58,7 +58,6 @@ HOLDER_KINDS = ("enrollment", "agent")
 ALLOWED_REPOSITORY_PORTS = (80, 443)
 HOLDER_ID_MAX_LEN = 128
 STATUS_ACTIVE = "active"
-REQUIRED_POLICY_MODE = "whitelist"  # retained for legacy grant cleanup
 
 # Relay sockets are process-local by design. The durable grant record contains
 # only the credential digest; restart therefore invalidates any in-flight
@@ -537,11 +536,3 @@ def revoke_grants_for_holder(holder_kind, holder_id, *, plane, store_path, now=N
         for grant_id in revoked:
             _terminate_relay_sessions(grant_id)
     return revoked
-
-
-def list_grants(*, store_path) -> list:
-    try:
-        store = read_store(store_path)
-    except GrantError:
-        return []
-    return sorted(store["grants"].values(), key=lambda r: int(r.get("opened_at") or 0))

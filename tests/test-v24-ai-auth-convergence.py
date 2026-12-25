@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane, ControlPlaneError
+import ai_rule_fixtures
 import drlink_v24 as v24
 from drlink_mcp_bridge import MCPBridge
 
@@ -48,14 +49,9 @@ def _seed_legacy_allow(
     """Seed contradictory legacy AI rule state that must not authorize MCP."""
     plane.set_ai_principal(principal, enabled=True)
     _verify(plane, principal)
-    plane.set_ai_rule(name)
-    plane.set_ai_rule_principal(name, principal)
-    plane.set_ai_rule_target(name, "endpoint", endpoint)
-    plane.set_ai_rule_capability(name, capability)
-    for pattern in paths or []:
-        plane.set_ai_rule_path(name, pattern)
-    plane.set_ai_rule_action(name, action)
-    plane.set_ai_rule_enabled(name, True)
+    ai_rule_fixtures.seed_legacy_ai_rule(
+        plane, name, principal, "endpoint", plane.get_object(endpoint)["id"],
+        action=action, capabilities=[capability], paths=paths or [])
 
 
 class AiAuthConvergence(unittest.TestCase):
@@ -206,9 +202,6 @@ class AiAuthConvergence(unittest.TestCase):
             capability="get_system_info",
             action="allow",
         )
-        # Legacy evaluator would ALLOW; canonical/MCP must DENY.
-        legacy = self.plane.evaluate_ai_access("bot", "host-a", "get_system_info")
-        self.assertEqual(legacy["action"], "ALLOW")
         ev = self._eval("host-info")
         auth = self._auth("get_system_info")
         self.assertEqual(ev["result"], "DENY")
@@ -281,7 +274,7 @@ class AiAuthConvergence(unittest.TestCase):
         self.assertEqual(denied["action"], "DENY")
         self.assertIn("path scope", denied["reason"])
 
-        v24.set_ai_policy_path_scopes(self.plane, "allow-read", [self.vendor_glob])
+        ai_rule_fixtures.set_ai_policy_path_scopes(self.plane, "allow-read", [self.vendor_glob])
         allowed = self._auth("read_file", operand=str(self.vendor / "app.log"))
         self.assertEqual(allowed["action"], "ALLOW")
         self.assertEqual(allowed["patterns"], [self.vendor_glob])
@@ -312,7 +305,7 @@ class AiAuthConvergence(unittest.TestCase):
 
     def test_legacy_split_brain_ignored(self):
         self._whitelist("allow-info", destination="host-a", permission="read-only")
-        v24.set_ai_policy_path_scopes(self.plane, "allow-info", [self.vendor_glob])
+        ai_rule_fixtures.set_ai_policy_path_scopes(self.plane, "allow-info", [self.vendor_glob])
         # Legacy DENYs the same capability/path that canonical ALLOWs.
         _seed_legacy_allow(
             self.plane,

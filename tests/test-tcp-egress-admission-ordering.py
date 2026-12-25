@@ -36,6 +36,9 @@ def _load(name: str, path: Path):
 
 
 EG = _load("frp_egress_control", ROOT / "lib" / "frp_egress_control.py")
+import egress_state  # noqa: E402
+
+egress_state.attach(EG)
 RT = _load("frp_egress_runtime", ROOT / "lib" / "frp_egress_runtime.py")
 TCP = _load("drlink_tcp_egress", ROOT / "server" / "drlink-tcp-egress.py")
 

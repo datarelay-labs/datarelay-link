@@ -94,50 +94,6 @@ def load_frp_pki():
     )
 
 
-def installed_project_version():
-    """Authoritative project version for installer URL guidance.
-
-    Never invent a version. Missing env and version files fail closed.
-    """
-    env = str(os.environ.get('PROJECT_VERSION') or '').strip()
-    if env:
-        return env
-    for candidate in (
-        remap('/etc/drlink/version'),
-        Path(__file__).resolve().parent.parent / 'VERSION',
-    ):
-        try:
-            text = Path(candidate).read_text(encoding='utf-8')
-        except OSError:
-            continue
-        for line in text.splitlines():
-            if line.startswith('PROJECT_VERSION='):
-                value = line.split('=', 1)[1].strip()
-                if value:
-                    return value
-    raise SystemExit('installed project version unavailable')
-
-
-def installed_source_ref():
-    """Install provenance ref (commit SHA or release tag), never PROJECT_VERSION."""
-    env = str(os.environ.get('FRP_EXPECTED_SOURCE_REF') or '').strip()
-    if env:
-        return env
-    for candidate in (
-        remap('/etc/drlink/version'),
-    ):
-        try:
-            text = Path(candidate).read_text(encoding='utf-8')
-        except OSError:
-            continue
-        for line in text.splitlines():
-            if line.startswith('SOURCE_REF='):
-                value = line.split('=', 1)[1].strip()
-                if value:
-                    return value
-    return ''
-
-
 def load_qualified_artifacts():
     return load_module(
         'drlink_qualified_artifacts',
@@ -201,30 +157,6 @@ def server_local_installer_url(cfg, *, windows=False):
     if not url or _is_forbidden_public_installer_url(url):
         fail_closed_installer(platform)
     return url
-
-
-def default_client_installer_url(cfg=None):
-    """Canonical Server-local Linux Agent installer URL, or empty.
-
-    Never returns a public GitHub/DataRelay/fatedier fallback. Callers that
-    must fail closed should use resolve_configured_installer_url().
-    """
-    if not cfg:
-        return ''
-    try:
-        return server_local_installer_url(cfg, windows=False)
-    except SystemExit:
-        return ''
-
-
-def default_windows_client_installer_url(cfg=None):
-    """Canonical Server-local Windows Agent installer URL, or empty."""
-    if not cfg:
-        return ''
-    try:
-        return server_local_installer_url(cfg, windows=True)
-    except SystemExit:
-        return ''
 
 
 def resolve_configured_installer_url(cfg, *, windows=False):

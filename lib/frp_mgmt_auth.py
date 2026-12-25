@@ -59,7 +59,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 from functools import lru_cache
 
@@ -91,13 +90,7 @@ MGMT_OP_AI_JOB_COMPLETE = 'ai-job.complete'
 MGMT_OP_INSTALL_GRANT_OPEN = 'install-grant.open'
 MGMT_OP_INSTALL_GRANT_CLOSE = 'install-grant.close'
 MGMT_NONCE_HEX_LEN = 64
-MGMT_MAX_CLOCK_SKEW = 300
-MGMT_NONCE_RE = re.compile(r'^[0-9a-f]{64}$')
 HEADER_MACHINE_ID = 'X-Machine-Id'
-HEADER_TIMESTAMP = 'X-Timestamp'
-HEADER_NONCE = 'X-Mgmt-Nonce'
-HEADER_SIGNATURE = 'X-Mgmt-Signature'
-HEADER_MGMT_AUTH = 'X-Mgmt-Auth'
 PUBKEY_PEM_RE = re.compile(
     r'-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]+\n-----END PUBLIC KEY-----\n?\Z'
 )
@@ -201,17 +194,6 @@ def extract_machine_id(headers):
         or header_get(headers, 'X-Machine-ID')
         or ''
     ).strip()
-
-
-def parse_mgmt_timestamp(headers):
-    raw = str(
-        header_get(headers, HEADER_TIMESTAMP)
-        or header_get(headers, 'X-Mgmt-Timestamp')
-        or ''
-    ).strip()
-    if raw == '':
-        raise ValueError('missing timestamp')
-    return int(raw)
 
 
 def _run_openssl(args, input_bytes=None, extra_env=None):
@@ -572,49 +554,6 @@ def verify_signature(pub_pem, message, signature_b64):
                 os.unlink(tmp)
             except OSError:
                 pass
-
-
-def verify_signed_mgmt_request(
-    pub_pem,
-    machine_id,
-    headers,
-    body,
-    *,
-    op,
-    method=None,
-    path=None,
-    now=None,
-    max_skew=MGMT_MAX_CLOCK_SKEW,
-):
-    """Verify timestamp, nonce syntax, operation binding, body hash, and ECDSA signature.
-
-    Does not look up enrollment status or consume the nonce store.
-    Returns (error_message_or_None, ts, nonce).
-    """
-    try:
-        ts = parse_mgmt_timestamp(headers)
-    except Exception:
-        return 'invalid timestamp', None, None
-    nonce = str(header_get(headers, HEADER_NONCE) or '').strip().lower()
-    signature = str(header_get(headers, HEADER_SIGNATURE) or '').strip()
-    if not signature:
-        return 'missing signature', None, None
-    if now is None:
-        now = int(time.time())
-    if abs(int(now) - ts) > int(max_skew):
-        return 'request timestamp outside allowed window', None, None
-    if not MGMT_NONCE_RE.fullmatch(nonce or ''):
-        return 'invalid nonce', None, None
-    message = signed_message(
-        machine_id, body, ts, nonce, op=op, method=method, path=path
-    )
-    try:
-        ok = verify_signature(pub_pem, message, signature)
-    except ValueError as exc:
-        return str(exc), None, None
-    if not ok:
-        return 'invalid signature', None, None
-    return None, ts, nonce
 
 
 def parse_args(argv=None):

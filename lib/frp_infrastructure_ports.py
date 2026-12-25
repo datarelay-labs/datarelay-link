@@ -11,7 +11,7 @@ Default Controlled Egress listen is 6102 (outside the default published range
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable, Optional, Set
+from typing import Any, Optional, Set
 
 # Outside default published service pool 6000-6098; adjacent to access plugin 6101.
 DEFAULT_EGRESS_LISTEN_PORT = 6102
@@ -146,21 +146,6 @@ def infrastructure_ports(cfg: Optional[dict] = None) -> Set[int]:
     return protected
 
 
-def protected_listen_ports(
-    cfg: Optional[dict] = None,
-    *,
-    extra: Optional[Iterable[int]] = None,
-) -> Set[int]:
-    """Infrastructure + optional extras that must not be used as TCP relay listeners."""
-    protected = set(infrastructure_ports(cfg))
-    if extra:
-        for port in extra:
-            coerced = coerce_port(port)
-            if coerced is not None:
-                protected.add(coerced)
-    return protected
-
-
 def service_port_range(cfg: Optional[dict] = None) -> tuple[int, int]:
     """Return inclusive published FRP service port range."""
     if not cfg:
@@ -259,7 +244,3 @@ def assert_egress_not_owned_by_service(cfg: Optional[dict], registry: Optional[d
     owner = service_owns_port(registry, port)
     if owner is not None:
         raise RuntimeError(egress_port_collision_message(port, owner))
-
-
-def default_egress_outside_default_pool() -> bool:
-    return not (DEFAULT_PORT_START <= DEFAULT_EGRESS_LISTEN_PORT <= DEFAULT_PORT_END)

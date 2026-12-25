@@ -123,15 +123,6 @@ def _public_yaml_error_detail(exc: Exception) -> str:
     return label
 
 
-def _safe_load_yaml(text: str) -> Any:
-    yaml = _yaml()
-    try:
-        data = _load_yaml_reject_duplicate_keys(text)
-    except yaml.YAMLError as exc:
-        raise BundleError("Malformed YAML: %s" % _public_yaml_error_detail(exc)) from None
-    return data
-
-
 NOT_UTF8 = "The configuration is not UTF-8 text. Save the file as UTF-8 and try again."
 
 

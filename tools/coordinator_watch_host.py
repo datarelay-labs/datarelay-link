@@ -202,37 +202,6 @@ def effect_content(watch_result: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def external_effect(
-    watch_result: dict[str, Any],
-    *,
-    repository: str,
-    workstream: str,
-    intent_revision: int,
-    subject_head: str,
-    status: str,
-    branch: str,
-    effect_target_id: str,
-) -> dict[str, Any]:
-    """Concrete worker-adapter effect the host will authorize for this result."""
-    action = WRITE_ACTIONS.get(str(watch_result.get("result")))
-    if action is None:
-        raise HostRequestError("watch result has no external write action")
-    bound = {
-        "target_repo": repository,
-        "workstream": workstream,
-        "intent_revision": intent_revision,
-        "subject_head": subject_head,
-        "requested_action": action,
-        "branch": branch,
-        "expected_status": status,
-    }
-    proposed = {
-        "target": {"kind": "issue", "id": effect_target_id},
-        "content": effect_content(watch_result),
-    }
-    return concrete_effect(bound, proposed)
-
-
 def resolve_host_state_root() -> Path | None:
     """Return the real host state directory, or None when it is unavailable.
 

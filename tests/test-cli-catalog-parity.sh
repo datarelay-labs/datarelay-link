@@ -38,7 +38,8 @@ def discovery_blob(role):
 
 for role in ("server", "client"):
     blob = discovery_blob(role)
-    for path in catalog.parity_paths(role):
+    for path in [" ".join(cmd["path"]) for cmd in catalog.COMMANDS
+             if catalog.role_allows(cmd["roles"], role) and not cmd.get("hidden")]:
         parts = path.split()
         root = parts[0]
         action = parts[1] if len(parts) > 1 else ""
@@ -93,14 +94,9 @@ print("CLI_CATALOG_PARITY=PASS")
 assert hasattr(catalog, "NAVIGATION_TREE")
 assert hasattr(catalog, "GUIDED_MENU")
 assert hasattr(catalog, "render_guided_menu")
-assert hasattr(catalog, "guided_menu_action")
 for role in ("server", "client"):
     text = catalog.render_guided_menu(role)
-    entries = catalog.guided_menu_entries(role)
-    assert entries and text
-    assert catalog.guided_menu_action(role, "1") == entries[0][1]
-    assert catalog.guided_menu_action(role, str(len(entries))) == "exit"
-assert catalog.guided_menu_entries("both") == []
+    assert text
 assert catalog.render_guided_menu("both") == ""
 # Server guided menu follows product-domain IA (not parser verbs / old roots).
 server_menu = catalog.render_guided_menu("server")
@@ -110,8 +106,6 @@ for label in ("Controlled Egress", "Organize", "Operate"):
     assert label not in server_menu, label
 # Fixed TCP is a Service Object subtype, not a top-level menu domain.
 assert "9) Fixed TCP" not in server_menu and "\nFixed TCP\n" not in server_menu
-assert not any(e[0] == "Fixed TCP" or (len(e) > 1 and e[1] == "Fixed TCP") for e in catalog.guided_menu_entries("server"))
-assert "server_hosts" in [e[1] for e in catalog.guided_menu_entries("server")]
 frpctl = Path("tools/frpctl").read_text(encoding="utf-8")
 assert "frpctl_render_nav_menu" in frpctl or "frpctl_render_guided_menu" in frpctl
 assert 'echo "17) Exit"' not in frpctl

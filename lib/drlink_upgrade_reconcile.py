@@ -2253,30 +2253,6 @@ def reconcile_from_allocator(allocator) -> dict:
             pass
 
 
-def invariant_reservations_match_registry(plane: ControlPlane, registry: dict) -> list[str]:
-    """Return human-readable violations: active SQLite reservation vs registry owner."""
-    owners = registry_endpoint_owners(registry)
-    problems = []
-    for res in plane.conn.execute("SELECT * FROM port_reservations WHERE released = 0"):
-        try:
-            port = int(res["public_port"])
-        except (TypeError, ValueError):
-            problems.append("non-integer reservation port %r" % res["public_port"])
-            continue
-        owner = owners.get(port)
-        if owner is None:
-            problems.append("active reservation for %s has no registry owner" % port)
-            continue
-        cid = str(res["client_id"] or "")
-        name = str(res["service_name"] or "")
-        if not _semantic_owner_match(plane, client_id=cid, service_name=name, registry_owner=owner):
-            problems.append(
-                "reservation %s sqlite=%s/%s registry=%s/%s"
-                % (port, cid[:8], name, str(owner.get("client_id") or "")[:8], owner.get("service_id"))
-            )
-    return problems
-
-
 # Management authentication / continuity fields live in the allocator inventory
 # projection and are NOT stored in SQLite. SQLite remains authority for which
 # clients/services/reservations exist; forensic backup inventory is authority

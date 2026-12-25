@@ -255,21 +255,6 @@ def accepted_bootstrap_credential(ticket):
     )
 
 
-def bootstrap_record_id(ticket):
-    """Internal ticket-file id for a public credential.
-
-    Legacy bt1 uses the explicit id. Compact credentials use the first 16 hex
-    chars of SHA-256 over the exact ASCII credential (same derivation as the
-    allocator). Returns '' when the credential is not an accepted form.
-    """
-    text = str(ticket or '').strip()
-    if BOOTSTRAP_TICKET_RE.fullmatch(text):
-        return text.split('.')[1].lower()
-    if COMPACT_CREDENTIAL_RE.fullmatch(text):
-        return hashlib.sha256(text.encode('ascii')).hexdigest()[:16]
-    return ''
-
-
 def shell_quote(value):
     quoted = shlex.quote(str(value))
     if quoted and quoted[0] not in ("'", '"'):

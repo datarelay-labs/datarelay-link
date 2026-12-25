@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_cli import dispatch
 from drlink_control_plane import ControlPlane
 from drlink_mcp_bridge import MCPBridge, TOOL_DEFS
+import ai_rule_fixtures
 import drlink_v24 as v24
 
 
@@ -59,7 +60,7 @@ class ServerSelfMCPTest(unittest.TestCase):
         config.write_text(json.dumps({"role": "server"}))
         self.authorize_host_info()
         scopes = [self.root + "/**"]
-        v24.set_ai_policy_path_scopes(self.plane, "self-read-only", scopes)
+        ai_rule_fixtures.set_ai_policy_path_scopes(self.plane, "self-read-only", scopes)
         exported = export_configuration_v24(self.plane)
         body = yaml.safe_load(exported)["configurationBundle"]
         self.assertEqual(body["aiAccess"]["rules"][0]["destination"], "server:self")
@@ -248,7 +249,7 @@ class ServerSelfMCPTest(unittest.TestCase):
                  "file-read,file-write,command-exec")
         self.cli("set", "ai-access", "self-dev-policy", "source", self.principal["name"], "destination", "server:self",
                  "permission", "server-dev-perms", "enabled")
-        v24.set_ai_policy_path_scopes(self.plane, "self-dev-policy", [self.root + "/**"])
+        ai_rule_fixtures.set_ai_policy_path_scopes(self.plane, "self-dev-policy", [self.root + "/**"])
         test_file = self.root + "/testfile.txt"
         with patch("drlink_mcp_bridge.execute_as_unprivileged_user",
                    return_value={"path": test_file, "bytes": 1}) as worker:
@@ -272,7 +273,7 @@ class ServerSelfMCPTest(unittest.TestCase):
                 worker.assert_called_once_with(
                     {"action": "run_git", "cwd": self.root, "argv": ["git", "status", "--short"]})
                 worker.reset_mock()
-                v24.set_ai_policy_path_scopes(self.plane, "self-dev-policy", [])
+                ai_rule_fixtures.set_ai_policy_path_scopes(self.plane, "self-dev-policy", [])
                 self.assertTrue(self.bridge.call_tool(
                     self.principal, "server_git",
                     {"cwd": self.root, "argv": ["git", "status", "--short"]}).get("isError"))
@@ -292,7 +293,7 @@ class ServerSelfMCPTest(unittest.TestCase):
         self.cli("set", "permission-object", "server-test-command", "permissions", "command-exec")
         self.cli("set", "ai-access", "server-test-runner", "source", self.principal["name"], "destination", "server:self",
                  "permission", "server-test-command", "enabled")
-        v24.set_ai_policy_path_scopes(self.plane, "server-test-runner", [self.root + "/**"])
+        ai_rule_fixtures.set_ai_policy_path_scopes(self.plane, "server-test-runner", [self.root + "/**"])
         args = {"cwd": self.root, "argv": ["python3", "tests/test-example.py"]}
         with patch("drlink_mcp_bridge.execute_as_unprivileged_user",
                    return_value={"exit_status": 0, "stdout": "ok"}) as worker:
@@ -319,7 +320,7 @@ class ServerSelfMCPTest(unittest.TestCase):
                     {"cwd": "/tmp/outside-worktree", "argv": args["argv"]})
                 self.assertTrue(result.get("isError"), result)
                 worker.assert_not_called()
-                v24.set_ai_policy_path_scopes(self.plane, "server-test-runner", [])
+                ai_rule_fixtures.set_ai_policy_path_scopes(self.plane, "server-test-runner", [])
                 self.assertTrue(self.bridge.call_tool(
                     self.principal, "server_run", args).get("isError"))
                 worker.assert_not_called()

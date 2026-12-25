@@ -216,7 +216,6 @@ class AiPathScopePublicParity(unittest.TestCase):
                 self.assertEqual(self.plane.native_mcp_local_accounts(),[])
                 self.assertFalse(self.plane.native_mcp_reader_ready())
                 self.assertEqual(self.plane.native_mcp_account_details(),[])
-                self.assertEqual(self.plane.native_mcp_configured_profile()["accounts"],[user])
 
     def test_native_command_only_wizard_includes_cwd_scope(self):
         from unittest.mock import patch

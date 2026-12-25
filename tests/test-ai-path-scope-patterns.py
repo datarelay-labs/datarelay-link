@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_control_cli as cli
 import drlink_control_plane as cp
+import ai_rule_fixtures
 import drlink_v24 as v24
 import drlink_v24_bundle as bundle
 
@@ -88,7 +89,7 @@ class Stored(unittest.TestCase):
             self.assertNotEqual(code, 0)
             self.assertIn("was not accepted", out.getvalue())
             with self.assertRaises(cp.ControlPlaneError):
-                v24.set_ai_policy_path_scopes(self.plane, "logs", ["/ok/**", text])
+                ai_rule_fixtures.set_ai_policy_path_scopes(self.plane, "logs", ["/ok/**", text])
             for value in (text, ["/ok/**", text]):
                 with self.assertRaisesRegex(cp.ControlPlaneError, "was not accepted"):
                     bundle._validate_access_rule({"name": "logs", "source": "bot", "destination": "target",

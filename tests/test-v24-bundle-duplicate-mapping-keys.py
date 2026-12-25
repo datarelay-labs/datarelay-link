@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
-from drlink_configuration_bundle import BundleError, _safe_load_yaml
+from drlink_configuration_bundle import BundleError
 from drlink_v24_bundle import parse_v24_bundle
 
 
@@ -75,13 +75,6 @@ configurationBundle:
             ):
                 parse_v24_bundle(document)
 
-    def test_transitional_loader_duplicate_keys_fail_closed(self):
-        for label, document in self.BAD.items():
-            with self.subTest(label=label), self.assertRaisesRegex(
-                BundleError, "duplicate|Duplicate"
-            ):
-                _safe_load_yaml(document)
-
     def test_canonical_root_cannot_silently_ignore_legacy_or_unknown_keys(self):
         for document in (
             "configurationBundle:\n  context: server\napiVersion: v1alpha1\nkind: ConfigurationBundle\n",
@@ -130,7 +123,7 @@ configurationBundle:
     mode: sensitive-secret-alpha
     mode: sensitive-secret-beta
 """
-        for loader in (parse_v24_bundle, _safe_load_yaml):
+        for loader in (parse_v24_bundle,):
             with self.subTest(loader=loader.__name__):
                 with self.assertRaises(BundleError) as cm:
                     loader(document)
@@ -167,7 +160,7 @@ configurationBundle:
                 + sentinel + "\n"
             ),
         }
-        for loader in (parse_v24_bundle, _safe_load_yaml):
+        for loader in (parse_v24_bundle,):
             for label, document in documents.items():
                 with self.subTest(loader=loader.__name__, label=label):
                     with self.assertRaises(BundleError) as caught:

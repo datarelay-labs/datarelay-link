@@ -14,7 +14,6 @@ import importlib.util
 import json
 import os
 import re
-import secrets
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -27,10 +26,8 @@ PROFILE_ID_PREFIX = "prof_"
 PROFILE_ID_HEX_LEN = 12
 PROFILE_ID_RE = re.compile(r"^prof_[0-9a-f]{12}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-NAME_MAX_LEN = 64
 DESCRIPTION_MAX_LEN = 1024
 PRESETS = frozenset({"ssh", "http", "https", "custom"})
-DEFAULT_PORTS = {"ssh": 22, "http": 80, "https": 443}
 FORBIDDEN_PROFILE_KEYS = frozenset(
     {
         "remote_port",
@@ -82,10 +79,6 @@ def service_profiles_path(cfg: Optional[dict] = None) -> Path:
     return _rooted(configured)
 
 
-def profiles_lock_path(path: Path) -> Path:
-    return path.parent / (path.name + ".lock")
-
-
 _LOCKS = None
 
 
@@ -107,10 +100,6 @@ def _locks():
 
 def _control_state_mutation_lock(state_path):
     return _locks().mutation_lock(state_path=state_path)
-
-
-def empty_profiles_state() -> dict:
-    return {"schema_version": PROFILES_SCHEMA_VERSION, "profiles": {}}
 
 
 def atomic_write_json(path: Path, data: dict, mode: int = 0o600) -> None:
@@ -245,18 +234,6 @@ def validate_profile_name(name: str) -> str:
     return text
 
 
-def validate_description(value: str, *, required: bool = False) -> str:
-    text = str(value or "")
-    if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
-        raise ProfileError("invalid profile description")
-    text = text.strip()
-    if required and not text:
-        raise ProfileError("profile description is required")
-    if len(text) > DESCRIPTION_MAX_LEN:
-        raise ProfileError("profile description too long (max %d)" % DESCRIPTION_MAX_LEN)
-    return text
-
-
 def validate_preset(value: str) -> str:
     text = str(value or "").strip().lower()
     if text not in PRESETS:
@@ -284,21 +261,6 @@ def validate_target_port(value: Any) -> int:
     if port < 1 or port > 65535:
         raise ProfileError("invalid target port; must be an integer 1-65535")
     return port
-
-
-def validate_profile_id(value: str) -> str:
-    text = str(value or "").strip().lower()
-    if not PROFILE_ID_RE.fullmatch(text):
-        raise ProfileError("profile id must match prof_<12 lowercase hex>")
-    return text
-
-
-def generate_profile_id(existing: set[str]) -> str:
-    for _ in range(64):
-        value = PROFILE_ID_PREFIX + secrets.token_hex(PROFILE_ID_HEX_LEN // 2)
-        if value not in existing:
-            return value
-    raise ProfileError("unable to allocate unique profile id")
 
 
 def reject_forbidden_fields(raw: dict) -> None:
@@ -335,87 +297,6 @@ def require_profiles_state(path: Optional[Path] = None, cfg: Optional[dict] = No
 def load_profiles_state(path: Optional[Path] = None, cfg: Optional[dict] = None) -> dict:
     """Load profile store for installed runtime (missing → error)."""
     return require_profiles_state(path=path, cfg=cfg)
-
-
-def initialize_profiles_state(path: Optional[Path] = None, cfg: Optional[dict] = None) -> dict:
-    """Explicit install/init: create empty profile store when absent."""
-    path = path or service_profiles_path(cfg)
-    if path.exists():
-        return require_profiles_state(path=path, cfg=cfg)
-    state = empty_profiles_state()
-    save_profiles_state(state, path=path, cfg=cfg)
-    return state
-
-
-def save_profiles_state(state: dict, path: Optional[Path] = None, cfg: Optional[dict] = None) -> None:
-    path = path or service_profiles_path(cfg)
-    state = dict(state)
-    state["schema_version"] = PROFILES_SCHEMA_VERSION
-    validate_profiles_state(state)
-    locks = _locks()
-    try:
-        with _control_state_mutation_lock(path):
-            with FileLock(profiles_lock_path(path)):
-                atomic_write_json(path, state)
-    except locks.LockTimeout as exc:
-        raise ProfileError("timed out waiting for control-state lock") from exc
-
-
-def mutate_profiles_state(mutator, path: Optional[Path] = None, cfg: Optional[dict] = None):
-    path = path or service_profiles_path(cfg)
-    locks = _locks()
-    try:
-        with _control_state_mutation_lock(path):
-            with FileLock(profiles_lock_path(path)):
-                state = require_profiles_state(path=path, cfg=cfg)
-                result = mutator(state)
-                validate_profiles_state(state)
-                atomic_write_json(path, state)
-                return result if result is not None else state
-    except locks.LockTimeout as exc:
-        raise ProfileError("timed out waiting for control-state lock") from exc
-
-
-def validate_profiles_state(state: dict) -> None:
-    if not isinstance(state, dict):
-        raise ProfileError("profiles state must be an object")
-    if state.get("schema_version") != PROFILES_SCHEMA_VERSION:
-        raise ProfileError("unsupported service-profiles schema version")
-    profiles = state.get("profiles")
-    if not isinstance(profiles, dict):
-        raise ProfileError("profiles must be an object")
-    names = {}
-    for pid, profile in profiles.items():
-        if not isinstance(profile, dict):
-            raise ProfileError("profile %s must be an object" % pid)
-        validate_profile_id(pid)
-        if str(profile.get("id") or "") != str(pid):
-            raise ProfileError("profile id mismatch for %s" % pid)
-        reject_forbidden_fields(profile)
-        name = validate_profile_name(profile.get("name") or "")
-        key = name.lower()
-        if key in names:
-            raise ProfileError("duplicate profile name: %s" % name)
-        names[key] = pid
-        validate_preset(profile.get("preset") or "")
-        validate_target_host(profile.get("local_ip") or "")
-        validate_target_port(profile.get("local_port"))
-        if "description" in profile and profile.get("description") is not None:
-            validate_description(str(profile.get("description") or ""))
-        if "health_check" in profile:
-            normalize_health_check_optional(profile.get("health_check"))
-
-
-def find_profile_id_by_name(state: dict, name: str, exclude_id: str = "") -> Optional[str]:
-    want = str(name or "").strip().lower()
-    if not want:
-        return None
-    for pid, profile in (state.get("profiles") or {}).items():
-        if exclude_id and pid == exclude_id:
-            continue
-        if str((profile or {}).get("name") or "").strip().lower() == want:
-            return pid
-    return None
 
 
 def resolve_profile(state: dict, selector: str) -> tuple[str, dict]:
@@ -469,144 +350,6 @@ def public_profile_view(profile: dict) -> dict:
     return out
 
 
-def create_profile(
-    state: dict,
-    name: str,
-    *,
-    preset: str,
-    local_ip: str,
-    local_port: Any,
-    description: str = "",
-    health_check: Any = None,
-) -> tuple[str, dict]:
-    reject_forbidden_fields(
-        {
-            "name": name,
-            "preset": preset,
-            "local_ip": local_ip,
-            "local_port": local_port,
-            "description": description,
-            **(health_check if isinstance(health_check, dict) else {}),
-        }
-    )
-    name = validate_profile_name(name)
-    if find_profile_id_by_name(state, name):
-        raise ProfileError("profile name already exists: %s" % name)
-    preset = validate_preset(preset)
-    local_ip = validate_target_host(local_ip)
-    local_port = validate_target_port(local_port)
-    description = validate_description(description)
-    health = normalize_health_check_optional(health_check)
-
-    profiles = state.setdefault("profiles", {})
-    if not isinstance(profiles, dict):
-        raise ProfileError("profiles must be an object")
-    pid = generate_profile_id(set(profiles))
-    now = utc_now_iso()
-    record = {
-        "id": pid,
-        "name": name,
-        "preset": preset,
-        "local_ip": local_ip,
-        "local_port": local_port,
-        "created_at": now,
-        "updated_at": now,
-    }
-    if description:
-        record["description"] = description
-    if health:
-        record["health_check"] = health
-    profiles[pid] = record
-    return pid, record
-
-
-def update_profile(state: dict, selector: str, prop: str, value: str) -> tuple[str, dict, str]:
-    pid, profile = resolve_profile(state, selector)
-    prop = str(prop or "").strip().lower().replace("_", "-")
-    old = ""
-    if prop == "name":
-        old = str(profile.get("name") or "")
-        name = validate_profile_name(value)
-        clash = find_profile_id_by_name(state, name, exclude_id=pid)
-        if clash:
-            raise ProfileError("profile name already exists: %s" % name)
-        profile["name"] = name
-    elif prop == "description":
-        old = str(profile.get("description") or "")
-        description = validate_description(value)
-        if description:
-            profile["description"] = description
-        else:
-            profile.pop("description", None)
-    elif prop == "preset":
-        old = str(profile.get("preset") or "")
-        preset = validate_preset(str(value or "").strip())
-        profile["preset"] = preset
-        if "local_port" not in profile and preset in DEFAULT_PORTS:
-            profile["local_port"] = DEFAULT_PORTS[preset]
-    elif prop in ("target-host", "local-ip", "local_ip"):
-        old = str(profile.get("local_ip") or "")
-        profile["local_ip"] = validate_target_host(value)
-    elif prop in ("target-port", "local-port", "local_port"):
-        old = str(profile.get("local_port") or "")
-        profile["local_port"] = validate_target_port(value)
-    elif prop in ("health-type", "health_type"):
-        old = str(((profile.get("health_check") or {}) if isinstance(profile.get("health_check"), dict) else {}).get("type") or "")
-        text = str(value or "").strip().lower()
-        if text in ("", "disabled", "none", "off"):
-            profile.pop("health_check", None)
-        else:
-            current = dict(profile.get("health_check") or {}) if isinstance(profile.get("health_check"), dict) else {}
-            current["type"] = text
-            normalized = normalize_health_check_optional(current)
-            if normalized:
-                profile["health_check"] = normalized
-            else:
-                profile.pop("health_check", None)
-    elif prop in ("health-timeout", "health_timeout", "health-timeout-seconds"):
-        prior = dict(profile.get("health_check") or {}) if isinstance(profile.get("health_check"), dict) else {}
-        old = str(prior.get("timeout_seconds") or "")
-        current = dict(prior) if prior else {"type": "tcp"}
-        current["timeout_seconds"] = value
-        profile["health_check"] = normalize_health_check_optional(current)
-    elif prop in ("health-interval", "health_interval", "health-interval-seconds"):
-        prior = dict(profile.get("health_check") or {}) if isinstance(profile.get("health_check"), dict) else {}
-        old = str(prior.get("interval_seconds") or "")
-        current = dict(prior) if prior else {"type": "tcp"}
-        current["interval_seconds"] = value
-        profile["health_check"] = normalize_health_check_optional(current)
-    elif prop in ("health-max-failed", "health_max_failed"):
-        prior = dict(profile.get("health_check") or {}) if isinstance(profile.get("health_check"), dict) else {}
-        old = str(prior.get("max_failed") or "")
-        current = dict(prior) if prior else {"type": "tcp"}
-        current["max_failed"] = value
-        profile["health_check"] = normalize_health_check_optional(current)
-    elif prop in ("health-path", "health_path"):
-        prior = dict(profile.get("health_check") or {}) if isinstance(profile.get("health_check"), dict) else {}
-        old = str(prior.get("path") or "")
-        current = dict(prior) if prior else {"type": "http"}
-        current["type"] = "http"
-        current["path"] = value
-        profile["health_check"] = normalize_health_check_optional(current)
-    else:
-        raise ProfileError(
-            "unknown profile property; use name|description|preset|"
-            "target-host|target-port"
-        )
-    if prop.startswith("health") and profile.get("health_check") is None:
-        profile.pop("health_check", None)
-    profile["updated_at"] = utc_now_iso()
-    reject_forbidden_fields(profile)
-    return pid, profile, old
-
-
-def delete_profile(state: dict, selector: str) -> tuple[str, str]:
-    pid, profile = resolve_profile(state, selector)
-    name = str(profile.get("name") or "")
-    state["profiles"].pop(pid, None)
-    return pid, name
-
-
 def default_service_id_for_profile(profile: dict, override: str = "") -> str:
     text = str(override or "").strip().lower()
     if text:
@@ -647,18 +390,3 @@ def profile_to_service_payload(
     for key in FORBIDDEN_PROFILE_KEYS:
         payload.pop(key, None)
     return payload
-
-
-def doctor_issues(state: dict) -> list[dict]:
-    issues = []
-    try:
-        validate_profiles_state(state)
-    except ProfileError as exc:
-        issues.append(
-            {
-                "class": "SERVICE_PROFILES_ERROR",
-                "severity": "error",
-                "message": str(exc),
-            }
-        )
-    return issues

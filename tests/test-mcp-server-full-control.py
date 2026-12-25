@@ -661,7 +661,7 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         self.assertGreater(process["structuredContent"]["count"], 0)
 
     def test_each_public_job_operation_rechecks_current_path_authorization(self):
-        import drlink_v24 as v24
+        import ai_rule_fixtures
         self.authorize()
         response = self.bridge.call_tool(self.principal, "server_run", {
             "cwd": str(self.root), "argv": [sys.executable, "-c", "import time; time.sleep(10)"],
@@ -669,7 +669,7 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         })
         self.assertFalse(response.get("isError"), response)
         job = response["structuredContent"]["job_id"]
-        v24.set_ai_policy_path_scopes(self.plane, "fixture-server", [])
+        ai_rule_fixtures.set_ai_policy_path_scopes(self.plane, "fixture-server", [])
         for name in ("server_job_poll", "server_job_input", "server_job_stop"):
             arguments = {"job_id": job}
             if name == "server_job_input":

@@ -20,11 +20,10 @@ import json
 import logging
 import os
 import re
-import secrets
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -35,19 +34,12 @@ DEFAULT_CONN_LOG_PATH = "/var/log/drlink/access/connections.jsonl"
 LEGACY_CONN_LOG_PATH = "/var/log/drlink/access-conn.jsonl"
 DEFAULT_PLUGIN_ADDR = "127.0.0.1:6101"
 DEFAULT_PLUGIN_PATH = "/access-auth"
-ACCESS_LIST_ID_PREFIX = "acl_"
-ACCESS_LIST_ID_HEX_LEN = 12
-ENTRY_ID_PREFIX = "ace_"
 ENTRY_ID_HEX_LEN = 12
 
 MODE_PUBLIC = "PUBLIC"
 MODE_ALLOWLIST = "ALLOWLIST"
 VALID_MODES = frozenset({MODE_PUBLIC, MODE_ALLOWLIST})
 
-# Operator-facing display when authoritative policy cannot be read.
-DISPLAY_POLICY_UNAVAILABLE = "POLICY UNAVAILABLE"
-DISPLAY_ACCESS_ERROR = "ACCESS ERROR"
-DISPLAY_UNKNOWN = "UNKNOWN"
 
 DECISION_ALLOW = "ALLOW"
 DECISION_DENY = "DENY"
@@ -63,11 +55,6 @@ REASON_EMPTY_ALLOWLIST = "EMPTY_ALLOWLIST"
 REASON_UNMAPPED_PROXY = "UNMAPPED_PROXY"
 REASON_SERVICE_DISABLED = "SERVICE_DISABLED"
 
-EMPTY_ALLOWLIST_MESSAGE = (
-    "No allowed sources are configured.\n"
-    "An empty ALLOWLIST would block every user connection.\n"
-    "Use Disable if you intend to stop publishing the service."
-)
 
 PUBLIC_EXPOSURE_LINES = (
     "Exposure      : PUBLIC",
@@ -96,19 +83,9 @@ def print_public_exposure_notice(*, service_id=None, heading=False):
         print(line)
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}$")
-ENTRY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}$")
-TTL_RE = re.compile(r"^(\d+)([smhd])$", re.IGNORECASE)
 
 DESCRIPTION_MAX_LEN = 1024
 
-# Documented upper bound for temporary (TTL) sources. Without it a giant value
-# such as 99999999999999d overflows datetime arithmetic instead of producing a
-# user-facing error.
-TTL_MAX_DAYS = 3650
-TTL_MAX_SECONDS = TTL_MAX_DAYS * 86400
-TTL_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-# Digits beyond this cannot express a TTL within the bound; reject before int().
-_TTL_MAX_DIGITS = 20
 
 # Access Control mutation audit events (parity with egress.*/profile.*).
 AUDIT_LIST_CREATED = "access.list.created"
@@ -133,39 +110,6 @@ ACCESS_AUDIT_EVENTS = frozenset(
     }
 )
 
-# Allowlist, not denylist: any field an audit caller has not been explicitly
-# cleared to record is dropped, so operator free text and credentials can never
-# reach audit.jsonl through a new call site.
-AUDIT_ALLOWED_FIELDS = frozenset(
-    {
-        "list_id",
-        "list_name",
-        "entry_id",
-        "entry_name",
-        "cidr",
-        "client_id",
-        "service_id",
-        "public_port",
-        "access_mode",
-        "access_list_id",
-    }
-)
-AUDIT_ALLOWED_DETAIL_KEYS = frozenset(
-    {
-        "fields",
-        "expires_at",
-        "name_changed",
-        "description_changed",
-        "description_length",
-        "previous_mode",
-        "previous_list_id",
-        "previous_list_name",
-        "previous_cidr",
-        "previous_entry_name",
-        "previous_expires_at",
-        "reason",
-    }
-)
 
 CONN_LOG_MAX_BYTES = 5 * 1024 * 1024
 CONN_LOG_KEEP = 5
@@ -247,10 +191,6 @@ def conn_log_path(cfg: Optional[dict] = None) -> Path:
     return path
 
 
-def access_lock_path(path: Path) -> Path:
-    return path.parent / (path.name + ".lock")
-
-
 _LOCKS = None
 
 
@@ -272,14 +212,6 @@ def _locks():
 
 def _control_state_mutation_lock(state_path):
     return _locks().mutation_lock(state_path=state_path)
-
-
-def empty_access_state() -> dict:
-    return {
-        "schema_version": ACCESS_SCHEMA_VERSION,
-        "access_lists": {},
-        "service_access": {},
-    }
 
 
 def atomic_write_json(path: Path, data: dict, mode: int = 0o600) -> None:
@@ -355,192 +287,6 @@ def require_access_state(path: Optional[Path] = None, cfg: Optional[dict] = None
     return _parse_access_state(raw)
 
 
-def load_access_state(path: Optional[Path] = None, cfg: Optional[dict] = None) -> dict:
-    """Load Access Control state for installed runtime (missing → error).
-
-    Installer/init must call initialize_access_state() explicitly. Soft-empty
-    fallback is intentionally not used here so missing policy cannot become
-    PUBLIC via mutation or display paths.
-    """
-    return require_access_state(path=path, cfg=cfg)
-
-
-def try_load_access_state_for_display(
-    path: Optional[Path] = None, cfg: Optional[dict] = None
-) -> tuple[Optional[dict], str]:
-    """Load Access Control for CLI display without inventing PUBLIC.
-
-    Returns ``(state, status)`` where status is:
-      - ``ok`` — state loaded
-      - ``unavailable`` — file missing (POLICY UNAVAILABLE)
-      - ``error`` — unreadable/corrupt/invalid (ACCESS ERROR)
-    """
-    path = path or access_control_path(cfg)
-    if not path.exists():
-        return None, "unavailable"
-    try:
-        return require_access_state(path=path, cfg=cfg), "ok"
-    except AccessError:
-        return None, "error"
-    except Exception:
-        return None, "error"
-
-
-def format_service_access_display(
-    state: Optional[dict],
-    status: str,
-    machine_id: str,
-    service_id: str,
-) -> str:
-    """Per-service ACCESS column. Never returns PUBLIC when policy is unread."""
-    if status == "unavailable":
-        return DISPLAY_POLICY_UNAVAILABLE
-    if status != "ok" or state is None:
-        return DISPLAY_ACCESS_ERROR if status == "error" else DISPLAY_UNKNOWN
-    try:
-        binding = get_service_binding(state, machine_id, service_id)
-    except Exception:
-        return DISPLAY_ACCESS_ERROR
-    if binding.get("access_mode") != MODE_ALLOWLIST:
-        return MODE_PUBLIC
-    list_id = binding.get("access_list_id")
-    lst = (state.get("access_lists") or {}).get(list_id) or {}
-    entries = lst.get("entries") or []
-    active = sum(
-        1 for entry in entries if isinstance(entry, dict) and entry_is_active(entry)
-    )
-    return "ALLOWLIST (%s)" % active
-
-
-def format_client_access_summary(
-    state: Optional[dict],
-    status: str,
-    machine_id: str,
-    service_ids: list,
-) -> str:
-    """Client-list ACCESS summary. Never counts unread policy as PUBLIC."""
-    if status == "unavailable":
-        return DISPLAY_POLICY_UNAVAILABLE
-    if status != "ok" or state is None:
-        return DISPLAY_ACCESS_ERROR if status == "error" else DISPLAY_UNKNOWN
-    public = 0
-    restricted = 0
-    for sid in service_ids:
-        binding = get_service_binding(state, machine_id, sid)
-        if binding.get("access_mode") == MODE_ALLOWLIST:
-            restricted += 1
-        else:
-            public += 1
-    return "%d PUBLIC / %d RESTRICTED" % (public, restricted)
-
-
-def initialize_access_state(path: Optional[Path] = None, cfg: Optional[dict] = None) -> dict:
-    """Explicit install/init: create empty Access Control state when absent."""
-    path = path or access_control_path(cfg)
-    if path.exists():
-        return require_access_state(path=path, cfg=cfg)
-    state = empty_access_state()
-    save_access_state(state, path=path, cfg=cfg)
-    return state
-
-
-def save_access_state(state: dict, path: Optional[Path] = None, cfg: Optional[dict] = None) -> None:
-    path = path or access_control_path(cfg)
-    state = dict(state)
-    state["schema_version"] = ACCESS_SCHEMA_VERSION
-    validate_access_state(state)
-    locks = _locks()
-    try:
-        with _control_state_mutation_lock(path):
-            with FileLock(access_lock_path(path)):
-                atomic_write_json(path, state)
-    except locks.LockTimeout as exc:
-        raise AccessError("timed out waiting for control-state lock") from exc
-
-
-def mutate_access_state(mutator, path: Optional[Path] = None, cfg: Optional[dict] = None) -> dict:
-    path = path or access_control_path(cfg)
-    locks = _locks()
-    try:
-        with _control_state_mutation_lock(path):
-            with FileLock(access_lock_path(path)):
-                state = require_access_state(path=path, cfg=cfg)
-                result = mutator(state)
-                validate_access_state(state)
-                atomic_write_json(path, state)
-                return result if result is not None else state
-    except locks.LockTimeout as exc:
-        raise AccessError("timed out waiting for control-state lock") from exc
-
-
-def validate_list_name(name: str) -> str:
-    text = str(name or "").strip()
-    if not text or not NAME_RE.match(text):
-        raise AccessError(
-            "invalid access list name (1-64 chars; letters, digits, space, ._-/) "
-            "starting with alphanumeric"
-        )
-    return text
-
-
-def validate_entry_name(name: str) -> str:
-    text = str(name or "").strip()
-    if not text or not ENTRY_NAME_RE.match(text):
-        raise AccessError(
-            "invalid source name (1-64 chars; letters, digits, space, ._-/) "
-            "starting with alphanumeric"
-        )
-    return text
-
-
-def validate_description(value: Any) -> str:
-    """Access List descriptions are operator free text rendered in the CLI.
-
-    Control characters (C0/C1, CR/LF) and ANSI escapes are rejected rather than
-    stripped so a pasted payload cannot forge terminal output or log lines.
-    """
-    if value is None:
-        return ""
-    if not isinstance(value, str):
-        raise AccessError("access list description must be text")
-    if any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value):
-        raise AccessError(
-            "invalid access list description (control characters are not allowed)"
-        )
-    text = value.strip()
-    if len(text) > DESCRIPTION_MAX_LEN:
-        raise AccessError(
-            "access list description too long (max %d)" % DESCRIPTION_MAX_LEN
-        )
-    return text
-
-
-def access_audit_fields(event: str, **fields) -> dict:
-    """Build a secret-free audit payload for one Access Control mutation.
-
-    Unknown fields and unknown ``details`` keys are dropped, so descriptions,
-    tickets, and other operator-supplied text never reach the audit log.
-    """
-    if event not in ACCESS_AUDIT_EVENTS:
-        raise AccessError("unknown access audit event: %s" % event)
-    payload: dict = {}
-    for key, value in fields.items():
-        if value is None:
-            continue
-        if key == "details":
-            details = {}
-            if isinstance(value, dict):
-                for dkey, dvalue in value.items():
-                    if dkey in AUDIT_ALLOWED_DETAIL_KEYS and dvalue is not None:
-                        details[dkey] = dvalue
-            if details:
-                payload["details"] = details
-            continue
-        if key in AUDIT_ALLOWED_FIELDS:
-            payload[key] = value
-    return payload
-
-
 def canonicalize_cidr(source: str) -> str:
     text = str(source or "").strip()
     if not text:
@@ -557,39 +303,6 @@ def canonicalize_cidr(source: str) -> str:
     except ValueError as exc:
         raise AccessError("invalid IP/CIDR: %s" % source) from exc
     return net.with_prefixlen
-
-
-def parse_ttl(text: str, now: Optional[datetime] = None) -> datetime:
-    raw = str(text or "").strip().lower()
-    match = TTL_RE.match(raw)
-    if not match:
-        raise AccessError("invalid TTL (use Ns/Nm/Nh/Nd, e.g. 30m, 4h, 1d)")
-    digits = match.group(1)
-    unit = match.group(2).lower()
-    if len(digits.lstrip("0")) > _TTL_MAX_DIGITS:
-        raise AccessError("TTL too large (maximum %dd)" % TTL_MAX_DAYS)
-    try:
-        amount = int(digits)
-    except ValueError as exc:
-        raise AccessError("invalid TTL (use Ns/Nm/Nh/Nd, e.g. 30m, 4h, 1d)") from exc
-    if amount <= 0:
-        raise AccessError("TTL must be positive")
-    seconds = amount * TTL_UNIT_SECONDS[unit]
-    if seconds > TTL_MAX_SECONDS:
-        raise AccessError("TTL too large (maximum %dd)" % TTL_MAX_DAYS)
-    base = now or utc_now()
-    try:
-        return (base + timedelta(seconds=seconds)).replace(microsecond=0)
-    except (OverflowError, ValueError, OSError) as exc:
-        raise AccessError("TTL out of supported range (maximum %dd)" % TTL_MAX_DAYS) from exc
-
-
-def generate_id(prefix: str, hex_len: int, existing: set[str]) -> str:
-    for _ in range(64):
-        value = prefix + secrets.token_hex(hex_len // 2)
-        if value not in existing:
-            return value
-    raise AccessError("unable to allocate unique id")
 
 
 def sanitize_host_id_part(hostname: str) -> str:
@@ -609,114 +322,6 @@ def expected_proxy_name(hostname: str, machine_id: str, service_id: str) -> str:
     return "%s-%s" % (expected_host_id(hostname, machine_id), str(service_id).strip().lower())
 
 
-def validate_access_state(state: dict) -> None:
-    if not isinstance(state, dict):
-        raise AccessError("access state must be an object")
-    if state.get("schema_version") != ACCESS_SCHEMA_VERSION:
-        raise AccessError("unsupported access-control schema version")
-    lists = state.get("access_lists")
-    bindings = state.get("service_access")
-    if not isinstance(lists, dict) or not isinstance(bindings, dict):
-        raise AccessError("access_lists and service_access must be objects")
-    names = {}
-    for lid, lst in lists.items():
-        if not isinstance(lst, dict):
-            raise AccessError("access list %s must be an object" % lid)
-        if str(lst.get("id") or "") != str(lid):
-            raise AccessError("access list id mismatch for %s" % lid)
-        name = validate_list_name(lst.get("name") or "")
-        if lst.get("description") is not None:
-            validate_description(lst.get("description"))
-        key = name.lower()
-        if key in names:
-            raise AccessError("duplicate access list name: %s" % name)
-        names[key] = lid
-        entries = lst.get("entries")
-        if not isinstance(entries, list):
-            raise AccessError("access list entries must be an array")
-        seen_cidr = set()
-        entry_ids = set()
-        for entry in entries:
-            if not isinstance(entry, dict):
-                raise AccessError("access list entry must be an object")
-            eid = str(entry.get("id") or "")
-            if not eid or eid in entry_ids:
-                raise AccessError("access list entry id missing or duplicate")
-            entry_ids.add(eid)
-            validate_entry_name(entry.get("name") or "")
-            cidr = canonicalize_cidr(entry.get("cidr") or "")
-            if cidr in seen_cidr:
-                raise AccessError("duplicate equivalent CIDR in list: %s" % cidr)
-            seen_cidr.add(cidr)
-            entry["cidr"] = cidr
-            if entry.get("expires_at") is not None:
-                parse_iso_ts(entry.get("expires_at"))
-    for mid, services in bindings.items():
-        if not isinstance(services, dict):
-            raise AccessError("service_access[%s] must be an object" % mid)
-        for sid, binding in services.items():
-            if not isinstance(binding, dict):
-                raise AccessError("service binding must be an object")
-            mode = str(binding.get("access_mode") or MODE_PUBLIC).upper()
-            if mode not in VALID_MODES:
-                raise AccessError("invalid access_mode: %s" % mode)
-            binding["access_mode"] = mode
-            list_id = binding.get("access_list_id")
-            if mode == MODE_PUBLIC:
-                binding["access_list_id"] = None
-            else:
-                if not list_id or str(list_id) not in lists:
-                    raise AccessError(
-                        "ALLOWLIST binding for %s/%s references missing list" % (mid, sid)
-                    )
-
-
-def find_list_by_name(state: dict, name: str, exclude_id: Optional[str] = None) -> Optional[str]:
-    want = str(name or "").strip().lower()
-    for lid, lst in (state.get("access_lists") or {}).items():
-        if exclude_id and lid == exclude_id:
-            continue
-        if str((lst or {}).get("name") or "").strip().lower() == want:
-            return lid
-    return None
-
-
-def resolve_access_list(state: dict, selector: str) -> tuple[str, dict]:
-    query = str(selector or "").strip()
-    if not query:
-        raise AccessError("missing access list selector")
-    lists = state.get("access_lists") or {}
-    if query in lists and isinstance(lists[query], dict):
-        return query, lists[query]
-    # unique id prefix
-    prefix_hits = [
-        (lid, lst) for lid, lst in lists.items()
-        if isinstance(lst, dict) and lid.startswith(query)
-    ]
-    if len(prefix_hits) == 1:
-        return prefix_hits[0]
-    if len(prefix_hits) > 1:
-        raise AccessError("ambiguous access list id prefix: %s" % query)
-    by_name = find_list_by_name(state, query)
-    if by_name:
-        return by_name, lists[by_name]
-    raise AccessError("access list not found: %s" % query)
-
-
-def list_services_using(state: dict, list_id: str) -> list[tuple[str, str]]:
-    used = []
-    for mid, services in (state.get("service_access") or {}).items():
-        if not isinstance(services, dict):
-            continue
-        for sid, binding in services.items():
-            if not isinstance(binding, dict):
-                continue
-            if binding.get("access_mode") == MODE_ALLOWLIST and binding.get("access_list_id") == list_id:
-                used.append((mid, sid))
-    used.sort()
-    return used
-
-
 def get_service_binding(state: dict, machine_id: str, service_id: str) -> dict:
     services = (state.get("service_access") or {}).get(machine_id) or {}
     binding = services.get(service_id) if isinstance(services, dict) else None
@@ -729,275 +334,6 @@ def get_service_binding(state: dict, machine_id: str, service_id: str) -> dict:
     if mode == MODE_PUBLIC:
         list_id = None
     return {"access_mode": mode, "access_list_id": list_id}
-
-
-def set_service_binding(state: dict, machine_id: str, service_id: str, mode: str, list_id=None) -> None:
-    mode = str(mode or MODE_PUBLIC).upper()
-    if mode not in VALID_MODES:
-        raise AccessError("invalid access_mode")
-    sid = str(service_id).strip().lower()
-    mid = str(machine_id)
-    service_access = state.setdefault("service_access", {})
-    client_map = service_access.setdefault(mid, {})
-    if mode == MODE_PUBLIC:
-        # Persist explicit PUBLIC only if previously present; otherwise omit for compact state.
-        if sid in client_map:
-            client_map[sid] = {"access_mode": MODE_PUBLIC, "access_list_id": None}
-        else:
-            # Explicit set to PUBLIC — store for clarity when operator chose it.
-            client_map[sid] = {"access_mode": MODE_PUBLIC, "access_list_id": None}
-        return
-    if not list_id or list_id not in (state.get("access_lists") or {}):
-        raise AccessError("ALLOWLIST requires an existing access list")
-    entries = (state["access_lists"][list_id].get("entries") or [])
-    if not entries or not list_has_usable_entries({"entries": entries}):
-        raise AccessError(EMPTY_ALLOWLIST_MESSAGE)
-    client_map[sid] = {"access_mode": MODE_ALLOWLIST, "access_list_id": list_id}
-
-
-def clear_service_binding(state: dict, machine_id: str, service_id: str) -> bool:
-    mid = str(machine_id)
-    sid = str(service_id).strip().lower()
-    service_access = state.get("service_access") or {}
-    client_map = service_access.get(mid)
-    if not isinstance(client_map, dict) or sid not in client_map:
-        return False
-    client_map.pop(sid, None)
-    if not client_map:
-        service_access.pop(mid, None)
-    return True
-
-
-def clear_client_bindings(state: dict, machine_id: str) -> int:
-    service_access = state.get("service_access") or {}
-    client_map = service_access.pop(str(machine_id), None)
-    if not isinstance(client_map, dict):
-        return 0
-    return len(client_map)
-
-
-def create_access_list(state: dict, name: str, description: str = "") -> tuple[str, dict]:
-    name = validate_list_name(name)
-    description = validate_description(description)
-    if find_list_by_name(state, name):
-        raise AccessError("access list name already exists: %s" % name)
-    lists = state.setdefault("access_lists", {})
-    lid = generate_id(ACCESS_LIST_ID_PREFIX, ACCESS_LIST_ID_HEX_LEN, set(lists))
-    record = {
-        "id": lid,
-        "name": name,
-        "description": description,
-        "entries": [],
-        "created_at": utc_now_iso(),
-        "updated_at": utc_now_iso(),
-    }
-    lists[lid] = record
-    return lid, record
-
-
-def update_access_list_info(state: dict, list_id: str, name=None, description=None) -> dict:
-    lst = (state.get("access_lists") or {}).get(list_id)
-    if not isinstance(lst, dict):
-        raise AccessError("access list not found")
-    # Validate everything before mutating so a rejected description cannot
-    # leave a half-applied rename behind.
-    if name is not None:
-        name = validate_list_name(name)
-        other = find_list_by_name(state, name, exclude_id=list_id)
-        if other:
-            raise AccessError("access list name already exists: %s" % name)
-    if description is not None:
-        description = validate_description(description)
-    if name is not None:
-        lst["name"] = name
-    if description is not None:
-        lst["description"] = description
-    lst["updated_at"] = utc_now_iso()
-    return lst
-
-
-def delete_access_list(state: dict, list_id: str) -> None:
-    used = list_services_using(state, list_id)
-    if used:
-        lst = (state.get("access_lists") or {}).get(list_id) or {}
-        acl_name = lst.get("name") or list_id
-        lines = [
-            'Cannot delete ACL "%s" because it is still assigned to:' % acl_name,
-            "",
-        ]
-        for mid, sid in used:
-            display = mid[:12] if len(str(mid)) > 12 else mid
-            lines.append("  %s:%s" % (display, sid))
-        lines.append("")
-        lines.append("Remove the assignment first:")
-        lines.append("")
-        for mid, sid in used:
-            display = mid[:12] if len(str(mid)) > 12 else mid
-            lines.append("  unset acl %s service %s %s" % (acl_name, display, sid))
-        raise AccessError("\n".join(lines))
-    lists = state.get("access_lists") or {}
-    if list_id not in lists:
-        raise AccessError("access list not found")
-    lists.pop(list_id, None)
-
-
-def list_has_usable_entries(access_list: dict, now: Optional[datetime] = None) -> bool:
-    now = now or utc_now()
-    entries = access_list.get("entries") if isinstance(access_list, dict) else None
-    if not isinstance(entries, list):
-        return False
-    return any(entry_is_active(entry, now) for entry in entries if isinstance(entry, dict))
-
-
-def find_source_entry(state: dict, list_id: str, selector: str) -> dict:
-    lst = (state.get("access_lists") or {}).get(list_id)
-    if not isinstance(lst, dict):
-        raise AccessError("access list not found")
-    entries = lst.get("entries") or []
-    query = str(selector or "").strip()
-    if not query:
-        raise AccessError("missing source selector")
-    for entry in entries:
-        if entry.get("id") == query:
-            return entry
-    try:
-        want = canonicalize_cidr(query)
-    except AccessError:
-        want = None
-    if want:
-        for entry in entries:
-            if canonicalize_cidr(entry.get("cidr") or "") == want:
-                return entry
-    hits = [e for e in entries if str(e.get("name") or "").lower() == query.lower()]
-    if len(hits) == 1:
-        return hits[0]
-    if len(hits) > 1:
-        raise AccessError("ambiguous source name: %s" % query)
-    raise AccessError("source entry not found: %s" % query)
-
-
-def add_source_entry(
-    state: dict,
-    list_id: str,
-    name: str,
-    source: str,
-    ttl: Optional[str] = None,
-    expires_at: Optional[str] = None,
-) -> dict:
-    lst = (state.get("access_lists") or {}).get(list_id)
-    if not isinstance(lst, dict):
-        raise AccessError("access list not found")
-    name = validate_entry_name(name)
-    cidr = canonicalize_cidr(source)
-    entries = lst.setdefault("entries", [])
-    for entry in entries:
-        if canonicalize_cidr(entry.get("cidr") or "") == cidr:
-            raise AccessError("equivalent CIDR already present: %s" % cidr)
-    exp = None
-    if expires_at is not None and str(expires_at).strip() != "":
-        exp = parse_iso_ts(expires_at)
-    elif ttl:
-        exp = parse_ttl(ttl)
-    eid = generate_id(ENTRY_ID_PREFIX, ENTRY_ID_HEX_LEN, {e.get("id") for e in entries})
-    record = {
-        "id": eid,
-        "name": name,
-        "cidr": cidr,
-        "expires_at": format_iso(exp),
-        "created_at": utc_now_iso(),
-    }
-    entries.append(record)
-    lst["updated_at"] = utc_now_iso()
-    return record
-
-
-def remove_source_entry(state: dict, list_id: str, selector: str) -> dict:
-    lst = (state.get("access_lists") or {}).get(list_id)
-    if not isinstance(lst, dict):
-        raise AccessError("access list not found")
-    entries = lst.get("entries") or []
-    target = find_source_entry(state, list_id, selector)
-    remaining = [entry for entry in entries if entry is not target]
-    if list_services_using(state, list_id) and not list_has_usable_entries({"entries": remaining}):
-        raise AccessError(EMPTY_ALLOWLIST_MESSAGE)
-    entries.remove(target)
-    lst["updated_at"] = utc_now_iso()
-    return target
-
-
-def replace_source_entry(
-    state: dict,
-    list_id: str,
-    selector: str,
-    name: str,
-    source: str,
-    ttl: Optional[str] = None,
-    expires_at: Optional[str] = None,
-) -> dict:
-    """Validate new values, then replace an existing entry in one state mutation."""
-    lst = (state.get("access_lists") or {}).get(list_id)
-    if not isinstance(lst, dict):
-        raise AccessError("access list not found")
-    target = find_source_entry(state, list_id, selector)
-    name = validate_entry_name(name)
-    cidr = canonicalize_cidr(source)
-    exp = None
-    if expires_at is not None and str(expires_at).strip() != "":
-        exp = parse_iso_ts(expires_at)
-    elif ttl:
-        exp = parse_ttl(ttl)
-    for entry in lst.get("entries") or []:
-        if entry is target:
-            continue
-        if canonicalize_cidr(entry.get("cidr") or "") == cidr:
-            raise AccessError("equivalent CIDR already present: %s" % cidr)
-    # Preview usability with the replacement applied before mutating.
-    preview_entry = dict(target)
-    preview_entry["name"] = name
-    preview_entry["cidr"] = cidr
-    preview_entry["expires_at"] = format_iso(exp)
-    preview_entries = [
-        preview_entry if entry is target else entry for entry in (lst.get("entries") or [])
-    ]
-    if list_services_using(state, list_id) and not list_has_usable_entries(
-        {"entries": preview_entries}
-    ):
-        raise AccessError(EMPTY_ALLOWLIST_MESSAGE)
-    target["name"] = name
-    target["cidr"] = cidr
-    target["expires_at"] = format_iso(exp)
-    lst["updated_at"] = utc_now_iso()
-    return target
-
-
-def remove_expired_entries(state: dict, list_id: str, now: Optional[datetime] = None) -> list:
-    lst = (state.get("access_lists") or {}).get(list_id)
-    if not isinstance(lst, dict):
-        raise AccessError("access list not found")
-    now = now or utc_now()
-    kept = []
-    removed = []
-    for entry in lst.get("entries") or []:
-        exp = parse_iso_ts(entry.get("expires_at")) if entry.get("expires_at") else None
-        if exp is not None and exp <= now:
-            removed.append(entry)
-        else:
-            kept.append(entry)
-    # Expired entries are already non-matching for authorization. Cleanup may
-    # leave a referenced ALLOWLIST with zero usable sources; stay ALLOWLIST
-    # (no PUBLIC fallback). Manual last-usable removal remains rejected elsewhere.
-    lst["entries"] = kept
-    if removed:
-        lst["updated_at"] = utc_now_iso()
-    return removed
-
-
-def entry_is_active(entry: dict, now: Optional[datetime] = None) -> bool:
-    now = now or utc_now()
-    if entry.get("expires_at") in (None, ""):
-        return True
-    exp = parse_iso_ts(entry.get("expires_at"))
-    return exp is not None and exp > now
 
 
 def parse_remote_addr(remote_addr: str) -> str:
@@ -1323,90 +659,3 @@ def _append_conn_log(events: list, path: Path) -> None:
         os.write(fd, lines.encode("utf-8"))
     finally:
         os.close(fd)  # releases the lock
-
-
-def doctor_issues(access_state: dict, registry: dict) -> list[dict]:
-    """Return non-mutating diagnostic issue dicts."""
-    issues = []
-    try:
-        validate_access_state(access_state)
-    except AccessError as exc:
-        issues.append({
-            "class": "ACCESS_CONFIG_ERROR",
-            "severity": "error",
-            "message": str(exc),
-        })
-        return issues
-    names = {}
-    now = utc_now()
-    for lid, lst in (access_state.get("access_lists") or {}).items():
-        name = str((lst or {}).get("name") or "").lower()
-        if name in names:
-            issues.append({
-                "class": "ACCESS_CONFIG_ERROR",
-                "severity": "error",
-                "message": "duplicate access list name %s" % name,
-            })
-        names[name] = lid
-        for entry in (lst or {}).get("entries") or []:
-            try:
-                canonicalize_cidr(entry.get("cidr") or "")
-            except AccessError as exc:
-                issues.append({
-                    "class": "ACCESS_CONFIG_ERROR",
-                    "severity": "error",
-                    "message": "invalid CIDR in %s: %s" % (lid, exc),
-                })
-            exp = entry.get("expires_at")
-            if exp:
-                try:
-                    when = parse_iso_ts(exp)
-                    if when and when <= now:
-                        issues.append({
-                            "class": "ACCESS_CONFIG_ERROR",
-                            "severity": "info",
-                            "message": "expired entry %s in list %s" % (entry.get("name"), lst.get("name")),
-                        })
-                except AccessError as exc:
-                    issues.append({
-                        "class": "ACCESS_CONFIG_ERROR",
-                        "severity": "error",
-                        "message": str(exc),
-                    })
-    clients = (registry.get("clients") or {}) if isinstance(registry, dict) else {}
-    for mid, services in (access_state.get("service_access") or {}).items():
-        if mid not in clients:
-            issues.append({
-                "class": "ACCESS_MAPPING_ERROR",
-                "severity": "error",
-                "message": "dangling bindings for unknown client %s" % mid,
-            })
-            continue
-        client_services = (clients.get(mid) or {}).get("services") or {}
-        for sid, binding in (services or {}).items():
-            if sid not in client_services:
-                issues.append({
-                    "class": "ACCESS_MAPPING_ERROR",
-                    "severity": "error",
-                    "message": "dangling binding %s:%s" % (mid[:12], sid),
-                })
-            if not isinstance(binding, dict):
-                continue
-            if binding.get("access_mode") == MODE_ALLOWLIST:
-                lid = binding.get("access_list_id")
-                lst = (access_state.get("access_lists") or {}).get(lid)
-                if not isinstance(lst, dict):
-                    issues.append({
-                        "class": "ACCESS_CONFIG_ERROR",
-                        "severity": "error",
-                        "message": "ALLOWLIST %s:%s missing list" % (mid[:12], sid),
-                    })
-                else:
-                    usable = any(entry_is_active(e, now) for e in (lst.get("entries") or []))
-                    if not usable:
-                        issues.append({
-                            "class": "ACCESS_CONFIG_ERROR",
-                            "severity": "error",
-                            "message": "ALLOWLIST %s:%s has no usable non-expired entries" % (mid[:12], sid),
-                        })
-    return issues

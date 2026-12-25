@@ -586,73 +586,6 @@ def _header(headers, name: str) -> str:
     return headers.get(name) or headers.get(name.lower()) or headers.get(name.title()) or ""
 
 
-class SharedRateLimiter:
-    """Per-source request budgets shared by the Bridge worker processes (AUD-21 D7).
-
-    Each worker used to count in its own memory, which would multiply every limit by the number
-    of workers; dividing the limit by the number of workers would reject legitimate bursts when
-    the kernel spreads connections unevenly. The counters live in a private SQLite file that is
-    not durable (``synchronous=OFF``) and is removed with the supervisor, so they reset with the
-    service exactly as the in-memory counters did.
-    """
-
-    _PRUNE_EVERY = 500
-
-    def __init__(self, path: str):
-        self.path = path
-        # One connection per limiter, used by one thread at a time (the lock is held for a
-        # few microseconds); BEGIN IMMEDIATE serializes the worker processes with each other.
-        self._lock = threading.Lock()
-        self._calls = 0
-        self._connection = sqlite3.connect(
-            path, timeout=5.0, isolation_level=None, check_same_thread=False
-        )
-        # The workers start together and open the new file at the same moment. Switching it to
-        # WAL can answer "database is locked" at once instead of waiting (about one open in
-        # eight), which killed the worker at startup; retry within the same 5 s budget.
-        deadline = time.monotonic() + 5.0
-        while True:
-            try:
-                self._connection.execute("PRAGMA journal_mode=WAL")
-                self._connection.execute("PRAGMA synchronous=OFF")
-                self._connection.execute(
-                    "CREATE TABLE IF NOT EXISTS rate_hits("
-                    "key TEXT PRIMARY KEY, window_start REAL NOT NULL, hits INTEGER NOT NULL)"
-                )
-                break
-            except sqlite3.OperationalError as exc:
-                if "locked" not in str(exc) or time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.01)
-
-    def limited(self, key: str, *, limit: int, window_s: float, now: Optional[float] = None) -> bool:
-        """Count one hit for ``key``; True when this hit is over ``limit`` in the current window."""
-        now = time.time() if now is None else now
-        with self._lock:
-            return self._count(self._connection, key, limit, window_s, now)
-
-    def _count(self, connection, key: str, limit: int, window_s: float, now: float) -> bool:
-        with ConnectionWriter(connection).batch():
-            row = connection.execute(
-                "SELECT window_start, hits FROM rate_hits WHERE key = ?", (key,)
-            ).fetchone()
-            if row is None or now - row[0] >= window_s:
-                connection.execute(
-                    "INSERT INTO rate_hits(key, window_start, hits) VALUES (?, ?, 1) "
-                    "ON CONFLICT(key) DO UPDATE SET window_start = excluded.window_start, hits = 1",
-                    (key, now),
-                )
-                over = False
-            else:
-                hits = int(row[1]) + 1
-                connection.execute("UPDATE rate_hits SET hits = ? WHERE key = ?", (hits, key))
-                over = hits > limit
-            self._calls += 1
-            if self._calls % self._PRUNE_EVERY == 0:
-                connection.execute("DELETE FROM rate_hits WHERE ? - window_start > 3600", (now,))
-        return over
-
-
 def _command_text(arguments: dict) -> str:
     """The command of a call as one line; files and other operations have none."""
     command = arguments.get("command")
@@ -704,7 +637,6 @@ class MCPBridge:
         # Production default is False: Managed Host workers claim jobs themselves.
         # auto_agents is a hermetic test seam only (see refresh_local_agents).
         self.auto_agents = auto_agents
-        self._shared_rate: Optional[SharedRateLimiter] = None
         # AUD-21 D5: per-process call budget for endpoint (Agent queue) dispatches.
         self.dispatch_budget = _dispatch_budget_from_env()
         self._dispatch_admission = DispatchBudget(self.dispatch_budget)
@@ -738,19 +670,9 @@ class MCPBridge:
             self._dispatch_admission.release()
 
     def _full_control_runtime(self, full):
-        """The one runtime: in this process, or the shared one when workers are running."""
-        path = os.environ.get("DRLINK_MCP_FULLCONTROL_SOCKET", "")
+        """The one runtime of this process."""
         with self._lock:
-            if self._native_server_selected:
-                if path:
-                    raise full.FullControlDenied("Conflicting Native Server execution owners")
-                return self._native_full
-            if path:
-                remote = getattr(self, "_remote_full", None)
-                if remote is None or remote.path != path:
-                    remote = self._remote_full = full.RemoteFullControlRuntime(path)
-                return remote
-            if not hasattr(self, "_native_full"):
+            if not self._native_server_selected and not hasattr(self, "_native_full"):
                 self._native_full = full.FullControlRuntime(policy_root=self.root)
             return self._native_full
 
@@ -1427,13 +1349,10 @@ class MCPBridge:
         A grant names its account by a digest, and the approved profile has the rest.
         """
         row=self.plane.conn.execute('SELECT ai_execution_profile_json FROM clients WHERE id=?',(grant['client'],)).fetchone()
-        try:
-            profile=json.loads(row[0])
-            if profile['generation']==grant['identity']['generation']:
-                return profile['accounts'][grant['account']]['identity']['uid']
-        except (KeyError,TypeError,ValueError):
-            pass
-        return None
+        profile=json.loads(row[0]) if row and row[0] else {}
+        if profile.get('generation')!=grant['identity']['generation']:
+            return None
+        return profile['accounts'][grant['account']]['identity']['uid']
 
     def _uei_managed_job_start(self,principal,target,client,command,timeout):
         # The durable ai_jobs row is the original attempt; the existing public

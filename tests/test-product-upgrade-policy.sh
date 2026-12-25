@@ -36,24 +36,6 @@ sys.exit(0 if candidate > server else 1)
 PY
 pass "CLIENT_NEWER_THAN_SERVER_DETECTABLE"
 
-python3 - <<'PY' || fail "allocator version helpers"
-import importlib.machinery
-import importlib.util
-from pathlib import Path
-path = Path("server/frp-port-allocator.py")
-spec = importlib.util.spec_from_file_location(
-    "alloc",
-    path,
-    loader=importlib.machinery.SourceFileLoader("alloc", str(path)),
-)
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-assert mod.parse_project_version("2.1.1") == (2, 1, 1)
-assert mod.parse_project_version("bad") is None
-print("OK")
-PY
-pass "ALLOCATOR_VERSION_HELPERS"
-
 python3 - "$ROOT/lib/frp-client-common.sh" <<'PY' || fail "version gate CA path"
 from pathlib import Path
 import sys

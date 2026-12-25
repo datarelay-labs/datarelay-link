@@ -210,9 +210,11 @@ class OAuthAuthenticationSeparation(unittest.TestCase):
                 self.plane.unset_ai_principal(second, confirm=True)
 
     def test_existing_named_static_client_case_is_preserved(self):
-        from drlink_v24_ai_identity import stage_ai_identity_oauth
         self.plane.set_ai_principal("Named-Client", enabled=True)
-        stage_ai_identity_oauth(self.plane, "named-client", redirect_uri=REDIRECT)
+        self.plane.conn.execute(
+            "INSERT INTO ai_oauth_clients(client_id, principal_id, redirect_uris, created_at) "
+            "VALUES ('named-client', ?, ?, '2026-12-01T00:00:00Z')",
+            (self.plane.get_principal("Named-Client")["id"], REDIRECT))
         verifier, pending = self._shared_request("named-client", "static")
         self.assertFalse(pending["unbound"])
         self.assertEqual(pending["principal"], "Named-Client")

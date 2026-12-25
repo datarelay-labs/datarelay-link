@@ -30,6 +30,7 @@ from drlink_control_plane import (  # noqa: E402
 )
 from drlink_mcp_bridge import MCPBridge  # noqa: E402
 import drlink_mgmt_sync as mgmt  # noqa: E402
+import ai_rule_fixtures  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 import frp_mgmt_auth as MGMT  # noqa: E402
 
@@ -189,7 +190,7 @@ class AiJobSafetyTests(unittest.TestCase):
                 oneshot=True,
             )
         for rule in ("ops-%s" % HOST_A, "ops-%s" % HOST_B):
-            v24.set_ai_policy_path_scopes(
+            ai_rule_fixtures.set_ai_policy_path_scopes(
                 self.plane,
                 rule,
                 [str(self.agent_a_root) + "/**", str(self.agent_b_root) + "/**"],

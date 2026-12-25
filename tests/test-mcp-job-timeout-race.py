@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_db import ensure_ai_jobs_safety_schema  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 from drlink_mcp_bridge import MCPBridge  # noqa: E402
+import ai_rule_fixtures  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 
 MACHINE = "a1" * 16
@@ -50,7 +51,7 @@ class JobTimeoutRaceTests(unittest.TestCase):
             self.plane, "ops-race", mode="whitelist", source="ops", destination=HOST,
             permission="full", enabled=True, oneshot=True)
         self.patterns = [self.root + "/**"]
-        v24.set_ai_policy_path_scopes(self.plane, "ops-race", self.patterns)
+        ai_rule_fixtures.set_ai_policy_path_scopes(self.plane, "ops-race", self.patterns)
         self.arguments = {"path": self.root + "/marker"}
         self.bridge = MCPBridge(root=self.root, plane=self.plane, auto_agents=False)
         # An in-process agent entry selects the short wait (timeout + 2s).

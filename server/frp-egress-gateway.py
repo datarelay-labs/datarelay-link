@@ -680,19 +680,6 @@ def _spool_exact_body(
         raise
 
 
-def _read_exact_body(sock: socket.socket, body_prefix: bytes, content_length: int) -> bytes:
-    """Compatibility helper: exact body as bytes (small requests / unit tests)."""
-    spool = _spool_exact_body(sock, body_prefix, content_length)
-    try:
-        if spool._mem is not None:
-            return spool._mem
-        assert spool._file is not None
-        spool._file.seek(0)
-        return spool._file.read()
-    finally:
-        spool.close()
-
-
 def _new_ids() -> tuple[str, str]:
     import secrets
     return secrets.token_hex(8), secrets.token_hex(8)

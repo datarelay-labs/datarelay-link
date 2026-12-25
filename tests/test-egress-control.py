@@ -28,6 +28,9 @@ spec = importlib.util.spec_from_file_location(
 )
 EG = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(EG)
+import egress_state  # noqa: E402
+
+egress_state.attach(EG)
 server_spec = importlib.util.spec_from_file_location(
     "frp_egress_gateway", ROOT / "server" / "frp-egress-gateway.py"
 )
@@ -179,85 +182,6 @@ class EgressPolicyTests(unittest.TestCase):
         )
         return EG.mutate_egress_state(lambda s: EG.set_profile_enabled(s, pid, True), cfg=self.cfg)
 
-    def test_exact_fqdn_allow_deny(self):
-        pid, _ = self._profile(enabled=False)
-        self._complete_and_enable(pid)
-        state = EG.load_egress_state(cfg=self.cfg)
-        allow = EG.authorize_request(
-            state,
-            source_ip="203.0.113.10",
-            hostname="security.ubuntu.com",
-            port=443,
-            protocol="https",
-        )
-        self.assertEqual(allow["decision"], EG.DECISION_ALLOW)
-        deny_host = EG.authorize_request(
-            state,
-            source_ip="203.0.113.10",
-            hostname="evil.example.com",
-            port=443,
-            protocol="https",
-        )
-        self.assertEqual(deny_host["decision"], EG.DECISION_DENY)
-        deny_port = EG.authorize_request(
-            state,
-            source_ip="203.0.113.10",
-            hostname="security.ubuntu.com",
-            port=80,
-            protocol="http",
-        )
-        self.assertEqual(deny_port["decision"], EG.DECISION_DENY)
-        deny_src = EG.authorize_request(
-            state,
-            source_ip="198.51.100.1",
-            hostname="security.ubuntu.com",
-            port=443,
-            protocol="https",
-        )
-        self.assertEqual(deny_src["decision"], EG.DECISION_DENY)
-
-    def test_disabled_profile_deny(self):
-        pid, _ = self._profile(enabled=True)
-        EG.mutate_egress_state(lambda s: EG.add_source(s, pid, "10.0.0.0/8"), cfg=self.cfg)
-        EG.mutate_egress_state(
-            lambda s: EG.add_destination(s, pid, "example.com", 443, protocol="https"), cfg=self.cfg
-        )
-        EG.mutate_egress_state(lambda s: EG.set_profile_enabled(s, pid, False), cfg=self.cfg)
-        state = EG.load_egress_state(cfg=self.cfg)
-        d = EG.authorize_request(
-            state, source_ip="10.1.2.3", hostname="example.com", port=443, protocol="https"
-        )
-        self.assertEqual(d["decision"], EG.DECISION_DENY)
-        self.assertEqual(d["reason"], EG.REASON_PROFILE_DISABLED)
-
-    def test_preview_disabled_profile_allow_without_enabling(self):
-        pid, _ = self._profile(enabled=True)
-        EG.mutate_egress_state(lambda s: EG.add_source(s, pid, "10.0.0.0/8"), cfg=self.cfg)
-        EG.mutate_egress_state(
-            lambda s: EG.add_destination(s, pid, "example.com", 443, protocol="https"), cfg=self.cfg
-        )
-        EG.mutate_egress_state(lambda s: EG.set_profile_enabled(s, pid, False), cfg=self.cfg)
-        state = EG.load_egress_state(cfg=self.cfg)
-        preview = EG.authorize_request(
-            state,
-            source_ip="10.1.2.3",
-            hostname="example.com",
-            port=443,
-            protocol="https",
-            preview=True,
-        )
-        self.assertEqual(preview["decision"], EG.DECISION_ALLOW)
-        self.assertEqual(preview["reason"], EG.REASON_PROFILE_MATCH)
-        self.assertEqual(preview["profile_id"], pid)
-        self.assertTrue(preview.get("preview"))
-        live = EG.authorize_request(
-            state, source_ip="10.1.2.3", hostname="example.com", port=443, protocol="https"
-        )
-        self.assertEqual(live["decision"], EG.DECISION_DENY)
-        self.assertEqual(live["reason"], EG.REASON_PROFILE_DISABLED)
-        reloaded = EG.load_egress_state(cfg=self.cfg)
-        self.assertFalse(reloaded["egress_profiles"][pid]["enabled"])
-
     def test_wildcard_semantics(self):
         self.assertTrue(EG.hostname_matches("api.example.com", "*.example.com", "wildcard"))
         self.assertTrue(EG.hostname_matches("a.b.example.com", "*.example.com", "wildcard"))
@@ -280,19 +204,6 @@ class EgressPolicyTests(unittest.TestCase):
         self.state_path.unlink()
         with self.assertRaises(EG.EgressError):
             EG.load_egress_state(cfg=self.cfg)
-        d = EG.authorize_request(
-            None, source_ip="1.2.3.4", hostname="example.com", port=443, protocol="https"
-        )
-        self.assertEqual(d["decision"], EG.DECISION_DENY)
-        d2 = EG.authorize_request(
-            EG.empty_egress_state(),
-            source_ip="1.2.3.4",
-            hostname="example.com",
-            port=443,
-            protocol="https",
-            load_error="boom",
-        )
-        self.assertEqual(d2["decision"], EG.DECISION_DENY)
 
     def test_ip_literal_denied(self):
         pid, _ = self._profile()
@@ -2307,24 +2218,6 @@ class EgressHardeningFeatureTests(unittest.TestCase):
             except OSError:
                 pass
 
-    def test_export_import_diff_no_auto_enable(self):
-        state = EG.load_egress_state(path=self.state_path)
-        doc = EG.export_profile(state, "test")
-        self.assertEqual(doc["schema_version"], EG.EGRESS_SCHEMA_VERSION)
-        candidate = EG.parse_import_document(doc)
-        self.assertFalse(candidate.get("enabled"))
-        # Mutate candidate destination set
-        candidate["destinations"] = list(candidate.get("destinations") or [])[:-1]
-        diff = EG.diff_profiles(state["egress_profiles"][doc["profile"]["id"]], candidate)
-        self.assertTrue(diff["destinations_removed"] or diff["destinations_added"] is not None)
-
-        def mut(st):
-            return EG.import_profile_into_state(st, candidate, target_selector="test")
-
-        pid, profile, _diff = EG.mutate_egress_state(mut, path=self.state_path)
-        self.assertFalse(profile.get("enabled"))
-        self.assertEqual(pid, doc["profile"]["id"])
-
 
 def load_psl_module():
     spec = importlib.util.spec_from_file_location(
@@ -2574,35 +2467,6 @@ class EgressEntryIdValidationTests(unittest.TestCase):
         self.assertTrue(str(dest["id"]).startswith("egd_"))
         self.assertEqual(len(src["id"]), 4 + 12)
         self.assertEqual(dest["protocol"], "http")
-
-    def test_import_regenerates_untrusted_ids(self):
-        imported_src = "egs_dddddddddddd"
-        imported_dst = "egd_eeeeeeeeeeee"
-        doc = {
-            "schema_version": EG.EGRESS_SCHEMA_VERSION,
-            "profile": {
-                "id": "egp_ffffffffffff",
-                "name": "imported",
-                "enabled": True,
-                "description": "",
-                "sources": [{"id": imported_src, "cidr": "203.0.113.8/32"}],
-                "destinations": [
-                    {
-                        "id": imported_dst,
-                        "host": "example.com",
-                        "port": 443,
-                        "match": "exact",
-                        "protocol": "https",
-                    }
-                ],
-            },
-        }
-        candidate = EG.parse_import_document(doc)
-        self.assertNotEqual(candidate["sources"][0]["id"], imported_src)
-        self.assertNotEqual(candidate["destinations"][0]["id"], imported_dst)
-        self.assertTrue(str(candidate["sources"][0]["id"]).startswith("egs_"))
-        self.assertTrue(str(candidate["destinations"][0]["id"]).startswith("egd_"))
-        self.assertFalse(candidate.get("enabled"))
 
 
 if __name__ == "__main__":

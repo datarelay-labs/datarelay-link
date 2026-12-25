@@ -1504,23 +1504,6 @@ def close_install_grant_on_server(*, root: Optional[str] = None, grant_id) -> di
     )
 
 
-def installer_proxy_env(grant) -> dict:
-    """Environment for installer-owned download processes only (no OS setting)."""
-    url = str((grant or {}).get("proxy_url") or "").strip()
-    if not url:
-        raise MgmtSyncError("The installation grant carries no download endpoint")
-    parsed = urlparse(url)
-    if parsed.scheme != "http" or not parsed.hostname or not parsed.port:
-        raise MgmtSyncError("The installation grant endpoint must be http://host:port")
-    if parsed.username or parsed.password:
-        raise MgmtSyncError(
-            "Installation grant endpoints never carry credentials in the URL"
-        )
-    endpoint = "http://%s:%d" % (parsed.hostname, int(parsed.port))
-    return {name: endpoint for name in
-            ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")}
-
-
 def delete_remote_service_on_server(*, root: Optional[str] = None, name: str,
                                     expected_publication: Optional[dict] = None,
                                     managed_request: Optional[dict] = None,

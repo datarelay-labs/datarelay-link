@@ -391,25 +391,6 @@ def resolve_public_endpoint_host(cfg=None, *, root=None, fallback=""):
     return _strip(fallback)
 
 
-def format_host_for_url(host):
-    text = _strip(host)
-    if not text:
-        return text
-    if text.startswith('[') and text.endswith(']'):
-        return text
-    if is_ip_literal(text) and ':' in text:
-        return '[%s]' % text
-    return text
-
-
-def format_host_port(host, port):
-    return '%s:%s' % (format_host_for_url(host), port)
-
-
-def format_http_url(scheme, host, port):
-    return '%s://%s' % (scheme, format_host_port(host, port))
-
-
 def dns_record_guidance(hostname, public_ip):
     """Return multi-line DNS configuration guidance for operators."""
     hostname = validate_public_hostname(hostname, required=True)
@@ -436,51 +417,6 @@ def dns_record_guidance(hostname, public_ip):
         'The Public IP remains available while DNS propagates.',
     ]
     return '\n'.join(lines)
-
-
-def https_passthrough_guidance(hostname):
-    host = validate_public_hostname(hostname, required=True)
-    return (
-        'TLS is passed through to the target HTTPS service.\n'
-        '\n'
-        'To avoid certificate warnings, the target service certificate\n'
-        'must be valid for %s.' % host
-    )
-
-
-def render_access_lines(control, alias, remote_port, *, preset='custom'):
-    """Preferred hostname + IP fallback connection lines for one service."""
-    control = _strip(control)
-    alias = _strip(alias)
-    port = int(remote_port)
-    preferred = alias if alias and alias != control else ''
-    lines = []
-
-    def endpoint(host, kind):
-        if kind == 'ssh':
-            return 'ssh -p %s <username>@%s' % (port, host)
-        if kind == 'http':
-            return format_http_url('http', host, port)
-        if kind == 'https':
-            return format_http_url('https', host, port)
-        return format_host_port(host, port)
-
-    kind = 'custom'
-    if preset == 'ssh':
-        kind = 'ssh'
-    elif preset == 'http':
-        kind = 'http'
-    elif preset == 'https':
-        kind = 'https'
-
-    if preferred:
-        lines.append('  Preferred:')
-        lines.append('    %s' % endpoint(preferred, kind))
-        lines.append('  Fallback:')
-        lines.append('    %s' % endpoint(control, kind))
-    else:
-        lines.append('  %s' % endpoint(control, kind))
-    return lines
 
 
 def resolve_dns_addresses(hostname, timeout=2.0):

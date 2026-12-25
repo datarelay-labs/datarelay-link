@@ -76,12 +76,6 @@ cfg['enrollment_public_host'] = 'legacy.example.com'
 assert S.public_url_host(cfg) == 'legacy.example.com'
 assert S.short_url_hostname(cfg) == 'frp.example.com'
 
-assert S.format_http_url('https', '2001:db8::1', 6005) == 'https://[2001:db8::1]:6005'
-lines = S.render_access_lines('203.0.113.10', 'frp.example.com', 6000, preset='ssh')
-assert any('Preferred' in x for x in lines)
-assert any('frp.example.com' in x for x in lines)
-assert any('203.0.113.10' in x for x in lines)
-assert 'TLS is passed through' in S.https_passthrough_guidance('frp.example.com')
 guidance = S.dns_record_guidance('frp.example.com', '203.0.113.10')
 assert 'Type  : A' in guidance
 assert 'Value : 203.0.113.10' in guidance

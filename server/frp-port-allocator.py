@@ -787,16 +787,6 @@ def read_project_version(root=''):
     return ''
 
 
-def parse_project_version(text):
-    text = str(text or '').strip()
-    parts = []
-    for piece in text.split('.'):
-        if not piece.isdigit():
-            return None
-        parts.append(int(piece))
-    return tuple(parts) if parts else None
-
-
 def canonical_json(data):
     return json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 

@@ -26,6 +26,9 @@ def _load(name: str, rel: str):
 
 
 EG = _load("frp_egress_control", "lib/frp_egress_control.py")
+import egress_state  # noqa: E402
+
+egress_state.attach(EG)
 CFG = _load("frp_server_config", "lib/frp_server_config.py")
 
 

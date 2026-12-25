@@ -1596,22 +1596,6 @@ SSH is optional.
 EOF
 }
 
-frp_ux_print_all_guidance() {
-  frp_ux_intro
-  frp_ux_enrollment_help
-  frp_ux_defaults_help
-  frp_ux_service_id_help ssh
-  echo
-  frp_ux_target_host_help
-  frp_ux_target_port_help ssh
-  frp_ux_target_port_help http
-  frp_ux_target_port_help https
-  frp_ux_target_port_help custom
-  frp_ux_add_service_menu
-  frp_ux_empty_services_help
-  frp_ux_configured_services_help
-}
-
 frp_prompt_service_id() {
   local default="$1" out_var="$2"
   frp_ux_service_id_help "$default"
@@ -7557,10 +7541,9 @@ frp_client_apply_upgrade() {
     update_needed=1
   fi
 
-  if ! { declare -F frp_is_darwin >/dev/null 2>&1 && frp_is_darwin; }; then
-    if [[ "$update_needed" == "0" ]] && frp_client_linux_units_need_converge "$source"; then
-      update_needed=1
-    fi
+  if [[ "$update_needed" == "0" ]] && { frp_client_linux_units_need_converge "$source" \
+      || frp_client_macos_lifecycle_needs_converge; }; then
+    update_needed=1
   fi
   # Same-bundle convergence must still repair a legacy :6099 management origin.
   # Direct mode and an already-public origin stay on the early return.

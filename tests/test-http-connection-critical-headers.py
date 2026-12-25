@@ -15,7 +15,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
+import egress_state  # noqa: E402
 import frp_egress_control as EG  # noqa: E402
+
+egress_state.attach(EG)
 
 
 class _WireOrigin:

@@ -19,7 +19,6 @@ spec = importlib.util.spec_from_file_location(
 infra = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(infra)
 
-assert infra.default_egress_outside_default_pool(), "default egress inside pool"
 assert infra.DEFAULT_EGRESS_LISTEN_PORT == 6102
 assert not (6000 <= infra.DEFAULT_EGRESS_LISTEN_PORT <= 6098)
 

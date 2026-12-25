@@ -171,24 +171,6 @@ def try_emit(event, **kwargs):
         return False
 
 
-def discover_audit_path(caller_file=None):
-    candidates = []
-    if caller_file:
-        here = Path(caller_file).resolve()
-        candidates.append(here.parent.parent / "lib" / "frp_audit.py")
-        candidates.append(here.parent.parent / "lib" / "frp-auto-deploy" / "frp_audit.py")
-    root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
-    if root:
-        candidates.append(Path(root) / "usr/local/lib/drlink/frp_audit.py")
-    candidates.append(Path("/usr/local/lib/drlink/frp_audit.py"))
-    here = Path(__file__).resolve()
-    candidates.append(here)
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
-
-
 def sys_stderr_warn(message):
     import sys
 

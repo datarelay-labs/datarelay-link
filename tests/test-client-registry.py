@@ -74,8 +74,6 @@ def test_display_and_match():
     except creg.ClientLookupError as exc:
         if len(exc.matches) != 2:
             fail('case-insensitive ambiguous hostname', exc.matches)
-    if creg.find_client_id_by_label(state, 'Seoul-Web01') != 'aabbccdd00112233':
-        fail('find_client_id_by_label case fold')
     groups = {
         'schema_version': 2,
         'clients': {},
@@ -180,39 +178,6 @@ def test_seed_does_not_overwrite():
     pass_('SEED_ADMIN_METADATA')
 
 
-def test_tags():
-    if creg.parse_tag_assignment('customer=lotte') != ('customer', 'lotte'):
-        fail('parse tag assignment')
-    filters = [('customer', 'lotte'), ('site', 'seoul')]
-    if not creg.client_matches_tags(
-        {'tags': {'customer': 'lotte', 'site': 'seoul', 'role': 'dp'}},
-        filters,
-    ):
-        fail('tag AND match')
-    if creg.client_matches_tags({'tags': {'customer': 'lotte'}}, filters):
-        fail('tag AND missing key')
-    invalid = [
-        'missing-equals',
-        '=value',
-        'bad key=value',
-        'key=',
-        'key=bad,value',
-        'key=bad\x1bvalue',
-        'key=bad\x00value',
-        'key=bad\rvalue',
-        'key=bad\nvalue',
-        ('k' * 65) + '=value',
-        'key=' + ('v' * 129),
-    ]
-    for value in invalid:
-        try:
-            creg.parse_tag_assignment(value)
-            fail('invalid tag accepted', repr(value))
-        except ValueError:
-            pass
-    pass_('CLIENT_TAG_VALIDATION_AND_MATCHING')
-
-
 def test_source_ip_rightmost_hop():
     # attacker-controlled leading hops must not choose the source
     cases = [
@@ -235,7 +200,6 @@ def main():
     test_source_ip_rightmost_hop()
     test_display_and_match()
     test_seed_does_not_overwrite()
-    test_tags()
     print('CLIENT_REGISTRY_HELPERS=PASS')
 
 

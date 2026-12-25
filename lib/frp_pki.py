@@ -16,7 +16,6 @@ import ipaddress
 import os
 import re
 import shutil
-import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -142,13 +141,6 @@ def normalize_fingerprint(value):
     if not HEX64_RE.fullmatch(hexstr):
         raise PkiError('invalid CA fingerprint: expected 64 hexadecimal characters')
     return hexstr
-
-
-def fingerprints_match(left, right):
-    try:
-        return normalize_fingerprint(left) == normalize_fingerprint(right)
-    except PkiError:
-        return False
 
 
 def _write_mode(path, data, mode):
@@ -512,22 +504,6 @@ def renew_incomplete_server_cert(pki_dir):
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     return True
-
-
-def atomic_install_trusted_ca(src_pem_path, dest_path, expected_fingerprint=None, downloaded=False):
-    dest = Path(dest_path)
-    actual = fingerprint_from_cert_file(src_pem_path, downloaded=downloaded)
-    if expected_fingerprint is not None:
-        wanted = normalize_fingerprint(expected_fingerprint)
-        if actual != wanted:
-            raise PkiError('CA fingerprint mismatch')
-    pem = Path(src_pem_path).read_bytes()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    _write_mode(dest, pem if pem.endswith(b'\n') else pem + b'\n', 0o644)
-    if os.geteuid() == 0:
-        os.chown(str(dest), 0, 0)
-        os.chmod(str(dest.parent), stat.S_IMODE(dest.parent.stat().st_mode))
-    return actual
 
 
 def main(argv=None):
