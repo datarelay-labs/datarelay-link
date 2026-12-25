@@ -974,13 +974,15 @@ frpctl_nav_prompt_id 'Name: '
         backend.wait.side_effect = [KeyboardInterrupt(), -signal.SIGTERM]
         err = io.StringIO()
         with patch.object(repl.subprocess, "Popen", return_value=backend) as launch, \
-                patch.object(repl.os, "killpg") as terminate, \
+                patch.object(repl.os, "killpg") as terminate, patch.object(repl, "RECOVERY_SECONDS", .2), \
                 patch("builtins.input", side_effect=["show status", "exit"]), \
                 patch.object(repl.LineEditor, "bind"), redirect_stderr(err):
             self.assertEqual(repl.run_repl("drlink", {"role": "server"}), 0)
         self.assertTrue(launch.call_args.kwargs["start_new_session"])
-        self.assertEqual(terminate.call_args_list, [unittest.mock.call(backend.pid, signal.SIGTERM),
-                                                    unittest.mock.call(backend.pid, signal.SIGKILL)])
+        # Interrupted first; ended by force only when it had time to clean up.
+        sent = [call.args for call in terminate.call_args_list]
+        self.assertEqual((sent[0], sent[-1]), ((backend.pid, signal.SIGINT), (backend.pid, signal.SIGKILL)))
+        self.assertEqual(set(sent[1:-1]), {(backend.pid, 0)})
         self.assertIn("Command interrupted", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
         self.assertNotIn("No changes were applied", err.getvalue())
@@ -989,11 +991,13 @@ frpctl_nav_prompt_id 'Name: '
         backend = Path(self.tmp) / "blocking_backend.py"
         pids = Path(self.tmp) / "command_pids.json"
         backend.write_text('''import json, os, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 ready_read, ready_write = os.pipe()
 child = os.fork()
 if child == 0:
     os.close(ready_read)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     os.write(ready_write, b"1")
     os.close(ready_write)
     while True:
@@ -1017,6 +1021,10 @@ while True:
                 time.sleep(0.02)
             self.assertTrue(pids.exists(), "test backend did not start")
             owned = json.loads(pids.read_text())
+            # The descendant ignores it; the second one ends every process of the command.
+            proc.send_signal(signal.SIGINT)
+            time.sleep(.5)
+            self.assertIsNone(proc.poll())
             proc.send_signal(signal.SIGINT)
             out, err = proc.communicate(timeout=5)
             self.assertEqual(proc.returncode, 0, err)

@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 try:
     import readline
@@ -397,6 +398,39 @@ def _needs_generic_failure_line(returncode, tokens, reported: bool = False) -> b
     return returncode not in (0, 130) and tokens[0] not in ("?", "help")
 
 
+# Returning to the earlier state - configuration, service, connection - takes this long at most.
+RECOVERY_SECONDS = 90
+
+
+def _end_command(proc):
+    """Interrupt the command like Ctrl+C in a shell and let every process of it finish its recovery.
+
+    The first process ending says nothing about the others. Pressing Ctrl+C again ends them at once.
+    """
+    def send(number):
+        try:
+            os.killpg(proc.pid, number)
+            return True
+        except (ProcessLookupError, PermissionError):  # macOS: EPERM when only ended processes are left
+            return False
+
+    send(signal.SIGINT)
+    started, told = time.monotonic(), False
+    try:
+        while time.monotonic() - started < RECOVERY_SECONDS:
+            proc.poll()
+            if not send(0):
+                return
+            if not told and time.monotonic() - started > 2:
+                told = True
+                sys.stderr.write("\nWaiting until the command has cleaned up. Press Ctrl+C again to end it at once.\n")
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        sys.stderr.write("\nEnding the command now.\n")
+    send(signal.SIGKILL)
+    proc.wait()
+
+
 def _run_backend(argv, env):
     # Isolate the command tree so Ctrl+C can cancel every descendant without
     # signalling the interactive CLI or other operator sessions.
@@ -404,23 +438,7 @@ def _run_backend(argv, env):
     try:
         proc.wait()
     except KeyboardInterrupt:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
-        # A descendant may ignore SIGTERM even after the backend exits.
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        _end_command(proc)
         sys.stderr.write("\nCommand interrupted. Check the current state before retrying.\n")
         return None
     return proc
@@ -544,6 +562,10 @@ def main(argv=None):
             frpctl_bin = argv[idx + 1]
     payload = {}
     raw = os.environ.get("FRP_CTL_GRAMMAR_PAYLOAD") or ""
+    if "--payload-fd" in argv:
+        # A pipe: the names of a large installation do not fit into one environment string.
+        with os.fdopen(int(argv[argv.index("--payload-fd") + 1]), encoding="utf-8") as stream:
+            raw = stream.read()
     if raw.strip():
         payload = json.loads(raw)
     elif not sys.stdin.isatty():

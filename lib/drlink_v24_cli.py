@@ -1634,13 +1634,9 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
             i += 2
             continue
         i += 1
-    rows = plane.list_ai_activity(principal=identity, endpoint=destination)
-    visible_rows = []
-    for row in rows:
-        cap = row.get("capability") or row.get("action") or "-"
-        if permission and v24.CAP_TO_PERMISSION.get(str(cap)) != permission and str(cap) != permission:
-            continue
-        visible_rows.append((row, cap))
+    rows = plane.list_ai_activity(principal=identity, endpoint=destination,
+                                  capabilities=v24.capabilities_of(permission) if permission else None)
+    visible_rows = [(row, row.get("capability") or row.get("action") or "-") for row in rows]
     if not visible_rows:
         sys.stdout.write("No AI Access Log entries found.\n")
         return 0
@@ -1656,6 +1652,9 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
                 row.get("result") or row.get("decision") or "-",
             )
         )
+    if len(rows) >= plane.AI_ACTIVITY_LIMIT:
+        sys.stdout.write("Only the latest %d entries are shown. Narrow the list with identity, destination or permission.\n"
+                         % plane.AI_ACTIVITY_LIMIT)
     return 0
 
 

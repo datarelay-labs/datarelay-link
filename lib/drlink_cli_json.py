@@ -262,11 +262,11 @@ def ai_identity(plane, name):
 def ai_access_log(plane, *filters):
     v24, wanted = _v24(), dict(zip(filters[::2], filters[1::2]))
     found = []
-    for row in plane.list_ai_activity(principal=wanted.get("identity"), endpoint=wanted.get("destination")):
+    permission = wanted.get("permission")
+    for row in plane.list_ai_activity(principal=wanted.get("identity"), endpoint=wanted.get("destination"),
+                                      capabilities=v24.capabilities_of(permission) if permission else None):
         capability = str(row.get("capability") or row.get("action") or "")
         permission = v24.CAP_TO_PERMISSION.get(capability, capability)
-        if wanted.get("permission") not in (None, permission, capability):
-            continue
         found.append({"time": row.get("timestamp"), "identity": row.get("principal_name"), "destination": row.get("endpoint_name"),
                       "permission": permission, "operation": capability, "result": row.get("result") or row.get("decision"),
                       "rule": row.get("matched_rule")})
@@ -278,6 +278,18 @@ def revisions(plane):
 
     return [{"revision": row["revision"], "created_at": row["created_at"], "command": _public_revision_command(row["command"])}
             for row in plane.list_revisions()]
+
+
+def mcp_certificate(plane):
+    import drlink_mcp_tls
+
+    return drlink_mcp_tls.status_view(plane, plane.root)
+
+
+def remote_service_certificates(plane):
+    import drlink_mcp_tls
+
+    return drlink_mcp_tls.remote_service_certificate_status(plane.root)
 
 
 def version(plane):
@@ -330,8 +342,8 @@ BUILDERS = {
     ("show", "proxy"): proxy,
     ("system", "version"): version,
     ("system", "revisions"): revisions,
-    ("system", "certificate", "status"): _words("system", "certificate", "status"),
-    ("system", "certificate", "remote-service", "status"): _words("system", "certificate", "remote-service", "status"),
+    ("system", "certificate", "status"): mcp_certificate,
+    ("system", "certificate", "remote-service", "status"): remote_service_certificates,
 }
 
 

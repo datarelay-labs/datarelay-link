@@ -210,7 +210,7 @@ def _confirm_from_stdin(message: str) -> bool:
         return False
     try:
         line = sys.stdin.readline()
-    except Exception:
+    except (Exception, KeyboardInterrupt):  # Ctrl-C is an answer here: no
         return False
     return str(line or "").strip().lower() in ("y", "yes")
 
@@ -347,8 +347,13 @@ def dispatch(tokens, *, root=None, plane: Optional[ControlPlane] = None, client_
     except ConfirmationRequired:
         raise
     except KeyboardInterrupt:
-        sys.stdout.write("No changes were applied.\n")
-        return 0
+        # Questions end by themselves; this interrupted the work after them.
+        if _public_command_is_read_only(tokens):
+            sys.stdout.write("\n")
+        else:
+            sys.stdout.write("\nInterrupted. The command may have changed something already.\n"
+                             "Look at the present state before you repeat it: show status, system diagnostics\n")
+        return 130
     except EOFError:
         sys.stdout.write("No changes were applied.\n")
         return 0
@@ -1222,24 +1227,11 @@ def _unset(plane: ControlPlane, rest, client_sel):
     if res in ("remote-access", "internet-access"):
         plane_name = "remote" if res == "remote-access" else "internet"
         name = rest[1]
-        if len(rest) == 2:
-            _run(plane.unset_rule, plane_name, name)
-            return 0
-        if rest[2] == "source":
-            _run(plane.unset_rule_ref, plane_name, name, "source", rest[3])
-            return 0
-        if rest[2] == "destination":
-            _run(plane.unset_rule_ref, plane_name, name, "destination", rest[3])
-            return 0
-        if rest[2] == "service":
-            _run(plane.unset_rule_service, plane_name, name, rest[3], int(rest[4]))
-            return 0
-        if rest[2] == "enabled":
-            result = _run(plane.set_rule_enabled, plane_name, name, False)
-            if isinstance(result, dict) and result.get("cancelled"):
-                return 1
-            return 0
-        raise SystemExit("Unknown unset")
+        if len(rest) != 2:
+            raise ControlPlaneError("Unexpected arguments after the Rule name.\n\nUsage: unset %s <RULE>\n"
+                                    "To change a Rule: set %s <RULE>" % (res, res))
+        _run(plane.unset_rule, plane_name, name)
+        return 0
     if res == "published-service":
         svc = rest[1]
         client = client_sel
@@ -1665,7 +1657,10 @@ def _read_secret(label):
     """A secret from the terminal without echo, or from a pipe. Never from the command line."""
     if sys.stdin.isatty():
         import getpass
-        return getpass.getpass(label).strip()
+        try:
+            return getpass.getpass(label).strip()
+        except KeyboardInterrupt:
+            raise EOFError from None
     return sys.stdin.readline().strip()
 
 

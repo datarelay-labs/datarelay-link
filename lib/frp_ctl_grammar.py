@@ -118,7 +118,7 @@ def read_only_completion_inventory(role, root=""):
                 "SELECT name FROM policy_rules WHERE plane = 'internet' ORDER BY name"
             )]
             result["inventory"]["configuration-revisions"] = [str(row["revision"]) for row in conn.execute(
-                "SELECT revision FROM config_revisions ORDER BY revision DESC"
+                "SELECT revision FROM config_revisions ORDER BY revision DESC LIMIT 200"
             )]
             result["inventory"]["service-objects"] = [str(row["name"]) for row in conn.execute(
                 "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]

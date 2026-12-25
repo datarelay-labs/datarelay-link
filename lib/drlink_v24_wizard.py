@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from drlink_control_db import ControlPlaneError, NoOpMutation
-from drlink_control_plane import ControlPlane, oauth_request_failure_error
+from drlink_control_plane import ConfirmationRequired, ControlPlane, oauth_request_failure_error
 import drlink_v24 as v24
 
 CIDR_RE = re.compile(
@@ -331,6 +331,24 @@ def _reachable_drafts(session: WizardSession, roots) -> list[DraftObject]:
     return [draft for draft in session.inline if draft.name.casefold() in needed]
 
 
+def _ask_impact(io: WizardIO, apply: Callable[[Optional[str]], Any]) -> Any:
+    """Apply, and ask first when existing Rules or services would behave differently afterwards.
+
+    ``apply`` gets the text that was confirmed. What is asked again is never something else.
+    """
+    confirmed = None
+    while True:
+        try:
+            return apply(confirmed)
+        except ConfirmationRequired as exc:
+            confirmed = str(exc)
+            _emit(io, "")
+            _emit(io, confirmed.replace("Continue? [y/N]:", "").rstrip())
+            _emit(io, "")
+            if not _ask_yes_no(io, "Continue?", default=False):
+                raise WizardCancelled() from None
+
+
 def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Callable[[], Any],
                        roots=None) -> Any:
     """Apply inline drafts then the primary mutation in one batch Change Plan.
@@ -373,6 +391,10 @@ def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Ca
                     raise ControlPlaneError("Built-in profile name conflicts with a group.")
                 else:
                     v24.set_permission_object(plane, draft.name, permissions=sorted(expected), oneshot=True)
+            elif draft.kind in ("permission-object", "permission-group") and (
+                    v24.get_permission_object(plane, draft.name) or v24.get_permission_group(plane, draft.name)):
+                raise ControlPlaneError("'%s' exists meanwhile; a new permission definition does not replace it. "
+                                        "No changes were applied." % draft.name)
             elif draft.kind == "permission-object":
                 v24.set_permission_object(
                     plane,
@@ -388,7 +410,7 @@ def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Ca
 
 
 def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: WizardSession,
-                   apply_fn: Callable[[], Any], roots=None) -> Any:
+                   apply_fn: Callable[[], Any], roots=None, *, io: WizardIO) -> Any:
     """One atomic Change Plan for a Wizard Apply; an unchanged Apply writes no revision (F-09).
 
     The inline drafts and the primary write share one transaction. When no draft is applied
@@ -398,8 +420,16 @@ def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: Wiz
     """
     unchanged: dict = {}
 
-    def writer():
-        result = _apply_inline_then(plane, session, apply_fn, roots=roots)
+    def writer(confirmed):
+        plane._reviewed_impacts = impacts = []
+        try:
+            result = _apply_inline_then(plane, session, apply_fn, roots=roots)
+        finally:
+            plane._reviewed_impacts = None
+        # A batch asks nothing itself. This rolls it back until the operator has seen the effect.
+        text = "\n\n".join(dict.fromkeys(plane._format_impact(impact) for impact in impacts))
+        if text and text != confirmed:
+            raise ConfirmationRequired(text, impacts[0])
         drafts = session.inline if roots is None else _reachable_drafts(session, roots)
         if not drafts and isinstance(result, dict) and result.get("operation") in ("noop", "no_change"):
             unchanged["result"] = result
@@ -407,11 +437,42 @@ def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: Wiz
         return result
 
     try:
-        return plane._mutate(command, summary, writer)
+        return _ask_impact(io, lambda confirmed: plane._mutate(command, summary, lambda: writer(confirmed)))
     except NoOpMutation:
         if "result" not in unchanged:
             raise
         return unchanged["result"]
+
+
+def _taken_permission_names(plane, session: WizardSession) -> set[str]:
+    taken = {d.name.casefold() for d in session.inline if "permission" in d.kind}
+    for table in ("permission_objects", "permission_groups") if plane is not None else ():
+        taken.update(str(r["name"]).casefold() for r in plane.conn.execute("SELECT name FROM %s" % table))
+    return taken
+
+
+def _members_of(plane, kind: str, name: str) -> list[str]:
+    """Names of the current members of a stored group, for the Review of its replacement."""
+    members, column, groups, objects = {
+        "network": ("object_group_members", "member_id", "object_groups", "objects"),
+        "service": ("service_group_members", "service_object_id", "service_groups", "service_objects"),
+        "permission": ("permission_group_members", "permission_object_id", "permission_groups", "permission_objects"),
+    }[kind]
+    return [str(row[0]) for row in plane.conn.execute(
+        "SELECT o.name FROM %s m JOIN %s g ON g.id=m.group_id JOIN %s o ON o.id=m.%s WHERE g.name=? COLLATE NOCASE "
+        "ORDER BY o.name" % (members, groups, objects, column), (name,))]
+
+
+def _show_current(io: WizardIO, label: str, current: list[str]) -> None:
+    if current:
+        _emit(io, "Current %s: %s" % (label, ", ".join(current)))
+        _emit(io, "The list you choose now replaces them.")
+
+
+def _removed_line(label: str, current: list[str], chosen: list[str]) -> list[str]:
+    kept = {name.casefold() for name in chosen}
+    gone = [name for name in current if name.casefold() not in kept]
+    return ["Removed %s : %s" % (label, ", ".join(gone))] if gone else []
 
 
 def _taken_names(plane, session: WizardSession, *, network: bool, extra=()) -> set[str]:
@@ -593,8 +654,9 @@ def _inline_service_group(io: WizardIO, plane: ControlPlane, session: WizardSess
     return name
 
 
-def _inline_permission_object(io: WizardIO, session: WizardSession) -> str:
-    name = _ask_text(io, "Permission Object name", validate=lambda n: None if n else "Name is required.")
+def _inline_permission_object(io: WizardIO, session: WizardSession, plane: ControlPlane) -> str:
+    name = _ask_text(io, "Permission Object name",
+                     validate=_new_name_validator(_taken_permission_names(plane, session), "Permission"))
     perms = []
     options = sorted(v24.PERMISSIONS)
     while True:
@@ -609,7 +671,8 @@ def _inline_permission_object(io: WizardIO, session: WizardSession) -> str:
 
 
 def _inline_permission_group(io: WizardIO, plane: ControlPlane, session: WizardSession) -> str:
-    name = _ask_text(io, "Permission Group name", validate=lambda n: None if n else "Name is required.")
+    name = _ask_text(io, "Permission Group name",
+                     validate=_new_name_validator(_taken_permission_names(plane, session), "Permission"))
     existing = [r["name"] for r in plane.conn.execute("SELECT name FROM permission_objects ORDER BY name")]
     existing += [d.name for d in session.inline if d.kind == "permission-object"]
     members: list[str] = []
@@ -623,7 +686,7 @@ def _inline_permission_group(io: WizardIO, plane: ControlPlane, session: WizardS
         if choice == "(done)":
             break
         if choice.startswith("+create:"):
-            members.append(_inline_permission_object(io, session))
+            members.append(_inline_permission_object(io, session, plane))
         else:
             members.append(choice)
         if not _ask_yes_no(io, "Add another member?", default=False):
@@ -752,6 +815,7 @@ def run_network_object_wizard(plane: ControlPlane, name: str) -> int:
                 "wizard network object",
                 session,
                 apply_fn,
+                io=io,
             )
             sys.stdout.write("Network Object %s: %s\n" % (result.get("operation", "set"), name))
             return 0
@@ -764,8 +828,10 @@ def run_network_group_wizard(plane: ControlPlane, name: str) -> int:
     io = _io()
     existing = plane.get_object_group(name)
     session = WizardSession("network-group", name, "edit" if existing else "create")
+    current = _members_of(plane, "network", name) if existing else []
     try:
         while True:
+            _show_current(io, "members", current)
             members: list[str] = []
             available = [r["name"] for r in v24.list_network_objects(plane)]
             while True:
@@ -787,6 +853,7 @@ def run_network_group_wizard(plane: ControlPlane, name: str) -> int:
             session.draft = {"members": ",".join(members)}
             action = _review_menu(
                 io, session, ["Name : %s" % name, "Members : %s" % ", ".join(members)]
+                + _removed_line("members", current, members)
             )
             if action == "cancel":
                 sys.stdout.write(_cancel_message())
@@ -803,6 +870,7 @@ def run_network_group_wizard(plane: ControlPlane, name: str) -> int:
                 "wizard network group",
                 session,
                 apply_fn,
+                io=io,
             )
             sys.stdout.write("Network Group set: %s\n" % name)
             return 0
@@ -900,8 +968,9 @@ def run_service_object_wizard(plane: ControlPlane, name: str) -> int:
             if action == "edit":
                 continue
             application = label.lower() if label in ("HTTP", "HTTPS") else ("tcp" if typ == "tcp" else None)
-            v24.set_service_object(plane, name, type=typ, port=int(port_s),
-                                   application=application, oneshot=True)
+            _ask_impact(io, lambda confirmed: v24.set_service_object(
+                plane, name, type=typ, port=int(port_s), application=application, oneshot=True,
+                confirm=True if confirmed else None))
             sys.stdout.write("Service Object set: %s\n" % name)
             return 0
     except WizardCancelled:
@@ -913,8 +982,10 @@ def run_service_group_wizard(plane: ControlPlane, name: str) -> int:
     io = _io()
     existing = v24.get_service_group(plane, name)
     session = WizardSession("service-group", name, "edit" if existing else "create")
+    current = _members_of(plane, "service", name) if existing else []
     try:
         while True:
+            _show_current(io, "members", current)
             members: list[str] = []
             available = [r["name"] for r in plane.conn.execute("SELECT name FROM service_objects ORDER BY name")]
             while True:
@@ -933,7 +1004,8 @@ def run_service_group_wizard(plane: ControlPlane, name: str) -> int:
                 if not _ask_yes_no(io, "Add another member?", default=False):
                     break
             session.draft = {"members": ",".join(members)}
-            action = _review_menu(io, session, ["Name : %s" % name, "Members : %s" % ", ".join(members)])
+            action = _review_menu(io, session, ["Name : %s" % name, "Members : %s" % ", ".join(members)]
+                                  + _removed_line("members", current, members))
             if action == "cancel":
                 sys.stdout.write(_cancel_message())
                 return 0
@@ -949,6 +1021,7 @@ def run_service_group_wizard(plane: ControlPlane, name: str) -> int:
                 "wizard service group",
                 session,
                 apply_fn,
+                io=io,
             )
             sys.stdout.write("Service Group set: %s\n" % name)
             return 0
@@ -961,8 +1034,10 @@ def run_permission_object_wizard(plane: ControlPlane, name: str) -> int:
     io = _io()
     existing = v24.get_permission_object(plane, name)
     session = WizardSession("permission-object", name, "edit" if existing else "create")
+    current = sorted(v24.expand_permissions(plane, name)) if existing else []
     try:
         while True:
+            _show_current(io, "permissions", current)
             perms: list[str] = []
             options = sorted(v24.PERMISSIONS)
             while True:
@@ -973,13 +1048,15 @@ def run_permission_object_wizard(plane: ControlPlane, name: str) -> int:
                 if not _ask_yes_no(io, "Add another permission?", default=False):
                     break
             session.draft = {"permissions": ",".join(perms)}
-            action = _review_menu(io, session, ["Name : %s" % name, "Permissions : %s" % ", ".join(perms)])
+            action = _review_menu(io, session, ["Name : %s" % name, "Permissions : %s" % ", ".join(perms)]
+                                  + _removed_line("permissions", current, perms))
             if action == "cancel":
                 sys.stdout.write(_cancel_message())
                 return 0
             if action == "edit":
                 continue
-            v24.set_permission_object(plane, name, permissions=perms, oneshot=True)
+            _ask_impact(io, lambda confirmed: v24.set_permission_object(
+                plane, name, permissions=perms, oneshot=True, confirm=True if confirmed else None))
             sys.stdout.write("Permission Object set: %s\n" % name)
             return 0
     except WizardCancelled:
@@ -991,8 +1068,10 @@ def run_permission_group_wizard(plane: ControlPlane, name: str) -> int:
     io = _io()
     existing = v24.get_permission_group(plane, name)
     session = WizardSession("permission-group", name, "edit" if existing else "create")
+    current = _members_of(plane, "permission", name) if existing else []
     try:
         while True:
+            _show_current(io, "members", current)
             members: list[str] = []
             available = [r["name"] for r in plane.conn.execute("SELECT name FROM permission_objects ORDER BY name")]
             while True:
@@ -1005,12 +1084,13 @@ def run_permission_group_wizard(plane: ControlPlane, name: str) -> int:
                 if choice == "(done)":
                     break
                 if choice.startswith("+create:"):
-                    members.append(_inline_permission_object(io, session))
+                    members.append(_inline_permission_object(io, session, plane))
                 else:
                     members.append(choice)
                 if not _ask_yes_no(io, "Add another member?", default=False):
                     break
-            action = _review_menu(io, session, ["Name : %s" % name, "Members : %s" % ", ".join(members)])
+            action = _review_menu(io, session, ["Name : %s" % name, "Members : %s" % ", ".join(members)]
+                                  + _removed_line("members", current, members))
             if action == "cancel":
                 sys.stdout.write(_cancel_message())
                 return 0
@@ -1026,6 +1106,7 @@ def run_permission_group_wizard(plane: ControlPlane, name: str) -> int:
                 "wizard permission group",
                 session,
                 apply_fn,
+                io=io,
             )
             sys.stdout.write("Permission Group set: %s\n" % name)
             return 0
@@ -1414,7 +1495,7 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
             if choice in AI_PERMISSION_PROFILES:
                 permission = _choose_ai_permission_profile(plane, session, choice)
             elif choice == "+create:permission-object":
-                permission = _inline_permission_object(io, session)
+                permission = _inline_permission_object(io, session, plane)
             elif choice == "+create:permission-group":
                 permission = _inline_permission_group(io, plane, session)
             else:
@@ -2365,20 +2446,22 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                 hostname_prompted = True
                 continue
             reachable = v24.detect_server_reachable(plane)
-            result = _apply_inline_then(
+            # The new objects in a short transaction of their own. The service then takes
+            # the synchronization lock, talks to the Server and starts the connection, as
+            # the one-line command does; inside a batch it would only be stored.
+            if _reachable_drafts(session, (dest, service)):
+                _apply_inline_then(plane, session, lambda: None, roots=(dest, service))
+                session.inline.clear()
+            result = v24.set_remote_service_agent(
                 plane,
-                session,
-                lambda: v24.set_remote_service_agent(
-                    plane,
-                    name,
-                    destination=dest,
-                    service=service,
-                    public_hostname=hostname,
-                    enabled=enabled,
-                    oneshot=True,
-                    root=plane.root,
-                    server_reachable=reachable,
-                ),
+                name,
+                destination=dest,
+                service=service,
+                public_hostname=hostname,
+                enabled=enabled,
+                oneshot=True,
+                root=plane.root,
+                server_reachable=reachable,
             )
             sys.stdout.write(
                 v24.format_remote_service_view(

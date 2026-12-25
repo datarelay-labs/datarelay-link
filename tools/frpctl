@@ -527,8 +527,8 @@ frpctl_grammar_payload() {
   built="$(python3 "$entry" --payload "$(frpctl_role_token)" \
     "${FRP_CTL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}}}" \
     "$(frpctl_path /etc/drlink/config.json)" "$(frpctl_path /etc/frp/client-state.json)")" || return 1
+  # Not exported: one environment string ends at 128 KiB, and every command would carry it.
   FRP_CTL_GRAMMAR_PAYLOAD="$built"
-  export FRP_CTL_GRAMMAR_PAYLOAD
   printf '%s' "$built"
 }
 
@@ -540,13 +540,12 @@ frpctl_grammar_call() {
   if [[ $# -gt 0 ]]; then
     extra="$1"
   fi
-  python3 - "$(frpctl_grammar_payload)" "$extra" <<'PY' | python3 "$py" "$action"
+  frpctl_grammar_payload | python3 -c '
 import json, sys
-base = json.loads(sys.argv[1])
-extra = json.loads(sys.argv[2])
-base.update(extra)
+base = json.load(sys.stdin)
+base.update(json.loads(sys.argv[1]))
 json.dump(base, sys.stdout)
-PY
+' "$extra" | python3 "$py" "$action"
 }
 
 frpctl_usage() {
@@ -1042,13 +1041,13 @@ frpctl_select_inventory() {
   while IFS= read -r _frpctl_inv_line || [[ -n "${_frpctl_inv_line:-}" ]]; do
     [[ -n "${_frpctl_inv_line}" ]] || continue
     _frpctl_inv_items+=("$_frpctl_inv_line")
-  done < <(python3 - "$payload" "$key" "$kind" <<'PY'
+  done < <(python3 - "$key" "$kind" 3<<<"$payload" <<'PY'
 import json, sys
-payload = sys.argv[1] or '{}'
-key = sys.argv[2]
-kind = sys.argv[3]
+payload = open(3, encoding='utf-8').read()
+key = sys.argv[1]
+kind = sys.argv[2]
 try:
-    data = json.loads(payload) if payload else {}
+    data = json.loads(payload) if payload.strip() else {}
 except Exception:
     data = {}
 items = []
@@ -1129,13 +1128,13 @@ frpctl_select_client_service() {
   while IFS= read -r _frpctl_svc_line || [[ -n "${_frpctl_svc_line:-}" ]]; do
     [[ -n "${_frpctl_svc_line}" ]] || continue
     _frpctl_svc_items+=("$_frpctl_svc_line")
-  done < <(python3 - "$payload" "$client" <<'PY'
+  done < <(python3 - "$client" 3<<<"$payload" <<'PY'
 import json, sys
 try:
-    data = json.loads(sys.argv[1] or '{}')
+    data = json.loads(open(3, encoding='utf-8').read())
 except Exception:
     data = {}
-client = sys.argv[2]
+client = sys.argv[1]
 services = data.get('services') or {}
 hits = services.get(client)
 if hits is None:
@@ -4851,7 +4850,9 @@ frpctl_dispatch_canonical() {
     delete_profile) frpctl_require_server || return 1; frpctl_invoke frp-profile delete "$(frpctl_json_get "$result" profile)" ;;
     add_group_member)
       frpctl_require_server || return 1
-      frpctl_invoke frp-group-set add-member \
+      local -a group_yes=()
+      [[ "$_FRPCTL_APPROVED" != "1" ]] || group_yes=(--yes)
+      frpctl_invoke frp-group-set add-member ${group_yes[@]+"${group_yes[@]}"} \
         "$(frpctl_json_get "$result" client)" \
         "$(frpctl_json_get "$result" group)"
       ;;
@@ -5771,10 +5772,9 @@ frpctl_repl() {
     if _FRP_CTL_REPL_PY="$(frpctl_repl_py 2>/dev/null)" && python3 -c 'import readline' 2>/dev/null; then
       _FRP_CTL_BOUND_TAB=1
       frpctl_repl_banner
-      FRP_CTL_GRAMMAR_PAYLOAD="$(frpctl_grammar_payload)" \
-        FRPCTL_BIN="${BASH_SOURCE[0]}" \
+      FRPCTL_BIN="${BASH_SOURCE[0]}" \
         PYTHONUNBUFFERED=1 \
-        python3 -u "$_FRP_CTL_REPL_PY" --frpctl "${BASH_SOURCE[0]}"
+        python3 -u "$_FRP_CTL_REPL_PY" --frpctl "${BASH_SOURCE[0]}" --payload-fd 3 3< <(frpctl_grammar_payload)
       trap - INT
       FRP_CTL_REPL=0
       return 0
