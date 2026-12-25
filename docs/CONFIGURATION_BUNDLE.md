@@ -359,8 +359,9 @@ A rule may reference an Object created elsewhere in the same bundle.
 A missing reference, duplicate public selector, invalid group member, unsupported transport, or wrong CLI context rejects the complete change set.
 
 Agent Test and Diff validate against the current local synchronized catalog and
-desired state using the same dependency checks as Apply. They never contact the
-Server or activate runtime state. Server availability, current allocations and
+desired state using the same dependency checks as Apply. When the Server can be
+reached they read its current catalog first; they change nothing there and never
+activate runtime state. Server availability, current allocations and
 concurrent changes are checked again during Apply; VALID does not promise that
 those external conditions will remain unchanged.
 

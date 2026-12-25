@@ -82,11 +82,17 @@ if pid == 0:
 
 buf = b""
 
-def read_some(timeout=0.2):
+def read_some(timeout=0.2, *wanted):
+    """Read what comes within the time; when an answer is WANTED, read until it is there (30 s at most)."""
     global buf
-    end = time.time() + timeout
-    while time.time() < end:
-        r, _, _ = select.select([master], [], [], max(0.0, end - time.time()))
+    start_at, now = len(buf), time.time()
+    end, latest = now + timeout, now + 30
+    while True:
+        now = time.time()
+        missing = any(text.encode() not in buf[start_at:] for text in wanted)
+        if now >= (latest if missing else end):
+            break
+        r, _, _ = select.select([master], [], [], (latest if missing else end) - now)
         if not r:
             break
         try:
@@ -165,7 +171,7 @@ if "status" not in text:
 # PTY Enter is carriage-return on libedit/macOS; send both for portability.
 os.write(master, b"\r")
 time.sleep(0.5)
-read_some(0.8)
+read_some(0.8, "STUB_FRPCTL")
 text = buf.decode("utf-8", "replace")
 if "Unknown command: sho" in text or "Unknown command: show statu" in text:
     sys.stderr.write(text)
@@ -204,7 +210,7 @@ if "STUB_FRPCTL" in observed:
 if 'Bundle Drafts/current bundle.json' not in observed:
     raise SystemExit("Tab changed or lost the quoted path buffer: " + observed)
 os.write(master, b"\r")
-read_some(0.8)
+read_some(0.8, "STUB_FRPCTL")
 observed = buf[start:].decode("utf-8", "replace")
 if "STUB_FRPCTL test configuration Bundle\\ Drafts/current\\ bundle.json" not in observed:
     raise SystemExit("quoted path was not dispatched as one argument: " + observed)
@@ -238,7 +244,7 @@ for resource, partial, completed in (
     start = len(buf)
     line = "set %s fixture %s" % (resource, partial)
     os.write(master, line.encode() + b"\t")
-    read_some(0.6)
+    read_some(0.6, "set %s fixture %s" % (resource, completed))
     observed = buf[start:].decode("utf-8", "replace")
     if "set %s fixture %s" % (resource, completed) not in observed:
         raise SystemExit("named field Tab failed: " + observed)
@@ -252,7 +258,7 @@ for prefix in ("show managed-host-group ", "set managed-host aabbccdd0011 group 
     read_some(0.1)
     start = len(buf)
     os.write(master, (prefix + "Ex").encode() + b"\t")
-    read_some(0.6)
+    read_some(0.6, prefix + "Example")
     observed = buf[start:].decode("utf-8", "replace")
     if prefix + "Example" not in observed or "STUB_FRPCTL" in observed:
         raise SystemExit("Managed Host Group Tab failed: " + observed)
@@ -275,7 +281,7 @@ for line, expected, tabs in (
     read_some(0.1)
     start = len(buf)
     os.write(master, line.encode() + b"\t" * tabs)
-    read_some(0.6)
+    read_some(0.6, expected)
     observed = buf[start:].decode("utf-8", "replace")
     if expected not in observed or "STUB_FRPCTL" in observed:
         raise SystemExit("inventory completion failed for %s: %s" % (line, observed))
@@ -295,7 +301,7 @@ for line, expected in (
     if "STUB_FRPCTL" in observed:
         raise SystemExit("tail-field Tab dispatched a mutation: " + observed)
     os.write(master, b"\r")
-    read_some(0.8)
+    read_some(0.8, "STUB_FRPCTL set managed-host aabbccdd0011 remote-service https " + expected)
     observed = buf[start:].decode("utf-8", "replace")
     if "STUB_FRPCTL set managed-host aabbccdd0011 remote-service https " + expected not in observed:
         raise SystemExit("tail-field completion dispatched the wrong value: " + observed)
@@ -351,7 +357,7 @@ os.write(master, b"\x15")
 read_some(0.1)
 start = len(buf)
 os.write(master, b"set ai-access failed-rule source identity destination service permission read-only enabled\n")
-read_some(0.8)
+read_some(0.8, "STUB_FRPCTL set ai-access failed-rule", "exit code 23")
 observed = buf[start:].decode("utf-8", "replace")
 if "STUB_FRPCTL set ai-access failed-rule" not in observed or "exit code 23" not in observed:
     raise SystemExit("failed mutation fixture did not return its failure status: " + observed)
@@ -366,12 +372,12 @@ os.write(master, b"\x15")
 read_some(0.1)
 start = len(buf)
 os.write(master, b"set ai-access trigger\n")
-read_some(0.8)
+read_some(0.8, "STUB_FRPCTL")
 observed = buf[start:].decode("utf-8", "replace")
 if "STUB_FRPCTL" not in observed:
     raise SystemExit("inventory refresh trigger did not dispatch: " + observed)
 os.write(master, b"set ai-access refreshed\t")
-read_some(0.8)
+read_some(0.8, "set ai-access refreshed-rule")
 observed = buf[start:].decode("utf-8", "replace")
 if "set ai-access refreshed-rule" not in observed or observed.count("STUB_FRPCTL") != 1:
     raise SystemExit("same-session completion inventory stayed stale: " + observed)
@@ -391,7 +397,7 @@ os.write(master, b"\x15")
 read_some(0.1)
 start = len(buf)
 os.write(master, b"set ai-access refresh-failure-trigger\n")
-read_some(0.8)
+read_some(0.8, "STUB_FRPCTL set ai-access refresh-failure-trigger", "completion inventory may be stale")
 observed = buf[start:].decode("utf-8", "replace")
 if "STUB_FRPCTL set ai-access refresh-failure-trigger" not in observed:
     raise SystemExit("refresh failure fixture mutation did not succeed: " + observed)

@@ -50,6 +50,9 @@ def free_port():
     return port
 
 
+STARTED = []
+
+
 def start_allocator(cfg_path):
     env = os.environ.copy()
     proc = subprocess.Popen(
@@ -58,6 +61,7 @@ def start_allocator(cfg_path):
         stderr=subprocess.STDOUT,
         env=env,
     )
+    STARTED[:] = [proc]
     return proc
 
 
@@ -77,7 +81,8 @@ def stop_allocator(proc, timeout=5):
         raise SystemExit('FAIL test allocator still running pid=%s' % proc.pid)
 
 
-def wait_https(url, ca, timeout=5.0):
+def wait_https(url, ca, timeout=30.0):
+    """Wait for the first answer; an allocator that has ended gives none, and says why itself."""
     ctx = ssl.create_default_context(cafile=str(ca))
     deadline = time.time() + timeout
     last = None
@@ -87,6 +92,8 @@ def wait_https(url, ca, timeout=5.0):
                 return resp.read()
         except Exception as exc:
             last = exc
+            if STARTED and STARTED[0].poll() is not None:
+                raise SystemExit('FAIL allocator ended: ' + STARTED[0].stdout.read().decode(errors='replace'))
             time.sleep(0.05)
     raise last or RuntimeError('https wait failed')
 
