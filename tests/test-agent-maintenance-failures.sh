@@ -102,13 +102,19 @@ health=$!
 trap 'kill "$health" 2>/dev/null || true; rm -rf "$WORK"' EXIT
 rm -f "$FRP_CLIENT_TEST_ROOT/etc/frp/client-state.json"
 for _ in {1..300}; do [[ -f "$FRP_CLIENT_TEST_ROOT/etc/frp/client-state.json" ]] && break; sleep .1; done
-if frp_client_require_server_compatible_for_upgrade 2.5.0 >/dev/null 2>&1; then fail "an Agent may be newer than its Server"; fi
+if said="$(frp_client_require_server_compatible_for_upgrade 2.5.0 2>&1)"; then fail "an Agent may be newer than its Server: $said"; fi
 said="$(frp_client_require_server_compatible_for_upgrade 2.4.0 2>&1)" || fail "an equal version is refused"
 [[ -z "$said" ]] || fail "the version of the Server was not read: $said"
 kill "$health"
 frp_client_server_artifact_curl() { printf 'curl: (28) Connection timed out\nMore details here\n' >&2; return 28; }
 said="$(frp_client_require_server_compatible_for_upgrade 2.5.0 2>&1)" || fail "an unreachable Server stops a repair"
 [[ "$said" == *'Connection timed out'* ]] || fail "the unread version is not reported"
+# A remark of a program on the way is no part of the answer, and an answer without a version is told.
+frp_client_server_artifact_curl() { echo 'a remark of Python' >&2; printf '{"project_version": "2.4.0"}'; }
+if frp_client_require_server_compatible_for_upgrade 2.5.0 >/dev/null 2>&1; then fail "a remark hides the version of the Server"; fi
+frp_client_server_artifact_curl() { printf 'busy'; }
+said="$(frp_client_require_server_compatible_for_upgrade 2.5.0 2>&1)" || fail "an answer without a version stops a repair"
+[[ "$said" == *'could not be read'* ]] || fail "an answer without a version is not reported"
 pass "SERVER_VERSION_BEFORE_AGENT_UPDATE"
 
 # macOS: later commands use the directory of the installation, whatever their PATH says.

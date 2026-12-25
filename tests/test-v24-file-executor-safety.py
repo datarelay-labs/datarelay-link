@@ -365,7 +365,7 @@ class ReplacedFileTests(_TempTree):
             if name == "theirs":
                 values = list(info)
                 values[4] = info.st_uid + 1
-                info = os.stat_result(values, {"st_mode": info.st_mode})
+                info = os.stat_result(values)
             return info
 
         with patch.object(agent, "open_native_file_ops", return_value=None), \

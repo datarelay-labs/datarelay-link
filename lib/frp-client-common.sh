@@ -6663,7 +6663,7 @@ frp_client_upgrade_validate_existing() {
 frp_client_require_server_compatible_for_upgrade() {
   # Supported mixed-version policy: upgrade server first, then clients.
   # Client candidate must not be newer than the live server project_version.
-  local state allocator_url origin health resp server_ver candidate_ver ca
+  local state allocator_url origin health resp said problem="" server_ver="" candidate_ver ca
   state="$(frp_client_state_path)"
   [[ -f "$state" ]] || return 0
   allocator_url="$(frp_client_update_server_url "$state")"
@@ -6676,17 +6676,23 @@ frp_client_require_server_compatible_for_upgrade() {
     ca="$(frp_client_path /etc/frp/allocator-ca.crt)"
   fi
   if [[ -f "$ca" ]]; then
+    said="$(mktemp "${TMPDIR:-/tmp}/drlink-server-version.XXXXXX")" || return 1
     # The same way that management takes, a saved customer proxy included.
-    resp="$(_FRP_SERVER_ARTIFACT_ORIGIN="$origin" _FRP_SERVER_ARTIFACT_CA="$ca" \
+    if resp="$(_FRP_SERVER_ARTIFACT_ORIGIN="$origin" _FRP_SERVER_ARTIFACT_CA="$ca" \
       frp_client_server_artifact_curl --proto '=https' --proto-redir '=https' --cacert "$ca" --silent --show-error \
-      --fail --max-time 15 "$health" 2>&1)" || {
-      echo "WARNING: the version of the Server could not be read ($(grep -m1 '^curl:' <<<"$resp" || printf '%s' "${resp##*$'\n'}"))." >&2
+      --fail --max-time 15 "$health" 2>"$said")"; then
+      server_ver="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("project_version") or "")' "$resp" 2>/dev/null || true)"
+      [[ -n "$server_ver" ]] || problem="its answer names no version"
+    else
+      problem="$(grep -m1 '^curl:' "$said" || tail -n 1 "$said")"
+    fi
+    rm -f "$said"
+    if [[ -n "$problem" || -z "$server_ver" ]]; then
+      echo "WARNING: the version of the Server could not be read (${problem:-no answer})." >&2
       echo "An Agent must not be newer than its Server: update the Server first." >&2
       return 0
-    }
+    fi
   fi
-  [[ -n "$resp" ]] || return 0
-  server_ver="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("project_version") or "")' "$resp" 2>/dev/null || true)"
   candidate_ver="${1:-}"
   [[ -n "$server_ver" && -n "$candidate_ver" ]] || return 0
   if python3 - "$server_ver" "$candidate_ver" <<'PY'
