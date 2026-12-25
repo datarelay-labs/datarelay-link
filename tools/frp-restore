@@ -41,12 +41,9 @@ def _load_state_paths():
     candidates = []
     try:
         here = Path(__file__).resolve()
-        candidates.append(here.parent.parent / "lib" / "frp_state_paths.py")
+        candidates += [here.parent / "frp_state_paths.py", here.parent.parent / "lib" / "frp_state_paths.py"]
     except NameError:
         pass
-    env_root = os.environ.get("ROOT") or os.environ.get("FRP_SOURCE_ROOT") or ""
-    if env_root:
-        candidates.append(Path(env_root) / "lib" / "frp_state_paths.py")
     candidates.append(Path("/usr/local/lib/drlink/frp_state_paths.py"))
     for path in candidates:
         if path.is_file():
@@ -1921,6 +1918,8 @@ def main() -> int:
     import drlink_backup_seal as seal
     if seal.is_sealed(archive):
         import atexit
+        for number in (signal.SIGTERM, signal.SIGHUP):  # leave through atexit, which removes the opened backup
+            signal.signal(number, lambda number, _frame: sys.exit(128 + number))
         private = tempfile.mkdtemp(prefix="drlink-restore-")
         atexit.register(shutil.rmtree, private, True)
         try:

@@ -641,6 +641,44 @@ class FrpctlMenuBehaviour(unittest.TestCase):
         self.assertIn("Create a new Agent-owned service", text)
         self.assertIn("Review or change an existing service", text)
 
+    def test_every_menu_is_reached_and_every_kind_can_be_deleted(self):
+        reached, todo = set(), ["client", "server"]
+        while todo:
+            key = todo.pop()
+            if key not in reached:
+                reached.add(key)
+                todo += [entry[4] for entry in catalog.NAVIGATION_TREE[key] if entry[3] == "submenu"]
+        self.assertEqual(set(catalog.NAVIGATION_TREE), reached)
+        offered = {entry[4] for rows in catalog.NAVIGATION_TREE.values() for entry in rows if entry[3] == "command"}
+        for kind in ("network-object", "network-group", "service-object", "service-group", "permission-object",
+                     "permission-group", "remote-access", "internet-access", "ai-access", "ai-identity"):
+            self.assertIn("unset " + kind, offered)
+        self.assertLessEqual({"set proxy", "unset proxy", "show proxy", "system execution",
+                              "system update rollback", "system update check-rollback"}, offered)
+        for role in ("client", "server"):
+            text = catalog.domain_help("system", role)
+            for command in ("system execution", "system history", "system clear"):
+                self.assertIn("  " + command + "\n", text)
+
+    def test_a_menu_deletion_asks_for_the_name(self):
+        def choose(command, name):
+            script = 'frpctl_dispatch() { echo "DISPATCH $*"; }; frpctl_read_text() { printf "%s" "$NAME"; }\n'
+            source = (ROOT / "tools/frpctl").read_text(encoding="utf-8")
+            start = source.index("frpctl_nav_dispatch_command() {")
+            script += source[start:source.index("\n}\n", start) + 3] + 'frpctl_nav_dispatch_command "$1"\n'
+            done = subprocess.run(["bash", "-c", script, "menu", command], env=dict(os.environ, NAME=name),
+                                  text=True, capture_output=True, stdin=subprocess.DEVNULL)
+            return done.returncode, done.stdout + done.stderr
+        for kind, listed in (("remote-access", "remote-access"), ("ai-identity", "ai-identities"), ("network-object", "network-objects")):
+            code, text = choose("unset " + kind, "old one")
+            self.assertEqual(code, 0, text)
+            self.assertIn("DISPATCH show " + listed + "\n", text)
+            self.assertIn("DISPATCH unset " + kind + " old one\n", text)
+            self.assertNotIn("DISPATCH unset", choose("unset " + kind, "")[1])
+        code, text = choose("unset ai-access", "policy")  # this word would reset the whole policy
+        self.assertNotIn("DISPATCH unset", text)
+        self.assertIn("reserved", text)
+
     def test_agent_and_system_menus_explain_lifecycle_and_diagnostic_actions(self):
         agent = catalog.render_navigation_menu("client.agent")
         system = catalog.render_navigation_menu("client.system")
@@ -650,7 +688,7 @@ class FrpctlMenuBehaviour(unittest.TestCase):
             "Restore automatic startup and start the Agent",
             "Restart the Agent runtime",
             "Enable or disable Agent startup after the next boot",
-            "Pull the current Server Remote Service catalog",
+            "Bring this Agent and the Server to the same state",
         ):
             self.assertIn(phrase, agent)
         for phrase in (

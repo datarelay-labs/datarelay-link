@@ -24,6 +24,9 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 - The product update compares Agents, Remote Services, web names, access rules and AI commands with
   their state before the update, and returns to the earlier version when they do not come back.
 - `system backup [FILE] encrypted` protects a backup with a passphrase.
+- The guided menus can delete rules, objects, groups and AI Identities, set the proxy of an Agent, show the local
+  execution approval, and return to the version before the last update.
+- The review before `system restore` counts the Managed Hosts and Remote Services of the backup itself.
 - `--json` on commands that read, `--yes` on commands that ask, and fixed exit codes.
 - A busy Server no longer delays an AI command by seconds. An Agent whose request for work was refused for the moment
   or whose connection was closed unanswered asks again after 0.1 to 2 seconds (Windows: 0.25 to 5) instead of a fixed pause of 2 (Windows: 5 to 60) seconds, and

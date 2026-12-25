@@ -127,6 +127,22 @@ class DocConsistencyV24(unittest.TestCase):
             with self.subTest(path=path.name):
                 self.assertIsNone(pattern.search(path.read_text(encoding="utf-8")))
 
+    def menu_tree(self, catalog, role, title):
+        def rows(key, lead):
+            entries = [entry for entry in catalog.navigation_entries(key) if entry[0] != "back"]
+            for entry in entries:
+                last = entry is entries[-1]
+                yield lead + ("└── " if last else "├── ") + entry[1]
+                if entry[3] == "submenu":
+                    yield from rows(entry[4], lead + ("    " if last else "│   "))
+        lines, entries = [title], list(catalog.navigation_entries(role))
+        for number, entry in enumerate(entries, 1):
+            last = entry is entries[-1]
+            lines.append("%s %d. %s" % ("└──" if last else "├──", number, entry[1]))
+            if entry[3] == "submenu":
+                lines += [*rows(entry[4], "│   "), "│"]
+        return "\n".join(lines) + "\n"
+
     def test_current_mcp_nouns_and_navigation_match_implementation(self):
         import sys
         sys.path.insert(0, str(ROOT / "lib"))
@@ -138,11 +154,10 @@ class DocConsistencyV24(unittest.TestCase):
             with self.subTest(path=path.name):
                 self.assertIsNone(obsolete.search(text))
                 self.assertIsNone(re.search(r"(?m)^\s*set server mcp\s*$", text))
-        expected = [entry[1] for entry in catalog.navigation_entries("server.ai") if entry[0] != "back"]
         for path in (MASTER, IA):
-            tree = path.read_text(encoding="utf-8").split("├── 6. AI Access\n", 1)[1].split("├── 7. System", 1)[0]
-            actual = re.findall(r"(?m)^│   [├└]── (.+)$", tree)
-            self.assertEqual(actual, expected, path.name)
+            text = path.read_text(encoding="utf-8")
+            for role, title in (("server", "Data Relay Link — DRLink Server"), ("client", "Data Relay Link — Agent Host")):
+                self.assertIn("```text\n" + self.menu_tree(catalog, role, title) + "```", text, path.name)
         self.assertIn("set mcp-server", catalog.domain_help("mcp-server", "server"))
 
     def test_restricted_plane_guidance_has_no_blacklist_allow_fallback(self):

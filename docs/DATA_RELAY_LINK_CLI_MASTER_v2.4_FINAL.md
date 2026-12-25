@@ -2864,41 +2864,127 @@ Data Relay Link — DRLink Server
 │   ├── List Managed Hosts
 │   ├── Connect New Host
 │   ├── Manage Host
-│   └── Enrollments
+│   ├── Enrollments
+│   │   ├── List enrollments
+│   │   ├── Create manual enrollment code
+│   │   ├── Create enrollment codes in bulk
+│   │   ├── Revoke active enrollment
+│   │   └── Delete terminal enrollment record
+│   ├── Managed Host Groups
+│   │   ├── List Managed Host Groups
+│   │   ├── Create Managed Host Group
+│   │   ├── Show Managed Host Group
+│   │   ├── Manage membership
+│   │   ├── Edit Managed Host Group
+│   │   └── Delete Managed Host Group
+│   └── Managed Services
 │
 ├── 2. Network Objects
 │   ├── Network Objects
-│   └── Network Groups
+│   ├── Create Network Object
+│   ├── Delete Network Object
+│   ├── Network Groups
+│   ├── Create Network Group
+│   └── Delete Network Group
 │
 ├── 3. Service Objects
 │   ├── Service Objects
-│   └── Service Groups
+│   ├── Create Service Object
+│   ├── Delete Service Object
+│   ├── Service Groups
+│   ├── Create Service Group
+│   └── Delete Service Group
 │
 ├── 4. Remote Access
 │   ├── Rules
+│   ├── Create Remote Access rule
+│   ├── Delete Remote Access rule
+│   ├── Enable Enforcement
+│   ├── Disable Enforcement (ALLOW ALL)
 │   └── Test / Explain
 │
 ├── 5. Internet Access
 │   ├── Rules
+│   ├── Create Internet Access rule
+│   ├── Delete Internet Access rule
+│   ├── Enable Enforcement
+│   ├── Disable Enforcement (DENY ALL)
 │   └── Test / Explain
 │
 ├── 6. AI Access
 │   ├── MCP Server Settings
 │   ├── AI Identities
 │   ├── Connect or manage AI Identity
+│   ├── Delete AI Identity
 │   ├── Access Rules
 │   ├── Create or edit Access Rule
+│   ├── Delete Access Rule
 │   ├── Permission Objects / Groups
 │   │   ├── Permission Objects
-│   │   └── Permission Groups
+│   │   ├── Create Permission Object
+│   │   ├── Delete Permission Object
+│   │   ├── Permission Groups
+│   │   ├── Create Permission Group
+│   │   └── Delete Permission Group
 │   ├── Enable Enforcement
 │   ├── Disable Enforcement (DENY ALL)
 │   ├── Access Log
 │   └── Test / Explain
 │
 ├── 7. System
+│   ├── Status
+│   ├── Local execution approval
 │   ├── Server Settings
+│   │   ├── Show current Server settings
+│   │   ├── Remote Service public hostname
+│   │   ├── Bootstrap hostname
+│   │   ├── Publication domain
+│   │   ├── Enable web publishing
+│   │   └── Disable web publishing
+│   ├── Backup & Restore
+│   │   ├── Create backup
+│   │   └── Restore backup
+│   ├── Updates
+│   │   ├── Update Data Relay Link
+│   │   ├── Check upstream relay-engine release
+│   │   ├── Update Relay Engine (FRP)
+│   │   ├── Check return to the earlier version
+│   │   └── Return to the earlier version
+│   ├── Diagnostics
+│   │   ├── Run health checks
+│   │   └── Create support bundle
+│   ├── Audit Log
+│   ├── Configuration
+│   │   ├── Test Configuration
+│   │   ├── Diff Configuration
+│   │   ├── Apply Configuration
+│   │   └── Export Configuration
+│   ├── Version Information
+│   ├── Uninstall Data Relay Link
+│   ├── Revisions / Rollback
+│   │   ├── List Revisions
+│   │   ├── Show Revision
+│   │   ├── Compare Revisions
+│   │   └── Rollback to Revision
 │   └── Certificates
+│       ├── Certificate Status
+│       ├── Check Prerequisites
+│       ├── Issue Certificate
+│       ├── Import Certificate
+│       ├── Renew Certificate
+│       ├── Remote Service Certificate Status
+│       ├── Automatic Wildcard Certificate Status
+│       ├── Set Up Automatic Wildcard Certificate
+│       ├── Check DNS Provider Access
+│       ├── Renew Wildcard Certificate Now
+│       ├── Remove DNS Provider
+│       ├── Issue Remote Service Certificate
+│       ├── Renew Remote Service Certificate
+│       ├── Import Remote Service Certificate
+│       ├── Rollback Remote Service Certificate
+│       ├── Withdraw Remote Service Certificate
+│       └── Import Remote Service Origin Trust
+│
 ├── 8. Help
 └── 9. Exit
 ```
@@ -2915,10 +3001,15 @@ Data Relay Link — Agent Host
 │   └── Manage Remote Service
 │
 ├── 2. Agent
+│   ├── Show Agent
 │   ├── Pause
 │   ├── Resume
 │   ├── Restart
-│   └── Autostart
+│   ├── Autostart
+│   │   ├── Show Autostart
+│   │   ├── Enable Autostart
+│   │   └── Disable Autostart
+│   └── Synchronize Remote Services
 │
 ├── 3. Configuration
 │   ├── Test Configuration
@@ -2930,6 +3021,10 @@ Data Relay Link — Agent Host
 │   ├── Status
 │   ├── Connection Information
 │   ├── Diagnostics
+│   ├── Proxy
+│   ├── Set proxy
+│   ├── Remove proxy
+│   ├── Local execution approval
 │   ├── Support Bundle
 │   ├── Version Information
 │   ├── Updates

@@ -48,7 +48,15 @@ grep -qi 'lifetime' <<<"$out" || { echo "FAIL no lifetime error message" >&2; ec
 grep -q '^RC=[1-9]' <<<"$out" || { echo "FAIL expected non-zero exit for invalid lifetime" >&2; echo "$out" >&2; exit 1; }
 echo "PASS invalid lifetime rejected before Review"
 
-for ok in 30m 1h 4h 1d 90s; do
+for bad in 0s 31d 721h 9999999999d; do
+  out="$(run_case "$bad")"
+  if grep -q '^RUN \|Review' <<<"$out" || ! grep -q '30 days' <<<"$out"; then
+    echo "FAIL lifetime '$bad' is not refused with the limit" >&2; echo "$out" >&2; exit 1
+  fi
+done
+echo "PASS lifetimes over 30 days rejected before Review"
+
+for ok in 30m 1h 4h 1d 90s 30d; do
   out="$(run_case "$ok")"
   grep -q "^RUN .*--ttl $ok" <<<"$out" || { echo "FAIL valid lifetime '$ok' not passed to create" >&2; echo "$out" >&2; exit 1; }
 done

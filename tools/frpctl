@@ -343,33 +343,30 @@ frpctl_find_cmd() {
 }
 
 frpctl_sanitize_backend_stream() {
-  # Rewrite backend argparse / frp-* tool leaks into product-owned wording.
-  python3 -c '
+  # Rewrite backend argparse / frp-* tool leaks into product-owned wording, line by line as they come.
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ [Ff][Rr][Pp]-[A-Za-z0-9_-] || "$line" =~ ^[[:space:]]*\[?--[A-Za-z0-9_-] ]]; then
+      line="$(python3 -c '
 import re, sys
-text = sys.stdin.read()
-if not text:
-    raise SystemExit(0)
-out = []
-for line in text.splitlines(True):
-    if re.match(r"(?i)^\s*usage:\s*frp-", line):
-        line = "Command failed. Run help for Data Relay Link usage.\n"
-    elif re.search(r"(?i)\bfrp-[a-z0-9_-]+\b.*\berror:\s*argument\b", line):
-        line = "Command failed. Run help for Data Relay Link usage.\n"
-    elif re.match(r"(?i)^\s*\[--[a-z0-9_-]+", line) or re.match(r"(?i)^\s*--[a-z0-9_-]+\s", line):
-        # Drop bare argparse option remnant lines.
-        continue
-    else:
-        line = re.sub(r"(?i)\bfrp-[a-z0-9_-]+\b", "backend tool", line)
-        line = re.sub(r"(?i)usage:\s*backend tool", "usage: drlink", line)
-    out.append(line)
-sys.stdout.write("".join(out))
-'
+line = sys.argv[1]
+if (re.match(r"(?i)^\s*usage:\s*frp-", line)
+        or re.search(r"(?i)\bfrp-[a-z0-9_-]+\b.*\berror:\s*argument\b", line)):
+    print("Command failed. Run help for Data Relay Link usage.")
+elif not re.match(r"(?i)^\s*(\[--[a-z0-9_-]+|--[a-z0-9_-]+\s)", line):  # an argparse option remnant is dropped
+    line = re.sub(r"(?i)\bfrp-[a-z0-9_-]+\b", "backend tool", line)
+    print(re.sub(r"(?i)usage:\s*backend tool", "usage: drlink", line))
+' "$line")"
+      [[ -n "$line" ]] || continue
+    fi
+    printf '%s\n' "$line"
+  done
 }
 
 frpctl_run() {
   local name="$1"
   shift
-  local bin rc err last
+  local bin rc
   bin="$(frpctl_find_cmd "$name")" || return 1
   if [[ "${FRP_CTL_DRY_RUN:-}" == "1" ]]; then
     if [[ $# -gt 0 ]]; then
@@ -396,23 +393,10 @@ frpctl_run() {
     fi
     return $?
   fi
-  err="$(mktemp)"
-  if [[ "$name" == "frp-support-bundle" ]]; then
-    python3 "$bin" "$@" 2>"$err"
-  else
-    "$bin" "$@" 2>"$err"
-  fi
-  rc=$?
-  if [[ -s "$err" ]]; then
-    frpctl_sanitize_backend_stream <"$err" >&2 || cat "$err" >&2
-    if [[ -t 1 ]]; then
-      last="$(tail -c 1 "$err" 2>/dev/null || true)"
-      if [[ -n "$last" && "$last" != $'\n' ]]; then
-        printf '\n' >&2
-      fi
-    fi
-  fi
-  rm -f "$err"
+  local -a cmd=("$bin")
+  [[ "$name" == "frp-support-bundle" ]] && cmd=(python3 "$bin")
+  # The filter always ends with 0, so the pipeline has the exit code of the command.
+  { "${cmd[@]}" "$@" 2>&1 1>&3 3>&- | frpctl_sanitize_backend_stream >&2 3>&-; } 3>&1 && rc=0 || rc=$?
   return "$rc"
 }
 
@@ -866,6 +850,13 @@ frpctl_nav_dispatch_command() {
     "set network-object"|"set network-group"|"set service-object"|"set service-group"|"set permission-object"|"set permission-group"|"set remote-access"|"set internet-access"|"set ai-access"|"set ai-identity")
       prompt="Name (? help, 0 or empty cancels): "
       ;;
+    "unset network-object"|"unset network-group"|"unset service-object"|"unset service-group"|"unset permission-object"|"unset permission-group"|"unset remote-access"|"unset internet-access"|"unset ai-access"|"unset ai-identity")
+      frpctl_dispatch show "${toks[1]%y}$([[ "${toks[1]}" == *ity ]] && echo ies || { [[ "${toks[1]}" == *access ]] || echo s; })" || return 1
+      prompt="Name to delete (? help, 0 or empty cancels): "
+      ;;
+    "set proxy")
+      prompt="Proxy URL such as http://proxy.example:8080 (? help, 0 or empty cancels): "
+      ;;
     "test configuration"|"system diff configuration"|"system apply configuration")
       prompt="Configuration file path or '-' for pasted YAML (? help, 0 or empty cancels): "
       ;;
@@ -893,8 +884,8 @@ frpctl_nav_dispatch_command() {
     rule_name="${rule_name%"${rule_name##*[![:space:]]}"}"
     rule_name="$(printf '%s' "$rule_name" | tr '[:upper:]' '[:lower:]')"
     case "$cmd:$rule_name" in
-      "set remote-access:enabled"|"set remote-access:disabled"|"set internet-access:enabled"|"set internet-access:disabled"|"set ai-access:enabled"|"set ai-access:disabled")
-        echo "ERROR: this name is reserved for policy enforcement. Choose another rule name." >&2
+      "set remote-access:enabled"|"set remote-access:disabled"|"set internet-access:enabled"|"set internet-access:disabled"|"set ai-access:enabled"|"set ai-access:disabled"|"unset remote-access:policy"|"unset internet-access:policy"|"unset ai-access:policy")
+        echo "ERROR: this name is reserved for the policy itself. Enter the name of a rule." >&2
         echo "No changes were applied." >&2
         return 1
         ;;
@@ -945,10 +936,8 @@ frpctl_nav_remote_certificate() {
       id="$(frpctl_nav_prompt_id "Assigned HTTPS FQDN (0 cancels): " true)" || return 1
       [[ -n "$id" ]] || return 0
       command+=("$id")
-      read -r -p "Enable automatic renewal for this exact certificate scope? [y/N] " answer || return 1
-      if [[ "$answer" == y || "$answer" == Y || "$answer" == yes ]]; then
-        auto_renew=auto-renew
-      fi
+      answer="$(frpctl_read_step "Enable automatic renewal for this exact certificate scope? [y/N]: " "N")" || { frpctl_read_abort $?; return $?; }
+      case "$answer" in [yY]*) auto_renew=auto-renew ;; esac
       if [[ "$operation" == renew ]]; then
         value="$(frpctl_nav_prompt_id "Reviewed certificate revision (0 cancels): " true)" || return 1
         [[ -n "$value" ]] || return 0
@@ -2066,12 +2055,21 @@ frpctl_guided_manual_enrollment() {
   echo "================="
   echo
   client_name="$(frpctl_read_step "Managed Host name [optional]: " "")" || { frpctl_read_abort $?; return $?; }
-  lifetime="$(frpctl_read_step "Lifetime [1h]: " "1h")" || { frpctl_read_abort $?; return $?; }
+  lifetime="$(frpctl_read_step "Lifetime [1h; maximum 30d]: " "1h")" || { frpctl_read_abort $?; return $?; }
   [[ -n "$lifetime" ]] || lifetime=1h
   # Fail before Review for invalid lifetimes (same principle as bulk issuance):
   # the operator must not confirm a value the backend will refuse (F-004).
-  if [[ ! "$lifetime" =~ ^([0-9]+)[sSmMhHdD]$ ]] || (( 10#${BASH_REMATCH[1]:0:18} < 1 )); then
-    echo "ERROR: Lifetime must be a positive duration such as 30m, 1h or 1d. No enrollment was issued." >&2
+  local seconds=0
+  if [[ "$lifetime" =~ ^([0-9]{1,9})([sSmMhHdD])$ ]]; then
+    seconds=$((10#${BASH_REMATCH[1]}))
+    case "${BASH_REMATCH[2]}" in
+      [mM]) seconds=$((seconds * 60)) ;;
+      [hH]) seconds=$((seconds * 3600)) ;;
+      [dD]) seconds=$((seconds * 86400)) ;;
+    esac
+  fi
+  if (( seconds < 1 || seconds > 30 * 86400 )); then
+    echo "ERROR: Lifetime must be between 1 second and 30 days (e.g. 30m, 1h or 1d). No enrollment was issued." >&2
     echo "Retry: drlink set enrollment" >&2
     return 2
   fi
@@ -2114,8 +2112,8 @@ frpctl_guided_bulk_enrollment() {
         [1-9]|10) ;;
         *) echo "ERROR: count must be between 1 and 10. No enrollments were issued." >&2; return 2 ;;
       esac
-      prefix="$(frpctl_read "Managed Host label prefix [agent]: " "agent")" || return 1
-      note="$(frpctl_read "Note [optional]: " "")" || return 1
+      prefix="$(frpctl_read_step "Managed Host label prefix [agent]: " "agent")" || { frpctl_read_abort $?; return $?; }
+      note="$(frpctl_read_step "Note [optional]: " "")" || { frpctl_read_abort $?; return $?; }
       args=(--count "$count" --label-prefix "$prefix" --note "$note")
       ;;
     2)
@@ -2159,8 +2157,8 @@ frpctl_guided_bulk_enrollment() {
   printf '  Lifetime: %s\n' "$lifetime"
   echo "Each row issues a separate one-time enrollment command. Protect the output."
   confirm="$(frpctl_read_step "Issue enrollments? [y/N]: " "N")" || { frpctl_read_abort $?; return $?; }
-  case "$confirm" in
-    y|Y|yes|YES) frpctl_run frp-enroll-bulk ${args[@]+"${args[@]}"} ;;
+  case "$(printf '%s' "$confirm" | tr '[:upper:]' '[:lower:]')" in
+    y|yes) frpctl_run frp-enroll-bulk ${args[@]+"${args[@]}"} ;;
     *) echo "Cancelled." ;;
   esac
 }
@@ -2314,20 +2312,6 @@ try:
         if raw is None:
             raise SystemExit("ERROR: backup manifest is unreadable")
         manifest = json.loads(raw.read().decode("utf-8"))
-        clients = None
-        reservations = None
-        try:
-            reg_member = tf.getmember("payload/var/lib/drlink/registry.json")
-            reg_fh = tf.extractfile(reg_member)
-            if reg_fh is not None:
-                reg = json.loads(reg_fh.read().decode("utf-8"))
-                if isinstance(reg, dict):
-                    clients = len(reg.get("clients") or {})
-                    reserved = reg.get("reserved")
-                    if isinstance(reserved, list):
-                        reservations = len(reserved)
-        except Exception:
-            pass
 except SystemExit:
     raise
 except Exception as exc:
@@ -2362,10 +2346,10 @@ print("  Path        : %s" % archive)
 print("  Created     : %s" % created)
 print("  Version     : %s" % (backup_ver or "unknown"))
 print("  Role        : %s" % role)
-if clients is not None:
-    print("  Managed Hosts: %s" % clients)
-if reservations is not None:
-    print("  Reservations: %s" % reservations)
+held = manifest.get("control_db") or {}
+for label, key in (("Managed Hosts", "managed_hosts"), ("Remote Services", "remote_services")):
+    if isinstance(held, dict) and key in held:
+        print("  %s: %s" % (label, held[key]))
 print()
 print("Backup version    : %s" % (backup_ver or "unknown"))
 print("Installed version : %s" % (installed_ver or "unknown"))
@@ -2385,9 +2369,6 @@ def _load_restore_mod():
         tools_dir.parent / "tools" / "frp-restore",
         Path("/usr/local/sbin/frp-restore"),
     ]
-    env_root = os.environ.get("FRP_SOURCE_ROOT") or os.environ.get("ROOT") or ""
-    if env_root:
-        candidates.insert(0, Path(env_root) / "tools" / "frp-restore")
     seen = set()
     for path in candidates:
         key = str(path)
@@ -3159,7 +3140,6 @@ frpctl_dispatch_canonical() {
       ;;
   esac
   _FRP_CTL_CANON="$result"
-  set +e
   case "$action" in
     show_server_status)
       frpctl_require_server || return 1
@@ -3404,8 +3384,11 @@ frpctl_dispatch_canonical() {
       if [[ -t 0 && -f "$_restore_path" ]]; then
         # An encrypted backup is opened once, for the review and for the restore.
         _restore_private="$(mktemp -d)"
+        # shellcheck disable=SC2064  # the path of now: Ctrl-C or a lost terminal must not leave the opened backup
+        trap "rm -rf -- '$_restore_private'" EXIT
         _restore_path="$(python3 "$(frpctl_backup_seal_module)" open "$_restore_path" "$_restore_private")" || {
           rm -rf -- "$_restore_private"
+          trap - EXIT
           _FRP_CTL_RC=1
           return 0
         }
@@ -3415,7 +3398,7 @@ frpctl_dispatch_canonical() {
       # canonical dispatcher which only exports `_FRP_CTL_RC`.
       frpctl_confirm_restore "$_restore_path" "$_restore_withdraw" || _restore_rc=$?
       if [[ "$_restore_rc" -ne 0 ]]; then
-        [[ -z "$_restore_private" ]] || rm -rf -- "$_restore_private"
+        [[ -z "$_restore_private" ]] || { rm -rf -- "$_restore_private"; trap - EXIT; }
         [[ "$_restore_rc" -eq 3 ]] || _FRP_CTL_RC="$_restore_rc"
         return 0
       fi
@@ -3427,7 +3410,7 @@ frpctl_dispatch_canonical() {
       else
         frpctl_run frp-restore --yes "$_restore_path" || _restore_rc=$?
       fi
-      [[ -z "$_restore_private" ]] || rm -rf -- "$_restore_private"
+      [[ -z "$_restore_private" ]] || { rm -rf -- "$_restore_private"; trap - EXIT; }
       return "$_restore_rc"
       ;;
     doctor)
@@ -3463,12 +3446,10 @@ frpctl_dispatch_canonical() {
       return 0
       ;;
     *)
-      set -e
       return 1
       ;;
   esac
   _FRP_CTL_RC=$?
-  set -e
   return 0
 }
 

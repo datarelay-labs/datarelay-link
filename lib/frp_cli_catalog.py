@@ -623,7 +623,7 @@ def find(tokens, role=None, include_aliases=False):
                                  "publication": ["fqdn","port"], "application": ["http","https"],
                                  "public-scheme": ["http","https"], "tls": ["server","passthrough"],
                                  "origin-host":None,"origin-tls-name":None,"origin-trust":None,
-                                 "move":["start","finish","cancel"],"hostname":["auto"],
+                                 "move":["start","finish","cancel"],
                                  "enabled": False, "disabled": False}
                     if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
                     confirmation="y_n",
@@ -1159,7 +1159,7 @@ def domain_help(topic, role):
             "  New services default to this-host. Optional destination <DEST>, hostname <FQDN|none> (port) or <auto|FQDN> (FQDN).\n"
             "  Existing edits preserve omitted fields.\n"
             "  With publication fqdn the Server serves the hostname at once when web publishing is enabled there.\n"
-            "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
+            "  unset remote-service <NAME>   (asks y/N; --yes answers it)\n"
         )
     if topic == "internet-access":
         if not server:
@@ -1252,12 +1252,17 @@ def domain_help(topic, role):
             "  system support-bundle",
             "  system update product",
             "  system update engine",
+            "  system execution",
+            "  system history",
+            "  system clear",
             "  system uninstall",
         ]
         if server:
             lines.extend(
                 [
                     "  system update check-engine",
+                    "  system update check-rollback",
+                    "  system update rollback",
                     "  system backup",
                     "  system backup validate <PATH>",
                     "  system restore <PATH> [withdraw-execution]",
@@ -2114,7 +2119,7 @@ NAVIGATION_TREE = {
         ("client_sys_resume", "Resume", "Restore automatic startup and start the Agent.", "command", "system resume"),
         ("client_sys_restart", "Restart", "Restart the Agent runtime; active connections may be interrupted.", "command", "system restart"),
         ("client_sys_autostart", "Autostart", "Enable or disable Agent startup after the next boot.", "submenu", "client.agent.autostart"),
-        ("client_sync", "Synchronize Remote Services", "Pull the current Server Remote Service catalog.", "command", "system synchronize"),
+        ("client_sync", "Synchronize Remote Services", "Bring this Agent and the Server to the same state. Pending deletions are applied and connections may be interrupted.", "command", "system synchronize"),
         ("back", "Back", "", "back", None),
     ),
     "client.agent.autostart": (
@@ -2130,15 +2135,14 @@ NAVIGATION_TREE = {
         ("client_cfg_export", "Export Configuration", "Export the current configuration as a ConfigurationBundle.", "command", "system export configuration"),
         ("back", "Back", "", "back", None),
     ),
-    "client.services": (
-        ("client_svc_list", "List Remote Services", "View configured services and their activation status.", "command", "show remote-services"),
-        ("client_svc_add", "Create Remote Service", "Create a new Agent-owned service and review its endpoint settings.", "workflow", "create_remote_service"),
-        ("back", "Back", "", "back", None),
-    ),
     "client.system": (
         ("client_sys_status", "Status", "Show overall product and connection state.", "command", "show status"),
         ("client_sys_info", "Connection Information", "Show the configured Server endpoint and connection details.", "command", "system info"),
         ("client_sys_doctor", "Diagnostics", "Diagnose local configuration and service health.", "command", "system diagnostics"),
+        ("client_sys_proxy", "Proxy", "Show the proxy that this Agent uses to reach the Server.", "command", "show proxy"),
+        ("client_sys_proxy_set", "Set proxy", "Use an HTTP proxy to reach the Server; the connection restarts.", "command", "set proxy"),
+        ("client_sys_proxy_unset", "Remove proxy", "Reach the Server without a proxy; the connection restarts.", "command", "unset proxy"),
+        ("client_sys_execution", "Local execution approval", "Show which accounts of this host AI commands may use; system execution configure changes it.", "command", "system execution"),
         ("client_sys_support", "Support Bundle", "Collect diagnostic information for support.", "command", "system support-bundle"),
         ("client_sys_version", "Version Information", "Show installed product and Relay Engine versions.", "command", "system version"),
         (
@@ -2227,39 +2231,28 @@ NAVIGATION_TREE = {
         ("host_groups_delete", "Delete Managed Host Group", "Delete a group after reference checks and confirmation.", "command", "unset managed-host-group"),
         ("back", "Back", "", "back", None),
     ),
-    "server.clients": (
-        ("server_zt", "Connect a new host", "Start the guided Zero-Touch Agent connection flow.", "workflow", "create_zero_touch"),
-        ("server_clients_list", "List Managed Hosts", "List registered Managed Hosts and their connection state.", "command", "show managed-hosts"),
-        ("server_clients_manage", "View or manage a host", "Inspect a host, its services and addresses, or start retirement.", "command", "show managed-hosts"),
-        ("server_enrollments", "Enrollments", "Create, inspect, revoke or clean up enrollment records.", "submenu", "server.clients.enrollments"),
-        ("back", "Back", "", "back", None),
-    ),
-    "server.clients.groups": (
-        ("back", "Back", "", "back", None),
-    ),
     "server.network_objects": (
         ("server_no_list", "Network Objects", "List registered IP, CIDR and FQDN Network Objects.", "command", "show network-objects"),
         ("server_no_create", "Create Network Object", "Register a named network target for policy and Remote Service selection.", "command", "set network-object"),
+        ("server_no_delete", "Delete Network Object", "Delete one Network Object that no Rule, Group or Remote Service uses.", "command", "unset network-object"),
         ("server_ng_list", "Network Groups", "List named groups of Network Objects.", "command", "show network-groups"),
         ("server_ng_create", "Create Network Group", "Create a named group of existing Network Objects.", "command", "set network-group"),
+        ("server_ng_delete", "Delete Network Group", "Delete one Network Group; its Network Objects remain.", "command", "unset network-group"),
         ("back", "Back", "", "back", None),
     ),
     "server.service_objects": (
         ("server_so_list", "Service Objects", "List named TCP, UDP and Fixed TCP service definitions.", "command", "show service-objects"),
         ("server_so_create", "Create Service Object", "Define a named protocol and port for access rules or Remote Services.", "command", "set service-object"),
+        ("server_so_delete", "Delete Service Object", "Delete one Service Object that no Rule, Group or Remote Service uses.", "command", "unset service-object"),
         ("server_sg_list", "Service Groups", "List groups of Service Objects.", "command", "show service-groups"),
         ("server_sg_create", "Create Service Group", "Create a named group of existing Service Objects.", "command", "set service-group"),
-        ("back", "Back", "", "back", None),
-    ),
-    "server.objects": (
-        ("server_obj_list", "Network Objects", "List registered IP, CIDR and FQDN Network Objects.", "command", "show network-objects"),
-        ("server_obj_create", "Create Network Object", "Register a named network target for policy and Remote Service selection.", "command", "set network-object"),
-        ("server_og_list", "Network Groups", "List named groups of Network Objects.", "command", "show network-groups"),
+        ("server_sg_delete", "Delete Service Group", "Delete one Service Group; its Service Objects remain.", "command", "unset service-group"),
         ("back", "Back", "", "back", None),
     ),
     "server.remote": (
         ("server_ra_list", "Rules", "List Remote Access Rules and their Rule-local state.", "command", "show remote-access"),
         ("server_ra_create", "Create Remote Access rule", "Create or edit one Remote Access Rule; this does not change global enforcement.", "command", "set remote-access"),
+        ("server_ra_delete", "Delete Remote Access rule", "Delete one Remote Access Rule after a review of what changes.", "command", "unset remote-access"),
         ("server_ra_enable", "Enable Enforcement", "Enable global Remote Access enforcement; requests are evaluated against the saved Rules again.", "command", "set remote-access enabled"),
         ("server_ra_disable", "Disable Enforcement (ALLOW ALL)", "Disable global Remote Access enforcement; this means ALLOW ALL: every Remote Access request is allowed and saved Rules are kept but ignored. To turn off one Rule only: set remote-access <RULE> disabled.", "command", "set remote-access disabled"),
         ("server_ra_test", "Test / Explain", "Evaluate a Remote Access request against current policy.", "command", "test remote-access"),
@@ -2269,8 +2262,10 @@ NAVIGATION_TREE = {
         ("server_ai_mcp", "MCP Server Settings", "Configure MCP Server connectivity and execution", "command", "set mcp-server"),
         ("server_ai_identities", "AI Identities", "List AI Identities and authentication status", "command", "show ai-identities"),
         ("server_ai_connect", "Connect or manage AI Identity", "Connect and authenticate an AI client identity.", "command", "set ai-identity"),
+        ("server_ai_identity_delete", "Delete AI Identity", "Delete one AI Identity with its credentials.", "command", "unset ai-identity"),
         ("server_ai_rules", "Access Rules", "List AI Access Rules and their Rule-local state.", "command", "show ai-access"),
         ("server_ai_create_rule", "Create or edit Access Rule", "Create or edit one AI Access Rule; this does not change global enforcement.", "command", "set ai-access"),
+        ("server_ai_delete_rule", "Delete Access Rule", "Delete one AI Access Rule after a review of what changes.", "command", "unset ai-access"),
         ("server_ai_permissions", "Permission Objects / Groups", "Review the permission sets available to AI Access Rules.", "submenu", "server.ai.permissions"),
         ("server_ai_enable", "Enable Enforcement", "Enable global AI Access enforcement; existing Rules remain unchanged.", "command", "set ai-access enabled"),
         ("server_ai_disable", "Disable Enforcement (DENY ALL)", "Disable global AI Access enforcement; this means DENY ALL: every AI Access request is blocked and saved Rules are kept but ignored. This does not edit a Rule. To turn off one Rule only: set ai-access <RULE> disabled.", "command", "set ai-access disabled"),
@@ -2280,7 +2275,11 @@ NAVIGATION_TREE = {
     ),
     "server.ai.permissions": (
         ("server_ai_perm", "Permission Objects", "List named permission sets available to AI Access Rules.", "command", "show permission-objects"),
+        ("server_ai_perm_create", "Create Permission Object", "Name a set of permissions for AI Access Rules.", "command", "set permission-object"),
+        ("server_ai_perm_delete", "Delete Permission Object", "Delete one Permission Object that no Rule or Group uses.", "command", "unset permission-object"),
         ("server_ai_perm_groups", "Permission Groups", "List groups of Permission Objects.", "command", "show permission-groups"),
+        ("server_ai_perm_group_create", "Create Permission Group", "Create a named group of Permission Objects.", "command", "set permission-group"),
+        ("server_ai_perm_group_delete", "Delete Permission Group", "Delete one Permission Group; its Permission Objects remain.", "command", "unset permission-group"),
         ("back", "Back", "", "back", None),
     ),
     "server.clients.enrollments": (
@@ -2291,25 +2290,18 @@ NAVIGATION_TREE = {
         ("server_enroll_delete", "Delete terminal enrollment record", "Remove an expired, consumed or revoked enrollment record.", "workflow", "delete_enrollment"),
         ("back", "Back", "", "back", None),
     ),
-    "server.services": (
-        ("server_svc_list", "List Managed Services", "List Server port mappings with host, service, target and status.", "command", "show managed-services"),
-        ("back", "Back", "", "back", None),
-    ),
     "server.internet": (
         ("server_ia_list", "Rules", "List Internet Access Rules and their Rule-local state.", "command", "show internet-access"),
         ("server_ia_create", "Create Internet Access rule", "Create or edit one Internet Access Rule; this does not change global enforcement.", "command", "set internet-access"),
+        ("server_ia_delete", "Delete Internet Access rule", "Delete one Internet Access Rule after a review of what changes.", "command", "unset internet-access"),
         ("server_ia_enable", "Enable Enforcement", "Enable global Internet Access enforcement; requests are evaluated against the saved Rules again.", "command", "set internet-access enabled"),
         ("server_ia_disable", "Disable Enforcement (DENY ALL)", "Disable global Internet Access enforcement; this means DENY ALL: every Internet Access request is blocked and saved Rules are kept but ignored. To turn off one Rule only: set internet-access <RULE> disabled.", "command", "set internet-access disabled"),
         ("server_ia_test", "Test / Explain", "Evaluate an Internet Access request against current policy.", "command", "test internet-access"),
         ("back", "Back", "", "back", None),
     ),
-    "server.internet.tcp": (
-        ("server_egt_list", "Fixed TCP Service Objects", "List Service Objects that reserve a fixed TCP port.", "command", "show service-objects"),
-        ("server_egt_create", "Create Fixed TCP Service Object", "Define a named TCP port that Remote Services can publish.", "command", "set service-object"),
-        ("back", "Back", "", "back", None),
-    ),
     "server.system": (
         ("server_sys_status", "Status", "Show Server health, configured endpoints and runtime state.", "command", "system status"),
+        ("server_sys_execution", "Local execution approval", "Show which accounts of this Server AI commands may use; system execution configure changes it.", "command", "system execution"),
         ("server_sys_settings", "Server Settings", "Review or configure Server endpoints and hostnames.", "submenu", "server.system.settings"),
         ("server_sys_backup", "Backup & Restore", "Create backups, validate them, or restore Server state.", "submenu", "server.system.backup"),
         ("server_sys_updates", "Updates", "Check or apply Data Relay Link and Relay Engine updates.", "submenu", "server.system.updates"),
@@ -2374,6 +2366,8 @@ NAVIGATION_TREE = {
         ("server_upd_product", "Update Data Relay Link", "Download and install a verified Data Relay Link update.", "command", "system update product"),
         ("server_upd_upstream", "Check upstream relay-engine release", "Check the available upstream Relay Engine release without installing it.", "command", "system update check-engine"),
         ("server_upd_engine", "Update Relay Engine (FRP)", "Download and install a verified Relay Engine update.", "command", "system update engine"),
+        ("server_upd_check_rollback", "Check return to the earlier version", "Read-only: can this Server return to the version before its last update?", "command", "system update check-rollback"),
+        ("server_upd_rollback", "Return to the earlier version", "Return to the version before the last update; asks first and restarts the services.", "command", "system update rollback"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.diagnostics": (
