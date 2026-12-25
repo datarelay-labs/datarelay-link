@@ -296,6 +296,9 @@ class CallbackServerTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
         decide.go.set()
         until(lambda: not server.application._queue._running)
+        # After a decision that hung, the next one waits up to HANGING_SECONDS. The deadline of the product is longer.
+        self.assertGreater(original, plugin.DecisionQueue.HANGING_SECONDS)
+        server.application._queue._deadline = original
         self.assertIs(self.answer(self.open(server, callback("p", "192.0.2.99")))["reject"], False)
 
 
