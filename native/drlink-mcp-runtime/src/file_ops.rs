@@ -266,6 +266,7 @@ pub fn operate(op: u8, path: &[u8], input: &[u8]) -> Result<Output> {
                 if unsafe { libc::fchmod(raw, old.st_mode & 0o777) } < 0 {
                     return Err(DENIED);
                 }
+                keep_acl(fd, leaf, raw)?;
             }
             if unsafe { libc::renameat(fd, tmp.as_ptr(), fd, leaf.as_ptr()) } < 0 {
                 return Err(DENIED);
@@ -288,6 +289,37 @@ pub fn operate(op: u8, path: &[u8], input: &[u8]) -> Result<Output> {
         _ => return Err(DENIED),
     }
     Ok(output)
+}
+
+/// Gives the new file the access list of the old one. Without it the group bits, which are the
+/// mask of a list, would become what the owning group may do, and everybody named in it lose access.
+#[cfg(target_os = "linux")]
+fn keep_acl(parent: RawFd, leaf: &CString, new: RawFd) -> Result<()> {
+    let old = name(&[format!("/proc/self/fd/{parent}/").as_bytes(), leaf.as_bytes()].concat())?;
+    let attribute = c"system.posix_acl_access";
+    let mut list = vec![0u8; 65536];
+    let size =
+        unsafe { libc::lgetxattr(old.as_ptr(), attribute.as_ptr(), list.as_mut_ptr().cast(), list.len()) };
+    if size < 0 {
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ENODATA) | Some(libc::ENOTSUP) => Ok(()),
+            _ => Err(OWNER),
+        };
+    }
+    if unsafe { libc::fsetxattr(new, attribute.as_ptr(), list.as_ptr().cast(), size as usize, 0) } < 0 {
+        return Err(OWNER);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn keep_acl(parent: RawFd, leaf: &CString, new: RawFd) -> Result<()> {
+    let old = open_at(parent, leaf, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK, 0)
+        .map_err(|_| OWNER)?;
+    if unsafe { libc::fcopyfile(old.as_raw_fd(), new, std::ptr::null_mut(), libc::COPYFILE_ACL) } < 0 {
+        return Err(OWNER);
+    }
+    Ok(())
 }
 
 // Same wire-independent implementation for the Agent's already-authorized
@@ -365,6 +397,45 @@ mod tests {
                 after,
                 "{leaf}"
             );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_file_keeps_its_access_list() {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("drlink-acl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("list");
+        std::fs::write(&path, "old").unwrap();
+        // user::rw-, group::---, group:34567:rw-, mask::rw-, other::---
+        let mut list = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1u16, 6u16, u32::MAX),
+            (4, 0, u32::MAX),
+            (8, 6, 34567),
+            (16, 6, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            list.extend(tag.to_le_bytes());
+            list.extend(perm.to_le_bytes());
+            list.extend(id.to_le_bytes());
+        }
+        let target = CString::new(path.to_str().unwrap()).unwrap();
+        let attribute = c"system.posix_acl_access";
+        let set = unsafe {
+            libc::setxattr(target.as_ptr(), attribute.as_ptr(), list.as_ptr().cast(), list.len(), 0)
+        };
+        if set == 0 {
+            assert!(operate(WRITE, path.to_str().unwrap().as_bytes(), b"new").is_ok());
+            let mut now = vec![0u8; 1024];
+            let size = unsafe {
+                libc::getxattr(target.as_ptr(), attribute.as_ptr(), now.as_mut_ptr().cast(), now.len())
+            };
+            assert_eq!(&now[..size.max(0) as usize], &list[..]);
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

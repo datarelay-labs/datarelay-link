@@ -247,6 +247,19 @@ class CallbackServerTests(unittest.TestCase):
         until(lambda: 0 < len(server._incomplete) <= 40)
         self.assertIs(self.answer(self.open(server, callback("p", "192.0.2.1")))["reject"], False)
 
+    def test_a_disk_that_hangs_holds_no_connection_up(self):
+        server = self.serve(Decider())
+        disk = threading.Event()
+        self.addCleanup(disk.set)
+        plugin.ACL.emit_conn_logs = lambda events, cfg=None: (disk.wait(20), self.logged.extend(events))
+        started = time.monotonic()
+        for n in range(5):
+            self.assertIs(self.answer(self.open(server, callback("p", "192.0.2.%d" % n)))["reject"], False)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(self.logged, [])
+        disk.set()
+        until(lambda: len(self.logged) == 5)
+
     def test_a_request_in_pieces_is_one_request_and_a_cut_one_is_refused(self):
         server = self.serve(Decider())
         whole = callback("p", "192.0.2.1")

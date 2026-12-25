@@ -61,7 +61,13 @@ pub(crate) async fn accept(listener: &AsyncFd<OwnedFd>) -> io::Result<OwnedFd> {
             }
             Ok(unsafe { OwnedFd::from_raw_fd(raw) })
         }) {
-            Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // The caller left before it was accepted, or the network of this moment said no.
+            Ok(Err(e)) if matches!(e.raw_os_error(), Some(libc::EINTR | libc::ECONNABORTED | libc::EPROTO
+                | libc::ENETDOWN | libc::ENETUNREACH | libc::EHOSTDOWN | libc::EHOSTUNREACH | libc::ENONET | libc::ENOPROTOOPT)) => continue,
+            // Short of descriptors or memory: connections that end give them back. The listener is sound.
+            Ok(Err(e)) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
             Ok(result) => return result,
             Err(_) => continue,
         }

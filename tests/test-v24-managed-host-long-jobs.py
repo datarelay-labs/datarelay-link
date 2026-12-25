@@ -930,6 +930,53 @@ else:
         self.assertEqual(results,["closed"])
         self.assertFalse(self.sup._input_active)
 
+    def test_native_input_that_waits_is_not_a_storage_failure(self):
+        # The intent of an input lies on the disk while the command does not read.
+        import drlink_agent_jobs
+        self.sup.start("j-slow","sleep 30",owner="p1",host_id="h1",execution_timeout=40)
+        invocation = "2"*32
+        seen = {"InvocationID":invocation,"ActiveState":"active","SubState":"running"}
+        sweeps = []
+        dog = mock.Mock(completed_sweep=sweeps.append)
+        with mock.patch.object(self.sup,"_native_observe",return_value=seen), \
+                mock.patch.object(self.sup,"_native_stop"), mock.patch.object(self.sup,"_cleanup_native_unit"), \
+                mock.patch.object(drlink_agent_jobs,"INPUT_SECONDS",1.5):
+            with self.sup._lock:
+                meta = self.sup._load("j-slow")
+                meta["native"] = {"nonce":"1"*32,"invocation":invocation,"submission_phase":"submitted",
+                                  "boot":Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+                meta["state"] = "RUNNING"
+                self.sup._native_authorities["j-slow"] = (time.monotonic()+30,lambda: True)
+                self.sup._save(meta)
+                self.sup._owner_watchdog = dog
+            results = []
+            def feed():
+                try:
+                    for _ in range(3):
+                        self.sup.input("j-slow","p1",data=b"x"*65536)
+                except JobError as exc:
+                    results.append(exc.code)
+            feeder = threading.Thread(target=feed)
+            feeder.start()
+            end = time.monotonic()+1
+            while not self.sup._input_active and time.monotonic()<end:
+                time.sleep(.01)
+            time.sleep(.3)
+            self.assertTrue(self.sup._input_active)
+            before = len(sweeps)
+            self.assertEqual(self.sup.poll("j-slow","p1")["state"],"RUNNING")
+            with self.sup._lock:
+                self.sup._save(self.sup._load("j-slow"))  # another change of the record does not end the intent
+            self.assertTrue(self.sup._pending_receipt("j-slow").exists())
+            time.sleep(.5)
+            self.assertGreater(len(sweeps),before)
+            feeder.join(5)
+            self.assertEqual(results,["timeout"])
+            self.assertFalse(self.sup._native_storage_fault)
+            self.assertFalse(self.sup._pending_receipt("j-slow").exists())
+            os.killpg(self.sup._procs["j-slow"].pid,signal.SIGKILL)
+            self.assertEqual(self.sup.stop("j-slow","p1")["state"],"STOPPED")
+
     def test_a_folder_without_a_record_does_not_stop_the_service(self):
         self.sup.shutdown_children()
         for name, files in (("j-empty",()),("j-begun",("receipt.pending","meta.tmp"))):

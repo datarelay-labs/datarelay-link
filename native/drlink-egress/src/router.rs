@@ -759,7 +759,8 @@ impl Router {
         let (buf, end) = time::timeout(PREAMBLE, read_head(&mut client)).await??;
         drop(preamble);
         let Some(head) = Head::parse(&buf[..end]) else {
-            return Err(io::ErrorKind::InvalidData.into());
+            eprintln!("web relay: a request head of the frontend cannot be read");
+            return client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 23\r\nConnection: close\r\n\r\nRequest cannot be read\n").await;
         };
         let admitted = if self.verified().await {
             self.admit(&head.host, Serve::Http, head.source, false)
@@ -768,9 +769,10 @@ impl Router {
         };
         let ticket = match (admitted, self.scheme(&head.host)) {
             (Ok(_), Some(Scheme::Https)) if !head.secure => {
-                let reply = format!("HTTP/1.1 308 Permanent Redirect\r\nLocation: https://{}{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    head.host, head.target());
-                return client.write_all(reply.as_bytes()).await;
+                let mut reply = format!("HTTP/1.1 308 Permanent Redirect\r\nLocation: https://{}", head.host).into_bytes();
+                reply.extend_from_slice(head.target());
+                reply.extend_from_slice(b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return client.write_all(&reply).await;
             }
             (Ok(_), Some(Scheme::Http)) if head.secure => {
                 self.record(&head.host, head.source, Some(Refusal::Unknown));
@@ -1019,42 +1021,51 @@ async fn read_head(client: &mut UnixStream) -> io::Result<(Vec<u8>, usize)> {
     }
 }
 
+/// The bytes of a request stay as the visitor sent them: a path or a field in an older
+/// encoding is valid HTTP. Only what the relay itself reads has to be text.
 struct Head<'a> {
-    request: &'a str,
-    fields: Vec<(&'a str, &'a str)>,
+    request: &'a [u8],
+    fields: Vec<(&'a [u8], &'a [u8])>,
     host: String,
     source: IpAddr,
     secure: bool,
 }
 
 impl<'a> Head<'a> {
-    fn target(&self) -> &str {
-        self.request.split(' ').nth(1).filter(|t| t.starts_with('/')).unwrap_or("/")
+    fn target(&self) -> &[u8] {
+        self.request.split(|b| *b == b' ').nth(1).filter(|t| t.starts_with(b"/")).unwrap_or(b"/")
     }
 
     fn parse(head: &'a [u8]) -> Option<Self> {
-        let mut lines = std::str::from_utf8(head).ok()?.trim_end_matches("\r\n").split("\r\n");
-        let request = lines.next()?;
+        let (mut rest, mut lines) = (head, Vec::new());
+        while let Some(at) = rest.windows(2).position(|w| w == b"\r\n") {
+            if at > 0 {
+                lines.push(&rest[..at]);
+            }
+            rest = &rest[at + 2..];
+        }
+        let (request, lines) = lines.split_first()?;
         let (mut host, mut source, mut secure, mut fields) = (None, None, None, Vec::new());
         for line in lines {
-            let (name, value) = line.split_once(':')?;
-            let value = value.trim();
-            if name.is_empty() || name.contains([' ', '\t']) {
+            let at = line.iter().position(|b| *b == b':')?;
+            let (name, value) = (&line[..at], line[at + 1..].trim_ascii());
+            if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
                 return None;
             }
-            if name.eq_ignore_ascii_case("x-drlink-source") {
-                if source.replace(value.parse::<IpAddr>().ok()?).is_some() {
+            let text = || std::str::from_utf8(value).ok().filter(|v| v.is_ascii());
+            if name.eq_ignore_ascii_case(b"x-drlink-source") {
+                if source.replace(text()?.parse::<IpAddr>().ok()?).is_some() {
                     return None;
                 }
                 continue;
             }
-            if name.eq_ignore_ascii_case("x-drlink-scheme") {
-                if secure.replace(match value { "https" => true, "http" => false, _ => return None }).is_some() {
+            if name.eq_ignore_ascii_case(b"x-drlink-scheme") {
+                if secure.replace(match text()? { "https" => true, "http" => false, _ => return None }).is_some() {
                     return None;
                 }
                 continue;
             }
-            if name.eq_ignore_ascii_case("host") && host.replace(value.to_ascii_lowercase()).is_some() {
+            if name.eq_ignore_ascii_case(b"host") && host.replace(text()?.to_ascii_lowercase()).is_some() {
                 return None;
             }
             fields.push((name, value));
@@ -1068,20 +1079,20 @@ impl<'a> Head<'a> {
     }
 
     fn forward(&self, origin_host: Option<&str>) -> Vec<u8> {
-        let mut out = String::with_capacity(1024);
-        out.push_str(self.request);
+        let mut out = Vec::with_capacity(1024);
+        out.extend_from_slice(self.request);
         for (name, value) in &self.fields {
             let value = match origin_host {
-                Some(host) if name.eq_ignore_ascii_case("host") => host,
+                Some(host) if name.eq_ignore_ascii_case(b"host") => host.as_bytes(),
                 _ => value,
             };
-            out.push_str("\r\n");
-            out.push_str(name);
-            out.push_str(": ");
-            out.push_str(value);
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(name);
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value);
         }
-        out.push_str("\r\n\r\n");
-        out.into_bytes()
+        out.extend_from_slice(b"\r\n\r\n");
+        out
     }
 }
 

@@ -91,7 +91,7 @@ ALLOCATOR_MAX_PER_SOURCE = 24
 # A download has half of the places at most and the time that the installers allow for it.
 ALLOCATOR_ARTIFACT_DOWNLOADS = threading.BoundedSemaphore(ALLOCATOR_MAX_CONCURRENT // 2)
 ALLOCATOR_ARTIFACT_TIMEOUT_SEC = 130
-# Slowest request body that is accepted, in bytes per second.
+# Slowest transfer that is accepted, in bytes per second.
 ALLOCATOR_MIN_BODY_RATE = 32 * 1024
 _REQUEST_SLOTS = threading.BoundedSemaphore(ALLOCATOR_MAX_CONCURRENT)
 # Installer relays are long-lived and share the allocator worker pool with
@@ -1230,6 +1230,10 @@ def bootstrap_ticket_is_active_unused(record, now=None):
     return True
 
 
+# Ports that one Managed Host can reserve; the range serves all of them.
+MAX_SERVICES_PER_HOST = 64
+
+
 def count_active_unused_bootstrap_tickets(bootstrap_dir, now=None):
     """Count valid unused (not consumed/revoked/expired) Zero-Touch tickets."""
     bootstrap_dir = Path(bootstrap_dir)
@@ -1243,9 +1247,11 @@ def count_active_unused_bootstrap_tickets(bootstrap_dir, now=None):
         try:
             record = load_json(path)
         except (OSError, ValueError, UnicodeError) as exc:
-            # Capacity must not be understated when persisted ticket state is
-            # unreadable. Refuse issuance until the operator repairs the file.
-            raise RuntimeError('cannot read bootstrap ticket %s; refusing capacity calculation' % path) from exc
+            # It counts as one that can still be used, so the capacity is never
+            # understated. One damaged file does not stop all enrollments.
+            print('WARNING: cannot read bootstrap ticket %s (%s)' % (path, type(exc).__name__), file=sys.stderr, flush=True)
+            count += 1
+            continue
         if bootstrap_ticket_is_active_unused(record, now=now):
             count += 1
     return count
@@ -1299,6 +1305,7 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
     now_iso = now_iso or utc_now_iso()
     revoked = []
     write_failures = []
+    unreadable = []
     try:
         entries = list(bootstrap_dir.glob('*.json'))
     except OSError as exc:
@@ -1307,7 +1314,8 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
         try:
             record = load_json(path)
         except (OSError, ValueError, UnicodeError) as exc:
-            raise RuntimeError('cannot read bootstrap ticket %s; refusing batch revocation' % path) from exc
+            unreadable.append('%s (%s)' % (path, type(exc).__name__))
+            continue
         if not isinstance(record, dict):
             continue
         if str(record.get('batch_id') or '') != batch_id:
@@ -1327,6 +1335,9 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
             'failed to persist %d bootstrap ticket revocation(s); refusing to report batch revocation success '
             '(error_types=%s)' % (len(write_failures), kinds)
         ) from None
+    if unreadable:
+        raise RuntimeError('%d ticket(s) of the batch were revoked. Tickets that cannot be read may belong to it as well; '
+                           'remove these files: %s' % (len(revoked), ', '.join(unreadable)))
     return revoked
 
 
@@ -2545,12 +2556,6 @@ class Allocator:
         """
         path = Path(self.registry_file)
         if not path.exists():
-            legacy = path.parent.parent / 'registry.json'
-            if path.name == 'client-inventory.json' and legacy.is_file():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                import shutil
-                shutil.copy2(legacy, path)
-        if not Path(self.registry_file).exists():
             raise RegistrySchemaError(
                 'client inventory projection is missing (rebuild from SQLite control plane)'
             )
@@ -2761,14 +2766,6 @@ class Allocator:
                 reserved.append(int(remote_port))
                 state['reserved'] = reserved
             self.save_registry(state)
-            # Mirror legacy registry.json when the live inventory path differs.
-            try:
-                live = Path(self.registry_file).resolve()
-                legacy = live.parent.parent / 'registry.json'
-                if legacy != live and legacy.parent.is_dir():
-                    atomic_write_json(str(legacy), state)
-            except OSError:
-                pass
             return {
                 'proxy_id': sid,
                 'remote_port': int(remote_port),
@@ -2809,13 +2806,6 @@ class Allocator:
                     state['reserved'] = reserved
             client['services'] = services
             self.save_registry(state)
-            try:
-                live = Path(self.registry_file).resolve()
-                legacy = live.parent.parent / 'registry.json'
-                if legacy != live and legacy.parent.is_dir():
-                    atomic_write_json(str(legacy), state)
-            except OSError:
-                pass
             return {'released_port': released, 'proxy_id': sid}
 
     def enrollment_path(self, enrollment_id):
@@ -3021,7 +3011,7 @@ class Allocator:
     def _invalid_ticket_response(self):
         return 403, api_error('bootstrap ticket is invalid', 'BOOTSTRAP_TICKET_INVALID')
 
-    def entry_rate_limited(self, source, now=None):
+    def entry_rate_limited(self, source, now=None, *, locator=''):
         # Bound both per-peer and aggregate work, including unsuccessful GETs.
         # A fixed-size window cannot accumulate unbounded attacker state.
         window = int((time.monotonic() if now is None else now) // 60)
@@ -3030,15 +3020,24 @@ class Allocator:
                 self._entry_rate_window = window
                 self._entry_rate_total = 0
                 self._entry_rate_sources.clear()
-            if self._entry_rate_total >= 600:
-                return True
+            crowded = self._entry_rate_total >= 600
             key = str(source or 'unknown')
             hits = self._entry_rate_sources.get(key, 0)
             if hits >= 60:
                 return True
-            self._entry_rate_sources[key] = hits + 1
-            self._entry_rate_total += 1
-            return False
+            if not crowded:
+                self._entry_rate_sources[key] = hits + 1
+                self._entry_rate_total += 1
+                return False
+        # Strangers who guess use up the total. Who holds a command that works still gets in.
+        try:
+            known = bool(locator) and ZT.BOOTSTRAP_LOCATOR_RE.fullmatch(locator) and self._entry_active_ticket(locator)[0]
+        except (OSError, ValueError):
+            known = False
+        if known:
+            with self._entry_rate_lock:
+                self._entry_rate_sources[key] = self._entry_rate_sources.get(key, 0) + 1
+        return not known
 
     def _entry_active_ticket(self, locator, *, allow_completed=False):
         idx = resolve_entry_locator(self.bootstrap_dir, '/' + locator)
@@ -3605,23 +3604,27 @@ class Allocator:
         if not enrollment_id:
             return True
         try:
-            entries = list(self.bootstrap_dir.glob('*.json'))
-        except OSError:
+            named = (self.load_enrollment(enrollment_id)[0] or {}).get('entry_ticket_id')
+            entries = [self.bootstrap_path(named)] if named else list(self.bootstrap_dir.glob('*.json'))
+        except (OSError, ValueError, UnicodeError, AttributeError):
+            return False
+        if None in entries:
             return False
         now_iso = utc_now_iso()
         for path in entries:
             try:
                 record = load_json(path)
             except (OSError, ValueError, UnicodeError) as exc:
-                # Unknown ticket state may include the enrollment being
-                # completed; do not report success while a reusable ticket
-                # could not be inspected.
+                # The ticket of this enrollment has to be used up before it
+                # counts. One that nobody named belongs to another enrollment.
                 print(
                     'cannot inspect bootstrap ticket during enrollment completion (%s)'
                     % type(exc).__name__,
                     flush=True,
                 )
-                return False
+                if named:
+                    return False
+                continue
             if not isinstance(record, dict):
                 continue
             if str(record.get('enrollment_id') or '') != str(enrollment_id):
@@ -3910,9 +3913,9 @@ class Allocator:
         status = self.mgmt_status(client)
         if status == 'revoked':
             return (
-                "this client's management identity has been revoked. "
-                'Run the server enrollment command to create a new Enrollment Code, '
-                'then re-enroll this client.'
+                "this client's management identity has been revoked. On the Server remove the host "
+                '(sudo drlink unset managed-host <HOST>), create a new enrollment command, '
+                'and run it on this client.'
             ), None, None
         if status != 'enrolled' or not client.get('mgmt_pubkey'):
             return 'this client does not have a management identity', None, None
@@ -4100,6 +4103,55 @@ class Allocator:
                 return None, 'enrollment code already used'
             allocated.append({'id': spec['id'], 'remote_port': remote_port})
         return allocated, None
+
+    def reserve_services(self, state, client, requested):
+        """Return (services of the host, ports of the requested ones, refusal)."""
+        existing_services = enrollment_service_projection(
+            client.get('services'), requested,
+        )
+        # Switched-off services keep their ports, so new names add up.
+        reserved = {sid for sid, rec in existing_services.items() if coerce_port(rec.get('remote_port')) is not None}
+        added = {svc['id'] for svc in requested} - reserved
+        if added and len(reserved | added) > MAX_SERVICES_PER_HOST:
+            return None, None, (
+                'this Managed Host has reserved ports for %d Remote Services and %d are possible. Delete services '
+                'that are no longer used' % (len(reserved), MAX_SERVICES_PER_HOST))
+        used = self.used_ports(state)
+        updated = {}
+        requested_ids = {svc['id'] for svc in requested}
+
+        for sid, rec in existing_services.items():
+            if sid in requested_ids:
+                continue
+            kept = dict(rec)
+            kept['enabled'] = False
+            updated[sid] = kept
+
+        allocated = []
+        for spec in requested:
+            sid = spec['id']
+            previous = existing_services.get(sid) or {}
+            remote_port = coerce_port(previous.get('remote_port'))
+            if remote_port is None:
+                remote_port = self.allocate_port(used)
+                used.add(remote_port)
+            stored = {
+                'name': spec['name'],
+                'protocol': 'tcp',
+                'local_ip': spec['local_ip'],
+                'local_port': spec['local_port'],
+                'remote_port': remote_port,
+                'preset': spec['preset'],
+                'enabled': True,
+            }
+            if 'health_check' in spec:
+                stored['health_check'] = spec['health_check']
+            updated[sid] = stored
+            allocated.append({
+                'id': sid,
+                'remote_port': remote_port,
+            })
+        return updated, allocated, None
 
     def reconcile_client_registry(self, machine_id, headers, body, peer_host=None):
         registry_service_ids = []
@@ -4502,45 +4554,9 @@ class Allocator:
                             label=(record or {}).get('label'),
                             note=(record or {}).get('note'),
                         )
-                        existing_services = enrollment_service_projection(
-                            client.get('services'), requested,
-                        )
-                        used = self.used_ports(state)
-                        updated = {}
-                        requested_ids = {svc['id'] for svc in requested}
-
-                        for sid, rec in existing_services.items():
-                            if sid in requested_ids:
-                                continue
-                            kept = dict(rec)
-                            kept['enabled'] = False
-                            updated[sid] = kept
-
-                        allocated = []
-                        for spec in requested:
-                            sid = spec['id']
-                            previous = existing_services.get(sid) or {}
-                            remote_port = coerce_port(previous.get('remote_port'))
-                            if remote_port is None:
-                                remote_port = self.allocate_port(used)
-                                used.add(remote_port)
-                            stored = {
-                                'name': spec['name'],
-                                'protocol': 'tcp',
-                                'local_ip': spec['local_ip'],
-                                'local_port': spec['local_port'],
-                                'remote_port': remote_port,
-                                'preset': spec['preset'],
-                                'enabled': True,
-                            }
-                            if 'health_check' in spec:
-                                stored['health_check'] = spec['health_check']
-                            updated[sid] = stored
-                            allocated.append({
-                                'id': sid,
-                                'remote_port': remote_port,
-                            })
-
+                        updated, allocated, limit_error = self.reserve_services(state, client, requested)
+                        if limit_error:
+                            return 409, api_error(limit_error, 'SERVICE_LIMIT')
                         client['services'] = updated
                         self.save_registry(state)
 
@@ -4656,45 +4672,9 @@ class Allocator:
                         if ident_error:
                             return 400, api_error(ident_error, 'AUTH_FAILED')
 
-                        existing_services = enrollment_service_projection(
-                            client.get('services'), requested,
-                        )
-                        used = self.used_ports(state)
-                        updated = {}
-                        requested_ids = {svc['id'] for svc in requested}
-
-                        for sid, rec in existing_services.items():
-                            if sid in requested_ids:
-                                continue
-                            kept = dict(rec)
-                            kept['enabled'] = False
-                            updated[sid] = kept
-
-                        allocated = []
-                        for spec in requested:
-                            sid = spec['id']
-                            previous = existing_services.get(sid) or {}
-                            remote_port = coerce_port(previous.get('remote_port'))
-                            if remote_port is None:
-                                remote_port = self.allocate_port(used)
-                                used.add(remote_port)
-                            stored = {
-                                'name': spec['name'],
-                                'protocol': 'tcp',
-                                'local_ip': spec['local_ip'],
-                                'local_port': spec['local_port'],
-                                'remote_port': remote_port,
-                                'preset': spec['preset'],
-                                'enabled': True,
-                            }
-                            if 'health_check' in spec:
-                                stored['health_check'] = spec['health_check']
-                            updated[sid] = stored
-                            allocated.append({
-                                'id': sid,
-                                'remote_port': remote_port,
-                            })
-
+                        updated, allocated, limit_error = self.reserve_services(state, client, requested)
+                        if limit_error:
+                            return 409, api_error(limit_error, 'SERVICE_LIMIT')
                         client['services'] = updated
                         if initial_enrollment:
                             enrollment_journal_path = self.enrollment_transaction_path(
@@ -5383,7 +5363,7 @@ def make_handler(allocator):
             if ZT is None or not ZT.BOOTSTRAP_LOCATOR_RE.fullmatch(path[1:]):
                 return False
             source = CREG.request_source_ip(self.client_address[0], self.headers)
-            if allocator.entry_rate_limited(source):
+            if allocator.entry_rate_limited(source, locator=path[1:]):
                 self._send_bootstrap_headers(429, 'text/plain; charset=utf-8', 'bootstrap unavailable\n')
                 return True
             # Never accept a query, encoded path or client-selected platform.
@@ -5447,7 +5427,12 @@ def make_handler(allocator):
                     return True
             try:
                 data = file_path.read_bytes()
-                self._transfer_must_end_in(ALLOCATOR_ARTIFACT_TIMEOUT_SEC)
+                # One limit for the whole file. The limit for a single write would end a slow line
+                # whose buffer takes longer than that to make room.
+                limit = ALLOCATOR_ARTIFACT_TIMEOUT_SEC + len(data) / ALLOCATOR_MIN_BODY_RATE
+                self._transfer_must_end_in(limit)
+                usual = self.connection.gettimeout()
+                self.connection.settimeout(limit)
                 self.send_response(200)
                 self.send_header('Content-Type', QA.content_type_for(file_path))
                 self.send_header('Content-Length', str(len(data)))
@@ -5455,6 +5440,7 @@ def make_handler(allocator):
                 self.send_header('Cache-Control', 'no-store')
                 self.end_headers()
                 self.wfile.write(data)
+                self.connection.settimeout(usual)
                 self._transfer_must_end_in(None)
             finally:
                 ALLOCATOR_ARTIFACT_DOWNLOADS.release()
@@ -5810,11 +5796,12 @@ def make_handler(allocator):
                         return
                     if path in ('/bootstrap/entry/request', '/bootstrap/entry/redeem'):
                         source = CREG.request_source_ip(self.client_address[0], self.headers)
-                        if self.path != path or allocator.entry_rate_limited(source):
+                        payload = json.loads(body.decode('utf-8'))
+                        named = payload.get('locator') if isinstance(payload, dict) else None
+                        if self.path != path or allocator.entry_rate_limited(source, locator=named if isinstance(named, str) else ''):
                             self._send_bootstrap_headers(429, 'application/json',
                                 json.dumps(api_error('bootstrap unavailable', 'BOOTSTRAP_RATE_LIMIT')))
                             return
-                        payload = json.loads(body.decode('utf-8'))
                         handler = (allocator.request_entry_registration if path.endswith('/request')
                                    else allocator.redeem_entry_registration)
                         code, result = handler(payload)
@@ -6094,7 +6081,7 @@ def watch_database_integrity(root, interval=3600.0):
             except Exception as exc:
                 problem = str(exc) or type(exc).__name__
             if problem:
-                print('ERROR: Control DB: %s. Run: sudo drlink system doctor' % problem, flush=True)
+                print('ERROR: Control DB: %s. Run: sudo drlink system diagnostics' % problem, flush=True)
     threading.Thread(target=look, name='drlink-db-integrity', daemon=True).start()
 
 

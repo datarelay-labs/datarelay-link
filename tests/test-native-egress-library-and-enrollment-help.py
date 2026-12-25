@@ -62,6 +62,30 @@ class StaticPublicContract(unittest.TestCase):
             self.assertEqual(entries[(32, 0xffffffff)], 0)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750)
 
+    def test_sharing_the_open_database_keeps_its_locks(self):
+        import sqlite3
+        sys.path.insert(0, str(ROOT / "lib"))
+        import frp_egress_control as control
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "drlink.db"
+            conn = sqlite3.connect(db, isolation_level=None)
+            self.addCleanup(conn.close)
+            conn.execute("CREATE TABLE t(a)")
+            conn.execute("BEGIN IMMEDIATE")
+            with mock.patch.object(control.os, "chown"):
+                control._share(db, os.getgid(), 0o640)
+            self.assertEqual(stat.S_IMODE(db.stat().st_mode), 0o640)
+            other = subprocess.run(
+                [sys.executable, "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1],timeout=0,isolation_level=None)\n"
+                 "try: c.execute('BEGIN IMMEDIATE'); print('taken')\nexcept sqlite3.OperationalError as e: print(e)", str(db)],
+                capture_output=True, text=True, timeout=20)
+            self.assertIn("locked", other.stdout, other.stderr)
+            link = Path(tmp) / "link"
+            link.symlink_to(db)
+            with self.assertRaises(OSError):
+                control._share(link, os.getgid(), 0o644)
+            self.assertEqual(stat.S_IMODE(db.stat().st_mode), 0o640)
+
     def test_a_replaced_configuration_file_is_readable_for_its_group_before_it_takes_the_name(self):
         sys.path.insert(0, str(ROOT / "lib"))
         import frp_control_locks as locks

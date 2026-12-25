@@ -1451,12 +1451,19 @@ def test_ticket_completion_read_failure_log_excludes_path_and_raw_error():
     try:
         _ticket, _enrollment, record = env.issue()
         MOD.load_json = fail_ticket_read
+        named = {'entry_ticket_id': record.get('id') or record.get('ticket_id') or 'a' * 16}
+        env.allocator.load_enrollment = lambda enrollment_id: (
+            (named if enrollment_id == record['enrollment_id'] else {}), None)
         with redirect_stdout(output):
             completed = env.allocator.complete_bootstrap_for_enrollment(
                 record['enrollment_id'], 'fixture-machine'
             )
         if completed:
             fail('ticket completion accepted unreadable ticket state')
+            return
+        # A ticket that nobody named must not keep other hosts out.
+        if not env.allocator.complete_bootstrap_for_enrollment('0' * 16, 'fixture-machine'):
+            fail('an unreadable foreign ticket stops an enrollment')
             return
         message = output.getvalue()
         if 'PermissionError' not in message or 'fixture sensitive path' in message:

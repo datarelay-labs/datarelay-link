@@ -142,6 +142,14 @@ fn retryable(error: &io::Error) -> bool {
     )
 }
 
+/// Which side a socket error speaks of, when it says that the peer is gone.
+fn ended(error: &io::Error, side: Outcome) -> Outcome {
+    match error.raw_os_error() {
+        Some(libc::ECONNRESET | libc::EPIPE | libc::ECONNABORTED | libc::ETIMEDOUT) => side,
+        _ => Outcome::IoError,
+    }
+}
+
 enum Event {
     ClientRead(io::Result<()>),
     UpstreamRead(io::Result<()>),
@@ -316,7 +324,7 @@ where
                         last_data = Instant::now();
                     }
                     Err(e) if retryable(&e) => continue,
-                    Err(_) => break Outcome::IoError,
+                    Err(e) => break ended(&e, Outcome::ClientClosed),
                 }
             }
             Event::UpstreamRead(Ok(())) => {
@@ -334,7 +342,7 @@ where
                         last_data = Instant::now();
                     }
                     Err(e) if retryable(&e) => continue,
-                    Err(_) => break Outcome::IoError,
+                    Err(e) => break ended(&e, Outcome::UpstreamClosed),
                 }
             }
             Event::ClientWrite(Ok(())) => match client.try_write(u2c.pending()) {
@@ -345,7 +353,7 @@ where
                     last_data = Instant::now();
                 }
                 Err(e) if retryable(&e) => continue,
-                Err(_) => break Outcome::IoError,
+                Err(e) => break ended(&e, Outcome::ClientClosed),
             },
             Event::UpstreamWrite(Ok(())) => match upstream.try_write(c2u.pending()) {
                 Ok(0) => break Outcome::IoError,
@@ -355,8 +363,11 @@ where
                     last_data = Instant::now();
                 }
                 Err(e) if retryable(&e) => continue,
-                Err(_) => break Outcome::IoError,
+                Err(e) => break ended(&e, Outcome::UpstreamClosed),
             },
+            Event::ClientRead(Err(e)) | Event::ClientWrite(Err(e)) => break ended(&e, Outcome::ClientClosed),
+            Event::UpstreamRead(Err(e)) | Event::UpstreamWrite(Err(e)) => break ended(&e, Outcome::UpstreamClosed),
+            #[allow(unreachable_patterns)]
             _ => break Outcome::IoError,
         }
         gauge.update(c2u.len() + u2c.len());

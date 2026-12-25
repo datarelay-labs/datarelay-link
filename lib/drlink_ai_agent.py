@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import json
 import locale
 import logging
@@ -17,6 +18,7 @@ import random
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -132,6 +134,27 @@ def prepare_native_file_path(action, path, patterns):
 FILE_OWNER_ERROR = "the file belongs to another account or group, and this account cannot keep that; nothing was written"
 
 
+def keep_acl(dir_fd, name, new_fd):
+    """Give the new file the access list of the old one.
+
+    Without it the group bits, which are the mask of a list, would become what the
+    owning group may do, and everybody named in the list would lose access.
+    """
+    attribute = "system.posix_acl_access"
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        acl = os.getxattr("/proc/self/fd/%d/%s" % (dir_fd, name), attribute, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno in (errno.ENODATA, errno.ENOTSUP):
+            return
+        raise ControlPlaneError(FILE_OWNER_ERROR) from None
+    try:
+        os.setxattr(new_fd, attribute, acl)
+    except OSError:
+        raise ControlPlaneError(FILE_OWNER_ERROR) from None
+
+
 def native_file_result(action, path, payload, status, data, truncated):
     if status == -2 and action in ("read_file","download_file","delete_file"):
         raise LocalFileNotFound("File does not exist")
@@ -235,6 +258,7 @@ def write_file(path: str, content: bytes, patterns: list[str]) -> dict:
                         except OSError:
                             raise ControlPlaneError(FILE_OWNER_ERROR) from None
                     os.fchmod(fd, existing.st_mode & 0o777)
+                    keep_acl(dir_fd, raw.name, fd)
             finally:
                 os.close(fd)
             if existing is not None:

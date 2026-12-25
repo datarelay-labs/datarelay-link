@@ -209,24 +209,37 @@ class SetupPool:
         self._slots = threading.BoundedSemaphore(workers)
         self._lock = threading.Lock()
         self._closed = False
+        self._share, self._sources = max(1, workers // 4), {}
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="egress-setup")
 
-    def submit(self, prepare, *args):
+    def submit(self, prepare, *args, source=None):
+        """One source has at most a quarter of the workers: its silent connections must not stop all others."""
+        def release():
+            self._slots.release()
+            if source is not None:
+                with self._lock:
+                    left = self._sources.pop(source, 1) - 1
+                    if left:
+                        self._sources[source] = left
+
         with self._lock:
-            if self._closed or not self._slots.acquire(blocking=False):
+            if (self._closed or self._sources.get(source, 0) >= self._share
+                    or not self._slots.acquire(blocking=False)):
                 return False
+            if source is not None:
+                self._sources[source] = self._sources.get(source, 0) + 1
             def run():
                 try:
                     prepare(*args)
                 finally:
-                    self._slots.release()
-            try:
-                self._pool.submit(run)
-            except Exception:
-                self._slots.release()
-                return False
-            return True
+                    release()
+        try:
+            self._pool.submit(run)
+        except Exception:
+            release()
+            return False
+        return True
 
     def close(self):
         with self._lock:

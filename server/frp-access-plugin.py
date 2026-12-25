@@ -570,12 +570,13 @@ class AccessCallbacks:
 
     def __init__(self, cache, plugin_path):
         self._cache, self._plugin_path = cache, plugin_path.rstrip("/")
-        self._server = self._queue = self._undecided = None
+        self._server = self._queue = self._undecided = self._decided = None
         self._health_slots = threading.BoundedSemaphore(self.HEALTH_CHECKS)
         self._refused, self._report_at = Counter(), 0.0
 
     def attach(self, server):
         self._server = server
+        self._decided = DecidedLog()
         self._undecided = UndecidedLog(lambda: getattr(self._cache, "cfg", None))
         self._queue = DecisionQueue(lambda asked: _decide_together(self._cache, asked), self._answer,
                                     deciders=ACCESS_DB_MAX_CONCURRENT, limit=server.max_waiting,
@@ -584,8 +585,9 @@ class AccessCallbacks:
     def close(self):
         if self._queue is not None:
             self._queue.close()
-        if self._undecided is not None:
-            self._undecided.close()
+        for log in (self._decided, self._undecided):
+            if log is not None:
+                log.close()
 
     def tick(self, now):
         overdue, next_deadline = self._queue.expire(now)
@@ -648,12 +650,8 @@ class AccessCallbacks:
         self._refuse(req, "server busy")
 
     def _answer(self, answered, cfg):
-        """Record and answer decided connections (on a decision thread)."""
-        try:
-            if ACL is not None:  # logging must not affect allow/deny
-                ACL.emit_conn_logs([verdict for _ticket, verdict in answered if verdict is not None], cfg=cfg)
-        except Exception as exc:
-            _LOG.warning("access decision connection log failed (%s)", type(exc).__name__)
+        """Answer and record decided connections (on a decision thread). The visitor does not wait for the disk."""
+        self._decided.add([verdict for _ticket, verdict in answered if verdict is not None], cfg)
         for ticket, verdict in answered:
             if verdict is None:  # the decision failed: there is no verdict to log
                 self._undecided.add(ticket.path[1], str(ticket.path[2]), RP.REASON_AUTHORIZATION_ERROR)
@@ -700,6 +698,52 @@ class AccessCallbacks:
                 "published_services": int(state.get("services") or 0), "authority": "sqlite"}
         finally:
             _release_plane(self._cache, plane)
+
+
+class DecidedLog:
+    """Writes the decisions to the access log on a thread of its own, in their order.
+
+    A disk that does not answer holds this thread only. Beyond ``LIMIT`` waiting lines the oldest are left out and
+    counted; ``close`` waits for what is there.
+    """
+    LIMIT = 20000
+
+    def __init__(self):
+        self._cond, self._lines, self._cfg = threading.Condition(), deque(), None
+        self._lost, self._closed = 0, False
+        self._thread = threading.Thread(target=self._run, name="drlink-access-decided", daemon=True)
+        self._thread.start()
+
+    def add(self, verdicts, cfg):
+        with self._cond:
+            self._lines.extend(verdicts)
+            self._cfg = cfg
+            while len(self._lines) > self.LIMIT:
+                self._lines.popleft()
+                self._lost += 1
+            self._cond.notify_all()
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        self._thread.join(timeout=5)
+
+    def _run(self):
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._closed or self._lines)
+                if not self._lines:
+                    return
+                lines, cfg, lost, self._lost = list(self._lines), self._cfg, self._lost, 0
+                self._lines.clear()
+            if lost:
+                _LOG.warning("access log: %d decisions were not recorded because the disk is too slow", lost)
+            try:
+                if ACL is not None:
+                    ACL.emit_conn_logs(lines, cfg=cfg)
+            except Exception as exc:
+                _LOG.warning("access decision connection log failed (%s)", type(exc).__name__)
 
 
 class UndecidedLog:

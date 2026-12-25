@@ -329,15 +329,19 @@ def _share(path: Path, gid: int, mode: int) -> None:
 
     A service can put anything into its own log directory. Only a plain file
     with one name, or a directory, is changed; a link is refused.
+
+    The file is not opened for reading: SQLite holds its locks for the process,
+    and closing any ordinary descriptor of the database would drop them all.
     """
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY | os.O_NONBLOCK) | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
+        held = "/proc/self/fd/%d" % fd if hasattr(os, "O_PATH") else fd
         info = os.fstat(fd)
         if not stat.S_ISDIR(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1):
             raise OSError(errno.EPERM, "neither a directory nor a plain file with one name")
         name = "system.posix_acl_access"
         try:
-            acl = os.getxattr(fd, name) if name in os.listxattr(fd) else b""
+            acl = os.getxattr(held, name) if name in os.listxattr(held) else b""
         except (AttributeError, OSError):
             acl = b""               # no extended attributes, so no ACL either
         wanted = acl[:4] + b"".join(
@@ -345,10 +349,10 @@ def _share(path: Path, gid: int, mode: int) -> None:
             for tag, perm, who in struct.iter_unpack("<HHI", acl[4:]))
         if acl == wanted and (info.st_uid, info.st_gid, info.st_mode & 0o7777) == (0, gid, mode):
             return
-        os.fchown(fd, 0, gid)
+        os.chown(held, 0, gid)
         if acl != wanted:
-            os.setxattr(fd, name, wanted)
-        os.fchmod(fd, mode)
+            os.setxattr(held, name, wanted)
+        os.chmod(held, mode)
     finally:
         os.close(fd)
 

@@ -604,6 +604,10 @@ class JobSupervisor:
     def _pending_receipt(self,key):
         return self._dir(key)/'receipt.pending'
 
+    def _receipt_in_doubt(self,key):
+        """An intent that nobody at work here owns. The caller holds the lock."""
+        return key not in self._input_active and self._pending_receipt(key).exists()
+
     def _mark_native_pending(self,key):
         # Durable dirty intent precedes any replacement or irreversible stdin
         # operation. A surviving marker cannot authorize terminal success.
@@ -634,9 +638,12 @@ class JobSupervisor:
                 # A crash before marker unlink fsync may only cause a safe
                 # conservative UNKNOWN on recovery, never fabricated DONE.
                 from frp_control_locks import fsync_dir
-                self._pending_receipt(meta['job_key']).unlink()
-                if not fsync_dir(path.parent):
-                    raise OSError('native receipt intent cleanup unconfirmed')
+                # An input that still waits for its command keeps the intent
+                # until its own record is written.
+                if meta['state'] not in ACTIVE_STATES or meta['job_key'] not in self._input_active:
+                    self._pending_receipt(meta['job_key']).unlink()
+                    if not fsync_dir(path.parent):
+                        raise OSError('native receipt intent cleanup unconfirmed')
         except OSError as exc:
             if not meta.get('native'):raise
             # A renamed but unconfirmed file is not a terminal receipt.
@@ -1304,7 +1311,7 @@ class JobSupervisor:
             if meta["state"] not in ACTIVE_STATES:
                 return meta
             if meta.get("native"):
-                if self._pending_receipt(key).exists():
+                if self._receipt_in_doubt(key):
                     # Startup recovery owns reconciliation; an active owner
                     # must not feed its watchdog on a dirty record.
                     if key in self._procs:self._native_storage_failure(key)
@@ -1507,12 +1514,12 @@ class JobSupervisor:
                     # for a detached monitor, and recheck ownership on wake.
                     waiter["condition"].wait(
                         min(remaining, 0.05) if self._stop_evt.is_set() else remaining)
+                res = self._public(meta)
             finally:
                 if waiter is not None:
                     waiter["count"] -= 1
                     if not waiter["count"]:
                         self._poll_waiters.pop(key, None)
-        res = self._public(meta)
         res.update(stdout=out, stderr=err)
         return res
 
@@ -1539,7 +1546,7 @@ class JobSupervisor:
                 raise JobError("closed", "job stdin is closed or unavailable")
             if not isinstance(data, (bytes, bytearray)):
                 raise JobError("invalid", "input must be bytes")
-            deadline=time.monotonic()+INPUT_SECONDS
+            limit=deadline=time.monotonic()+INPUT_SECONDS
             while key in self._input_active:
                 if time.monotonic()>=deadline:
                     raise JobError("busy", "an earlier input of this job is still being written")
@@ -1582,7 +1589,7 @@ class JobSupervisor:
                     if not self._stdin_open.get(key) or self._procs.get(key) is not proc:
                         raise BrokenPipeError
                     if not current():
-                        status=5
+                        status=5 if time.monotonic()<limit else 1
                     elif time.monotonic()>=deadline:
                         status=1
                     elif not select.select([], [fd], [], 0)[1]:
@@ -1912,7 +1919,7 @@ class JobSupervisor:
 
     def _public(self,meta: dict) -> dict:
         if meta.get('native') and (meta['job_key'] in self._native_unconfirmed_receipts
-                or self._pending_receipt(meta['job_key']).exists()):
+                or self._receipt_in_doubt(meta['job_key'])):
             raise JobError('recovery_required','Native job receipt durability unconfirmed')
         return {
             "job_key": meta["job_key"], "state": meta["state"], "pid": meta.get("pid"),

@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -315,6 +316,23 @@ class ReplacedFileTests(_TempTree):
         with patch.object(agent, "open_native_file_ops", return_value=None):
             agent.write_file(str(path), b"new", [str(self.scope) + "/**"])
         self.assertEqual(path.stat().st_gid, others[0])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX access lists")
+    def test_an_access_list_stays_and_its_mask_is_not_given_to_the_group(self):
+        path = self.scope / "listed"
+        path.write_text("old")
+        everyone = 0xffffffff
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in (
+            (1, 6, everyone), (4, 0, everyone), (8, 6, 34567), (16, 6, everyone), (32, 0, everyone)))
+        os.setxattr(path, "system.posix_acl_access", acl)
+        with patch.object(agent, "open_native_file_ops", return_value=None):
+            agent.write_file(str(path), b"new", [str(self.scope) + "/**"])
+            self.assertEqual(path.read_bytes(), b"new")
+            self.assertEqual(os.getxattr(path, "system.posix_acl_access"), acl)
+            with patch.object(agent.os, "setxattr", side_effect=PermissionError), \
+                    self.assertRaisesRegex(ControlPlaneError, "nothing was written"):
+                agent.write_file(str(path), b"newer", [str(self.scope) + "/**"])
+        self.assertEqual(path.read_bytes(), b"new")
 
     def test_an_owner_that_cannot_be_kept_refuses_the_write(self):
         path = self.scope / "theirs"

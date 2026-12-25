@@ -300,3 +300,19 @@ async fn http_response_mode_discards_pipeline_and_closes_after_response() {
     assert_eq!(receipt.upstream_bytes, 0);
     assert_eq!(receipt.downstream_bytes, 13);
 }
+
+#[tokio::test]
+async fn a_reset_names_the_side_that_reset() {
+    for client_resets in [true, false] {
+        let (client, a) = pair().await;
+        let (b, origin) = pair().await;
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let worker = tokio::spawn(run(a, b, Duration::from_secs(1), Duration::from_secs(5), rx, || async { true }));
+        let (gone, _stays) = if client_resets { (client, origin) } else { (origin, client) };
+        gone.set_linger(Some(Duration::ZERO)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(gone);
+        let expected = if client_resets { Outcome::ClientClosed } else { Outcome::UpstreamClosed };
+        assert_eq!(worker.await.unwrap().outcome, expected);
+    }
+}

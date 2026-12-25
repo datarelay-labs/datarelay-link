@@ -47,7 +47,12 @@ fn source_networks() {
 fn head_takes_the_source_only_from_one_frontend_field() {
     let ok = b"GET / HTTP/1.1\r\nHost: A.example:443\r\nX-DRLink-Source: 192.0.2.9\r\nX-DRLink-Scheme: https\r\nA: b\r\n\r\n";
     let head = Head::parse(ok).unwrap();
-    assert_eq!((head.host.as_str(), head.source, head.secure, head.target()), ("a.example", IN, true, "/"));
+    assert_eq!((head.host.as_str(), head.source, head.secure, head.target()), ("a.example", IN, true, &b"/"[..]));
+    let old = b"GET /\xb0\xa1?\xa0 HTTP/1.1\r\nHost: a.example\r\nX-DRLink-Source: 192.0.2.9\r\nX-DRLink-Scheme: https\r\nReferer: \xa0\xc7\xd1\x85\r\n\r\n";
+    let head = Head::parse(old).unwrap();
+    assert_eq!(head.target(), b"/\xb0\xa1?\xa0");
+    assert_eq!(head.forward(None), b"GET /\xb0\xa1?\xa0 HTTP/1.1\r\nHost: a.example\r\nReferer: \xa0\xc7\xd1\x85\r\n\r\n");
+    let head = Head::parse(ok).unwrap();
     assert_eq!(head.forward(None), b"GET / HTTP/1.1\r\nHost: A.example:443\r\nA: b\r\n\r\n");
     assert_eq!(head.forward(Some("o.example")), b"GET / HTTP/1.1\r\nHost: o.example\r\nA: b\r\n\r\n");
     for bad in [&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],

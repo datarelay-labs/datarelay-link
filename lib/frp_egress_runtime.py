@@ -335,7 +335,7 @@ class DnsResolver:
         self._lock = threading.Lock()
         self._pending = 0
         self._workers_busy = 0
-        self._queue: deque[tuple[str, str]] = deque()
+        self._queue: deque[tuple[str, str, float]] = deque()  # name, source, when nobody waits for it any more
         self._running: dict[str, int] = {}  # lookups at work for each source
         self._inflight: dict[str, threading.Event] = {}
         self._inflight_result: dict[str, object] = {}
@@ -387,13 +387,15 @@ class DnsResolver:
             if host in self._inflight:
                 ev = self._inflight[host]
             else:
-                if self._pending >= self.pending_limit:
+                self._drop_abandoned_unlocked(now)
+                waiting = sum(1 for item in self._queue if item[1] == source) if source else 0
+                if self._pending >= self.pending_limit or waiting >= max(1, self.pending_limit // 4):
                     raise EG.EgressError("DNS pending limit reached")
                 ev = threading.Event()
                 self._inflight[host] = ev
                 self._inflight_result.pop(host, None)
                 self._pending += 1
-                self._queue.append((host, source))
+                self._queue.append((host, source, now + self.timeout + 1.0))
                 self._dispatch_unlocked()
 
         assert ev is not None
@@ -414,8 +416,18 @@ class DnsResolver:
                 return list(result)
         raise EG.EgressError("DNS resolution failed")
 
+    def _drop_abandoned_unlocked(self, now: float) -> None:
+        """Who asked has left: such a lookup takes neither a place in the queue nor a worker."""
+        while self._queue and self._queue[0][2] <= now:
+            host = self._queue.popleft()[0]
+            self._pending = max(0, self._pending - 1)
+            event = self._inflight.pop(host, None)
+            if event is not None:
+                event.set()
+
     def _next_unlocked(self) -> Optional[tuple[str, str]]:
         """The oldest lookup of the source with the fewest at work. No source gets more than half of the workers."""
+        self._drop_abandoned_unlocked(time.monotonic())
         best = None
         for item in self._queue:
             busy = self._running.get(item[1], 0)
@@ -424,7 +436,7 @@ class DnsResolver:
         if best is None:
             return None
         self._queue.remove(best[1])
-        return best[1]
+        return best[1][:2]
 
     def _finished_unlocked(self, source: str) -> None:
         self._workers_busy = max(0, self._workers_busy - 1)

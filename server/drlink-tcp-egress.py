@@ -104,7 +104,8 @@ class TcpEgressState:
         self.per_source_limit = per_source_limit
         self.dns_pending_limit = dns_pending_limit
         self.dns_worker_limit = dns_worker_limit
-        self._sem = threading.BoundedSemaphore(max_concurrent)
+        self._per_relay: dict[str, int] = {}
+        self._failed: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._per_source: dict[str, int] = {}
         self._sessions: dict[str, dict] = {}
@@ -118,13 +119,27 @@ class TcpEgressState:
         self._servers: dict[str, "RelayServer"] = {}
         self._desired: dict[str, tuple[str, int]] = {}
 
-    def try_acquire(self) -> bool:
-        if self.shutting_down:
-            return False
-        return self._sem.acquire(blocking=False)
+    def try_acquire(self, relay_id: str) -> bool:
+        """A place for one connection. What others need for half of an equal share stays free for them."""
+        with self._lock:
+            if self.shutting_down:
+                return False
+            relays = set(self._servers) | set(self._per_relay) | {relay_id}
+            share = max(1, self.max_concurrent // (2 * len(relays)))
+            kept = sum(max(0, share - self._per_relay.get(other, 0)) for other in relays if other != relay_id)
+            used = sum(self._per_relay.values())
+            if used >= self.max_concurrent or (self._per_relay.get(relay_id, 0) >= share and used + kept >= self.max_concurrent):
+                return False
+            self._per_relay[relay_id] = self._per_relay.get(relay_id, 0) + 1
+            return True
 
-    def release(self) -> None:
-        self._sem.release()
+    def release(self, relay_id: str) -> None:
+        with self._lock:
+            left = self._per_relay[relay_id] - 1
+            if left:
+                self._per_relay[relay_id] = left
+            else:
+                del self._per_relay[relay_id]
 
     def try_acquire_source(self, source_ip: str) -> bool:
         with self._lock:
@@ -183,18 +198,18 @@ class RelayServer(RT.NativeAcceptServerMixin, socketserver.ThreadingTCPServer):
         """
         state = self.state
         source_ip = str(client_address[0])
-        if not state.try_acquire():
+        if not state.try_acquire(self.relay_id):
             self._reject(request, source_ip)
             return
         if not state.try_acquire_source(source_ip):
-            state.release()
+            state.release(self.relay_id)
             self._reject(request, source_ip)
             return
         if state.native_broker is not None:
             if state.native_broker.setup.submit(self._serve_admitted, request, client_address):
                 return
             state.release_source(source_ip)
-            state.release()
+            state.release(self.relay_id)
             self._reject(request, source_ip)
             return
         try:
@@ -207,7 +222,7 @@ class RelayServer(RT.NativeAcceptServerMixin, socketserver.ThreadingTCPServer):
             # The worker never runs, so release the reservations it would have
             # freed; otherwise capacity leaks on every failed thread creation.
             state.release_source(source_ip)
-            state.release()
+            state.release(self.relay_id)
             self.shutdown_request(request)
 
     def _serve_admitted(self, request, client_address):
@@ -332,7 +347,7 @@ def handle_tcp_client(
     deferred = False
     try:
         if not admitted:
-            if not state.try_acquire():
+            if not state.try_acquire(relay_id):
                 EG.emit_conn_log(
                     {
                         "timestamp": EG.utc_now_iso(),
@@ -550,7 +565,7 @@ def handle_tcp_client(
                     finally:
                         state.unregister_session(session_id)
                         state.release_source(source_ip)
-                        state.release()
+                        state.release(relay_id)
 
                 deferred = state.native_broker.handoff(
                     request, upstream, client_peer=client_peer, upstream_peer=upstream_peer,
@@ -588,7 +603,7 @@ def handle_tcp_client(
             if source_acquired:
                 state.release_source(source_ip)
             if acquired:
-                state.release()
+                state.release(relay_id)
 
 
 def ipaddress_compress(ip: str) -> str:
@@ -712,11 +727,14 @@ def sync_listeners(state: TcpEgressState) -> None:
                 server.server_close()
                 raise
             state._servers[rid] = server
+            state._failed.pop(rid, None)
         except OSError as exc:
-            sys.stderr.write(
-                "ERROR: failed to bind tcp relay %s on %s:%s: %s\n"
-                % (rid, addr, port, exc)
-            )
+            failed = {"relay_id": rid, "listen": "%s:%s" % (addr, port), "error": exc.strerror or str(exc)}
+            if state._failed.get(rid) != failed:
+                state._failed[rid] = failed
+                sys.stderr.write("ERROR: failed to bind tcp relay %s on %s:%s: %s\n" % (rid, addr, port, exc))
+    for rid in set(state._failed) - set(desired):
+        del state._failed[rid]
 
 
 def _write_effective(state: TcpEgressState) -> None:
@@ -740,6 +758,7 @@ def _write_effective(state: TcpEgressState) -> None:
         "policy_generation": int(snap.generation) if snap else None,
         "schema_version": int(snap.schema_version) if snap else None,
         "listeners": listeners,
+        "failed": sorted(state._failed.values(), key=lambda f: f["relay_id"]),
         "active_sessions": len(state._sessions),
         "relay_mode": ("worker" if state.native_broker is not None else "legacy"),
         "relay_runtime": RT.relay_runtime_snapshot(),

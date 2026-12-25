@@ -362,11 +362,16 @@ def _header_value_safe(value: str) -> bool:
 
 
 def _read_until_double_crlf(sock: socket.socket, limit: int) -> bytes:
-    sock.settimeout(CLIENT_HEADER_TIMEOUT)
+    # One deadline for the whole head: a byte now and then must not hold a place.
+    deadline = time.monotonic() + CLIENT_HEADER_TIMEOUT
     buf = bytearray()
     while b"\r\n\r\n" not in buf:
         if len(buf) > limit:
             raise EG.EgressError("request headers too large")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("request headers took too long")
+        sock.settimeout(left)
         chunk = sock.recv(4096)
         if not chunk:
             break
@@ -424,7 +429,10 @@ def _parse_request(raw: bytes) -> tuple[str, str, str, dict[str, str], bytes]:
         if key in headers:
             if key in ("host", "content-length", "transfer-encoding", "expect", "connection"):
                 raise EG.EgressError("duplicate sensitive header: %s" % key)
-        headers[key] = value.lstrip(" ")
+            # A list that was sent in several lines is the same list in one (RFC 9110, 5.3).
+            headers[key] += ("; " if key == "cookie" else ", ") + value.strip(" ")
+        else:
+            headers[key] = value.lstrip(" ")
         if not _header_value_safe(headers[key]):
             raise EG.EgressError("unsafe header value")
     return method.upper(), target, version, headers, rest
@@ -1027,7 +1035,7 @@ def handle_install_connect(
                 _deny_sni(
                     gw, source_ip="<install-grant>", hostname=canonical,
                     port=target_port, reason=EG.REASON_POST_CONNECT_TLS_IDENTITY_DENY,
-                    observed_sni=observed, client=request, upstream=upstream,
+                    observed_sni=observed, client=request, upstream=upstream, problem=error,
                 )
                 upstream = None
                 return True
@@ -1518,6 +1526,7 @@ def _deny_sni(
     observed_sni: Optional[str],
     client: socket.socket,
     upstream: socket.socket,
+    problem: Optional[str] = None,
 ) -> None:
     state, load_error, cfg, _snap = gw.cache.snapshot()
     del state, load_error, _snap
@@ -1534,6 +1543,7 @@ def _deny_sni(
     }
     if observed_sni is not None:
         event["observed_sni"] = audit_safe_hostname(observed_sni)
+    event["tls_problem"] = problem
     EG.emit_conn_log(event, cfg=cfg)
     try:
         upstream.close()
@@ -1685,6 +1695,7 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
                 observed_sni=observed,
                 client=request,
                 upstream=upstream,
+                problem=err,
             )
             return
         try:
@@ -1785,8 +1796,11 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
         return
 
     # Framing validation BEFORE authorize/connect/upstream send.
+    refused = 400, "Bad Request", b"bad request\n"
     try:
         if _expect_100_continue(headers):
+            # The answer with which a client sends the request again, without the expectation.
+            refused = 417, "Expectation Failed", b"Expect: 100-continue is not supported; send the request without it\n"
             raise EG.EgressError("Expect: 100-continue not supported")
         content_length = _parse_content_length(headers)
         host, port, path = _absolute_uri_authority(target, headers)
@@ -1810,12 +1824,12 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
                 "port": None,
                 "method": method,
                 "decision": EG.DECISION_DENY,
-                "reason": EG.REASON_MALFORMED_REQUEST,
+                "reason": EG.REASON_MALFORMED_REQUEST if refused[0] == 400 else "EXPECTATION_NOT_SUPPORTED",
                 "outcome": EG.AUDIT_POLICY_DENY,
             },
             cfg=cfg,
         )
-        _send_simple_sock(request, 400, "Bad Request", b"bad request\n")
+        _send_simple_sock(request, *refused)
         return
 
     # Authorize BEFORE consuming/spooling any remaining body so unauthorized
@@ -2095,7 +2109,7 @@ class ThreadedTCPServer(RT.NativeAcceptServerMixin, socketserver.ThreadingTCPSer
                         self._slot_sem.release()
 
         if self.gw.native_broker is not None:
-            if self.gw.native_broker.setup.submit(run):
+            if self.gw.native_broker.setup.submit(run, source=str(client_address[0])):
                 return
             self._slot_sem.release()
             self._reject_busy(request, client_address)

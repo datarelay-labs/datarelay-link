@@ -121,7 +121,10 @@ fn relay(
             return IO_ERROR;
         }
         if ready == 0 { continue; }
-        if fds.iter().any(|fd| fd.revents & (libc::POLLERR | libc::POLLNVAL) != 0) { return IO_ERROR; }
+        if fds.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) { return IO_ERROR; }
+        // A side that resets the connection has ended it. The relay works.
+        if fds[0].revents & libc::POLLERR != 0 { return CLIENT_CLOSED; }
+        if fds[1].revents & libc::POLLERR != 0 { return UPSTREAM_CLOSED; }
 
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 && cr {
             let cap = cbuf.len().min(c2u.available());
@@ -130,7 +133,7 @@ fn relay(
                 if n == 0 { cr = false; }
                 else if n < 0 {
                     let e = std::io::Error::last_os_error();
-                    if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::Interrupted { return IO_ERROR; }
+                    if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::Interrupted { return ended(&e, CLIENT_CLOSED); }
                 } else { c2u.push(&cbuf[..n as usize]); last_data = Instant::now(); }
             }
         }
@@ -141,7 +144,7 @@ fn relay(
                 if n == 0 { ur = false; outcome = UPSTREAM_CLOSED; }
                 else if n < 0 {
                     let e = std::io::Error::last_os_error();
-                    if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::Interrupted { return IO_ERROR; }
+                    if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::Interrupted { return ended(&e, UPSTREAM_CLOSED); }
                 } else { u2c.push(&ubuf[..n as usize]); last_data = Instant::now(); }
             }
         }
@@ -150,7 +153,7 @@ fn relay(
             if n == 0 { return IO_ERROR; }
             if n < 0 {
                 let e = std::io::Error::last_os_error();
-                if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::Interrupted { return IO_ERROR; }
+                if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::Interrupted { return ended(&e, UPSTREAM_CLOSED); }
             } else { c2u.consume(n as usize); *up_total += n as u64; last_data = Instant::now(); }
         }
         if fds[0].revents & libc::POLLOUT != 0 && cw && !u2c.is_empty() {
@@ -158,11 +161,19 @@ fn relay(
             if n == 0 { return IO_ERROR; }
             if n < 0 {
                 let e = std::io::Error::last_os_error();
-                if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::Interrupted { return IO_ERROR; }
+                if e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::Interrupted { return ended(&e, CLIENT_CLOSED); }
             } else { u2c.consume(n as usize); *down_total += n as u64; last_data = Instant::now(); }
         }
         if !cr && c2u.is_empty() && uw { unsafe { libc::shutdown(upstream, libc::SHUT_WR); } uw = false; }
         if !ur && u2c.is_empty() && cw { unsafe { libc::shutdown(client, libc::SHUT_WR); } cw = false; }
+    }
+}
+
+/// Which side a socket error speaks of, when it says that the peer is gone.
+fn ended(error: &std::io::Error, side: c_int) -> c_int {
+    match error.raw_os_error() {
+        Some(libc::ECONNRESET | libc::EPIPE | libc::ECONNABORTED | libc::ETIMEDOUT) => side,
+        _ => IO_ERROR,
     }
 }
 

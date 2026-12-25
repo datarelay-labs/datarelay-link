@@ -44,8 +44,7 @@ fn wait(fd: c_int, events: i16, deadline: Instant) -> Result<(), c_int> {
     }
 }
 
-fn recv(fd: c_int, dst: &mut [u8], timeout: Duration) -> Result<usize, c_int> {
-    let deadline = Instant::now() + timeout;
+fn recv(fd: c_int, dst: &mut [u8], deadline: Instant) -> Result<usize, c_int> {
     loop {
         wait(fd, libc::POLLIN, deadline)?;
         let n = unsafe { libc::recv(fd, dst.as_mut_ptr().cast(), dst.len(), libc::MSG_DONTWAIT) };
@@ -113,8 +112,10 @@ fn head(fd: c_int, out: &mut [u8], timeout: Duration) -> Result<usize, c_int> {
     // including any body/TLS prefix received in the final read.
     let mut got = 0usize;
     let mut chunk = [0u8; 4096];
+    // One deadline for the whole head: a byte now and then must not hold a place.
+    let deadline = Instant::now() + timeout;
     loop {
-        let n = recv(fd, &mut chunk, timeout)?;
+        let n = recv(fd, &mut chunk, deadline)?;
         if n == 0 {
             return Ok(got);
         }
@@ -139,7 +140,7 @@ fn body(
     let mut chunk = [0u8; CHUNK];
     while remaining > 0 {
         let cap = remaining.min(CHUNK);
-        let n = recv(fd, &mut chunk[..cap], timeout)?;
+        let n = recv(fd, &mut chunk[..cap], Instant::now() + timeout)?;
         if n == 0 {
             return Err(INCOMPLETE);
         }

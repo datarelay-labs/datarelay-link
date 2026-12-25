@@ -129,7 +129,7 @@ class TcpEgressAdmissionOrdering(unittest.TestCase):
                 self.entered.append(source_ip)
             try:
                 if not admitted:
-                    if not state.try_acquire():
+                    if not state.try_acquire(relay_id):
                         self._audit_reject(source_ip, relay_id)
                         return
                     acquired = True
@@ -153,7 +153,7 @@ class TcpEgressAdmissionOrdering(unittest.TestCase):
                 if source_acquired:
                     state.release_source(source_ip)
                 if acquired:
-                    state.release()
+                    state.release(relay_id)
 
         TCP.handle_tcp_client = handler
 
@@ -299,8 +299,28 @@ class TcpEgressAdmissionOrdering(unittest.TestCase):
             self.assertEqual(self.entered, [], "no worker body may run")
         # Every slot the failed workers reserved must be back.
         for _ in range(limit):
-            self.assertTrue(state.try_acquire(), "global capacity leaked")
+            self.assertTrue(state.try_acquire("r"), "global capacity leaked")
             self.assertTrue(state.try_acquire_source("127.0.0.1"), "source capacity leaked")
+
+
+class RelayShare(unittest.TestCase):
+    def test_one_relay_leaves_the_others_their_share(self):
+        state = TCP.TcpEgressState.__new__(TCP.TcpEgressState)
+        state._lock, state.shutting_down, state.max_concurrent = threading.Lock(), False, 8
+        state._servers, state._per_relay = {"busy": None, "quiet": None}, {}
+        taken = 0
+        while state.try_acquire("busy"):
+            taken += 1
+        self.assertEqual(taken, 6, "2 relays: each keeps 8 // 4")
+        self.assertTrue(state.try_acquire("quiet"))
+        self.assertTrue(state.try_acquire("quiet"))
+        self.assertFalse(state.try_acquire("quiet"))
+        state.release("busy")
+        self.assertTrue(state.try_acquire("quiet"), "free places are for everyone")
+        for relay, count in (("busy", 5), ("quiet", 3)):
+            for _ in range(count):
+                state.release(relay)
+        self.assertEqual(state._per_relay, {})
 
 
 class ServeLifecycle(unittest.TestCase):

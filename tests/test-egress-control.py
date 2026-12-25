@@ -1030,8 +1030,16 @@ class EgressAdversarialTests(EgressProxyFunctionalTests):
             b"data"
         )
         resp = self._raw(payload)
-        self.assertTrue(resp.startswith(b"HTTP/1.1 400"), resp[:80])
+        self.assertTrue(resp.startswith(b"HTTP/1.1 417 "), resp[:80])
         self.assertEqual(len(self.connect_calls), 0)
+
+    def test_lines_of_one_field_arrive_as_one_list(self):
+        headers = self.GW._parse_request(
+            b"GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\nAccept: a\r\nCookie: x=1\r\n"
+            b"accept: b \r\nCookie: y=2\r\n\r\n")[3]
+        self.assertEqual((headers["accept"], headers["cookie"]), ("a, b", "x=1; y=2"))
+        with self.assertRaises(self.GW.EG.EgressError):
+            self.GW._parse_request(b"GET http://a/ HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
 
     def test_connect_sni_match_allow(self):
         hello = build_client_hello("allowed.test")
@@ -2119,6 +2127,23 @@ class EgressHardeningFeatureTests(unittest.TestCase):
                     s.sendall(b"GET http://%s/ HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % ((host.encode(),) * 2))
                     reply = s.recv(4096)
                 self.assertIn(status, reply.split(b"\r\n", 1)[0])
+
+    def test_one_source_leaves_places_to_wait_to_the_others(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        dns = self.GW.DnsResolver(resolve_fn=lambda host: (host.startswith("dead") and release.wait(5)) or ["1.2.3.4"],
+                                  worker_limit=2, pending_limit=16, timeout=0)
+        dead = [threading.Thread(target=lambda i=i: self._quiet(dns.resolve_validated, "dead%d.test" % i, "10.0.0.1"), daemon=True)
+                for i in range(30)]
+        for thread in dead:
+            thread.start()
+            time.sleep(0.005)
+        self.assertEqual(dns.pending_count, 1 + 16 // 4)  # one at work, and its part of the queue
+        self.assertEqual(dns.resolve_validated("fine.test", "10.0.0.2"), ["1.2.3.4"])
+        for thread in dead:
+            thread.join(5)
+        self.assertEqual(dns.resolve_validated("new.test", "10.0.0.2"), ["1.2.3.4"])
+        self.assertEqual(dns.pending_count, 1)  # nobody waits for the others any more
 
     def test_one_source_leaves_lookups_to_the_others(self):
         release = threading.Event()

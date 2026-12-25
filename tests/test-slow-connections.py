@@ -89,13 +89,34 @@ class ManagementPortTests(unittest.TestCase):
     def test_a_download_must_be_taken(self):
         name = self.artifacts / "large"
         name.write_bytes(b"x" * (32 << 20))
-        with mock.patch.object(allocator.QA, "resolve_http_path", return_value=name):
+        with mock.patch.object(allocator.QA, "resolve_http_path", return_value=name), \
+                mock.patch.object(allocator, "ALLOCATOR_MIN_BODY_RATE", 1 << 40):
             connection = self.connect()
             connection.sendall(b"GET /artifacts/large HTTP/1.1\r\nHost: a\r\n\r\n")
             self.assertTrue(connection.recv(1024))
             started = time.monotonic()
             self.assertTrue(wait(lambda: self.server._slot_sem._value == self.server.max_concurrent, 6))
             self.assertLess(time.monotonic() - started, 4)
+
+    def test_a_large_file_gets_the_time_that_a_slow_line_needs(self):
+        name = self.artifacts / "large"
+        name.write_bytes(b"x" * (32 << 20))
+        with mock.patch.object(allocator.QA, "resolve_http_path", return_value=name), \
+                mock.patch.object(allocator, "ALLOCATOR_ARTIFACT_TIMEOUT_SEC", 1), \
+                mock.patch.object(allocator, "ALLOCATOR_MIN_BODY_RATE", 1 << 18):
+            connection = self.connect()
+            connection.sendall(b"GET /artifacts/large HTTP/1.1\r\nHost: a\r\n\r\n")
+            self.assertTrue(connection.recv(1024))
+            taken = 0
+            end = time.monotonic() + 3
+            while time.monotonic() < end:
+                taken += len(connection.recv(1 << 14))
+                time.sleep(.05)
+            self.assertNotEqual(self.server._slot_sem._value, self.server.max_concurrent)
+            while taken < 2 << 20:
+                part = connection.recv(1 << 16)
+                self.assertTrue(part)
+                taken += len(part)
 
     def test_a_request_in_time_is_answered_and_leaves_no_limit(self):
         connection = http.client.HTTPSConnection(*self.server.server_address, context=self.client, timeout=5)
