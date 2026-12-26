@@ -258,14 +258,13 @@ PY
   # Fleet backup/restore once using canonical control-plane mutation evidence.
   note "==== FLEET backup/restore ===="
   set +e
-  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo /usr/local/bin/drlink unset network-object matrix-restore-marker >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink system backup /var/lib/drlink/backups/matrix-fleet-backup.tar.gz' | tee "$OUT_ROOT/fleet-backup.txt"
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo /usr/local/bin/drlink unset network-object matrix-restore-marker >/dev/null 2>&1 || true; sudo rm -f /var/lib/drlink/backups/matrix-fleet-backup.tar.gz; sudo /usr/local/bin/drlink system backup /var/lib/drlink/backups/matrix-fleet-backup.tar.gz' | tee "$OUT_ROOT/fleet-backup.txt"
   backup_rc=${PIPESTATUS[0]}
   note "FLEET_BACKUP_RC=$backup_rc"
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo /usr/local/bin/drlink set network-object matrix-restore-marker type ip value 198.51.100.22' | tee "$OUT_ROOT/fleet-mutate.txt"
   mutate_rc=${PIPESTATUS[0]}
-  cat "$ROOT/tools/frp-restore" | ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo tee /tmp/frp-restore >/dev/null && sudo chmod 755 /tmp/frp-restore'
-  cat "$ROOT/tools/frp-backup" | ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo tee /tmp/frp-backup >/dev/null && sudo chmod 755 /tmp/frp-backup'
-  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo python3 /tmp/frp-restore --yes --withdraw-execution /var/lib/drlink/backups/matrix-fleet-backup.tar.gz' | tee "$OUT_ROOT/fleet-restore.txt"
+  # The restore of the installed product, not a copy without the modules beside it.
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo python3 /usr/local/lib/drlink/frp-restore --yes --withdraw-execution /var/lib/drlink/backups/matrix-fleet-backup.tar.gz' | tee "$OUT_ROOT/fleet-restore.txt"
   restore_rc=${PIPESTATUS[0]}
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" '! sudo /usr/local/bin/drlink show network-object matrix-restore-marker >/dev/null 2>&1; sudo /usr/local/bin/drlink show managed-hosts >/dev/null'
   post_restore_rc=$?

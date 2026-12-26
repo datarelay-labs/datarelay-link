@@ -921,7 +921,7 @@ scenario_install() {
 }
 
 scenario_services() {
-  local service_object="real-e2e-http"
+  local service_object="real-e2e-http-$PROFILE"  # one for each host: the others keep theirs
   local remote_service="web"
 
   HTTP_FIXTURE_DIR="/tmp/drlink-real-e2e-$RUN_ID"; HTTP_FIXTURE_STARTED=1
@@ -944,7 +944,7 @@ scenario_services() {
 
   # Edit the referenced Service Object, synchronize catalog, and re-apply the
   # same Remote Service. Endpoint allocation must stay coherent.
-  run_server 13-http-object-edit "sudo /usr/local/bin/drlink set service-object '$service_object' port 18081 && sudo /usr/local/bin/drlink show service-object '$service_object'" || { fail_stop; return 1; }
+  run_server 13-http-object-edit "sudo /usr/local/bin/drlink set service-object '$service_object' port 18081 --yes && sudo /usr/local/bin/drlink show service-object '$service_object'" || { fail_stop; return 1; }
   run_client 13b-http-sync "sudo /usr/local/bin/drlink system synchronize" || { fail_stop; return 1; }
   run_client 13c-http-edit "sudo /usr/local/bin/drlink set remote-service '$remote_service' service '$service_object' enabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || { fail_stop; return 1; }
   run_server 14-http-external-edited "curl -fsS 'http://127.0.0.1:$http_port' | grep -q web-b" || { fail_stop; return 1; }
@@ -1018,12 +1018,13 @@ scenario_backup_repeat() {
   local marker="real-e2e-restore-marker"
   for i in $(seq 1 "$BACKUP_REPEAT"); do
     run_server "39-backup-clean-$i" "printf 'y\n' | sudo /usr/local/bin/drlink unset network-object '$marker' >/dev/null 2>&1 || true" || { fail_stop; return 1; }
-    run_server "40-backup-$i" "sudo /usr/local/bin/drlink system backup /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz" || { fail_stop; return 1; }
+    run_server "40-backup-$i" "sudo rm -f /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz; sudo /usr/local/bin/drlink system backup /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz" || { fail_stop; return 1; }
 
     # Mutate canonical v2.4 control-plane state after the backup. A successful
     # restore must remove this post-backup marker while preserving the Managed Host.
     run_server "41-mutate-$i" "sudo /usr/local/bin/drlink set network-object '$marker' type ip value 198.51.100.10 && sudo /usr/local/bin/drlink show network-object '$marker'" || { fail_stop; return 1; }
-    run_local "42-restore-$i" bash -lc "cat '$ROOT/tools/frp-restore' | ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo tee /tmp/frp-restore >/dev/null && sudo chmod 755 /tmp/frp-restore'; cat '$ROOT/tools/frp-backup' | ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo tee /tmp/frp-backup >/dev/null && sudo chmod 755 /tmp/frp-backup'; ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo python3 /tmp/frp-restore --yes --withdraw-execution /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz'" || { fail_stop; return 1; }
+    # The restore of the installed product, not a copy without the modules beside it.
+    run_server "42-restore-$i" "sudo python3 /usr/local/lib/drlink/frp-restore --yes --withdraw-execution /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz" || { fail_stop; return 1; }
     run_server "43-restore-verify-$i" "! sudo /usr/local/bin/drlink show network-object '$marker' >/tmp/restore-marker.txt 2>&1; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; echo ====; sudo /usr/local/bin/drlink system diagnostics; echo ====; sudo test ! -f /var/lib/drlink/server-update-pending.json && sudo test ! -f /var/lib/drlink/client-update-pending.json && echo PENDING_MARKER_CLEARED=YES; echo ====; sudo python3 -c \"import json; c=json.load(open('/etc/drlink/config.json')); print('public_hostname='+str(c.get('public_hostname') or ''))\"" || { fail_stop; return 1; }
     wait_external_ssh "44-restore-ssh-$i" || { fail_stop; return 1; }
   done
