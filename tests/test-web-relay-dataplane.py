@@ -10,6 +10,7 @@ stream module. Without them nothing is executed and the test says so.
 import json
 import os
 import queue
+import random
 import shutil
 import socket
 import ssl
@@ -30,10 +31,23 @@ MODULE = next((p for p in ("/usr/lib/nginx/modules/ngx_stream_module.so", "/usr/
 MISSING = [n for n, p in BIN.items() if not p or not Path(p).exists()] + ([] if Path(NGINX).exists() else ["nginx"])
 
 
+_PORTS = iter(random.sample(range(20000, 32000), 12000))
+
+
 def port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A free port below the range the kernel hands to outgoing connections (32768 and up).
+
+    Programs are stopped and started again on it here, under load. A port of that range can
+    belong to a client connection in between, and then the program ends at its start.
+    """
+    for number in _PORTS:
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", number))
+            except OSError:
+                continue
+            return number
+    raise AssertionError("no free port")
 
 
 class Origin:

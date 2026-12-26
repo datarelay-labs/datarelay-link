@@ -1995,6 +1995,8 @@ class EgressHardeningFeatureTests(unittest.TestCase):
         while "POLICY_REVOKED" not in self._conn_log() and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertIn("POLICY_REVOKED", self._conn_log())
+        while self.gw_state._sessions and time.monotonic() < deadline:  # the record is written before the session is dropped
+            time.sleep(0.02)
         self.assertFalse(self.gw_state._sessions)
 
     def test_a_source_without_a_rule_makes_no_lookup(self):
