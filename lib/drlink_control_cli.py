@@ -923,6 +923,8 @@ def _system(plane: ControlPlane, rest):
             sys.stdout.write(plane.diagnostics_runtime())
         if kind in ("mcp", "all"):
             sys.stdout.write(plane.diagnostics_mcp())
+            from drlink_ai_access_setup import access_diagnostics
+            sys.stdout.write(access_diagnostics(plane))
         return 0
     if rest[0] == "backup":
         usage = "Usage: system backup [PATH] [encrypted]\n       system backup validate <PATH>\n"

@@ -287,7 +287,7 @@ class Readiness(Setup):
         self.plane.record_ai_activity(principal="codex", endpoint="test01", capability="exec", result="DISPATCHING")
         self.plane.record_ai_activity(principal="codex", endpoint="test01", capability="exec", result="ALLOW")
         self.assertRegex(access.show_rule_readiness(self.plane, row), r"  test01: \S+ exec succeeded")
-        self.assertIn("codex-test01-run", self.plane.diagnostics_mcp())
+        self.assertIn("codex-test01-run", access.access_diagnostics(self.plane))
 
     def test_shown_by_the_commands_people_use(self):
         self.host(A, "test01", profile(account("dev", 1000)))

@@ -8763,21 +8763,6 @@ class ControlPlane:
             lines.append("Next query (read-only)    : test ai-access source <AI-IDENTITY> destination <TARGET> permission <PERMISSION>")
         return lines
 
-    def _ai_access_diagnostics(self) -> list[str]:
-        """Each Rule and host that is not ready, with the next command."""
-        from drlink_ai_access_setup import show_rule_readiness
-        lines = ["", "AI Access by Rule and host", "--------------------------"]
-        try:
-            rules = self.conn.execute("SELECT * FROM ai_policy_rules ORDER BY name COLLATE NOCASE").fetchall()
-            for rule in rules:
-                lines.append("Rule %s" % rule["name"])
-                lines.extend("  " + line if line else "" for line in show_rule_readiness(self, rule).strip("\n").split("\n"))
-            if not rules:
-                lines.append("No Rule: every AI operation is refused. Next on this Server: sudo drlink set ai-access")
-        except (ControlPlaneError, OSError, ValueError, sqlite3.Error) as exc:
-            lines.append("not available (%s)" % type(exc).__name__)
-        return lines
-
     def diagnostics_mcp(self) -> str:
         mcp = self.mcp_endpoint_status()
         lines = ["MCP diagnostics", "===============", ""]
@@ -8827,7 +8812,6 @@ class ControlPlane:
             lines.append("TLS details unavailable; inspect MCP TLS diagnostics.")
         lines.extend(self._native_mcp_diagnostics())
         lines.extend(self._mcp_verification_layers(mcp, self.native_mcp_runtime_status()))
-        lines.extend(self._ai_access_diagnostics())
         if mcp["backend"] == "Healthy" and not mcp["remote_ready"]:
             lines.append("")
             lines.append("Backend Healthy alone does not imply MCP Remote Access = Healthy.")

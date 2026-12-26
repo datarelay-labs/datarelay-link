@@ -938,14 +938,15 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         work=tempfile.TemporaryDirectory(prefix="uei-operator-")
         self.addCleanup(work.cleanup)
         workspace=Path(work.name);os.chown(workspace,user.pw_uid,user.pw_gid)
-        answers=[user.pw_name,user.pw_name,"n",str(workspace),str(workspace)]
+        advanced="Advanced (several accounts, an administrator such as root, other directories)"
+        answers=[advanced,user.pw_name,"n",str(workspace),str(workspace)]
         with self.assertRaises(WizardCancelled):
-            _local_execution_review(self.plane,ScriptedIO([*answers,"n"]),"configure")
+            _local_execution_review(self.plane,ScriptedIO([*answers,"3"]),"configure")
         self.assertIsNone(load_server_execution_record(self.root))
         with self.assertRaises(ControlPlaneError):
-            run_local_execution_setup(self.plane,"configure",ScriptedIO([*answers,"y"]))
+            run_local_execution_setup(self.plane,"configure",ScriptedIO([*answers,"1"]))
         self.assertIsNone(load_server_execution_record(self.root))
-        self.assertEqual(_local_execution_review(self.plane,ScriptedIO([*answers,"y"]),"configure"),0)
+        self.assertEqual(_local_execution_review(self.plane,ScriptedIO([*answers,"1"]),"configure"),0)
         approved=load_server_execution_record(self.root)
         self.assertEqual(approved["profile"]["default"],user.pw_name)
         self.assertEqual(self.plane.native_mcp_local_accounts(),[user.pw_name])
@@ -968,14 +969,14 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
             path.write_text(json.dumps({"machine_id":"fixture-local-agent","services":{}}));path.chmod(0o600)
             plane=ControlPlane(agent)
             try:
-                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"y"]),"configure"),0)
+                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"1"]),"configure"),0)
                 first=runtime.load_agent_execution_record(agent)
                 self.assertEqual(first["profile"]["default"],user.pw_name)
                 self.assertEqual(_local_execution_review(plane,ScriptedIO(["y"]),"withdraw"),0)
                 withdrawn=runtime.load_agent_execution_record(agent)
                 self.assertIsNone(withdrawn["profile"])
                 self.assertNotEqual(first["generation"],withdrawn["generation"])
-                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"y"]),"configure"),0)
+                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"1"]),"configure"),0)
                 self.assertNotEqual(runtime.load_agent_execution_record(agent)["generation"],first["generation"])
             finally:plane.close()
 

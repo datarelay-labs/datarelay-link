@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `b373e2735111b28c27a197d4be5ea7c19374f1d28a7ee32d934e93a1924b87e1`
+> **Canonical Full User E2E SHA256:** `1933e779eabaad9747118a8ea9e3283cdcb6e569a17803a77f253ca738f09965`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
@@ -653,7 +653,10 @@ Verify:
 - successful enrollment is not disconnected merely because the ticket later expires;
 - an initial Remote Service seeded by bootstrap is not reported HEALTHY merely because its local target socket is reachable;
 - before real relay/proxy verification, the seeded service remains truthfully DEGRADED/runtime-pending;
-- after actual relay verification succeeds, the same service/endpoint transitions to HEALTHY without endpoint identity drift.
+- after actual relay verification succeeds, the same service/endpoint transitions to HEALTHY without endpoint identity drift;
+- the Wizard selects SSH and HTTPS at once; its Review names a Port address for SSH and `https://<host>-https.<publication domain>` for HTTPS, with DNS and certificate state, and the enrolled host gets exactly these;
+- a custom name, a name that is already used, a wrong value, `?`, `0`, Edit and Cancel: nothing that was entered is lost, and Cancel issues nothing;
+- `set managed-host <HOST>` adds, changes and deletes a service, starts, finishes and cancels a move from a Port to a hostname, and changes groups; the Port answers until the move is finished.
 
 
 ## O-003 — Manual and bulk enrollment — MANDATORY

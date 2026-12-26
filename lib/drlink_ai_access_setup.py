@@ -251,6 +251,18 @@ def show_rule_readiness(plane, row) -> str:
         "\nLast real operation of this AI Identity (AI Access Log):\n" + runs if runs else "")
 
 
+def access_diagnostics(plane) -> str:
+    """Each Rule with its hosts, for ``system diagnostics mcp``. It belongs to the CLI: no service loads it."""
+    lines = ["", "AI Access by Rule and host", "--------------------------"]
+    rules = plane.conn.execute("SELECT * FROM ai_policy_rules ORDER BY name COLLATE NOCASE").fetchall()
+    for rule in rules:
+        lines.append("Rule %s" % rule["name"])
+        lines.extend("  " + line if line else "" for line in show_rule_readiness(plane, rule).strip("\n").split("\n"))
+    if not rules:
+        lines.append("No Rule: every AI operation is refused. Next on this Server: sudo drlink set ai-access")
+    return "\n".join(lines) + "\n"
+
+
 def _last_run(plane, identity, host) -> str:
     """The latest operation that was really asked for, as the AI Access Log has it. READY alone proves none."""
     row = plane.conn.execute(
