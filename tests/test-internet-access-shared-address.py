@@ -63,7 +63,7 @@ class SharedAddressTests(unittest.TestCase):
         self.host("b", "agent-b", SITE)
         self.rule("agent-b")
         answer = v24.evaluate_selector_policy(self.plane, "internet", source_name="agent-b", destination_name="github",
-                                              service_name="https", resolve_fn=lambda name: ["140.82.112.3"])
+                                              service_name="https", resolve_fn=lambda name: ["93.184.216.34"])
         self.assertEqual(answer["result"], "DENY")
         self.assertIn("agent-a", v24.format_policy_test("internet", answer, {}))
 

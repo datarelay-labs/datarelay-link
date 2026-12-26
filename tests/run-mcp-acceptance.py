@@ -398,16 +398,20 @@ class Fixture:
         return {"write_p50_ms": percentile(times, .5) if times else None,
                 "write_max_ms": round(max(times), 1) if times else None,
                 "writes_over_500_ms": sum(ms > 500 for ms in times),
+                "slow_writes_at_s": [[round(at - began, 1), round(ms)] for at, ms in self.writes
+                                     if at >= began and ms > 500][:200],
                 "cpu_percent": round(100 * (total - spent[3] - spent[4]) / total, 1),
                 "waiting_for_disk_percent": round(100 * spent[4] / total, 1)}
 
     def queue_times(self):
         with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % self.database, uri=True)) as db:
             rows = db.execute("SELECT queue_ms, run_ms, total_ms, status FROM ai_jobs").fetchall()
+            unfinished = db.execute("SELECT created_at, claimed_at, updated_at, status, queue_ms, run_ms FROM ai_jobs "
+                                    "WHERE status <> 'done' ORDER BY created_at LIMIT 100").fetchall()
             states = dict(db.execute("SELECT status, count(*) FROM ai_jobs GROUP BY status").fetchall())
             audit = dict(db.execute("SELECT result, count(*) FROM ai_activity GROUP BY result").fetchall())
         done = [r for r in rows if r[3] == "done"]
-        return {"jobs": states, "audit_rows": audit, **{
+        return {"jobs": states, "audit_rows": audit, "unfinished": unfinished, **{
             name: {"p50_ms": percentile([r[i] or 0 for r in done], .5),
                    "p95_ms": percentile([r[i] or 0 for r in done], .95),
                    "p99_ms": percentile([r[i] or 0 for r in done], .99)}
@@ -422,6 +426,9 @@ def phase(report, fixture, name, calls, began, extra=None):
                               for k in after if k != "at"}
         row["pss_mib"] = {k: round(after[k]["pss_kib"] / 1024, 1) for k in after if k != "at"}
     row.update(extra or {})
+    # When each call failed or was slow, to tell one moment of the host from a fault of the product.
+    row["failed_or_slow_at_s"] = [[round(c["sent"] - began, 1), round(c["ms"]), c["error"]] for c in calls
+                                  if c["ms"] > 3000 or not (c["ok"] or c["error"] in REFUSED)][:200]
     row["host"] = fixture.host_since(began, report["_cpu"].get(name) or host_cpu())
     report["phases"][name] = row
     print("%-15s %s" % (name, json.dumps({k: row.get(k) for k in (
