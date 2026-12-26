@@ -48,6 +48,7 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 - The management service of a busy Server no longer grows with every worker that once wrote the store of used request
   numbers; before, its memory rose for hours (114 to 186 MiB within one hour at 100 Agents) until all had done so.
 - `system update product` on an Agent whose Server uses a private certificate compares the versions of both again.
+- Removing an Agent also removes `frp-update`, and the Server shows the host as disconnected at once.
 - The public MCP certificate is renewed 30 days before it expires.
 - An Agent keeps exactly the pinned certificate of the Server.
 - A Permission Object or Group may not carry the name of a permission unless it holds exactly that permission.

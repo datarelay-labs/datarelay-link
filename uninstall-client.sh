@@ -536,9 +536,6 @@ if [[ "$SKIP_SYSTEMD" != "1" ]]; then
     fi
   fi
 fi
-# Best-effort signed lifecycle notification. Offline uninstall must still
-# complete; heartbeat expiry is the server-side fallback.
-frp_u_best_effort_disconnect
 # Canonical supervisor must stop fail-closed before binary/config removal.
 if ! frp_u_retire_canonical_client_unit; then
   exit 1
@@ -554,6 +551,9 @@ fi
 if ! frp_u_retire_lifecycle_unit; then
   exit 1
 fi
+# Best-effort signed lifecycle notification, after the worker that reports "connected" has ended: its last report
+# must not undo this one. Offline uninstall must still complete; heartbeat expiry is the server-side fallback.
+frp_u_best_effort_disconnect
 # Historical product supervisor must not survive uninstall and respawn on reboot.
 if ! frp_u_retire_legacy_client_unit; then
   exit 1
@@ -569,6 +569,7 @@ frp_u_rm_file "$(frp_u_path /usr/local/bin/drlink)"
 frp_u_rm_file "$(frp_u_path /usr/bin/drlink)"
 frp_u_rm_file "$(frp_u_path /usr/local/bin/frpctl)"
 frp_u_rm_file "$(frp_u_path /usr/local/bin/frp-support-bundle)"
+frp_u_rm_file "$(frp_u_path /usr/local/bin/frp-update)"
 
 if [[ -d "$libdir" && ! -L "$libdir" ]]; then
   # CLIENT_ONLY: always remove on client uninstall.
