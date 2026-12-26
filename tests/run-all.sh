@@ -546,6 +546,7 @@ python3 tests/test-request-batch-isolation.py
 python3 tests/test-mcp-overload-answer.py
 python3 tests/test-file-size-limit-transport.py
 python3 tests/test-remote-access-identity.py
+python3 tests/test-internet-access-shared-address.py
 python3 tests/test-ai-permission-names.py
 python3 tests/test-slow-connections.py
 python3 tests/test-allocator-memory-retention.py

@@ -4946,6 +4946,7 @@ def _evaluate_resolved_access(
         "plane": plane,
         "authorized_candidates": list(evaluation.get("authorized_candidates") or []),
         "candidate_ips": list(evaluation.get("candidate_ips") or []),
+        "reason": evaluation.get("reason") if action != "ALLOW" and evaluation.get("ambiguous_managed_source_rules") else None,
     }
 
 
@@ -6223,6 +6224,24 @@ def macos_link_note(plane, destination: Optional[str], paths) -> str:
         return ""
     return ("Note: on the macOS host %s, /etc, /tmp and /var are links and a path through a link is refused. "
             "In the Rule and in requests use %s.\n" % (destination, ", ".join("/private" + str(p) for p in linked)))
+
+
+def internet_rule_shared_address_note(plane, name: str) -> str:
+    """Why a new Rule does not match yet: a Managed Host that it does not name has the address of one that it names."""
+    from drlink_control_plane import SHARED_ADDRESS_NEXT, shared_address_text
+
+    rule = plane.conn.execute(
+        "SELECT id FROM policy_rules WHERE plane='internet' AND name=? COLLATE NOCASE", (name,)).fetchone()
+    named = {} if rule is None else {
+        obj["id"]: obj["name"] for ref in plane.conn.execute(
+            "SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id=?", (rule["id"],)).fetchall()
+        for obj in plane._ref_members(ref["ref_kind"], ref["ref_id"]) if obj["type"] == "managed_endpoint"}
+    for address in sorted({a["address"] for host in named.values() for a in plane.endpoint_addresses(host)}):
+        there = plane.managed_hosts_at(address)
+        if set(there) & set(named) and set(there) - set(named):
+            return ("Note: this Rule does not allow anything from there yet. %s, so the proxy cannot tell them apart.\n"
+                    "%s.\n" % (shared_address_text(address, there.values()), SHARED_ADDRESS_NEXT))
+    return ""
 
 
 def ai_rule_macos_link_note(plane, name: str) -> str:

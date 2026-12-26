@@ -208,6 +208,8 @@ The base agentless HTTP/HTTPS proxy observes network source identity. Per-host c
 
 A Managed Host source selector is therefore address-backed, not cryptographic. It matches only when the proxy peer source IP equals an eligible active address reported for that Managed Host. Because Internet Access is WHITELIST-only, an unprovable or NAT-translated Managed Host source does not match and is denied. Use an IP/CIDR selector for the proxy-visible source when that topology must be represented explicitly.
 
+Several Managed Hosts behind one router have the same address. The proxy cannot tell them apart, so a Rule matches there only when its sources name every Managed Host that the Server knows under that address, or the address itself.
+
 ## 6. HTTP
 
 For approved HTTP requests:

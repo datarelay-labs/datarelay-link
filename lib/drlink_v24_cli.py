@@ -217,6 +217,8 @@ def _access_rule_activation_result(plane: ControlPlane, resource: str, name: str
         )
         return 1
     sys.stdout.write("%s Rule set: %s\n" % (_policy_resource_label(resource).replace(" policy", ""), name))
+    if resource == "internet-access":
+        sys.stdout.write(v24.internet_rule_shared_address_note(plane, name))
     return 0
 
 

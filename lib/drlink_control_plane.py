@@ -819,6 +819,15 @@ class RequestSpoolMaintenance:
             self._last = time.monotonic()
 
 
+SHARED_ADDRESS_NEXT = "Select all of them as source, or a Network Object with this address"
+
+
+def shared_address_text(address: str, names) -> str:
+    names = list(names)
+    listed = ", ".join(names[:4]) + (" and %d more" % (len(names) - 4) if len(names) > 4 else "")
+    return "Managed Hosts %s reach the Server from the same address, %s" % (listed, address)
+
+
 class ControlPlane:
     # Idle pooled request connections kept for reuse (opening one costs ~1.7 ms).
     WORKER_POOL_IDLE_MAX = 32
@@ -4044,18 +4053,28 @@ class ControlPlane:
                 return True
         return False
 
+    def _ref_members(self, kind: str, ref_id: str) -> list:
+        """The objects that a Rule reference stands for."""
+        if kind == "object":
+            row = self.conn.execute("SELECT * FROM objects WHERE id = ?", (ref_id,)).fetchone()
+            return [row] if row else []
+        group = self.conn.execute("SELECT id FROM object_groups WHERE id = ?", (ref_id,)).fetchone()
+        return list(self._expand_group_members(group["id"], set())) if group else []
+
+    def managed_hosts_at(self, address: str) -> dict:
+        """{object id: name} of every Managed Host that the Server knows under this address."""
+        return {row["id"]: row["name"] for row in self.conn.execute(
+            "SELECT o.id, o.name FROM endpoint_addresses a JOIN objects o ON o.id = a.endpoint_object_id "
+            "WHERE a.address = ? AND a.active = 1 AND a.scope NOT IN ('loopback', 'link-local', 'special') "
+            "ORDER BY o.name", (address,))}
+
     def _ref_covers_destination(self, kind: str, ref_id: str, address: str, named: Optional[sqlite3.Row]) -> bool:
         """Whether a Rule destination covers one service host.
 
         ``named`` is the host itself. A Managed Host is known by its identity: the address the Server saw it under
         belongs to its site, and other Managed Hosts behind the same address are other hosts.
         """
-        if kind == "object":
-            row = self.conn.execute("SELECT * FROM objects WHERE id = ?", (ref_id,)).fetchone()
-            members = [row] if row else []
-        else:
-            group = self.conn.execute("SELECT id FROM object_groups WHERE id = ?", (ref_id,)).fetchone()
-            members = self._expand_group_members(group["id"], set()) if group else []
+        members = self._ref_members(kind, ref_id)
         host = named is not None and named["type"] == "managed_endpoint"
         return any(
             (named is not None and obj["id"] == named["id"])
@@ -4428,17 +4447,20 @@ class ControlPlane:
                 continue
             rule_rows.append(rule_row)
 
+        # The proxy knows its caller by the address only. It proves a Managed Host where the Rule names every
+        # Managed Host that has this address; another one behind the same router is another host.
+        at_address = self.managed_hosts_at(source_ip)
+
         def _rule_src_svc(rule_row):
             view = self._rule_view(rule_row)
-            src_ok = False
-            managed_source = False
-            for s in self.conn.execute(
-                "SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id = ?", (rule_row["id"],)
-            ):
-                if self._ref_contains_managed_endpoint(s["ref_kind"], s["ref_id"]):
-                    managed_source = True
-                if self._ref_matches_ip(s["ref_kind"], s["ref_id"], source_ip, role="source"):
-                    src_ok = True
+            members = [obj for s in self.conn.execute(
+                "SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id = ?", (rule_row["id"],)).fetchall()
+                for obj in self._ref_members(s["ref_kind"], s["ref_id"])]
+            named_hosts = {obj["id"] for obj in members if obj["type"] == "managed_endpoint"}
+            managed_source = bool(named_hosts)
+            src_ok = bool(at_address) and named_hosts.issuperset(at_address) or any(
+                obj["type"] != "managed_endpoint" and self._object_matches_ip(obj, source_ip, role="source")
+                for obj in members)
             svc_ok = rule_matches_service(self, rule_row["id"], proto, port)
             return view, src_ok, svc_ok, managed_source
 
@@ -4572,6 +4594,8 @@ class ControlPlane:
                 "address; fail closed for rule(s): %s"
                 % ", ".join(m["name"] for m in ambiguous_managed_source_rules)
             )
+            if len(at_address) > 1:
+                reason += ". %s. %s" % (shared_address_text(source_ip, at_address.values()), SHARED_ADDRESS_NEXT)
         else:
             reason = "No enabled Internet Access rule matched (%s)" % (
                 "ALLOW" if pol["mode"] == "blacklist" else "DENY"

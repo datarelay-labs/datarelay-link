@@ -192,7 +192,8 @@ class ActivationAcknowledgementTests(unittest.TestCase):
     def test_active_runtime_returns_zero(self):
         with mock.patch('drlink_v24_cli._verify_access_rule_runtime', return_value=None) as check:
             self.assertEqual(cli._access_rule_activation_result(None, 'remote-access', 'a'), 0)
-            self.assertEqual(cli._access_rule_activation_result(None, 'internet-access', 'b'), 0)
+            with mock.patch.object(cli.v24, 'internet_rule_shared_address_note', return_value=''):
+                self.assertEqual(cli._access_rule_activation_result(None, 'internet-access', 'b'), 0)
         # The barrier is computed after the mutation and passed to the verifier.
         self.assertGreater(check.call_args.kwargs['after'], 0)
 

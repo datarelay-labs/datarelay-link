@@ -14,6 +14,9 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   on the Server can allow one host, account, permission and period; nothing is allowed silently.
 - An Agent reports a Remote Service on a Port whose target no longer accepts connections as DEGRADED. A service published
   under a hostname is visited by the Server every five minutes; one that stops answering is shown as UNVERIFIED with the reason.
+- An Internet Access Rule whose source is a Managed Host no longer opens the Internet for other Managed Hosts behind the
+  same address. Where several have one address, select all of them as source, or a Network Object with that address.
+  `set internet-access` and `test internet-access` name the hosts concerned.
 - An Agent records its platform, so the advice for AI approval fits the host. AI operations do not run on macOS.
 - A path rule of AI Access is one exact path or a directory followed by `/**`. Other wildcards are refused.
 - The one-line Zero-Touch command checks the key of the Server and the digest of the script before
