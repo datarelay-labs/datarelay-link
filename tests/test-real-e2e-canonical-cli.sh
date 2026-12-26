@@ -65,7 +65,7 @@ for line in payloads:
     assert "'22'" in line, line
     assert '$TUNNEL_SSH_USER' not in line, line
 assert 'commands = [line for line in text.splitlines()' in text
-assert 're.fullmatch(r"curl -kfsS https://[^/\\s]+/[A-Za-z0-9_-]{8}\\|sudo bash",line)' in text
+assert 'if entry_command.parse(line)]' in text
 assert "line.startswith('(drlink_bootstrap=$(curl -fsSL https://')" not in text
 PYUNIT
 pass "CANONICAL_INSTALLER_AND_ZERO_TOUCH"
@@ -125,7 +125,7 @@ for name in ("installer-url", "windows-installer-url"):
         for prefix in ([verb, "server"], [verb]):
             if g.match(prefix + [name] + extra, role="server").get("status") == "ok":
                 raise SystemExit("retired installer override accepted")
-assert set(g.completion_candidates("set server ", "server", [], {}, [])) == {"public-hostname", "bootstrap-hostname"}
+assert set(g.completion_candidates("set server ", "server", [], {}, [])) == {"public-hostname", "bootstrap-hostname", "publication-domain", "web-publishing"}
 
 server_unset = c.find(["unset", "server"], role="server")
 server_unset_values = tuple((server_unset or {}).get("args", ({},))[0].get("complete") or ())
@@ -150,7 +150,7 @@ drift=0
 drift_fail() { echo "FAIL drift: $1" >&2; drift=1; }
 
 # 1) IP and FQDN use the same fixed eight-character entry; no legacy fallback.
-grep -qF 'curl -kfsS https://[^/\s]+/[A-Za-z0-9_-]{8}\|sudo bash' "$E2E" \
+grep -qF 'entry_command.parse(line)' "$E2E" \
   || drift_fail "zero-touch command matcher rejects the fixed entry"
 
 # 2) The Agent keys the Remote Service as rs-ssh in client-state.json.

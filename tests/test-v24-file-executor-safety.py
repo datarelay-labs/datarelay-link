@@ -10,9 +10,11 @@ from __future__ import annotations
 import base64
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -90,10 +92,22 @@ class AgentFileExecutorTests(_TempTree):
 
     def test_read_does_not_block_when_a_fifo_replaces_the_file(self):
         fifo = self.make_fifo(self.scope / "swapped.txt")
-        # Simulate the file being swapped for a FIFO after the lstat/is_file
-        # checks: the open itself must still refuse to block.
-        with patch.object(agent, "_is_unsafe_file", return_value=False), \
-                patch.object(Path, "is_file", return_value=True):
+        # Simulate stale pathname metadata at the actual filesystem boundary,
+        # independent of the Agent's precheck helper names. fstat on the opened
+        # descriptor must still inspect the real FIFO, not the stale metadata.
+        regular = self.scope / "regular.txt"
+        regular.write_text("fixture")
+        regular_info = regular.stat()
+        real_stat = Path.stat
+        real_lstat = Path.lstat
+
+        def stale_stat(path, *args, **kwargs):
+            return regular_info if path == fifo else real_stat(path, *args, **kwargs)
+
+        def stale_lstat(path, *args, **kwargs):
+            return regular_info if path == fifo else real_lstat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", stale_stat), patch.object(Path, "lstat", stale_lstat):
             finished, outcome = _run_bounded(
                 lambda: agent.read_file(str(fifo), self.patterns()))
         self.assertTrue(finished, "read_file blocked on a FIFO")
@@ -174,6 +188,52 @@ class AgentFileExecutorTests(_TempTree):
         self.assertFalse(target.exists())
 
 
+class NativeFileOpsTests(_TempTree):
+    def setUp(self):
+        super().setUp()
+        from drlink_mcp_runtime import open_native_file_ops
+        self.native = open_native_file_ops()
+        if self.native is None:
+            self.skipTest("native file ABI unavailable")
+
+    def test_descriptor_boundary_rejects_aliases_and_never_removes_foreign_temp(self):
+        outside=self.outside/"file"
+        outside.write_bytes(b"outside")
+        (self.scope/"link").symlink_to(self.outside)
+        for op in (1,2,3):
+            code,_,_=self.native.operate(op,self.scope/"link"/"file",b"new" if op==2 else b"")
+            self.assertNotEqual(code,0)
+        self.assertEqual(outside.read_bytes(),b"outside")
+        target=self.scope/"file"
+        temp=self.scope/".drlink-ai-file.tmp"
+        temp.write_bytes(b"foreign temporary")
+        # What an interrupted write left behind neither blocks the next one nor is touched by it.
+        code,_,_=self.native.operate(2,target,b"content")
+        self.assertEqual(code,0)
+        self.assertEqual(target.read_bytes(),b"content")
+        self.assertEqual(temp.read_bytes(),b"foreign temporary")
+
+    def test_native_file_receipts_and_exact_limits(self):
+        patterns=[str(self.scope)+"/**"]
+        path=self.scope/"nested"/"file"
+        content=b"x"*agent.MAX_FILE_BYTES
+        result=agent.write_file(str(path),content,patterns)
+        self.assertEqual(result,{"path":str(path),"bytes":len(content)})
+        result=agent.read_file(str(path),patterns)
+        self.assertEqual(base64.b64decode(result["content_b64"]),content)
+        self.assertFalse(result["truncated"])
+        with self.assertRaises(ControlPlaneError):
+            agent.write_file(str(path),content+b"y",patterns)
+        path.write_bytes(content+b"y")
+        with self.assertRaises(ControlPlaneError):
+            agent.read_file(str(path),patterns)
+        self.assertEqual(agent.delete_file(str(path),patterns),{"path":str(path),"deleted":True})
+        with self.assertRaises(agent.LocalFileNotFound):
+            agent.read_file(str(path),patterns)
+        with self.assertRaises(agent.LocalFileNotFound):
+            agent.delete_file(str(path),patterns)
+        self.assertFalse(path.exists())
+
 class ServerLocalExecutorTests(_TempTree):
     def setUp(self):
         super().setUp()
@@ -228,6 +288,93 @@ class ServerLocalExecutorTests(_TempTree):
         target = self.scope / "empty.txt"
         self.run_worker("write_file", path=str(target), content="")
         self.assertEqual(target.read_bytes(), b"")
+
+
+class ReplacedFileTests(_TempTree):
+    """A write replaces the content. Who may read or run the file stays as it was."""
+
+    def replace(self, name, mode):
+        path = self.scope / name
+        if mode is not None:
+            path.write_text("old")
+            path.chmod(mode)
+        agent.write_file(str(path), b"new", [str(self.scope) + "/**"])
+        self.assertEqual(path.read_bytes(), b"new")
+        return path.stat()
+
+    def test_permissions_stay_and_a_new_file_is_private(self):
+        with patch.object(agent, "open_native_file_ops", return_value=None):
+            self.assertEqual(self.replace("page", 0o644).st_mode & 0o7777, 0o644)
+            self.assertEqual(self.replace("script", 0o755).st_mode & 0o7777, 0o755)
+            self.assertEqual(self.replace("new", None).st_mode & 0o7777, 0o600)
+
+    def test_a_cut_off_write_does_not_block_the_next_one(self):
+        left = self.scope / ".drlink-ai-page.tmp"
+        with patch.object(agent, "open_native_file_ops", return_value=None):
+            left.write_text("half")
+            with self.assertRaises(FileExistsError):  # another write may be at it
+                self.replace("page", 0o644)
+            self.assertEqual(left.read_text(), "half")
+            os.utime(left, (time.time() - 90,) * 2)
+            self.replace("page", 0o644)
+            self.assertFalse(left.exists())
+            # A name that leads to another file is not ours to remove.
+            (self.scope / "other").write_text("kept")
+            os.link(self.scope / "other", left)
+            os.utime(left, (time.time() - 90,) * 2)
+            with self.assertRaises(FileExistsError):
+                self.replace("page", 0o644)
+        self.assertEqual((self.scope / "other").read_text(), "kept")
+        self.assertTrue(left.exists())
+
+    def test_a_group_of_the_account_stays(self):
+        others = [group for group in os.getgroups() if group != os.getegid()]
+        if not others:
+            self.skipTest("the account has one group")
+        path = self.scope / "shared"
+        path.write_text("old")
+        os.chown(path, -1, others[0])
+        with patch.object(agent, "open_native_file_ops", return_value=None):
+            agent.write_file(str(path), b"new", [str(self.scope) + "/**"])
+        self.assertEqual(path.stat().st_gid, others[0])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX access lists")
+    def test_an_access_list_stays_and_its_mask_is_not_given_to_the_group(self):
+        path = self.scope / "listed"
+        path.write_text("old")
+        everyone = 0xffffffff
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in (
+            (1, 6, everyone), (4, 0, everyone), (8, 6, 34567), (16, 6, everyone), (32, 0, everyone)))
+        os.setxattr(path, "system.posix_acl_access", acl)
+        with patch.object(agent, "open_native_file_ops", return_value=None):
+            agent.write_file(str(path), b"new", [str(self.scope) + "/**"])
+            self.assertEqual(path.read_bytes(), b"new")
+            self.assertEqual(os.getxattr(path, "system.posix_acl_access"), acl)
+            with patch.object(agent.os, "setxattr", side_effect=PermissionError), \
+                    self.assertRaisesRegex(ControlPlaneError, "nothing was written"):
+                agent.write_file(str(path), b"newer", [str(self.scope) + "/**"])
+        self.assertEqual(path.read_bytes(), b"new")
+
+    def test_an_owner_that_cannot_be_kept_refuses_the_write(self):
+        path = self.scope / "theirs"
+        path.write_text("old")
+        real = os.stat
+
+        def theirs(name, *args, **kwargs):
+            info = real(name, *args, **kwargs)
+            if name == "theirs":
+                values = list(info)
+                values[4] = info.st_uid + 1
+                info = os.stat_result(values)
+            return info
+
+        with patch.object(agent, "open_native_file_ops", return_value=None), \
+                patch.object(agent.os, "stat", theirs), \
+                patch.object(agent.os, "fchown", side_effect=PermissionError):
+            with self.assertRaisesRegex(ControlPlaneError, "nothing was written"):
+                agent.write_file(str(path), b"new", [str(self.scope) + "/**"])
+        self.assertEqual(path.read_text(), "old")
+        self.assertEqual(sorted(p.name for p in self.scope.iterdir()), ["theirs"])
 
 
 if __name__ == "__main__":

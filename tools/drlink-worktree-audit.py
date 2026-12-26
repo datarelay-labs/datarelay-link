@@ -19,7 +19,7 @@ import sys
 
 def git(repo: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", repo, *args],
+        ["git", "--no-optional-locks", "-C", repo, *args],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=25, check=False,
     )

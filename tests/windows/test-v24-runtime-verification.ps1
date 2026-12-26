@@ -1,12 +1,14 @@
 # Verify native runtime evidence and signed acknowledgement before HEALTHY.
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot '_import.ps1')
+$listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+$listener.Start()  # the published target answers
 try {
     Set-Content -LiteralPath (Get-FrpTomlPath) -Value '# runtime fixture'
     $script:ProcessTicks = 123456
     function Get-FrpRuntimeProcessIdentity { return $script:ProcessTicks }
     function Get-FrpClientStatus { return [pscustomobject]@{Running=$true;Pid=42} }
-    $map = [ordered]@{ ssh = [ordered]@{id='ssh';enabled=$true;remote_port=6002;v24_remote_service=$true;status='DEGRADED';pending_allocation=$false} }
+    $map = [ordered]@{ ssh = [ordered]@{id='ssh';enabled=$true;remote_port=6002;v24_remote_service=$true;status='DEGRADED';pending_allocation=$false;local_ip='127.0.0.1';local_port=$listener.LocalEndpoint.Port} }
     $log = Get-FrpLogPath
     Set-Content -LiteralPath $log -Value '[old] login to server success [old]'
     Add-Content -LiteralPath $log -Value '[old] [agent-ssh] start proxy success'
@@ -29,8 +31,34 @@ try {
     Add-Content -LiteralPath (Get-FrpTomlPath) -Value '# changed config'
     Assert-FrpTrue (-not (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent')) 'changed config invalidates generation'
     Save-FrpV24RuntimeBoundary -ProcessId 42
+    Assert-FrpTrue ($null -ne (Get-FrpV24RuntimeEvidence)) 'a process that has just started is known, not unknown'
     Add-Content -LiteralPath $log -Value 'login to server success, get run id [final]'
     Add-Content -LiteralPath $log -Value '[agent-ssh] start proxy success'
+    # frpc moves the file away at the end of a day and goes on in a new one, or writes a very long one.
+    foreach ($cached in $true, $false) {
+        Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'connected before the rotation'
+        Move-Item -LiteralPath $log -Destination (Join-Path (Split-Path -Parent $log) ('frpc.2026-12-24-{0}.log' -f $cached))
+        Set-Content -LiteralPath $log -Value ('2026-12-25 00:00:01 [W] connect to local service error ' + $cached)
+        if (-not $cached) { $script:FrpRuntimeEvidence = $null }
+        Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'a rotated log leaves the connection verified'
+    }
+    # A worker that starts days later finds only the newest file: frpc has deleted the others.
+    Get-ChildItem -LiteralPath (Split-Path -Parent $log) -File | Where-Object { $_.Name -like 'frpc.*log*' -and $_.FullName -ne $log } | Remove-Item -Force
+    $script:FrpRuntimeEvidence = $null
+    Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'the connection stays known after the log that reported it is gone'
+    $script:FrpRuntimeEvidence = $null
+    $script:ProcessTicks++
+    Assert-FrpTrue ($null -eq (Get-FrpV24RuntimeEvidence)) 'the saved place belongs to one frpc process only'
+    $script:ProcessTicks--
+    $savedPlace = Join-Path (Get-FrpStateDir) 'v24-runtime-evidence.json'
+    $savedText = [System.IO.File]::ReadAllText($savedPlace)
+    [System.IO.File]::WriteAllText($savedPlace, '{')
+    Assert-FrpTrue ($null -eq (Get-FrpV24RuntimeEvidence)) 'a damaged saved place says nothing'
+    [System.IO.File]::WriteAllText($savedPlace, $savedText)
+    [System.IO.File]::AppendAllText($log, (('x' * 99) + "`n") * 100000)
+    Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'the length of the log does not matter'
+    Add-Content -LiteralPath $log -Value '[other-agent-ssh] start proxy error: port already used'
+    Assert-FrpTrue (Test-FrpV24RuntimeService -Item $map.ssh -HostId 'agent') 'another proxy with a similar name is another proxy'
     function Read-FrpClientState { return [pscustomobject]@{host_id='agent'} }
     function ConvertTo-FrpV24RemoteMap { return $map }
     function Save-FrpV24ServiceMap { param($Map) $script:Saved = $Map }
@@ -72,5 +100,19 @@ try {
     try { Update-FrpV24RuntimeStatus | Out-Null } catch { $rejected = $_.Exception.Message -eq 'tampered signed response' }
     Assert-FrpTrue $rejected 'integrity failure propagates'
     Assert-FrpEqual 'DEGRADED' $script:Saved.ssh.status 'failed integrity never leaves stale healthy'
+    $endpointItem = @{endpoint_host='remote.example.test';remote_port=6000;local_port=22;preset='ssh';service_object='ssh'}
+    Assert-FrpEqual 'ssh -p 6000 <username>@remote.example.test' (Format-FrpV24ConnectionEndpoint -Item $endpointItem) 'copy-ready legacy SSH'
+    $endpointItem.service_object='custom'
+    $catalog = [pscustomobject]@{serviceObjects=@([pscustomobject]@{name='custom';type='tcp';application='https';port=8443})}
+    Assert-FrpEqual 'https://remote.example.test:6000' (Format-FrpV24ConnectionEndpoint -Item $endpointItem -Catalog $catalog) 'application metadata takes precedence'
+    $catalog.serviceObjects[0].application='tcp'
+    Assert-FrpEqual 'remote.example.test:6000' (Format-FrpV24ConnectionEndpoint -Item $endpointItem -Catalog $catalog) 'explicit generic TCP remains raw endpoint'
+    $catalog.serviceObjects[0].application='http'
+    $endpointItem.endpoint_host='2001:db8::1'
+    Assert-FrpEqual 'http://[2001:db8::1]:6000' (Format-FrpV24ConnectionEndpoint -Item $endpointItem -Catalog $catalog) 'IPv6 URL authority'
+    $endpointItem.endpoint_host='example.test;whoami'
+    Assert-FrpEqual '-' (Format-FrpV24ConnectionEndpoint -Item $endpointItem -Catalog $catalog) 'unsafe host never copied'
+    $endpointItem.pending_allocation=$true
+    Assert-FrpEqual 'Pending allocation' (Format-FrpV24ConnectionEndpoint -Item $endpointItem -Catalog $catalog) 'pending allocation is not an endpoint'
     Write-FrpTestPass 'test-v24-runtime-verification'
 } finally { Remove-FrpWindowsTestRoot }

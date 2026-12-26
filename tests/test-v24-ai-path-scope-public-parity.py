@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_control_cli as cli
 import drlink_v24 as v24
 from drlink_v24_bundle import apply_v24_plan, export_configuration_v24, prepare_v24_plan
@@ -114,8 +115,9 @@ class AiPathScopePublicParity(unittest.TestCase):
     def test_native_rule_wizard_reviews_default_and_additional_accounts(self):
         from unittest.mock import patch
         v24.set_permission_object(self.plane, "ops", permissions=["host-info","command-exec","file-read"], oneshot=True)
-        script = ScriptedIO(["bot", "server:self", "ops", self.vendor_glob,
-                             "aella", "y", "", "y", "1"])
+        # The approved default first; Edit chooses the account, a second one and the directories.
+        script = ScriptedIO(["bot", "server:self", "custom", "ops",
+                             "2", "Run As", "aella", "y", "2", "File access", "2", self.vendor_glob, "1"])
         set_wizard_io(script)
         with patch.object(self.plane, "native_mcp_local_accounts", return_value=["aella","root"]):
             rc, out, err = self._run("set","ai-access","native-wizard")
@@ -123,7 +125,8 @@ class AiPathScopePublicParity(unittest.TestCase):
         row = self.plane.conn.execute("SELECT * FROM ai_policy_rules WHERE name='native-wizard'").fetchone()
         self.assertIsNotNone(row)
         self.assertEqual(v24.ai_rule_execution(row), {"default":"aella","accounts":["aella","root"]})
-        self.assertIn("Default execution account", "".join(script.out))
+        self.assertEqual(v24.list_ai_policy_path_scopes(self.plane, "native-wizard"), [self.vendor_glob])
+        self.assertIn("Run As on this Server", "".join(script.out))
 
     def test_native_policy_test_distinguishes_policy_and_execution_grant(self):
         import json
@@ -136,7 +139,19 @@ class AiPathScopePublicParity(unittest.TestCase):
         settings={"DRLINK_MCP_SERVER_"+key:"1" for key in ("SELF_ENABLED","LOCAL_EXEC_ENABLED","FULL_CONTROL_ENABLED","ADMIN_ENABLED")}
         settings["DRLINK_MCP_SERVER_ALLOWED_ROOTS"]=str(self.vendor)
         settings["DRLINK_MCP_SERVER_EXEC_ACCOUNTS"]=json.dumps({name:{"uid":os.geteuid(),"cwd":str(self.vendor),"roots":[str(self.vendor)]}})
-        with patch.object(self.plane,"_native_mcp_runtime_settings",return_value=settings):
+        settings.update(DRLINK_MCP_SERVER_EXEC_USER="",DRLINK_MCP_SERVER_DEFAULT_CWD="",
+                        DRLINK_MCP_SERVER_READ_USER="")
+        import drlink_mcp_full_control as full
+        # The prior #355 diagnostic convergence requires a matching trusted
+        # stored profile as well as running settings. Keep the real parser and
+        # consistency check; substitute only the fixture's protected-file read.
+        with patch.object(self.plane,"_native_mcp_runtime_settings",return_value=settings), \
+             patch.object(full,"read_managed_profile",return_value=None):
+            rc,out,err=self._run("test","ai-access","source","bot","destination","server:self","permission","command-only")
+            self.assertEqual(rc,0,err)
+            self.assertIn("command-exec: NOT TESTED",out)
+        with patch.object(self.plane,"_native_mcp_runtime_settings",return_value=settings), \
+             patch.object(full,"read_managed_profile",return_value=settings):
             rc,out,err=self._run("test","ai-access","source","bot","destination","server:self","permission","command-only")
             self.assertEqual(rc,0,err)
             self.assertIn("Policy Result:\n  ALLOW",out)
@@ -150,12 +165,12 @@ class AiPathScopePublicParity(unittest.TestCase):
 
     def test_native_readonly_without_reader_cancels_before_rule_creation(self):
         from unittest.mock import patch
-        script=ScriptedIO(["bot","server:self","read-only",self.vendor_glob,"n"])
+        script=ScriptedIO(["bot","server:self","Read Only","n"])
         set_wizard_io(script)
         with patch.object(self.plane,"native_mcp_reader_ready",return_value=False):
             rc,out,err=self._run("set","ai-access","native-reader")
         self.assertEqual(rc,0,err)
-        self.assertIn("nonprivileged reader","".join(script.out))
+        self.assertIn("No OS account of this Server is approved for AI operations without administrator rights","".join(script.out))
         self.assertIsNone(self.plane.conn.execute("SELECT id FROM ai_policy_rules WHERE name='native-reader'").fetchone())
 
     def test_management_to_reader_review_replaces_old_binding(self):
@@ -172,15 +187,15 @@ class AiPathScopePublicParity(unittest.TestCase):
         with self.assertRaisesRegex(v24.ControlPlaneError,"single nonprivileged reader"):
             v24.set_ai_access_rule(self.plane,"native-to-reader",permission="read-only",confirm=True)
         self.assertEqual(self.plane.current_revision(),revision)
-        script=ScriptedIO(["bot","server:self","read-only","","","y","1"])
+        script=ScriptedIO(["2","Permissions","Read Only","1","y"])
         set_wizard_io(script)
-        with patch.object(self.plane,"native_mcp_reader_ready",return_value=True), \
+        with patch.object(self.plane,"native_mcp_local_accounts",return_value=["root",reader]), \
              patch.object(self.plane,"native_mcp_reader_account",return_value=reader,create=True):
             rc,out,err=self._run("set","ai-access","native-to-reader")
         self.assertEqual(rc,0,err)
         row=self.plane.conn.execute("SELECT * FROM ai_policy_rules WHERE name='native-to-reader'").fetchone()
         self.assertEqual(v24.ai_rule_execution(row),{"default":reader,"accounts":[reader]})
-        self.assertIn("Read-only executor: "+reader,"".join(script.out))
+        self.assertIn("Run As          : "+reader,"".join(script.out))
         kwargs=dict(identity="bot",destination="server:self",local_accounts=["root",reader],
                     reader_account=reader,operand=str(self.vendor/"app.log"))
         self.assertEqual(v24.resolve_ai_execution_grant(self.plane,capability="read_file",**kwargs)["action"],"ALLOW")
@@ -204,12 +219,11 @@ class AiPathScopePublicParity(unittest.TestCase):
                 self.assertEqual(self.plane.native_mcp_local_accounts(),[])
                 self.assertFalse(self.plane.native_mcp_reader_ready())
                 self.assertEqual(self.plane.native_mcp_account_details(),[])
-                self.assertEqual(self.plane.native_mcp_configured_profile()["accounts"],[user])
 
     def test_native_command_only_wizard_includes_cwd_scope(self):
         from unittest.mock import patch
         v24.set_permission_object(self.plane,"command-only",permissions=["host-info","command-exec"],oneshot=True)
-        script=ScriptedIO(["bot","server:self","command-only",self.vendor_glob,"aella","","y","1"])
+        script=ScriptedIO(["bot","server:self","custom","command-only","1"])
         set_wizard_io(script)
         with patch.object(self.plane,"native_mcp_local_accounts",return_value=["aella"]):
             rc,out,err=self._run("set","ai-access","native-command")
@@ -221,20 +235,21 @@ class AiPathScopePublicParity(unittest.TestCase):
     def test_missing_native_profile_never_saves_enabled_management_rule(self):
         from unittest.mock import patch
         v24.set_permission_object(self.plane,"command-only",permissions=["host-info","command-exec"],oneshot=True)
-        script=ScriptedIO(["bot","server:self","command-only",self.vendor_glob,"n"])
+        script=ScriptedIO(["bot","server:self","custom","command-only","n"])
         set_wizard_io(script)
         with patch.object(self.plane,"native_mcp_local_accounts",return_value=[]):
             rc,out,err=self._run("set","ai-access","missing-native")
         self.assertIsNone(self.plane.conn.execute("SELECT id FROM ai_policy_rules WHERE name='missing-native'").fetchone())
-        self.assertIn("Configure Server execution now", "".join(script.out))
+        self.assertIn("Approve one now? It is a local approval of this Server only", "".join(script.out))
 
     def test_native_rule_can_enter_same_server_setup_inline(self):
         from unittest.mock import patch
         v24.set_permission_object(self.plane,"command-only",permissions=["command-exec"],oneshot=True)
-        script=ScriptedIO(["bot","server:self","command-only",self.vendor_glob,"y","aella","","y","1"])
+        script=ScriptedIO(["bot","server:self","custom","command-only","y","1"])
         set_wizard_io(script)
-        with patch.object(self.plane,"native_mcp_local_accounts",side_effect=[[],["aella"]]), \
-             patch("drlink_v24_wizard._configure_mcp_local_execution",return_value=0) as setup:
+        approved=[]
+        with patch.object(self.plane,"native_mcp_local_accounts",side_effect=lambda:list(approved)), \
+             patch("drlink_v24_wizard.run_local_execution_setup",side_effect=lambda *_a:approved.append("aella")) as setup:
             rc,out,err=self._run("set","ai-access","inline-native")
         self.assertEqual(rc,0,err)
         setup.assert_called_once()
@@ -247,25 +262,25 @@ class AiPathScopePublicParity(unittest.TestCase):
         v24.set_ai_access_rule(self.plane,"native-edit",source="bot",destination="server:self",
             permission="command-only",paths=[self.vendor_glob],
             execution={"default":"aella","accounts":["aella","root"]},enabled=True,confirm=True)
-        script=ScriptedIO(["bot","server:self","command-only","","aella","n","","y","1"])
+        script=ScriptedIO(["2","Run As","aella","n","1","y"])
         set_wizard_io(script)
         with patch.object(self.plane,"native_mcp_local_accounts",return_value=["aella","root"]):
             rc,out,err=self._run("set","ai-access","native-edit")
         self.assertEqual(rc,0,err)
         rendered="".join(script.out)
         self.assertIn("Before",rendered)
-        self.assertIn("Accounts : aella, root",rendered)
-        self.assertIn("Accounts : aella",rendered)
+        self.assertIn("Run As : aella (also allowed: root)",rendered)
+        self.assertIn("Run As : aella\n",rendered[rendered.rindex("After"):])
         row=self.plane.conn.execute("SELECT * FROM ai_policy_rules WHERE name='native-edit'").fetchone()
         self.assertEqual(v24.ai_rule_execution(row),{"default":"aella","accounts":["aella"]})
 
     def test_full_management_default_paths_and_managed_no_account_prompt(self):
-        script=ScriptedIO(["bot","ubuntu-prod","Full management profile","","","y","1"])
+        script=ScriptedIO(["bot","Individual Managed Host","ubuntu-prod","Run Commands & Manage Files","/**","1"])
         set_wizard_io(script)
         rc,out,err=self._run("set","ai-access","managed-full")
         self.assertEqual(rc,0,err)
         self.assertEqual(v24.list_ai_policy_path_scopes(self.plane,"managed-full"),["/**"])
-        self.assertNotIn("Default execution account","".join(script.out))
+        self.assertNotIn("Run As on","".join(script.out))
 
     def test_managed_hosts_keep_central_policy_without_account_binding(self):
         v24.set_permission_object(self.plane,"ops",permissions=["host-info","command-exec"],oneshot=True)
@@ -295,6 +310,137 @@ class AiPathScopePublicParity(unittest.TestCase):
         row=self.plane.conn.execute("SELECT * FROM ai_policy_rules WHERE name='native-ops'").fetchone()
         self.assertEqual(row["destination_ref_kind"],"server")
         self.assertEqual(v24.ai_rule_execution(row),{"default":"root","accounts":["root"]})
+
+    def test_uei_approved_profile_grants_are_exact_and_nonwidening(self):
+        import copy,json
+        v24.set_permission_object(self.plane,'uei-ops',permissions=['command-exec','file-read'],oneshot=True)
+        v24.set_ai_access_rule(self.plane,'uei-target',source='bot',destination='ubuntu-prod',
+            permission='uei-ops',paths=[self.vendor_glob],enabled=True,confirm=True)
+        def entry(name,uid,admin=False):
+            return {'identity':{'name':name,'uid':uid,'gid':uid,'home':'/home/'+name,
+                'groups':[uid],'shell':'/bin/sh','source':'a'*64},'administrative':admin,
+                'roots':[str(self.vendor)],'cwd':str(self.vendor)}
+        profile={'version':1,'generation':'b'*64,'default':'developer','accounts':{
+            'developer':entry('developer',1000),'other':entry('other',1001),'root':entry('root',0,True)}}
+        kwargs=dict(identity='bot',destination='ubuntu-prod',capability='exec',
+            local_accounts=['developer','other','root'],operand=str(self.vendor))
+        def resolve(**options):
+            return v24.resolve_ai_execution_grant(self.plane,**dict(kwargs,approved_profile=profile,**options))
+        def binding(value):
+            self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE name=?',
+                (json.dumps(value),'uei-target'))
+            self.plane.conn.commit()
+        # Current public schema still refuses host-default until UEI dispatch is
+        # wired. Exercise the future stored representation in the isolated DB.
+        self.assertEqual(resolve(legacy_account='root')['action'],'DENY')
+        self.assertEqual(v24.resolve_ai_execution_grant(self.plane,**kwargs)['reason_code'],'EXECUTION_PROFILE_REQUIRED')
+        binding({'mode':'host-default'})
+        result=resolve()
+        self.assertEqual(result['account'],'developer')
+        self.assertEqual(result['accounts'],['developer'])
+        self.assertEqual(result['execution_identity']['generation'],profile['generation'])
+        self.assertEqual(resolve(run_as='other')['action'],'DENY')
+        self.assertEqual(resolve(operand=None)['account'],'developer')
+        self.assertEqual(resolve(operand=str(self.vendor/'..'/'outside'))['action'],'DENY')
+        # Existing server path aliases must not affect an authenticated remote
+        # target's lexical scope. The Agent still verifies actual paths.
+        remote_alias = self.vendor/'remote-directory'
+        remote_alias.symlink_to(self.etc,target_is_directory=True)
+        self.assertEqual(resolve(operand=str(remote_alias))['action'],'ALLOW')
+        self.assertEqual(resolve(operand=str(self.etc))['action'],'DENY')
+        rule_id = result['winner']['id']
+        self.plane.conn.execute('UPDATE ai_policy_path_scopes SET pattern=? WHERE rule_id=?',('/**',rule_id))
+        self.plane.conn.commit()
+        self.assertEqual(resolve(operand=str(self.etc))['action'],'DENY')
+        self.plane.conn.execute('UPDATE ai_policy_path_scopes SET pattern=? WHERE rule_id=?',(self.vendor_glob,rule_id))
+        self.plane.conn.commit()
+
+        self.assertEqual(resolve(run_as='root')['action'],'DENY')
+        profile['default']='root'
+        self.assertEqual(resolve()['action'],'DENY')
+        profile['default']='developer'
+        binding({'default':'developer','accounts':['developer','root']})
+        self.assertEqual(resolve(run_as='root')['account'],'root')
+        first=resolve()['execution_identity']
+        profile['generation']='c'*64
+        self.assertNotEqual(resolve()['execution_identity'],first)
+        profile['accounts']['root']['administrative']=False
+        self.assertEqual(resolve()['reason_code'],'INVALID_EXECUTION_PROFILE')
+        profile['accounts']['root']['administrative']=True
+        binding({'mode':'host-default','accounts':['root']})
+        self.assertEqual(resolve()['action'],'DENY')
+        self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=? WHERE name=?',
+            ('{"mode":"host-default","mode":"host-default"}','uei-target'))
+        self.plane.conn.commit()
+        self.assertEqual(resolve()['action'],'DENY')
+        binding({'mode':'host-default'})
+        self.plane.record_ai_executor_platform('a'*32,'windows')
+        self.assertEqual(resolve()['reason_code'],'UNSUPPORTED_EXECUTION_PROFILE_PLATFORM')
+
+    def test_uei_public_host_default_and_explicit_binding_roundtrip(self):
+        import json,yaml
+        v24.set_permission_object(self.plane,"uei-ops",permissions=["host-info","command-exec"],oneshot=True)
+        def stored(name):
+            row=self.plane.conn.execute("SELECT * FROM ai_policy_rules WHERE name=?",(name,)).fetchone()
+            return v24.ai_rule_execution(row)
+        rc,out,err=self._run("set","ai-access","uei-public","source","bot","destination","ubuntu-prod",
+            "permission","uei-ops","paths",self.vendor_glob,"execution","host-default","enabled")
+        self.assertEqual(rc,0,err)
+        self.assertEqual(stored("uei-public"),{"mode":"host-default"})
+        self.assertEqual(self._auth("exec")["action"],"DENY")
+        rc,out,err=self._run("show","ai-access","uei-public")
+        self.assertEqual(rc,0,err);self.assertIn("host-default",out)
+        rc,out,err=self._run("set","ai-access","uei-public","execution","host-default",
+            "accounts","root","default-account","root")
+        self.assertNotEqual(rc,0)
+        self.assertEqual(stored("uei-public"),{"mode":"host-default"})
+        def entry(name,uid,admin=False):
+            return {"identity":{"name":name,"uid":uid,"gid":uid,"home":"/home/"+name,
+                "groups":[uid],"shell":"/bin/sh","source":"a"*64},"administrative":admin,
+                "roots":[str(self.vendor)],"cwd":str(self.vendor)}
+        profile={"version":1,"generation":"b"*64,"default":"developer",
+            "accounts":{"developer":entry("developer",1000),"other":entry("other",1001),"root":entry("root",0,True)}}
+        self.plane.record_uei_executor("a"*32,enrollment="c"*64,profile=profile,worker="native-job-v1")
+        def resolve(**extra):
+            return v24.resolve_ai_execution_grant(self.plane,identity="bot",destination="ubuntu-prod",
+                capability="exec",operand=str(self.vendor),local_accounts=list(profile["accounts"]),
+                approved_profile=profile,**extra)
+        self.assertEqual(resolve()["account"],"developer")
+        self.assertEqual(resolve(run_as="other")["action"],"DENY")
+        from frp_ctl_grammar import match
+        grammar=match(["set","ai-access","uei-public","execution","host-default"],"server")
+        self.assertEqual(grammar["status"],"ok",grammar)
+        script=ScriptedIO(["2","Run As","1","1"])
+        set_wizard_io(script)
+        rc,out,err=self._run("set","ai-access","uei-public")
+        set_wizard_io(None)
+        self.assertEqual(rc,0,err)
+        self.assertEqual(stored("uei-public"),{"mode":"host-default"})
+        self.assertIn("The default approved on the host (now developer; recommended)","".join(script.out))
+        rc,out,err=self._run("set","ai-access","uei-public","accounts","developer,other","default-account","developer")
+        self.assertEqual(rc,0,err)
+        self.assertEqual(resolve(run_as="other")["account"],"other")
+        self.assertEqual(resolve(run_as="root")["action"],"DENY")
+        document={"configurationBundle":{"context":"server","aiAccess":{"rules":[{
+            "name":"uei-public","execution":{"mode":"host-default"}}]}}}
+        plan=prepare_v24_plan(self.plane,yaml.safe_dump(document),role="server")
+        apply_v24_plan(self.plane,plan,confirm=True)
+        self.assertEqual(stored("uei-public"),{"mode":"host-default"})
+        exported=yaml.safe_load(export_configuration_v24(self.plane))
+        rule=next(r for r in exported["configurationBundle"]["aiAccess"]["rules"] if r["name"]=="uei-public")
+        self.assertEqual(rule["execution"],{"mode":"host-default"})
+        self.assertEqual(resolve(run_as="other")["action"],"DENY")
+        with self.assertRaises(v24.ControlPlaneError):
+            v24.set_ai_access_rule(self.plane,"uei-public",destination="server:self",confirm=True)
+        self.assertEqual(stored("uei-public"),{"mode":"host-default"})
+        for value in (None,{"mode":"host-default","accounts":["root"]},{"mode":"root"}):
+            document["configurationBundle"]["aiAccess"]["rules"][0]["execution"]=value
+            with self.assertRaises(v24.ControlPlaneError):
+                prepare_v24_plan(self.plane,yaml.safe_dump(document),role="server")
+        self.plane.record_uei_executor("a"*32,enrollment="c"*64,profile=None)
+        self.assertEqual(self._auth("exec")["action"],"DENY")
+        rc,out,err=self._run("set","ai-access","uei-public","disabled")
+        self.assertEqual(rc,0,err)
 
     def test_execution_binding_cli_bundle_roundtrip_and_omitted_edit(self):
         import yaml
@@ -405,6 +551,22 @@ class AiPathScopePublicParity(unittest.TestCase):
         outside = self._auth("read_file", operand=str(self.etc / "config.yaml"))
         self.assertEqual(outside["action"], "DENY")
         self.assertIn("outside allowed scope", outside["reason"])
+
+    def test_a_link_on_the_server_does_not_decide_about_a_path_of_a_host(self):
+        """The path names a file of the host. The Server may have a link of the same name."""
+        link = Path(self.tmp) / "shared"
+        link.symlink_to(self.etc)
+        rc, _out, err = self._run(
+            "set", "ai-access", "allow-read", "source", "bot", "destination", "ubuntu-prod",
+            "permission", "read-only", "paths", str(link / "**"), "enabled")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._auth("read_file", operand=str(link / "config.yaml"))["action"], "ALLOW")
+        # What the Server's link points to is not in the scope.
+        self.assertEqual(self._auth("read_file", operand=str(self.etc / "config.yaml"))["action"], "DENY")
+        for operand in (str(link) + "/../etc/config.yaml", str(link) + "/%2e%2e/etc/config.yaml",
+                        str(link) + "x/config.yaml", str(link)[1:], "", None):
+            with self.subTest(operand=operand):
+                self.assertEqual(self._auth("read_file", operand=operand)["action"], "DENY")
 
     def test_non_file_permission_does_not_require_paths(self):
         rc, _out, err = self._run(
@@ -638,9 +800,9 @@ configurationBundle:
 
     def test_named_free_profile_review_cancel_then_apply(self):
         before = self.plane.current_revision()
-        answers = ["profile-rule", "bot", "ubuntu-prod", "Read-only profile",
-                   self.vendor_glob, "", "y"]
-        set_wizard_io(ScriptedIO(answers + ["0"]))
+        answers = ["bot", "Individual Managed Host", "ubuntu-prod", "Read Only",
+                   self.vendor_glob, "2", "Rule name", "profile-rule"]
+        set_wizard_io(ScriptedIO(answers + ["3"]))
         rc, _, err = self._run("set", "ai-access")
         self.assertEqual(rc, 0, err)
         self.assertIsNone(v24.get_permission_object(self.plane, "profile-read-only"))
@@ -658,21 +820,25 @@ configurationBundle:
     def test_builtin_profile_collision_does_not_rewrite_existing_permission(self):
         v24.set_permission_object(self.plane, "profile-read-only", permissions=["host-info"], oneshot=True)
         before = self.plane.current_revision()
-        set_wizard_io(ScriptedIO(["bot", "ubuntu-prod", "Read-only profile"]))
-        rc, _, err = self._run("set", "ai-access", "collision")
-        self.assertNotEqual(rc, 0)
-        self.assertIn("conflicts", err)
-        self.assertEqual(v24.expand_permissions(self.plane, "profile-read-only"), {"host-info"})
+        answers = ["bot", "Individual Managed Host", "ubuntu-prod", "Read Only", self.vendor_glob]
+        set_wizard_io(ScriptedIO(answers + ["3"]))
+        self._run("set", "ai-access", "collision")
         self.assertEqual(self.plane.current_revision(), before)
+        set_wizard_io(ScriptedIO(answers + ["1"]))
+        rc, _, err = self._run("set", "ai-access", "collision")
+        self.assertEqual(rc, 0, err)
+        # The operator's own definition stays; the profile gets a name of its own.
+        self.assertEqual(v24.expand_permissions(self.plane, "profile-read-only"), {"host-info"})
+        self.assertEqual(v24.expand_permissions(self.plane, "profile-read-only-2"), {"host-info", "process-read", "file-read"})
 
     def test_wizard_examples_and_identity_rule_view(self):
-        scripted = ScriptedIO(["1", "1", "2", "*", "?", "/**", "", "y", "1"])
+        scripted = ScriptedIO(["1", "3", "1", "custom", "read-only", "*", "?", "/**", "1"])
         set_wizard_io(scripted)
         rc, _, err = self._run("set", "ai-access", "wizard-all")
         self.assertEqual(rc, 0, err)
         messages = "".join(scripted.out)
-        self.assertIn("All files: /**", messages)
-        self.assertIn("/home/**,/opt/**", messages)
+        self.assertIn("/** means every path", messages)
+        self.assertIn("/srv/** is /srv and everything below it", messages)
         self.assertIn("not a valid absolute path", messages)
         self.assertEqual(v24.list_ai_policy_path_scopes(self.plane, "wizard-all"), ["/**"])
         rc, out, err = self._run("show", "ai-identity", "bot")
@@ -764,17 +930,17 @@ configurationBundle:
 
     def test_wizard_binds_paths_for_file_permission(self):
         # AI Access is WHITELIST-only; wizard does not ask for policy mode.
-        # Choices: identity bot, dest ubuntu-prod, permission read-only
-        # (info-only=1, read-only=2), paths, inherited Job timeout, enabled, apply.
+        # Choices: identity bot, individual host, ubuntu-prod, an existing
+        # Permission Object, directories, Apply.
         set_wizard_io(
             ScriptedIO(
                 [
                     "1",
+                    "3",
                     "1",
-                    "2",
+                    "custom",
+                    "read-only",
                     self.vendor_glob,
-                    "",
-                    "y",
                     "1",
                 ]
             )

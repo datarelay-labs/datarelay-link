@@ -20,6 +20,10 @@
 > **Current owner execution override (2026-10-16):** The explicit owner-selected runtime executes the test; `CHATGPT_CHAT` is the default repository execution profile. Older Issue #165 Codex-only handoffs do not prohibit ChatGPT from an independent, isolated run. Preserve a **live** Codex actor's own worktree/RUN_ID without interference. Keep distinct Direct and AI/MCP user evidence where a scenario requires real AI/MCP product behavior; O-013 and O-014 are direct CLI/Bundle workflows and have no AI configuration-adviser or mirror substep. Full 116-ID coverage, real traffic and two same-HEAD release PASS runs remain mandatory. For the independent 102-ID CLI-only test, use `docs/CLI_ONLY_E2E_SCENARIOS.md`; full MCP readiness gates cannot block it.
 
 
+## NRA qualification scheduling
+
+For the planned [NRA-0–6 architecture batch](DATA_RELAY_ROADMAP.md), full User E2E qualification is scheduled after all admitted changes are integrated and the candidate is frozen. This does not change the 116 scenario IDs, persona roles, evidence requirements or separately requested E2E execution. Release still requires two complete Full Real E2E PASS runs on the same exact HEAD.
+
 ### Continuous execution and finding accumulation
 
 A single finding, mismatch, scenario failure, or test failure MUST NOT stop the suite. Record the finding and its evidence, then continue every remaining check that is safe and independent. Exhaust all executable checks before the suite reports its aggregate result.
@@ -32,12 +36,14 @@ The documentation-only method proposal is [E2E_TEST_METHOD_POLICY.md](E2E_TEST_M
 
 All mandatory platform-native and previously discovered major regression checks, real Direct/AI actors, allow/deny traffic, full applicable 3,600-second Soak and **two complete same-exact-HEAD Full Real E2E PASS** remain required. Do not mark missing DNS/TLS/AI/MCP lab capabilities PASS or NOT_APPLICABLE by inference; record the dependent blocker and reconcile release scope explicitly. New harness results are supporting evidence, never an acting User persona. A proposed Smoke/Delta checkpoint cannot issue a release qualification PASS.
 
+**2026-12-14 expanded inventory:** NRA-1A/2A/2B/4A/3A must be implemented and wired, conditional NRA-5A/4B disposition recorded and canonical assets/package refreshed before final integrated qualification. First-batch `c1414072` results remain exact-candidate evidence only. Targeted compile/contract/security tests during the additional source batch; consolidated tests, tuning, native OS lifecycle, mixed load/soak and actual user/client acceptance after freeze. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
+
 ## 1. Purpose and execution trigger
 
 This document defines the exhaustive real-user E2E suite for Data Relay Link.
 
-**Owner execution-environment decision (2026-12-12): Native OS hosts and actual VMs only.**
-Use authorized native Server/Agent hosts or actual VMs for all product qualification. Docker, Kubernetes, LXC/LXD and other container-based test environments are prohibited, including CI. Ordinary unit tests and isolated local processes may support component evidence but cannot substitute for installed-host Full User E2E or the two exact-HEAD release passes.
+**Owner execution-environment decision (2026-12-12, 2026-12-24): native OS hosts the owner registered, no virtual machines.**
+Use the registered native Server/Agent hosts for all product qualification. Docker, Kubernetes, LXC/LXD and other container-based test environments are prohibited, including CI. Ordinary unit tests and isolated local processes may support component evidence but cannot substitute for installed-host Full User E2E or the two exact-HEAD release passes.
 Only existing mapped hosts are test fixtures: never provision new VMs, cloud instances or nested hosts for E2E. The hypervisor is management infrastructure, not a product fixture.
 The configured test estate is sufficient for sequential reuse. A busy or previously used host is not a missing host: finish its current scenario, clean the prior test state, reinstall/reset the required native product role when needed, and immediately reuse it for the next applicable scenario. Prefer independent parallel lanes, queue conflicts, and do not demand another VM merely to avoid cleanup. Report a missing platform/capability only after all mapped compatible authorized alternatives and cleanup/reuse options have been exhausted. Actual denied operations must not be bypassed.
 For designated disposable test machines, the owner's standing authorization covers destructive product test lifecycle, reset, purge, reinstall, reboot, and loss of test data. No extra safety sandbox, backup of existing test settings/data, snapshot, rollback plan, restore to the old test configuration, or repeated approval is required for routine preparation/cleanup. Rebuild the next scenario's required state from scratch as needed. Preserve management reachability, unrelated/other-actor resources and immutable evidence. Product backup/restore, rollback, identity preservation and security behavior remain mandatory only where they are actual test assertions; they are not blanket preparation prerequisites.
@@ -1926,7 +1932,10 @@ Verify:
 - successful enrollment is not disconnected merely because the ticket later expires;
 - an initial Remote Service seeded by bootstrap is not reported HEALTHY merely because its local target socket is reachable;
 - before real relay/proxy verification, the seeded service remains truthfully DEGRADED/runtime-pending;
-- after actual relay verification succeeds, the same service/endpoint transitions to HEALTHY without endpoint identity drift.
+- after actual relay verification succeeds, the same service/endpoint transitions to HEALTHY without endpoint identity drift;
+- the Wizard selects SSH and HTTPS at once; its Review names a Port address for SSH and `https://<host>-https.<publication domain>` for HTTPS, with DNS and certificate state, and the enrolled host gets exactly these;
+- a custom name, a name that is already used, a wrong value, `?`, `0`, Edit and Cancel: nothing that was entered is lost, and Cancel issues nothing;
+- `set managed-host <HOST>` adds, changes and deletes a service, starts, finishes and cancels a move from a Port to a hostname, and changes groups; the Port answers until the move is finished.
 
 ## O-003 — Manual and bulk enrollment — MANDATORY
 
@@ -2225,7 +2234,7 @@ unset managed-host-group <GROUP>
 unset managed-host <HOST>
 ~~~
 
-Verify Managed Host Group membership add/remove changes inventory membership only and preserves Managed Host identity, Remote Services, and public ports. Verify a Managed Host Group is not treated as a Network Group. Verify group deletion requires interactive y/N confirmation and does not teach or accept public `--yes`. Finally, verify bare Managed Host removal is reference-safe and displays impact before destructive cleanup.
+Verify Managed Host Group membership add/remove changes inventory membership only and preserves Managed Host identity, Remote Services, and public ports. Verify a Managed Host Group is not treated as a Network Group. Verify group deletion asks y/N and changes nothing without an answer; `--yes` at the end answers it. Finally, verify bare Managed Host removal is reference-safe and displays impact before destructive cleanup.
 
 ## A-002 — Network Objects and Groups — MANDATORY
 
@@ -2357,6 +2366,8 @@ set ai-identity <IDENTITY> revoke
 set ai-identity <IDENTITY> approve <PENDING-ID>
 set ai-identity <IDENTITY> deny <PENDING-ID>
 ~~~
+
+Use the Wizard `set ai-access` for each of its four Access Targets (this Server, all trusted hosts, one host, a group) and its four Permissions, `system execution` for the approval at the end of an Agent installation and on an existing Agent, and `show ai-access` for the state of each host: every state is told apart and names one next command and where to run it. A host that joins or leaves a group changes access without a change of the Rule, two hosts of one Rule use their own approved accounts and directories, and root needs its own approval and a Rule that names it.
 
 Verify authentication and authorization states are represented separately, reference-aware deletion works, and AI Access enforcement toggles have the documented functional effect. Run a clean beginner MCP Server Settings → AI Identity → AI Access flow with no TLS/no Identity, then a second AI with ready TLS, no-policy denial, a reviewed rule with built-in permission, selected-only versus explicit dynamic trusted-host scope, independent enrollment of a new host, explicit native server:self scope if enabled, and OAuth/credential failure recovery. Verify one reviewed native Server account selection flow (default user, multiple additional users, explicit administrator or root-only), cancellation/rollback, incompatible/offline targets and future group members with unchanged central policy, configured versus live diagnostics, CLI/Bundle and existing Web parity. A real new AI chat must complete a natural-language development/administration mission without account or cwd instructions. Confirm retired singleton account wizard requirements and grammar are not reintroduced; retain security negatives and exact-candidate gates.
 
@@ -2985,6 +2996,9 @@ The current product documents do not define universal numeric throughput/CPS/lat
 - if no numeric thresholds are defined, report PERFORMANCE_NUMERIC_QUALIFICATION=MEASURED_NOT_QUALIFIED rather than inventing a PASS threshold;
 - functional failures under load are always FAIL regardless of numeric SLO.
 
+One numeric profile is approved (owner decision of 2026-12-25). P-011 names it and its limits; it applies to P-011 and to
+the same calls in P-013, and to no other scenario.
+
 Required performance evidence:
 
 ~~~text
@@ -3185,6 +3199,18 @@ When the prerequisite holds, measure representative allowed operations:
 - concurrent AI/MCP sessions;
 - authentication/authorization latency;
 - audit generation under load.
+
+Numeric limits (approved profile, [performance/MCP_ACCEPTANCE.md](performance/MCP_ACCEPTANCE.md)):
+
+- one light AI command: p95 1 s;
+- 100 connected Agents and 30 AI commands at the same moment beside HTTP and Fixed TCP Egress: p95 2 s in normal
+  operation, p95 3 s for the calls sent in the first 10 seconds of the load;
+- 550 ms is the long-term objective, not a condition of 2.4.
+
+Report the time that a command itself runs, and file transfers, apart from the MCP overhead; long commands, asynchronous
+jobs and transfers have no common limit. Include every failed or unanswered call in the percentiles. On installed hosts,
+report the network round trip as well. With fewer real hosts than 100, state the number of connected Agents; the limits
+stay the same, and the load of 100 Agents is shown by `tests/run-mcp-acceptance.py` on the same candidate.
 
 Also verify denied operations remain denied under concurrent load.
 
@@ -4376,3 +4402,7 @@ After IE/AP implementation, exercise real Zero-Touch and manual enrollment on ex
 Additional mandatory both-mode criteria (2026-12-12): Both modes must pass with direct upstream access blocked and only configured DRLink endpoints allowed (plus pre-existing customer DNS/time infrastructure as needed). Verify no additional Egress listener exposure, no external DNS lookup by the installer for upstream downloads where proxy-side resolution applies, no direct upstream attempt even on failure, no OS-wide proxy/repository edits, and no residual grant. Exercise missing dependencies on native supported apt/dnf/yum hosts, manual/Zero-Touch, partial repair/reinstall, product and engine update, normal Internet-connected host still using Server, same-NAT unrelated host deny, expired/revoked grant and active-session closure, server unavailable/invalid TLS/digest/redirect, actual remote service traffic. macOS retains documented preinstalled prerequisites; do not silently install Xcode/Homebrew. Windows retains native prerequisites and hash-before-execute. AL2 compatibility only. Existing exact-HEAD and real-host qualification rules remain; no previous result is reclassified.
 
 The existing 116-ID contract and historical receipts remain unchanged. On implementation, reconcile affected existing IDs and add only necessary new scenario criteria, regenerate derived inventory, and run required exact-candidate release gates. No prior PASS covers IE/AP.
+
+## UEI target acceptance extension (P0, not executed)
+
+Preserve original 116 scenario IDs and all existing negative/actual-user gates. At UEI candidate qualification add requirement-linked evidence to relevant onboarding, AI/authorization, command/file/process/job, diagnostics, lifecycle and recovery scenarios: configure one existing default once; natural-language development without run_as; optional approved alternative, explicit administrator denial/allow, exact account/home/Git/ownership; deny unconfigured/old peer; local expiry/revocation/descendant termination, restart and rollback/restore. Retain independent Direct and actual AI user evidence where required. Record native platform capability and NOT_RUN separately; do not renumber or claim these checks performed.

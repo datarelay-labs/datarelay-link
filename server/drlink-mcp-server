@@ -12,4 +12,6 @@ if [[ ! -x "$binary" ]]; then
   echo "ERROR: missing Rust Native MCP server for $target" >&2
   exit 1
 fi
+# Refuse an invalid service environment before any listener exists (exit 78).
+"${DRLINK_PYTHON:-/usr/bin/python3}" "$ROOT/drlink_mcp_control.py" --check-config
 exec "$binary" "$@"

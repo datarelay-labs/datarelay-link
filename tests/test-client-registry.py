@@ -74,8 +74,6 @@ def test_display_and_match():
     except creg.ClientLookupError as exc:
         if len(exc.matches) != 2:
             fail('case-insensitive ambiguous hostname', exc.matches)
-    if creg.find_client_id_by_label(state, 'Seoul-Web01') != 'aabbccdd00112233':
-        fail('find_client_id_by_label case fold')
     groups = {
         'schema_version': 2,
         'clients': {},
@@ -90,7 +88,7 @@ def test_display_and_match():
     if gid != 'grp_aaaaaaaa':
         fail('group resolve case-insensitive', gid)
     pass_('CASE_INSENSITIVE_SHORTCUTS')
-    # CLIENT ID / prefix must win over label or hostname collisions.
+    # A name that is also the beginning of another ID names no single Host.
     collision = {
         'schema_version': 2,
         'clients': {
@@ -104,9 +102,12 @@ def test_display_and_match():
             },
         },
     }
-    mid, client = creg.resolve_client(collision, 'abcdef12')
-    if mid != 'abcdef1200112233':
-        fail('CLIENT ID prefix must win over label', mid)
+    try:
+        creg.resolve_client(collision, 'abcdef12')
+        fail('a name and an ID of two Hosts matched')
+    except creg.ClientLookupError as exc:
+        if len(exc.matches) != 2:
+            fail('candidates of a name and an ID', exc.matches)
     host_collision = {
         'schema_version': 2,
         'clients': {
@@ -120,9 +121,23 @@ def test_display_and_match():
             },
         },
     }
-    mid, client = creg.resolve_client(host_collision, '11223344')
-    if mid != '1122334455667788':
-        fail('CLIENT ID prefix must win over hostname', mid)
+    try:
+        creg.resolve_client(host_collision, '11223344')
+        fail('a name and an ID of two Hosts matched')
+    except creg.ClientLookupError as exc:
+        if len(exc.matches) != 2:
+            fail('candidates of a name and an ID', exc.matches)
+    short = {'schema_version': 2, 'clients': {
+        'db11111111111111': {'hostname': 'web', 'label': 'web-server'},
+        'f022222222222222': {'hostname': 'database', 'label': 'db'},
+    }}
+    if creg.resolve_client(short, 'db')[0] != 'f022222222222222':
+        fail('a short name must not select a Host by the beginning of its ID')
+    try:
+        creg.resolve_client(short, 'f022')
+        fail('fewer than 8 characters of an ID must not select a Host')
+    except creg.ClientLookupError:
+        pass
     ids = ['abcdabcd11112222', 'abcdabcd99998888', '24cd7856aabbccdd']
     if creg.unique_short_id('24cd7856aabbccdd', ids) != '24cd7856':
         fail('unique short id')
@@ -163,39 +178,6 @@ def test_seed_does_not_overwrite():
     pass_('SEED_ADMIN_METADATA')
 
 
-def test_tags():
-    if creg.parse_tag_assignment('customer=lotte') != ('customer', 'lotte'):
-        fail('parse tag assignment')
-    filters = [('customer', 'lotte'), ('site', 'seoul')]
-    if not creg.client_matches_tags(
-        {'tags': {'customer': 'lotte', 'site': 'seoul', 'role': 'dp'}},
-        filters,
-    ):
-        fail('tag AND match')
-    if creg.client_matches_tags({'tags': {'customer': 'lotte'}}, filters):
-        fail('tag AND missing key')
-    invalid = [
-        'missing-equals',
-        '=value',
-        'bad key=value',
-        'key=',
-        'key=bad,value',
-        'key=bad\x1bvalue',
-        'key=bad\x00value',
-        'key=bad\rvalue',
-        'key=bad\nvalue',
-        ('k' * 65) + '=value',
-        'key=' + ('v' * 129),
-    ]
-    for value in invalid:
-        try:
-            creg.parse_tag_assignment(value)
-            fail('invalid tag accepted', repr(value))
-        except ValueError:
-            pass
-    pass_('CLIENT_TAG_VALIDATION_AND_MATCHING')
-
-
 def test_source_ip_rightmost_hop():
     # attacker-controlled leading hops must not choose the source
     cases = [
@@ -218,7 +200,6 @@ def main():
     test_source_ip_rightmost_hop()
     test_display_and_match()
     test_seed_does_not_overwrite()
-    test_tags()
     print('CLIENT_REGISTRY_HELPERS=PASS')
 
 

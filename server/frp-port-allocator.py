@@ -4,7 +4,8 @@ if sys.version_info < (3, 7):
     sys.stderr.write('ERROR: python 3.7 or newer is required\n')
     raise SystemExit(1)
 import argparse
-import base64
+import copy
+import ctypes
 import fcntl
 import hashlib
 import hmac
@@ -14,6 +15,8 @@ import json
 import os
 import re
 import secrets
+import select
+import signal
 import socket
 import ssl
 import stat
@@ -25,7 +28,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 LOCK = threading.Lock()
 MAX_CLOCK_SKEW = 300
@@ -44,16 +47,13 @@ MAX_NAME_LEN = 64
 MAX_HOST_LEN = 253
 ALLOWED_PRESETS = ('ssh', 'http', 'https', 'custom')
 ALLOWED_PROTOCOLS = ('tcp',)
+# A file changed this recently may change again without a new time stamp.
+INVENTORY_SETTLE_NS = 100_000_000
 NONCE_RE = re.compile(r'^[0-9a-f]{64}$')
+NONCE_LINE_RE = re.compile(rb'([0-9A-Za-z._-]{1,128}:[0-9a-f]{64}) ([0-9]{10,12})')
 ENROLL_OPERATION_ID_RE = re.compile(r'^[0-9a-f]{32}$')
-BOOTSTRAP_TICKET_PREFIX = 'bt1'
 BOOTSTRAP_ID_HEX_LEN = 16
-BOOTSTRAP_SECRET_HEX_LEN = 64
-BOOTSTRAP_TICKET_MAX_LEN = 160
-COMPACT_CREDENTIAL_BYTES = 16
-COMPACT_CREDENTIAL_RE = re.compile(r'^[A-Za-z0-9_-]{22}$')
 BOOTSTRAP_ALLOCATE_ATTEMPTS = 8
-BOOTSTRAP_DUMMY_HASH = '0' * 64
 HEX_RE = re.compile(r'^[0-9a-f]+$')
 MACHINE_ID_MAX_LEN = 128
 # Bounded Zero-Touch issuance (server-enforced; not CLI-only).
@@ -80,6 +80,13 @@ ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC = float(
     os.environ.get('FRP_ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC', '8')
 )
 ALLOCATOR_MAX_CONCURRENT = 32
+# One address, also a large site behind NAT, leaves a quarter of the places to the others.
+ALLOCATOR_MAX_PER_SOURCE = 24
+# A download has half of the places at most and the time that the installers allow for it.
+ALLOCATOR_ARTIFACT_DOWNLOADS = threading.BoundedSemaphore(ALLOCATOR_MAX_CONCURRENT // 2)
+ALLOCATOR_ARTIFACT_TIMEOUT_SEC = 130
+# Slowest transfer that is accepted, in bytes per second.
+ALLOCATOR_MIN_BODY_RATE = 32 * 1024
 _REQUEST_SLOTS = threading.BoundedSemaphore(ALLOCATOR_MAX_CONCURRENT)
 # Installer relays are long-lived and share the allocator worker pool with
 # enrollment and management APIs. Keep a fixed part of that pool available to
@@ -261,10 +268,12 @@ def _install_egress_gateway(allocator):
         return allocator._install_egress_gateway
 
 
-def _open_control_plane(cfg):
+def _open_control_plane(cfg, *, spool_maintenance=None):
     if RP is None:
         return None
     try:
+        if spool_maintenance is not None:
+            return RP.open_plane(cfg, spool_maintenance=spool_maintenance)
         return RP.open_plane(cfg)
     except Exception as exc:
         print('allocator control-plane open failed: %s' % exc, flush=True)
@@ -309,11 +318,13 @@ def enrollment_service_projection(existing_services, requested):
     return services
 
 
-def sync_enrollment_to_control_plane(cfg, client, machine_id, *, before_commit=None):
+def sync_enrollment_to_control_plane(cfg, client, machine_id, *, before_commit=None, web=None):
     """Persist enrolled client inventory into SQLite (authoritative).
 
     The allocator may also maintain a derived enrollment inventory projection
     under /var/lib/drlink/runtime/ for transport/reconcile, but SQLite is SSOT.
+    ``web`` holds the web services of the enrollment ("services", "enrollment") and
+    receives in "results" what became of each, in the same transaction.
     """
     if RP is None or not isinstance(client, dict) or not machine_id:
         return False
@@ -331,6 +342,15 @@ def sync_enrollment_to_control_plane(cfg, client, machine_id, *, before_commit=N
                 addresses.append({'address': addr, 'active': True})
         hostname = str(client.get('hostname') or '')
         label = str(client.get('label') or hostname or '')
+
+        def finish():
+            if web and web.get('services'):
+                import drlink_web_enrollment
+                web['results'] = drlink_web_enrollment.publish(
+                    plane, str(machine_id), web['services'], config=cfg, enrollment_id=web['enrollment'])
+            if before_commit is not None:
+                before_commit()
+
         RP.sync_enrolled_client(
             plane,
             client_id=str(machine_id),
@@ -340,7 +360,7 @@ def sync_enrollment_to_control_plane(cfg, client, machine_id, *, before_commit=N
             services=client.get('services') if isinstance(client.get('services'), dict) else {},
             addresses=addresses,
             connected=True,
-            before_commit=before_commit,
+            before_commit=finish,
         )
         return True
     except Exception as exc:
@@ -420,9 +440,24 @@ def _load_bounded():
         Path('/usr/local/lib/drlink/frp_bounded_server.py'),
     ):
         if path.is_file():
-            spec = importlib.util.spec_from_file_location('frp_bounded_server', path)
+            # ControlPlane imports parked_slot by its canonical module
+            # name. Use the same module instance so its thread-local active
+            # slot and shared parked cap refer to this allocator.
+            name = 'frp_bounded_server'
+            previous = sys.modules.get(name)
+            if previous is not None and Path(previous.__file__).resolve() == path.resolve():
+                return previous
+            spec = importlib.util.spec_from_file_location(name, path)
             mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            sys.modules[name] = mod
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                if previous is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = previous
+                raise
             return mod
     return None
 
@@ -757,16 +792,6 @@ def read_project_version(root=''):
     return ''
 
 
-def parse_project_version(text):
-    text = str(text or '').strip()
-    parts = []
-    for piece in text.split('.'):
-        if not piece.isdigit():
-            return None
-        parts.append(int(piece))
-    return tuple(parts) if parts else None
-
-
 def canonical_json(data):
     return json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
@@ -801,16 +826,12 @@ def unlink_quiet(path):
         _note_best_effort_failure('file removal', exc)
 
 
-def hash_bootstrap_secret(secret):
-    return hashlib.sha256(secret.encode('ascii')).hexdigest()
-
-
 class BootstrapPathExists(Exception):
     """Derived ticket or enrollment path is already occupied."""
 
 
 def entry_locator_index_path(bootstrap_dir, locator):
-    """Separate routing namespace: never look up a locator as a bt1 secret."""
+    """Where the routing record of a locator is; the locator itself is not stored."""
     if ZT is None or not ZT.is_bootstrap_locator(locator):
         return None
     digest = hashlib.sha256(locator.encode('ascii')).hexdigest()
@@ -886,274 +907,6 @@ def resolve_entry_locator(bootstrap_dir, request_target, *, now=None):
     return record if _valid_entry_locator_record(record, now) else None
 
 
-def generate_compact_bootstrap_credential():
-    """128-bit CSPRNG capability, unpadded base64url (22 chars)."""
-    token = base64.urlsafe_b64encode(
-        secrets.token_bytes(COMPACT_CREDENTIAL_BYTES)
-    ).decode('ascii').rstrip('=')
-    if not COMPACT_CREDENTIAL_RE.fullmatch(token):
-        raise RuntimeError('compact bootstrap credential encoding failed')
-    return token
-
-
-def compact_bootstrap_record_id(credential):
-    return hash_bootstrap_secret(credential)[:BOOTSTRAP_ID_HEX_LEN]
-
-
-def short_handle_index_path(bootstrap_dir, handle_id):
-    text = str(handle_id or '').lower()
-    if len(text) != BOOTSTRAP_ID_HEX_LEN or not HEX_RE.fullmatch(text):
-        return None
-    return Path(bootstrap_dir) / 'handles' / (text + '.json')
-
-
-def _b64url_encode(raw):
-    return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
-
-
-def _b64url_decode(text):
-    raw = str(text or '')
-    pad = '=' * ((4 - (len(raw) % 4)) % 4)
-    return base64.urlsafe_b64decode(raw + pad)
-
-
-BOOTSTRAP_WRAP_VERSION = 2
-BOOTSTRAP_WRAP_AAD = b'bt1-wrap-v2'
-BOOTSTRAP_WRAP_KDF_DOMAIN = b'drlink-bt1-wrap-v2'
-BOOTSTRAP_WRAP_ENC_INFO = b'bt1-enc'
-BOOTSTRAP_WRAP_MAC_INFO = b'bt1-mac'
-BOOTSTRAP_WRAP_KEY_NAME = 'bt1-wrap.key'
-
-
-def _bootstrap_wrap_keys(secret, salt):
-    """Domain-separated AES and HMAC keys. PBKDF2 and HMAC are stdlib; AES is OpenSSL."""
-    material = str(secret or '').encode('utf-8')
-    if not material or not isinstance(salt, (bytes, bytearray)) or len(salt) != 16:
-        raise ValueError('bootstrap wrap secret is unavailable')
-    prk = hashlib.pbkdf2_hmac(
-        'sha256',
-        material,
-        BOOTSTRAP_WRAP_KDF_DOMAIN + bytes(salt),
-        MGMT.OPENSSL_PBKDF2_ITER,
-        dklen=32,
-    )
-    enc_key = hmac.new(prk, BOOTSTRAP_WRAP_ENC_INFO, hashlib.sha256).digest()
-    mac_key = hmac.new(prk, BOOTSTRAP_WRAP_MAC_INFO, hashlib.sha256).digest()
-    return enc_key, mac_key
-
-
-def wrap_bootstrap_ticket(raw_ticket, secret):
-    """Encrypt a raw bt1 credential. The JSON value is not the plaintext ticket.
-
-    Encrypt-then-MAC: OpenSSL AES-256-CBC via the management helper, then
-    HMAC-SHA256. The MAC is checked before decrypt.
-    """
-    salt = secrets.token_bytes(16)
-    iv = secrets.token_bytes(16)
-    enc_key, mac_key = _bootstrap_wrap_keys(secret, salt)
-    ciphertext = MGMT._aes256_cbc(str(raw_ticket).encode('utf-8'), enc_key, iv, True)
-    mac = hmac.new(
-        mac_key, BOOTSTRAP_WRAP_AAD + salt + iv + ciphertext, hashlib.sha256
-    ).hexdigest()
-    return {
-        'v': BOOTSTRAP_WRAP_VERSION,
-        'salt': _b64url_encode(salt),
-        'iv': _b64url_encode(iv),
-        'ct': _b64url_encode(ciphertext),
-        'mac': mac,
-    }
-
-
-def unwrap_bootstrap_ticket(blob, secret):
-    """Return the raw bt1 credential, or None when the wrap is unusable."""
-    if not isinstance(blob, dict):
-        return None
-    try:
-        if int(blob.get('v') or 0) != BOOTSTRAP_WRAP_VERSION:
-            return None
-        salt = _b64url_decode(blob.get('salt'))
-        iv = _b64url_decode(blob.get('iv'))
-        ciphertext = _b64url_decode(blob.get('ct'))
-        mac = str(blob.get('mac') or '').strip().lower()
-        if (
-            len(salt) != 16
-            or len(iv) != 16
-            or not ciphertext
-            or len(mac) != 64
-            or not HEX_RE.fullmatch(mac)
-        ):
-            return None
-        enc_key, mac_key = _bootstrap_wrap_keys(secret, salt)
-        expected = hmac.new(
-            mac_key, BOOTSTRAP_WRAP_AAD + salt + iv + ciphertext, hashlib.sha256
-        ).hexdigest()
-        if not hmac.compare_digest(expected, mac):
-            return None
-        return MGMT._aes256_cbc(ciphertext, enc_key, iv, False).decode('utf-8')
-    except Exception:
-        return None
-
-
-def bootstrap_wrap_matches_record(raw_ticket, record):
-    parsed = parse_bootstrap_ticket(raw_ticket)
-    if not parsed or not isinstance(record, dict):
-        return False
-    ticket_id, secret = parsed
-    if ticket_id != str(record.get('id') or '').strip().lower():
-        return False
-    stored = str(record.get('secret_hash') or '')
-    if len(stored) != 64 or not HEX_RE.fullmatch(stored):
-        return False
-    return hmac.compare_digest(hash_bootstrap_secret(secret), stored)
-
-
-def _read_text_secret(path):
-    try:
-        return Path(path).read_text(encoding='utf-8').strip()
-    except FileNotFoundError:
-        return ''
-
-
-def bootstrap_wrap_secret(cfg=None, bootstrap_dir=None, create=False):
-    """Secret used to encrypt recoverable bt1 material.
-
-    Prefer the server token. When a caller has no token, use a 0600 key file
-    outside the ticket JSON so issuance can still recover the credential.
-    """
-    if isinstance(cfg, dict):
-        token_path = str(cfg.get('token_file') or '').strip()
-        if token_path:
-            secret = _read_text_secret(token_path)
-            if secret:
-                return secret
-    if bootstrap_dir is None and isinstance(cfg, dict):
-        bootstrap_dir = cfg.get('bootstrap_dir')
-    if not bootstrap_dir:
-        return ''
-    key_path = Path(bootstrap_dir) / BOOTSTRAP_WRAP_KEY_NAME
-    ensure_secret_dir(key_path.parent, 0o700)
-    secret = _read_text_secret(key_path)
-    if secret or not create:
-        return secret
-    secret = secrets.token_hex(32)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    try:
-        fd = os.open(str(key_path), flags, 0o600)
-    except FileExistsError:
-        return _read_text_secret(key_path)
-    try:
-        payload = (secret + '\n').encode('ascii')
-        offset = 0
-        while offset < len(payload):
-            try:
-                written = os.write(fd, payload[offset:])
-            except InterruptedError:
-                continue
-            if written <= 0:
-                raise OSError('bootstrap wrap-key write made no progress')
-            offset += written
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-    except Exception as exc:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            key_path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as cleanup_exc:
-            raise RuntimeError(
-                'BOOTSTRAP_WRAP_KEY_ROLLBACK_INCOMPLETE: write_error=%s cleanup_error=%s' %
-                (type(exc).__name__, type(cleanup_exc).__name__)
-            ) from None
-        raise
-    return secret
-
-
-def windows_renderer_inputs_from_cfg(cfg):
-    """Non-secret Windows stage-1 inputs. None when the host cannot render yet."""
-    if not isinstance(cfg, dict) or ZT is None or PKI is None:
-        return None
-    allocator = str(cfg.get('allocator_public_url') or '').strip()
-    try:
-        installer = QA.agent_installer_url(allocator, 'windows') if QA else ''
-    except Exception:
-        return None
-    ca_path = str(cfg.get('tls_ca_cert') or '').strip()
-    if not allocator.lower().startswith('https://') or not installer.lower().startswith('https://'):
-        return None
-    try:
-        if not ca_path or not Path(ca_path).is_file():
-            return None
-        ca_fp = PKI.fingerprint_from_cert_file(ca_path)
-    except OSError:
-        return None
-    except Exception:
-        return None
-    if not ca_fp or len(str(ca_fp)) != 64:
-        return None
-    return {
-        'allocator_url': allocator,
-        'allocator_ca_sha256': str(ca_fp).strip().lower(),
-        'installer_url': installer,
-    }
-
-
-def load_presented_bootstrap(bootstrap_dir, raw, read_record):
-    """Resolve a presented bt1 secret or a short-URL handle for GET /i/.
-
-    Returns (ticket_id, record, path, matched). A 22-char handle is lookup
-    only. /bootstrap/redeem must not treat it as the bt1 secret.
-    """
-    text = raw.strip() if isinstance(raw, str) else ''
-    parsed = parse_bootstrap_ticket(text)
-    if parsed:
-        ticket_id, secret = parsed
-        provided = hash_bootstrap_secret(secret)
-        record, path = read_record(ticket_id)
-        stored = BOOTSTRAP_DUMMY_HASH
-        if isinstance(record, dict):
-            candidate = str(record.get('secret_hash') or '')
-            if HEX_RE.fullmatch(candidate) and len(candidate) == 64:
-                stored = candidate
-        matched = bool(isinstance(record, dict) and hmac.compare_digest(provided, stored))
-        return ticket_id, record if matched else None, path, matched
-    if COMPACT_CREDENTIAL_RE.fullmatch(text):
-        provided = hash_bootstrap_secret(text)
-        stored = BOOTSTRAP_DUMMY_HASH
-        ticket_id = ''
-        index_path = short_handle_index_path(bootstrap_dir, provided[:BOOTSTRAP_ID_HEX_LEN])
-        index = None
-        if index_path is not None and index_path.is_file():
-            try:
-                index = load_json(index_path)
-            except Exception:
-                index = None
-        if isinstance(index, dict):
-            candidate = str(index.get('handle_hash') or '')
-            if HEX_RE.fullmatch(candidate) and len(candidate) == 64:
-                stored = candidate
-            ticket_id = str(index.get('ticket_id') or '')
-        handle_ok = hmac.compare_digest(provided, stored)
-        record, path = (None, None)
-        if handle_ok and ticket_id:
-            record, path = read_record(ticket_id)
-        record_hash = ''
-        if isinstance(record, dict):
-            record_hash = str(record.get('short_handle_hash') or '')
-        record_ok = bool(
-            HEX_RE.fullmatch(record_hash)
-            and len(record_hash) == 64
-            and hmac.compare_digest(provided, record_hash)
-        )
-        matched = bool(handle_ok and record_ok)
-        return ticket_id, record if matched else None, path, matched
-    hmac.compare_digest(BOOTSTRAP_DUMMY_HASH, BOOTSTRAP_DUMMY_HASH)
-    return '', None, None, False
 
 
 class ZeroTouchCapacityError(RuntimeError):
@@ -1200,6 +953,10 @@ def bootstrap_ticket_is_active_unused(record, now=None):
     return True
 
 
+# Ports that one Managed Host can reserve; the range serves all of them.
+MAX_SERVICES_PER_HOST = 64
+
+
 def count_active_unused_bootstrap_tickets(bootstrap_dir, now=None):
     """Count valid unused (not consumed/revoked/expired) Zero-Touch tickets."""
     bootstrap_dir = Path(bootstrap_dir)
@@ -1213,9 +970,11 @@ def count_active_unused_bootstrap_tickets(bootstrap_dir, now=None):
         try:
             record = load_json(path)
         except (OSError, ValueError, UnicodeError) as exc:
-            # Capacity must not be understated when persisted ticket state is
-            # unreadable. Refuse issuance until the operator repairs the file.
-            raise RuntimeError('cannot read bootstrap ticket %s; refusing capacity calculation' % path) from exc
+            # It counts as one that can still be used, so the capacity is never
+            # understated. One damaged file does not stop all enrollments.
+            print('WARNING: cannot read bootstrap ticket %s (%s)' % (path, type(exc).__name__), file=sys.stderr, flush=True)
+            count += 1
+            continue
         if bootstrap_ticket_is_active_unused(record, now=now):
             count += 1
     return count
@@ -1269,6 +1028,7 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
     now_iso = now_iso or utc_now_iso()
     revoked = []
     write_failures = []
+    unreadable = []
     try:
         entries = list(bootstrap_dir.glob('*.json'))
     except OSError as exc:
@@ -1277,7 +1037,8 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
         try:
             record = load_json(path)
         except (OSError, ValueError, UnicodeError) as exc:
-            raise RuntimeError('cannot read bootstrap ticket %s; refusing batch revocation' % path) from exc
+            unreadable.append('%s (%s)' % (path, type(exc).__name__))
+            continue
         if not isinstance(record, dict):
             continue
         if str(record.get('batch_id') or '') != batch_id:
@@ -1297,33 +1058,10 @@ def revoke_bootstrap_tickets_by_batch(bootstrap_dir, batch_id, now_iso=None):
             'failed to persist %d bootstrap ticket revocation(s); refusing to report batch revocation success '
             '(error_types=%s)' % (len(write_failures), kinds)
         ) from None
+    if unreadable:
+        raise RuntimeError('%d ticket(s) of the batch were revoked. Tickets that cannot be read may belong to it as well; '
+                           'remove these files: %s' % (len(revoked), ', '.join(unreadable)))
     return revoked
-
-
-def parse_bootstrap_ticket(raw):
-    """Return (ticket_id, secret) for a bt1 credential, or None.
-
-    The 22-char short-URL handle is not a bt1 secret. Resolve it with
-    load_presented_bootstrap. Never raises on malformed input.
-    """
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        return None
-    ticket = raw.strip()
-    if not ticket or len(ticket) > BOOTSTRAP_TICKET_MAX_LEN:
-        return None
-    parts = ticket.split('.')
-    if len(parts) != 3:
-        return None
-    prefix, ticket_id, secret = parts
-    if prefix != BOOTSTRAP_TICKET_PREFIX:
-        return None
-    if len(ticket_id) != BOOTSTRAP_ID_HEX_LEN or len(secret) != BOOTSTRAP_SECRET_HEX_LEN:
-        return None
-    if not HEX_RE.fullmatch(ticket_id) or not HEX_RE.fullmatch(secret):
-        return None
-    return ticket_id.lower(), secret.lower()
 
 
 def bootstrap_dir_from_cfg(cfg):
@@ -1377,8 +1115,8 @@ def cleanup_expired_bootstrap_tickets(
     Active / in-retention terminal records are preserved. keep_id is accepted
     for call-site compatibility and is unused (cleanup never targets active rows).
 
-    already_locked=True when the caller already holds registry.lock (e.g.
-    /bootstrap/redeem). Retention must not reacquire the flock in that case.
+    already_locked=True when the caller already holds registry.lock. Retention
+    must not reacquire the flock in that case.
 
     cfg carries the retention policy. Without it there is nothing to enforce, so
     cleanup is skipped rather than run against a substituted default.
@@ -1410,14 +1148,8 @@ def enrollment_state_dir(enrollments_dir, cfg=None):
     return Path(enrollments_dir).resolve().parent
 
 
-def _prepare_bootstrap_ticket_pair(
-    services, ttl, note='', label='', batch_id='', windows_inputs=None, wrap_secret='', entry_platform=None
-):
-    """Build enrollment+ticket records, bt1 secret, and display-once short handle.
-
-    The persisted ticket keeps the 256-bit bt1 verifier. The 22-char handle is
-    short-URL-only and is not written except as a hash plus a non-secret index.
-    """
+def _prepare_bootstrap_ticket_pair(services, ttl, note='', label='', batch_id='', web_services=()):
+    """Build the enrollment and ticket records. The ticket holds no credential: its locator only routes."""
     services = normalize_services(services)
     ttl = normalize_zero_touch_ttl(ttl)
     note = str(note or '')
@@ -1426,22 +1158,6 @@ def _prepare_bootstrap_ticket_pair(
     enrollment_id = secrets.token_hex(8)
     enroll_secret = secrets.token_hex(32)
     ticket_id = secrets.token_hex(8)
-    raw_ticket = None
-    legacy_fields = {}
-    if entry_platform is None:
-        # Historical compatibility fixtures and existing lifecycle readers.
-        # New public issuance never creates a legacy credential or handle.
-        ticket_secret = secrets.token_hex(32)
-        raw_ticket = '%s.%s.%s' % (BOOTSTRAP_TICKET_PREFIX, ticket_id, ticket_secret)
-        short_handle = generate_compact_bootstrap_credential()
-        if not str(wrap_secret or '').strip():
-            raise RuntimeError('bootstrap ticket wrap secret is unavailable')
-        legacy_fields = {
-            'secret_hash': hash_bootstrap_secret(ticket_secret),
-            'short_handle_hash': hash_bootstrap_secret(short_handle),
-            'bt1_wrapped': wrap_bootstrap_ticket(raw_ticket, wrap_secret),
-            '_short_handle': short_handle,
-        }
     now = int(time.time())
     expires_at = now + ttl
     enroll_record = {
@@ -1461,7 +1177,6 @@ def _prepare_bootstrap_ticket_pair(
     ticket_record = {
         'schema': 1,
         'id': ticket_id,
-        **legacy_fields,
         'enrollment_id': enrollment_id,
         'created_at': utc_now_iso(),
         'expires_at': expires_at,
@@ -1474,21 +1189,12 @@ def _prepare_bootstrap_ticket_pair(
     }
     if batch_id:
         ticket_record['batch_id'] = batch_id
-    if entry_platform is None and windows_inputs and ZT is not None:
-        script = ZT.render_short_url_windows_bootstrap_script(
-            windows_inputs['allocator_url'],
-            windows_inputs['allocator_ca_sha256'],
-            raw_ticket,
-            windows_inputs['installer_url'],
-        )
-        ticket_record['windows_renderer'] = {
-            'version': 1,
-            'allocator_url': windows_inputs['allocator_url'],
-            'allocator_ca_sha256': windows_inputs['allocator_ca_sha256'],
-            'installer_url': windows_inputs['installer_url'],
-            'stage1_sha256': hashlib.sha256(script.encode('utf-8')).hexdigest(),
-        }
-    return raw_ticket, enroll_record, ticket_record
+    if web_services:
+        import drlink_web_enrollment
+        # Apart from the scope that the Agent repeats: these are the Server's own to publish.
+        enroll_record['web_services'] = ticket_record['web_services'] = drlink_web_enrollment.normalize(
+            list(web_services), services)
+    return enroll_record, ticket_record
 
 
 def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record, ticket_record):
@@ -1500,17 +1206,10 @@ def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record
     }
     enroll_path = enrollment_file_path(enrollments_dir, enroll_record['id'])
     ticket_path = bootstrap_file_path(bootstrap_dir, public_ticket['id'])
-    handle_hash = str(public_ticket.get('short_handle_hash') or '')
-    index_path = None
-    if HEX_RE.fullmatch(handle_hash) and len(handle_hash) == 64:
-        index_path = short_handle_index_path(bootstrap_dir, handle_hash[:BOOTSTRAP_ID_HEX_LEN])
-    if enroll_path is None or ticket_path is None or (
-            index_path is None and 'entry_approval' not in public_ticket):
+    if enroll_path is None or ticket_path is None or 'entry_approval' not in public_ticket:
         raise RuntimeError('failed to allocate bootstrap ticket paths')
-    if enroll_path.exists() or ticket_path.exists() or (index_path is not None and index_path.exists()):
+    if enroll_path.exists() or ticket_path.exists():
         raise BootstrapPathExists('bootstrap ticket path already exists')
-    if index_path is not None:
-        ensure_secret_dir(index_path.parent, 0o700)
     try:
         atomic_write_json(enroll_path, enroll_record, mode=0o600)
         try:
@@ -1523,14 +1222,8 @@ def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record
             os.chmod(str(ticket_path), 0o600)
         except OSError:
             pass
-        if index_path is not None:
-            atomic_write_json(
-                index_path,
-                {'ticket_id': public_ticket['id'], 'handle_hash': handle_hash},
-                mode=0o600,
-            )
     except Exception as exc:
-        rollback_paths_or_raise((index_path, ticket_path, enroll_path), exc)
+        rollback_paths_or_raise((ticket_path, enroll_path), exc)
         raise
     return enroll_path, ticket_path
 
@@ -1543,52 +1236,46 @@ def _allocate_and_persist_bootstrap_ticket_pair(
     note='',
     label='',
     batch_id='',
-    windows_inputs=None,
-    wrap_secret='',
-    entry_platform=None,
+    *,
+    entry_platform,
     entry_proxy='',
+    web_services=(),
 ):
-    """Persist one pair, retrying when the ticket or handle path already exists."""
+    """Persist one pair, retrying when a path already exists."""
     # Owner-approved, credential-free customer proxy for this enrollment only.
     if entry_proxy and ZT is None:
         raise ValueError('customer proxy requires the Zero-Touch module')
     customer_proxy = ZT.entry_proxy(entry_proxy) if ZT is not None else ''
     last = None
     for _attempt in range(BOOTSTRAP_ALLOCATE_ATTEMPTS):
-        raw_ticket, enroll_record, ticket_record = _prepare_bootstrap_ticket_pair(
+        enroll_record, ticket_record = _prepare_bootstrap_ticket_pair(
             services,
             ttl,
             note=note,
             label=label,
             batch_id=batch_id,
-            windows_inputs=windows_inputs,
-            wrap_secret=wrap_secret,
-            entry_platform=entry_platform,
+            web_services=web_services,
         )
-        locator_path = None
-        if entry_platform is not None:
-            # Issuance authorizes one first-claim Agent for the scoped enrollment.
-            locator = claim_entry_locator(bootstrap_dir, ticket_record['id'],
-                                          entry_platform, ticket_record['expires_at'])
-            locator_path = entry_locator_index_path(bootstrap_dir, locator)
-            ticket_record['entry_approval'] = {'platform': entry_platform, 'authorization': 'first-claim',
-                                               'candidates': {}, 'customer_proxy': customer_proxy}
-            ticket_record['entry_locator_hash'] = hashlib.sha256(locator.encode('ascii')).hexdigest()
-            ticket_record['_entry_locator'] = locator
-            enroll_record['entry_ticket_id'] = ticket_record['id']
+        # Issuance authorizes one first-claim Agent for the scoped enrollment.
+        locator = claim_entry_locator(bootstrap_dir, ticket_record['id'],
+                                      entry_platform, ticket_record['expires_at'])
+        locator_path = entry_locator_index_path(bootstrap_dir, locator)
+        ticket_record['entry_approval'] = {'platform': entry_platform, 'authorization': 'first-claim',
+                                           'candidates': {}, 'customer_proxy': customer_proxy}
+        ticket_record['entry_locator_hash'] = hashlib.sha256(locator.encode('ascii')).hexdigest()
+        ticket_record['_entry_locator'] = locator
+        enroll_record['entry_ticket_id'] = ticket_record['id']
         try:
             _persist_bootstrap_ticket_pair(
                 enrollments_dir, bootstrap_dir, enroll_record, ticket_record
             )
-            return raw_ticket, enroll_record, ticket_record
+            return enroll_record, ticket_record
         except BootstrapPathExists as exc:
-            if locator_path is not None:
-                rollback_paths_or_raise((locator_path,), exc)
+            rollback_paths_or_raise((locator_path,), exc)
             last = exc
             continue
         except Exception as exc:
-            if locator_path is not None:
-                rollback_paths_or_raise((locator_path,), exc)
+            rollback_paths_or_raise((locator_path,), exc)
             raise
     raise RuntimeError('failed to allocate a unique bootstrap ticket') from last
 
@@ -1604,10 +1291,11 @@ def issue_bootstrap_ticket(
     *,
     batch_id='',
     requested_count=1,
-    entry_platform=None,
+    entry_platform,
     entry_proxy='',
+    web_services=(),
 ):
-    """Create a hashed bootstrap ticket plus a normal enrollment record.
+    """Create a bootstrap ticket plus a normal enrollment record; returns (enrollment, ticket).
 
     Does not allocate a public port. Caller must have already validated
     `services` with normalize_services(); re-normalizing here keeps the ticket
@@ -1639,8 +1327,6 @@ def issue_bootstrap_ticket(
         or CLOCKS.DEFAULT_TIMEOUT_SEC
     )
     now = int(time.time())
-    windows_inputs = windows_renderer_inputs_from_cfg(cfg) if entry_platform is None else None
-    wrap_secret = bootstrap_wrap_secret(cfg, bootstrap_dir, create=True) if entry_platform is None else ''
     with CLOCKS.acquire_state_dir_control_locks(state_dir, timeout=lock_timeout):
         cleanup_expired_bootstrap_tickets(
             bootstrap_dir, now, cfg=cleanup_cfg, force=True, already_locked=True
@@ -1656,10 +1342,9 @@ def issue_bootstrap_ticket(
             note=note,
             label=label,
             batch_id=batch_id,
-            windows_inputs=windows_inputs,
-            wrap_secret=wrap_secret,
             entry_platform=entry_platform,
             entry_proxy=entry_proxy,
+            web_services=web_services,
         )
 
 
@@ -1671,7 +1356,7 @@ def issue_bootstrap_ticket_batch(
     cfg=None,
     *,
     batch_id=None,
-    entry_platform=None,
+    entry_platform,
 ):
     """Issue N unique single-use tickets under one capacity reservation.
 
@@ -1698,8 +1383,6 @@ def issue_bootstrap_ticket_batch(
         or CLOCKS.DEFAULT_TIMEOUT_SEC
     )
     now = int(time.time())
-    windows_inputs = windows_renderer_inputs_from_cfg(cfg) if entry_platform is None else None
-    wrap_secret = bootstrap_wrap_secret(cfg, bootstrap_dir, create=True) if entry_platform is None else ''
     issued = []
     created_paths = []
     with CLOCKS.acquire_state_dir_control_locks(state_dir, timeout=lock_timeout):
@@ -1709,7 +1392,7 @@ def issue_bootstrap_ticket_batch(
         assert_zero_touch_issuance_capacity(bootstrap_dir, count, now=now)
         try:
             for row in rows:
-                raw_ticket, enroll_record, ticket_record = (
+                enroll_record, ticket_record = (
                     _allocate_and_persist_bootstrap_ticket_pair(
                         enrollments_dir,
                         bootstrap_dir,
@@ -1718,24 +1401,18 @@ def issue_bootstrap_ticket_batch(
                         note=row.get('note') or '',
                         label=row.get('label') or '',
                         batch_id=batch_id,
-                        windows_inputs=windows_inputs,
-                        wrap_secret=wrap_secret,
                         entry_platform=entry_platform,
                     )
                 )
                 enroll_path = enrollment_file_path(enrollments_dir, enroll_record['id'])
                 ticket_path = bootstrap_file_path(bootstrap_dir, ticket_record['id'])
-                handle_hash = str(ticket_record.get('short_handle_hash') or '')
-                index_path = short_handle_index_path(
-                    bootstrap_dir, handle_hash[:BOOTSTRAP_ID_HEX_LEN]
-                )
                 locator_path = entry_locator_index_path(bootstrap_dir, ticket_record.get('_entry_locator'))
-                created_paths.append((enroll_path, ticket_path, index_path, locator_path))
-                issued.append((raw_ticket, enroll_record, ticket_record))
+                created_paths.append((enroll_path, ticket_path, locator_path))
+                issued.append((enroll_record, ticket_record))
         except Exception as exc:
             rollback_paths = []
-            for enroll_path, ticket_path, index_path, locator_path in created_paths:
-                rollback_paths.extend((locator_path, index_path, ticket_path, enroll_path))
+            for enroll_path, ticket_path, locator_path in created_paths:
+                rollback_paths.extend((locator_path, ticket_path, enroll_path))
             rollback_paths_or_raise(rollback_paths, exc)
             raise
     return batch_id, issued
@@ -1774,14 +1451,57 @@ def cfg_public_hostname(cfg):
     return text
 
 
-def cfg_bootstrap_hostname(cfg):
-    value = cfg.get('bootstrap_hostname') or cfg.get('public_hostname')
-    if value is None:
-        return ''
-    return str(value).strip().lower()
-
-
-SHORT_URL_PATH_RE = re.compile(r'^/i/([^/]+)$')
+def render_bootstrap_script(cfg, platform, entry_locator, *, customer_proxy=''):
+    """The script this Server answers with; None when it cannot be served. An entry command carries its digest."""
+    allocator = str(cfg.get('allocator_public_url') or '').strip()
+    try:
+        installer = QA.agent_installer_url(allocator, platform) if QA else ''
+    except Exception:
+        return None
+    if not installer or QA.is_forbidden_public_installer_url(installer):
+        return None
+    ca_path = str(cfg.get('tls_ca_cert') or '').strip()
+    if not allocator.lower().startswith('https://'):
+        return None
+    if not installer.lower().startswith('https://'):
+        return None
+    if not ca_path or not Path(ca_path).is_file():
+        return None
+    try:
+        ca_fp = PKI.fingerprint_from_cert_file(ca_path)
+    except Exception:
+        return None
+    if not ca_fp:
+        return None
+    try:
+        ca_pem = Path(ca_path).read_text(encoding='ascii')
+        if platform == 'windows':
+            return ZT.render_short_url_windows_bootstrap_script(
+                allocator, ca_fp, installer, entry_locator=entry_locator, ca_pem=ca_pem,
+                customer_proxy=customer_proxy)
+        provenance = None
+        # Public DNS aliases can differ from the allocator's pinned-IP
+        # origin. Carry the locally verified candidate identity in stage 1
+        # instead of falling back to the installer's older embedded HEAD.
+        if urlparse(installer).path == '/artifacts/agent/bootstrap-client.sh':
+            if QA is None:
+                return None
+            artifact_root = QA.installed_root()
+            try:
+                artifact = QA.lookup_installed(artifact_root, 'agent-installer', 'linux', 'any')
+                manifest = QA.load_manifest(artifact_root)
+                if manifest.get('qualification_status') != 'PASS':
+                    return None
+                provenance = {**manifest, 'sha256': artifact['sha256']}
+                if artifact.get('source_head') != manifest.get('source_head'):
+                    return None
+            except QA.ArtifactError:
+                return None
+        return ZT.render_short_url_bootstrap_script(
+            allocator, ca_fp, installer, entry_locator=entry_locator, ca_pem=ca_pem,
+            qualified_provenance=provenance, customer_proxy=customer_proxy)
+    except (ValueError, OSError):
+        return None
 
 
 def redact_allocator_log_path(raw_path):
@@ -1838,18 +1558,26 @@ def cfg_frp_transport(cfg):
     return 'tcp'
 
 
-def coerce_port(value):
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if 1 <= value <= 65535 else None
-    text = str(value).strip()
-    if not text or not re.fullmatch(r'[0-9]+', text):
-        return None
-    port = int(text)
-    if 1 <= port <= 65535:
-        return port
-    return None
+def _load_infrastructure_ports():
+    candidates = [
+        Path(__file__).resolve().parent.parent / 'lib' / 'frp_infrastructure_ports.py',
+        Path('/usr/local/lib/drlink/frp_infrastructure_ports.py'),
+    ]
+    root = os.environ.get('FRP_DEPLOY_TEST_ROOT', '')
+    if root:
+        candidates.insert(0, Path(root) / 'usr/local/lib/drlink' / 'frp_infrastructure_ports.py')
+        candidates.insert(0, Path(root) / 'lib' / 'frp_infrastructure_ports.py')
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location('frp_infrastructure_ports', path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise SystemExit('ERROR: missing frp_infrastructure_ports.py')
+
+
+INFRA = _load_infrastructure_ports()
+coerce_port = INFRA.coerce_port
 
 
 def require_registry_v2(state):
@@ -1885,47 +1613,9 @@ def require_registry_v2(state):
     return state
 
 
-def _load_infrastructure_ports():
-    candidates = [
-        Path(__file__).resolve().parent.parent / 'lib' / 'frp_infrastructure_ports.py',
-        Path('/usr/local/lib/drlink/frp_infrastructure_ports.py'),
-    ]
-    root = os.environ.get('FRP_DEPLOY_TEST_ROOT', '')
-    if root:
-        candidates.insert(0, Path(root) / 'usr/local/lib/drlink' / 'frp_infrastructure_ports.py')
-        candidates.insert(0, Path(root) / 'lib' / 'frp_infrastructure_ports.py')
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location('frp_infrastructure_ports', path)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
-    return None
-
-
-INFRA = _load_infrastructure_ports()
-
-
 def infrastructure_protected_ports(cfg):
     """Canonical infrastructure ports that must never be allocated as services."""
-    if INFRA is not None:
-        return set(INFRA.infrastructure_ports(cfg))
-    protected = set()
-    for port in (
-        cfg_allocator_listen_port(cfg) if cfg else None,
-        cfg_frp_control_listen_port(cfg) if cfg else None,
-        coerce_port((cfg or {}).get('listen_port')) if cfg else None,
-        coerce_port((cfg or {}).get('egress_listen_port')) if cfg else None,
-    ):
-        if port is not None:
-            protected.add(port)
-    if cfg:
-        addr = str(cfg.get('access_plugin_addr') or '127.0.0.1:6101').strip()
-        if ':' in addr:
-            port = coerce_port(addr.rsplit(':', 1)[-1])
-            if port is not None:
-                protected.add(port)
-    return protected
+    return set(INFRA.infrastructure_ports(cfg))
 
 
 def validate_registry_invariants(state, cfg=None):
@@ -1989,14 +1679,7 @@ def validate_registry_invariants(state, cfg=None):
                 and port_end is not None
                 and port_start <= port <= port_end
             )
-            in_fixed_range = False
-            if INFRA is not None:
-                try:
-                    in_fixed_range = bool(INFRA.is_tcp_relay_port(port, cfg))
-                except Exception:
-                    in_fixed_range = False
-            elif 6200 <= port <= 6299:
-                in_fixed_range = True
+            in_fixed_range = INFRA.is_tcp_relay_port(port, cfg)
             # Published service pool or dedicated Fixed TCP pool (including
             # legacy untagged Custom TCP records that already hold 6200-6299).
             if not (in_service_range or in_fixed_range):
@@ -2226,14 +1909,142 @@ def services_match_authorized(requested, authorized):
     return got == want
 
 
+class NonceStore:
+    """The nonces of signed job requests, appended to a journal instead of rewriting the store.
+
+    A request that polls for work used to read, scan and write every nonce of
+    the last 15 minutes of all Agents, with two disk flushes under the registry
+    lock. Now it adds one line. The store file and its journal are the record;
+    the copy in memory is used only while both are exactly as this process left
+    them, and only under the registry lock. A full rewrite (``save_nonces``)
+    takes the journal in.
+    """
+
+    JOURNAL_MAX_BYTES = 256 * 1024
+
+    def __init__(self):
+        self._files = None
+        self._nonces = {}
+        self._owned = {}
+        self._rewrite = False  # the next one goes through the complete path
+
+    @staticmethod
+    def _read_journal(path):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return b''
+        except OSError as exc:
+            raise RegistrySchemaError('unable to read an existing management nonce journal') from exc
+
+    @classmethod
+    def journal_entries(cls, path):
+        """What the journal adds. A last line without its end was never acknowledged."""
+        raw = cls._read_journal(path)
+        entries = {}
+        for line in raw.split(b'\n')[:-1]:
+            entry = NONCE_LINE_RE.fullmatch(line)
+            if entry is None:
+                raise RegistrySchemaError('unable to read an existing management nonce journal')
+            entries[entry[1].decode('ascii')] = int(entry[2])
+        return entries
+
+    @staticmethod
+    def _identity(path):
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    def _current_files(self, allocator):
+        return self._identity(allocator.nonce_file), self._identity(allocator.nonce_journal)
+
+    def _load(self, allocator, now):
+        files = self._current_files(allocator)
+        if self._files is None or files != self._files:
+            self._files = None
+            by_expiry = sorted(allocator.load_nonces()['nonces'].items(),
+                               key=lambda item: item[1] if type(item[1]) is int else 0)
+            self._nonces = dict(by_expiry)
+            self._owned = {}
+            for key in self._nonces:
+                owner = key.rpartition(':')[0]
+                self._owned[owner] = self._owned.get(owner, 0) + 1
+            # Lapsed entries in the files, or a line cut short by a stop: write them anew once.
+            self._rewrite = (self._drop_lapsed(now)
+                             or self._read_journal(allocator.nonce_journal)[-1:] not in (b'', b'\n'))
+            self._files = files
+        else:
+            self._drop_lapsed(now)
+
+    def _drop_lapsed(self, now):
+        """Forget what no longer blocks a request. The oldest come first; True when there were any."""
+        dropped = False
+        while self._nonces:
+            key = next(iter(self._nonces))
+            expiry = self._nonces[key]
+            if type(expiry) is int and expiry >= now:
+                break
+            self._forget(key)
+            dropped = True
+        return dropped
+
+    def _forget(self, key):
+        del self._nonces[key]
+        owner = key.rpartition(':')[0]
+        self._owned[owner] -= 1
+
+    def seen(self, allocator, machine_id, nonce, now):
+        self._load(allocator, now)
+        return f'{machine_id}:{nonce}' in self._nonces
+
+    def add(self, allocator, machine_id, nonce, now):
+        """Record one nonce durably; the error for the caller when the host has too many."""
+        self._load(allocator, now)
+        store, journal = self._files
+        if (store is None or self._rewrite or self._owned.get(machine_id, 0) >= MAX_NONCES_PER_CLIENT
+                or (journal is not None and journal[2] > self.JOURNAL_MAX_BYTES)):
+            # The complete path: evicts or refuses, and writes the store as a whole.
+            self._files = None
+            return allocator._commit_checked_nonce_data(allocator.expire_nonces(now), machine_id, nonce, now)
+        key, expiry = f'{machine_id}:{nonce}', now + MGMT_NONCE_TTL
+        line = f'{key} {expiry}'.encode('utf-8')
+        self._files = None  # until the line is on disk
+        if NONCE_LINE_RE.fullmatch(line) is None:
+            # Never write a line that the next reader would have to refuse.
+            return allocator._commit_checked_nonce_data(allocator.expire_nonces(now), machine_id, nonce, now)
+        self._append(allocator.nonce_journal, line + b'\n', journal is None)
+        self._nonces[key] = expiry
+        self._owned[machine_id] = self._owned.get(machine_id, 0) + 1
+        self._files = self._current_files(allocator)
+        return None
+
+    @staticmethod
+    def _append(path, line, created):
+        _test_before_nonce_write(str(path))
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        try:
+            if os.write(fd, line) != len(line):
+                raise OSError('management nonce journal write was incomplete')
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if created:
+            CLOCKS.fsync_dir(path.parent)
+
+
 class Allocator:
     # Each request exclusively owns its plane, including during a held claim.
-    # Only idle, fully checked planes are retained.
-    AI_JOB_PLANE_IDLE_MAX = 32
 
     def __init__(self, config_path, *, initial_cfg=None):
-        self._ai_job_planes = []
-        self._ai_job_planes_lock = threading.Lock()
+        self._request_spool_maintenance = RP.RequestSpoolMaintenance() if RP is not None else None
+        # SQLite has one writer. Limit simultaneous request initialization
+        # (including persistent PRAGMAs) before entering its busy handler.
+        # No plane, transaction or Registry Lock is shared or retained here.
+        self._ai_init_gate = threading.BoundedSemaphore(2)
+        self._inventory = None  # (file identity, clients) that enrolled_client() read last
+        self._nonce_store = NonceStore()
         self.config_path = config_path
         self._cfg_mtime_ns = None
         self._entry_rate_lock = threading.Lock()
@@ -2244,6 +2055,23 @@ class Allocator:
         self._apply_config(initial_cfg if initial_cfg is not None else load_json(config_path), force_paths=True)
         ensure_secret_dir(self.enrollments_dir, 0o700)
         ensure_secret_dir(self.bootstrap_dir, 0o700)
+
+    def open_request_plane(self):
+        """The plane of one request, on a connection of its own.
+
+        A complete open reads the whole database, history included, and happens
+        before the caller is known. So the service repeats it on a schedule and
+        when the file or schema changed, not for every request.
+        """
+        # Existing bounded ingress owns the waiting request. Only serialize
+        # initialization, not signature verification, claims or completions.
+        with self._ai_init_gate:
+            return _open_control_plane(self.cfg,
+                spool_maintenance=self._request_spool_maintenance)
+
+    def close(self):
+        if self._request_spool_maintenance is not None:
+            self._request_spool_maintenance.close()
 
     def _config_mtime_ns(self):
         try:
@@ -2312,12 +2140,6 @@ class Allocator:
         """
         path = Path(self.registry_file)
         if not path.exists():
-            legacy = path.parent.parent / 'registry.json'
-            if path.name == 'client-inventory.json' and legacy.is_file():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                import shutil
-                shutil.copy2(legacy, path)
-        if not Path(self.registry_file).exists():
             raise RegistrySchemaError(
                 'client inventory projection is missing (rebuild from SQLite control plane)'
             )
@@ -2327,6 +2149,29 @@ class Allocator:
             raise RegistrySchemaError('unable to read enrollment inventory projection') from exc
         require_registry_v2(state)
         return validate_registry_invariants(state, self.cfg)
+
+    def enrolled_client(self, machine_id):
+        """The enrolled record of one Agent, from the validated inventory file.
+
+        For authentication, which reads one record of a file that rarely
+        changes. Every save replaces the file, so its identity tells a changed
+        one. A file written a moment ago is read again: a second write within
+        the clock resolution of the file system would look the same.
+        """
+        def identity():
+            info = os.stat(self.registry_file)
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, self._cfg_mtime_ns)
+        try:
+            before = identity()
+        except OSError:
+            before = None
+        known = self._inventory
+        if before is None or known is None or known[0] != before:
+            state = self.load_registry()
+            known = (before, state.get('clients') or {})
+            settled = before is not None and time.time_ns() - max(before[3:5]) > INVENTORY_SETTLE_NS
+            self._inventory = known if settled and identity() == before else None
+        return copy.deepcopy(known[1].get(machine_id))
 
     def save_registry(self, state):
         state = dict(state)
@@ -2357,9 +2202,7 @@ class Allocator:
     def pool_port_range(self, pool_class):
         """Return (start, end) for normal FRP services or Fixed TCP Remote Services."""
         if str(pool_class or '').strip().lower() == 'fixed-tcp':
-            if INFRA is not None:
-                return INFRA.tcp_relay_port_range(self.cfg)
-            return 6200, 6299
+            return INFRA.tcp_relay_port_range(self.cfg)
         return int(self.cfg['port_start']), int(self.cfg['port_end'])
 
     def reserve_remote_service_endpoint(
@@ -2374,6 +2217,7 @@ class Allocator:
         proxy_id=None,
         extra_used=None,
         enabled=True,
+        require_exact_port=False,
     ):
         """Authoritatively allocate/reserve a Remote Service endpoint in the registry.
 
@@ -2463,6 +2307,10 @@ class Allocator:
                     remote_port = None
                 elif owner != (machine_id, sid) and not port_is_available(remote_port):
                     remote_port = None
+            if require_exact_port and (coerce_port(preserve_port) is None or remote_port != coerce_port(preserve_port)):
+                # All edits so far are in the in-memory registry. Fail before
+                # saving or allocating a substitute endpoint.
+                raise RegistrySchemaError("Exact endpoint restoration unavailable")
             if remote_port is None:
                 # Exclude our previous port from "used" so allocate can reclaim it.
                 prev_port = coerce_port(previous.get('remote_port'))
@@ -2500,14 +2348,6 @@ class Allocator:
                 reserved.append(int(remote_port))
                 state['reserved'] = reserved
             self.save_registry(state)
-            # Mirror legacy registry.json when the live inventory path differs.
-            try:
-                live = Path(self.registry_file).resolve()
-                legacy = live.parent.parent / 'registry.json'
-                if legacy != live and legacy.parent.is_dir():
-                    atomic_write_json(str(legacy), state)
-            except OSError:
-                pass
             return {
                 'proxy_id': sid,
                 'remote_port': int(remote_port),
@@ -2548,13 +2388,6 @@ class Allocator:
                     state['reserved'] = reserved
             client['services'] = services
             self.save_registry(state)
-            try:
-                live = Path(self.registry_file).resolve()
-                legacy = live.parent.parent / 'registry.json'
-                if legacy != live and legacy.parent.is_dir():
-                    atomic_write_json(str(legacy), state)
-            except OSError:
-                pass
             return {'released_port': released, 'proxy_id': sid}
 
     def enrollment_path(self, enrollment_id):
@@ -2720,7 +2553,7 @@ class Allocator:
             already_locked=already_locked,
         )
 
-    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform=None, entry_proxy=''):
+    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform, entry_proxy=''):
         ensure_secret_dir(self.bootstrap_dir, 0o700)
         return issue_bootstrap_ticket(
             self.enrollments_dir,
@@ -2736,7 +2569,7 @@ class Allocator:
             entry_proxy=entry_proxy,
         )
 
-    def issue_bootstrap_ticket_batch(self, rows, ttl, *, batch_id=None, entry_platform=None):
+    def issue_bootstrap_ticket_batch(self, rows, ttl, *, batch_id=None, entry_platform):
         ensure_secret_dir(self.bootstrap_dir, 0o700)
         return issue_bootstrap_ticket_batch(
             self.enrollments_dir,
@@ -2760,7 +2593,7 @@ class Allocator:
     def _invalid_ticket_response(self):
         return 403, api_error('bootstrap ticket is invalid', 'BOOTSTRAP_TICKET_INVALID')
 
-    def entry_rate_limited(self, source, now=None):
+    def entry_rate_limited(self, source, now=None, *, locator=''):
         # Bound both per-peer and aggregate work, including unsuccessful GETs.
         # A fixed-size window cannot accumulate unbounded attacker state.
         window = int((time.monotonic() if now is None else now) // 60)
@@ -2769,15 +2602,24 @@ class Allocator:
                 self._entry_rate_window = window
                 self._entry_rate_total = 0
                 self._entry_rate_sources.clear()
-            if self._entry_rate_total >= 600:
-                return True
+            crowded = self._entry_rate_total >= 600
             key = str(source or 'unknown')
             hits = self._entry_rate_sources.get(key, 0)
             if hits >= 60:
                 return True
-            self._entry_rate_sources[key] = hits + 1
-            self._entry_rate_total += 1
-            return False
+            if not crowded:
+                self._entry_rate_sources[key] = hits + 1
+                self._entry_rate_total += 1
+                return False
+        # Strangers who guess use up the total. Who holds a command that works still gets in.
+        try:
+            known = bool(locator) and ZT.BOOTSTRAP_LOCATOR_RE.fullmatch(locator) and self._entry_active_ticket(locator)[0]
+        except (OSError, ValueError):
+            known = False
+        if known:
+            with self._entry_rate_lock:
+                self._entry_rate_sources[key] = self._entry_rate_sources.get(key, 0) + 1
+        return not known
 
     def _entry_active_ticket(self, locator, *, allow_completed=False):
         idx = resolve_entry_locator(self.bootstrap_dir, '/' + locator)
@@ -2933,72 +2775,6 @@ class Allocator:
         except Exception:
             return False
 
-    def short_url_bootstrap_available(self, raw_ticket):
-        """Return True only for a short handle when GET /i/<handle> is valid.
-
-        Read-only: never binds machine ID, never sets completed_at, never
-        mutates enrollment/bootstrap records.
-        """
-        if ZT is None or not ZT.COMPACT_CREDENTIAL_RE.fullmatch(str(raw_ticket or '')):
-            return False
-        _ticket_id, record, _path, matched = load_presented_bootstrap(
-            self.bootstrap_dir,
-            raw_ticket if isinstance(raw_ticket, str) else '',
-            self.load_bootstrap,
-        )
-        if not matched or not isinstance(record, dict):
-            return False
-        now = int(time.time())
-        try:
-            expires_at = int(record.get('expires_at', 0))
-        except (TypeError, ValueError):
-            expires_at = 0
-        if now > expires_at:
-            return False
-        if record.get('revoked_at') or record.get('completed_at') or 'entry_approval' in record:
-            return False
-        return True
-
-    def _credential_for_stage1(self, presented):
-        """Internal bt1 embedded in a served stage-1 script.
-
-        The short handle resolves only a valid wrapped internal bt1.
-        Legacy plaintext/raw-ticket short-URL compatibility is not supported.
-        """
-        if ZT is None or not ZT.COMPACT_CREDENTIAL_RE.fullmatch(str(presented or '')):
-            return None
-        _ticket_id, record, _path, matched = load_presented_bootstrap(
-            self.bootstrap_dir,
-            presented if isinstance(presented, str) else '',
-            self.load_bootstrap,
-        )
-        if not matched or not isinstance(record, dict):
-            return None
-        if 'entry_approval' in record or not isinstance(record.get('bt1_wrapped'), dict):
-            return None
-        raw = unwrap_bootstrap_ticket(
-            record['bt1_wrapped'],
-            bootstrap_wrap_secret(
-                {'token_file': getattr(self, 'token_file', '')},
-                self.bootstrap_dir,
-                create=False,
-            ),
-        )
-        return raw if bootstrap_wrap_matches_record(raw, record) else None
-
-    def build_short_url_script(self, raw_ticket, platform='linux'):
-        """Build the generic short-URL bootstrap script, or None on failure."""
-        if ZT is None or PKI is None:
-            return None
-        credential = self._credential_for_stage1(raw_ticket)
-        if not credential:
-            return None
-        if platform == 'windows':
-            frozen = self._frozen_windows_stage1(raw_ticket, credential)
-            if frozen is not False:
-                return frozen
-        return self._render_bootstrap_script(platform, credential)
-
     def build_entry_script(self, locator):
         if ZT is None or not ZT.is_bootstrap_locator(locator):
             return None
@@ -3007,110 +2783,20 @@ class Allocator:
             return None
         approval = record['entry_approval']
         return self._render_bootstrap_script(
-            approval['platform'], None, entry_locator=locator,
+            approval['platform'], locator,
             customer_proxy=approval.get('customer_proxy') or '')
 
-    def _render_bootstrap_script(self, platform, credential, *, entry_locator=None, customer_proxy=''):
+    def _render_bootstrap_script(self, platform, entry_locator, *, customer_proxy=''):
         self.reload_cfg_if_changed()
-        allocator = str(self.cfg.get('allocator_public_url') or '').strip()
-        try:
-            installer = QA.agent_installer_url(allocator, platform) if QA else ''
-        except Exception:
-            return None
-        if not installer or QA.is_forbidden_public_installer_url(installer):
-            return None
-        ca_path = str(self.cfg.get('tls_ca_cert') or '').strip()
-        if not allocator.lower().startswith('https://'):
-            return None
-        if not installer.lower().startswith('https://'):
-            return None
-        if not ca_path or not Path(ca_path).is_file():
-            return None
-        try:
-            ca_fp = PKI.fingerprint_from_cert_file(ca_path)
-        except Exception:
-            return None
-        if not ca_fp:
-            return None
-        try:
-            entry_kwargs = ({'entry_locator': entry_locator,
-                             'ca_pem': Path(ca_path).read_text(encoding='ascii')}
-                            if entry_locator is not None else {})
-            if platform == 'windows':
-                return ZT.render_short_url_windows_bootstrap_script(
-                    allocator, ca_fp, credential, installer,
-                    customer_proxy=customer_proxy, **entry_kwargs
-                )
-            provenance = None
-            # Public DNS aliases can differ from the allocator's pinned-IP
-            # origin. Carry the locally verified candidate identity in stage 1
-            # instead of falling back to the installer's older embedded HEAD.
-            if urlparse(installer).path == '/artifacts/agent/bootstrap-client.sh':
-                if QA is None:
-                    return None
-                artifact_root = QA.installed_root()
-                try:
-                    artifact = QA.lookup_installed(artifact_root, 'agent-installer', 'linux', 'any')
-                    manifest = QA.load_manifest(artifact_root)
-                    if manifest.get('qualification_status') != 'PASS':
-                        return None
-                    provenance = {**manifest, 'sha256': artifact['sha256']}
-                    if artifact.get('source_head') != manifest.get('source_head'):
-                        return None
-                except QA.ArtifactError:
-                    return None
-            return ZT.render_short_url_bootstrap_script(
-                allocator, ca_fp, credential, installer,
-                qualified_provenance=provenance, customer_proxy=customer_proxy,
-                **entry_kwargs,
-            )
-        except (ValueError, OSError):
-            return None
-
-    def _frozen_windows_stage1(self, raw_ticket, credential):
-        """Replay a frozen Windows stage-1 script.
-
-        Returns the verified script, None to fail closed, or False when the
-        record has no frozen renderer and the dynamic path may be used.
-        The script embeds the recovered internal bt1, not the short handle.
-        """
-        _ticket_id, record, _path, matched = load_presented_bootstrap(
-            self.bootstrap_dir,
-            raw_ticket if isinstance(raw_ticket, str) else '',
-            self.load_bootstrap,
-        )
-        if not matched or not isinstance(record, dict):
-            return None
-        renderer = record.get('windows_renderer')
-        if not isinstance(renderer, dict):
-            return False
-        try:
-            version = int(renderer.get('version') or 0)
-        except (TypeError, ValueError):
-            return None
-        if version != 1 or ZT is None or not credential:
-            return None
-        try:
-            script = ZT.render_short_url_windows_bootstrap_script(
-                str(renderer.get('allocator_url') or ''),
-                str(renderer.get('allocator_ca_sha256') or ''),
-                credential,
-                str(renderer.get('installer_url') or ''),
-            )
-        except ValueError:
-            return None
-        digest = hashlib.sha256(script.encode('utf-8')).hexdigest()
-        stored = str(renderer.get('stage1_sha256') or '')
-        if len(stored) != 64 or not hmac.compare_digest(digest, stored.lower()):
-            return None
-        return script
+        return render_bootstrap_script(self.cfg, platform, entry_locator, customer_proxy=customer_proxy)
 
     def open_bootstrap_install_grant(self, body, *, peer_host, plane):
-        """Issue pre-Python installer authority from one live Zero-Touch ticket.
+        """Issue installer authority before enrollment from one live Zero-Touch command.
 
-        The ticket is checked and bound to this machine but not consumed. The
-        grant scope comes only from Server configuration for the selected OS
-        family; caller-provided repositories are deliberately ignored.
+        The command is checked but not consumed; the request needs the signed
+        claim of the key that registered with it. The grant scope comes only from
+        Server configuration for the OS family; caller-provided repositories are
+        deliberately ignored.
         """
         if INSTALL_GRANT is None or MGMT_SYNC is None:
             return 503, api_error('installation grants are unavailable', 'SERVER_MUTATION_FAILED')
@@ -3118,18 +2804,11 @@ class Allocator:
             payload = json.loads(body.decode('utf-8'))
             if not isinstance(payload, dict):
                 raise ValueError('invalid JSON')
-            presented = str(payload.get('ticket') or '')
-            parsed = parse_bootstrap_ticket(presented)
-            if not parsed:
+            claim = {key: value for key, value in payload.items() if key != 'os_family'}
+            try:
+                machine_id, _hostname, _pem, fingerprint = self._entry_claim_identity('install-grant', claim)
+            except (ValueError, TypeError, KeyError, RuntimeError):
                 return self._invalid_ticket_response()
-            raw_machine_id = str(payload.get('machine_id') or '').strip()
-            if MID is not None:
-                machine_id = MID.validate_machine_id(raw_machine_id, required=True)
-            else:
-                machine_id = raw_machine_id
-                if (not machine_id or len(machine_id) > MACHINE_ID_MAX_LEN or
-                        any(c in machine_id for c in '\r\n/\\')):
-                    raise ValueError('invalid machine_id')
             family = str(payload.get('os_family') or '').strip().lower()
             configured = self.cfg.get('install_repository_allowlist')
             allowlist = (configured if isinstance(configured, dict)
@@ -3144,23 +2823,22 @@ class Allocator:
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             return 400, api_error(str(exc) or 'invalid installation grant request', 'AUTH_FAILED')
 
-        ticket_id, ticket_secret = parsed
         now = int(time.time())
-        holder_id = 'bootstrap:' + hashlib.sha256(
-            (ticket_id + ':' + machine_id).encode('utf-8')
-        ).hexdigest()
         try:
             with LOCK:
                 with self.registry_lock():
-                    self.cleanup_expired_bootstrap_tickets(
-                        keep_id=ticket_id, force=True, already_locked=True
-                    )
-                    record, path = self.load_bootstrap(ticket_id)
-                    if not bootstrap_wrap_matches_record(
-                            'bt1.%s.%s' % (ticket_id, ticket_secret), record):
+                    record, path = self._entry_active_ticket(claim['locator'])
+                    if record is None:
                         return self._invalid_ticket_response()
-                    if 'entry_approval' in record or not isinstance(record.get('bt1_wrapped'), dict):
+                    approval = record['entry_approval']
+                    candidate = (approval.get('candidates') or {}).get(fingerprint)
+                    if (approval.get('approved') != {'machine_id': machine_id, 'fingerprint': fingerprint} or
+                            not isinstance(candidate, dict) or candidate.get('challenge') != claim['nonce']):
                         return self._invalid_ticket_response()
+                    ticket_id = record['id']
+                    holder_id = 'bootstrap:' + hashlib.sha256(
+                        (ticket_id + ':' + machine_id).encode('utf-8')
+                    ).hexdigest()
                     if record.get('revoked_at'):
                         return 403, api_error('bootstrap ticket has been revoked',
                                               'BOOTSTRAP_TICKET_REVOKED')
@@ -3194,9 +2872,6 @@ class Allocator:
                     if enrollment_bound and enrollment_bound != machine_id:
                         return 409, api_error('enrollment authority is bound to another machine',
                                               'BOOTSTRAP_TICKET_BOUND')
-                    if not bound:
-                        record['bound_machine_id'] = machine_id
-                        self.save_bootstrap(path, record)
                     store = INSTALL_GRANT.store_path_for(plane)
                     INSTALL_GRANT.purge_expired_grants(plane=plane, store_path=store, now=now)
                     grant = INSTALL_GRANT.open_grant(
@@ -3226,143 +2901,6 @@ class Allocator:
             return 500, api_error(str(exc) or 'installation grant could not be opened',
                                   'SERVER_MUTATION_FAILED')
 
-    def redeem_bootstrap(self, body):
-        """Bind a bootstrap ticket to the first machine and return enrollment data."""
-        try:
-            payload = json.loads(body.decode())
-        except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
-            return 400, api_error('invalid JSON', 'ZERO_TOUCH_INPUT_INVALID')
-        if not isinstance(payload, dict):
-            return 400, api_error('invalid JSON', 'ZERO_TOUCH_INPUT_INVALID')
-
-        raw_ticket = payload.get('ticket')
-        if raw_ticket is None:
-            raw_ticket = payload.get('bootstrap_ticket')
-        presented = raw_ticket if isinstance(raw_ticket, str) else ''
-        machine_id = str(payload.get('machine_id', '') or '').strip()
-        hostname = str(payload.get('hostname', '') or '').strip()
-        if MID is not None:
-            try:
-                machine_id = MID.validate_machine_id(machine_id, required=True)
-            except MID.MachineIdError as exc:
-                code = 'ZERO_TOUCH_INPUT_INVALID'
-                return 400, api_error(str(exc), code)
-        else:
-            if not machine_id:
-                return 400, api_error('machine_id is required', 'ZERO_TOUCH_INPUT_INVALID')
-            if len(machine_id) > MACHINE_ID_MAX_LEN or any(c in machine_id for c in '\r\n/\\'):
-                return 400, api_error('invalid machine_id', 'ZERO_TOUCH_INPUT_INVALID')
-        try:
-            hostname = CREG.validate_hostname(hostname)
-        except ValueError:
-            return 400, api_error('invalid hostname', 'ZERO_TOUCH_INPUT_INVALID')
-
-        parsed = parse_bootstrap_ticket(presented)
-        if not parsed:
-            hmac.compare_digest(BOOTSTRAP_DUMMY_HASH, BOOTSTRAP_DUMMY_HASH)
-        try:
-            with LOCK:
-                with self.registry_lock():
-                    ticket_id = parsed[0] if parsed else ''
-                    # Retention must not reacquire registry.lock (nested flock deadlock).
-                    self.cleanup_expired_bootstrap_tickets(
-                        keep_id=ticket_id, force=True, already_locked=True
-                    )
-                    record = None
-                    path = None
-                    stored_hash = BOOTSTRAP_DUMMY_HASH
-                    provided_hash = BOOTSTRAP_DUMMY_HASH
-                    if parsed:
-                        ticket_id, ticket_secret = parsed
-                        provided_hash = hash_bootstrap_secret(ticket_secret)
-                        record, path = self.load_bootstrap(ticket_id)
-                        if isinstance(record, dict):
-                            candidate = str(record.get('secret_hash') or '')
-                            if HEX_RE.fullmatch(candidate) and len(candidate) == 64:
-                                stored_hash = candidate
-                    if not parsed or not hmac.compare_digest(provided_hash, stored_hash):
-                        return self._invalid_ticket_response()
-                    if not isinstance(record, dict):
-                        return self._invalid_ticket_response()
-                    # Only records issued with the current protected short-handle
-                    # flow are redeemable. Old unwrapped records are unsupported.
-                    if 'entry_approval' in record or not isinstance(record.get('bt1_wrapped'), dict):
-                        return self._invalid_ticket_response()
-
-                    now = int(time.time())
-                    try:
-                        expires_at = int(record.get('expires_at', 0))
-                    except (TypeError, ValueError):
-                        expires_at = 0
-                    if now > expires_at:
-                        return 410, api_error(
-                            'bootstrap ticket has expired',
-                            'BOOTSTRAP_TICKET_EXPIRED',
-                        )
-
-                    if record.get('revoked_at'):
-                        return 403, api_error(
-                            'bootstrap ticket has been revoked',
-                            'BOOTSTRAP_TICKET_REVOKED',
-                        )
-
-                    if record.get('completed_at'):
-                        return 409, api_error(
-                            'bootstrap ticket has already completed enrollment',
-                            'BOOTSTRAP_TICKET_USED',
-                        )
-
-                    bound = record.get('bound_machine_id')
-                    if bound and bound != machine_id:
-                        return 409, api_error(
-                            'bootstrap ticket is bound to another machine',
-                            'BOOTSTRAP_TICKET_BOUND',
-                        )
-
-                    enrollment_id = str(record.get('enrollment_id') or '')
-                    enroll_record, enroll_path = self.load_enrollment(enrollment_id)
-                    if not enroll_record:
-                        return self._invalid_ticket_response()
-                    try:
-                        enroll_expires = int(enroll_record.get('expires_at', 0))
-                    except (TypeError, ValueError):
-                        enroll_expires = 0
-                    if now > enroll_expires:
-                        return 410, api_error(
-                            'bootstrap ticket has expired',
-                            'BOOTSTRAP_TICKET_EXPIRED',
-                        )
-
-                    try:
-                        services = normalize_services(record.get('services'))
-                    except ServiceValidationError:
-                        return self._invalid_ticket_response()
-
-                    if not bound:
-                        record['bound_machine_id'] = machine_id
-                        self.save_bootstrap(path, record)
-
-                    enroll_secret = str(enroll_record.get('secret') or '')
-                    if not enroll_secret:
-                        return self._invalid_ticket_response()
-                    enrollment_code = '%s.%s' % (
-                        str(enroll_record.get('id') or enrollment_id),
-                        enroll_secret,
-                    )
-                    return 200, {
-                        'enrollment_code': enrollment_code,
-                        'services': services,
-                        'note': str(record.get('note') or ''),
-                    }
-        except RegistrySchemaError:
-            return 500, api_error(
-                'registry schema is invalid', 'REGISTRY_INVALID'
-            )
-        except OSError:
-            return 500, api_error(
-                'failed to persist bootstrap ticket', 'SERVER_MUTATION_FAILED'
-            )
-
     def complete_bootstrap_for_enrollment(self, enrollment_id, machine_id):
         """Mark the matching bootstrap ticket completed/consumed after enrollment.
 
@@ -3379,23 +2917,27 @@ class Allocator:
         if not enrollment_id:
             return True
         try:
-            entries = list(self.bootstrap_dir.glob('*.json'))
-        except OSError:
+            named = (self.load_enrollment(enrollment_id)[0] or {}).get('entry_ticket_id')
+            entries = [self.bootstrap_path(named)] if named else list(self.bootstrap_dir.glob('*.json'))
+        except (OSError, ValueError, UnicodeError, AttributeError):
+            return False
+        if None in entries:
             return False
         now_iso = utc_now_iso()
         for path in entries:
             try:
                 record = load_json(path)
             except (OSError, ValueError, UnicodeError) as exc:
-                # Unknown ticket state may include the enrollment being
-                # completed; do not report success while a reusable ticket
-                # could not be inspected.
+                # The ticket of this enrollment has to be used up before it
+                # counts. One that nobody named belongs to another enrollment.
                 print(
                     'cannot inspect bootstrap ticket during enrollment completion (%s)'
                     % type(exc).__name__,
                     flush=True,
                 )
-                return False
+                if named:
+                    return False
+                continue
             if not isinstance(record, dict):
                 continue
             if str(record.get('enrollment_id') or '') != str(enrollment_id):
@@ -3407,7 +2949,7 @@ class Allocator:
                 return True
             holder_id = str(record.get('install_grant_holder_id') or '')
             if holder_id and INSTALL_GRANT is not None:
-                plane = _open_control_plane(self.cfg)
+                plane = self.open_request_plane()
                 if plane is None:
                     return False
                 try:
@@ -3433,10 +2975,27 @@ class Allocator:
         now = int(time.time())
         # Enrollment/bootstrap metadata uses pair-aware retention (default 30d).
         # Do not independently delete enrollment files; that left orphan tickets.
-        self.expire_nonces(now)
+        # Startup may overlap the restore/old allocator's registry lock.
+        # Do not rewrite its nonce snapshot or block service startup under
+        # restore; the next authenticated request prunes under that lock.
+        try:
+            with CLOCKS.ExclusiveFileLock(registry_lock_path(self.registry_file), timeout=0):
+                self.expire_nonces(now)
+        except CLOCKS.LockTimeout:
+            print('WARNING: management nonce cleanup deferred until registry is available', flush=True)
         self.cleanup_expired_bootstrap_tickets(now, force=True)
 
     def load_nonces(self):
+        """Every nonce on record: the store and what was added to its journal since."""
+        data = self._load_nonce_file()
+        data['nonces'].update(NonceStore.journal_entries(self.nonce_journal))
+        return data
+
+    @property
+    def nonce_journal(self):
+        return self.nonce_file.with_name('mgmt-nonces.journal')
+
+    def _load_nonce_file(self):
         path = self.nonce_file
         if not path.exists():
             return {'schema_version': 1, 'nonces': {}}
@@ -3452,7 +3011,32 @@ class Allocator:
         return {'schema_version': 1, 'nonces': nonces}
 
     def save_nonces(self, data):
+        """Write the whole store. The journal is part of it from then on."""
         atomic_write_json(self.nonce_file, data, compact=True)
+        if self.nonce_journal.exists():
+            self.nonce_journal.unlink()
+
+    def fold_nonce_journal(self, patience=2.0):
+        """Take the journal into the store before this process ends; True when that is done.
+
+        A version from before the journal reads the store alone, and it must
+        still refuse a request that this one has admitted. The registry lock is
+        kept, so no request is admitted after this.
+        """
+        lock = os.open(registry_lock_path(self.registry_file), os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + patience
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(lock)
+                    return False
+                time.sleep(0.02)
+        if self.nonce_journal.exists():
+            self.save_nonces(self.load_nonces())
+        return True
 
     def expire_nonces(self, now=None):
         now = int(now if now is not None else time.time())
@@ -3499,6 +3083,11 @@ class Allocator:
         if not NONCE_RE.fullmatch(nonce or ''):
             return 'invalid nonce'
         data = self.expire_nonces(now)
+        return self._commit_checked_nonce_data(data, machine_id, nonce, now)
+
+    def _commit_checked_nonce_data(self, data, machine_id, nonce, now):
+        # A caller may reuse a snapshot only inside the same registry lock.
+        # Generic check-then-commit callers still reload before committing.
         nonces = data['nonces']
         key = f'{machine_id}:{nonce}'
         if key in nonces:
@@ -3510,10 +3099,11 @@ class Allocator:
         # never drop entries younger than that under size pressure.
         protect_after_commit = 2 * MAX_CLOCK_SKEW
         horizon_floor = now + (MGMT_NONCE_TTL - protect_after_commit)
-        owned = sorted(
-            ((k, nonces[k]) for k in list(nonces) if k.startswith(prefix)),
-            key=lambda item: item[1],
-        )
+        owned = [(k, expiry) for k, expiry in nonces.items() if k.startswith(prefix)]
+        # Sorting is only needed for eviction. Retain legacy sorting/error
+        # behavior for non-integer legacy/corrupt store values.
+        if len(owned) >= MAX_NONCES_PER_CLIENT or any(type(expiry) is not int for _, expiry in owned):
+            owned.sort(key=lambda item: item[1])
         while len(owned) >= MAX_NONCES_PER_CLIENT:
             old_key, old_exp = owned[0]
             # Still inside the signature acceptance window → refuse eviction.
@@ -3525,22 +3115,36 @@ class Allocator:
         self.save_nonces(data)
         return None
 
-    def consume_nonce(self, machine_id, nonce, now):
-        """Replay defense: a captured signed request cannot be reused.
+    @contextmanager
+    def ai_nonce_admission(self):
+        """One admission of a signed job request, protected by the registry lock.
 
-        Nonces are stored as machine_id:nonce -> expiry. Entries expire after
-        MGMT_NONCE_TTL seconds (900), which is longer than MAX_CLOCK_SKEW so a
-        request stays non-replayable for its entire accepted timestamp window.
-        Per-client count is capped; entries still inside the skew window are
-        never evicted — capacity exhaustion returns a transient error instead.
-
-        Callers that need check-then-commit around a registry mutation should
-        use check_nonce() + commit_nonce() instead.
+        Preserve signature -> nonce check -> trusted host -> durable commit.
         """
-        error = self.check_nonce(machine_id, nonce, now)
-        if error:
-            return error
-        return self.commit_nonce(machine_id, nonce, now)
+        with self.registry_lock():
+            checked = None
+            active = True
+            def check(machine_id, nonce, now):
+                nonlocal checked
+                if not active or checked is not None:
+                    raise RuntimeError("invalid nonce admission lifecycle")
+                if not NONCE_RE.fullmatch(nonce or ''):
+                    return 'invalid nonce'
+                if self._nonce_store.seen(self, machine_id, nonce, now):
+                    return 'replayed request'
+                checked = (machine_id, nonce, now)
+                return None
+            def commit(machine_id, nonce, now):
+                nonlocal checked
+                if not active or checked is None or checked != (machine_id, nonce, now):
+                    raise RuntimeError("nonce admission snapshot mismatch")
+                checked = None
+                return self._nonce_store.add(self, machine_id, nonce, now)
+            try:
+                yield check, commit
+            finally:
+                active = False
+                checked = None
 
     @staticmethod
     def mgmt_status(client):
@@ -3587,7 +3191,8 @@ class Allocator:
         client['mgmt_revoked_at'] = None
         return mac, None
 
-    def verify_mgmt_against_client(self, client, machine_id, headers, body, op=None, method=None, path=None):
+    def verify_mgmt_against_client(self, client, machine_id, headers, body, op=None, method=None, path=None,
+                                   nonce_check=None):
         try:
             ts = int(str(headers.get('X-Timestamp') or headers.get('X-Mgmt-Timestamp') or ''))
         except Exception:
@@ -3604,9 +3209,9 @@ class Allocator:
         status = self.mgmt_status(client)
         if status == 'revoked':
             return (
-                "this client's management identity has been revoked. "
-                'Run the server enrollment command to create a new Enrollment Code, '
-                'then re-enroll this client.'
+                "this client's management identity has been revoked. On the Server remove the host "
+                '(sudo drlink unset managed-host <HOST>), create a new enrollment command, '
+                'and run it on this client.'
             ), None, None
         if status != 'enrolled' or not client.get('mgmt_pubkey'):
             return 'this client does not have a management identity', None, None
@@ -3620,7 +3225,7 @@ class Allocator:
             return str(exc), None, None
         if not ok:
             return 'invalid signature', None, None
-        nonce_error = self.check_nonce(machine_id, nonce, now)
+        nonce_error = (nonce_check or self.check_nonce)(machine_id, nonce, now)
         if nonce_error:
             return nonce_error, None, None
         return None, now, nonce
@@ -3794,6 +3399,55 @@ class Allocator:
                 return None, 'enrollment code already used'
             allocated.append({'id': spec['id'], 'remote_port': remote_port})
         return allocated, None
+
+    def reserve_services(self, state, client, requested):
+        """Return (services of the host, ports of the requested ones, refusal)."""
+        existing_services = enrollment_service_projection(
+            client.get('services'), requested,
+        )
+        # Switched-off services keep their ports, so new names add up.
+        reserved = {sid for sid, rec in existing_services.items() if coerce_port(rec.get('remote_port')) is not None}
+        added = {svc['id'] for svc in requested} - reserved
+        if added and len(reserved | added) > MAX_SERVICES_PER_HOST:
+            return None, None, (
+                'this Managed Host has reserved ports for %d Remote Services and %d are possible. Delete services '
+                'that are no longer used' % (len(reserved), MAX_SERVICES_PER_HOST))
+        used = self.used_ports(state)
+        updated = {}
+        requested_ids = {svc['id'] for svc in requested}
+
+        for sid, rec in existing_services.items():
+            if sid in requested_ids:
+                continue
+            kept = dict(rec)
+            kept['enabled'] = False
+            updated[sid] = kept
+
+        allocated = []
+        for spec in requested:
+            sid = spec['id']
+            previous = existing_services.get(sid) or {}
+            remote_port = coerce_port(previous.get('remote_port'))
+            if remote_port is None:
+                remote_port = self.allocate_port(used)
+                used.add(remote_port)
+            stored = {
+                'name': spec['name'],
+                'protocol': 'tcp',
+                'local_ip': spec['local_ip'],
+                'local_port': spec['local_port'],
+                'remote_port': remote_port,
+                'preset': spec['preset'],
+                'enabled': True,
+            }
+            if 'health_check' in spec:
+                stored['health_check'] = spec['health_check']
+            updated[sid] = stored
+            allocated.append({
+                'id': sid,
+                'remote_port': remote_port,
+            })
+        return updated, allocated, None
 
     def reconcile_client_registry(self, machine_id, headers, body, peer_host=None):
         registry_service_ids = []
@@ -4196,45 +3850,9 @@ class Allocator:
                             label=(record or {}).get('label'),
                             note=(record or {}).get('note'),
                         )
-                        existing_services = enrollment_service_projection(
-                            client.get('services'), requested,
-                        )
-                        used = self.used_ports(state)
-                        updated = {}
-                        requested_ids = {svc['id'] for svc in requested}
-
-                        for sid, rec in existing_services.items():
-                            if sid in requested_ids:
-                                continue
-                            kept = dict(rec)
-                            kept['enabled'] = False
-                            updated[sid] = kept
-
-                        allocated = []
-                        for spec in requested:
-                            sid = spec['id']
-                            previous = existing_services.get(sid) or {}
-                            remote_port = coerce_port(previous.get('remote_port'))
-                            if remote_port is None:
-                                remote_port = self.allocate_port(used)
-                                used.add(remote_port)
-                            stored = {
-                                'name': spec['name'],
-                                'protocol': 'tcp',
-                                'local_ip': spec['local_ip'],
-                                'local_port': spec['local_port'],
-                                'remote_port': remote_port,
-                                'preset': spec['preset'],
-                                'enabled': True,
-                            }
-                            if 'health_check' in spec:
-                                stored['health_check'] = spec['health_check']
-                            updated[sid] = stored
-                            allocated.append({
-                                'id': sid,
-                                'remote_port': remote_port,
-                            })
-
+                        updated, allocated, limit_error = self.reserve_services(state, client, requested)
+                        if limit_error:
+                            return 409, api_error(limit_error, 'SERVICE_LIMIT')
                         client['services'] = updated
                         self.save_registry(state)
 
@@ -4350,45 +3968,9 @@ class Allocator:
                         if ident_error:
                             return 400, api_error(ident_error, 'AUTH_FAILED')
 
-                        existing_services = enrollment_service_projection(
-                            client.get('services'), requested,
-                        )
-                        used = self.used_ports(state)
-                        updated = {}
-                        requested_ids = {svc['id'] for svc in requested}
-
-                        for sid, rec in existing_services.items():
-                            if sid in requested_ids:
-                                continue
-                            kept = dict(rec)
-                            kept['enabled'] = False
-                            updated[sid] = kept
-
-                        allocated = []
-                        for spec in requested:
-                            sid = spec['id']
-                            previous = existing_services.get(sid) or {}
-                            remote_port = coerce_port(previous.get('remote_port'))
-                            if remote_port is None:
-                                remote_port = self.allocate_port(used)
-                                used.add(remote_port)
-                            stored = {
-                                'name': spec['name'],
-                                'protocol': 'tcp',
-                                'local_ip': spec['local_ip'],
-                                'local_port': spec['local_port'],
-                                'remote_port': remote_port,
-                                'preset': spec['preset'],
-                                'enabled': True,
-                            }
-                            if 'health_check' in spec:
-                                stored['health_check'] = spec['health_check']
-                            updated[sid] = stored
-                            allocated.append({
-                                'id': sid,
-                                'remote_port': remote_port,
-                            })
-
+                        updated, allocated, limit_error = self.reserve_services(state, client, requested)
+                        if limit_error:
+                            return 409, api_error(limit_error, 'SERVICE_LIMIT')
                         client['services'] = updated
                         if initial_enrollment:
                             enrollment_journal_path = self.enrollment_transaction_path(
@@ -4426,8 +4008,10 @@ class Allocator:
                                     'registry committed but SQLite synchronization is pending; retry with the same identity and enrollment code',
                                     'RECOVERY_REQUIRED',
                                 )
+                        web = {'services': (record or {}).get('web_services') or [],
+                               'enrollment': str((record or {}).get('id') or enrollment_id or '')}
                         if not sync_enrollment_to_control_plane(
-                                self.cfg, client, machine_id,
+                                self.cfg, client, machine_id, web=web,
                                 before_commit=lambda: _test_enrollment_failure_point(
                                     'AFTER_REGISTRY_COMMIT')):
                             if enrollment_journal is not None:
@@ -4486,6 +4070,8 @@ class Allocator:
                             record['bound_machine_id'] = machine_id
                             record['used_at'] = record.get('used_at') or now_iso
                             record['last_used_at'] = now_iso
+                            if web.get('results'):
+                                record['web_results'] = web['results']
                             if operation_id:
                                 record['operation_id'] = operation_id
                             else:
@@ -4601,6 +4187,8 @@ class Allocator:
         response_payload['token_ciphertext'] = token_ciphertext
         if issued_mac:
             response_payload['mgmt_status'] = 'enrolled'
+        if record.get('web_results'):
+            response_payload['web_services'] = record['web_results']
         response_payload['response_hmac'] = hmac_hex(secret, canonical_json(response_payload))
         return 200, response_payload
 
@@ -4645,11 +4233,194 @@ class Allocator:
 
 
 
+class DeferredAllocatorClaim:
+    """Retain the exact TLS session after admission, not an exported raw FD.
+
+    A fresh request-owned plane is opened on a wake. No connection or
+    registry lock is held while waiting. The original signed admission
+    and nonce are never replayed.
+    """
+    def __init__(self, handler, allocator, plane, auth, limit, hold, execution=None):
+        self.handler = handler
+        # Carried only by an account-bound claim, so that its resume checks it again.
+        self._resume_options = {} if execution is None else {'execution': execution}
+        self.allocator = allocator
+        self.db_file = Path(plane.db_file)
+        self.db_identity = plane._db_ident
+        self._first_step = True
+        self._woken = False
+        self.auth = auth
+        self.limit = limit
+        self.deadline = time.monotonic() + hold
+        self.coordinator = handler.server.native_deferred
+        self.token = 0
+        self.watcher = None
+        self.subscription = None
+        self._lock = threading.RLock()
+        self._closed = False
+        self._owns_response = False
+
+    def register(self):
+        from drlink_db_watch import get_watcher
+        with self._lock:
+            self.token = self.coordinator.reserve(self)
+            if not self.token:
+                return False
+            try:
+                # Register BEFORE the post-admission look on the first
+                # continuation. An earlier commit is found by that look.
+                self.watcher = get_watcher(self.db_file)
+                self.subscription = self.watcher.subscribe(
+                    "claim", self.auth.machine_id,
+                    on_signal=self._wake)
+                self.handler.server.defer_current_request(
+                    lambda: self.coordinator.arm(self.token),
+                    lambda: self.coordinator.cancel(self.token))
+                self._owns_response = True
+                self.handler._deferred_response = True
+                # HTTP/1.1 permits a server to close after a response.
+                # Never keep a dedicated idle handler for a held claim,
+                # even when the client originally requested keep-alive.
+                self.handler.close_connection = True
+                return True
+            except BaseException:
+                self.coordinator.cancel(self.token)
+                raise
+
+    def _wake(self):
+        """The watcher saw a queued job of this host, or cannot tell."""
+        self._woken = True
+        self.coordinator.notify(self.token)
+
+    def _idle_probe(self):
+        reader = getattr(self.handler.server, "idle_probe_reader", None)
+        if reader is not None:
+            path = RP.db_path(RP.root_from_cfg(self.allocator.cfg))
+            return reader.probe(path, self.db_file, self.db_identity,
+                                self.auth.machine_id, self._idle_probe_fresh)
+        return self._idle_probe_fresh()
+
+    def _idle_probe_fresh(self):
+        # This read-only hint cannot authorize, claim or return a response.
+        # Do not open a write/migration connection on every idle timer tick.
+        # Wake-ups, expiry, changed DB, errors, and any queued row go through
+        # the original fully validated request-owned plane.
+        import sqlite3
+        from drlink_control_db import connect_read_only, ControlPlaneError
+        from contextlib import closing
+        try:
+            path = RP.db_path(RP.root_from_cfg(self.allocator.cfg))
+            st = path.stat()
+            if path != self.db_file or (st.st_dev, st.st_ino) != self.db_identity:
+                return False
+            with closing(connect_read_only(path=path)) as conn:
+                with closing(conn.execute(
+                        "SELECT 1 FROM ai_jobs WHERE status='queued' AND client_id=? LIMIT 1",
+                        (self.auth.machine_id,))) as cursor:
+                    idle = cursor.fetchone() is None
+                st = path.stat()
+                return idle and (st.st_dev, st.st_ino) == self.db_identity
+        except (OSError, sqlite3.Error, ControlPlaneError):
+            return False
+
+    def _agent_gone(self):
+        """True once the Agent closed this connection, for example by restarting.
+
+        A job claimed for a closed connection reaches nobody and only times out,
+        so the wait must end without a claim. Only the hang-up state is read; the
+        TLS stream is left alone.
+        """
+        try:
+            poller = select.poll()
+            poller.register(self.handler.request, getattr(select, 'POLLRDHUP', 0x2000))
+            return bool(poller.poll(0))
+        except (AttributeError, OSError, TypeError, ValueError):
+            return False  # No hang-up report on this platform: wait as before.
+
+    def connection_fd(self):
+        """The descriptor of this connection, -1 once it is closed."""
+        try:
+            return self.handler.request.fileno()
+        except (AttributeError, OSError, ValueError):
+            return -1
+
+    def _next_look(self):
+        """Seconds until this claim looks at the database without being woken.
+
+        The watcher looks up every waiting host once a second with one query, and
+        the server watches the connections the same way. A look of its own per
+        claim and second kept a third of a core busy for a hundred idle Agents.
+        """
+        remaining = max(0, self.deadline-time.monotonic())
+        return remaining if self.watcher is not None and self.watcher.ready else min(1.0, remaining)
+
+    def step(self):
+        """Seconds until the next look; None once this claim is answered or over."""
+        with self._lock:
+            with self.handler.server.job_turns.turn(first=not self._first_step):
+                delay, result = self._look()
+            if result is not None:
+                self.handler.send_json(result[0], result[1], close=True)
+            return delay
+
+    def _look(self):
+        """One look at the queue: (seconds to wait, None) or (None, the answer to send)."""
+        if self._closed or self._agent_gone():
+            return None, None
+        # The admitted request looked itself before it subscribed. What was
+        # queued in between is found by the read-only hint as well.
+        self._first_step = False
+        woken, self._woken = self._woken, False
+        if not woken and time.monotonic() < self.deadline and self._idle_probe():
+            return self._next_look(), None
+        plane = self.allocator.open_request_plane()
+        if plane is None:
+            result = (503, api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'))
+        else:
+            try:
+                # A restored database may have the identical pathname but
+                # a different inode. A parked admission must not be carried
+                # into that replacement or a now-unidentifiable database.
+                if (Path(plane.db_file) != self.db_file
+                        or self.db_identity is None
+                        or plane._db_ident != self.db_identity
+                        or plane._db_file_ident() != self.db_identity):
+                    result = (503, api_error('control plane changed', 'SERVER_MUTATION_FAILED'))
+                else:
+                    result = MGMT_SYNC.resume_deferred_ai_claim(
+                        plane, self.auth, self.limit, time.monotonic() >= self.deadline,
+                        **self._resume_options)
+            finally:
+                _close_control_plane(plane, 'deferred management claim')
+        return (self._next_look() if result is None else None), result
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if self.subscription is not None:
+                    self.subscription.close()
+                    self.subscription = None
+            finally:
+                # Close only the handler's own TLS socket and stream
+                # wrappers; no descriptor duplication or raw TLS reads.
+                if self._owns_response:
+                    try:
+                        self.handler._finish_deferred()
+                    finally:
+                        self.handler.server.shutdown_request(self.handler.request)
+
+
 def make_handler(allocator):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'drlink/1.2'
         timeout = ALLOCATOR_REQUEST_TIMEOUT_SEC
         protocol_version = 'HTTP/1.1'
+        # Headers and body are two writes; the second one waited 40 ms for the
+        # delayed acknowledgement of the first.
+        disable_nagle_algorithm = True
 
         def setup(self):
             super().setup()
@@ -4657,6 +4428,56 @@ def make_handler(allocator):
                 self.request.settimeout(ALLOCATOR_REQUEST_TIMEOUT_SEC)
             except OSError:
                 pass
+
+        def _transfer_must_end_in(self, seconds):
+            limit = getattr(self.server, 'transfer_must_end_in', None)
+            if limit is not None:
+                limit(seconds)
+
+        def handle_one_request(self):
+            self._transfer_must_end_in(ALLOCATOR_REQUEST_TIMEOUT_SEC)
+            super().handle_one_request()
+
+        def parse_request(self):
+            accepted = super().parse_request()
+            size = self.headers.get('Content-Length', '') if accepted else ''
+            # Until the body is here; without one the request is complete. A peer that falls silent is
+            # answered after ALLOCATOR_REQUEST_TIMEOUT_SEC, so the connection is cut off a second later.
+            self._transfer_must_end_in(
+                ALLOCATOR_REQUEST_TIMEOUT_SEC + 1 + min(int(size), 1 << 26) / ALLOCATOR_MIN_BODY_RATE
+                if size.isascii() and size.isdigit() and int(size) else None)
+            return accepted
+
+        def finish(self):
+            if not getattr(self, '_deferred_response', False):
+                super().finish()
+
+        def _finish_deferred(self):
+            super().finish()
+
+        def _management_post(self, path, body):
+            """The answer to one signed Agent request, or DEFERRED_CLAIM."""
+            plane = allocator.open_request_plane()
+            if plane is None:
+                return 503, api_error('control plane unavailable', 'SERVER_MUTATION_FAILED')
+            try:
+                # A deferred response explicitly closes its connection,
+                # including a keep-alive request.
+                defer_args = ({'defer_claim': self._defer_claim}
+                              if path == '/v1/ai-jobs/claim'
+                              and getattr(self.server, 'native_deferred', None) is not None else {})
+                return MGMT_SYNC.handle_allocator_http(
+                    plane, 'POST', path, self.headers, body,
+                    verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
+                    peer_host=CREG.request_source_ip(self.client_address[0], self.headers),
+                    **defer_args,
+                )
+            finally:
+                _close_control_plane(plane, 'management POST')
+
+        def _defer_claim(self, plane, auth, limit, hold, execution=None):
+            task = DeferredAllocatorClaim(self, allocator, plane, auth, limit, hold, execution)
+            return task.register()
 
         def log_message(self, fmt, *args):
             # BaseHTTPRequestHandler includes the CONNECT request target in
@@ -4673,14 +4494,40 @@ def make_handler(allocator):
             print('%s - %s' % (self.address_string(), message), flush=True)
 
         def send_json(self, code, data, close=False):
+            if getattr(self, '_response_write_failed', False):
+                # A response may already be on the wire. Never emit a
+                # second status line after an incomplete first response.
+                raise ConnectionError("management response already failed")
             body = json.dumps(data).encode()
-            self.send_response(code)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(body)))
-            if close:
-                self.send_header('Connection', 'close')
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                if close:
+                    self.send_header('Connection', 'close')
+                self.end_headers()
+                native = getattr(self.server, 'native_framed_stream', None)
+                if native is None:
+                    self.wfile.write(body)
+                else:
+                    native.write(self.wfile.write, body, self.request)
+            except BaseException:
+                self._response_write_failed = True
+                self.close_connection = True
+                raise
+
+        def _read_exact_management_body(self, length):
+            native = getattr(self.server, 'native_framed_stream', None)
+            try:
+                body = (native.read(self.rfile, length) if native is not None
+                        else self.rfile.read(length))
+                if len(body) != length:
+                    raise OSError("incomplete management request body")
+            except BaseException:
+                self._transfer_must_end_in(ALLOCATOR_REQUEST_TIMEOUT_SEC)  # for the answer
+                raise
+            self._transfer_must_end_in(None)
+            return body
 
         def _reject_request_body(self, code, data, declared_length,
                                  transfer_encoding=None, has_content_length=False):
@@ -4802,28 +4649,11 @@ def make_handler(allocator):
             parsed = urlparse(self.path)
             return parsed.path or '/'
 
-        def _short_url_platform(self):
-            parsed = urlparse(self.path)
-            requested = (
-                parse_qs(parsed.query, keep_blank_values=True)
-                .get('platform', [''])[0]
-                .strip()
-                .lower()
-            )
-            if requested == 'windows':
-                return 'windows'
-            if requested == 'linux':
-                return 'linux'
-            user_agent = str(self.headers.get('User-Agent') or '')
-            if 'powershell' in user_agent.lower():
-                return 'windows'
-            return 'linux'
-
         def _handle_entry_get(self, path):
             if ZT is None or not ZT.BOOTSTRAP_LOCATOR_RE.fullmatch(path[1:]):
                 return False
             source = CREG.request_source_ip(self.client_address[0], self.headers)
-            if allocator.entry_rate_limited(source):
+            if allocator.entry_rate_limited(source, locator=path[1:]):
                 self._send_bootstrap_headers(429, 'text/plain; charset=utf-8', 'bootstrap unavailable\n')
                 return True
             # Never accept a query, encoded path or client-selected platform.
@@ -4832,33 +4662,6 @@ def make_handler(allocator):
                 self._send_bootstrap_headers(404, 'text/plain; charset=utf-8', 'bootstrap unavailable\n')
                 return True
             self._send_bootstrap_headers(200, 'text/plain; charset=utf-8', script)
-            return True
-
-        def _handle_short_url_get(self, path):
-            match = SHORT_URL_PATH_RE.match(path)
-            if not match:
-                return False
-            raw_ticket = match.group(1)
-            # Safe uniform failure for invalid/expired/revoked/completed tickets.
-            unavailable = 'bootstrap unavailable\n'
-            if not allocator.short_url_bootstrap_available(raw_ticket):
-                self._send_bootstrap_headers(
-                    404, 'text/plain; charset=utf-8', unavailable
-                )
-                return True
-            platform = self._short_url_platform()
-            script = allocator.build_short_url_script(raw_ticket, platform)
-            if not script:
-                self._send_bootstrap_headers(
-                    503, 'text/plain; charset=utf-8', unavailable
-                )
-                return True
-            content_type = (
-                'text/plain; charset=utf-8'
-                if platform == 'windows'
-                else 'text/x-shellscript; charset=utf-8'
-            )
-            self._send_bootstrap_headers(200, content_type, script)
             return True
 
         def _handle_artifact_get(self, path):
@@ -4875,14 +4678,35 @@ def make_handler(allocator):
                 msg = QA.missing_artifact_error()
                 self._send_bootstrap_headers(404, 'text/plain; charset=utf-8', msg)
                 return True
-            data = file_path.read_bytes()
-            self.send_response(200)
-            self.send_header('Content-Type', QA.content_type_for(file_path))
-            self.send_header('Content-Length', str(len(data)))
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('Cache-Control', 'no-store')
-            self.end_headers()
-            self.wfile.write(data)
+            if not ALLOCATOR_ARTIFACT_DOWNLOADS.acquire(blocking=False):
+                with (BOUNDED.parked_slot() if BOUNDED is not None else nullcontext(True)) as waiting:
+                    if not (waiting and ALLOCATOR_ARTIFACT_DOWNLOADS.acquire(timeout=20)):
+                        waiting = False
+                if not waiting:
+                    self.send_response(503)
+                    self.send_header('Retry-After', '10')
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return True
+            try:
+                data = file_path.read_bytes()
+                # One limit for the whole file. The limit for a single write would end a slow line
+                # whose buffer takes longer than that to make room.
+                limit = ALLOCATOR_ARTIFACT_TIMEOUT_SEC + len(data) / ALLOCATOR_MIN_BODY_RATE
+                self._transfer_must_end_in(limit)
+                usual = self.connection.gettimeout()
+                self.connection.settimeout(limit)
+                self.send_response(200)
+                self.send_header('Content-Type', QA.content_type_for(file_path))
+                self.send_header('Content-Length', str(len(data)))
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(data)
+                self.connection.settimeout(usual)
+                self._transfer_must_end_in(None)
+            finally:
+                ALLOCATOR_ARTIFACT_DOWNLOADS.release()
             return True
 
         def _with_slot(self, fn):
@@ -4942,8 +4766,6 @@ def make_handler(allocator):
                     return
                 path = self._request_path()
                 if self._handle_entry_get(path):
-                    return
-                if self._handle_short_url_get(path):
                     return
                 if self._handle_artifact_get(path):
                     return
@@ -5028,7 +4850,7 @@ def make_handler(allocator):
                         )
                         return
                 if path == '/v1/catalog' and MGMT_SYNC is not None:
-                    plane = _open_control_plane(allocator.cfg)
+                    plane = allocator.open_request_plane()
                     if plane is None:
                         self.send_json(
                             503,
@@ -5096,7 +4918,7 @@ def make_handler(allocator):
             try:
                 module, gateway = _install_egress_gateway(allocator)
                 hostname, port = module.EG.parse_authority_host_port(targets[0])
-                plane = _open_control_plane(allocator.cfg)
+                plane = allocator.open_request_plane()
                 if plane is None:
                     self.send_error(503, 'Controlled Egress unavailable')
                     return
@@ -5155,7 +4977,7 @@ def make_handler(allocator):
             try:
                 module, gateway = _install_egress_gateway(allocator)
                 hostname, port = module.EG.parse_authority_host_port(self.path)
-                plane = _open_control_plane(allocator.cfg)
+                plane = allocator.open_request_plane()
                 if plane is None:
                     self.send_error(503, 'Controlled Egress unavailable')
                     return
@@ -5193,14 +5015,14 @@ def make_handler(allocator):
                     return
                 length = self._content_length(required=True)
                 # AI job completion may carry bounded file payloads (content_b64).
-                max_len = 1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536
+                max_len = MGMT_SYNC.AI_JOB_COMPLETION_MAX_BYTES if path == '/v1/ai-jobs/complete' else 65536
                 if length is None or length <= 0 or length > max_len:
                     self._reject_request_body(
                         400, {'error': 'invalid request body length'}, length
                     )
                     return
                 try:
-                    body = self.rfile.read(length)
+                    body = self._read_exact_management_body(length)
                 except Exception:
                     self.send_json(
                         400, {'error': 'invalid request body length'}, close=True
@@ -5235,19 +5057,16 @@ def make_handler(allocator):
                         return
                     if path in ('/bootstrap/entry/request', '/bootstrap/entry/redeem'):
                         source = CREG.request_source_ip(self.client_address[0], self.headers)
-                        if self.path != path or allocator.entry_rate_limited(source):
+                        payload = json.loads(body.decode('utf-8'))
+                        named = payload.get('locator') if isinstance(payload, dict) else None
+                        if self.path != path or allocator.entry_rate_limited(source, locator=named if isinstance(named, str) else ''):
                             self._send_bootstrap_headers(429, 'application/json',
                                 json.dumps(api_error('bootstrap unavailable', 'BOOTSTRAP_RATE_LIMIT')))
                             return
-                        payload = json.loads(body.decode('utf-8'))
                         handler = (allocator.request_entry_registration if path.endswith('/request')
                                    else allocator.redeem_entry_registration)
                         code, result = handler(payload)
                         self._send_bootstrap_headers(code, 'application/json', json.dumps(result))
-                        return
-                    if path == '/bootstrap/redeem':
-                        code, result = allocator.redeem_bootstrap(body)
-                        self.send_json(code, result)
                         return
                     if path == '/bootstrap/install-grant':
                         source = CREG.request_source_ip(self.client_address[0], self.headers)
@@ -5257,7 +5076,7 @@ def make_handler(allocator):
                                 json.dumps(api_error('bootstrap unavailable', 'BOOTSTRAP_RATE_LIMIT')),
                             )
                             return
-                        plane = _open_control_plane(allocator.cfg)
+                        plane = allocator.open_request_plane()
                         if plane is None:
                             self.send_json(503, api_error(
                                 'control plane unavailable', 'SERVER_MUTATION_FAILED'))
@@ -5273,6 +5092,8 @@ def make_handler(allocator):
                         return
                     if path in (
                         '/v1/remote-services',
+                        '/v1/web-publications',
+                        '/v1/web-connection',
                         '/v1/remote-services-status',
                         '/v1/agent-lifecycle',
                         '/v1/ai-jobs/claim',
@@ -5280,32 +5101,17 @@ def make_handler(allocator):
                         '/v1/install-grant',
                         '/v1/install-grant/close',
                     ) and MGMT_SYNC is not None:
-                        plane = _open_control_plane(allocator.cfg)
-                        if plane is None:
-                            self.send_json(
-                                503,
-                                api_error(
-                                    'control plane unavailable',
-                                    'SERVER_MUTATION_FAILED',
-                                ),
-                            )
+                        # The answer is written after the turn: a slow peer
+                        # must not hold up the requests behind it.
+                        turns = (getattr(self.server, 'job_turns', None)
+                                 if path.startswith('/v1/ai-jobs/') else None)
+                        with nullcontext() if turns is None else turns.turn(first=path == '/v1/ai-jobs/complete'):
+                            handled = self._management_post(path, body)
+                        if handled is MGMT_SYNC.DEFERRED_CLAIM:
                             return
-                        try:
-                            handled = MGMT_SYNC.handle_allocator_http(
-                                plane,
-                                'POST',
-                                path,
-                                self.headers,
-                                body,
-                                verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
-                                peer_host=CREG.request_source_ip(
-                                    self.client_address[0], self.headers),
-                            )
-                            if handled is not None:
-                                self.send_json(handled[0], handled[1])
-                                return
-                        finally:
-                            _close_control_plane(plane, 'management POST')
+                        if handled is not None:
+                            self.send_json(handled[0], handled[1])
+                            return
                     self.send_json(404, {'error': 'not found'})
                 except json.JSONDecodeError:
                     self.send_json(400, api_error('invalid JSON', 'AUTH_FAILED'))
@@ -5337,7 +5143,25 @@ def make_handler(allocator):
                         ),
                     )
 
-            self._with_slot(_handle)
+            # Classify the canonical request target before body/DB/nonce
+            # work. Reserve capacity for completion/heartbeat/control.
+            # A refused claim has no mutation or nonce side effect.
+            if (self._request_path() == '/v1/ai-jobs/claim'
+                    and getattr(self.server, 'native_deferred', None) is not None):
+                if not self.server.try_claim_work():
+                    self.close_connection = True
+                    enc = self.headers.get_all('Transfer-Encoding') or []
+                    self._reject_request_body(
+                        503, api_error('server is busy; retry later', 'SERVER_BUSY'),
+                        self._content_length(required=True), transfer_encoding=enc or None,
+                        has_content_length='Content-Length' in self.headers)
+                    return
+                try:
+                    self._with_slot(_handle)
+                finally:
+                    self.server.release_claim_work()
+            else:
+                self._with_slot(_handle)
 
         def do_DELETE(self):
             def _handle():
@@ -5360,17 +5184,17 @@ def make_handler(allocator):
                     return
                 if length_values:
                     if length > 0 and (
-                            not path.startswith('/v1/remote-services/') or MGMT_SYNC is None):
+                            not path.startswith(('/v1/remote-services/', '/v1/web-publications/')) or MGMT_SYNC is None):
                         self._reject_request_body(
                             400, {'error': 'request body not supported'}, length)
                         return
-                if path.startswith('/v1/remote-services/') and MGMT_SYNC is not None:
+                if path.startswith(('/v1/remote-services/', '/v1/web-publications/')) and MGMT_SYNC is not None:
                     if length > 65536:
                         self._reject_request_body(
                             413, api_error('request body is too large', 'INVALID_REQUEST'),
                             length)
                         return
-                    plane = _open_control_plane(allocator.cfg)
+                    plane = allocator.open_request_plane()
                     if plane is None:
                         self._reject_request_body(
                             503,
@@ -5379,7 +5203,11 @@ def make_handler(allocator):
                         )
                         return
                     try:
-                        raw = self.rfile.read(length) if length else b''
+                        try:
+                            raw = self._read_exact_management_body(length) if length else b''
+                        except Exception:
+                            self.send_json(400, {'error': 'invalid request body length'}, close=True)
+                            return
                         handled = MGMT_SYNC.handle_allocator_http(
                             plane,
                             'DELETE',
@@ -5429,6 +5257,117 @@ def allocator_ssl_context(cfg):
     return context
 
 
+def share_freed_memory():
+    """Let all workers use the same few memory areas of the C library.
+
+    glibc gives every thread an area of its own, and each one keeps the most that it ever needed. A worker
+    that writes the nonce store as a whole needs megabytes for a moment, so the service grew with every worker
+    that had done so once. Python runs one of them at a time; more areas bring no speed. Areas that exist
+    already stay, so this comes before the workers. Another C library has no such call and needs none.
+    """
+    try:
+        ctypes.CDLL(None).mallopt(-8, 2)  # M_ARENA_MAX
+    except (AttributeError, OSError) as exc:
+        _note_best_effort_failure('memory areas of the C library', exc)
+
+
+def make_allocator_server(allocator, host, port, context):
+    share_freed_memory()
+    handler = make_handler(allocator)
+    if BOUNDED is None:
+        raise SystemExit(BOUNDED_LOAD_ERROR)
+
+    def _reject(request, _addr):
+        # Overload path receives a raw TCP socket (TLS is deferred to workers).
+        # Close without attempting an HTTP reply — clients expect TLS.
+        BOUNDED.close_quietly(request)
+
+    class AllocatorServer(BOUNDED.BoundedThreadingMixIn, HTTPServer):
+        max_concurrent = ALLOCATOR_MAX_CONCURRENT
+        max_per_source = ALLOCATOR_MAX_PER_SOURCE
+        request_timeout = float(ALLOCATOR_REQUEST_TIMEOUT_SEC)
+        handshake_timeout = float(ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC)
+        daemon_threads = True
+        reject_callback = staticmethod(_reject)
+        ssl_context = context
+        idle_probe_reader = None
+
+        def service_actions(self):
+            if self.idle_probe_reader is not None:
+                self.idle_probe_reader.retire_idle()
+            super().service_actions()
+
+        def server_close(self):
+            try:
+                super().server_close()
+            finally:
+                if self.idle_probe_reader is not None:
+                    self.idle_probe_reader.close()
+                allocator.close()
+
+        def prepare_request(self, request, client_address):
+            """Wrap + handshake in the worker so accept() stays non-blocking."""
+            del client_address
+            ctx = self.ssl_context
+            hs_timeout = float(self.handshake_timeout)
+            request.settimeout(hs_timeout)
+            ssl_sock = ctx.wrap_socket(
+                request,
+                server_side=True,
+                do_handshake_on_connect=False,
+            )
+            try:
+                ssl_sock.settimeout(hs_timeout)
+                ssl_sock.do_handshake()
+                ssl_sock.settimeout(float(self.request_timeout))
+            except Exception:
+                try:
+                    ssl_sock.close()
+                except OSError as exc:
+                    _note_best_effort_failure('TLS handshake socket close', exc)
+                raise
+            return ssl_sock
+
+    # Plain listen → accept raw → worker does bounded TLS handshake.
+    # Wrapping the listening socket would run handshake inside accept() and
+    # starve healthy clients when peers stall mid-ClientHello (AUDIT-004).
+    server = AllocatorServer((host, port), handler)
+    if RP is not None and MGMT_SYNC is not None:
+        from drlink_control_db import IdleClaimProbeReader
+        server.idle_probe_reader = IdleClaimProbeReader()
+    return server
+
+
+def watch_database_integrity(root, interval=3600.0):
+    """Access decisions verify only the tables that they use. Damage in the others
+    (history, audit) would go unnoticed, so management looks at all of them hourly."""
+    def look():
+        while True:
+            time.sleep(interval)
+            try:
+                plane = RP.ControlPlane(root, read_only=True)
+                try:
+                    problem = None if plane.status().get('db_healthy') else 'the integrity check failed'
+                finally:
+                    plane.close()
+            except Exception as exc:
+                problem = str(exc) or type(exc).__name__
+            if problem:
+                print('ERROR: Control DB: %s. Run: sudo drlink system diagnostics' % problem, flush=True)
+    threading.Thread(target=look, name='drlink-db-integrity', daemon=True).start()
+
+
+def stop_allocator(allocator):
+    """End as SIGTERM always did, after the nonce record is complete for any version."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        if not allocator.fold_nonce_journal():
+            print('WARNING: the management nonce journal was not folded (registry lock busy)', flush=True)
+    except Exception as exc:
+        print('WARNING: the management nonce journal was not folded: %s' % exc, flush=True)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', required=True)
@@ -5470,58 +5409,20 @@ def main():
     if port is None:
         raise SystemExit('ERROR: allocator_listen_port is not configured')
     context = allocator_ssl_context(allocator.cfg)
-    handler = make_handler(allocator)
-    if BOUNDED is None:
-        raise SystemExit(BOUNDED_LOAD_ERROR)
-
-    def _reject(request, _addr):
-        # Overload path receives a raw TCP socket (TLS is deferred to workers).
-        # Close without attempting an HTTP reply — clients expect TLS.
-        try:
-            request.close()
-        except OSError:
-            pass
-
-    class AllocatorServer(BOUNDED.BoundedThreadingMixIn, HTTPServer):
-        max_concurrent = ALLOCATOR_MAX_CONCURRENT
-        request_timeout = float(ALLOCATOR_REQUEST_TIMEOUT_SEC)
-        handshake_timeout = float(ALLOCATOR_TLS_HANDSHAKE_TIMEOUT_SEC)
-        daemon_threads = True
-        reject_callback = staticmethod(_reject)
-        ssl_context = context
-
-        def prepare_request(self, request, client_address):
-            """Wrap + handshake in the worker so accept() stays non-blocking."""
-            del client_address
-            ctx = self.ssl_context
-            hs_timeout = float(self.handshake_timeout)
-            try:
-                request.settimeout(hs_timeout)
-            except (OSError, AttributeError):
-                pass
-            ssl_sock = ctx.wrap_socket(
-                request,
-                server_side=True,
-                do_handshake_on_connect=False,
-            )
-            try:
-                ssl_sock.settimeout(hs_timeout)
-                ssl_sock.do_handshake()
-                ssl_sock.settimeout(float(self.request_timeout))
-            except Exception:
-                try:
-                    ssl_sock.close()
-                except OSError:
-                    pass
-                raise
-            return ssl_sock
-
-    # Plain listen → accept raw → worker does bounded TLS handshake.
-    # Wrapping the listening socket would run handshake inside accept() and
-    # starve healthy clients when peers stall mid-ClientHello (AUDIT-004).
-    server = AllocatorServer((host, port), handler)
-    print(f'FRP allocator listening on https://{host}:{port}', flush=True)
-    server.serve_forever()
+    server = make_allocator_server(allocator, host, port, context)
+    try:
+        server.enable_native_ingress()
+        server.enable_native_deferred()
+        if RP is not None:
+            import drlink_expiry_relay
+            root = RP.root_from_cfg(allocator.cfg)
+            drlink_expiry_relay.start(root)
+            watch_database_integrity(root)
+        signal.signal(signal.SIGTERM, lambda *_: stop_allocator(allocator))
+        print(f'FRP allocator listening on https://{host}:{port}', flush=True)
+        server.serve_forever()
+    finally:
+        server.server_close()
 
 
 if __name__ == '__main__':

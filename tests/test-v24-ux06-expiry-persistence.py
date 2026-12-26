@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import drlink_rule_expiry as rx  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 
 T0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
 HOST = "host-ai"
@@ -52,7 +53,8 @@ class ExpiryPersistence(unittest.TestCase):
 
     def _rule(self, name, expires=None):
         v24.set_ai_access_rule(self.plane, name, mode="whitelist", source="ops", destination=HOST,
-                               permission="run", enabled=True, oneshot=True, expires=expires)
+                               permission="run", enabled=True, oneshot=True, expires=expires,
+                               confirm=True)  # a longer life widens access
 
     def test_restart_keeps_the_absolute_time_and_does_not_re_resolve_the_duration(self):
         with mock.patch.object(rx, "utcnow", return_value=T0):

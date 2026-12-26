@@ -14,6 +14,7 @@ if sys.version_info < (3, 7):
 import argparse
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -29,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 REPORT_SCHEMA = 1
 CERT_WARN_DAYS = 30
@@ -46,14 +47,6 @@ FAIL = 'FAIL'
 NOT_APPLICABLE = 'NOT_APPLICABLE'
 NOT_TESTED = 'NOT_TESTED'
 
-SEVERITY_RANK = {
-    PASS: 0,
-    INFO: 1,
-    NOT_APPLICABLE: 1,
-    NOT_TESTED: 2,
-    WARN: 3,
-    FAIL: 4,
-}
 
 MONTHS = {
     'Jan': 1, 'Feb': 2, 'Mar': 3, 'Apr': 4, 'May': 5, 'Jun': 6,
@@ -127,10 +120,6 @@ MACOS_MIN_PRODUCT_MAJOR_DEFAULT = 11
 MACOS_OS_IDS = {'macos', 'darwin'}
 
 
-class DoctorError(Exception):
-    pass
-
-
 MARKER_NOTE = 'Do not delete the pending marker by hand unless recovering from a known-good backup. doctor does not delete the marker.'
 
 INTERNET_ACCESS_LISTENER_RECOVERY = (
@@ -157,7 +146,7 @@ def _recovery_for_operation(operation, role):
     extra = '\n%s' % MARKER_NOTE
     if op == 'project-update':
         return 'sudo drlink system update product' + extra
-    if op in ('frp-update',):
+    if op in ('frp-update', 'client-frp-update'):
         return 'sudo drlink system update engine' + extra
     if op in ('client-update',):
         return 'sudo drlink system update product' + extra
@@ -181,12 +170,17 @@ def _recovery_for_operation(operation, role):
     )
 
 
+# Name and password in front of the host of any URL, for example of the customer proxy.
+_URL_LOGIN_RE = re.compile(r'(\b[a-z][a-z0-9+.-]*://)[^/\s"\'<>]*@', re.IGNORECASE)
+
+
 def redact(text):
     if not text:
         return ''
     text = str(text)
     text = _PEM_BLOCK_RE.sub('[redacted private key]', text)
     text = _redact_orphan_key_ends(text)
+    text = _URL_LOGIN_RE.sub(r'\1[redacted]@', text)
     text = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + '[redacted]', text)
     text = _BEARER_RE.sub(lambda m: m.group(1) + ' [redacted]', text)
     text = _FIELD_QUOTED_RE.sub(lambda m: m.group(1) + '"[redacted]"', text)
@@ -307,31 +301,22 @@ def _frpc_runtime_label(facts=None):
     return 'drlink-client.service'
 
 
-def _frpc_runtime_recovery(facts=None):
-    if _facts_is_darwin(facts):
-        return (
-            'inspect the job with launchctl print system/%s; doctor does not restart services'
-            % _doctor_launchd_label()
-        )
-    return 'inspect the unit with systemctl status drlink-client; doctor does not restart services'
-
-
 def _doctor_macos_state_root():
     return str(os.environ.get('FRP_MACOS_STATE_ROOT') or '/Library/Application Support/drlink').rstrip('/')
 
 
 def _doctor_macos_prefix():
-    return str(os.environ.get('FRP_MACOS_PREFIX') or '/usr/local').rstrip('/')
-
-
-def client_has_enabled_services(state):
-    services = (state or {}).get('services') if isinstance(state, dict) else None
-    if not isinstance(services, dict):
-        return False
-    for rec in services.values():
-        if isinstance(rec, dict) and rec.get('enabled', True) is not False:
-            return True
-    return False
+    explicit = os.environ.get('FRP_MACOS_PREFIX')
+    if explicit:
+        return explicit.rstrip('/')
+    # As lib/frp-macos.sh: what the installation recorded, or where its command is.
+    try:
+        recorded = Path(_doctor_macos_state_root(), 'cli-prefix').read_text(encoding='utf-8').strip()
+    except OSError:
+        recorded = ''
+    if recorded.startswith('/'):
+        return recorded.rstrip('/')
+    return '/opt/homebrew' if Path('/opt/homebrew/bin/frp-client').is_file() else '/usr/local'
 
 
 def agent_runtime_required(paths, state):
@@ -977,8 +962,12 @@ def canonicalize_pub(pem):
             pass
 
 
-def tcp_reachable(host, port, timeout=NETWORK_TIMEOUT):
+def tcp_reachable(host, port, timeout=NETWORK_TIMEOUT, proxy=None):
     try:
+        if proxy is not None:
+            from drlink_agent_proxy import connect_tunnel
+            status = connect_tunnel(proxy, host, int(port), timeout=timeout)
+            return status == 200, '' if status == 200 else 'refused by the customer proxy (HTTP %s)' % status
         sock = socket.create_connection((host, int(port)), timeout=timeout)
         sock.close()
         return True, ''
@@ -1001,7 +990,11 @@ def tcp_reachable(host, port, timeout=NETWORK_TIMEOUT):
 
 def classify_ssl_error(exc):
     text = str(exc).lower()
-    if 'hostname' in text or 'doesn\'t match' in text or 'does not match' in text:
+    # OpenSSL: 62 hostname mismatch, 64 IP address mismatch, 9 not yet valid, 10 expired.
+    known = {62: 'HOSTNAME_MISMATCH', 64: 'HOSTNAME_MISMATCH', 9: 'EXPIRED_CERT', 10: 'EXPIRED_CERT'}
+    if getattr(exc, 'verify_code', None) in known:
+        return known[exc.verify_code]
+    if 'address mismatch' in text or 'hostname' in text or 'doesn\'t match' in text or 'does not match' in text:
         return 'HOSTNAME_MISMATCH'
     if 'expired' in text or 'not yet valid' in text or 'certificate has expired' in text:
         return 'EXPIRED_CERT'
@@ -1012,7 +1005,24 @@ def classify_ssl_error(exc):
     return 'TLS_ERROR'
 
 
-def https_healthz(url, ca_path, timeout=NETWORK_TIMEOUT):
+def direct_opener(*handlers, proxy=None):
+    """An opener without the proxy variables of the environment; ``proxy`` is the customer proxy of an Agent."""
+    from urllib.parse import quote
+    route = {}
+    if proxy is not None:
+        login = '%s:%s@' % (quote(proxy.username, safe=''), quote(proxy.password, safe='')) if proxy.authenticated else ''
+        host = '[%s]' % proxy.host if ':' in proxy.host else proxy.host
+        route = {'https': 'http://%s%s:%s' % (login, host, proxy.port)}
+    return build_opener(ProxyHandler(route), *handlers)
+
+
+def customer_proxy(paths):
+    """The proxy that this Agent has to use for every connection to its Server, or None."""
+    from drlink_install_transport import load_customer_proxy
+    return load_customer_proxy(paths.root or None)
+
+
+def https_healthz(url, ca_path, timeout=NETWORK_TIMEOUT, proxy=None):
     parsed = urlparse(url)
     if parsed.scheme != 'https':
         return {'ok': False, 'error_class': 'NOT_HTTPS', 'detail': 'allocator URL is not HTTPS'}
@@ -1023,7 +1033,7 @@ def https_healthz(url, ca_path, timeout=NETWORK_TIMEOUT):
         if hasattr(ssl, 'TLSVersion'):
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         req = Request(health, method='GET')
-        with urlopen(req, context=ctx, timeout=timeout) as resp:
+        with direct_opener(HTTPSHandler(context=ctx), proxy=proxy).open(req, timeout=timeout) as resp:
             body = resp.read(256).decode('utf-8', 'replace').strip()
             return {
                 'ok': resp.status == 200,
@@ -1052,6 +1062,8 @@ def https_healthz(url, ca_path, timeout=NETWORK_TIMEOUT):
         reason = getattr(exc, 'reason', exc)
         if isinstance(reason, ssl.SSLError):
             return {'ok': False, 'error_class': classify_ssl_error(reason), 'detail': str(reason), 'url': health}
+        if isinstance(reason, socket.gaierror):
+            return {'ok': False, 'error_class': 'dns', 'detail': str(reason), 'url': health}
         text = str(reason).lower()
         if 'timed out' in text:
             cls = 'timeout'
@@ -1653,7 +1665,7 @@ def check_pending(report, paths):
         if kind == 'server':
             if op == 'project-update':
                 return 'interrupted project update is pending'
-            if op in ('frp-update',):
+            if op in ('frp-update', 'client-frp-update'):
                 return 'interrupted FRP binary update is pending'
             if op == 'install':
                 return 'interrupted install is pending'
@@ -1664,7 +1676,7 @@ def check_pending(report, paths):
         # client-update as a server project-update interruption.
         if op == 'project-update':
             return 'interrupted project update is pending (legacy marker)'
-        if op in ('frp-update',):
+        if op in ('frp-update', 'client-frp-update'):
             return 'interrupted FRP binary update is pending (legacy marker)'
         if op in ('client-update',):
             return 'interrupted Agent software update is pending (legacy marker)'
@@ -1764,11 +1776,9 @@ def check_backups_and_locks(report, paths, role):
         bdir = paths.p('/etc/frp/backups')
         if bdir.is_dir():
             dirs.append(('/etc/frp/backups', bdir))
-        udir = paths.p('/var/lib/drlink/client-upgrade-backups')
-        if not udir.is_dir():
-            udir = paths.p('/var/lib/drlink/backups-client')
+        udir = paths.p('/var/lib/drlink/client-upgrades')
         if udir.is_dir():
-            dirs.append((str(udir), udir))
+            dirs.append(('/var/lib/drlink/client-upgrades', udir))
     if not dirs:
         if role not in ('uninstalled',):
             report.add('backup_health', INFO, 'no backup directory present yet', '', '', 'state')
@@ -1872,99 +1882,25 @@ def check_backups_and_locks(report, paths, role):
             )
 
 
-def check_access_control(report, paths, facts, cfg, registry_state):
-    """Validate Access Control Pack state, plugin wiring, and log path."""
-    import importlib.util
-    import sys as _sys
-
-    acl = None
-    candidates = []
-    root = os.environ.get('FRP_DEPLOY_TEST_ROOT', '')
-    if root:
-        candidates.append(Path(root) / 'usr/local/lib/drlink/frp_access_control.py')
-    candidates.extend([
-        Path(__file__).resolve().parent / 'frp_access_control.py',
-        Path('/usr/local/lib/drlink/frp_access_control.py'),
-    ])
-    prev_bytecode = _sys.dont_write_bytecode
-    _sys.dont_write_bytecode = True
+def writable_by(directory, account):
+    """Whether this service account may create files in the directory. The rights of root say nothing about it."""
+    import grp
+    import pwd
     try:
-        for candidate in candidates:
-            if not candidate.is_file():
-                continue
-            try:
-                spec = importlib.util.spec_from_file_location('frp_access_control', str(candidate))
-                acl = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(acl)
-                break
-            except Exception as exc:
-                report.add(
-                    'ACCESS_CONFIG_ERROR', FAIL,
-                    'ACCESS_CONFIG_ERROR: access control module failed to load',
-                    str(exc),
-                    're-run the server installer',
-                    'state',
-                )
-                return
-    finally:
-        _sys.dont_write_bytecode = prev_bytecode
-    if acl is None:
-        report.add(
-            'ACCESS_CONFIG_ERROR', FAIL,
-            'ACCESS_CONFIG_ERROR: frp_access_control.py is missing',
-            '',
-            're-run the server installer',
-            'installation',
-        )
-        return
+        user = pwd.getpwnam(account)
+    except KeyError:
+        return os.access(str(directory), os.W_OK)
+    st = os.stat(directory)
+    groups = {user.pw_gid} | {g.gr_gid for g in grp.getgrall() if account in g.gr_mem}
+    shift = 6 if st.st_uid == user.pw_uid else 3 if st.st_gid in groups else 0
+    readonly = os.statvfs(directory).f_flag & os.ST_RDONLY
+    return (st.st_mode >> shift) & 0o3 == 0o3 and not readonly
 
-    access_rel = '/var/lib/drlink/access-control.json'
-    if isinstance(cfg, dict):
-        configured = str(cfg.get('access_control_file') or '').strip()
-        if configured.startswith('/'):
-            access_rel = configured
-    access_path = paths.p(access_rel)
-    if not paths.is_file(access_rel):
-        report.add(
-            'ACCESS_CONFIG_ERROR', INFO,
-            'obsolete access-control.json absent (SQLite control plane is authoritative)',
-            access_rel,
-            '',
-            'state',
-        )
-        access_state = None
-    else:
-        try:
-            access_state = acl.load_access_state(path=access_path, cfg=cfg if isinstance(cfg, dict) else None)
-            report.add(
-                'ACCESS_CONFIG_ERROR', PASS,
-                'access-control.json is readable and valid',
-                access_rel, '', 'state',
-            )
-        except Exception as exc:
-            report.add(
-                'ACCESS_CONFIG_ERROR', FAIL,
-                'ACCESS_CONFIG_ERROR: access-control.json is invalid',
-                str(exc),
-                'remove or ignore obsolete access-control.json; use show remote-access / SQLite control plane',
-                'state',
-            )
-            access_state = None
 
-    if access_state is not None:
-        registry = registry_state if isinstance(registry_state, dict) else {'clients': {}}
-        for issue in acl.doctor_issues(access_state, registry):
-            cls = str(issue.get('class') or 'ACCESS_CONFIG_ERROR')
-            severity = str(issue.get('severity') or 'error').lower()
-            status = FAIL if severity == 'error' else (WARN if severity == 'warn' else INFO)
-            report.add(
-                cls,
-                status,
-                '%s: %s' % (cls, issue.get('message') or 'issue'),
-                '',
-                'inspect Remote Access with show remote-access; diagnostics does not rewrite policy state',
-                'state',
-            )
+def check_access_control(report, paths, facts, cfg):
+    """Check the wiring of the access plugin, the plugin and its log."""
+    report_unused_file(report, paths, cfg, 'access_control_file', 'access-control.json',
+                       'sudo drlink show remote-access')
 
     toml_rel = '/etc/frp/frps.toml'
     if paths.is_file(toml_rel):
@@ -2013,8 +1949,7 @@ def check_access_control(report, paths, facts, cfg, registry_state):
             plugin_addr = str(cfg.get('access_plugin_addr') or plugin_addr).strip() or plugin_addr
         health_url = 'http://%s/healthz' % plugin_addr
         try:
-            import urllib.request
-            with urllib.request.urlopen(health_url, timeout=NETWORK_TIMEOUT) as resp:
+            with direct_opener().open(health_url, timeout=NETWORK_TIMEOUT) as resp:
                 code = int(getattr(resp, 'status', 0) or resp.getcode())
             if code == 200:
                 report.add(
@@ -2060,7 +1995,7 @@ def check_access_control(report, paths, facts, cfg, registry_state):
             're-run the server installer so /var/log/drlink/access is created',
             'state',
         )
-    elif not os.access(str(log_dir), os.W_OK):
+    elif not writable_by(log_dir, 'drlink-access'):
         report.add(
             'ACCESS_LOG_ERROR', FAIL,
             'ACCESS_LOG_ERROR: access connection log directory is not writable',
@@ -2074,6 +2009,56 @@ def check_access_control(report, paths, facts, cfg, registry_state):
             'access connection log directory is writable',
             log_dir_rel, '', 'state',
         )
+
+
+def check_web_publishing(report, paths, cfg):
+    """Can published hostnames admit anybody, and would a change reach them?"""
+    if cfg.get('web_publishing') is not True:
+        return
+    recovery = 'inspect: systemctl status drlink-relay drlink-web-authority drlink-web-manager'
+    if paths.p('/') != Path('/'):
+        report.add('web_publishing', NOT_TESTED, 'web publishing was not tested', 'not the running system', '', 'runtime')
+        return
+    import drlink_web_authority
+    import drlink_web_manager
+    try:
+        state = drlink_web_authority.request('status', timeout=10)
+        problem = None if state.get('serving') else str(state.get('error') or 'the relay is not connected')
+    except (OSError, ValueError) as exc:
+        state, problem = {}, 'the authorization service does not answer (%s)' % exc
+    if problem:
+        report.add('web_publishing', FAIL, 'published hostnames accept no new connection', redact(problem), recovery, 'runtime')
+    else:
+        lanes = state.get('lanes') or {}
+        report.add('web_publishing', PASS, 'published hostnames are authorized against the current Control DB',
+                   'agents=%d connected=%d' % (len(lanes), sum(1 for lane in lanes.values() if lane.get('tunnels'))), '', 'runtime')
+    try:
+        drlink_web_manager.request({'op': 'status'}, timeout=30)
+        report.add('web_manager', PASS, 'drlink-web-manager answers', '', '', 'runtime')
+    except (OSError, ValueError) as exc:
+        report.add('web_manager', WARN, 'changes to published hostnames wait; current ones keep working',
+                   'drlink-web-manager does not answer (%s)' % exc, recovery, 'runtime')
+    import drlink_web_check
+    try:
+        found = drlink_web_check.outside(None, cfg)
+    except Exception as exc:
+        report.add('web_outside', NOT_TESTED, 'DNS and certificates of published names were not checked',
+                   redact(str(exc)), '', 'runtime')
+        return
+    for topic, level, text, todo in found:
+        report.add('web_' + topic, WARN if level == 'problem' else PASS, {
+            'dns': 'DNS of published names', 'certificate': 'certificate for all published names',
+            'names': 'published names from outside'}[topic], redact(text), todo, 'runtime')
+
+
+def check_agent_side_services(report, paths, facts, intent):
+    """The services beside the connection of a Linux Agent: AI commands and published hostnames."""
+    if paths.is_file('/etc/systemd/system/drlink-ai-agent.service'):
+        check_unit(report, facts, 'drlink-ai-agent', 'ai_agent_service', 'drlink-ai-agent.service')
+    # Without published hostnames the Agent keeps this one switched off.
+    web = (facts.get('units') or {}).get('drlink-web-client') or {}
+    if web.get('enabled') == 'enabled' and intent != 'paused':
+        check_unit(report, facts, 'drlink-web-client', 'web_client_service', 'drlink-web-client.service')
 
 
 def check_unit(report, facts, unit, check_id, label):
@@ -2093,6 +2078,12 @@ def check_unit(report, facts, unit, check_id, label):
         report.add(check_id, NOT_TESTED, '%s was not tested (%s)' % (label, unavailable), '', '', 'runtime')
         return 'not_tested'
     active = str(info.get('active') or 'unknown')
+    if active == 'active' and info.get('enabled') == 'disabled':
+        report.add(check_id, WARN, '%s is active but does not start with this system' % label, 'enabled=disabled',
+                   ('launchctl enable system/%s' % darwin_job if darwin_job
+                    else 'sudo systemctl enable %s' % (unit if not label.endswith('.service') else label)),
+                   'runtime')
+        return 'active'
     if active == 'active':
         report.add(check_id, PASS, '%s is active' % label, 'enabled=%s' % (info.get('enabled') or 'unknown'), '', 'runtime')
         return 'active'
@@ -2161,102 +2152,18 @@ def check_port_collision(report, facts, listen_port, unit_state, check_id, label
         report.add(check_id, NOT_TESTED, '%s listen port is not in use' % label, 'port=%s unit_state=%s' % (listen_port, unit_state), '', 'runtime')
 
 
-
-def check_service_profiles(report, paths, facts, cfg):
-    """Validate Service Profiles store readability and schema."""
-    import importlib.util
-    import sys as _sys
-
-    prof = None
-    candidates = []
-    root = os.environ.get('FRP_DEPLOY_TEST_ROOT', '')
-    if root:
-        candidates.append(Path(root) / 'usr/local/lib/drlink/frp_service_profiles.py')
-    candidates.extend([
-        Path(__file__).resolve().parent / 'frp_service_profiles.py',
-        Path('/usr/local/lib/drlink/frp_service_profiles.py'),
-    ])
-    prev_bytecode = _sys.dont_write_bytecode
-    _sys.dont_write_bytecode = True
-    try:
-        for candidate in candidates:
-            if not candidate.is_file():
-                continue
-            try:
-                spec = importlib.util.spec_from_file_location('frp_service_profiles', str(candidate))
-                prof = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(prof)
-                break
-            except Exception as exc:
-                report.add(
-                    'SERVICE_PROFILES_ERROR', FAIL,
-                    'SERVICE_PROFILES_ERROR: service profiles module failed to load',
-                    str(exc),
-                    're-run the server installer',
-                    'state',
-                )
-                return
-    finally:
-        _sys.dont_write_bytecode = prev_bytecode
-    if prof is None:
+def report_unused_file(report, paths, cfg, key, name, instead):
+    """A policy file of an older release stays for its operator. Nothing reads it, whatever is in it."""
+    configured = str((cfg or {}).get(key) or '').strip()
+    rel = configured if configured.startswith('/') else '/var/lib/drlink/' + name
+    if paths.is_file(rel):
         report.add(
-            'SERVICE_PROFILES_ERROR', FAIL,
-            'SERVICE_PROFILES_ERROR: frp_service_profiles.py is missing',
-            '',
-            're-run the server installer',
-            'installation',
-        )
-        return
-
-    profiles_rel = '/var/lib/drlink/service-profiles.json'
-    if isinstance(cfg, dict):
-        configured = str(cfg.get('service_profiles_file') or '').strip()
-        if configured.startswith('/'):
-            profiles_rel = configured
-    if not paths.is_file(profiles_rel):
-        report.add(
-            'SERVICE_PROFILES_ERROR', INFO,
-            'obsolete service-profiles.json absent (Service Objects and Agent Remote Services are authoritative)',
-            profiles_rel,
-            '',
+            'obsolete_state_file', INFO,
+            '%s is from an older release and not used' % name,
+            rel,
+            'The policy in force: %s. The file can be deleted when you do not need it.' % instead,
             'state',
         )
-        return
-    try:
-        profiles_path = paths.p(profiles_rel)
-        state = prof.load_profiles_state(
-            path=profiles_path,
-            cfg=cfg if isinstance(cfg, dict) else None,
-        )
-        report.add(
-            'SERVICE_PROFILES_ERROR', PASS,
-            'service-profiles.json is readable and valid',
-            profiles_rel, '', 'state',
-        )
-    except Exception as exc:
-        report.add(
-            'SERVICE_PROFILES_ERROR', FAIL,
-            'SERVICE_PROFILES_ERROR: service-profiles.json is invalid',
-            str(exc),
-            'ignore obsolete service-profiles.json; use Service Objects and Agent Remote Services',
-            'state',
-        )
-        return
-    for issue in prof.doctor_issues(state):
-        cls = str(issue.get('class') or 'SERVICE_PROFILES_ERROR')
-        severity = str(issue.get('severity') or 'error').lower()
-        status = FAIL if severity == 'error' else (WARN if severity == 'warn' else INFO)
-        report.add(
-            cls,
-            status,
-            '%s: %s' % (cls, issue.get('message') or 'issue'),
-            '',
-            'inspect current Service Objects and Agent Remote Services',
-            'state',
-        )
-
-
-
 
 def check_audit_log(report, paths, facts, cfg):
     """Read-only audit subsystem health (fail-open writes must still be visible)."""
@@ -2298,6 +2205,15 @@ def check_audit_log(report, paths, facts, cfg):
                 'audit log permissions look safe',
                 oct(mode),
                 '',
+                'state',
+            )
+        room = os.statvfs(audit_path)
+        if room.f_flag & os.ST_RDONLY or not room.f_bavail or not os.access(audit_path, os.W_OK):
+            report.add(
+                'AUDIT_WRITE', FAIL,
+                'audit records cannot be written',
+                'read-only file system' if room.f_flag & os.ST_RDONLY else 'disk full' if not room.f_bavail else 'no write permission',
+                'Free space or make the file system of %s writable; changes made until then leave no record' % audit_rel,
                 'state',
             )
         # Rotation consistency: rotated siblings should be files, not hostile types.
@@ -2396,7 +2312,24 @@ def _egress_sqlite_revision(paths, cfg):
         _sys.dont_write_bytecode = prev_bytecode
 
 
-def check_egress_control(report, paths, facts, cfg):
+def fixed_tcp_ports(paths):
+    """(name, port) of the enabled Fixed TCP Service Objects, or None without a readable control database."""
+    import sqlite3
+    db_file = paths.p('/var/lib/drlink/drlink.db')
+    if not db_file.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(db_file.as_uri() + '?mode=ro', uri=True, timeout=2)
+        try:
+            return [(str(name), int(port)) for name, port in conn.execute(
+                'SELECT name, listen_port FROM fixed_tcp WHERE enabled=1 AND listen_port IS NOT NULL ORDER BY name')]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None  # EGRESS_SQLITE_AUTHORITY reports the database itself
+
+
+def check_egress_control(report, paths, facts, cfg, inventory=None):
     """Validate Controlled Egress policy, unit, and listen configuration (read-only)."""
     import importlib.util
     import sys as _sys
@@ -2462,43 +2395,8 @@ def check_egress_control(report, paths, facts, cfg):
             'state',
         )
 
-    # This optional legacy file is not the current authorization policy.
-    # Its absence must not suppress independent listener/unit/runtime checks.
-    state = None
-    egress_rel = '/var/lib/drlink/egress-control.json'
-    if isinstance(cfg, dict):
-        configured = str(cfg.get('egress_control_file') or '').strip()
-        if configured.startswith('/'):
-            egress_rel = configured
-    if not paths.is_file(egress_rel):
-        report.add(
-            'EGRESS_CONFIG_ERROR', INFO,
-            'obsolete egress-control.json absent (SQLite Internet Access is authoritative)',
-            egress_rel,
-            '',
-            'state',
-        )
-    else:
-        try:
-            egress_path = paths.p(egress_rel)
-            state = eg.load_egress_state(
-                path=egress_path,
-                cfg=cfg if isinstance(cfg, dict) else None,
-                persist_migration=False,  # doctor is read-only
-            )
-            report.add(
-                'EGRESS_CONFIG_ERROR', PASS,
-                'egress-control.json is readable and valid',
-                egress_rel, '', 'state',
-            )
-        except Exception as exc:
-            report.add(
-                'EGRESS_CONFIG_ERROR', FAIL,
-                'EGRESS_CONFIG_ERROR: egress-control.json is invalid (fail-closed)',
-                str(exc),
-                'ignore obsolete egress-control.json; use show internet-access / Fixed TCP',
-                'state',
-            )
+    report_unused_file(report, paths, cfg, 'egress_control_file', 'egress-control.json',
+                       'sudo drlink show internet-access')
 
     try:
         host, port = eg.listen_bind(cfg if isinstance(cfg, dict) else None)
@@ -2551,11 +2449,7 @@ def check_egress_control(report, paths, facts, cfg):
                 infra_load_error = type(exc).__name__
     if infra is not None:
         try:
-            registry_path = paths.p('/var/lib/drlink/registry.json')
-            registry = {}
-            if registry_path.is_file():
-                registry = json.loads(registry_path.read_text(encoding='utf-8'))
-            infra.assert_egress_not_owned_by_service(cfg if isinstance(cfg, dict) else None, registry)
+            infra.assert_egress_not_owned_by_service(cfg if isinstance(cfg, dict) else None, inventory)
             colliding = infra.infrastructure_ports_in_service_range(cfg if isinstance(cfg, dict) else None)
             if colliding:
                 report.add(
@@ -2747,74 +2641,41 @@ def check_egress_control(report, paths, facts, cfg):
                 'runtime',
             )
 
-    relays = []
-    if state is not None:
-        try:
-            relays = eg.list_tcp_relays(state) if hasattr(eg, 'list_tcp_relays') else []
-        except Exception:
-            relays = []
+    relays = fixed_tcp_ports(paths)
+    if relays is not None:
+        report.add('EGRESS_TCP_RELAYS', INFO, 'Fixed TCP Service Objects with a port', 'count=%d' % len(relays), '', 'state')
+    for name, port in relays or []:
+        owner = infra.service_owns_port(inventory, port) if infra is not None else None
+        problem = ''
+        if owner is not None:
+            problem = 'a Remote Service of Managed Host %s has the same port' % owner[0]
+        elif infra is not None and port in infra.infrastructure_ports(cfg):
+            problem = 'a service of this product has the same port'
+        elif infra is not None and infra.port_in_service_range(port, cfg):
+            problem = 'the port is in the range of the Remote Services'
         report.add(
-            'EGRESS_TCP_RELAYS', INFO,
-            'Fixed TCP relays',
-            'count=%d enabled=%d'
-            % (
-                len(relays),
-                sum(1 for _rid, relay in relays if isinstance(relay, dict) and relay.get('enabled')),
-            ),
-            '',
+            'EGRESS_TCP_LISTEN', FAIL if problem else PASS,
+            'Fixed TCP port collision' if problem else 'Fixed TCP port is free of collisions',
+            '%s: %s%s' % (name, port, ' (%s)' % problem if problem else ''),
+            'Give the Service Object another listen port' if problem else '',
             'state',
         )
-    for rid, relay in relays:
-        if not isinstance(relay, dict):
-            continue
-        try:
-            port = int(relay.get('listen_port'))
-        except (TypeError, ValueError):
-            report.add(
-                'EGRESS_TCP_LISTEN', FAIL,
-                'tcp relay has invalid listen_port',
-                str(rid),
-                'Run: sudo drlink show service-objects; then inspect the owning Agent Host with sudo drlink show managed-host <HOST> remote-services',
-                'state',
-            )
-            continue
-        try:
-            registry_local = {}
-            registry_path = paths.p('/var/lib/drlink/registry.json')
-            if registry_path.is_file():
-                try:
-                    registry_local = json.loads(registry_path.read_text(encoding='utf-8'))
-                except Exception:
-                    registry_local = {}
-            eg.assert_tcp_relay_listen_port_allowed(
-                port,
-                state,
-                cfg=cfg if isinstance(cfg, dict) else None,
-                registry=registry_local if isinstance(registry_local, dict) else None,
-                exclude_relay_id=rid,
-            )
-            report.add(
-                'EGRESS_TCP_LISTEN', PASS,
-                'tcp relay listen port is free of protected collisions',
-                '%s:%s' % (relay.get('listen_addr'), port),
-                '',
-                'state',
-            )
-        except Exception as exc:
-            report.add(
-                'EGRESS_TCP_LISTEN', FAIL,
-                'tcp relay listen port collision',
-                '%s (%s)' % (port, exc),
-                'change listen port or migrate conflicting service',
-                'state',
-            )
 
     tcp_effective = '/run/drlink/tcp-egress/effective.json'
     if paths.is_file(tcp_effective):
         try:
             effective_tcp = json.loads(paths.p(tcp_effective).read_text(encoding='utf-8'))
             healthy_tcp = bool(effective_tcp.get('healthy'))
-            if healthy_tcp:
+            failed_tcp = effective_tcp.get('failed') or []
+            if healthy_tcp and failed_tcp:
+                report.add(
+                    'EGRESS_TCP_EFFECTIVE', FAIL,
+                    'Fixed TCP relays without their port: %d' % len(failed_tcp),
+                    '; '.join('%s: %s' % (f.get('listen'), f.get('error')) for f in failed_tcp),
+                    'End the program that uses the port (ss -ltnp), or give the Service Object another listen port',
+                    'runtime',
+                )
+            elif healthy_tcp:
                 report.add(
                     'EGRESS_TCP_EFFECTIVE', PASS,
                     'Fixed TCP relay effective runtime is healthy',
@@ -2955,28 +2816,6 @@ def check_egress_control(report, paths, facts, cfg):
             '/run/drlink/egress/effective.json',
             'appears after drlink-egress starts',
             'runtime',
-        )
-
-    legacy_issues = eg.doctor_issues(state) if state is not None else ()
-    for issue in legacy_issues:
-        cls = str(issue.get('class') or 'EGRESS_CONFIG_ERROR')
-        severity = str(issue.get('severity') or 'error').lower()
-        status = FAIL if severity == 'error' else (WARN if severity == 'warn' else INFO)
-        message = '%s: %s' % (cls, issue.get('message') or 'issue')
-        if paths.is_file('/var/lib/drlink/drlink.db'):
-            # Legacy profile metadata is not the current authorization policy.
-            # Preserve its validation severity and all runtime health probes,
-            # but never infer current allow/deny from obsolete profile counts.
-            message = 'obsolete egress-control.json: %s; SQLite Internet Access is authoritative' % (
-                'profile metadata only' if severity == 'info' else (issue.get('message') or 'issue')
-            )
-        report.add(
-            cls,
-            status,
-            message,
-            '',
-            'inspect Internet Access with sudo drlink show internet-access',
-            'state',
         )
 
 
@@ -3243,7 +3082,7 @@ def check_server(report, paths, facts, skip_network):
             if name not in have_dns:
                 missing.append('DNS:%s' % name)
         for addr in sorted(want_ips):
-            if addr not in have_ips:
+            if ipaddress.ip_address(addr) not in {ipaddress.ip_address(have) for have in have_ips}:
                 missing.append('IP:%s' % addr)
         if missing:
             report.add(
@@ -3261,6 +3100,7 @@ def check_server(report, paths, facts, skip_network):
     else:
         report.add('allocator_python', PASS, 'allocator Python is present', '', '', 'installation')
 
+    check_web_publishing(report, paths, cfg or {})
     frps_state = check_unit(report, facts, 'frps', 'frps_service', 'drlink-server.service')
     alloc_state = check_unit(report, facts, 'drlink-allocator', 'allocator_service', 'drlink-allocator.service')
     if cfg:
@@ -3410,9 +3250,10 @@ def check_server(report, paths, facts, skip_network):
                     fe_ca.get('detail') or '', rec, 'network',
                 )
 
-    check_access_control(report, paths, facts, cfg if isinstance(cfg, dict) else {}, state if isinstance(state, dict) else {})
-    check_service_profiles(report, paths, facts, cfg if isinstance(cfg, dict) else {})
-    check_egress_control(report, paths, facts, cfg if isinstance(cfg, dict) else {})
+    check_access_control(report, paths, facts, cfg if isinstance(cfg, dict) else {})
+    report_unused_file(report, paths, cfg if isinstance(cfg, dict) else {}, 'service_profiles_file',
+                       'service-profiles.json', 'sudo drlink show service-objects')
+    check_egress_control(report, paths, facts, cfg if isinstance(cfg, dict) else {}, state if isinstance(state, dict) else {})
     check_audit_log(report, paths, facts, cfg)
 
     bootstrap_abs = '/var/lib/drlink/bootstrap'
@@ -3789,6 +3630,10 @@ def check_client(report, paths, facts, skip_network):
         if not info.get('ok'):
             report.add('client_ca', FAIL, 'allocator CA is not a valid X.509 certificate', info.get('error') or '', 'replace allocator-ca.crt from a trusted server copy', 'security')
             ca_ok = False
+        elif Path(paths.p(ca_path)).read_bytes().count(b'-----BEGIN ') > 1:
+            report.add('client_ca', FAIL, 'allocator CA file holds more than the certificate of the Server',
+                       'every certificate in this file is trusted',
+                       'compare the fingerprint with the Server, then run sudo drlink system update product, which keeps only that certificate', 'security')
         else:
             report.add('client_ca', info.get('status') or PASS, 'Allocator CA — %s' % info.get('message'), '', '', 'security')
             ca_ok = info.get('status') != FAIL
@@ -3963,6 +3808,8 @@ def check_client(report, paths, facts, skip_network):
                 'agent_lifecycle_service',
                 'drlink-lifecycle.service',
             )
+    if not _facts_is_darwin(facts):
+        check_agent_side_services(report, paths, facts, intent)
 
     alloc_url = ''
     frp_host = ''
@@ -3986,8 +3833,14 @@ def check_client(report, paths, facts, skip_network):
     )
 
     net = (facts.get('network') or {}).get('allocator_healthz')
+    try:
+        proxy = customer_proxy(paths)
+    except ValueError as exc:
+        proxy, skip_network = None, True
+        report.add('customer_proxy', FAIL, 'the customer proxy setting cannot be read', str(exc),
+                   'Run: sudo drlink unset proxy, then set proxy again', 'network')
     if net is None and not skip_network and alloc_url and ca_ok and paths.is_file(ca_path):
-        net = https_healthz(alloc_url, paths.p(ca_path))
+        net = https_healthz(alloc_url, paths.p(ca_path), proxy=proxy)
     if not alloc_url:
         report.add('allocator_health', NOT_APPLICABLE, 'no allocator URL configured', '', '', 'network')
     elif net is None:
@@ -4016,7 +3869,7 @@ def check_client(report, paths, facts, skip_network):
 
     tcp = (facts.get('network') or {}).get('frp_tcp')
     if tcp is None and not skip_network and frp_host and frp_port:
-        ok, cls = tcp_reachable(frp_host, frp_port)
+        ok, cls = tcp_reachable(frp_host, frp_port, proxy=proxy)
         tcp = {'ok': ok, 'error_class': None if ok else cls}
     if tcp is None:
         if frp_host:
@@ -4047,7 +3900,7 @@ def check_mcp_tls(report, paths):
         if db_file.is_file():
             conn = sqlite3.connect("file:%s?mode=ro" % db_file.as_posix(), uri=True)
             conn.row_factory = sqlite3.Row
-            plane = ControlPlane(paths.root or None, conn=conn)
+            plane = ControlPlane(paths.root or None, read_only=True, conn=conn)
         status_map = {'PASS': PASS, 'FAIL': FAIL, 'WARN': WARN, 'INFO': INFO}
         for check in mcp_tls.doctor_checks(plane, paths.root or None):
             report.add(
@@ -4064,9 +3917,60 @@ def check_mcp_tls(report, paths):
                     native = plane.native_mcp_runtime_status()
                     severity = {'Configured': INFO, 'Disabled': WARN, 'Not ready': WARN,
                                 'Unknown': NOT_TESTED}.get(native['readiness'], NOT_TESTED)
+                    consistency = native.get("profile_consistency", "UNVERIFIED")
+                    if consistency in ("MISMATCH", "INVALID") or (
+                            consistency == "MATCH" and native["readiness"] != "Configured"):
+                        severity = FAIL
+                    elif consistency == "UNVERIFIED":
+                        severity = NOT_TESTED
+                    report.add("mcp_execution_profile_consistency",
+                               FAIL if consistency in ("MISMATCH", "INVALID") else
+                               PASS if consistency == "MATCH" else
+                               INFO if consistency == "NOT_CONFIGURED" else NOT_TESTED,
+                               native.get("profile_reason", "Execution profile not verified"),
+                               "", "Review set mcp-server; do not edit the managed drop-in manually.", "security")
                     report.add('mcp_native_executor', severity,
                                native['readiness'] + ' — ' + native['reason'], '',
                                'Run sudo drlink system diagnostics without a scope to verify installation and Bridge health; review set mcp-server for optional Server execution.', 'security')
+                    from drlink_v24 import misleading_permission_names, unusable_path_scopes
+                    misleading = misleading_permission_names(plane)
+                    if misleading:
+                        report.add('ai_permission_names', WARN,
+                                   '%d Permission Object(s) or Group(s) carry the name of a permission and hold something else'
+                                   % len(misleading), ', '.join(misleading[:20]),
+                                   'Create one with another name, use it in the AI Access Rules and delete this one', 'security')
+                    from drlink_runtime_policy import proxy_map
+                    colliding = proxy_map(plane)[1]
+                    if colliding:
+                        report.add('remote_service_names', FAIL,
+                                   '%d Remote Service connection name(s) stand for more than one service; connections under '
+                                   'these names are refused' % len(colliding),
+                                   '; '.join(colliding[name] for name in sorted(colliding)[:20]),
+                                   'On the Managed Host, remove one service of each pair (unset remote-service NAME) and '
+                                   'add it again under another name; its Port can change', 'security')
+                    unusable = unusable_path_scopes(plane)
+                    if unusable:
+                        report.add('ai_path_scopes', WARN,
+                                   '%d AI Access path scope(s) open nothing' % len(unusable),
+                                   ', '.join('%s: %s' % item for item in unusable[:20]),
+                                   'Use an exact path or a directory with everything below it: '
+                                   'set ai-access <RULE> paths /app/**', 'security')
+                    from drlink_execution_exceptions import review, unapproved
+                    hosts = review(plane.conn)
+                    for state, group, text in (
+                            (WARN, unapproved(hosts), '%d Managed Host(s) refuse the AI operations a Rule allows: no execution approval'),
+                            (INFO, [h for h in hosts if h['state'] == 'exception'],
+                             '%d Managed Host(s) run AI operations by an exception, as the account of their Agent')):
+                        if group:
+                            report.add('ai_execution_approval' if state == WARN else 'ai_execution_exception', state,
+                                       text % len(group), '; '.join('%s: %s' % (h['host'], h['detail']) for h in group[:20]),
+                                       group[0]['remedy'], 'security')
+                    from drlink_ai_readiness import access_diagnostics
+                    table, ready, total = access_diagnostics(plane)
+                    report.add('mcp_ai_access', INFO, '%d of %d AI Access target(s) ready; no command was run' % (ready, total)
+                               if total else 'No AI Access Rule covers a target', table,
+                               'sudo drlink show ai-access', 'security')
+                    report.display['ai_access'] = table
             finally:
                 plane.close()
     except Exception as exc:
@@ -4218,6 +4122,9 @@ def render_human(report, quiet=False, verbose=False):
             if pending.get('failure_class'):
                 lines.append('Failure class        %s' % pending.get('failure_class'))
             lines.append('')
+
+    if getattr(report, 'scope', '') == 'mcp' and report.display.get('ai_access') and not quiet:
+        lines.extend(report.display['ai_access'].splitlines() + [''])
 
     lines.extend([
         'Summary',

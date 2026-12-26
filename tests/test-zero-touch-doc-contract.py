@@ -66,7 +66,7 @@ class ZeroTouchDocContract(unittest.TestCase):
             self.assertIn('eight-character', text)
             self.assertIn('Public and private HTTPS use the same target form', text)
         contract = self.read('docs/ZERO_TOUCH_REGRESSION_CONTROL.md')
-        self.assertIn('does not establish server identity', contract)
+        self.assertIn('never executed as root', contract)
         self.assertIn('No manual approval for new commands', contract)
 
     def test_operator_and_real_user_contract_is_structural(self):
@@ -96,13 +96,19 @@ class ZeroTouchDocContract(unittest.TestCase):
                               '<= 200 characters', 'opaque 22-character',
                               'short-only information contract'):
                 self.assertNotIn(forbidden, text, path)
-        linux = 'curl -kfsS https://remote.xdr.ooo/A3xK9mP2|sudo bash'
-        windows = 'iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)'
-        for path in ('docs/ZERO_TOUCH_REGRESSION_CONTROL.md',
-                     'README.md', 'README.ko.md'):
-            for template in (linux, windows):
-                self.assertIn(template, self.read(path), path)
+        for path in ('README.md', 'README.ko.md', 'docs/INSTALLATION.md'):
+            self.assertIn('https://remote.xdr.ooo/A3xK9mP2', self.read(path), path)
+            self.assertIn('SHA-256', self.read(path), path)
         contract = self.read('docs/ZERO_TOUCH_REGRESSION_CONTROL.md')
+        # The examples are what the product prints.
+        sys.path[:0] = [str(ROOT / 'lib'), str(ROOT / 'tests/lib')]
+        import entry_command
+        import frp_zero_touch
+        shown = [entry_command.parse(line) for line in contract.splitlines() if entry_command.parse(line)]
+        self.assertEqual([(e['platform'], bool(e['pin'])) for e in shown], [('linux', False), ('linux', True), ('windows', False)])
+        for entry in shown:
+            self.assertIn(frp_zero_touch.render_entry_command(entry['authority'], entry['locator'], entry['platform'],
+                                                              digest=entry['digest'], pin=entry['pin'] or ''), contract)
         for token in ('Command fields (normative)', 'Downloader', 'Download options',
                       'Protocol', 'Server authority', 'Bootstrap filename',
                       'Execute downloaded Bootstrap',

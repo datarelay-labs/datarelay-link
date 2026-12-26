@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Finding A - Zero-Touch lost-response recovery.
 #
-# If the HTTPS response from /bootstrap/redeem or /enroll is lost, or the
+# If the HTTPS response from /bootstrap/entry/redeem or /enroll is lost, or the
 # client crashes after the allocator commits but before local state
 # (client-state.json + frpc.toml + management identity) is written, the
 # client must be able to resume from a local crash-safe pending-enrollment
@@ -181,12 +181,11 @@ run_client() {
     : >"$FRP_CLIENT_HOOK_LOG"
     if [[ -n "$ticket" ]]; then
       export FRP_BOOTSTRAP_LOCATOR="$ticket"
-      unset FRP_BOOTSTRAP_TICKET
       export FRP_ZERO_TOUCH=1
       # Enrollment recovery does not depend on a local SSH login account.
       export FRP_SSH_PORT="$SSH_PROBE_PORT"
     else
-      unset FRP_BOOTSTRAP_TICKET FRP_BOOTSTRAP_LOCATOR FRP_ZERO_TOUCH FRP_SSH_PORT 2>/dev/null || true
+      unset FRP_BOOTSTRAP_LOCATOR FRP_ZERO_TOUCH FRP_SSH_PORT 2>/dev/null || true
     fi
     for kv in "$@"; do
       export "$kv"
@@ -204,7 +203,7 @@ run_client() {
 pending_path() { printf '%s' "$1/etc/frp/enroll-pending.json"; }
 
 # ---------------------------------------------------------------------------
-# 1. "redeemed" phase resume: /bootstrap/redeem succeeds and is persisted,
+# 1. "redeemed" phase resume: /bootstrap/entry/redeem succeeds and is persisted,
 #    but the /enroll response is lost (simulated: FRP_CLIENT_HOOK_ENROLL_FAIL
 #    short-circuits before any network call reaches the allocator). Resuming
 #    with no ticket must exact-replay /enroll using the persisted secret and
@@ -270,7 +269,7 @@ pass "TICKET_SINGLE_USE_PRESERVED_AFTER_RECOVERY"
 #    reservation, but the client crashes before client-state.json is
 #    written (simulated: FRP_CLIENT_HOOK_CRASH_AFTER_ENROLL). Resuming must
 #    reuse the cached response and finish the local commit WITHOUT another
-#    /enroll (or /bootstrap/redeem) round trip.
+#    /enroll (or /bootstrap/entry/redeem) round trip.
 # ---------------------------------------------------------------------------
 issue_ticket customer-enrolled >"$WORKDIR/t2-create.out"
 T2_TICKET="$(extract_bootstrap_ticket "$WORKDIR/t2-create.out")"
@@ -312,6 +311,37 @@ pass "ENROLLED_PHASE_CACHED_RESUME_NO_NETWORK_CALL"
 pass "ENROLLED_PHASE_PENDING_CLEARED_AFTER_SUCCESS"
 
 # ---------------------------------------------------------------------------
+# 2b. The terminal is lost after the Agent files are installed: before the
+#     local state is written, and after it but before the last steps. The host
+#     then looks installed. Running the installer again must finish the
+#     remaining steps, not answer that the Agent is already installed.
+# ---------------------------------------------------------------------------
+cut=0
+for point in runtime state; do
+  cut=$((cut + 1))
+  issue_ticket "customer-cut-$point" >"$WORKDIR/cut-create.out"
+  CUT_TICKET="$(extract_bootstrap_ticket "$WORKDIR/cut-create.out")"
+  CUT_TREE="$WORKDIR/client-cut-$point"
+  CUT_MACHINE="${cut}444555566667777888899990000aaaa"
+  if run_client "$CUT_TREE" "$CUT_TICKET" "$CUT_MACHINE" "$WORKDIR/cut-a.out" \
+      "FRP_CLIENT_HOOK_INTERRUPT_AT=$point"; then
+    fail "interruption at $point unexpectedly succeeded"
+  fi
+  [[ -x "$CUT_TREE/usr/local/bin/drlink" ]] || { cat "$WORKDIR/cut-a.out" "$WORKDIR/cut-a.err" >&2; fail "interruption at $point came before the Agent files"; }
+  [[ -f "$(pending_path "$CUT_TREE")" ]] || fail "nothing to resume after an interruption at $point"
+  if ! run_client "$CUT_TREE" "$CUT_TICKET" "$CUT_MACHINE" "$WORKDIR/cut-b.out"; then
+    cat "$WORKDIR/cut-b.out" "$WORKDIR/cut-b.err" >&2
+    fail "running the installer again did not finish an installation cut at $point"
+  fi
+  if grep -qi 'already installed' "$WORKDIR/cut-b.out" "$WORKDIR/cut-b.err"; then
+    fail "an installation cut at $point was reported as complete"
+  fi
+  [[ -f "$CUT_TREE/etc/frp/client-state.json" ]] || fail "resume after $point did not commit client-state.json"
+  [[ ! -f "$(pending_path "$CUT_TREE")" ]] || fail "pending file must be cleared after resuming from $point"
+done
+pass "INTERRUPTED_AFTER_FILES_RESUMES_TO_THE_END"
+
+# ---------------------------------------------------------------------------
 # 3. Pending file storage properties: root-only 0600 while it exists, and
 #    the enrollment secret it legitimately holds must never leak into the
 #    committed client-state.json.
@@ -336,6 +366,61 @@ if grep -qi 'secret' "$T3_TREE/etc/frp/client-state.json"; then
 fi
 pass "PENDING_FILE_MODE_0600"
 pass "PENDING_FILE_SECRET_NEVER_IN_CLIENT_STATE"
+
+# ---------------------------------------------------------------------------
+# 3b. An unfinished setup that the Server refuses for good, or that belongs to
+#     another Server, gives way to a new command. A wrong clock does not count.
+# ---------------------------------------------------------------------------
+stale_setup() {
+  # stale_setup TREE MACHINE NAME: leaves an unfinished setup before /enroll
+  issue_ticket "customer-$3" >"$WORKDIR/$3-create.out"
+  if run_client "$1" "$(extract_bootstrap_ticket "$WORKDIR/$3-create.out")" "$2" "$WORKDIR/$3-a.out" \
+      "FRP_CLIENT_HOOK_ENROLL_FAIL=1"; then
+    fail "$3: first attempt unexpectedly succeeded"
+  fi
+  [[ -f "$(pending_path "$1")" ]] || fail "$3: no unfinished setup"
+}
+change_pending() { python3 - "$(pending_path "$1")" "$LIVE_TREE/var/lib/drlink/enrollments" "$2" <<'PY'
+import json, sys
+from pathlib import Path
+pending, enrollments, what = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+data = json.loads(pending.read_text())
+if what in ('expire', 'revoke'):
+    path = enrollments / (data['enroll_id'] + '.json')
+    record = json.loads(path.read_text())
+    record.update({'expires_at': 1} if what == 'expire' else {'revoked_at': '2026-01-01T00:00:00Z'})
+    path.write_text(json.dumps(record))
+    path.chmod(0o600)
+else:
+    data['allocator_url'] = 'https://old-server.example.test/enroll'
+    pending.write_text(json.dumps(data))
+    pending.chmod(0o600)
+PY
+}
+for reason in expire revoke other-server; do
+  STALE_TREE="$WORKDIR/client-stale-$reason"
+  STALE_MACHINE="$(printf '%s' "$reason" | sha256sum | cut -c1-32)"
+  stale_setup "$STALE_TREE" "$STALE_MACHINE" "stale-$reason"
+  change_pending "$STALE_TREE" "$reason"
+  before="$(sha256sum "$(pending_path "$STALE_TREE")")"
+  if [[ "$reason" != other-server ]]; then
+    # The old command again: refused, and nothing is lost or half replaced.
+    if run_client "$STALE_TREE" "$(extract_bootstrap_ticket "$WORKDIR/stale-$reason-create.out")" "$STALE_MACHINE" \
+        "$WORKDIR/stale-$reason-old.out"; then
+      fail "an expired setup was accepted"
+    fi
+    grep -q 'Create a new setup command' "$WORKDIR/stale-$reason-old.err" || fail "no way out was shown"
+    [[ -f "$(pending_path "$STALE_TREE")" ]] || fail "the record was lost before a new one existed"
+  fi
+  issue_ticket "customer-again-$reason" >"$WORKDIR/again-$reason-create.out"
+  if ! run_client "$STALE_TREE" "$(extract_bootstrap_ticket "$WORKDIR/again-$reason-create.out")" "$STALE_MACHINE" \
+      "$WORKDIR/again-$reason.out"; then
+    cat "$WORKDIR/again-$reason.out" "$WORKDIR/again-$reason.err" >&2
+    fail "$reason: the new command did not replace the unfinished setup"
+  fi
+  [[ -s "$STALE_TREE/etc/frp/client-state.json" && ! -e "$(pending_path "$STALE_TREE")" ]] || fail "$reason: not completed"
+done
+pass "STALE_PENDING_GIVES_WAY_TO_A_NEW_COMMAND"
 
 # The live allocator is only needed by scenarios 1-3. Reap it here instead
 # of relying solely on the script EXIT trap so later helper-only scenarios

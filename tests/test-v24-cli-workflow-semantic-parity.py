@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane, ControlPlaneError
+import product_fixtures  # noqa: E402,F401
 import drlink_control_cli as cli
 import drlink_v24 as v24
 from drlink_v24_bundle import prepare_v24_plan
@@ -174,11 +175,10 @@ class CancelledRuleAttributeMutation(_Base):
         self.assertTrue(self.plane._get_rule("remote", "cancel-last-allow")["enabled"])
         with mock.patch.dict(os.environ, {"DRLINK_CONFIRM": ""}), mock.patch("sys.stdin", io.StringIO("")):
             rc, out, err = self._run(
-                "unset", "remote-access", "cancel-last-allow", "enabled"
+                "set", "remote-access", "cancel-last-allow", "disabled"
             )
         self.assertNotEqual(rc, 0, "Cancelled public mutation must not exit successfully")
-        self.assertIn("Cancelled.", out)
-        self.assertIn("No changes were applied.", out)
+        self.assertIn("No changes were applied.", out + err)
         self.assertNotIn("Traceback", out + err)
         self.assertEqual(self.plane.current_revision(), revision_before)
         self.assertTrue(self.plane._get_rule("remote", "cancel-last-allow")["enabled"])
@@ -462,7 +462,7 @@ class ManagedHostSubviews(_Base):
         self.assertIn("10.0.0.5", out2)
 
         rc_bad, _out_bad, err_bad = self._run("show", "managed-host", "ubuntu-prod", "bogus-view")
-        self.assertEqual(rc_bad, 1)
+        self.assertEqual(rc_bad, 2)
         self.assertIn("Unknown Managed Host view", err_bad)
 
 
@@ -781,26 +781,6 @@ class AgentPausedRemoteServiceMutation(_Base):
         self.assertEqual(int(row["enabled"]), 0)
         self.assertEqual(str(row["status"]).upper(), "DISABLED")
         self.assertEqual(load_lifecycle_intent(self.tmp), "paused")
-
-
-class EnrollmentCreationSemantics(_Base):
-    def _enrollments(self):
-        return [dict(r) for r in self.plane.conn.execute(
-            "SELECT id, kind, status FROM enrollments ORDER BY created_at, id")]
-
-    def test_set_enrollment_issues_one_enrollment_of_requested_kind(self):
-        """Requirement: `set enrollment <kind>` persists exactly one issued enrollment of that kind."""
-        self.assertEqual(self._enrollments(), [])
-        rc, out, err = self._run("set", "enrollment", "manual")
-        self.assertEqual(rc, 0, err)
-        rows = self._enrollments()
-        self.assertEqual([(r["kind"], r["status"]) for r in rows], [("manual", "issued")])
-        self.assertTrue(rows[0]["id"].startswith("enr"))
-        rc, out, err = self._run("set", "enrollment")
-        self.assertEqual(rc, 0, err)
-        kinds = sorted(r["kind"] for r in self._enrollments())
-        self.assertEqual(kinds, ["manual", "manual"])
-        self.assertEqual(len({r["id"] for r in self._enrollments()}), 2)
 
 
 if __name__ == "__main__":

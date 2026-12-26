@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -98,7 +99,219 @@ def load_client_state(root: Optional[str] = None, *, strict: bool = False) -> di
         return {}
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
+def _read_protected_execution_state(root=None):
+    """Read existing Linux Agent state through the owner-private boundary."""
+    if not sys.platform.startswith('linux'):
+        raise ControlPlaneError('Local execution identity provider is not qualified')
+    base = _base(root).absolute()
+    path = base / 'etc/frp/client-state.json'
+    if _client_state_path(root).absolute() != path:
+        raise ControlPlaneError('Execution state must belong to the local Agent')
+    for directory in (base, base/'etc', path.parent):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ControlPlaneError('Unsafe execution state directory')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077
+                or info.st_nlink != 1):
+            raise ControlPlaneError('Unsafe execution state ownership or mode')
+        raw = stream.read(2*1024*1024+1)
+        after = os.fstat(stream.fileno())
+        observed = path.lstat()
+        def token(st):
+            return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if len(raw)>2*1024*1024 or token(info)!=token(after) or token(after)!=token(observed):
+            raise ControlPlaneError('Execution state changed during read')
+    def unique(items):
+        result = {}
+        for key,value in items:
+            if key in result:
+                raise ValueError('duplicate state key')
+            result[key] = value
+        return result
+    try:
+        state = json.loads(raw,object_pairs_hook=unique)
+        if (not isinstance(state,dict) or type(state.get('schema_version',1)) is not int
+                or state.get('schema_version',1)!=1 or not isinstance(state.get('services',{}),dict)):
+            raise ValueError('unsupported state')
+        machine = state.get('machine_id') or state.get('id')
+        if not isinstance(machine,str) or not machine or len(machine)>128:
+            raise ValueError('missing enrolled identity')
+    except (ValueError,TypeError,UnicodeError) as exc:
+        raise ControlPlaneError('Invalid local execution state') from exc
+    return path,state,machine
+
+
+def load_approved_agent_execution(root=None):
+    """Return only the approved identity for this existing enrolled Agent."""
+    _,state,machine = _read_protected_execution_state(root)
+    return _approved_profile_from_state(state,machine)
+
+
+UEI_SECURITY_FLOOR = 2
+
+
+def agent_execution_floor_required(state_path):
+    path=Path(state_path)
+    try:
+        path.lstat()
+    except FileNotFoundError:return False
+    if not path.is_file() or path.is_symlink():
+        raise ControlPlaneError("Unsafe Agent state for execution floor")
+    def unique(items):
+        result={}
+        for key,value in items:
+            if key in result:raise ValueError("duplicate state key")
+            result[key]=value
+        return result
+    try:state=json.loads(path.read_text(encoding="utf-8"),object_pairs_hook=unique)
+    except (OSError,ValueError,UnicodeError) as exc:
+        raise ControlPlaneError("Unable to verify Agent execution floor") from exc
+    if not isinstance(state,dict):raise ControlPlaneError("Invalid Agent state")
+    return "execution_identity" in state
+
+
+def assert_agent_execution_candidate_compatible(state_path,candidate,*,bundle=False):
+    from drlink_control_db import assert_execution_candidate_contract
+    if agent_execution_floor_required(state_path):
+        assert_execution_candidate_contract(candidate,"agent",bundle=bundle)
+
+
+def assert_agent_execution_payload_compatible(state_path,payload):
+    """Keep approved/withdrawn Agent state out of incompatible software."""
+    from drlink_control_db import payload_floor_constant
+    if not agent_execution_floor_required(state_path):return
+    lib=Path(payload)/"usr/local/lib/drlink"
+    if min(payload_floor_constant(lib/name) for name in ("drlink_v24_runtime.py","drlink_ai_agent.py"))<UEI_SECURITY_FLOOR:
+        raise ControlPlaneError("UEI_SECURITY_FLOOR: incompatible Agent execution payload; no downgrade or rollback allowed")
+
+
+def _approved_agent_record(state,machine):
+    import drlink_v24 as v24
+    import hashlib,re
+    if "execution_identity" not in state:
+        return None
+    record=state["execution_identity"]
+    # Earlier source checkpoints stored null on withdrawal. Retain denial
+    # and derive a distinct review token, never mistake it for first setup.
+    if record is None:
+        return {"machine_id":machine,"generation":hashlib.sha256(
+            ("withdrawn-agent:"+machine).encode()).hexdigest(),"profile":None}
+    if (not isinstance(record,dict) or set(record) not in
+            ({"machine_id","profile"},{"machine_id","generation","profile"})
+            or record["machine_id"]!=machine):
+        raise ControlPlaneError("Execution approval belongs to a different Agent")
+    profile=record["profile"]
+    if profile is not None:
+        profile=v24.normalize_approved_execution_profile(profile)
+    generation=record.get("generation",profile["generation"] if profile else None)
+    if (not isinstance(generation,str) or not re.fullmatch("[0-9a-f]{64}",generation)
+            or profile is not None and profile["generation"]!=generation):
+        raise ControlPlaneError("Invalid Agent execution approval generation")
+    return {"machine_id":machine,"generation":generation,"profile":profile}
+
+
+def load_agent_execution_record(root=None):
+    _,state,machine=_read_protected_execution_state(root)
+    return _approved_agent_record(state,machine)
+
+
+def agent_execution_report(root=None):
+    """What the Server tells its operator about the approval here; None when it cannot be read."""
+    from drlink_mcp_full_control import approved_accounts
+    try:
+        record=load_agent_execution_record(root)
+        if record is None:
+            return {"state":"none","refused":{}}
+        if not record["profile"]:
+            return {"state":"withdrawn","refused":{}}
+        return {"state":"approved","refused":approved_accounts(record["profile"])[1]}
+    except (ControlPlaneError,OSError,ValueError,KeyError):
+        return None
+
+
+def _approved_profile_from_state(state,machine):
+    record=_approved_agent_record(state,machine)
+    return record["profile"] if record else None
+
+
+def _execution_approval_lock(path):
+    """Innermost Agent lock: held for one read-and-write of the state, nothing else."""
+    from frp_control_locks import ExclusiveFileLock
+    return ExclusiveFileLock(path.with_name('client-execution-approval.lock'))
+
+
+def _write_agent_state_keeping_approval(path, data, *, text=None):
+    """Write Agent state built from an earlier read without reviving its approval.
+
+    Only persist_approved_agent_execution changes execution_identity. A runtime
+    apply, its rollback and a snapshot restore keep the record that is on disk
+    at write time. An unreadable file holds no record.
+    ``text`` is written byte for byte when its record still matches that one.
+    """
+    key, missing = 'execution_identity', object()
+    with _execution_approval_lock(path):
+        try:
+            live = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+        except ValueError:
+            live = {}
+        if data.get(key, missing) != live.get(key, missing):
+            data = dict(data)
+            data.pop(key, None)
+            if key in live:
+                data[key] = live[key]
+            text = None
+        if text is None:
+            _atomic_write_json(path, data)
+        else:
+            _atomic_write_text(path, text)
+
+
+def persist_approved_agent_execution(root, profile, *, expected_generation):
+    """Existing local configuration transaction; caller owns reviewed setup.
+
+    Do not call from a remote execution request. Missing approval and any
+    uncertain replacement remain denied; retain unrelated service state.
+    """
+    import drlink_v24 as v24
+    import drlink_mcp_full_control as full
+    from frp_control_locks import ExclusiveFileLock
+    if os.geteuid()!=0:
+        raise ControlPlaneError('Execution setup requires the local operator')
+    path,_,_ = _read_protected_execution_state(root)
+    with ExclusiveFileLock(path.with_name('client-software-upgrade.lock')), \
+         ExclusiveFileLock(path.with_name('client-synchronize.lock')), \
+         _execution_approval_lock(path):
+        path,state,machine = _read_protected_execution_state(root)
+        current = _approved_agent_record(state,machine)
+        original = json.dumps(state,sort_keys=True,separators=(',',':'))
+        if (current['generation'] if current else None)!=expected_generation:
+            raise ControlPlaneError('Execution approval changed; review current setup')
+        if profile is None:
+            import secrets
+            generation=secrets.token_hex(32)
+        else:
+            profile = v24.normalize_approved_execution_profile(profile)
+            generation=profile['generation']
+            if current is not None and generation==current['generation'] and profile!=current['profile']:
+                raise ControlPlaneError('Changed execution approval needs a new generation')
+            for name in profile['accounts']:
+                full.approved_execution_account(profile,name)
+        record={'machine_id':machine,'generation':generation,'profile':profile}
+        state['execution_identity']=record
+        observed_path,observed,observed_machine = _read_protected_execution_state(root)
+        if (observed_path!=path or observed_machine!=machine or
+                json.dumps(observed,sort_keys=True,separators=(',',':'))!=original):
+            raise ControlPlaneError('Agent state changed before execution setup commit')
+        _atomic_write_json(path,state,durable=True)
+        if load_agent_execution_record(root)!=record:
+            raise ControlPlaneError('Execution approval persistence could not be verified')
+    return profile
+
+
+def _atomic_write_json(path: Path, data: dict, *, durable: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
@@ -108,7 +321,11 @@ def _atomic_write_json(path: Path, data: dict) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        if durable:
+            from frp_control_locks import durable_replace
+            durable_replace(tmp,path)
+        else:
+            os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             try:
@@ -117,7 +334,7 @@ def _atomic_write_json(path: Path, data: dict) -> None:
                 pass
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str, *, durable: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
@@ -126,7 +343,11 @@ def _atomic_write_text(path: Path, text: str) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        if durable:
+            from frp_control_locks import durable_replace
+            durable_replace(tmp,path)
+        else:
+            os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             try:
@@ -254,6 +475,9 @@ def build_desired_runtime_services(
     only_name: Optional[str] = None,
 ) -> dict:
     """Merge legacy client-state services with v2.4 Remote Services."""
+    pending_web_names={row["name"].casefold() for row in plane_db.conn.execute(
+        "SELECT name FROM agent_object_catalog WHERE kind='pending-web-publication'")}
+    pending_web_proxy_ids=pending_web_names|{remote_service_proxy_id(name).casefold() for name in pending_web_names}
     services = {}
     rows = list(
         plane_db.conn.execute(
@@ -273,7 +497,9 @@ def build_desired_runtime_services(
         # Once an enrolled/bootstrap service has been projected into the
         # canonical Agent Remote Service catalog, the DB row owns runtime
         # generation. Emitting both forms would bind the same public port twice.
-        if sid_s.strip().lower() in canonical_names:
+        if (sid_s.strip().lower() in canonical_names
+                or sid_s.strip().casefold() in pending_web_proxy_ids
+                or str(rec.get("id") or sid_s).strip().casefold() in pending_web_proxy_ids):
             continue
         # Drop prior v2.4 projections; rebuild from desired DB.
         if sid_s.startswith(V24_SERVICE_PREFIX) or rec.get("v24_remote_service"):
@@ -285,6 +511,8 @@ def build_desired_runtime_services(
     identity = None
     for row in rows:
         name = str(row["name"])
+        if name.casefold() in pending_web_names:
+            raise ControlPlaneError("Conflicting Port and FQDN Remote Service identities; synchronize before runtime apply")
         if only_name is not None and name.lower() != only_name.lower():
             continue
         proxy_id = remote_service_proxy_id(name)
@@ -1168,7 +1396,7 @@ def _apply_agent_runtime_serialized(
             metadata_updated = state != new_state
             if metadata_updated:
                 artifacts_written = True
-                _atomic_write_json(prev_state_path, new_state)
+                _write_agent_state_keeping_approval(prev_state_path, new_state)
             if names is None:
                 mark_runtime_status(plane_db, ok=True)
             return {'ok': True, 'no_change': True, 'metadata_updated': metadata_updated,
@@ -1212,7 +1440,7 @@ def _apply_agent_runtime_serialized(
             plane_db.conn.execute(
                 'UPDATE agent_remote_services SET runtime_verified = 0 WHERE delete_pending = 0')
         artifacts_written = True
-        _atomic_write_json(prev_state_path, new_state)
+        _write_agent_state_keeping_approval(prev_state_path, new_state)
         _atomic_write_text(prev_toml, toml_text)
         if isolated_runtime:
             isolated_attempted = True
@@ -1282,10 +1510,11 @@ def _apply_agent_runtime_serialized(
                 safe_toml = render_frpc_toml_text(
                     server=server, server_port=server_port, token=token,
                     host_id=host_id, services=safe_services, transport=transport,
-                    ca_file=ca_file, reload_admin=hot_reload_admin)
+                    ca_file=ca_file, reload_admin=hot_reload_admin,
+                    customer_proxy=customer_proxy)
                 validate_frpc_toml_text(safe_toml)
                 _atomic_write_text(prev_toml, safe_toml)
-                _atomic_write_json(prev_state_path, safe_state)
+                _write_agent_state_keeping_approval(prev_state_path, safe_state)
             except Exception:
                 recovery_errors.append("restrictive configuration could not be persisted")
             try:
@@ -1304,7 +1533,8 @@ def _apply_agent_runtime_serialized(
         rollback_error = ""
         try:
             if artifacts_written and backup_state is not None:
-                _atomic_write_text(prev_state_path, backup_state)
+                _write_agent_state_keeping_approval(
+                    prev_state_path, json.loads(backup_state), text=backup_state)
             if artifacts_written and backup_toml is not None:
                 _atomic_write_text(prev_toml, backup_toml)
             if isolated_attempted and backup_toml is not None:
@@ -1534,6 +1764,57 @@ def desired_runtime_drift(
     return bool(desired) and record != desired
 
 
+TARGET_PROBE_SECONDS = 300.0
+_target_answered = {}  # (host, port) of a target on another host -> when it last answered
+
+
+def _listens_locally(host, port):
+    """True when the kernel lists a listener for this loopback target (no connection is made)."""
+    import ipaddress
+    try:
+        address = ipaddress.ip_address('127.0.0.1' if host == 'localhost' else host)
+        if not address.is_loopback:
+            return False
+        for table in ('/proc/net/tcp', '/proc/net/tcp6'):
+            with open(table, encoding='ascii') as lines:
+                for line in lines:
+                    fields = line.split()
+                    if fields[3] != '0A' or int(fields[1].rpartition(':')[2], 16) != port:
+                        continue
+                    raw = bytes.fromhex(fields[1].rpartition(':')[0])
+                    words = b''.join(raw[i:i + 4][::-1] if sys.byteorder == 'little' else raw[i:i + 4]
+                                     for i in range(0, len(raw), 4))
+                    bound = ipaddress.ip_address(words)
+                    bound = getattr(bound, 'ipv4_mapped', None) or bound
+                    if bound == address or (bound.is_unspecified and (bound.version == address.version
+                                                                      or bound.version == 6)):
+                        return True
+    except (OSError, ValueError, IndexError):
+        return False
+    return False
+
+
+def target_answers(host, port):
+    """Whether something accepts connections at a published target.
+
+    A registered proxy says nothing about its target. A local target is looked up, so its service sees no
+    connection. A target on another host is connected to at most every TARGET_PROBE_SECONDS while it answers,
+    and counts as gone only after two attempts.
+    """
+    host, port = str(host), int(port)
+    if _listens_locally(host, port):
+        return True
+    now, key = time.monotonic(), (host, port)
+    if now - _target_answered.get(key, float('-inf')) < TARGET_PROBE_SECONDS:
+        return True
+    from drlink_v24 import _probe_tcp
+    if _probe_tcp(host, port, 1.0) or _probe_tcp(host, port, 1.0):
+        _target_answered[key] = now
+        return True
+    _target_answered.pop(key, None)
+    return False
+
+
 def verified_remote_service_status(
     plane_db, name: str, *, root: Optional[str] = None,
     allow_unverified: bool = False,
@@ -1598,15 +1879,7 @@ def verified_remote_service_status(
     # stale success from a previous process generation.
     if not _current_runtime_ready(actual_root, host_id, {proxy_id: record}):
         return 'DEGRADED', 'Runtime proxy is not ready in the active generation.'
+    if not target_answers(record['local_ip'], record['local_port']):
+        from drlink_v24 import DESTINATION_UNREACHABLE_REASON
+        return 'DEGRADED', DESTINATION_UNREACHABLE_REASON
     return 'HEALTHY', ''
-
-
-def remove_remote_service_from_runtime(
-    plane_db,
-    name: str,
-    *,
-    root: Optional[str] = None,
-) -> dict:
-    """Remove one Remote Service proxy and re-apply runtime."""
-    # Desired row may already be deleted; temporarily ensure absence then reconcile.
-    return apply_agent_runtime(plane_db, root=root)

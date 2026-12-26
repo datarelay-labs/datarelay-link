@@ -55,18 +55,17 @@ class DualRoleHarness:
 
 def _write_server_tree(root: Path, *, public_hostname: str, public_ip: str) -> None:
     (root / "etc/drlink").mkdir(parents=True, exist_ok=True)
-    (root / "etc/drlink/config.json").write_text('{"role":"server"}\n', encoding="utf-8")
     (root / "etc/frp").mkdir(parents=True, exist_ok=True)
     cfg = {
         "public_hostname": public_hostname,
         "public_ip": public_ip,
-        "bind_port": 7000,
+        "role": "server",
     }
     (root / "etc/frp/frps.toml").write_text(
         'bindPort = 7000\n# public_hostname=%s\n' % public_hostname,
         encoding="utf-8",
     )
-    (root / "etc/frp/server-config.json").write_text(json.dumps(cfg) + "\n", encoding="utf-8")
+    (root / "etc/drlink/config.json").write_text(json.dumps(cfg) + "\n", encoding="utf-8")
 
 
 def _write_agent_tree(root: Path, *, machine_id: str, hostname: str) -> tuple[str, str, str]:
@@ -97,6 +96,7 @@ def _write_agent_tree(root: Path, *, machine_id: str, hostname: str) -> tuple[st
 def create_server_only(*, public_hostname: str = "remote.xdr.ooo") -> DualRoleHarness:
     import drlink_v24 as v24
     from drlink_control_plane import ControlPlane
+    import product_fixtures  # noqa: E402,F401
 
     server_tmp = Path(tempfile.mkdtemp(prefix="hux-srv-"))
     agent_tmp = Path(tempfile.mkdtemp(prefix="hux-agt-unused-"))
@@ -149,6 +149,7 @@ def create_dual_with_mgmt(*, public_hostname: str = "remote.xdr.ooo", hostname: 
     import drlink_v24 as v24
     import drlink_mgmt_sync as mgmt
     from drlink_control_plane import ControlPlane
+    import product_fixtures  # noqa: E402,F401
 
     server_tmp = Path(tempfile.mkdtemp(prefix="hux-dual-srv-"))
     agent_tmp = Path(tempfile.mkdtemp(prefix="hux-dual-agt-"))

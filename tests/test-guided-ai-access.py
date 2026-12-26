@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""``set ai-access`` for people, and the readiness it shows: always what the real decision says."""
+import itertools
+import json
+import os
+import pwd
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "tests")]
+import drlink_ai_access_setup as access  # noqa: E402
+import drlink_ai_readiness as readiness  # noqa: E402
+import drlink_v24 as v24  # noqa: E402
+import drlink_v24_cli as cli  # noqa: E402
+import drlink_v24_wizard as wizard  # noqa: E402
+from drlink_control_db import ControlPlaneError  # noqa: E402
+from drlink_control_plane import ControlPlane  # noqa: E402
+import product_fixtures  # noqa: E402,F401
+
+A, B, C = "a" * 32, "b" * 32, "c" * 32
+NEW = "New"
+
+
+def account(name, uid, root=None, admin=False):
+    home = root or "/home/" + name
+    return {"identity": {"name": name, "uid": uid, "gid": uid, "home": home, "groups": [uid], "shell": "/bin/sh", "source": "a" * 64},
+            "administrative": admin, "roots": [home], "cwd": home}
+
+
+def profile(*accounts):
+    return {"version": 1, "generation": "b" * 64, "default": accounts[0]["identity"]["name"],
+            "accounts": {a["identity"]["name"]: a for a in accounts}}
+
+
+class Setup(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="drlink-ai-access-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "etc/drlink").mkdir(parents=True)
+        self.registry = self.tmp / "var/lib/drlink/registry.json"
+        self.registry.parent.mkdir(parents=True)
+        self.registry.write_text(json.dumps({"schema_version": 2, "reserved": [], "groups": {}, "clients": {}}))
+        (self.tmp / "etc/drlink/config.json").write_text(json.dumps({
+            "role": "server", "registry_file": "/var/lib/drlink/registry.json", "port_start": 6000, "port_end": 6098}))
+        patch = mock.patch.dict(os.environ, {"FRP_DEPLOY_TEST_ROOT": str(self.tmp), "DRLINK_TEST_ROOT": str(self.tmp),
+                                             "DRLINK_SKIP_ACTIVATION": "1"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        os.environ.pop("DRLINK_CONFIRM", None)
+        self.plane = ControlPlane(str(self.tmp))
+        self.addCleanup(self.plane.close)
+        v24.ensure_v2_schema(self.plane.conn)
+        self.identity("codex")
+
+    def identity(self, name, state="verified"):
+        self.plane.set_ai_principal(name)
+        self.plane.conn.execute("UPDATE ai_principals SET credential_status=?,enabled=1 WHERE name=?", (state, name))
+        self.plane.conn.commit()
+
+    def host(self, machine, name, approved=None, platform="linux"):
+        self.plane.upsert_client(machine, label=name, hostname=name, connected=True)
+        data = json.loads(self.registry.read_text())
+        data["clients"][machine] = {"label": name, "hostname": name, "services": {}, "group_ids": []}
+        self.registry.write_text(json.dumps(data))
+        self.plane.record_agent_platform(machine, platform)
+        self.approve(machine, approved)
+
+    def approve(self, machine, approved):
+        self.generation = getattr(self, "generation", 0) + 1
+        approved = dict(approved, generation="%064x" % self.generation) if approved else None
+        self.plane.record_uei_executor(machine, enrollment="c" * 64, profile=approved,
+                                       worker="native-job-v1" if approved else None)
+
+    def guided(self, answers, name=None, run=None):
+        shown = StringIO()
+        io = wizard.ScriptedIO(list(answers))
+        io.out = SimpleNamespace(append=shown.write)
+        with redirect_stdout(shown), mock.patch.object(wizard, "_WIZARD_IO", io):
+            code = (run or (lambda: wizard.run_wizard(self.plane, "ai-access", name)))()
+        self.assertEqual(io._idx, len(io.answers), "answers left over after:\n" + shown.getvalue()[-1800:])
+        return code, shown.getvalue()
+
+    def rules(self):
+        return [row["name"] for row in self.plane.conn.execute("SELECT name FROM ai_policy_rules ORDER BY name")]
+
+    def rule(self, name):
+        return self.plane.conn.execute("SELECT * FROM ai_policy_rules WHERE name=?", (name,)).fetchone()
+
+    def decide(self, identity, host, capability, operand=None, **extra):
+        client = next((c for n, c in readiness.managed_hosts(self.plane) if n == host), None)
+        approved = readiness.reported_profile(client)
+        return v24.resolve_ai_execution_grant(self.plane, identity=identity, destination=host, capability=capability, operand=operand,
+                                              local_accounts=list(approved["accounts"]) if approved else [], approved_profile=approved, **extra)
+
+
+class Flow(Setup):
+    def test_individual_host_with_two_questions_and_a_rule_name_of_its_own(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.host(B, "test02", profile(account("ops", 1001)))
+        # identity, Individual Managed Host, test01, Run Commands, Apply
+        code, text = self.guided(["1", "3", "1", "2", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.rules(), ["codex-test01-run"])
+        self.assertEqual(v24.ai_rule_execution(self.rule("codex-test01-run")), {"mode": "host-default"})
+        self.assertRegex(text, r"test01\s+Allowed\s+dev\s+READY")
+        self.assertIn("the directories approved on each host", text)
+        self.assertEqual(self.decide("codex", "test01", "exec", "/home/dev")["account"], "dev")
+        self.assertEqual(self.decide("codex", "test02", "exec", "/home/ops")["action"], "DENY")
+        self.assertEqual(self.decide("codex", "test01", "write_file", "/home/dev/x")["action"], "DENY")
+
+    def test_the_directories_stay_those_that_the_host_approved(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.guided(["1", "3", "1", "3", "1"])
+        self.assertEqual(v24.list_ai_policy_path_scopes(self.plane, "codex-test01-manage"), ["/**"])
+        self.assertEqual(self.decide("codex", "test01", "read_file", "/home/dev/x")["action"], "ALLOW")
+        for outside in ("/etc/shadow", "/home/other/x", "/home/dev/../other/x"):
+            self.assertEqual(self.decide("codex", "test01", "read_file", outside)["action"], "DENY", outside)
+
+    def test_no_verified_identity_leads_to_the_connection_and_creates_no_rule_without_it(self):
+        self.identity("codex", "missing")
+        self.host(A, "test01", profile(account("dev", 1000)))
+        with mock.patch.object(wizard, "run_ai_identity_wizard", return_value=0) as connect:
+            code, text = self.guided(["1", "2", "claude-a"])
+        connect.assert_called_once()
+        self.assertEqual((code, self.rules()), (0, []))
+        self.assertIn("None is verified yet", text)
+        self.assertIn("Finish the sign-in in the AI client, then: sudo drlink set ai-access", text)
+
+        def sign_in(plane, name, **_kw):
+            self.identity(name)
+            return 0
+        with mock.patch.object(wizard, "run_ai_identity_wizard", side_effect=sign_in):
+            code, text = self.guided(["1", "2", "claude-a", "2", "1", "1"])
+        self.assertEqual(self.rules(), ["claude-a-all-hosts-read"], text)
+
+    def test_group_made_in_the_flow_and_membership_decides_without_a_rule_change(self):
+        for machine, name in ((A, "test01"), (B, "test02")):
+            self.host(machine, name, profile(account("dev", 1000)))
+        self.identity("claude")
+        # codex: group A with test01; claude: group B with test02
+        self.guided(["2", "4", "1", "group-a", "1", "2", "1"])
+        self.guided(["1", "4", "2", "group-b", "2", "2", "1"])
+        self.assertEqual(self.rules(), ["claude-group-b-run", "codex-group-a-run"])
+        want = {("codex", "test01"): "ALLOW", ("codex", "test02"): "DENY", ("claude", "test01"): "DENY", ("claude", "test02"): "ALLOW"}
+        for (who, host), action in want.items():
+            self.assertEqual(self.decide(who, host, "exec", "/home/dev")["action"], action, (who, host))
+        version = self.rule("codex-group-a-run")["row_version"]
+        group = next(gid for gid, name in v24.list_ai_managed_host_groups(self.plane).items() if name == "group-a")
+        access._group_tool(self.plane, "add-member", "--yes", B, group)
+        self.assertEqual(self.decide("codex", "test02", "exec", "/home/dev")["action"], "ALLOW")
+        access._group_tool(self.plane, "remove-member", B, group)
+        self.assertEqual(self.decide("codex", "test02", "exec", "/home/dev")["action"], "DENY")
+        self.assertIn("It is not in the group of Rule codex-group-a-run", readiness.explain_denial(self.plane, "codex", "test02"))
+        self.assertEqual(self.rule("codex-group-a-run")["row_version"], version)
+
+    def test_cancel_and_back_store_nothing(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        code, text = self.guided(["1", "4", "1", "new-group", "1", "2", "3"])
+        self.assertEqual((code, self.rules(), v24.list_ai_managed_host_groups(self.plane)), (0, [], {}))
+        # Back from the permissions to another target
+        self.guided(["1", "2", "0", "3", "1", "1", "1"])
+        self.assertEqual(self.rules(), ["codex-test01-read"])
+
+    def test_an_administrator_is_never_chosen_without_being_named(self):
+        self.host(A, "test01", profile(account("root", 0, "/root", admin=True), account("dev", 1000)))
+        code, text = self.guided(["1", "2", "2", "1"])     # all hosts, Run Commands
+        self.assertIn("DEFAULT ACCOUNT IS AN ADMINISTRATOR", text)
+        self.assertEqual(self.decide("codex", "test01", "exec", "/root")["action"], "DENY")
+        code, text = self.guided(["1", "1", "3", "1", "2", "root", "n", "1"])
+        self.assertIn("ADMINISTRATOR: this Rule names an account with full rights", text)
+        self.assertEqual(self.decide("codex", "test01", "exec", "/root", run_as="root")["action"], "ALLOW")
+
+    def test_change_an_existing_rule_shows_before_and_after_and_keeps_its_own_permission_object(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        v24.set_permission_object(self.plane, "profile-read-only", permissions=["host-info"], oneshot=True)
+        self.guided(["1", "3", "1", "1", "1"])
+        self.assertEqual(sorted(v24.expand_permissions(self.plane, "profile-read-only")), ["host-info"])
+        self.assertEqual(sorted(v24.expand_permissions(self.plane, "profile-read-only-2")), sorted(readiness.READ_ONLY))
+        # What broadens access asks once more after the Review
+        code, text = self.guided(["2", "3", "2", "1", "y"], name="codex-test01-read")
+        self.assertEqual(code, 0, text)
+        self.assertIn("run commands", text)
+        self.assertEqual(self.decide("codex", "test01", "exec", "/home/dev")["action"], "ALLOW", text)
+
+
+class Readiness(Setup):
+    def test_it_agrees_with_the_real_decision_in_every_combination(self):
+        profiles = {"ordinary": profile(account("dev", 1000)), "admin": profile(account("root", 0, "/root", admin=True)), "none": None}
+        permissions = {"read": readiness.READ_ONLY, "run": readiness.READ_ONLY | {"command-exec"}, "info": {"host-info"}}
+        for key, wanted in permissions.items():
+            v24.set_permission_object(self.plane, "p-" + key, permissions=sorted(wanted), oneshot=True)
+        self.host(A, "test01")
+        checked = 0
+        for (kind, approved), key, execution, paths in itertools.product(
+                profiles.items(), permissions, ({"mode": "host-default"}, {"accounts": ["dev"], "default": "dev"},
+                                                {"accounts": ["root"], "default": "root"}), (["/**"], ["/srv/**"], ["/home/dev/**"])):
+            if key == "info" and execution != {"mode": "host-default"} or key == "read" and execution.get("default") == "root":
+                continue        # such a Rule cannot be stored
+            self.approve(A, profile(account("dev", 1000), account("root", 0, "/root", admin=True)))
+            v24.set_ai_access_rule(self.plane, "matrix", mode="whitelist", source="codex", destination="test01", permission="p-" + key,
+                                   paths=paths, execution=execution, enabled=True, oneshot=True, confirm=True)
+            self.approve(A, approved)
+            entry, = readiness.rule_readiness(self.plane, self.rule("matrix"))
+            if key == "info":       # needs no account; the inventory answers it
+                self.assertEqual(entry["state"], readiness.READY)
+                v24.unset_ai_access_rule(self.plane, "matrix", confirm=True)
+                continue
+            capability, operand = ("exec", None) if key == "run" else ("list_processes", None)
+            if key == "run" and approved:
+                operand = approved["accounts"].get(entry["run_as"], {}).get("cwd") or "/nonexistent"
+            decision = self.decide("codex", "test01", capability, operand)
+            action = decision["action"]
+            with self.subTest(kind=kind, permission=key, execution=execution, paths=paths, state=entry["state"]):
+                if entry["state"] == readiness.READY:
+                    self.assertEqual(action, "ALLOW", decision)
+                elif not (key == "read" and entry["state"] == "NO COMMON DIRECTORY"):   # processes need no directory
+                    self.assertEqual(action, "DENY")
+            checked += 1
+            v24.unset_ai_access_rule(self.plane, "matrix", confirm=True)
+        self.assertGreater(checked, 40)
+
+    def test_each_reason_has_its_own_words_and_one_next_step(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.host(B, "win", None, platform="windows")
+        self.host(C, "mac", None, platform="macos")
+        self.guided(["1", "2", "2", "1"])
+        name = self.rules()[0]
+
+        def shown():
+            return readiness.show_rule_readiness(self.plane, self.rule(name))
+        self.assertRegex(shown(), r"test01\s+Allowed\s+dev\s+READY")
+        self.assertRegex(shown(), r"mac\s+Denied\s+-\s+NOT SUPPORTED ON MACOS")
+        self.assertRegex(shown(), r"win\s+Denied\s+-\s+WINDOWS NEEDS ITS OWN RULE")
+        self.approve(A, None)
+        self.assertIn("LOCAL APPROVAL WITHDRAWN", shown())
+        self.assertIn("Next on test01: sudo drlink system execution", shown())
+        self.plane.conn.execute("DELETE FROM system_meta WHERE key LIKE 'ai_execution_ended:%'")
+        self.assertIn("LOCAL APPROVAL REQUIRED", shown())
+        self.approve(A, profile(account("dev", 1000)))
+        self.plane.upsert_client(A, label="test01", hostname="test01", connected=False)
+        self.assertIn("HOST OFFLINE", shown())
+        for sql, words in (("UPDATE ai_principals SET credential_status='missing'", "not authenticated"),
+                           ("UPDATE ai_principals SET credential_status='verified'", ""),
+                           ("UPDATE ai_policy_rules SET enabled=0", "The Rule is disabled")):
+            self.plane.conn.execute(sql)
+            self.assertIn(words, shown())
+
+    def test_a_changed_account_is_told_from_a_missing_approval(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.guided(["1", "3", "1", "2", "1"])
+        row = self.rule("codex-test01-run")
+        reason = "the account changed after its approval (UID)"
+        self.plane.record_agent_execution(A, {"state": "approved", "refused": {"dev": reason}})
+        text = readiness.show_rule_readiness(self.plane, row)
+        self.assertRegex(text, r"test01\s+Allowed\s+dev\s+ACCOUNT CHANGED")
+        self.assertIn("Next on test01: sudo drlink system execution\ndev: %s." % reason, text)
+        self.approve(A, None)
+        self.assertIn("ACCOUNT CHANGED", readiness.show_rule_readiness(self.plane, row))
+        self.plane.record_agent_execution(A, {"state": "withdrawn", "refused": {}})
+        self.assertIn("LOCAL APPROVAL WITHDRAWN", readiness.show_rule_readiness(self.plane, row))
+        self.approve(A, profile(account("dev", 1000)))
+        self.plane.record_agent_execution(A, {"state": "approved", "refused": {}})
+        self.assertRegex(readiness.show_rule_readiness(self.plane, row), r"test01\s+Allowed\s+dev\s+READY")
+
+    def test_the_report_of_an_agent_is_bounded_text(self):
+        self.host(A, "test01")
+        self.plane.record_agent_execution(A, {"state": "approved", "refused": {"a\x1b[31m" * 40: "x\x07" * 900}})
+        stored = self.plane.conn.execute("SELECT value FROM system_meta WHERE key=?", ("agent_execution:" + A,)).fetchone()[0]
+        self.assertLess(len(stored), 700)
+        self.assertNotIn("\\u0007", stored)
+        for wrong in (None, [], {"state": "root"}, "approved"):
+            self.plane.record_agent_execution(B, wrong)
+        self.assertIsNone(self.plane.conn.execute("SELECT 1 FROM system_meta WHERE key=?", ("agent_execution:" + B,)).fetchone())
+
+    def test_ready_is_told_from_an_operation_that_really_ran(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.guided(["1", "3", "1", "2", "1"])
+        row = self.rule("codex-test01-run")
+        self.assertRegex(readiness.show_rule_readiness(self.plane, row), r"Last real operation .*\n  test01: none yet")
+        self.plane.record_ai_activity(principal="codex", endpoint="test01", capability="exec", result="DISPATCHING")
+        self.plane.record_ai_activity(principal="codex", endpoint="test01", capability="exec", result="ALLOW")
+        self.assertRegex(readiness.show_rule_readiness(self.plane, row), r"  test01: \S+ exec succeeded")
+        # What `system diagnostics mcp` really prints
+        import frp_doctor
+        self.plane.conn.commit()
+        text = frp_doctor.run_doctor(str(self.tmp), {}, skip_network=True, scope="mcp")[0]
+        self.assertRegex(text, r"mcp_ai_access +INFO \S+ 1 of 1 AI Access target\(s\) ready")
+        self.assertRegex(text, r"Rule codex-test01-run\n(.*\n)*? +test01 +Allowed +dev +READY")
+
+    def test_shown_by_the_commands_people_use(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.guided(["1", "3", "1", "2", "1"])
+        for words in (["ai-access", "codex-test01-run"], ["ai-identity", "codex"], ["managed-host", "test01"]):
+            out = StringIO()
+            with redirect_stdout(out):
+                cli.handle_show(self.plane, words)
+            self.assertIn("READY", out.getvalue(), words)
+            self.assertIn("codex-test01-run", out.getvalue(), words)
+
+
+class LocalApproval(unittest.TestCase):
+    ME = pwd.struct_passwd(("installer", "x", 1500, 1500, "", "/home/installer", "/bin/bash"))
+    OTHER = pwd.struct_passwd(("other", "x", 1501, 1501, "", "/home/other", "/bin/bash"))
+
+    def choose(self, answers, old=None, me=ME):
+        io = wizard.ScriptedIO(answers)
+        with mock.patch.object(wizard, "_calling_account", return_value=me), \
+                mock.patch.object(wizard, "_login_accounts", return_value=[self.ME, self.OTHER]), \
+                mock.patch.object(wizard, "_home_settings", side_effect=lambda user: ("home of", user.pw_name)):
+            return wizard._choose_execution_settings(io, old), "".join(io.out)
+
+    def test_the_account_of_the_installation_comes_first_and_root_only_under_advanced(self):
+        chosen, text = self.choose(["1"])
+        self.assertEqual(chosen, ("home of", "installer"))
+        self.assertIn("1) installer", text)
+        self.assertIn("recommended", text)
+        self.assertNotIn("0) root", text)
+        self.assertEqual([line for line in text.splitlines() if "root" in line and "Advanced" not in line], [])
+        self.assertEqual(self.choose(["2", "1"])[0], ("home of", "other"))
+        self.assertIsNone(self.choose(["4"])[0])
+
+    def test_a_direct_root_login_recommends_nobody(self):
+        chosen, text = self.choose(["3"], me=None)
+        self.assertIsNone(chosen)
+        self.assertNotIn("recommended", text)
+
+    def test_keep_or_withdraw_what_is_approved(self):
+        old = {"default": "installer", "accounts": {"installer": {}}}
+        self.assertIsNone(self.choose(["1"], old)[0])
+        self.assertEqual(self.choose(["5"], old)[0], "withdraw")
+
+    def test_sudo_names_the_account_only_when_name_and_number_agree(self):
+        with mock.patch.object(wizard, "_login_accounts", return_value=[self.ME]), \
+                mock.patch("pwd.getpwnam", return_value=self.ME):
+            for uid, found in (("1500", self.ME), ("1", None), ("", None)):
+                with mock.patch.dict(os.environ, {"SUDO_USER": "installer", "SUDO_UID": uid}):
+                    self.assertEqual(wizard._calling_account(), found, uid)
+
+    def test_the_last_step_of_an_installation_never_asks_twice(self):
+        plane = SimpleNamespace(root="/")
+        approved = {"generation": "g", "profile": {"default": "installer", "accounts": {}}}
+        with mock.patch.object(wizard, "_local_execution_record", return_value=("agent", approved)), \
+                mock.patch.object(wizard, "_local_execution_store", return_value=(None, None, ControlPlaneError)), \
+                mock.patch("drlink_mcp_full_control.approved_accounts", return_value=({}, {})):
+            io = wizard.ScriptedIO([])
+            self.assertEqual(wizard._local_execution_review(plane, io, "install"), 0)
+            self.assertEqual(io.out, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

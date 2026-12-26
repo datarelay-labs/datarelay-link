@@ -6,6 +6,8 @@ on:
     tags:
       - 'v*'
   pull_request:
+    # A PR that leaves the draft state is a merge candidate: the complete suite runs on it.
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -45,12 +47,21 @@ jobs:
             exit 1
           fi
           echo "DRLINK_MCP_SDK_PYTHON=$SDK_PY" >> "$GITHUB_ENV"
+      # Both the fast PR gate and the full suite build the native MCP server.
       - name: Install pinned Rust runtime toolchain
-        if: github.event_name == 'pull_request'
         run: rustup toolchain install 1.75.0 --profile minimal --no-self-update
       - name: Fast deterministic PR gate
         if: github.event_name == 'pull_request'
         run: bash tests/run-fast-pr.sh
+      - name: Tests that need root, systemd and the real relay binaries
+        # Creates and deletes real local accounts. Runs only on this disposable hosted
+        # runner, never on a shared Link host. A skipped test fails here.
+        run: |
+          cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-server/Cargo.toml
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nginx libnginx-mod-stream
+          sudo systemctl disable --now nginx
+          sudo -E env "PATH=$PATH" GITHUB_ACTIONS=true bash tests/run-privileged.sh
       - name: Full local regression suite
         if: github.event_name != 'pull_request'
         run: ./tests/run-all.sh
@@ -89,11 +100,11 @@ jobs:
       - name: Retro-detection (defective commit vs fix)
         run: python3 tools/retro_detect.py --timeout 900
 
-  # Full functional PR CI for the v2.4 integration target or explicitly
-  # requested qualification/ branches targeting main. This is
+  # Full functional PR CI for the v2.4 integration target, for merge candidates
+  # (PRs to main that are no drafts) and for qualification/ branches. This is
   # deterministic code/portability CI, NOT ChatGPT persona-led Full User E2E.
   full-functional-v24:
-    if: github.event_name == 'pull_request' && (github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/')))
+    if: github.event_name == 'pull_request' && (github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && (!github.event.pull_request.draft || startsWith(github.head_ref, 'qualification/'))))
     name: v2.4 complete functionality
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -112,6 +123,8 @@ jobs:
           SDK_PY="$(./tests/ensure-mcp-sdk-venv.sh | tail -n 1)"
           test -x "$SDK_PY"
           echo "DRLINK_MCP_SDK_PYTHON=$SDK_PY" >> "$GITHUB_ENV"
+      - name: Install pinned Rust runtime toolchain
+        run: rustup toolchain install 1.75.0 --profile minimal --no-self-update
       - name: Run complete functional suite
         run: bash tests/run-all.sh
       - name: Check product artifacts, provenance and public metadata

@@ -61,12 +61,12 @@ class PolicyHotPath(unittest.TestCase):
         )
 
     def test_cache_verified_requests_do_not_repeat_full_integrity_scan(self):
-        original = ControlPlane.status
+        original = ControlPlane.decision_status
         calls = []
         def counting(plane):
             calls.append(1)
             return original(plane)
-        with mock.patch.object(ControlPlane, "status", counting):
+        with mock.patch.object(ControlPlane, "decision_status", counting):
             for _ in range(4):
                 decision = self._deny()
                 self.assertEqual(decision["decision"], "DENY")
@@ -105,7 +105,7 @@ class PolicyHotPath(unittest.TestCase):
             )
         finally:
             plane.close()
-        with mock.patch.object(ControlPlane, "status", wraps=ControlPlane.status) as check:
+        with mock.patch.object(ControlPlane, "decision_status", wraps=ControlPlane.decision_status) as check:
             decision = self._deny()
             self.assertEqual(decision["decision"], "DENY")
             self.assertGreater(check.call_count, 0, "mutation must recheck integrity")
@@ -114,14 +114,14 @@ class PolicyHotPath(unittest.TestCase):
         self.assertEqual(self._deny()["decision"], "DENY")
 
     def test_same_revision_sqlite_write_invalidates_verified_cache(self):
-        original = ControlPlane.status
+        original = ControlPlane.decision_status
         calls = []
         def counting(plane):
             calls.append(1)
             return original(plane)
         # SQL write with unchanged revision must invalidate the integrity cache.
         # This models cross-process WAL changes that bypass a config revision.
-        with mock.patch.object(ControlPlane, "status", counting):
+        with mock.patch.object(ControlPlane, "decision_status", counting):
             self.assertEqual(self._deny()["decision"], "DENY")
             self.assertEqual(len(calls), 0)
             writer = ControlPlane(str(self.root))
@@ -135,6 +135,55 @@ class PolicyHotPath(unittest.TestCase):
                 writer.close()
             self.assertEqual(self._deny()["decision"], "DENY")
             self.assertGreaterEqual(len(calls), 1, "same-revision WAL write must trigger full check")
+
+
+    def test_candidate_evaluation_reuses_request_local_rule_facts(self):
+        plane = ControlPlane(str(self.root), read_only=True)
+        try:
+            candidates = ["8.8.8.8", "8.8.4.4", "1.1.1.1", "9.9.9.9"]
+            with mock.patch.object(plane, "_rule_view", wraps=plane._rule_view) as view:
+                result = plane.evaluate_internet_access("127.0.0.1", "allowed.test",
+                    443, "https", candidate_ips=candidates)
+                self.assertEqual(view.call_count, 1)
+                self.assertEqual(result["authorized_candidates"], candidates)
+                self.assertEqual(result["action"], "ALLOW")
+                self.assertEqual(result["matched_rules"], ["test-allow"])
+                self.assertEqual([row["matched_rules"] for row in result["candidate_results"]],
+                                 [["test-allow"]] * 4)
+                self.assertTrue(result["traces"][0]["match"])
+                denied = plane.evaluate_internet_access("127.0.0.1", "denied.test",
+                    443, "https", candidate_ips=candidates)
+                self.assertEqual(view.call_count, 2)
+                self.assertEqual(denied["action"], "DENY")
+                self.assertEqual(denied["authorized_candidates"], [])
+                self.assertFalse(denied["traces"][0]["match"])
+            writer = ControlPlane(str(self.root))
+            try:
+                drlink_v24.set_access_rule(writer, "internet", "test-allow", mode="whitelist",
+                    source="test-source", destination="test-host", service="test-https",
+                    enabled=False, oneshot=True, confirm=True)
+                writer.compile_runtime()
+            finally:
+                writer.close()
+            result = plane.evaluate_internet_access("127.0.0.1", "allowed.test",
+                443, "https", candidate_ips=candidates)
+            self.assertEqual(result["action"], "DENY")
+            self.assertEqual(result["authorized_candidates"], [])
+            self.assertFalse(plane.conn.in_transaction)
+        finally:
+            plane.close()
+
+    def test_candidate_facts_preserve_caller_owned_transaction(self):
+        plane = ControlPlane(str(self.root), read_only=True)
+        try:
+            plane.conn.execute("BEGIN")
+            result = plane.evaluate_internet_access("127.0.0.1", "allowed.test",
+                443, "https", candidate_ips=["8.8.8.8"])
+            self.assertEqual(result["action"], "ALLOW")
+            self.assertTrue(plane.conn.in_transaction)
+            plane.conn.rollback()
+        finally:
+            plane.close()
 
     def test_legacy_psl_fallback_reuses_validated_helper(self):
         # Gateway dynamic module import can omit sibling 'lib' from sys.path.

@@ -3,6 +3,12 @@
 > **Purpose:** Identify the authoritative specification for each product area and prevent historical/internal documents from being mistaken for the current public contract.
 > **Target:** v2.4.0 development; AI Access and MCP Bridge are included in v2.4.0 product scope, even when excluded from an explicitly narrowed CLI-only test.
 
+## Native Runtime improvement roadmap and execution authority
+
+The [Data Relay Link Roadmap](DATA_RELAY_ROADMAP.md), NRA-0–6 and [Issue #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672280146), is the canonical future architecture and integrated-development plan. Product Master remains the product authority; Control Plane Architecture, Controlled Egress, Server Native MCP, AI Access MCP, Security, Windows Client Design and platform/lifecycle guides define domain boundaries. AGENTS.md governs the one-batch implementation and focused-test scheduling; E2E Execution Procedure, E2E Test Method Policy, Release Validation and Release Checklist preserve final mandatory qualification. Historical LPERF and AUD-21 evidence does not establish current installed behavior or new full-path performance.
+
+The expanded 2026-12-14 inventory is in the same NRA-0–6 section and [active packet](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672563312): NRA-1A/2A/2B/4A/3A are outstanding implementation items, NRA-5A/4B conditional. First-batch `c1414072` is historical exact-candidate evidence, not a completed expanded roadmap. [Implementation ledger](../native/drlink-egress/NRA_IMPLEMENTATION.md) records source integration and remaining work. Preserve all historical audit receipts and public CLI specifications.
+
 ## Authority order
 
 Separate intended contract from observed implementation. For intended product behavior, use the domain authority below; for what is installed or implemented, use exact candidate source, runtime and evidence. A mismatch is a tracked defect or explicitly marked pending design, not permission to revive an old behavior.
@@ -73,6 +79,7 @@ These are executable audit contracts. An unqualified trigger starts execution im
 These documents are useful for qualification but do not redefine product semantics:
 
 - [`FULL_USER_E2E_SCENARIOS.md`](FULL_USER_E2E_SCENARIOS.md) — canonical real-user black-box product-quality contract. It resolves deterministically from `datarelay-labs/datarelay-link/docs/FULL_USER_E2E_SCENARIOS.md`, starts immediately on an unqualified trigger, exercises novice/manual-free user workflows with real traffic/lifecycle/failure/recovery/performance/concurrency, accumulates findings without pausing, and updates the active Work Packet once after the run is exhausted.
+- [`performance/MCP_ACCEPTANCE.md`](performance/MCP_ACCEPTANCE.md) — approved MCP response-time limits of 2.4, their definitions and how they are measured.
 - `CLI_FEATURE_SCENARIO_RECONCILIATION.md` — canonical non-destructive Product feature ↔ canonical CLI + applicable AI/MCP support ↔ operator-workflow coherence audit. It deterministically resolves the Data Relay Link canonical path, uses runtime only for read-only evidence, never mutates product state, accumulates findings without pausing, and updates the active Work Packet only after the audit is fully exhausted. State-changing lifecycle qualification belongs to FULL_USER_E2E (116 IDs) or the independently selected CLI_ONLY_E2E (102 direct-user IDs; 14 AI/MCP-only IDs excluded), never the non-destructive FCS audit.
 - `CLI_EXHAUSTIVE_AUDIT.md` — trigger-driven black-box audit of public CLI syntax, usability, safety, workflow closure; it invokes the dedicated reconciliation contract when structural product-surface qualification is required
 - `HUMAN_UX_ADVERSARIAL_E2E.md`
@@ -156,3 +163,7 @@ CLI-only exhaustive requests execute `CLI_EXHAUSTIVE_AUDIT.md`. Retained AI/MCP 
 ## Pending owner-approved IE/AP design (2026-12-11)
 
 [Product Master](PRODUCT_MASTER.md) and [Roadmap](DATA_RELAY_ROADMAP.md) own the approved scope; [Controlled Egress](CONTROLLED_EGRESS.md), [Deployment Modes](DEPLOYMENT_MODES.md), [Security](SECURITY.md) and [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) define boundaries; CLI/installation/OS/upgrade docs describe planned UX. These sections are future behavior, not current installed capability. Existing CLI catalog and E2E IDs remain authoritative for the current candidate until implementing source and derived artifacts are reconciled. No separate design document or new proxy subsystem.
+
+## UEI document authority (P0)
+
+The [Product Master](PRODUCT_MASTER.md) and [AI Access contract](AI_ACCESS_MCP.md) define the owner-approved target; [Control Plane Architecture](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target) carries the design candidate; [Roadmap](DATA_RELAY_ROADMAP.md) and [file inventory](UEI_DOCUMENT_RECONCILIATION.md) track the mandatory all-document reconciliation before design freeze and at final qualification. Historical 2026-11-28 Server-self-only statements are not current UEI policy; installed capability claims still require exact evidence.

@@ -16,15 +16,16 @@ $libDir = Join-Path $repoRoot 'windows/lib'
 $env:FRP_WINDOWS_ROOT = $Root
 
 foreach ($mod in @(
-        'FrpPaths.ps1', 'FrpLock.ps1', 'FrpCrypto.ps1', 'FrpTls.ps1', 'FrpState.ps1', 'FrpDraft.ps1',
-        'FrpConfig.ps1', 'FrpProcess.ps1', 'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1'
+        'FrpPaths.ps1', 'FrpLock.ps1', 'FrpCrypto.ps1', 'FrpTls.ps1', 'FrpState.ps1',
+        'FrpConfig.ps1', 'FrpProcess.ps1', 'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpCustomerProxy.ps1', 'FrpWeb.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1'
     )) {
     . (Join-Path $libDir $mod)
 }
+. (Join-Path $PSScriptRoot 'entry-request.ps1')
 Initialize-FrpCryptoTypes
 
-$script:EnrollId = 'enroll-id-lock'
-$script:EnrollSecret = 'enroll-secret-lock-do-not-use'
+$script:EnrollId = '0123456789abcdef'
+$script:EnrollSecret = ('ab' * 32)
 $script:RedeemCalls = 0
 $script:EnrollCalls = 0
 
@@ -38,7 +39,8 @@ function Get-FrpCaCertificate {
 
 function Invoke-FrpHttpsJson {
     param([string]$Method, [string]$Url, [string]$Body, [hashtable]$Headers, [string]$CaPath, [int]$TimeoutSec = 30)
-    if ($Url -like '*/bootstrap/redeem') {
+    if ($Url -like '*/bootstrap/entry/request') { return (Get-FrpTestEntryRequestResponse -Body $Body) }
+    if ($Url -like '*/bootstrap/entry/redeem') {
         $script:RedeemCalls++
         if ($RedeemDelaySeconds -gt 0) { Start-Sleep -Seconds $RedeemDelaySeconds }
         return (Get-FrpCanonicalJson -Object ([ordered]@{
@@ -64,7 +66,7 @@ $rc = 99
 $errorText = ''
 try {
     $rc = [int](Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $CaSha256 `
-            -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload)
+            -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload)
 } catch {
     $rc = 98
     $errorText = [string]$_.Exception.Message

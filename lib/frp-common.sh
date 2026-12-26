@@ -50,6 +50,11 @@ frp_os() {
   esac
 }
 
+# frp_os is almost always called as $(frp_os); a cache filled inside that subshell is
+# lost, so the kernel name was asked again on every call. Fill it once when this file is
+# sourced. FRP_TEST_UNAME_S still takes precedence inside frp_os.
+_FRP_UNAME_S_CACHE="$(uname -s 2>/dev/null || printf 'Linux')"
+
 frp_is_darwin() {
   [[ "$(frp_os)" == darwin ]]
 }
@@ -319,16 +324,6 @@ frp_qualified_artifacts_py() {
   fi
 }
 
-frp_is_public_github_installer_url() {
-  local url="${1:-}"
-  case "$url" in
-    https://raw.githubusercontent.com/*/*/*/dist/bootstrap-client.sh) return 0 ;;
-    https://raw.githubusercontent.com/*/*/*/dist/bootstrap-client.ps1) return 0 ;;
-    https://github.com/fatedier/frp/*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 frp_server_local_agent_url() {
   local allocator="${1:-}" platform="${2:-linux}"
   python3 "$(frp_qualified_artifacts_py)" agent-url \
@@ -369,6 +364,30 @@ frp_default_release_sha256sums_url() {
   frp_github_raw_url SHA256SUMS
 }
 
+frp_verify_release_signature() {
+  # SHA256SUMS SIGNATURE_URL WORKDIR: signed by one of the release keys this version carries.
+  local sums="$1" url="$2" work="$3" keys key
+  keys="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release-keys.pem"
+  if ! grep -qs -- '-----BEGIN PUBLIC KEY-----' "$keys"; then
+    echo "Release signature        : not checked (this version carries no release key)"
+    return 0
+  fi
+  curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 3600 --speed-limit 1024 --speed-time 60 \
+    --max-filesize 1024 -o "$work/SHA256SUMS.sig" "$url" || {
+    echo "ERROR: the signature of this release is unavailable; nothing was changed." >&2
+    return 1
+  }
+  awk -v dir="$work" '/^-----BEGIN PUBLIC KEY-----/{n++; on=1} on{print > (dir "/release-key-" n ".pem")} /^-----END/{on=0}' "$keys"
+  for key in "$work"/release-key-*.pem; do
+    if openssl dgst -sha256 -verify "$key" -signature "$work/SHA256SUMS.sig" "$sums" >/dev/null 2>&1; then
+      echo "Release signature        : verified"
+      return 0
+    fi
+  done
+  echo "ERROR: no release key of this version signed this release; nothing was changed." >&2
+  return 1
+}
+
 frp_sha256sum_entry() {
   local sums_file="$1" artifact="$2"
   [[ -f "$sums_file" ]] || return 1
@@ -407,17 +426,6 @@ if (
     or port is not None and not (1 <= port <= 65535)
 ):
     raise SystemExit(1)
-PY
-}
-
-frp_url_has_source_ref() {
-  local url="${1:-}" ref="${2:-}"
-  python3 - "$url" "$ref" <<'PY'
-import sys
-from urllib.parse import unquote, urlsplit
-
-parts = [unquote(part) for part in urlsplit(sys.argv[1]).path.split("/") if part]
-raise SystemExit(0 if sys.argv[2] in parts else 1)
 PY
 }
 
@@ -576,11 +584,6 @@ PY
   return 0
 }
 
-frp_is_official_main_installer_url() {
-  local url="${1:-}"
-  [[ "$url" == "https://${FRP_GITHUB_RAW_HOST}/${FRP_GITHUB_OWNER}/${FRP_GITHUB_REPO}/main/dist/bootstrap-client.sh" ]]
-}
-
 frp_validate_release_source_metadata() {
   # Validate VERSION + release-manifest.json agreement.
   # Prints: project_version<TAB>channel<TAB>git_ref
@@ -670,40 +673,6 @@ sys.stdout.write("%s\t%s\t%s\n" % (project, channel, out_ref))
 PY
 }
 
-frp_release_manifest_path() {
-  if [[ -n "${FRP_RELEASE_MANIFEST:-}" && -f "${FRP_RELEASE_MANIFEST}" ]]; then
-    printf '%s' "$FRP_RELEASE_MANIFEST"
-    return 0
-  fi
-  if [[ -f "${_FRP_COMMON_DIR}/../release-manifest.json" ]]; then
-    printf '%s' "${_FRP_COMMON_DIR}/../release-manifest.json"
-    return 0
-  fi
-  if [[ -f /usr/local/lib/drlink/release-manifest.json ]]; then
-    printf '%s' /usr/local/lib/drlink/release-manifest.json
-    return 0
-  fi
-  return 1
-}
-
-frp_release_artifact_sha256() {
-  local name="${1:-bootstrap-client.sh}" path
-  path="$(frp_release_manifest_path)" || return 1
-  python3 - "$path" "$name" <<'PY'
-import json, sys
-path, name = sys.argv[1], sys.argv[2]
-try:
-    data = json.loads(open(path, encoding='utf-8').read())
-except Exception:
-    raise SystemExit(1)
-art = (data.get('artifacts') or {}).get(name) or {}
-digest = str(art.get('sha256') or '').strip().lower()
-if len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
-    raise SystemExit(1)
-print(digest)
-PY
-}
-
 FRP_TEST_HARNESS_MAGIC="frp-auto-deploy-test-harness"
 
 frp_test_harness_enabled() {
@@ -766,8 +735,6 @@ frp_export_drlink_env_aliases() {
   if [[ -n "$v" ]]; then export FRP_ALLOCATOR_URL="$v"; fi
   v="${DRLINK_ALLOCATOR_CA_SHA256:-}"
   if [[ -n "$v" ]]; then export FRP_ALLOCATOR_CA_SHA256="$v"; fi
-  v="${DRLINK_BOOTSTRAP_TICKET:-}"
-  if [[ -n "$v" ]]; then export FRP_BOOTSTRAP_TICKET="$v"; fi
   v="${DRLINK_SSH_USER:-}"
   if [[ -n "$v" ]]; then export FRP_SSH_USER="$v"; fi
   v="${DRLINK_ZERO_TOUCH:-}"
@@ -925,7 +892,7 @@ frp_legacy_server_unit_is_product_owned() {
       ExecStart=*) exec_line="${line#ExecStart=}" ;;
     esac
   done <"$unit_file"
-  # Canonical product ExecStart from server/frps.service (historical + current).
+  # Canonical product ExecStart from the former frps.service and of drlink-server.service.
   case "$exec_line" in
     */usr/local/bin/frps\ -c\ /etc/frp/frps.toml|*/usr/local/bin/frps\ -c\ /etc/frp/frps.toml\ *) ;;
     /usr/local/bin/frps\ -c\ /etc/frp/frps.toml|/usr/local/bin/frps\ -c\ /etc/frp/frps.toml\ *) ;;
@@ -1271,10 +1238,12 @@ frp_atomic_install() {
   local dir tmp
   frp_require_safe_write_path "$dest" || return 1
   dir="$(dirname "$dest")"
-  mkdir -p "$dir"
-  tmp="$(mktemp "${dir}/.frp-install.XXXXXX")"
-  cp "$src" "$tmp"
-  chmod "$mode" "$tmp"
+  mkdir -p "$dir" && tmp="$(mktemp "${dir}/.frp-install.XXXXXX")" || return 1
+  if ! cp "$src" "$tmp" || ! cmp -s "$src" "$tmp" || ! chmod "$mode" "$tmp"; then
+    echo "ERROR: ${dest} could not be written" >&2
+    rm -f "$tmp"
+    return 1
+  fi
   if [[ ${EUID} -eq 0 ]]; then
     chown root:root "$tmp" 2>/dev/null || true
   fi
@@ -1349,8 +1318,8 @@ frp_write_version_file() {
       fi
     fi
   fi
-  tmp="$(mktemp "${dir}/.version.XXXXXX")"
-  {
+  tmp="$(mktemp "${dir}/.version.XXXXXX")" || return 1
+  if ! {
     printf 'PROJECT_VERSION=%s\n' "${PROJECT_VERSION}"
     printf 'FRP_VERSION=%s\n' "${FRP_VERSION}"
     printf 'RELEASE_CHANNEL=%s\n' "${channel}"
@@ -1361,8 +1330,11 @@ frp_write_version_file() {
     if [[ -n "$bundle" ]]; then
       printf 'BUNDLE_SHA256=%s\n' "$bundle"
     fi
-  } >"$tmp"
-  chmod 0644 "$tmp"
+  } >"$tmp" || ! chmod 0644 "$tmp"; then
+    echo "ERROR: ${dest} could not be written" >&2
+    rm -f "$tmp"
+    return 1
+  fi
   if [[ ${EUID} -eq 0 ]]; then
     chown root:root "$tmp" 2>/dev/null || true
   fi
@@ -1456,110 +1428,12 @@ print(json.dumps({
 PY
 }
 
-frp_registry_readiness() {
-  local registry="$1"
-  python3 - "$registry" <<'PY'
-import json, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-if not p.is_file():
-    print("none")
-    print("missing")
-    raise SystemExit(0)
-try:
-    state = json.loads(p.read_text(encoding="utf-8"))
-except Exception:
-    print("unknown")
-    print("invalid")
-    raise SystemExit(0)
-if not isinstance(state, dict):
-    print("unknown")
-    print("invalid")
-    raise SystemExit(0)
-version = state.get("schema_version")
-if version is None:
-    print("1")
-    print("incompatible")
-    raise SystemExit(0)
-print(str(version))
-if version != 2:
-    print("incompatible")
-    raise SystemExit(0)
-clients = state.get("clients", {}) or {}
-if not isinstance(clients, dict):
-    print("incompatible")
-    raise SystemExit(0)
-for client in clients.values():
-    if not isinstance(client, dict) or "ssh_port" in client or "https_port" in client:
-        print("incompatible")
-        raise SystemExit(0)
-print("ready")
-PY
-}
-
-frp_registry_counts() {
-  local registry="$1"
-  python3 - "$registry" <<'PY'
-import json, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-if not p.is_file():
-    print("0 0")
-    raise SystemExit(0)
-state = json.loads(p.read_text(encoding="utf-8"))
-clients = state.get("clients") or {}
-used = set()
-for item in state.get("reserved") or []:
-    try:
-        used.add(int(item))
-    except Exception:
-        pass
-for client in clients.values():
-    if not isinstance(client, dict):
-        continue
-    services = client.get("services") or {}
-    if not isinstance(services, dict):
-        continue
-    for svc in services.values():
-        if not isinstance(svc, dict):
-            continue
-        value = svc.get("remote_port")
-        if value:
-            try:
-                used.add(int(value))
-            except Exception:
-                pass
-print(f"{len(clients)} {len(used)}")
-PY
-}
-
 frp_valid_version() {
   local v="$1"
   printf '%s' "$v" | python3 -c '
 import re,sys
 sys.exit(0 if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", sys.stdin.read().strip()) else 1)
 '
-}
-
-frp_upstream_latest() {
-  if [[ "${FRP_STATUS_SKIP_UPSTREAM:-}" == "1" ]]; then
-    printf '%s' "unavailable"
-    return 0
-  fi
-  python3 - <<'PY'
-import json, sys, urllib.request
-url = "https://api.github.com/repos/fatedier/frp/releases/latest"
-req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "data-relay-link"})
-try:
-    with urllib.request.urlopen(req, timeout=3) as resp:
-        data = json.loads(resp.read().decode())
-    tag = str(data.get("tag_name") or "").strip()
-    if tag.startswith("v"):
-        tag = tag[1:]
-    sys.stdout.write(tag if tag else "unavailable")
-except Exception:
-    sys.stdout.write("unavailable")
-PY
 }
 
 frp_has_disk_kb() {
@@ -1745,26 +1619,31 @@ frp_write_compatible_systemd_unit() {
   local src="$1" dest="$2"
   local tmp
   if frp_systemd_supports_service_hardening && [[ -z "${_FRP_COMPAT_PYTHON_BIN:-}" ]]; then
-    install -m 0644 "$src" "$dest"
-    return 0
+    install -m 0644 "$src" "$dest" && cmp -s "$src" "$dest"
+    return
   fi
-  tmp="$(mktemp)"
+  tmp="$(mktemp)" || return 1
   if frp_systemd_supports_service_hardening; then
-    cp "$src" "$tmp"
+    cp "$src" "$tmp" && cmp -s "$src" "$tmp" || { rm -f "$tmp"; return 1; }
   else
-    grep -vE '^(NoNewPrivileges|ProtectSystem|ReadWritePaths|ReadOnlyPaths)=' "$src" >"$tmp"
+    # Without AmbientCapabilities the capability is given to the program file.
+    grep -vE '^(NoNewPrivileges|ProtectSystem|ReadWritePaths|ReadOnlyPaths|CapabilityBoundingSet)=' "$src" |
+      sed 's#^AmbientCapabilities=CAP_NET_BIND_SERVICE$#ExecStartPre=/usr/sbin/setcap cap_net_bind_service=+ep /usr/local/bin/frps#' >"$tmp" && [[ "$(tail -n1 "$tmp")" == "$(tail -n1 "$src")" ]] || { rm -f "$tmp"; return 1; }
   fi
   if [[ -n "${_FRP_COMPAT_PYTHON_BIN:-}" ]]; then
     python3 - "$tmp" "$_FRP_COMPAT_PYTHON_BIN" <<'PY' || { rm -f "$tmp"; return 1; }
 import re, sys
 from pathlib import Path
 path = Path(sys.argv[1])
-text = re.sub(r'(?m)^(ExecStart(?:Pre)?=-?)/usr/bin/python3(?=\s)',
+text = re.sub(r'(?m)^(ExecStart(?:Pre)?=-?|Environment=DRLINK_PYTHON=)/usr/bin/python3(?=\s)',
               lambda match: match.group(1) + sys.argv[2], path.read_text())
 path.write_text(text)
 PY
   fi
-  install -m 0644 "$tmp" "$dest"
+  if ! install -m 0644 "$tmp" "$dest" || ! cmp -s "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
   rm -f "$tmp"
 }
 
@@ -1995,6 +1874,11 @@ frp_server_python_package_for_module() {
       printf 'python3-acme'
       ;;
     cryptography)
+      if frp_el8_family; then
+        # Like PyYAML, the platform package belongs to Python 3.6.
+        frp_el8_cryptography_package "$(frp_target_python_mm)"
+        return
+      fi
       printf 'python3-cryptography'
       ;;
     *)
@@ -2045,6 +1929,19 @@ frp_el8_pyyaml_package() {
     *)
       echo "ERROR: no EL8 PyYAML package for Python ${mm:-unknown}." >&2
       echo "Refusing python3-pyyaml because it does not match the interpreter Data Relay Link will run." >&2
+      return 1
+      ;;
+  esac
+}
+
+frp_el8_cryptography_package() {
+  case "$1" in
+    3.8) printf 'python38-cryptography' ;;
+    3.9) printf 'python39-cryptography' ;;
+    3.11) printf 'python3.11-cryptography' ;;
+    3.12) printf 'python3.12-cryptography' ;;
+    *)
+      echo "ERROR: no EL8 cryptography package for Python ${1:-unknown}." >&2
       return 1
       ;;
   esac
@@ -2122,7 +2019,7 @@ frp_collect_missing_python_packages() {
 
 frp_is_optional_acme_python_package() {
   case "$1" in
-    python3-acme|python3-cryptography) return 0 ;;
+    python3-acme|python3*-cryptography) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -2169,18 +2066,6 @@ frp_transaction_has_required_python_package() {
   return 1
 }
 
-frp_print_missing_python_packages_error() {
-  local pkg
-  echo "ERROR: required server Python packages are missing:" >&2
-  for pkg in "${MISSING_PYTHON_PACKAGES[@]:-}"; do
-    echo "  ${pkg}" >&2
-  done
-  echo >&2
-  echo "AUTO_ACME / MCP public TLS requires distro package python3-acme" >&2
-  echo "(Ubuntu 24.04: 2.9.x; EL8 EPEL: 1.22.x+) plus python3-cryptography." >&2
-  echo "Install the packages manually and run the installer again." >&2
-}
-
 frp_print_optional_acme_python_warning() {
   local pkg
   echo "WARNING: optional AUTO_ACME Python packages are unavailable on this distro:" >&2
@@ -2210,6 +2095,11 @@ frp_ensure_rpm_acme_package_repos() {
     *) return 0 ;;
   esac
   bin="$(frp_package_manager_bin "$pm")" || return 0
+  if [[ "${FRP_NO_EXTRA_REPOSITORIES:-}" == "1" ]]; then
+    echo "The EPEL repository is not added (FRP_NO_EXTRA_REPOSITORIES=1); python3-acme has to come from a repository of yours."
+    return 0
+  fi
+  rpm -q epel-release >/dev/null 2>&1 || echo "Adding the EPEL package repository for python3-acme (FRP_NO_EXTRA_REPOSITORIES=1 leaves it out)."
   if [[ "$id" == amzn || "$id" == amazon || "$id" == amazonlinux || "$id" == amazonlinux2 ]]; then
     if frp_command_exists amazon-linux-extras; then
       frp_install_package_manager_command amazon-linux-extras enable epel >/dev/null 2>&1 || true
@@ -2217,7 +2107,8 @@ frp_ensure_rpm_acme_package_repos() {
     fi
   fi
   if ! rpm -q epel-release >/dev/null 2>&1; then
-    frp_install_package_manager_command "$bin" install -y epel-release >/dev/null 2>&1 || true
+    frp_install_package_manager_command "$bin" install -y epel-release >/dev/null 2>&1 ||
+      echo "WARNING: the EPEL repository could not be added ($bin install epel-release)" >&2
   fi
 }
 
@@ -2502,29 +2393,6 @@ frp_require_safe_write_path() {
   return 0
 }
 
-frp_safe_rm_rf() {
-  local path="${1:-}"
-  if frp_is_unsafe_delete_path "$path"; then
-    echo "ERROR: refusing unsafe recursive deletion" >&2
-    frp_emit_failure_class PATH_DELETION_REFUSED
-    return 1
-  fi
-  if [[ -L "$path" ]]; then
-    echo "ERROR: refusing to recursively delete through a symlink" >&2
-    frp_emit_failure_class SYMLINK_REFUSED
-    return 1
-  fi
-  if [[ ! -e "$path" ]]; then
-    return 0
-  fi
-  if [[ ! -d "$path" ]]; then
-    echo "ERROR: refusing recursive deletion of a non-directory" >&2
-    frp_emit_failure_class PATH_DELETION_REFUSED
-    return 1
-  fi
-  rm -rf "$path"
-}
-
 frp_durable_replace() {
   # Rename tmp over dest so both the contents and the name survive a power
   # failure: fsync the staged file, rename, then fsync the parent directory.
@@ -2560,10 +2428,12 @@ frp_atomic_write() {
   local dir tmp
   frp_require_safe_write_path "$dest" || return 1
   dir="$(dirname "$dest")"
-  mkdir -p "$dir"
-  tmp="$(mktemp "${dir}/.frp-write.XXXXXX")"
-  cat >"$tmp"
-  chmod "$mode" "$tmp"
+  mkdir -p "$dir" && tmp="$(mktemp "${dir}/.frp-write.XXXXXX")" || return 1
+  if ! cat >"$tmp" || ! chmod "$mode" "$tmp"; then
+    echo "ERROR: ${dest} could not be written" >&2
+    rm -f "$tmp"
+    return 1
+  fi
   if [[ ${EUID} -eq 0 ]]; then
     chown root:root "$tmp" 2>/dev/null || true
   fi
@@ -2572,8 +2442,11 @@ frp_atomic_write() {
 
 frp_secure_mktemp_dir() {
   local dir
-  dir="$(mktemp -d)"
-  chmod 700 "$dir"
+  # Callers write below this directory: an empty name would mean the system itself.
+  if ! dir="$(mktemp -d)" || [[ -z "$dir" || ! -d "$dir" ]] || ! chmod 700 "$dir"; then
+    echo "ERROR: no temporary directory could be created in ${TMPDIR:-/tmp}; nothing was changed." >&2
+    return 1
+  fi
   printf '%s' "$dir"
 }
 
@@ -2949,8 +2822,10 @@ frp_txn_write() {
   frp_txn_adopt_legacy_marker "$role" || return 1
   marker="$(frp_txn_marker_path "$role")" || return 1
   dir="$(dirname "$marker")"
-  mkdir -p "$dir" || return 1
-  chmod 700 "$dir" 2>/dev/null || return 1
+  # The state directory of an installed Server is open to the group of the
+  # services without root. Closing it here refused every new connection until
+  # the update came to its permission step.
+  [[ -d "$dir" ]] || { mkdir -p "$dir" && chmod 700 "$dir"; } || return 1
   tmp="$(mktemp "${dir}/.update-pending.XXXXXX")" || return 1
   python3 - "$tmp" "$operation" "$phase" "$previous" "$candidate" \
     "${FRP_TXN_RELEASE_CHANNEL:-}" "${FRP_TXN_SOURCE_REF:-}" \
@@ -3045,7 +2920,9 @@ frp_audit_emit() {
     [[ -f "${here}/frp_audit.py" ]] && py="${here}/frp_audit.py"
   fi
   [[ -n "$py" && -f "$py" ]] || return 0
-  python3 "$py" emit --event "$event" 2>/dev/null || true
+  # A fixture tree keeps its own log. The program says on stderr why a record is missing.
+  FRP_DEPLOY_TEST_ROOT="${FRP_ROLE_TEST_ROOT:-${FRP_SERVER_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}}}}}" \
+    python3 "$py" emit --event "$event" || true
 }
 
 frp_role_fs() {
@@ -3147,6 +3024,56 @@ frp_close_linux_lock_fd() {
   eval "exec ${fd}>&-"
 }
 
+# Cross-language maintenance guard: same stable inode as
+# frp_control_locks.TLS_ISSUANCE_LOCK_REL. Server-only; never wait while
+# holding a lifecycle/DB lock. Fresh installs without a state directory
+# cannot have an active TLS issuer, and must retain legacy migration order.
+frp_acquire_tls_maintenance_lock() {
+  local lock="$1" old_umask
+  local parent="${lock%/*}"
+  if [[ ! -e "$parent" && ! -L "$parent" ]]; then
+    return 0
+  fi
+  frp_require_safe_write_path "$lock" || return 1
+  if [[ ! -d "$parent" || -L "$parent" || ( -e "$lock" && ! -f "$lock" ) ]]; then
+    echo "ERROR: unsafe TLS maintenance lock path." >&2
+    return 1
+  fi
+  old_umask="$(umask)"
+  umask 077
+  if ! frp_open_linux_lock_fd "$lock"; then
+    umask "$old_umask"
+    echo "ERROR: cannot open TLS maintenance lock." >&2
+    return 1
+  fi
+  umask "$old_umask"
+  FRP_TLS_MAINTENANCE_LOCK_FD="$FRP_LINUX_LOCK_FD"
+  if ! python3 - "$FRP_TLS_MAINTENANCE_LOCK_FD" <<'PYTLSLOCK'
+import fcntl, sys
+try:
+    fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    raise SystemExit(1)
+PYTLSLOCK
+  then
+    frp_close_linux_lock_fd "$FRP_TLS_MAINTENANCE_LOCK_FD"
+    unset FRP_TLS_MAINTENANCE_LOCK_FD
+    echo "ERROR: TLS issuance or maintenance in progress; retry later." >&2
+    return 1
+  fi
+}
+
+frp_release_tls_maintenance_lock() {
+  if [[ -n "${FRP_TLS_MAINTENANCE_LOCK_FD:-}" ]]; then
+    python3 - "$FRP_TLS_MAINTENANCE_LOCK_FD" <<'PYTLSUNLOCK' 2>/dev/null || true
+import fcntl, sys
+fcntl.flock(int(sys.argv[1]), fcntl.LOCK_UN)
+PYTLSUNLOCK
+    frp_close_linux_lock_fd "$FRP_TLS_MAINTENANCE_LOCK_FD"
+    unset FRP_TLS_MAINTENANCE_LOCK_FD
+  fi
+}
+
 frp_acquire_host_role_directory_lock() {
   local lock_dir="${1:-$(frp_host_role_lock_path)}.dir"
   if [[ -L "$lock_dir" || ( -e "$lock_dir" && ! -d "$lock_dir" ) ]]; then
@@ -3154,9 +3081,29 @@ frp_acquire_host_role_directory_lock() {
     return 1
   fi
   if [[ -d "$lock_dir" ]]; then
-    local pid
+    local pid takeover
     pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
-    echo "ERROR: shared host-role directory lock exists (owner PID ${pid:-unknown}); inspect and clear it only after confirming no lifecycle operation is active." >&2
+    if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || ps -p "$pid" >/dev/null 2>&1; then
+      echo "ERROR: another Server or Agent installation/update holds ${lock_dir} (process ${pid:-unknown})." >&2
+      echo "If no installation or update runs, remove that directory and try again." >&2
+      return 1
+    fi
+    # Its owner was killed. One of several waiting installers takes the lock over, and only if the
+    # dead owner is still named in it: the directory itself never goes away in between.
+    takeover="${lock_dir}.takeover"
+    if ! mkdir -m 700 "$takeover" 2>/dev/null; then
+      echo "ERROR: another Server or Agent installation/update is already running." >&2
+      echo "If none runs, remove ${lock_dir} and ${takeover} and try again." >&2
+      return 1
+    fi
+    if [[ "$(cat "$lock_dir/pid" 2>/dev/null || true)" == "$pid" ]] &&
+      printf '%s\n' "$$" >"$takeover/pid" && chmod 600 "$takeover/pid" && mv -f "$takeover/pid" "$lock_dir/pid"; then
+      rmdir "$takeover" 2>/dev/null || true
+      return 0
+    fi
+    rm -f "$takeover/pid"
+    rmdir "$takeover" 2>/dev/null || true
+    echo "ERROR: another Server or Agent installation/update is already running." >&2
     return 1
   fi
   if ! mkdir -m 700 "$lock_dir" 2>/dev/null; then

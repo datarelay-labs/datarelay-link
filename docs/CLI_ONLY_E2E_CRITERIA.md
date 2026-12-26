@@ -349,3 +349,7 @@ Use the existing private RUN_ID. New runs initialize both the original 116-row T
 - Record a parent verdict only after group evidence is complete; the tool refuses positive verdicts with missing groups or altered receipts. P-020 N/A requires `INFRASTRUCTURE_UNSUPPORTED:` plus actual evidence; absence of access is not that condition. A completed functional performance parent without an approved numeric threshold uses `FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED` and `NO_APPROVED_NUMERIC_SLO:` with the reason and evidence. An unfinished runnable measurement stays IN_PROGRESS; only a completed measurement with missing numerical qualification stays MEASURED_NOT_QUALIFIED, and PARTIAL requires a demonstrated blocker. Neither is functional PASS.
 - The CLI functional gate, numeric performance gate and strict all-applicable gate are separate. Never equate any of them with full 116-ID release acceptance. If a performance threshold is already approved, apply it. Actual optional test failures are still reported.
 - On a candidate change, preserve the old RUN_ID and use the existing delta-triage tool to prioritize affected checks; final exact-candidate qualification still requires current evidence. Do not copy historical PASS into the new ledger.
+
+## UEI CLI criteria (target)
+
+Keep the original non-AI/MCP criteria and IDs. Add applicable host setup, configuration round-trip, diagnostics and restore/rollback execution-readiness checks when UEI public commands are implemented. AI execution results require separate Full User/native evidence.

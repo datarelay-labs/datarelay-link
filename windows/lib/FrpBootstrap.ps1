@@ -4,6 +4,7 @@ if ((Test-Path variable:script:FrpBootstrapLoaded) -and $script:FrpBootstrapLoad
 $script:FrpBootstrapLoaded = $true
 
 # When this file lives in windows/lib, package root is windows/
+$script:FrpEnrolledWebServices = @()
 if (-not $script:FrpWindowsSrcRoot) {
     if ($PSScriptRoot) {
         $script:FrpWindowsSrcRoot = Split-Path -Parent $PSScriptRoot
@@ -12,7 +13,7 @@ if (-not $script:FrpWindowsSrcRoot) {
 
 function Clear-FrpSecretEnv {
     foreach ($name in @(
-            'FRP_BOOTSTRAP_TICKET', 'FRP_ENROLL_SECRET', 'FRP_ENROLLMENT_SECRET',
+            'FRP_ENROLL_SECRET', 'FRP_ENROLLMENT_SECRET',
             'FRP_TOKEN', 'FRP_SERVER_TOKEN', 'MGMT_ENROLL_SECRET'
         )) {
         if (Test-Path "Env:$name") {
@@ -190,7 +191,7 @@ function Confirm-FrpWindowsSourceProvenance {
     }
     $path = Join-Path (Get-FrpWindowsRoot) 'source-provenance.json'
     [IO.File]::WriteAllText("$path.tmp", ($provenance | ConvertTo-Json))
-    Move-Item -LiteralPath "$path.tmp" -Destination $path -Force
+    Move-FrpFileIntoPlace -Source "$path.tmp" -Destination $path
     $script:FrpVerifiedBootstrapDigest = $digest
 }
 
@@ -327,7 +328,7 @@ function Write-FrpInstalledVersion {
         "FRP_SHA256_WINDOWS_AMD64=$EngineSha256", 'ROLE=AgentHost',
         "RELEASE_CHANNEL=$channel", "SOURCE_HEAD=$source", "CONTENT_SOURCE_HEAD=$content") -join "`n"
     [IO.File]::WriteAllText((Get-FrpVersionPath) + '.tmp', $text + "`n")
-    Move-Item -LiteralPath ((Get-FrpVersionPath) + '.tmp') -Destination (Get-FrpVersionPath) -Force
+    Move-FrpFileIntoPlace -Source ((Get-FrpVersionPath) + '.tmp') -Destination (Get-FrpVersionPath)
 }
 
 function Expand-FrpZipSafe {
@@ -366,7 +367,7 @@ function Expand-FrpZipSafe {
             $es = $target.Open()
             try { $es.CopyTo($fs) } finally { $es.Dispose() }
         } finally { $fs.Dispose() }
-        Move-Item -LiteralPath $tmp -Destination $outPath -Force
+        Move-FrpFileIntoPlace -Source $tmp -Destination $outPath
         return $outPath
     } finally {
         $zip.Dispose()
@@ -421,11 +422,12 @@ No changes were applied.
     $tmpZip = Join-Path $downloadDir ("frp-win-" + [guid]::NewGuid().ToString('N') + '.zip')
     try {
         Write-Host 'Downloading FRP Windows amd64 package...'
-        Invoke-FrpHttpsDownload -Url $DownloadUrl -DestinationPath $tmpZip -TimeoutSec 180
+        Invoke-FrpHttpsDownload -Url $DownloadUrl -DestinationPath $tmpZip -TimeoutSec 1800
         $actual = Get-FrpSha256HexOfFile -Path $tmpZip
         if ($actual -ne $expected) {
             throw 'ERROR: FRP package SHA256 mismatch'
         }
+        if (-not $StageDirectory) { Stop-FrpWebProcess }
         Expand-FrpZipSafe -ZipPath $tmpZip -DestinationDir $binDir -EntryName 'frpc.exe' | Out-Null
         if (-not (Test-Path -LiteralPath $dest)) {
             throw 'ERROR: frpc.exe extract failed'
@@ -590,6 +592,7 @@ function Invoke-FrpInterruptedEngineRecovery {
             Stop-FrpClient | Out-Null
             if ((Get-FrpClientStatus).Running) { throw 'ERROR: relay shutdown could not be verified' }
         }
+        Stop-FrpWebProcess
         foreach ($name in $targets.Keys) {
             $dest = $targets[$name]
             $expectedHash = $j.snapshot_sha256.$name
@@ -681,46 +684,6 @@ function Invoke-FrpEntryRegistration {
     return @{EnrollmentId=$parts[0]; EnrollmentSecret=$parts[1]; Services=@($result.services)}
 }
 
-function Invoke-FrpBootstrapRedeem {
-    param(
-        [Parameter(Mandatory = $true)][string]$AllocatorUrl,
-        [Parameter(Mandatory = $true)][string]$Ticket,
-        [Parameter(Mandatory = $true)][string]$MachineId,
-        [Parameter(Mandatory = $true)][string]$Hostname
-    )
-    $origin = Get-FrpAllocatorOrigin -AllocatorUrl $AllocatorUrl
-    $url = "$origin/bootstrap/redeem"
-    $payload = [ordered]@{
-        ticket     = $Ticket
-        machine_id = $MachineId
-        hostname   = $Hostname
-    }
-    # Compact JSON (no spaces) matching Linux client
-    $body = Get-FrpCanonicalJson -Object $payload
-    $respText = Invoke-FrpHttpsJson -Method POST -Url $url -Body $body
-    $data = ConvertFrom-FrpJson -Json $respText
-    if ($data.error) {
-        $cls = [string]$data.error_class
-        if (-not $cls) { $cls = 'BOOTSTRAP_REDEEM_FAILED' }
-        throw ("ERROR: {0} [{1}]" -f [string]$data.error, $cls)
-    }
-    $code = [string]$data.enrollment_code
-    if (-not $code -or -not $code.Contains('.')) {
-        throw 'ERROR: bootstrap response is missing enrollment data'
-    }
-    $parts = $code.Split('.', 2)
-    if (-not (Test-FrpObjectHasProperty -Object $data -Name 'services') -or $null -eq $data.services) {
-        throw 'ERROR: bootstrap response is missing services'
-    }
-    # An empty list is valid: it is a management-only ticket.
-    $services = @($data.services)
-    return @{
-        EnrollmentId     = $parts[0]
-        EnrollmentSecret = $parts[1]
-        Services         = $services
-    }
-}
-
 function Invoke-FrpEnroll {
     param(
         [Parameter(Mandatory = $true)][string]$AllocatorUrl,
@@ -762,7 +725,12 @@ function Invoke-FrpEnroll {
     $respText = Invoke-FrpHttpsJson -Method POST -Url $AllocatorUrl -Body $body -Headers $headers
     $data = ConvertFrom-FrpJson -Json $respText
     if ($data.error) {
-        throw ("ERROR: allocator rejected enrollment: {0}" -f [string]$data.error)
+        $rejection = New-Object System.InvalidOperationException(("ERROR: allocator rejected enrollment: {0}" -f [string]$data.error))
+        # Refused for good: the same request cannot succeed later (a wrong clock can be set right).
+        $rejection.Data['FrpEnrollRejected'] = (
+            @('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'ENROLLMENT_CODE_USED', 'ENROLLMENT_CODE_BOUND', 'REVOKED') -contains [string]$data.error_class -and
+            [string]$data.error -notmatch 'timestamp')
+        throw $rejection
     }
     # Verify response HMAC over payload without response_hmac field
     $received = [string]$data.response_hmac
@@ -783,6 +751,7 @@ function Invoke-FrpEnroll {
         throw 'ERROR: allocator returned an unsupported FRP transport'
     }
     $propNames = @($data.PSObject.Properties.Name)
+    $script:FrpEnrolledWebServices = $(if ($propNames -contains 'web_services') { @($data.web_services) } else { @() })
     return @{
         FrpServer       = [string]$data.frp_server
         FrpServerPort   = [int]$data.frp_server_port
@@ -792,6 +761,18 @@ function Invoke-FrpEnroll {
         MgmtStatus      = [string]$data.mgmt_status
         PublicHostname  = [string]$data.public_hostname
         PublicHostnamePresent = ($propNames -contains 'public_hostname')
+    }
+}
+
+function Show-FrpEnrolledWebServices {
+    foreach ($item in @($script:FrpEnrolledWebServices)) {
+        if ((Test-FrpObjectHasProperty -Object $item -Name 'error') -and $item.error) {
+            Write-Host ('{0} is not published: {1}' -f $item.name, $item.error)
+            Write-Host 'Continue on the Server: sudo drlink set managed-host'
+        } else {
+            Write-Host ('{0} by hostname: {1}://{2}' -f $item.name, $item.scheme, $item.hostname)
+            Write-Host '  It answers as soon as DNS, the certificate and the application are ready.'
+        }
     }
 }
 
@@ -932,6 +913,7 @@ function Complete-FrpZeroTouchPostEnroll {
         Write-Host 'Management-only enrollment: no public services; skipping frpc start.'
         Set-FrpInstallStatus -Status 'management_only'
         Write-Host ''
+        Show-FrpEnrolledWebServices
         Write-Host 'Enrollment complete (management-only). Use drlink system info for details.'
         Write-Host 'ENROLL ONCE / RUN MANY TIMES: later starts use existing identity and ports.'
         return 0
@@ -977,711 +959,10 @@ function Complete-FrpZeroTouchPostEnroll {
 
     Set-FrpInstallStatus -Status 'installed'
     Write-Host ''
+    Show-FrpEnrolledWebServices
     Write-Host 'Enrollment complete. Use drlink system info for connection details.'
     Write-Host 'ENROLL ONCE / RUN MANY TIMES: later starts use existing identity and ports.'
     return 0
-}
-
-function Invoke-FrpEnrollServices {
-    <#
-    .SYNOPSIS
-      Identity-authenticated apply request (P2.3 management identity, not an
-      Enrollment Code). Mirrors the Unix identity-auth branch of
-      frp_enroll_services: ECDSA-P256-signed canonical request with
-      X-Mgmt-Auth / X-Mgmt-Nonce / X-Mgmt-Signature, response verified with
-      the client's stored MAC key. The FRP auth token is never rotated here;
-      identity-auth responses must not contain secret material.
-    #>
-    param(
-        [Parameter(Mandatory = $true)][string]$AllocatorUrl,
-        [Parameter(Mandatory = $true)][string]$MachineId,
-        [Parameter(Mandatory = $true)][string]$Hostname,
-        [Parameter(Mandatory = $true)]$Services
-    )
-    if ($AllocatorUrl -notmatch '^https://') {
-        throw 'ERROR: allocator URL must be https://'
-    }
-    if (-not (Test-FrpIsEnrolled)) {
-        throw "ERROR: this client does not have a usable management identity."
-    }
-
-    $payload = [ordered]@{
-        machine_id = $MachineId
-        hostname   = $Hostname
-        services   = @($Services)
-    }
-    $body = Get-FrpCanonicalJson -Object $payload
-    $ts = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
-    $nonce = New-FrpNonce
-    $message = Get-FrpSignedMessage -MachineId $MachineId -Body $body -Timestamp $ts -Nonce $nonce -Op 'enroll'
-    $privatePem = Read-FrpIdentityKey
-    $signature = Protect-FrpSignMessage -PrivatePem $privatePem -Message $message
-    $privatePem = $null
-
-    $headers = @{
-        'X-Mgmt-Auth'      = '1'
-        'X-Timestamp'      = [string]$ts
-        'X-Mgmt-Nonce'     = $nonce
-        'X-Mgmt-Signature' = $signature
-    }
-    $respText = Invoke-FrpHttpsJson -Method POST -Url $AllocatorUrl -Body $body -Headers $headers
-    $data = ConvertFrom-FrpJson -Json $respText
-
-    if ($data.error) {
-        $err = [string]$data.error
-        $lowered = $err.ToLowerInvariant()
-        if ($lowered -match 'revoked' -or $lowered -match 'does not have a management identity' -or $lowered -match 'unknown client identity') {
-            throw ("ERROR: this client's management identity has been revoked. Create a new Enrollment Code on the server, then re-enroll this client. [{0}]" -f $err)
-        }
-        throw ("ERROR: allocator rejected the change: {0}" -f $err)
-    }
-
-    $received = [string]$data.response_hmac
-    $copy = ConvertTo-FrpPlainObject $data
-    if ($copy.ContainsKey('response_hmac')) { $copy.Remove('response_hmac') }
-    $canonical = Get-FrpCanonicalJson -Object $copy
-    $mac = Read-FrpIdentityMac
-    $expected = Get-FrpHmacHex -Secret $mac -Message $canonical
-    if (-not $received -or -not (Test-FrpFixedTimeEquals -Left $received -Right $expected -IgnoreCase)) {
-        throw 'ERROR: allocator response HMAC verification failed'
-    }
-    $propNames = @($data.PSObject.Properties.Name)
-    if ($propNames -contains 'ssh_port' -or $propNames -contains 'https_port') {
-        throw 'ERROR: allocator returned a legacy SSH/HTTPS response'
-    }
-    if ($propNames -contains 'token_ciphertext' -or $propNames -contains 'mgmt_mac_key' -or $data.token) {
-        throw 'ERROR: allocator returned unexpected secret material'
-    }
-    if ($propNames -notcontains 'services') {
-        throw 'ERROR: allocator response is missing services'
-    }
-    $transport = [string]$data.frp_transport
-    if (-not $transport) { $transport = 'tcp' }
-    $transport = $transport.Trim().ToLowerInvariant()
-    if ($transport -ne 'tcp' -and $transport -ne 'wss') {
-        throw 'ERROR: allocator returned an unsupported FRP transport'
-    }
-    return @{
-        FrpServer      = [string]$data.frp_server
-        FrpServerPort  = [int]$data.frp_server_port
-        FrpTransport   = $transport
-        Services       = @($data.services)
-        PublicHostname = [string]$data.public_hostname
-        PublicHostnamePresent = ($propNames -contains 'public_hostname')
-    }
-}
-
-function Invoke-FrpCompensatePreviousServices {
-    <#
-    .SYNOPSIS
-      Re-apply the pre-mutation service set to the allocator after local
-      activation failed. Mirrors Unix frp_compensate_previous.
-    #>
-    param(
-        [Parameter(Mandatory = $true)][string]$AllocatorUrl,
-        [Parameter(Mandatory = $true)][string]$MachineId,
-        [Parameter(Mandatory = $true)][string]$Hostname,
-        $Services
-    )
-    if ($env:FRP_WINDOWS_FAIL_SERVER_COMPENSATE -eq '1') {
-        throw 'ERROR: simulated server compensation failure (FRP_WINDOWS_FAIL_SERVER_COMPENSATE=1)'
-    }
-    Write-Host 'Attempting server registry compensation with the previous service set ...'
-    $null = Invoke-FrpEnrollServices -AllocatorUrl $AllocatorUrl -MachineId $MachineId `
-        -Hostname $Hostname -Services $Services
-}
-
-function Invoke-FrpApplyLocalMetadata {
-    <#
-    .SYNOPSIS
-      Apply display-name-only draft changes without contacting the allocator.
-    #>
-    param($Current, $DraftMap)
-    $curMap = ConvertTo-FrpServiceMap -Services $Current.services
-    foreach ($sid in @($DraftMap.Keys)) {
-        $item = $DraftMap[$sid]
-        if ($curMap.Contains($sid) -and $null -ne $curMap[$sid].remote_port -and [string]$curMap[$sid].remote_port -ne '') {
-            if ($null -eq $item['remote_port'] -or [string]$item['remote_port'] -eq '') {
-                $item['remote_port'] = [int]$curMap[$sid].remote_port
-                $DraftMap[$sid] = $item
-            }
-        }
-    }
-    $saveArgs = @{
-        AllocatorUrl  = [string]$Current.allocator_url
-        FrpServer     = [string]$Current.frp_server
-        FrpServerPort = [int]$Current.frp_server_port
-        Hostname      = [string]$Current.hostname
-        MachineId     = [string]$Current.machine_id
-        HostId        = [string]$Current.host_id
-        Services      = $DraftMap
-        Transport     = $(if ($Current.frp_transport) { [string]$Current.frp_transport } else { 'tcp' })
-        InstallStatus = $(if ($Current.install_status) { [string]$Current.install_status } else { 'installed' })
-    }
-    if (Test-FrpObjectHasProperty -Object $Current -Name 'public_hostname') {
-        $saveArgs['PublicHostname'] = [string]$Current.public_hostname
-    }
-    Save-FrpClientState @saveArgs | Out-Null
-    Remove-Item -LiteralPath (Get-FrpDraftPath) -Force -ErrorAction SilentlyContinue
-    Write-Host 'Applied local changes.'
-    Write-Host 'Allocator contacted : NO'
-    Write-Host 'frpc restarted      : NO'
-    return 0
-}
-
-function Invoke-FrpClientApplyDraft {
-    <#
-    .SYNOPSIS
-      Apply pending draft service changes: identity-auth request to the
-      allocator, merge allocated ports, regenerate frpc.toml + client-state.json,
-      restart drlink-client if it was running. Existing FRP token is reused (identity
-      auth never rotates it). On local activation failure: restore local files
-      and compensate the server reservation (Unix-equivalent transaction).
-    #>
-    if (-not (Enter-FrpClientLock)) { return 1 }
-    try {
-        return (Invoke-FrpClientApplyDraftLocked)
-    } finally {
-        Exit-FrpClientLock
-    }
-}
-
-function Invoke-FrpClientApplyDraftLocked {
-    if (-not (Test-FrpIsEnrolled)) {
-        Write-Host 'ERROR: not enrolled; run install-client.ps1 -ZeroTouch first'
-        return 1
-    }
-
-    $draftPath = Get-FrpDraftPath
-    if (-not (Test-Path -LiteralPath $draftPath)) {
-        Write-Host 'No pending changes.'
-        return 0
-    }
-
-    $current = Read-FrpClientState
-    $draftState = Read-FrpDraftState
-    $changeClass = Get-FrpStateChangeClass -Current $current -Draft $draftState
-    if ($changeClass -eq 'none') {
-        Remove-Item -LiteralPath $draftPath -Force -ErrorAction SilentlyContinue
-        Write-Host 'No pending changes.'
-        return 0
-    }
-
-    $draftMap = ConvertTo-FrpServiceMap -Services $draftState.services
-
-    if ($changeClass -eq 'local') {
-        return (Invoke-FrpApplyLocalMetadata -Current $current -DraftMap $draftMap)
-    }
-
-    try {
-        $null = Invoke-FrpReconcileReleasedServices
-    } catch {
-        Write-Host 'ERROR: cannot apply because client synchronization failed.'
-        $msg = [string]$_.Exception.Message
-        if ($msg) { Write-Host $msg }
-        return 1
-    }
-
-    if (-not (Test-Path -LiteralPath $draftPath)) {
-        Write-Host 'No pending changes.'
-        return 0
-    }
-    $current = Read-FrpClientState
-    $draftState = Read-FrpDraftState
-    $changeClass = Get-FrpStateChangeClass -Current $current -Draft $draftState
-    if ($changeClass -eq 'none') {
-        Remove-Item -LiteralPath $draftPath -Force -ErrorAction SilentlyContinue
-        Write-Host 'No pending changes.'
-        return 0
-    }
-    if ($changeClass -eq 'local') {
-        $draftMap = ConvertTo-FrpServiceMap -Services $draftState.services
-        return (Invoke-FrpApplyLocalMetadata -Current $current -DraftMap $draftMap)
-    }
-    $draftMap = ConvertTo-FrpServiceMap -Services $draftState.services
-
-    $machineId = [string]$current.machine_id
-    $hostnameValue = [string]$current.hostname
-    $allocatorUrl = [string]$current.allocator_url
-    $hostId = Get-FrpExpectedHostId -Hostname $hostnameValue -MachineId $machineId
-    $priorEnrollList = @(Get-FrpEnrollServiceList -Services $current.services)
-
-    $enrollList = Get-FrpEnrollServiceList -Services $draftMap
-
-    Write-Host ''
-    Write-Host 'Authenticating client...'
-    Write-Host 'Applying configuration...'
-
-    $serverMutated = $false
-    try {
-        $result = Invoke-FrpEnrollServices -AllocatorUrl $allocatorUrl -MachineId $machineId `
-            -Hostname $hostnameValue -Services $enrollList
-        $serverMutated = $true
-    } catch {
-        Write-Host ("ERROR: apply failed: {0}" -f $_.Exception.Message)
-        Write-Host 'The server was not changed; local configuration was not changed.'
-        Write-Host 'LOCAL_ROLLBACK=N/A'
-        Write-Host 'SERVER_ROLLBACK=N/A'
-        return 1
-    }
-
-    $emitApplyRollback = {
-        param([string]$LocalRollback, [string]$ServerRollback)
-        Write-Host ("LOCAL_ROLLBACK={0}" -f $LocalRollback)
-        Write-Host ("SERVER_ROLLBACK={0}" -f $ServerRollback)
-        if ($ServerRollback -eq 'FAIL') {
-            Write-Host 'RECOVERY_REQUIRED=YES'
-            Write-Host 'WARNING: server registry may not match local configuration. Reconcile by editing and applying again.'
-        }
-    }
-
-    foreach ($sid in @($draftMap.Keys)) {
-        $item = $draftMap[$sid]
-        if ($item['enabled'] -eq $false) { continue }
-        $alloc = @($result.Services) | Where-Object { [string]$_.id -eq $sid } | Select-Object -First 1
-        if ($null -eq $alloc) {
-            Write-Host ("ERROR: allocator response is missing service {0}" -f $sid)
-            $localRollback = 'N/A'
-            $serverRollback = 'FAIL'
-            try {
-                Invoke-FrpCompensatePreviousServices -AllocatorUrl $allocatorUrl -MachineId $machineId `
-                    -Hostname $hostnameValue -Services $priorEnrollList
-                $serverRollback = 'PASS'
-            } catch {
-                $serverRollback = 'FAIL'
-            }
-            & $emitApplyRollback $localRollback $serverRollback
-            return 1
-        }
-        $item['remote_port'] = [int]$alloc.remote_port
-        $draftMap[$sid] = $item
-    }
-
-    $existingToken = Get-FrpTokenFromToml
-    if (-not $existingToken) {
-        Write-Host 'ERROR: existing FRP client configuration is missing the FRP token; re-enroll this client.'
-        $serverRollback = 'FAIL'
-        try {
-            Invoke-FrpCompensatePreviousServices -AllocatorUrl $allocatorUrl -MachineId $machineId `
-                -Hostname $hostnameValue -Services $priorEnrollList
-            $serverRollback = 'PASS'
-        } catch {
-            $serverRollback = 'FAIL'
-        }
-        & $emitApplyRollback 'N/A' $serverRollback
-        return 1
-    }
-
-    $transport = [string]$result.FrpTransport
-    if (-not $transport) { $transport = [string]$current.frp_transport }
-    if (-not $transport) { $transport = 'tcp' }
-
-    Initialize-FrpDirectories
-    # The snapshot includes frpc.toml, which carries the plaintext FRP token,
-    # so the backup directory and every copy get the product-enforced ACL.
-    $backupRoot = New-FrpBackupRoot -Prefix 'apply'
-    $snapshotMap = [ordered]@{
-        'frpc.toml'         = (Get-FrpTomlPath)
-        'client-state.json' = (Get-FrpStatePath)
-    }
-    foreach ($name in @($snapshotMap.Keys)) {
-        $src = $snapshotMap[$name]
-        if (Test-Path -LiteralPath $src) {
-            Copy-FrpProtectedFile -Source $src -Destination (Join-Path $backupRoot $name) | Out-Null
-        }
-    }
-
-    $wasRunning = (Get-FrpClientStatus).Running
-    $enabledAny = $false
-    foreach ($sid in $draftMap.Keys) {
-        if ($draftMap[$sid]['enabled'] -ne $false) { $enabledAny = $true; break }
-    }
-    $saveHostname = @{}
-    if ($result.ContainsKey('PublicHostnamePresent') -and $result.PublicHostnamePresent) {
-        $saveHostname['PublicHostname'] = [string]$result.PublicHostname
-    } elseif (Test-FrpObjectHasProperty -Object $current -Name 'public_hostname') {
-        $saveHostname['PublicHostname'] = [string]$current.public_hostname
-    }
-
-    try {
-        if ($env:FRP_WINDOWS_FAIL_APPLY_ACTIVATE -eq '1') {
-            throw 'ERROR: simulated local activation failure (FRP_WINDOWS_FAIL_APPLY_ACTIVATE=1)'
-        }
-        New-FrpClientToml -ServerAddr $result.FrpServer -ServerPort $result.FrpServerPort -Token $existingToken `
-            -HostId $hostId -Services $draftMap -Transport $transport | Out-Null
-
-        Save-FrpClientState -AllocatorUrl $allocatorUrl -FrpServer $result.FrpServer -FrpServerPort $result.FrpServerPort `
-            -Hostname $hostnameValue -MachineId $machineId -HostId $hostId -Services $draftMap -Transport $transport `
-            -InstallStatus $(if ($enabledAny) { 'installed' } else { 'management_only' }) @saveHostname | Out-Null
-
-        if ($enabledAny) {
-            if ($wasRunning) { Stop-FrpClient | Out-Null }
-            # Start when leaving zero-service/management-only, but only if the
-            # binary is present (unit tests apply without downloading frpc.exe).
-            if (Test-Path -LiteralPath (Get-FrpFrpcPath)) {
-                Start-FrpClient | Out-Null
-            }
-            Install-FrpAutostartTask | Out-Null
-            if (-not (Test-FrpAutostartHealthy)) {
-                throw 'ERROR: autostart task was not registered as a SYSTEM boot task'
-            }
-        } else {
-            if ($wasRunning) { Stop-FrpClient | Out-Null }
-            # Zero enabled services: management-only — no reboot autostart.
-            Uninstall-FrpAutostartTask | Out-Null
-        }
-    } catch {
-        Write-Host ("ERROR: failed to activate new configuration: {0}" -f $_.Exception.Message)
-        Write-Host 'Restoring previous local configuration...'
-        $localRollback = 'FAIL'
-        try {
-            foreach ($name in @($snapshotMap.Keys)) {
-                $bak = Join-Path $backupRoot $name
-                $dest = $snapshotMap[$name]
-                if (Test-Path -LiteralPath $bak) { Copy-Item -LiteralPath $bak -Destination $dest -Force }
-            }
-            if ($wasRunning) { Start-FrpClient | Out-Null }
-            $localRollback = 'PASS'
-        } catch {
-            $localRollback = 'FAIL'
-        }
-        $serverRollback = 'FAIL'
-        if ($serverMutated) {
-            try {
-                Invoke-FrpCompensatePreviousServices -AllocatorUrl $allocatorUrl -MachineId $machineId `
-                    -Hostname $hostnameValue -Services $priorEnrollList
-                $serverRollback = 'PASS'
-            } catch {
-                $serverRollback = 'FAIL'
-            }
-        } else {
-            $serverRollback = 'N/A'
-        }
-        & $emitApplyRollback $localRollback $serverRollback
-        return 1
-    }
-
-    Remove-Item -LiteralPath $draftPath -Force -ErrorAction SilentlyContinue
-    Write-Host 'Applied pending changes.'
-    Write-Host 'LOCAL_ROLLBACK=N/A'
-    Write-Host 'SERVER_ROLLBACK=N/A'
-    return 0
-}
-
-function Invoke-FrpApplyReconcileRuntime {
-    <#
-    .SYNOPSIS
-      After accepted server reconciliation, converge frpc.toml and runtime.
-      Server release is not undone on local runtime failure.
-    #>
-    param(
-        [bool]$DroppedEnabled,
-        [bool]$DroppedAny = $false,
-        [bool]$HostnameChanged = $false
-    )
-    if (-not $DroppedEnabled -and -not $DroppedAny -and -not $HostnameChanged) { return }
-    if ($DroppedAny -or $DroppedEnabled) {
-        if ($env:FRP_CLIENT_HOOK_TOML_REGEN -eq '1') {
-            Write-Host 'ERROR: simulated TOML regeneration failure'
-            Write-Host 'FAILURE_CLASS=CONFIG_GENERATION_FAILED'
-            Write-Host 'RECOVERY_REQUIRED=YES'
-            throw 'ERROR: failed to regenerate frpc.toml after server reconciliation.'
-        }
-        $toml = Get-FrpTomlPath
-        if (Test-Path -LiteralPath $toml) {
-            $token = Get-FrpTokenFromToml
-            if (-not $token) {
-                Write-Host 'ERROR: cannot regenerate frpc.toml; FRP token is unavailable.'
-                Write-Host 'FAILURE_CLASS=CONFIG_GENERATION_FAILED'
-                Write-Host 'RECOVERY_REQUIRED=YES'
-                throw 'ERROR: cannot regenerate frpc.toml; FRP token is unavailable.'
-            }
-            $state = Read-FrpClientState
-            $map = ConvertTo-FrpServiceMap -Services $state.services
-            $transport = [string]$state.frp_transport
-            if (-not $transport) { $transport = 'tcp' }
-            New-FrpClientToml -ServerAddr ([string]$state.frp_server) -ServerPort ([int]$state.frp_server_port) `
-                -Token $token -HostId ([string]$state.host_id) -Services $map -Transport $transport | Out-Null
-        }
-    }
-    if ($env:FRP_CLIENT_HOOK_ACCESS_REGEN -eq '1') {
-        Write-Host 'ERROR: simulated access-info regeneration failure'
-        Write-Host 'FAILURE_CLASS=CONFIG_GENERATION_FAILED'
-        Write-Host 'RECOVERY_REQUIRED=YES'
-        throw 'ERROR: failed to regenerate access-info.txt after server reconciliation.'
-    }
-    if (-not $DroppedEnabled) { return }
-    if ($env:FRP_CLIENT_HOOK_RESTART_FAIL -eq '1') {
-        Write-Host 'ERROR: simulated service restart failure'
-        Write-Host 'FAILURE_CLASS=FRPC_RESTART_FAILED'
-        Write-Host 'RECOVERY_REQUIRED=YES'
-        throw 'ERROR: failed to restart drlink-client after server reconciliation.'
-    }
-    $state = Read-FrpClientState
-    $map = ConvertTo-FrpServiceMap -Services $state.services
-    $enabledAny = $false
-    foreach ($sid in $map.Keys) {
-        if ($map[$sid].enabled -ne $false) { $enabledAny = $true; break }
-    }
-    if (-not $enabledAny) {
-        Set-FrpInstallStatus -Status 'management_only'
-        Stop-FrpClient | Out-Null
-        Uninstall-FrpAutostartTask | Out-Null
-        return
-    }
-    $wasRunning = (Get-FrpClientStatus).Running
-    if ($wasRunning) {
-        Stop-FrpClient | Out-Null
-        Start-FrpClient | Out-Null
-    }
-}
-
-function Invoke-FrpReconcileReleasedServices {
-    <#
-    .SYNOPSIS
-      Reconcile local services and public_hostname against the server registry.
-      Returns $true on SUCCESS (change applied), $false on NO_CHANGE.
-      Throws on FAILURE. Strict (explicit sync) treats missing identity as failure.
-    #>
-    param([switch]$Strict)
-    if (-not (Test-Path -LiteralPath (Get-FrpStatePath))) { return $false }
-
-    if ($env:FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE -eq '1') {
-        Write-Host 'ERROR: allocator unreachable'
-        Write-Host 'FAILURE_CLASS=ALLOCATOR_UNREACHABLE'
-        throw 'ERROR: allocator unreachable'
-    }
-    if ($env:FRP_CLIENT_HOOK_RECONCILE_HMAC -eq '1') {
-        Write-Host 'ERROR: allocator response HMAC verification failed'
-        Write-Host 'FAILURE_CLASS=HMAC_VERIFICATION_FAILED'
-        throw 'ERROR: allocator response HMAC verification failed'
-    }
-    if ($env:FRP_CLIENT_HOOK_RECONCILE_MALFORMED -eq '1') {
-        Write-Host 'ERROR: allocator returned a malformed reconcile response'
-        Write-Host 'FAILURE_CLASS=INVALID_RESPONSE'
-        throw 'ERROR: allocator returned a malformed reconcile response'
-    }
-    if ($env:FRP_CLIENT_HOOK_RECONCILE_STATE -eq '1') {
-        Write-Host 'ERROR: failed to update local client state'
-        Write-Host 'FAILURE_CLASS=STATE_WRITE_FAILED'
-        throw 'ERROR: failed to update local client state'
-    }
-
-    if ($env:FRP_SKIP_CONNECTIVITY_CHECK -eq '1' -and -not $env:FRP_CLIENT_RECONCILE_REGISTRY_IDS -and -not $env:FRP_CLIENT_RECONCILE_RESPONSE) {
-        return $false
-    }
-
-    $state = Read-FrpClientState
-    $map = ConvertTo-FrpServiceMap -Services $state.services
-    $registryIds = $null
-    $hostnamePresent = $false
-    $hostnameValue = ''
-
-    if ($env:FRP_CLIENT_RECONCILE_RESPONSE) {
-        try {
-            $data = ConvertFrom-FrpJson -Json $env:FRP_CLIENT_RECONCILE_RESPONSE
-        } catch {
-            Write-Host 'ERROR: allocator returned a malformed reconcile response'
-            Write-Host 'FAILURE_CLASS=INVALID_RESPONSE'
-            throw 'ERROR: allocator returned a malformed reconcile response'
-        }
-        if ($data.error) {
-            Write-Host ("ERROR: allocator rejected the reconcile request: {0}" -f [string]$data.error)
-            Write-Host 'FAILURE_CLASS=INVALID_RESPONSE'
-            throw ("ERROR: allocator rejected the reconcile request: {0}" -f [string]$data.error)
-        }
-        $mac = $null
-        try { $mac = Read-FrpIdentityMac } catch { $mac = $null }
-        if (-not $mac) {
-            Write-Host 'ERROR: management response key is missing'
-            Write-Host 'FAILURE_CLASS=MANAGEMENT_IDENTITY'
-            throw 'ERROR: management response key is missing'
-        }
-        $received = [string]$data.response_hmac
-        $copy = ConvertTo-FrpPlainObject $data
-        if ($copy.ContainsKey('response_hmac')) { $copy.Remove('response_hmac') }
-        $canonical = Get-FrpCanonicalJson -Object $copy
-        $expected = Get-FrpHmacHex -Secret $mac -Message $canonical
-        if (-not $received -or -not (Test-FrpFixedTimeEquals -Left $received -Right $expected -IgnoreCase)) {
-            Write-Host 'ERROR: allocator response HMAC verification failed'
-            Write-Host 'FAILURE_CLASS=HMAC_VERIFICATION_FAILED'
-            throw 'ERROR: allocator response HMAC verification failed'
-        }
-        if (-not (Test-FrpObjectHasProperty -Object $data -Name 'registry_service_ids')) {
-            Write-Host 'ERROR: allocator returned a malformed reconcile response'
-            Write-Host 'FAILURE_CLASS=INVALID_RESPONSE'
-            throw 'ERROR: allocator returned a malformed reconcile response'
-        }
-        $registryIds = @()
-        if ($null -ne $data.registry_service_ids) {
-            $registryIds = @($data.registry_service_ids | ForEach-Object { [string]$_ })
-        }
-        if (Test-FrpObjectHasProperty -Object $data -Name 'public_hostname') {
-            $hostnamePresent = $true
-            $hostnameValue = [string]$data.public_hostname
-        }
-    } elseif ($env:FRP_CLIENT_RECONCILE_REGISTRY_IDS) {
-        $parsedIds = $env:FRP_CLIENT_RECONCILE_REGISTRY_IDS | ConvertFrom-Json
-        if ($null -eq $parsedIds) {
-            $registryIds = @()
-        } elseif ($parsedIds -is [string]) {
-            $registryIds = @([string]$parsedIds)
-        } else {
-            $registryIds = @($parsedIds | ForEach-Object { [string]$_ })
-        }
-        if ($env:FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME_PRESENT -eq '1') {
-            $hostnamePresent = $true
-            $hostnameValue = [string]$env:FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME
-        }
-    } else {
-        if (-not (Test-FrpIsEnrolled)) {
-            if ($Strict) {
-                Write-Host 'ERROR: this client does not have a usable management identity'
-                Write-Host 'FAILURE_CLASS=MANAGEMENT_IDENTITY'
-                throw 'ERROR: this client does not have a usable management identity'
-            }
-            return $false
-        }
-        $allocatorUrl = [string]$state.allocator_url
-        $machineId = [string]$state.machine_id
-        $hostnameLocal = [string]$state.hostname
-        if (-not $allocatorUrl -or -not $machineId) {
-            Write-Host 'ERROR: client state is missing allocator URL or machine ID'
-            Write-Host 'FAILURE_CLASS=MANAGEMENT_IDENTITY'
-            throw 'ERROR: client state is missing allocator URL or machine ID'
-        }
-        if ($allocatorUrl -notmatch '^https://') {
-            Write-Host 'ERROR: allocator URL must be https://'
-            Write-Host 'FAILURE_CLASS=INVALID_RESPONSE'
-            throw 'ERROR: allocator URL must be https://'
-        }
-
-        $payload = [ordered]@{
-            machine_id = $machineId
-            hostname   = $hostnameLocal
-        }
-        $body = Get-FrpCanonicalJson -Object $payload
-        $ts = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
-        $nonce = New-FrpNonce
-        $message = Get-FrpSignedMessage -MachineId $machineId -Body $body -Timestamp $ts -Nonce $nonce -Op 'enroll'
-        $privatePem = Read-FrpIdentityKey
-        $signature = Protect-FrpSignMessage -PrivatePem $privatePem -Message $message
-        $privatePem = $null
-        $headers = @{
-            'X-Mgmt-Auth'      = '1'
-            'X-Mgmt-Reconcile' = '1'
-            'X-Timestamp'      = [string]$ts
-            'X-Mgmt-Nonce'     = $nonce
-            'X-Mgmt-Signature' = $signature
-        }
-        try {
-            $respText = Invoke-FrpHttpsJson -Method POST -Url $allocatorUrl -Body $body -Headers $headers
-            $data = ConvertFrom-FrpJson -Json $respText
-        } catch {
-            Write-Host 'ERROR: allocator unreachable'
-            Write-Host 'FAILURE_CLASS=ALLOCATOR_UNREACHABLE'
-            throw 'ERROR: allocator unreachable'
-        }
-        if ($data.error) {
-            Write-Host ("ERROR: allocator rejected the reconcile request: {0}" -f [string]$data.error)
-            Write-Host 'FAILURE_CLASS=INVALID_RESPONSE'
-            throw ("ERROR: allocator rejected the reconcile request: {0}" -f [string]$data.error)
-        }
-        $received = [string]$data.response_hmac
-        $copy = ConvertTo-FrpPlainObject $data
-        if ($copy.ContainsKey('response_hmac')) { $copy.Remove('response_hmac') }
-        $canonical = Get-FrpCanonicalJson -Object $copy
-        $mac = Read-FrpIdentityMac
-        $expected = Get-FrpHmacHex -Secret $mac -Message $canonical
-        if (-not $received -or -not (Test-FrpFixedTimeEquals -Left $received -Right $expected -IgnoreCase)) {
-            Write-Host 'ERROR: allocator response HMAC verification failed'
-            Write-Host 'FAILURE_CLASS=HMAC_VERIFICATION_FAILED'
-            throw 'ERROR: allocator response HMAC verification failed'
-        }
-        if (-not (Test-FrpObjectHasProperty -Object $data -Name 'registry_service_ids')) {
-            Write-Host 'ERROR: allocator returned a malformed reconcile response'
-            Write-Host 'FAILURE_CLASS=INVALID_RESPONSE'
-            throw 'ERROR: allocator returned a malformed reconcile response'
-        }
-        $registryIds = @()
-        if ($null -ne $data.registry_service_ids) {
-            $registryIds = @($data.registry_service_ids | ForEach-Object { [string]$_ })
-        }
-        if (Test-FrpObjectHasProperty -Object $data -Name 'public_hostname') {
-            $hostnamePresent = $true
-            $hostnameValue = [string]$data.public_hostname
-        }
-    }
-
-    $idSet = @{}
-    foreach ($rid in $registryIds) {
-        if ($null -ne $rid -and [string]$rid -ne '') { $idSet[[string]$rid] = $true }
-    }
-
-    $droppedEnabled = $false
-    $droppedAny = $false
-    $committedIds = @{}
-    foreach ($sid in @($map.Keys)) { $committedIds[[string]$sid] = $true }
-    $newMap = [ordered]@{}
-    foreach ($sid in @($map.Keys)) {
-        if ($idSet.ContainsKey([string]$sid)) {
-            $newMap[$sid] = $map[$sid]
-            continue
-        }
-        $droppedAny = $true
-        if ($map[$sid].enabled -ne $false) { $droppedEnabled = $true }
-    }
-
-    $oldAlias = ''
-    if (Test-FrpObjectHasProperty -Object $state -Name 'public_hostname') {
-        $oldAlias = ([string]$state.public_hostname).Trim()
-    }
-    $hostnameChanged = $false
-    $saveHostname = @{}
-    if ($hostnamePresent) {
-        $alias = ([string]$hostnameValue).Trim()
-        $saveHostname['PublicHostname'] = $alias
-        if ($alias -ne $oldAlias) { $hostnameChanged = $true }
-    }
-
-    if (-not $droppedAny -and -not $hostnameChanged) { return $false }
-
-    $enabledLeft = 0
-    foreach ($sid in $newMap.Keys) {
-        if ($newMap[$sid].enabled -ne $false) { $enabledLeft++ }
-    }
-    $installStatus = [string]$state.install_status
-    if (-not $installStatus) { $installStatus = 'installed' }
-    if ($enabledLeft -eq 0) { $installStatus = 'management_only' }
-
-    Save-FrpClientState -AllocatorUrl ([string]$state.allocator_url) -FrpServer ([string]$state.frp_server) `
-        -FrpServerPort ([int]$state.frp_server_port) -Hostname ([string]$state.hostname) `
-        -MachineId ([string]$state.machine_id) -HostId ([string]$state.host_id) `
-        -Services $newMap -Transport ([string]$state.frp_transport) `
-        -InstallStatus $installStatus @saveHostname | Out-Null
-
-    $draftPath = Get-FrpDraftPath
-    if (Test-Path -LiteralPath $draftPath) {
-        try {
-            $draft = Read-FrpDraftState
-            $draftMap = ConvertTo-FrpServiceMap -Services $draft.services
-            $draftNew = [ordered]@{}
-            foreach ($sid in @($draftMap.Keys)) {
-                $sidS = [string]$sid
-                if ($idSet.ContainsKey($sidS) -or -not $committedIds.ContainsKey($sidS)) {
-                    $draftNew[$sid] = $draftMap[$sid]
-                }
-            }
-            if ($draftNew.Count -eq 0) {
-                Remove-Item -LiteralPath $draftPath -Force -ErrorAction SilentlyContinue
-            } else {
-                Save-FrpDraftServiceMap -ServiceMap $draftNew | Out-Null
-            }
-        } catch { }
-    }
-
-    Invoke-FrpApplyReconcileRuntime -DroppedEnabled $droppedEnabled -DroppedAny $droppedAny -HostnameChanged $hostnameChanged
-    return $true
 }
 
 function Invoke-FrpAgentLifecycle {
@@ -1701,7 +982,7 @@ function Invoke-FrpAgentLifecycle {
     $uri = [Uri]$allocatorUrl
     $path = '/v1/agent-lifecycle'
     $url = ('{0}://{1}{2}' -f $uri.Scheme, $uri.Authority, $path)
-    $bodyObject = [ordered]@{ state = $State; remote_service_capabilities = @('ack_v1','cancel_v1','epoch_v1','hostname_v1') }
+    $bodyObject = [ordered]@{ state = $State; platform = 'windows'; remote_service_capabilities = @('ack_v1','cancel_v1','epoch_v1','hostname_v1') }
     # Results of Server-managed Remote Service requests ride in the signed body.
     if (@($RemoteServiceResults).Count -gt 0) { $bodyObject['remote_service_results'] = @($RemoteServiceResults) }
     $body = Get-FrpCanonicalJson -Object $bodyObject
@@ -1743,42 +1024,83 @@ function Invoke-FrpAgentLifecycle {
     return $copy
 }
 
-function Invoke-FrpClientSync {
-    <#
-    .SYNOPSIS
-      Explicit mutation: reconcile local services against server releases.
-    #>
-    if (-not (Enter-FrpClientLock)) { return 1 }
-    try {
-        if (-not (Test-FrpIsEnrolled)) {
-            Write-Host 'ERROR: not enrolled; run install-client.ps1 -ZeroTouch first'
-            Write-Host 'FAILURE_CLASS=MANAGEMENT_IDENTITY'
-            return 1
-        }
+function New-FrpZeroTouchEnrollment {
+    <# Use the one-time command: identity, authorized services and the enrollment that belongs to it. #>
+    param(
+        [string]$AllocatorUrl, [string]$BootstrapLocator,
+        [string]$MachineId, [string]$Hostname, [string]$ServicesJson
+    )
+    $publicPem = $null
+    if (Test-Path -LiteralPath (Get-FrpIdentityKeyPath)) {
         try {
-            $null = Invoke-FrpReconcileReleasedServices -Strict
+            $privatePem = Read-FrpIdentityKey
+            $publicPem = Get-FrpPublicKeyPem -PrivatePem $privatePem
         } catch {
-            Write-Host ("ERROR: sync failed: {0}" -f $_.Exception.Message)
-            return 1
+            Write-Host 'The management identity of an unfinished setup cannot be read; creating a new one.'
+            $publicPem = $null
         }
-        Write-Host 'Client sync complete.'
-        return 0
-    } finally {
-        Exit-FrpClientLock
     }
+    if (-not $publicPem) {
+        $id = New-FrpEcdsaIdentity
+        $privatePem = $id.PrivatePem
+        $publicPem = $id.PublicPem
+        Save-FrpIdentityKey -PrivatePem $privatePem | Out-Null
+    }
+    Save-FrpIdentityPublic -PublicPem $publicPem | Out-Null
+    $redeem = Invoke-FrpEntryRegistration -AllocatorUrl $AllocatorUrl -Locator $BootstrapLocator -MachineId $MachineId -Hostname $Hostname -PrivatePem $privatePem -PublicPem $publicPem
+
+    # Ticket redeem is authoritative and the allocator enforces that
+    # scope at /enroll. Local input (-ServicesJson / FRP_SERVICES_JSON)
+    # must never widen it, including for a management-only (empty)
+    # ticket. Get-FrpDefaultServices stays for the explicit local
+    # guided UX only.
+    $services = @($redeem.Services)
+    if (-not [string]::IsNullOrWhiteSpace($ServicesJson)) {
+        Write-Host 'NOTE: local service input is ignored; the setup command defines the authorized services.'
+    }
+
+    return @{
+        Services         = $services
+        PublicPem        = $publicPem
+        EnrollmentId     = $redeem.EnrollmentId
+        EnrollmentSecret = $redeem.EnrollmentSecret
+        OperationId      = [guid]::NewGuid().ToString('N').ToLowerInvariant()
+    }
+}
+
+function Test-FrpPendingEnrollUsable {
+    <# The unfinished setup still has its secret and the management identity that belongs to it. #>
+    try {
+        $pending = Read-FrpPendingEnroll
+        if (-not $pending -or [string]::IsNullOrWhiteSpace($pending.EnrollmentId) -or
+            [string]::IsNullOrWhiteSpace($pending.EnrollmentSecret)) { return $false }
+        if (-not (Test-Path -LiteralPath (Get-FrpIdentityPubPath))) { return $false }
+        return (-not [string]::IsNullOrWhiteSpace((Get-FrpPublicKeyPem -PrivatePem (Read-FrpIdentityKey))))
+    } catch { return $false }
+}
+
+function Test-FrpPendingEnrollIsForAnotherServer {
+    <# The command names a Server (address, certificate) that the unfinished setup did not talk to. #>
+    param([string]$PendingUrl, [string]$AllocatorUrl, [string]$CaSha256)
+    if ($AllocatorUrl -notmatch '^https://' -or $PendingUrl -notmatch '^https://') { return $false }
+    if (([Uri]$AllocatorUrl).Authority -ne ([Uri]$PendingUrl).Authority) { return $true }
+    $caPath = Get-FrpAllocatorCaPath
+    if ([string]::IsNullOrWhiteSpace($CaSha256) -or -not (Test-Path -LiteralPath $caPath)) { return $false }
+    $pinned = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($caPath)
+    return ((Get-FrpSha256Hex -Bytes $pinned.RawData) -ne ($CaSha256 -replace '[^0-9a-fA-F]', ''))
 }
 
 function Invoke-FrpZeroTouch {
     <#
     .NOTES
-      AllocatorUrl / CaSha256 / BootstrapTicket are intentionally NOT
+      AllocatorUrl / CaSha256 / BootstrapLocator are intentionally NOT
       [Parameter(Mandatory)]: PowerShell's mandatory-parameter binder rejects
       an explicit empty string, but a Finding A crash-safe resume (see
       Test-FrpPendingEnrollMatches below) legitimately needs to call this
-      with CaSha256/BootstrapTicket omitted or blank (the CA is already
+      with CaSha256/BootstrapLocator omitted or blank (the CA is already
       pinned to disk and the Bootstrap Ticket must not be re-supplied /
       re-used). Presence is validated explicitly in the body instead, with a
-      resume-aware exception for CaSha256/BootstrapTicket.
+      resume-aware exception for CaSha256/BootstrapLocator.
 
       Platform / ServicesJson are accepted for installer CLI
       compatibility but do not select services: the Bootstrap Ticket defines
@@ -1793,7 +1115,6 @@ function Invoke-FrpZeroTouch {
     param(
         [string]$AllocatorUrl,
         [string]$CaSha256,
-        [string]$BootstrapTicket,
         [string]$BootstrapLocator = $env:FRP_BOOTSTRAP_LOCATOR,
         [string]$Platform = 'windows',
         [string]$ServicesJson,
@@ -1829,12 +1150,14 @@ function Invoke-FrpZeroTouch {
 
         # Finding A: Zero-Touch lost-response recovery. Compute the machine
         # id before requiring CA/ticket args (it is deterministic and
-        # independent of them) so a lost /bootstrap/redeem or /enroll
+        # independent of them) so a lost /bootstrap/entry/redeem or /enroll
         # response can be recovered by resuming from a local crash-safe
         # pending-enrollment transaction instead of re-redeeming a
         # single-use Bootstrap Ticket.
         Initialize-FrpDirectories
         Protect-FrpExecutionTree
+        # The proxy of this command, before the first request; an earlier attempt's does not remain.
+        Write-FrpCustomerProxy -Proxy $(if ($env:DRLINK_CUSTOMER_PROXY) { ConvertTo-FrpCustomerProxy -Url $env:DRLINK_CUSTOMER_PROXY })
         $machineId = Get-FrpOrCreateClientId
         if (-not $Hostname) {
             $Hostname = $env:COMPUTERNAME
@@ -1844,10 +1167,21 @@ function Invoke-FrpZeroTouch {
 
         $resumePending = $false
         $pending = $null
+        $newCommand = -not [string]::IsNullOrWhiteSpace($BootstrapLocator)
         if (Test-FrpPendingEnrollMatches -MachineId $machineId) {
-            $resumePending = $true
-            $pending = Read-FrpPendingEnroll
-            if (-not $AllocatorUrl) { $AllocatorUrl = $pending.AllocatorUrl }
+            $pendingUrl = [string](Get-FrpPendingEnrollRaw).allocator_url
+            if ($newCommand -and (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl $pendingUrl -AllocatorUrl $AllocatorUrl -CaSha256 $CaSha256)) {
+                Write-Host 'An unfinished setup belongs to another DRLink Server; this command starts over.'
+                # Its certificate is public and comes again with that Server's own command.
+                Remove-Item -LiteralPath (Get-FrpAllocatorCaPath) -Force -ErrorAction SilentlyContinue
+            } elseif ($newCommand -and -not (Test-FrpPendingEnrollUsable)) {
+                # Its record stays until the new one replaces it.
+                Write-Host 'An unfinished setup on this PC is damaged; this command starts over.'
+            } else {
+                $pending = Read-FrpPendingEnroll
+                $resumePending = $true
+                if (-not $AllocatorUrl) { $AllocatorUrl = $pending.AllocatorUrl }
+            }
         }
 
         if ($AllocatorUrl -notmatch '^https://') {
@@ -1857,7 +1191,7 @@ function Invoke-FrpZeroTouch {
             if ([string]::IsNullOrWhiteSpace($CaSha256)) {
                 throw 'ERROR: zero-touch setup requires FRP_ALLOCATOR_CA_SHA256 / -CaSha256'
             }
-            if ([string]::IsNullOrWhiteSpace($BootstrapTicket) -and [string]::IsNullOrWhiteSpace($BootstrapLocator)) {
+            if ([string]::IsNullOrWhiteSpace($BootstrapLocator)) {
                 throw 'ERROR: Bootstrap locator is missing'
             }
         }
@@ -1901,45 +1235,13 @@ function Invoke-FrpZeroTouch {
             }
             $publicPem = [System.IO.File]::ReadAllText((Get-FrpIdentityPubPath))
         } else {
-            if ($BootstrapLocator) {
-                if (Test-Path -LiteralPath (Get-FrpIdentityKeyPath)) {
-                    $privatePem = Read-FrpIdentityKey
-                    $publicPem = Get-FrpPublicKeyPem -PrivatePem $privatePem
-                } else {
-                    $id = New-FrpEcdsaIdentity
-                    $privatePem = $id.PrivatePem
-                    $publicPem = $id.PublicPem
-                    Save-FrpIdentityKey -PrivatePem $privatePem | Out-Null
-                }
-                Save-FrpIdentityPublic -PublicPem $publicPem | Out-Null
-                $redeem = Invoke-FrpEntryRegistration -AllocatorUrl $AllocatorUrl -Locator $BootstrapLocator -MachineId $machineId -Hostname $Hostname -PrivatePem $privatePem -PublicPem $publicPem
-            } else {
-                Write-Host 'Redeeming bootstrap ticket...'
-                $redeem = Invoke-FrpBootstrapRedeem -AllocatorUrl $AllocatorUrl -Ticket $BootstrapTicket `
-                    -MachineId $machineId -Hostname $Hostname
-            }
-
-            # Ticket redeem is authoritative and the allocator enforces that
-            # scope at /enroll. Local input (-ServicesJson / FRP_SERVICES_JSON)
-            # must never widen it, including for a management-only (empty)
-            # ticket. Get-FrpDefaultServices stays for the explicit local
-            # guided UX only.
-            $services = @($redeem.Services)
-            if (-not [string]::IsNullOrWhiteSpace($ServicesJson)) {
-                Write-Host 'NOTE: local service input is ignored; the setup command defines the authorized services.'
-            }
-
-            if (-not $BootstrapLocator) {
-                Write-Host 'Generating management identity...'
-                $id = New-FrpEcdsaIdentity
-                Save-FrpIdentityKey -PrivatePem $id.PrivatePem | Out-Null
-                Save-FrpIdentityPublic -PublicPem $id.PublicPem | Out-Null
-                $publicPem = $id.PublicPem
-            }
-
-            $enrollmentId = $redeem.EnrollmentId
-            $enrollmentSecret = $redeem.EnrollmentSecret
-            $operationId = [guid]::NewGuid().ToString('N').ToLowerInvariant()
+            $new = New-FrpZeroTouchEnrollment -AllocatorUrl $AllocatorUrl -BootstrapLocator $BootstrapLocator `
+                -MachineId $machineId -Hostname $Hostname -ServicesJson $ServicesJson
+            $services = @($new.Services)
+            $publicPem = $new.PublicPem
+            $enrollmentId = $new.EnrollmentId
+            $enrollmentSecret = $new.EnrollmentSecret
+            $operationId = $new.OperationId
         }
 
         $enrollResult = $null
@@ -1970,10 +1272,31 @@ function Invoke-FrpZeroTouch {
                 -Services $services -OperationId $operationId | Out-Null
 
             Write-Host 'Enrolling with allocator...'
-            $enrollResult = Invoke-FrpEnroll -AllocatorUrl $AllocatorUrl `
-                -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `
-                -MachineId $machineId -Hostname $Hostname -Services $services -PublicPem $publicPem `
-                -OperationId $operationId
+            try {
+                $enrollResult = Invoke-FrpEnroll -AllocatorUrl $AllocatorUrl `
+                    -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `
+                    -MachineId $machineId -Hostname $Hostname -Services $services -PublicPem $publicPem `
+                    -OperationId $operationId
+            } catch {
+                if (-not ($resumePending -and $newCommand -and $_.Exception.Data['FrpEnrollRejected'])) { throw }
+                # The Server will never accept the unfinished setup again. Only now is the
+                # new command used; the old record stays until the new one replaces it.
+                Write-Host 'The unfinished setup is no longer valid; continuing with the new command.'
+                $new = New-FrpZeroTouchEnrollment -AllocatorUrl $AllocatorUrl -BootstrapLocator $BootstrapLocator `
+                    -MachineId $machineId -Hostname $Hostname -ServicesJson $ServicesJson
+                $services = @($new.Services)
+                $publicPem = $new.PublicPem
+                $enrollmentId = $new.EnrollmentId
+                $enrollmentSecret = $new.EnrollmentSecret
+                $operationId = $new.OperationId
+                Save-FrpPendingEnroll -Phase 'redeemed' -MachineId $machineId -Hostname $Hostname `
+                    -AllocatorUrl $AllocatorUrl -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `
+                    -Services $services -OperationId $operationId | Out-Null
+                $enrollResult = Invoke-FrpEnroll -AllocatorUrl $AllocatorUrl `
+                    -EnrollmentId $enrollmentId -EnrollmentSecret $enrollmentSecret `
+                    -MachineId $machineId -Hostname $Hostname -Services $services -PublicPem $publicPem `
+                    -OperationId $operationId
+            }
 
             $enrollMeta = @{
                 frp_server       = $enrollResult.FrpServer

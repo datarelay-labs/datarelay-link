@@ -4,7 +4,13 @@
 
 **Current owner priority (2026-10-16):** Execute every independently authorized owner-selected runtime FCS, CLI-only or Full User E2E lane on the assigned accessible test estate while remediating verified product defects. The previous global `LAB_GO` / seven-host readiness/owner phase prerequisite is removed. Missing enrollment, OAuth or native OS support blocks only its dependent criterion. Keep fresh Direct/AI roles, exact Source HEAD, clean test-host ownership, genuine platform denials and complete release evidence. No new full E2E global-start veto applies; the release gate remains separate.
 
-**Current execution environment (owner decision 2026-12-12):** all deployment and test execution, including CI, must use native OS installations and authorized actual VMs only. No alternative test infrastructure may replace missing native hosts.
+**Current execution environment (owner decision 2026-12-12):** all deployment and test execution, including CI, must use native OS installations on hosts the owner registered; no virtual machines (2026-12-24). No alternative test infrastructure may replace missing native hosts.
+
+## Owner decision — integrated NRA development and qualification (2026-12-13)
+
+The [NRA-0–6 roadmap](DATA_RELAY_ROADMAP.md) requires all admitted architecture changes to be integrated before the final NRA-6 qualification campaign. During implementation use focused RED/GREEN and affected interface/security tests; consolidate audit/fix before freeze. Do not restart full regression, soak or Full User E2E after each subtask. Preserve active runs and independently selected E2E contracts; this rule does not delay an explicit E2E request or remove required coverage. Once frozen, use one shared exact HEAD and unified evidence ledger. Required two complete same-HEAD PASS runs for release and applicable retest after candidate changes remain mandatory.
+
+**2026-12-14 expanded inventory:** NRA-1A/2A/2B/4A/3A must be implemented and wired, conditional NRA-5A/4B disposition recorded and canonical assets/package refreshed before final integrated qualification. First-batch `c1414072` results remain exact-candidate evidence only. Targeted compile/contract/security tests during the additional source batch; consolidated tests, tuning, native OS lifecycle, mixed load/soak and actual user/client acceptance after freeze. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
 
 ### Test-method documentation proposal — review boundary (2026-11-01)
 
@@ -23,7 +29,7 @@ Smoke and focused Delta are development evidence only. Preflight is a per-host/p
 **Owner's destructive test-host authorization — execute, do not reapprove:** Hosts explicitly assigned as disposable for the current run in the owner-private DRLink E2E roster are disposable test machines within the assigned scenario scope. Mapping a role, alternate alias, candidate, dependency, or management host does not itself authorize lifecycle mutation. The owner accepts data loss, product/service
 interruption, reboot, broken configurations and unsuccessful installation
 on these machines during tests; stop asking for repeated permission just
-because a test VM might fail. **Before the first product operation on each
+because a test host might fail. **Before the first product operation on each
 host, clean the prior E2E product/runtime state, previous RUN_ID data and
 test-only helper services, then verify a clean start.** Reinstall the
 qualified candidate and immediately perform the scenario's actual steps.
@@ -56,7 +62,7 @@ independent lanes. No new mandatory VM-type/snapshot/restore gate.
 
 **Per-operation verification (not a global test-start gate):** Verify genuine actor isolation and appropriate authorization, installed candidate and evidence only for the host and operation being tested. A blocked host is excluded and its dependent checks are `BLOCKED` / `NOT_RUN`; other authorized functionality proceeds. Global NOT_READY is diagnostic, not a test-start veto or release PASS. The optional readiness command retains exit 3 for a NOT_READY diagnostic; do not chain it as a prerequisite for independently authorized E2E lanes. Configuration errors and actual per-effect security denials still require correction or exclusion.
 
-**Owner directive (2026-11-25): No separate connection preflight.** Use the owner-configured SSH aliases and existing SSH settings as-is. Do not run standalone SSH login/reachability probes, ping, TCP/port scans, SSH host-key checks, readiness scripts, or preliminary TLS/DNS checks merely to decide whether to start E2E. Read local inventory/config without network probes and execute the first actual scenario action directly. Record connection errors from that action only, classify the affected criterion, and continue independent scenarios; do not stop for repeated preflight or operator reconfirmation. Preserve normal SSH/security enforcement and genuine product DNS/TLS/OAuth, lifecycle and access-control assertions within their actual scenarios.
+**Owner directive (2026-11-25): No separate connection preflight.** Use the owner-configured SSH aliases and existing SSH settings as-is. Do not run standalone SSH login/reachability probes, ping, TCP/port scans, SSH host-key checks, readiness scripts, or preliminary TLS/DNS checks merely to decide whether to start E2E. Read local inventory/config without network probes and execute the first actual scenario action directly. Record connection errors from that action only, classify the affected criterion, and continue independent scenarios; do not stop for repeated preflight or operator reconfirmation. Preserve normal SSH/security enforcement and genuine product DNS/TLS/OAuth, lifecycle and access-control assertions within their actual scenarios. The release qualification script compares the configured public names with the addresses of the SSH aliases before it starts, to refuse a wrong target; that opens no connection to a host and is no reachability test.
 
 ### Lab diagnostics (optional supporting evidence)
 
@@ -73,7 +79,7 @@ Readiness is diagnostic, never a separate launch gate. Run `tools/e2e_lab_readin
 
 ### R3 — Performance and chaos are separately attributable (both still mandatory)
 
-- **Stable workload track:** freeze topology, health, policy, exact Source HEAD and baseline real endpoints. Perform `WARMUP=60s`, `STEADY_STATE_EACH_CASE=300s`, `SOAK=3600s` with continuously measured receiver-confirmed goodput, CPS, p50/p95/p99, CPU/RSS/FD, host and proxy generation, checksum, error classification, endpoints and policy correctness. FAIL on unexpected corruption, restart, policy violation or unexplained resource growth; do not invent SLOs.
+- **Stable workload track:** freeze topology, health, policy, exact Source HEAD and baseline real endpoints. Perform `WARMUP=60s`, `STEADY_STATE_EACH_CASE=300s`, `SOAK=3600s` with continuously measured receiver-confirmed goodput, CPS, p50/p95/p99, CPU/RSS/FD, host and proxy generation, checksum, error classification, endpoints and policy correctness. FAIL on unexpected corruption, restart, policy violation or unexplained resource growth; do not invent SLOs. The one approved numeric profile is the AI/MCP response time in [performance/MCP_ACCEPTANCE.md](performance/MCP_ACCEPTANCE.md) (P-011).
 - **Fault and saturation track:** separately timestamp intentional Fixed TCP enable/disable, Agent/Server restart, policy and port changes, long-lived sessions, 4/16/64 connection ramp, network outage and recovery; run all contract-mandated collisions and repeated permutations on isolated correctly owned hosts. Expected targeted-service interruption is **not** permission for unrelated service failure (F007). Maintain explicit `INTENDED_FAULT_WINDOW` and `UNRELATED_PATH` series with clean baseline and recovery.
 - Distinguish refused/retried connections from altered payloads; a failed final SHA retrieval is `INTEGRITY_UNVERIFIED` unless receiver bytes demonstrate corruption. Record sender bytes separately from verified receiver goodput.
 - If mandatory prerequisites fail, **stop that dependent saturation/soak repetition**, preserve minimum diagnostics, proceed with safe independent functional lanes and report failed prerequisite. Do not repeatedly burn an hour on an already unusable topology.
@@ -92,3 +98,7 @@ After each real Direct/AI scenario action, **update the existing scenario-result
 **Release state remains HOLD** until actual independent E2E, CLI-FCS, machine qualification, CI/hash/provenance/smoke and owner acceptance gates pass.
 
 For the planned Universal MCP candidate, execute the actual four-client UMCP-6/7 acceptance in the [canonical DL-9 roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) in addition to the retained owner/UI gate; do not infer interoperability from SDK or synthetic evidence.
+
+## UEI integrated qualification (target)
+
+After the UEI-1 document gate and UEI-2/3 implementation, run the integrated native campaign within the existing authorized estate and scenario ledger. Verify real setup/default account UX and independent actual AI operations, revocation/disconnect/restart, no implicit administrative rollback, and unaffected network connectivity. Preserve previous active lanes, fixture credentials, existing release gates and exact Source HEAD. No duplicate test actor or installed permissions change from this note.

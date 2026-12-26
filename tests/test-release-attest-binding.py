@@ -683,27 +683,29 @@ def test_release_qualification_evidence_binding() -> None:
             fail("mismatched qualification MCP endpoint was accepted: %s" % rejected.stderr)
 
         # Required native cohort must be present in both bound summaries.
-        for mutation in (
-            lambda d: d.pop("native_agent_upgrade"),
-            lambda d: d["native_agent_upgrade"].update(baseline_version="2.3.0"),
-            lambda d: d["native_agent_upgrade"]["agents"]["windows"].update(installed_before_source_head="0" * 40),
-            lambda d: d["native_agent_upgrade"]["agents"].pop("macos"),
-            lambda d: d["native_agent_upgrade"]["agents"]["windows"]["cases"]["execution_block_recovery"].update(status="NOT_RUN"),
-            lambda d: d["native_agent_upgrade"]["agents"]["linux"]["after"].update(identity="0" * 64),
-            lambda d: d["native_agent_upgrade"]["agents"]["macos"].update(after_boot_sha256="a" * 64),
-            lambda d: d["native_agent_upgrade"]["agents"]["windows"].update(candidate_artifact_sha256="0" * 64),
-            lambda d: d["native_agent_upgrade"].update(execution_mode="FIXTURE"),
-            lambda d: d["native_agent_upgrade"].update(candidate_head="0" * 40),
+        for mutation, reason in (
+            (lambda d: d.pop("native_agent_upgrade"), "native Agent upgrade"),
+            (lambda d: d["native_agent_upgrade"].update(baseline_version="2.3.0"), "baseline_version"),
+            (lambda d: d["native_agent_upgrade"]["agents"]["windows"].update(installed_before_source_head="0" * 40), "windows: installed_before_source_head mismatch"),
+            (lambda d: d["native_agent_upgrade"]["agents"].pop("macos"), "requires linux, windows, macos receipts"),
+            (lambda d: d["native_agent_upgrade"]["agents"]["windows"]["cases"]["execution_block_recovery"].update(status="NOT_RUN"), "windows"),
+            (lambda d: d["native_agent_upgrade"]["agents"]["linux"]["after"].update(identity="0" * 64), "linux: identity not preserved"),
+            (lambda d: d["native_agent_upgrade"]["agents"]["macos"].update(after_boot_sha256="a" * 64), "macos: real reboot evidence required"),
+            (lambda d: d["native_agent_upgrade"]["agents"]["windows"].update(candidate_artifact_sha256="0" * 64), "windows: candidate_artifact_sha256 mismatch"),
+            (lambda d: d["native_agent_upgrade"].update(execution_mode="FIXTURE"), "execution_mode"),
+            (lambda d: d["native_agent_upgrade"].update(candidate_head="0" * 40), "candidate_head"),
         ):
+            # The same change in both passes: a difference between them is refused for another reason.
             bad = json.loads(json.dumps(evidence))
-            target = bad["pass2_summary"]
-            mutation(target)
-            target["native_agent_upgrade_sha256"] = hashlib.sha256(
-                qualification.canonical_json_bytes(target.get("native_agent_upgrade"))).hexdigest()
-            bad["pass2_summary_sha256"] = digest(target)
+            for part in ("pass1_summary", "pass2_summary"):
+                target = bad[part]
+                mutation(target)
+                target["native_agent_upgrade_sha256"] = hashlib.sha256(
+                    qualification.canonical_json_bytes(target.get("native_agent_upgrade"))).hexdigest()
+                bad[part + "_sha256"] = digest(target)
             rejected = check(bad)
-            if rejected.returncode == 0:
-                fail("invalid native Agent cohort was accepted")
+            if rejected.returncode == 0 or reason not in rejected.stderr:
+                fail("invalid native Agent cohort was not refused for %r: %s" % (reason, rejected.stderr))
         # Local gate verifies actual retained receipt file bytes.
         for agent in cohort["agents"].values():
             for receipt in agent["cases"].values():

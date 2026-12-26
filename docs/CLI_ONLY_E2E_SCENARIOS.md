@@ -4,11 +4,11 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `6c21e546f9711cf0833243de384febc48b2a580add2770b79f35b109ae4367e2`
+> **Canonical Full User E2E SHA256:** `1933e779eabaad9747118a8ea9e3283cdcb6e569a17803a77f253ca738f09965`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
-> **Test environment:** Use authorized native OS hosts and actual VMs only (owner decision 2026-12-12); isolated local processes provide supporting evidence only. Only existing native test hosts explicitly mapped from the dev-drlink SSH Config and the private inventory are used; never install a runtime or provision another VM/cloud host for E2E.
+> **Test environment:** Use native OS hosts the owner registered, no virtual machines (owner decisions 2026-12-12 and 2026-12-24); isolated local processes provide supporting evidence only. Only existing native test hosts explicitly mapped from the dev-drlink SSH Config and the private inventory are used; never install a runtime or provision another VM/cloud host for E2E.
 
 ## 1. Scope and complete original-ID traceability
 
@@ -653,7 +653,10 @@ Verify:
 - successful enrollment is not disconnected merely because the ticket later expires;
 - an initial Remote Service seeded by bootstrap is not reported HEALTHY merely because its local target socket is reachable;
 - before real relay/proxy verification, the seeded service remains truthfully DEGRADED/runtime-pending;
-- after actual relay verification succeeds, the same service/endpoint transitions to HEALTHY without endpoint identity drift.
+- after actual relay verification succeeds, the same service/endpoint transitions to HEALTHY without endpoint identity drift;
+- the Wizard selects SSH and HTTPS at once; its Review names a Port address for SSH and `https://<host>-https.<publication domain>` for HTTPS, with DNS and certificate state, and the enrolled host gets exactly these;
+- a custom name, a name that is already used, a wrong value, `?`, `0`, Edit and Cancel: nothing that was entered is lost, and Cancel issues nothing;
+- `set managed-host <HOST>` adds, changes and deletes a service, starts, finishes and cancels a move from a Port to a hostname, and changes groups; the Port answers until the move is finished.
 
 
 ## O-003 — Manual and bulk enrollment — MANDATORY
@@ -966,7 +969,7 @@ unset managed-host-group <GROUP>
 unset managed-host <HOST>
 ~~~
 
-Verify Managed Host Group membership add/remove changes inventory membership only and preserves Managed Host identity, Remote Services, and public ports. Verify a Managed Host Group is not treated as a Network Group. Verify group deletion requires interactive y/N confirmation and does not teach or accept public `--yes`. Finally, verify bare Managed Host removal is reference-safe and displays impact before destructive cleanup.
+Verify Managed Host Group membership add/remove changes inventory membership only and preserves Managed Host identity, Remote Services, and public ports. Verify a Managed Host Group is not treated as a Network Group. Verify group deletion asks y/N and changes nothing without an answer; `--yes` at the end answers it. Finally, verify bare Managed Host removal is reference-safe and displays impact before destructive cleanup.
 
 
 ## A-002 — Network Objects and Groups — MANDATORY
@@ -1702,6 +1705,9 @@ The current product documents do not define universal numeric throughput/CPS/lat
 - apply numeric PASS thresholds only from an explicitly selected performance profile/SLO;
 - if no numeric thresholds are defined, report PERFORMANCE_NUMERIC_QUALIFICATION=MEASURED_NOT_QUALIFIED rather than inventing a PASS threshold;
 - functional failures under load are always FAIL regardless of numeric SLO.
+
+One numeric profile is approved (owner decision of 2026-12-25). P-011 names it and its limits; it applies to P-011 and to
+the same calls in P-013, and to no other scenario.
 
 Required performance evidence:
 

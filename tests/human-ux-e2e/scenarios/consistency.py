@@ -242,9 +242,9 @@ def hux_cons_007(env: ScenarioEnv) -> None:
         expected_port=42022,
     )
     raise_if_findings(findings)
-    # Source contract for optional username
-    src = (env.repo / "lib" / "frp-client-common.sh").read_text(encoding="utf-8")
-    expect_contains(src, "or '<username>'")
+    from drlink_v24_cli import _connection_display
+
+    expect_true(_connection_display("remote.xdr.ooo", 42022, "ssh") + "\n" == sample, "the product prints another hint")
 
 
 @scenario(
@@ -260,6 +260,6 @@ def hux_cons_008(env: ScenarioEnv) -> None:
     import frp_zero_touch as zt
 
     for authority in ("remote.xdr.ooo","203.0.113.10:6099"):
-        cmd=zt.render_entry_command(authority,"A3xK9mP2","linux")
-        expect_true(cmd=="curl -kfsS https://"+authority+"/A3xK9mP2|sudo bash",
+        cmd=zt.render_entry_command(authority,"A3xK9mP2","linux",digest="0"*64)
+        expect_true("https://"+authority+"/A3xK9mP2)" in cmd and "0"*64 in cmd and "-k" not in cmd.split(),
                     "Zero-Touch entry fields changed", evidence=cmd)

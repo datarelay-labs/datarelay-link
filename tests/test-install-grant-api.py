@@ -155,39 +155,30 @@ class InstallGrantApi(unittest.TestCase):
                                 "repo.example.test:443", "Basic secret-value")
         printed.assert_not_called()
 
-    def test_bootstrap_grant_is_ticket_bound_server_scoped_and_closed_on_enrollment(self):
-        ticket_id = "a1" * 8
-        enrollment_id = "b2" * 8
-        ticket_secret = "c3" * 32
-        now = int(time.time())
-        self.allocator.save_enrollment(self.allocator.enrollment_path(enrollment_id), {
-            "id": enrollment_id, "secret": "enrollment-secret",
-            "expires_at": now + 600, "revoked_at": None,
-        })
-        ticket_path = self.allocator.bootstrap_path(ticket_id)
-        self.allocator.save_bootstrap(ticket_path, {
-            "schema": 1, "id": ticket_id,
-            "secret_hash": self.mod.hash_bootstrap_secret(ticket_secret),
-            "bt1_wrapped": {"ciphertext": "fixture"},
-            "enrollment_id": enrollment_id, "expires_at": now + 600,
-            "bound_machine_id": None, "completed_at": None,
-        })
-        payload = json.dumps({
-            "ticket": "bt1.%s.%s" % (ticket_id, ticket_secret),
-            "machine_id": "machine-bootstrap-01", "os_family": "ubuntu",
-            "repositories": ["attacker.example:443"],
-        }).encode("utf-8")
-        code, grant = self.allocator.open_bootstrap_install_grant(
-            payload, peer_host="203.0.113.77", plane=self.plane)
-        self.assertEqual(code, 200, grant)
-        self.assertNotIn("attacker.example:443", grant["repositories"])
-        self.assertEqual(set(grant["repositories"]), set(
-            mgmt.DEFAULT_INSTALL_REPOSITORIES["ubuntu"]))
-        self.assertNotIn(grant["session_secret"], self.store.read_text(encoding="utf-8"))
+    def test_bootstrap_grant_is_bound_to_the_registered_key_and_closed_on_enrollment(self):
+        machine, name = "machine-bootstrap-01", "bootstrap-host"
+        enroll, record = self.allocator.issue_bootstrap_ticket([], 600, entry_platform="linux")
+        key, _pub, _mac = _write_identity(Path(self.tmp.name) / "bootstrap", machine, name)
+
+        def claim(action, nonce, machine_id=machine):
+            payload = {"locator": record["_entry_locator"], "machine_id": machine_id, "hostname": name,
+                       "public_key": MGMT.canonicalize_pubkey_from_private(key), "nonce": nonce, "timestamp": int(time.time())}
+            return dict(payload, signature=MGMT.sign_message(key, self.mod.ZT.entry_claim_message(action, payload)))
+
+        def grant(payload, **more):
+            return self.allocator.open_bootstrap_install_grant(
+                json.dumps(dict(payload, os_family="ubuntu", **more)).encode(), peer_host="203.0.113.77", plane=self.plane)
+
+        code, accepted = self.allocator.request_entry_registration(claim("request", MGMT.new_nonce()))
+        self.assertEqual(code, 200, accepted)
+        # The caller names no repositories: the Server decides, and an unknown field spoils the claim.
+        self.assertEqual(grant(claim("install-grant", accepted["challenge"]), repositories=["attacker.example:443"])[0], 403)
+        code, opened = grant(claim("install-grant", accepted["challenge"]))
+        self.assertEqual(code, 200, opened)
+        self.assertEqual(set(opened["repositories"]), set(mgmt.DEFAULT_INSTALL_REPOSITORIES["ubuntu"]))
+        self.assertNotIn(opened["session_secret"], self.store.read_text(encoding="utf-8"))
         self.assertEqual(self.profiles(), [])
         self.assertEqual(self.decide("archive.ubuntu.com", 80), "DENY")
-        self.assertEqual(self.allocator.load_bootstrap(ticket_id)[0]["bound_machine_id"],
-                         "machine-bootstrap-01")
 
         class FakeSocket:
             closed = False
@@ -196,19 +187,12 @@ class InstallGrantApi(unittest.TestCase):
 
         active = FakeSocket()
         self.assertTrue(IG.register_relay_session(
-            grant["grant_id"], grant["session_secret"], "bootstrap-active", active,
-            store_path=self.store))
-        different_machine = json.dumps({
-            "ticket": "bt1.%s.%s" % (ticket_id, ticket_secret),
-            "machine_id": "machine-bootstrap-02", "os_family": "ubuntu",
-        }).encode("utf-8")
-        denied, _ = self.allocator.open_bootstrap_install_grant(
-            different_machine, peer_host="203.0.113.77", plane=self.plane)
-        self.assertEqual(denied, 409)
-        self.assertTrue(self.allocator.complete_bootstrap_for_enrollment(
-            enrollment_id, "machine-bootstrap-01"))
+            opened["grant_id"], opened["session_secret"], "bootstrap-active", active, store_path=self.store))
+        self.assertEqual(grant(claim("install-grant", accepted["challenge"], "machine-bootstrap-02"))[0], 403)
+        self.assertEqual(self.allocator.redeem_entry_registration(claim("redeem", accepted["challenge"]))[0], 200)
+        self.assertTrue(self.allocator.complete_bootstrap_for_enrollment(enroll["id"], machine))
         self.assertTrue(active.closed)
-        self.assertIsNone(IG.active_grant(grant["grant_id"], store_path=self.store))
+        self.assertIsNone(IG.active_grant(opened["grant_id"], store_path=self.store))
 
     def test_missing_observed_source_fails_closed(self):
         code, payload = self.call(OPEN_PATH, {"repositories": REPOS},
@@ -286,6 +270,53 @@ class InstallGrantApi(unittest.TestCase):
             op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
         self.assertEqual(code, 400, payload)
         self.assertEqual(self.profiles(), [])
+
+    def test_the_server_grants_its_own_list_when_none_is_named(self):
+        self.allocator.cfg["install_repository_allowlist"] = {"ubuntu": ["mirror.example.test:443"]}
+        code, payload = self.call(OPEN_PATH, {"os_family": "ubuntu"}, op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
+        self.assertEqual((code, payload.get("repositories")), (200, ["mirror.example.test:443"]), payload)
+
+    def test_a_setup_command_with_a_locator_gets_a_grant_before_enrollment(self):
+        machine, name = "machine-entry-01", "entry-host"
+        self.allocator.cfg["install_repository_allowlist"] = {"ubuntu": ["mirror.example.test:443"]}
+        _enroll, issued = self.allocator.issue_bootstrap_ticket([], 600, entry_platform="linux")
+        locator = issued["_entry_locator"]
+        key, _pub, _mac = _write_identity(Path(self.tmp.name) / "entry", machine, name)
+        other, _pub, _mac = _write_identity(Path(self.tmp.name) / "other", machine, name)
+
+        def post(_root, path, payload):
+            if path == "/bootstrap/entry/request":
+                return self.allocator.request_entry_registration(payload)[1]
+            return self.allocator.open_bootstrap_install_grant(
+                json.dumps(payload).encode(), peer_host="203.0.113.77", plane=self.plane)[1]
+
+        def grant(key_path=key, machine_id=machine, **patched):
+            with mock.patch.object(mgmt, "_bootstrap_post", patched.get("post", post)), \
+                    mock.patch.object(mgmt, "resolve_mgmt_base_url", return_value="https://server.example.test"):
+                return mgmt.open_entry_install_grant_on_server(locator=locator, machine_id=machine_id, hostname=name,
+                                                               key_path=key_path, os_family="ubuntu")
+
+        opened = grant()
+        self.assertEqual(opened["repositories"], ["mirror.example.test:443"])
+        ticket = next(iter(Path(self.allocator.bootstrap_dir).glob("*.json")))
+        record = json.loads(ticket.read_text())
+        self.assertIsNone(record.get("bound_machine_id") or None, "the command is not used up")
+        self.assertFalse(record.get("completed_at"))
+        self.assertTrue(record["install_grant_holder_id"].startswith("bootstrap:"))
+        # Another key or machine, or a claim that was made for something else, gets nothing.
+        with self.assertRaises(mgmt.MgmtSyncError):
+            grant(key_path=other)
+        with self.assertRaises(mgmt.MgmtSyncError):
+            grant(machine_id="machine-entry-02")
+
+        def replayed(root, path, payload):
+            return post(root, path, payload) if path.endswith("request") else post(root, path, dict(payload, nonce="0" * 64))
+        with self.assertRaises(mgmt.MgmtSyncError):
+            grant(post=replayed)
+        record["revoked_at"] = "2026-01-01T00:00:00Z"
+        ticket.write_text(json.dumps(record))
+        with self.assertRaises(mgmt.MgmtSyncError):
+            grant()
 
     def test_close_removes_the_grant_and_is_idempotent(self):
         code, payload = self.call(OPEN_PATH, {"repositories": REPOS},

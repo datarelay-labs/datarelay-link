@@ -2,6 +2,22 @@
 
 DataRelay Link packages are being moved from GitHub file delivery to a verified HTTPS object store. GitHub remains the source and provenance system. The current R2 automation is TEST-only; it does not publish a stable channel or alter the default URL used by installed systems.
 
+## Native runtime candidate assets (NRA)
+
+The Linux Server candidate adds the architecture-specific Egress Worker and
+its SHA-256 to the existing native runtime provenance record. Server core,
+online and offline bootstrap, upgrade and rollback use the canonical managed
+file manifest; the Worker is not part of the Agent payload. A build-only
+native matrix produces target-bound artifacts before bundle regeneration.
+Verify exact source ancestry, unchanged Rust inputs, Cargo.lock and build
+script hashes, file inventory and executable modes before incorporating the
+artifacts. Then regenerate and verify the complete bundle/manifest/SHA256/SBOM
+closure. The native asset preparation run alone is not product qualification,
+R2 publication or release authorization. The existing HTTPS and pinned digest
+requirements remain unchanged.
+
+The first-batch `c1414072` native asset set was generated from `b4ddff2d` in run 49180188173 and verified for Linux x86_64/ARM64 and macOS ARM64. This is prior development evidence. The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) requires additional Egress setup, Management/Agent transport, File/Process Worker and FRP Access transport. Reconcile platform-specific binaries/libraries, Server versus Agent payload ownership, complete source hashes, ABI/toolchain, signatures/checksums, SBOM and managed-file install/upgrade/rollback inventory for all new native components. Do not publish a stable channel or rebuild the full bundle after each source slice. Freeze and regenerate once after the expanded implementation and integrated audit, then qualify actual installed artifacts.
+
 ## Test namespace
 
 The `Package distribution R2 test namespace` workflow runs on pushes to the structural-hardening branch in the `datarelay-labs/datarelay-link` repository. It builds and verifies the checked-in bundles, creates a manifest bound to the pushed source SHA, and uploads objects under:
@@ -49,3 +65,7 @@ Release manifests and source provenance continue to identify the source revision
 ## Rollback
 
 Before an approved promotion, retain the prior immutable versioned objects and manifest. Rollback selects a previously verified manifest and exact object paths; it does not overwrite package bytes. This repository's TEST workflow does not promote, roll back, or delete any object.
+
+## UEI packaging and recovery (target)
+
+Package only the integrated existing execution core and native workers; verify exact artifact lineage and manifest/installer/repair consistency across platforms. No separate worker engine or new advertised tool in old artifacts. UEI candidate must prove rollback and backup restore cannot re-enable implicit root/SYSTEM, including a mixed-version Server/Agent pair; preserve connectivity. Regenerate derived outputs only from frozen implemented source and verify hashes and schema parity before qualification.

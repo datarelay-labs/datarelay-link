@@ -187,7 +187,7 @@ class LegacyOriginTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             direct = root / "tcp443-direct"
-            state = _state("https://129.225.184.60:6099/enroll", "tcp", 443)
+            state = _state("https://203.0.113.60:6099/enroll", "tcp", 443)
             _write(
                 direct / "etc/frp/client-state.json",
                 json.dumps(state, indent=2) + "\n",
@@ -198,7 +198,7 @@ class LegacyOriginTests(unittest.TestCase):
             self.assertEqual((direct / "etc/frp/client-state.json").read_bytes(), before)
             self.assertEqual(
                 v24.load_agent_server_endpoint(str(direct)),
-                ("129.225.184.60", 6099),
+                ("203.0.113.60", 6099),
             )
             unlabeled = root / "unlabeled"
             _write(
@@ -226,7 +226,7 @@ class LegacyOriginTests(unittest.TestCase):
                 json.dumps(
                     {
                         "mgmt_url": "https://remote.xdr.ooo:6099",
-                        "host": "129.225.184.60",
+                        "host": "203.0.113.60",
                         "port": 443,
                     },
                     indent=2,

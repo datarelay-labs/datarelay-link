@@ -4,6 +4,8 @@ import hashlib
 import io
 import tarfile
 import json
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -13,6 +15,13 @@ dist.mkdir(exist_ok=True)
 sys.path.insert(0, str(root / 'lib'))
 from drlink_agent_payload import agent_source_rels
 from frp_zero_touch import windows_current_path_refresh
+
+def put(name, data, mode=None):
+    """Replace one artifact as a whole: whoever reads the old one, as git does, never sees it cut short."""
+    path, new = dist / name, dist / ('.%s.new' % name)
+    new.write_bytes(data if isinstance(data, bytes) else data.encode('utf-8'))
+    new.chmod(mode if mode is not None else path.stat().st_mode & 0o777 if path.exists() else 0o644)
+    os.replace(new, path)
 
 def bundle_payload(rel):
     data = (root / rel).read_bytes()
@@ -32,10 +41,22 @@ files=[
  'install-server.sh',
  'uninstall-server.sh',
  'lib/frp-common.sh',
+ 'lib/release-keys.pem',
  'lib/frp_mgmt_auth.py',
  'lib/frp_pki.py',
  'lib/frp_frontend.py',
  'lib/frp_install_txn.py',
+ 'lib/frp_software_rollback.py',
+ 'lib/frp_service_accounts.py',
+ 'lib/drlink_web_publication.py',
+ 'lib/drlink_web_authority.py',
+ 'lib/drlink_web_manager.py',
+ 'lib/drlink_web_agent.py',
+ 'lib/drlink_web_files.py',
+ 'lib/drlink_dns.py',
+ 'lib/drlink_dns01.py',
+ 'lib/drlink_web_check.py',
+ 'lib/drlink_web_names.py',
  'lib/frp-server-upgrade.sh',
  'lib/frp_client_registry.py',
  'lib/frp_enrollment_lifecycle.py',
@@ -64,6 +85,12 @@ files=[
  'lib/drlink_v24.py',
  'lib/drlink_rule_expiry.py',
  'lib/drlink_expiry_relay.py',
+ 'lib/drlink_backup_seal.py',
+ 'lib/drlink_execution_exceptions.py',
+ 'lib/drlink_ai_access_setup.py',
+ 'lib/drlink_ai_readiness.py',
+ 'lib/drlink_server_setup.py',
+ 'lib/drlink_web_enrollment.py',
  'lib/drlink_service_diagnosis.py',
  'lib/drlink_v24_bundle.py',
  'lib/drlink_v24_cli.py',
@@ -81,9 +108,13 @@ files=[
  'lib/native/aarch64-unknown-linux-gnu/libdrlink_egress.so',
  'lib/native/aarch64-unknown-linux-gnu/libdrlink_mcp_runtime.so',
  'lib/native/aarch64-unknown-linux-gnu/runtime-build.json',
+ 'lib/native/aarch64-unknown-linux-gnu/drlink-egress-worker',
+ 'lib/native/aarch64-unknown-linux-gnu/drlink-relay',
  'lib/native/x86_64-unknown-linux-gnu/libdrlink_egress.so',
  'lib/native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so',
  'lib/native/x86_64-unknown-linux-gnu/runtime-build.json',
+ 'lib/native/x86_64-unknown-linux-gnu/drlink-egress-worker',
+ 'lib/native/x86_64-unknown-linux-gnu/drlink-relay',
  'lib/drlink_mcp_bridge.py',
  'lib/drlink_mcp_control.py',
  'lib/drlink_mcp_server_executor.py',
@@ -91,11 +122,16 @@ files=[
  'tools/operator-native-mcp-full-control.py',
  'lib/drlink_mcp_tls.py',
  'lib/drlink_mcp_tls_renew.py',
+ 'lib/drlink_cli.py',
+ 'lib/drlink_cli_json.py',
  'lib/frp_ctl_repl.py',
  'lib/frp_access_control.py',
  'lib/frp_egress_control.py',
  'lib/drlink_install_grant.py',
  'lib/frp_egress_runtime.py',
+ 'lib/drlink_egress_handoff.py',
+ 'lib/drlink_egress_broker.py',
+ 'lib/drlink_egress_worker.py',
  'lib/frp_state_paths.py',
  'lib/frp_infrastructure_ports.py',
  'lib/frp_health_check.py',
@@ -107,9 +143,6 @@ files=[
  'lib/frp_hostname.py',
  'lib/frp_policy_fingerprint.py',
  'lib/data/public_suffix_list.dat',
- 'lib/data/egress-recipes/https-api.json',
- 'lib/data/egress-recipes/http-update.json',
- 'lib/data/egress-recipes/tcp-fixed.json',
  'server/frp-port-allocator.py',
  'server/frp-access-plugin.py',
  'server/frp-egress-gateway.py',
@@ -117,6 +150,15 @@ files=[
  'server/migrate_token.py',
  'server/drlink-server.service',
  'server/drlink-allocator.service',
+ 'server/drlink-relay.socket',
+ 'server/drlink-relay.service',
+ 'server/drlink-relay-launch',
+ 'server/drlink-frontend.cil',
+ 'server/drlink-web-authority.socket',
+ 'server/drlink-web-authority.service',
+ 'server/drlink-web-manager.socket',
+ 'server/drlink-web-manager.service',
+ 'server/drlink-web-lane@.service',
  'server/drlink-access.service',
  'server/drlink-egress.service',
  'server/drlink-tcp-egress.service',
@@ -134,18 +176,9 @@ files=[
  'tools/frp-enrollment-revoke',
  'tools/frp-enrollment-purge',
  'tools/frp-enroll-bulk',
- 'tools/frp-clients',
- 'tools/frp-client-info',
- 'tools/frp-services',
  'tools/frp-groups',
  'tools/frp-group-set',
- 'tools/frp-release-client',
- 'tools/frp-release-service',
- 'tools/frp-revoke-client',
- 'tools/frp-client-set',
- 'tools/frp-set-client-installer-url',
  'tools/frp-server-set',
- 'tools/frp-server-status',
  'tools/frp-project-update',
  'tools/frp-backup',
  'tools/frp-restore',
@@ -155,6 +188,9 @@ files=[
  'tools/drlink',
  'tools/frpctl',
 ]
+
+CLIENT_TEMPLATE = None
+CLIENT_REASSEMBLE_LINES = []
 
 def write_server_bundle(rels):
     out=[
@@ -198,16 +234,22 @@ def write_server_bundle(rels):
         '_drlink_progress_pid=$!',
     ]
     for rel in rels:
-        data=base64.b64encode(bundle_payload(rel)).decode()
+        payload = bundle_payload(rel)
+        target = rel
+        if rel == 'dist/bootstrap-client.sh' and CLIENT_TEMPLATE is not None:
+            payload, target = CLIENT_TEMPLATE, rel + '.tmpl'
+        data=base64.b64encode(payload).decode()
         if '/binaries/' in rel or rel.startswith('dist/bootstrap-client.'):
-            out.append(f'echo "Restoring installer payload: {Path(rel).name}" >&2')
-        parent=str(Path(rel).parent)
+            out.append(f'echo "Restoring installer payload: {Path(target).name}" >&2')
+        parent=str(Path(target).parent)
         if parent!='.': out.append(f'mkdir -p "$TMP/{parent}"')
-        out.append(f"base64 -d >\"$TMP/{rel}\" <<'B64'")
+        out.append(f"base64 -d >\"$TMP/{target}\" <<'B64'")
         for i in range(0,len(data),76): out.append(data[i:i+76])
         out.append('B64')
+    if CLIENT_TEMPLATE is not None:
+        out.extend(CLIENT_REASSEMBLE_LINES)
     for rel in rels:
-        if rel.endswith('.sh') or rel.startswith('tools/') or rel.endswith('.py'):
+        if rel.endswith('.sh') or rel.startswith('tools/') or rel.endswith('.py') or rel.endswith(('/drlink-egress-worker', '/drlink-relay', '/drlink-relay-launch')):
             out.append(f'chmod +x "$TMP/{rel}"')
     out.append('_drlink_stop_progress')
     out.append('echo "Installer files received and restored."')
@@ -241,9 +283,9 @@ if len(parts) >= 3 and parts[0] == owner and parts[1] in allowed:
 import os, re
 from urllib.parse import unquote, urlsplit
 pat = re.compile(
-    r"https://raw\\.githubusercontent\\.com/datarelay-labs/"
+    r"https://raw\.githubusercontent\.com/datarelay-labs/"
     r"(?:datarelay-link|data-relay-link)/"
-    r"([^/\\s\"']+)/dist/bootstrap-server\\.sh"
+    r"([^/\s\"']+)/dist/bootstrap-server\.sh"
 )
 pgid = os.getpgid(0)
 for name in os.listdir("/proc"):
@@ -255,7 +297,7 @@ for name in os.listdir("/proc"):
         raw = open(f"/proc/{name}/cmdline", "rb").read()
     except (OSError, ProcessLookupError, PermissionError):
         continue
-    text = raw.replace(b"\\0", b" ").decode("utf-8", "replace")
+    text = raw.replace(b"\0", b" ").decode("utf-8", "replace")
     m = pat.search(text)
     if not m:
         continue
@@ -288,6 +330,7 @@ client_files=[
  'client/drlink-frpc-launch',
  'client/drlink-client.service',
  'client/drlink-ai-agent.service',
+ 'client/drlink-web-client.service',
  'client/drlink-lifecycle.service',
 ]
 client_lines=[
@@ -311,8 +354,8 @@ for rel in client_files:
         client_lines.append(f'chmod +x "$TMP/{rel}"')
 client_lines.append('echo "Preparing installation..."')
 client_lines.append('echo "Installing Data Relay Link Agent Host..."')
-client_lines.append('exec "$TMP/install-client.sh" "$@"')
-(dist/'bootstrap-client.sh').write_text('\n'.join(client_lines)+'\n')
+client_lines.append('"$TMP/install-client.sh" "$@"')  # not exec: the trap removes $TMP
+put('bootstrap-client.sh', '\n'.join(client_lines)+'\n')
 (dist/'bootstrap-client.sh').chmod(0o755)
 
 # Windows PowerShell bootstrap: embed the complete windows/ client tree.
@@ -359,15 +402,60 @@ ps_lines.extend([
     '  Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue',
     '}',
 ])
-(dist/'bootstrap-client.ps1').write_text(
-    '\n'.join(ps_lines)+'\n', encoding='utf-8'
-)
+put('bootstrap-client.ps1', '\n'.join(ps_lines)+'\n')
 
 server_rels = list(files)
 for path in sorted((root / 'third_party' / 'frp').rglob('*')):
     if path.is_file():
         server_rels.append(path.relative_to(root).as_posix())
 server_rels.extend(['dist/bootstrap-client.sh', 'dist/bootstrap-client.ps1'])
+SHARED_MARK = '@@FRP_SHARED_PAYLOAD@@ '
+_server_hash = {rel: hashlib.sha256(bundle_payload(rel)).hexdigest()
+                for rel in server_rels if not rel.startswith('dist/')}
+_client_bytes = (dist / 'bootstrap-client.sh').read_bytes()
+_cl = _client_bytes.decode('ascii').split('\n')
+assert _cl[-1] == ''
+_cl = _cl[:-1]
+_tmpl, _i, _shared = [], 0, 0
+while _i < len(_cl):
+    _line = _cl[_i]
+    _m = re.match(r"^_frp_b64d >\"\$TMP/([^\"]+)\" <<'B64'$", _line)
+    if _m:
+        _j = _cl.index('B64', _i + 1)
+        _rel = _m.group(1)
+        _body = ''.join(_cl[_i + 1:_j])
+        if _server_hash.get(_rel) == hashlib.sha256(base64.b64decode(_body)).hexdigest():
+            _tmpl.extend([_line, SHARED_MARK + _rel, 'B64'])
+            _shared += 1
+        else:
+            _tmpl.extend(_cl[_i:_j + 1])
+        _i = _j + 1
+    else:
+        _tmpl.append(_line)
+        _i += 1
+CLIENT_TEMPLATE = ('\n'.join(_tmpl) + '\n').encode('ascii')
+CLIENT_REASSEMBLE_LINES = [
+    'echo "Restoring shared client payload..." >&2',
+    '_drlink_b64_fold() { base64 -w 76 "$1" 2>/dev/null || { base64 <"$1" | tr -d \'\\n\' | fold -w 76; printf \'\\n\'; }; }',
+    '{',
+    '  while IFS= read -r _drlink_l || [[ -n "$_drlink_l" ]]; do',
+    f'    if [[ "$_drlink_l" == \'{SHARED_MARK}\'* ]]; then',
+    f'      _drlink_b64_fold "$TMP/${{_drlink_l#{SHARED_MARK}}}"',
+    '    else',
+    '      printf \'%s\\n\' "$_drlink_l"',
+    '    fi',
+    '  done <"$TMP/dist/bootstrap-client.sh.tmpl"',
+    '} >"$TMP/dist/bootstrap-client.sh"',
+    'rm -f "$TMP/dist/bootstrap-client.sh.tmpl"',
+    'if command -v sha256sum >/dev/null 2>&1; then _drlink_got="$(sha256sum "$TMP/dist/bootstrap-client.sh" | cut -d\' \' -f1)"',
+    'else _drlink_got="$(shasum -a 256 "$TMP/dist/bootstrap-client.sh" | cut -d\' \' -f1)"; fi',
+    f'if [[ "$_drlink_got" != "{hashlib.sha256(_client_bytes).hexdigest()}" ]]; then',
+    '  echo "ERROR: Incomplete or corrupt installer payload (client bundle reassembly). Installation has not started." >&2',
+    '  exit 1',
+    'fi',
+    'unset _drlink_l _drlink_got',
+]
+print(f'client template: {len(_client_bytes)} -> {len(CLIENT_TEMPLATE)} bytes, shared blocks {_shared}', file=sys.stderr)
 lines = write_server_bundle(server_rels)
 lines.append(SERVER_BOOTSTRAP_REF_SNIPPET)
 lines.append('umask "$_drlink_original_umask"; _drlink_started=1; "$TMP/install-server.sh" "$@"')
@@ -381,7 +469,7 @@ stage = (stage_template.replace('@BODY_SHA256@', hashlib.sha256(body).hexdigest(
          .replace('@BODY_SIZE@', str(len(body)))
          .replace('@SOURCE_REF_SNIPPET@', SERVER_BOOTSTRAP_REF_SNIPPET))
 lines = stage.rstrip('\n').split('\n') + lines
-(dist/'bootstrap-server.sh').write_text('\n'.join(lines)+'\n')
+put('bootstrap-server.sh', '\n'.join(lines)+'\n')
 (dist/'bootstrap-server.sh').chmod(0o755)
 
 # Online transport uses ONE core shared by every CPU. It is the exact offline
@@ -399,7 +487,7 @@ template = (root / 'scripts/bootstrap-server-online.sh').read_text()
 online = template.replace('@BUNDLE_SHA256@', file_sha(dist / 'bootstrap-server.sh'))
 mcp_rels = [f'lib/native/{target}/{name}'
             for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
-            for name in ('drlink-mcp-server', 'mcp-server-build.json')]
+            for name in ('drlink-mcp-server', 'mcp-server-build.json', 'drlink-egress-worker', 'drlink-relay')]
 download_rels = [rel for rel in server_rels
                  if '/binaries/' in rel or rel in mcp_rels]
 segments = []
@@ -413,11 +501,13 @@ segments.append(('\n'.join(lines[offset:]) + '\n').encode())
 core = dist / 'bootstrap-server-core.tar'
 # USTAR metadata and uncompressed bytes are platform independent. gzip
 # output varies between Linux and macOS zlib implementations.
-with tarfile.open(core, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+packed = io.BytesIO()
+with tarfile.open(fileobj=packed, mode='w', format=tarfile.USTAR_FORMAT) as archive:
     for index, data in enumerate(segments):
         item = tarfile.TarInfo(f'part-{index}')
         item.size, item.mode, item.mtime = len(data), 0o600, 0
         archive.addfile(item, io.BytesIO(data))
+put(core.name, packed.getvalue())
 rows = '\n'.join(
     f'    "{rel}|{file_sha(root / rel)}|{(root / rel).stat().st_size}"'
     for rel in download_rels
@@ -425,10 +515,8 @@ rows = '\n'.join(
 online = (online.replace('@CORE_SHA256@', file_sha(core))
           .replace('@CORE_SIZE@', str(core.stat().st_size))
           .replace('@BINARY_ROWS@', rows))
-(dist / 'bootstrap-server-online.sh').write_text(online)
-(dist / 'bootstrap-server-online.sh').chmod(0o755)
+put('bootstrap-server-online.sh', online, 0o755)
 
 for src,dst in [('uninstall-client.sh','uninstall-client.sh'),('uninstall-server.sh','uninstall-server.sh')]:
-    (dist/dst).write_bytes((root/src).read_bytes())
-    (dist/dst).chmod(0o755)
+    put(dst, (root/src).read_bytes(), 0o755)
 print('Built dist/bootstrap-server.sh, bootstrap-client.sh, and bootstrap-client.ps1')

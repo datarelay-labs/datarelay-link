@@ -1,5 +1,5 @@
 # FrpTls.ps1 — CA pin bootstrap + pinned HTTPS JSON client.
-# One-shot insecure fetch ONLY for /ca.crt bytes; never leave a global TLS bypass.
+# One request, for /ca.crt alone, takes any certificate; the process never does.
 
 if ((Test-Path variable:script:FrpTlsLoaded) -and $script:FrpTlsLoaded) { return }
 $script:FrpTlsLoaded = $true
@@ -47,6 +47,48 @@ function Get-FrpCertificateDerSha256 {
     return Get-FrpSha256Hex -Bytes $der
 }
 
+function Save-FrpCaCertificate {
+    # Only the certificate that was checked: whatever else the file holds would be trusted as well.
+    param(
+        [Parameter(Mandatory = $true)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $tmpOut = Join-Path $dir ("allocator-ca.crt." + [guid]::NewGuid().ToString('N') + '.tmp')
+    $pem = "-----BEGIN CERTIFICATE-----`n"
+    $b64 = [Convert]::ToBase64String($Certificate.RawData)
+    for ($i = 0; $i -lt $b64.Length; $i += 64) {
+        $len = [Math]::Min(64, $b64.Length - $i)
+        $pem += $b64.Substring($i, $len) + "`n"
+    }
+    $pem += "-----END CERTIFICATE-----`n"
+    [System.IO.File]::WriteAllText($tmpOut, $pem)
+    Move-FrpFileIntoPlace -Source $tmpOut -Destination $Path
+}
+
+function Get-FrpCaCertificateCount {
+    param([string]$Path = (Get-FrpAllocatorCaPath))
+    if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+    return [regex]::Matches([System.IO.File]::ReadAllText($Path), '-----BEGIN ').Count
+}
+
+function Repair-FrpAllocatorCaFile {
+    # Earlier versions stored all that was in the file next to the certificate they checked,
+    # which is the first one. The connection program trusts every certificate of the file.
+    param([string]$Path = (Get-FrpAllocatorCaPath))
+    if ((Get-FrpCaCertificateCount -Path $Path) -le 1) { return $false }
+    $first = [regex]::Match([System.IO.File]::ReadAllText($Path), '-----BEGIN CERTIFICATE-----([^-]+)-----END CERTIFICATE-----')
+    if (-not $first.Success) { throw 'ERROR: allocator CA is not a valid X.509 certificate' }
+    $raw = [Convert]::FromBase64String(($first.Groups[1].Value -replace '\s', ''))
+    $certificate = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$raw)
+    try { Save-FrpCaCertificate -Certificate $certificate -Path $Path }
+    finally { $certificate.Dispose() }
+    return $true
+}
+
 function Get-FrpCaCertificate {
     <#
     .SYNOPSIS
@@ -67,33 +109,28 @@ function Get-FrpCaCertificate {
             if ($actual -ne $expected) {
                 throw 'ERROR: CA fingerprint mismatch'
             }
-            return $DestinationPath
         } finally {
             $existing.Dispose()
         }
+        Repair-FrpAllocatorCaFile -Path $DestinationPath | Out-Null
+        return $DestinationPath
     }
 
     $origin = Get-FrpAllocatorOrigin -AllocatorUrl $AllocatorUrl
     $caUrl = "$origin/ca.crt"
 
-    $previousCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
     $bytes = $null
     if ($env:FRP_ALLOCATOR_CA_FILE) {
         $bytes = [IO.File]::ReadAllBytes($env:FRP_ALLOCATOR_CA_FILE)
     } else {
-    try {
-        # Temporary bypass ONLY for this CA download. Restored in finally.
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
-            param($sender, $certificate, $chain, $sslPolicyErrors)
-            return $true
-        }
-
-        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        # Only this one request takes any certificate: what it returns counts by its fingerprint alone.
+        # curl.exe would need a proxy password in its arguments.
+        if ($null -eq (Read-FrpCustomerProxy) -and (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
             $tmp = [System.IO.Path]::GetTempFileName()
             try {
                 $p = Start-Process -FilePath 'curl.exe' -ArgumentList @(
                     '--fail', '--silent', '--show-error', '--max-time', '30',
-                    '--proto', '=https', '--insecure', '-o', $tmp, $caUrl
+                    '--proto', '=https', '--max-filesize', '65536', '--insecure', '-o', $tmp, $caUrl
                 ) -Wait -PassThru -NoNewWindow
                 if ($p.ExitCode -ne 0) {
                     throw "ERROR: allocator TLS CA certificate could not be downloaded from $caUrl"
@@ -103,8 +140,14 @@ function Get-FrpCaCertificate {
                 Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
             }
         } else {
-            # .NET WebClient / HttpWebRequest with temporary callback
             $req = [System.Net.HttpWebRequest]::Create($caUrl)
+            # A script block needs a runspace on the thread that checks the certificate; this does not.
+            if (-not ('DataRelayLink.CaDownload' -as [type])) {
+                Add-Type -TypeDefinition 'namespace DataRelayLink { public static class CaDownload { public static bool Any(object s, System.Security.Cryptography.X509Certificates.X509Certificate c, System.Security.Cryptography.X509Certificates.X509Chain h, System.Net.Security.SslPolicyErrors e) { return true; } } }'
+            }
+            $req.ServerCertificateValidationCallback = [Delegate]::CreateDelegate([System.Net.Security.RemoteCertificateValidationCallback], [DataRelayLink.CaDownload], 'Any')
+            $req.KeepAlive = $false  # no later request may take over a connection that nobody checked
+            Set-FrpRequestCustomerProxy -Request $req
             $req.Method = 'GET'
             $req.Timeout = 30000
             $req.ReadWriteTimeout = 30000
@@ -112,15 +155,16 @@ function Get-FrpCaCertificate {
             try {
                 $stream = $resp.GetResponseStream()
                 $ms = New-Object System.IO.MemoryStream
-                $stream.CopyTo($ms)
+                $buffer = New-Object byte[] 8192
+                while (($n = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    if ($ms.Length + $n -gt 65536) { throw 'ERROR: allocator TLS CA certificate is too large' }
+                    $ms.Write($buffer, 0, $n)
+                }
                 $bytes = $ms.ToArray()
             } finally {
                 $resp.Close()
             }
         }
-    } finally {
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $previousCallback
-    }
     }
 
     if (-not $bytes -or $bytes.Length -lt 32) {
@@ -138,200 +182,11 @@ function Get-FrpCaCertificate {
         if ($actual -ne $expected) {
             throw 'ERROR: CA fingerprint mismatch'
         }
-        $dir = Split-Path -Parent $DestinationPath
-        if (-not (Test-Path -LiteralPath $dir)) {
-            New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        }
-        $tmpOut = Join-Path $dir ("allocator-ca.crt." + [guid]::NewGuid().ToString('N') + '.tmp')
-        # Prefer PEM text if original looks like PEM; otherwise write DER-as-exported cert PEM.
-        $text = [System.Text.Encoding]::ASCII.GetString($bytes)
-        if ($text -match 'BEGIN CERTIFICATE') {
-            [System.IO.File]::WriteAllBytes($tmpOut, $bytes)
-        } else {
-            $pem = "-----BEGIN CERTIFICATE-----`n"
-            $b64 = [Convert]::ToBase64String($bytes)
-            for ($i = 0; $i -lt $b64.Length; $i += 64) {
-                $len = [Math]::Min(64, $b64.Length - $i)
-                $pem += $b64.Substring($i, $len) + "`n"
-            }
-            $pem += "-----END CERTIFICATE-----`n"
-            [System.IO.File]::WriteAllText($tmpOut, $pem)
-        }
-        Move-Item -LiteralPath $tmpOut -Destination $DestinationPath -Force
+        Save-FrpCaCertificate -Certificate $cert -Path $DestinationPath
         return $DestinationPath
     } finally {
         if ($cert) { $cert.Dispose() }
     }
-}
-
-function Test-FrpDnsNameMatchesHostname {
-    param(
-        [Parameter(Mandatory = $true)][string]$Pattern,
-        [Parameter(Mandatory = $true)][string]$Hostname
-    )
-    $p = $Pattern.Trim().TrimEnd('.').ToLowerInvariant()
-    $h = $Hostname.Trim().TrimEnd('.').ToLowerInvariant()
-    if ([string]::IsNullOrWhiteSpace($p) -or [string]::IsNullOrWhiteSpace($h)) { return $false }
-    if ($p -eq $h) { return $true }
-    # RFC 6125 single-label wildcard: *.example.com matches a.example.com, not example.com or a.b.example.com
-    if ($p.StartsWith('*.') -and $p.Length -gt 2) {
-        $suffix = $p.Substring(1) # ".example.com"
-        if (-not $h.EndsWith($suffix)) { return $false }
-        $prefix = $h.Substring(0, $h.Length - $suffix.Length)
-        if ([string]::IsNullOrEmpty($prefix)) { return $false }
-        if ($prefix.Contains('.')) { return $false }
-        return $true
-    }
-    return $false
-}
-
-function Read-FrpAsn1Length {
-    param([byte[]]$Data, [int]$Offset)
-    if ($Offset -ge $Data.Length) { throw 'asn1 truncated' }
-    $b = $Data[$Offset]
-    if ($b -lt 0x80) {
-        return @{ Length = [int]$b; Next = $Offset + 1 }
-    }
-    $n = $b -band 0x7F
-    if ($n -lt 1 -or $n -gt 4) { throw 'asn1 length unsupported' }
-    if (($Offset + $n) -ge $Data.Length) { throw 'asn1 truncated' }
-    $len = 0
-    for ($i = 1; $i -le $n; $i++) {
-        $len = ($len -shl 8) -bor $Data[$Offset + $i]
-    }
-    return @{ Length = [int]$len; Next = $Offset + 1 + $n }
-}
-
-function Get-FrpCertificateSanEntries {
-    <#
-    .SYNOPSIS
-      Parse SubjectAltName (2.5.29.17) into DNS names and IP addresses. Fail closed on parse errors.
-    #>
-    param([Parameter(Mandatory = $true)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
-    $dnsNames = New-Object System.Collections.Generic.List[string]
-    $ipAddresses = New-Object System.Collections.Generic.List[string]
-    $ext = $null
-    foreach ($e in $Certificate.Extensions) {
-        if ($e.Oid -and $e.Oid.Value -eq '2.5.29.17') { $ext = $e; break }
-    }
-    if ($null -eq $ext) {
-        return @{ DnsNames = @(); IpAddresses = @(); Present = $false }
-    }
-
-    $raw = $ext.RawData
-    if ($null -eq $raw -or $raw.Length -lt 2) {
-        return @{ DnsNames = @(); IpAddresses = @(); Present = $true }
-    }
-
-    try {
-        $idx = 0
-        if ($raw[$idx] -ne 0x30) { throw 'san not sequence' }
-        $idx++
-        $seqLen = Read-FrpAsn1Length -Data $raw -Offset $idx
-        $idx = $seqLen.Next
-        $end = $idx + $seqLen.Length
-        if ($end -gt $raw.Length) { throw 'asn1 truncated' }
-
-        while ($idx -lt $end) {
-            $tag = $raw[$idx]
-            $idx++
-            $lenInfo = Read-FrpAsn1Length -Data $raw -Offset $idx
-            $idx = $lenInfo.Next
-            $len = $lenInfo.Length
-            if (($idx + $len) -gt $end) { throw 'asn1 truncated' }
-            $slice = New-Object byte[] $len
-            [Array]::Copy($raw, $idx, $slice, 0, $len)
-            $idx += $len
-
-            # context-specific primitive: dNSName [2], iPAddress [7]
-            if ($tag -eq 0x82) {
-                $dnsNames.Add([System.Text.Encoding]::ASCII.GetString($slice))
-            } elseif ($tag -eq 0x87) {
-                if ($len -eq 4 -or $len -eq 16) {
-                    $ipAddresses.Add(([System.Net.IPAddress]::new($slice)).ToString())
-                }
-            }
-        }
-    } catch {
-        return @{ DnsNames = @(); IpAddresses = @(); Present = $true; ParseFailed = $true }
-    }
-
-    return @{
-        DnsNames    = @($dnsNames)
-        IpAddresses = @($ipAddresses)
-        Present     = $true
-        ParseFailed = $false
-    }
-}
-
-function Test-FrpCertificateHostname {
-    <#
-    .SYNOPSIS
-      Verify leaf certificate hostname (DNS/IP SAN, CN fallback). Fail closed on mismatch.
-    #>
-    param(
-        [Parameter(Mandatory = $true)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
-        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Hostname
-    )
-    $hostName = ([string]$Hostname).Trim()
-    if ([string]::IsNullOrWhiteSpace($hostName)) { return $false }
-
-    # Prefer platform MatchesHostname when available (never short-circuit to always-true).
-    try {
-        $mi = [System.Security.Cryptography.X509Certificates.X509Certificate2].GetMethod(
-            'MatchesHostname',
-            [type[]]@([string], [bool], [bool])
-        )
-        if ($null -eq $mi) {
-            $mi = [System.Security.Cryptography.X509Certificates.X509Certificate2].GetMethod(
-                'MatchesHostname',
-                [type[]]@([string])
-            )
-        }
-        if ($null -ne $mi) {
-            if ($mi.GetParameters().Length -eq 3) {
-                return [bool]$mi.Invoke($Certificate, @($hostName, $true, $true))
-            }
-            return [bool]$mi.Invoke($Certificate, @($hostName))
-        }
-    } catch {
-        # Fall through to manual verification.
-    }
-
-    $parsedIp = $null
-    $isIp = [System.Net.IPAddress]::TryParse($hostName, [ref]$parsedIp)
-    $san = Get-FrpCertificateSanEntries -Certificate $Certificate
-    if ($san.ParseFailed) { return $false }
-
-    $hasDnsOrIpSan = ($san.DnsNames.Count -gt 0) -or ($san.IpAddresses.Count -gt 0)
-    if ($hasDnsOrIpSan) {
-        if ($isIp) {
-            foreach ($ipText in $san.IpAddresses) {
-                $sanIp = $null
-                if ([System.Net.IPAddress]::TryParse($ipText, [ref]$sanIp)) {
-                    if ($sanIp.Equals($parsedIp)) { return $true }
-                }
-            }
-            return $false
-        }
-        foreach ($dns in $san.DnsNames) {
-            if (Test-FrpDnsNameMatchesHostname -Pattern $dns -Hostname $hostName) { return $true }
-        }
-        return $false
-    }
-
-    # CN fallback only when no DNS/IP SAN present.
-    if ($isIp) { return $false }
-    $cn = $Certificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::DnsName, $false)
-    if ([string]::IsNullOrWhiteSpace($cn)) {
-        # Subject CN attribute as last resort when GetNameInfo empty and no SAN
-        $subject = $Certificate.Subject
-        if ($subject -match '(?i)(?:^|,)\s*CN\s*=\s*([^,]+)') {
-            $cn = $Matches[1].Trim().Trim('"')
-        }
-    }
-    if ([string]::IsNullOrWhiteSpace($cn)) { return $false }
-    return (Test-FrpDnsNameMatchesHostname -Pattern $cn -Hostname $hostName)
 }
 
 function New-FrpPinnedServerCertificateValidator {
@@ -557,7 +412,6 @@ function New-FrpPinnedServerCertificateValidator {
     return @{ Callback = $validator; Ca = $caHandle }
 }
 
-
 function Invoke-FrpHttpsJson {
     <#
     .SYNOPSIS
@@ -585,7 +439,7 @@ function Invoke-FrpHttpsJson {
     # default. Opt into curl only with FRP_WINDOWS_FORCE_CURL=1.
     $forceDotNetHttp = ($env:FRP_WINDOWS_FORCE_DOTNET_HTTP -eq '1')
     $forceCurl = ($env:FRP_WINDOWS_FORCE_CURL -eq '1')
-    $useCurl = (-not $forceDotNetHttp) -and $forceCurl -and (Get-Command curl.exe -ErrorAction SilentlyContinue)
+    $useCurl = (-not $forceDotNetHttp) -and $forceCurl -and $null -eq (Read-FrpCustomerProxy) -and (Get-Command curl.exe -ErrorAction SilentlyContinue)
     if ($useCurl) {
         $tmpBody = $null
         $tmpResp = [System.IO.Path]::GetTempFileName()
@@ -629,6 +483,7 @@ function Invoke-FrpHttpsJson {
     try {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $pin.Callback
         $req = [System.Net.HttpWebRequest]::Create($Url)
+        Set-FrpRequestCustomerProxy -Request $req
         $req.Method = $Method.ToUpperInvariant()
         $req.ContentType = 'application/json'
         $req.Timeout = $TimeoutSec * 1000
@@ -661,10 +516,14 @@ function Invoke-FrpHttpsJson {
         $ex = $_.Exception
         if ($ex.Response) {
             $sr = New-Object System.IO.StreamReader($ex.Response.GetResponseStream(), [System.Text.Encoding]::UTF8)
-            try {
-                $errBody = $sr.ReadToEnd()
-                if ($errBody) { return $errBody }
-            } finally { $sr.Close() }
+            try { $errBody = $sr.ReadToEnd() } finally { $sr.Close() }
+            # The Server answers in JSON. Anything else is the page of a web server or proxy in between.
+            if ($errBody -and $errBody.TrimStart().StartsWith('{')) { return $errBody }
+            throw ('ERROR: allocator request failed: HTTP {0} without an answer from the Server program' -f [int]$ex.Response.StatusCode)
+        }
+        # The message of .NET is in the language of Windows; its status is not.
+        if ($ex.Status -in @([System.Net.WebExceptionStatus]::TrustFailure, [System.Net.WebExceptionStatus]::SecureChannelFailure)) {
+            throw ('ERROR: the certificate of the Server was not accepted ({0}): {1}' -f $ex.Status, $ex.Message)
         }
         throw ('ERROR: allocator request failed: ' + $ex.Message)
     } finally {
@@ -698,6 +557,7 @@ function Invoke-FrpHttpsDownload {
     try {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $pin.Callback
         $req = [System.Net.HttpWebRequest]::Create($Url)
+        Set-FrpRequestCustomerProxy -Request $req
         $req.Method = 'GET'
         $req.Timeout = $TimeoutSec * 1000
         $req.ReadWriteTimeout = $TimeoutSec * 1000

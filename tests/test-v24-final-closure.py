@@ -23,6 +23,7 @@ from drlink_v24_bundle import (
     prepare_v24_plan,
 )
 import drlink_mgmt_sync as mgmt
+import product_fixtures  # noqa: E402,F401
 import frp_cli_catalog as catalog
 
 

@@ -13,7 +13,7 @@ if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   export PYTHONDONTWRITEBYTECODE=1
 fi
 cd "$(dirname "$0")/.."
-RELEASE_METADATA_RE='^(SHA256SUMS|SOURCE_STAMP|release-manifest\.json|dist/sbom\.spdx\.json|run-logs/)'
+RELEASE_METADATA_RE='^(SHA256SUMS(\.sig)?|SOURCE_STAMP|release-manifest\.json|dist/sbom\.spdx\.json|run-logs/)'
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 git ls-files -z | grep -zvE "$RELEASE_METADATA_RE" | sort -z | xargs -0 sha256sum | LC_ALL=C sort -k2 >"$tmp"
@@ -46,6 +46,7 @@ for _name, meta in artifacts.items():
     if path not in sums:
         raise SystemExit('ERROR: artifact path missing from SHA256SUMS: %s' % path)
     meta['sha256'] = sums[path]
+    meta['size'] = Path(path).stat().st_size
     synced += 1
 manifest_path.write_text(
     json.dumps(manifest, indent=2, sort_keys=False) + '\n', encoding='utf-8'

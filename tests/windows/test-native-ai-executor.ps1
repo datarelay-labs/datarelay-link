@@ -69,7 +69,7 @@ try {
         } finally { [Console]::InputEncoding=$savedEncoding }
         $expired=Job 'write_file' @{path=$path;content='late'}
         $expired.deadline_at=[DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o')
-        Assert-FrpEqual 'DENY' (Invoke-FrpNativeAiJob $expired $profile).result 'expired job rejected'
+        Assert-FrpTrue ((Invoke-FrpNativeAiJob $expired $profile).error -like 'EXPIRED:*') 'expired job rejected'
         Assert-FrpTrue (-not (Test-Path -LiteralPath (Join-Path $dir 'sample.txt'))) 'expired job has no effect'
         Write-FrpTestPass 'native AI Windows filesystem and execution'
     } else { Write-Host 'NATIVE_OS_TESTS=NOT_RUN (non-Windows compile/path checks only)' }
@@ -139,6 +139,20 @@ try {
     $cycle=Invoke-FrpLifecycleWorkerCycle -AiDue
     Assert-FrpEqual 'INTEGRITY_FAILED' $cycle.Ai 'bounded error class'
     Assert-FrpTrue (($cycle | ConvertTo-Json -Compress) -notmatch 'SECRET_FIXTURE') 'no raw exception or credentials in worker status'
+    $working=${function:Invoke-FrpNativeAiWorkerStep}
+    function Invoke-FrpNativeAiWorkerStep { throw 'ERROR: Server management request failed: server is busy; retry later' }
+    Assert-FrpEqual 'SERVER_BUSY' (Invoke-FrpLifecycleWorkerCycle -AiDue).Ai 'a refusal under load is not a failure'
+    ${function:Invoke-FrpNativeAiWorkerStep}=$working
+    foreach ($refused in 1..12) {
+        $longest=[Math]::Min(5000, 250*[Math]::Pow(2,[Math]::Min(10,$refused-1)))
+        $wait=Get-FrpBusyRetryMilliseconds -Refused $refused
+        Assert-FrpTrue ($wait -ge [int]($longest/2) -and $wait -le $longest) "busy retry $refused waits $wait ms"
+    }
+    Assert-FrpTrue (Test-FrpClaimAgainSoon -Result 'SERVER_BUSY' -Refused 50) 'a busy Server is always asked again soon'
+    foreach ($lost in 0..3) { Assert-FrpTrue (Test-FrpClaimAgainSoon -Result 'TRANSPORT_FAILED' -Refused $lost) "lost connection $lost in a row" }
+    foreach ($result in @('TRANSPORT_FAILED','INTEGRITY_FAILED','AUTH_OR_REQUEST_REJECTED','WORKER_FAILED','CLAIM_OK')) {
+        Assert-FrpTrue (-not (Test-FrpClaimAgainSoon -Result $result -Refused 4)) "$result keeps its own pause"
+    }
     $script:cycleProfile=$false
     $cycle=Invoke-FrpLifecycleWorkerCycle -AiDue
     Assert-FrpEqual 'LOCAL_PROFILE_UNAVAILABLE' $cycle.Ai 'missing local grant fails closed'
@@ -157,14 +171,14 @@ try {
     Assert-FrpEqual 'CLAIM_OK' $cycle.Ai 'separately signed claim remains independently authenticated'
     # Receipt contains only fixed classifications; never arbitrary exception text.
     function Test-FrpAiProfileAcl { param($Path) return $true }
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'NOT TESTED') 'missing receipt not readiness'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'NOT TESTED') 'missing receipt not readiness'
     Write-FrpWorkerStatus -Lifecycle 'SYNC_FAILED' -Ai 'CLAIM_OK'
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'Lifecycle=SYNC_FAILED; AI=CLAIM_OK') 'fresh receipt reports distinct channels'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'Lifecycle=SYNC_FAILED; AI=CLAIM_OK') 'fresh receipt reports distinct channels'
     Write-FrpWorkerStatus -Lifecycle 'SYNC_OK' -Ai 'INTEGRITY_FAILED'
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'Lifecycle=SYNC_OK; AI=INTEGRITY_FAILED') 'receipt replaces previous status'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'Lifecycle=SYNC_OK; AI=INTEGRITY_FAILED') 'receipt replaces previous status'
     Write-FrpWorkerStatus -Lifecycle 'SYNC_OK' -Ai 'SECRET_FIXTURE'
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -notmatch 'SECRET_FIXTURE') 'reject arbitrary receipt values'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -notmatch 'SECRET_FIXTURE') 'reject arbitrary receipt values'
     @{timestamp=[DateTimeOffset]::UtcNow.AddMinutes(-3).ToString('o');lifecycle='SYNC_OK';ai='CLAIM_OK'} | ConvertTo-Json | Set-Content -LiteralPath (Get-FrpWorkerStatusPath)
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'stale') 'old successful receipt cannot imply live readiness'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'stale') 'old successful receipt cannot imply live readiness'
     Write-FrpTestPass 'test-native-ai-executor'
 } finally { Remove-FrpWindowsTestRoot }

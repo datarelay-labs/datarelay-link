@@ -24,6 +24,23 @@ FRP_CTL_PRODUCT_FAMILY="${FRP_CTL_PRODUCT_FAMILY:-Data Relay Link Management}"
 FRP_CTL_PROMPT="${FRP_CTL_PROMPT:-${FRP_CTL_CMD_NAME}> }"
 _FRP_CTL_SESSION_HIST=()
 _FRP_CTL_RC=0
+_FRPCTL_ROLE=""    # of the command that runs now; never inherited
+_FRPCTL_MATCHED=() # its status, action and result, from --matched
+_FRPCTL_APPROVED=0 # --yes on the command line; the same command comes as --approved
+
+# One process answers most commands (drlink_cli.py). For the others it comes back
+# with --matched and what it found out, so nothing is looked up a second time.
+_FRPCTL_ENTRY=""
+if [[ "${FRP_CTL_SOURCED:-}" != "1" && $# -gt 0 && "$1" != "--matched" && "$1" != "--approved" && "$1" != "--print-grammar-payload" ]]; then
+  for _FRPCTL_ENTRY in "${_FRPCTL_DIR}/../lib/drlink_cli.py" "${_FRPCTL_DIR}/drlink_cli.py" ""; do
+    [[ ! -f "$_FRPCTL_ENTRY" ]] || break
+  done
+  # macOS has an interpreter of its own, which is verified below first.
+  if [[ -n "$_FRPCTL_ENTRY" && "$OSTYPE" != darwin* ]] && _FRPCTL_PYTHON="${FRP_PYTHON:-$(type -P python3)}"; then
+    exec "$_FRPCTL_PYTHON" "$_FRPCTL_ENTRY" "${BASH_SOURCE[0]}" "$@"
+  fi
+fi
+
 if [[ -f "${_FRPCTL_DIR}/../lib/frp-doctor-common.sh" ]]; then
   # shellcheck source=../lib/frp-doctor-common.sh
   . "${_FRPCTL_DIR}/../lib/frp-doctor-common.sh"
@@ -79,6 +96,15 @@ python3() {
   command "${_FRPCTL_PYTHON}" "$@"
 }
 
+# Select the interpreter once, in the main shell. Most callers run python3 inside
+# $(...), where an assignment made by the function above is lost, so every such call
+# selected an interpreter and checked its version again (ten extra interpreter starts
+# for one "show status"). A value inherited from the environment is not used.
+_FRPCTL_PYTHON="$(frpctl_resolve_python 2>/dev/null || true)"
+if [[ -n "$_FRPCTL_ENTRY" && -n "$_FRPCTL_PYTHON" ]]; then
+  exec "$_FRPCTL_PYTHON" "$_FRPCTL_ENTRY" "${BASH_SOURCE[0]}" "$@"
+fi
+
 frpctl_path() {
   local p="$1"
   local root="${FRP_CTL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}}}"
@@ -109,7 +135,11 @@ PY
 }
 
 frpctl_role_token() {
-  frpctl_detect_role
+  if [[ -n "$_FRPCTL_ROLE" ]]; then
+    printf '%s' "$_FRPCTL_ROLE"
+  else
+    frpctl_detect_role
+  fi
 }
 
 frpctl_is_client() {
@@ -313,33 +343,30 @@ frpctl_find_cmd() {
 }
 
 frpctl_sanitize_backend_stream() {
-  # Rewrite backend argparse / frp-* tool leaks into product-owned wording.
-  python3 -c '
+  # Rewrite backend argparse / frp-* tool leaks into product-owned wording, line by line as they come.
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ [Ff][Rr][Pp]-[A-Za-z0-9_-] || "$line" =~ ^[[:space:]]*\[?--[A-Za-z0-9_-] ]]; then
+      line="$(python3 -c '
 import re, sys
-text = sys.stdin.read()
-if not text:
-    raise SystemExit(0)
-out = []
-for line in text.splitlines(True):
-    if re.match(r"(?i)^\s*usage:\s*frp-", line):
-        line = "Command failed. Run help for Data Relay Link usage.\n"
-    elif re.search(r"(?i)\bfrp-[a-z0-9_-]+\b.*\berror:\s*argument\b", line):
-        line = "Command failed. Run help for Data Relay Link usage.\n"
-    elif re.match(r"(?i)^\s*\[--[a-z0-9_-]+", line) or re.match(r"(?i)^\s*--[a-z0-9_-]+\s", line):
-        # Drop bare argparse option remnant lines.
-        continue
-    else:
-        line = re.sub(r"(?i)\bfrp-[a-z0-9_-]+\b", "backend tool", line)
-        line = re.sub(r"(?i)usage:\s*backend tool", "usage: drlink", line)
-    out.append(line)
-sys.stdout.write("".join(out))
-'
+line = sys.argv[1]
+if (re.match(r"(?i)^\s*usage:\s*frp-", line)
+        or re.search(r"(?i)\bfrp-[a-z0-9_-]+\b.*\berror:\s*argument\b", line)):
+    print("Command failed. Run help for Data Relay Link usage.")
+elif not re.match(r"(?i)^\s*(\[--[a-z0-9_-]+|--[a-z0-9_-]+\s)", line):  # an argparse option remnant is dropped
+    line = re.sub(r"(?i)\bfrp-[a-z0-9_-]+\b", "backend tool", line)
+    print(re.sub(r"(?i)usage:\s*backend tool", "usage: drlink", line))
+' "$line")"
+      [[ -n "$line" ]] || continue
+    fi
+    printf '%s\n' "$line"
+  done
 }
 
 frpctl_run() {
   local name="$1"
   shift
-  local bin rc err last
+  local bin rc
   bin="$(frpctl_find_cmd "$name")" || return 1
   if [[ "${FRP_CTL_DRY_RUN:-}" == "1" ]]; then
     if [[ $# -gt 0 ]]; then
@@ -366,23 +393,10 @@ frpctl_run() {
     fi
     return $?
   fi
-  err="$(mktemp)"
-  if [[ "$name" == "frp-support-bundle" ]]; then
-    python3 "$bin" "$@" 2>"$err"
-  else
-    "$bin" "$@" 2>"$err"
-  fi
-  rc=$?
-  if [[ -s "$err" ]]; then
-    frpctl_sanitize_backend_stream <"$err" >&2 || cat "$err" >&2
-    if [[ -t 1 ]]; then
-      last="$(tail -c 1 "$err" 2>/dev/null || true)"
-      if [[ -n "$last" && "$last" != $'\n' ]]; then
-        printf '\n' >&2
-      fi
-    fi
-  fi
-  rm -f "$err"
+  local -a cmd=("$bin")
+  [[ "$name" == "frp-support-bundle" ]] && cmd=(python3 "$bin")
+  # The filter always ends with 0, so the pipeline has the exit code of the command.
+  { "${cmd[@]}" "$@" 2>&1 1>&3 3>&- | frpctl_sanitize_backend_stream >&2 3>&-; } 3>&1 && rc=0 || rc=$?
   return "$rc"
 }
 
@@ -415,25 +429,6 @@ frpctl_with_pt() {
 
 frpctl_json_get() {
   python3 -c 'import json,sys; v=json.loads(sys.argv[1]).get(sys.argv[2],""); print("" if v is None else v)' "$1" "$2"
-}
-
-frpctl_exec() {
-  local name="$1"
-  shift
-  local bin
-  bin="$(frpctl_find_cmd "$name")" || return 1
-  if [[ "${FRP_CTL_DRY_RUN:-}" == "1" ]]; then
-    if [[ $# -gt 0 ]]; then
-      printf 'DISPATCH %s' "$name"
-      printf ' %s' "$@"
-      printf '\n'
-    else
-      printf 'DISPATCH %s\n' "$name"
-    fi
-    python3 -c 'import json,sys; print("DISPATCH_ARGV\t"+json.dumps([sys.argv[1]]+sys.argv[2:], ensure_ascii=False))' "$name" "$@"
-    return 0
-  fi
-  exec "$bin" "$@"
 }
 
 # Direct and persistent-shell modes both return so stderr can be sanitized.
@@ -470,6 +465,13 @@ frpctl_grammar_py() {
   return 1
 }
 
+frpctl_entry_py() {
+  if ! frpctl_lib_candidate drlink_cli.py; then
+    echo "ERROR: the ${FRP_CTL_PRODUCT_NAME} CLI backend is incomplete (drlink_cli.py not found)." >&2
+    return 1
+  fi
+}
+
 frpctl_repl_py() {
   local path
   if path="$(frpctl_lib_candidate frp_ctl_repl.py)"; then
@@ -485,175 +487,13 @@ frpctl_grammar_payload() {
     printf '%s' "$FRP_CTL_GRAMMAR_PAYLOAD"
     return 0
   fi
-  local built=""
-  built="$(python3 - "$(frpctl_role_token)" "$(frpctl_path /etc/drlink/config.json)" \
+  local built="" entry=""
+  entry="$(frpctl_entry_py)" || return 1
+  built="$(python3 "$entry" --payload "$(frpctl_role_token)" \
     "${FRP_CTL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}}}" \
-    "$(frpctl_path /etc/frp/client-state.json)" "$(frpctl_grammar_py)" <<'PY'
-import json, sys
-from pathlib import Path
-role, cfg_path, root, state_path, grammar_path = sys.argv[1:6]
-names, services, local_services, clients_meta, groups = [], {}, [], [], []
-egress, access_lists, service_profiles = [], [], []
-inventory_warning = False
-server_role = role in ("server", "partial_server")
-client_role = role in ("client", "partial_client")
-cfg = Path(cfg_path)
-
-def unique_short(mid, mids, n=8):
-    text = str(mid)
-    length = min(n, len(text)) or 1
-    while length <= len(text):
-        prefix = text[:length]
-        if sum(1 for item in mids if str(item).startswith(prefix)) == 1:
-            return prefix
-        length += 1
-    return text
-
-def _is_file(path):
-    try:
-        return path.is_file()
-    except OSError:
-        return False
-
-def _map_path(raw):
-    path = Path(str(raw or ""))
-    if root and raw and not str(path).startswith(root):
-        path = Path(root + str(path))
-    return path
-
-def _inventory_from_store(raw, key):
-    store = (raw or {}).get(key) or {}
-    if not isinstance(store, dict):
-        return None
-    items = []
-    for pid, entry in store.items():
-        pid_text = str(pid).strip()
-        if pid_text:
-            items.append(pid_text)
-        if isinstance(entry, dict):
-            name = str(entry.get("name") or "").strip()
-            if name:
-                items.append(name)
-    return items
-
-if server_role and not _is_file(cfg):
-    inventory_warning = True
-if _is_file(cfg):
-    try:
-        data = json.loads(cfg.read_text(encoding="utf-8"))
-        reg_raw = str((data or {}).get("registry_file") or "")
-        if not reg_raw:
-            inventory_warning = True
-        reg = Path(reg_raw)
-        if root and reg_raw and not str(reg).startswith(root):
-            reg = Path(root + str(reg))
-        if reg_raw and _is_file(reg):
-            state = json.loads(reg.read_text(encoding="utf-8"))
-            raw_clients = (state or {}).get("clients") or {}
-            if not isinstance(raw_clients, dict):
-                inventory_warning = True
-                raw_clients = {}
-            items = [
-                (str(mid), client)
-                for mid, client in raw_clients.items()
-                if isinstance(client, dict)
-            ]
-            mids = [mid for mid, _client in items]
-            raw_groups = (state or {}).get("groups") or {}
-            if isinstance(raw_groups, dict):
-                for gid, group in raw_groups.items():
-                    if isinstance(group, dict):
-                        groups.extend([str(gid), str(group.get("name") or "")])
-            else:
-                inventory_warning = True
-            for mid, client in items:
-                cid = unique_short(mid, mids)
-                if not cid or "\n" in cid or "\r" in cid:
-                    continue
-                names.append(cid)
-                label = str(client.get("label") or "").strip()
-                host = str(client.get("hostname") or "").strip()
-                clients_meta.append({"id": cid, "full_id": mid, "label": label, "hostname": host})
-                sids = []
-                for sid in (client.get("services") or {}):
-                    sid = str(sid)
-                    if sid and "\n" not in sid and "\r" not in sid:
-                        sids.append(sid)
-                sids = sorted(sids)
-                services[cid] = sids
-                services[mid] = sids
-                if label:
-                    services[label] = sids
-                if host:
-                    services[host] = sids
-        elif server_role:
-            inventory_warning = True
-        for cfg_key, rel_default, store_key, target in (
-            ("egress_control_file", "/var/lib/drlink/egress-control.json", "egress_profiles", egress),
-            ("access_control_file", "/var/lib/drlink/access-control.json", "access_lists", access_lists),
-            ("service_profiles_file", "/var/lib/drlink/service-profiles.json", "profiles", service_profiles),
-        ):
-            raw_path = str((data or {}).get(cfg_key) or rel_default)
-            store_path = _map_path(raw_path)
-            if not _is_file(store_path):
-                # These JSON stores are legacy/migration inputs. Current v2.4
-                # Server state is SQLite-authoritative, so their absence on a
-                # healthy fresh install is not an inventory failure.
-                continue
-            try:
-                state = json.loads(store_path.read_text(encoding="utf-8"))
-                loaded = _inventory_from_store(state, store_key)
-                if loaded is None:
-                    inventory_warning = True
-                else:
-                    target.extend(loaded)
-            except Exception:
-                inventory_warning = True
-    except Exception:
-        inventory_warning = True
-st = Path(state_path)
-if client_role and not _is_file(st):
-    inventory_warning = True
-if _is_file(st):
-    try:
-        data = json.loads(st.read_text(encoding="utf-8"))
-        raw_services = (data or {}).get("services") or {}
-        if not isinstance(raw_services, dict):
-            inventory_warning = True
-        else:
-            local_services = sorted(str(s) for s in raw_services if s)
-    except Exception:
-        inventory_warning = True
-payload = {
-    "role": role,
-    "names": sorted(set(names)),
-    "clients": clients_meta,
-    "services": services,
-    "local_services": local_services,
-    "groups": sorted(set(item for item in groups if item)),
-    "egress": sorted(set(item for item in egress if item)),
-    "access_lists": sorted(set(item for item in access_lists if item)),
-    "service_profiles": sorted(set(item for item in service_profiles if item)),
-    "inventory_warning": inventory_warning,
-}
-# JSON is only a prior-release/isolated-fixture fallback. Current Server and
-# Agent completion reads the same SQLite authority as public show commands.
-sys.path.insert(0, str(Path(grammar_path).parent))
-try:
-    from frp_ctl_grammar import read_only_completion_inventory
-    canonical = read_only_completion_inventory(role, root)
-    if canonical is not None:
-        payload.update(canonical)
-        payload['inventory_warning'] = bool(canonical.get('inventory_warning'))
-except Exception:
-    # Never advertise stale legacy selectors after an authoritative read fails.
-    payload.update(names=[], clients=[], services={}, local_services=[], groups=[], inventory={})
-    payload['inventory_warning'] = True
-json.dump(payload, sys.stdout)
-PY
-)" || return 1
+    "$(frpctl_path /etc/drlink/config.json)" "$(frpctl_path /etc/frp/client-state.json)")" || return 1
+  # Not exported: one environment string ends at 128 KiB, and every command would carry it.
   FRP_CTL_GRAMMAR_PAYLOAD="$built"
-  export FRP_CTL_GRAMMAR_PAYLOAD
   printf '%s' "$built"
 }
 
@@ -665,13 +505,12 @@ frpctl_grammar_call() {
   if [[ $# -gt 0 ]]; then
     extra="$1"
   fi
-  python3 - "$(frpctl_grammar_payload)" "$extra" <<'PY' | python3 "$py" "$action"
+  frpctl_grammar_payload | python3 -c '
 import json, sys
-base = json.loads(sys.argv[1])
-extra = json.loads(sys.argv[2])
-base.update(extra)
+base = json.load(sys.stdin)
+base.update(json.loads(sys.argv[1]))
 json.dump(base, sys.stdout)
-PY
+' "$extra" | python3 "$py" "$action"
 }
 
 frpctl_usage() {
@@ -889,43 +728,6 @@ frpctl_control_plane_server_status() {
   frpctl_print_server_settings
 }
 
-frpctl_print_catalog_overview() {
-  local role="${1:-}"
-  local catalog_py catalog_dir=""
-  [[ -n "$role" ]] || role="$(frpctl_role_token)"
-  if ! catalog_py="$(frpctl_lib_candidate frp_cli_catalog.py)"; then
-    return 0
-  fi
-  catalog_dir="$(dirname "$catalog_py")"
-  python3 - "$catalog_dir" "$role" <<'PY' 2>/dev/null || true
-import sys
-sys.path.insert(0, sys.argv[1])
-import frp_cli_catalog as catalog
-
-role = sys.argv[2]
-by_category = {}
-for name, roles, category, summary in catalog.ROOTS:
-    if not catalog.role_allows(roles, role):
-        continue
-    if name == "client" and not catalog._root_has_commands("client", role):
-        continue
-    by_category.setdefault(category, []).append((name, summary))
-print("Command categories")
-print("==================")
-for category in catalog.CATEGORY_ORDER:
-    rows = by_category.get(category)
-    if not rows:
-        continue
-    print()
-    print(category)
-    for line in catalog._fmt_rows(rows):
-        print(line)
-print()
-print("Shortcuts")
-print("=========")
-PY
-}
-
 frpctl_catalog_py() {
   local path
   if path="$(frpctl_lib_candidate frp_cli_catalog.py)"; then
@@ -933,50 +735,6 @@ frpctl_catalog_py() {
     return 0
   fi
   return 1
-}
-
-frpctl_render_guided_menu() {
-  local role="$1"
-  local cat
-  cat="$(frpctl_catalog_py)" || return 1
-  python3 - "$cat" "$role" <<'PY'
-import importlib.util, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-role = sys.argv[2]
-spec = importlib.util.spec_from_file_location("frp_cli_catalog", str(path))
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-sys.stdout.write(mod.render_guided_menu(role))
-PY
-}
-
-frpctl_menu_resolve_action() {
-  local role="$1" choice="$2"
-  local cat
-  cat="$(frpctl_catalog_py)" || return 1
-  python3 - "$cat" "$role" "$choice" <<'PY'
-import importlib.util, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-role = sys.argv[2]
-choice = sys.argv[3]
-spec = importlib.util.spec_from_file_location("frp_cli_catalog", str(path))
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-action = mod.guided_menu_action(role, choice)
-if not action:
-    raise SystemExit(1)
-print(action)
-PY
-}
-
-frpctl_print_client_menu() {
-  frpctl_render_nav_menu client
-}
-
-frpctl_print_server_menu() {
-  frpctl_render_nav_menu server
 }
 
 frpctl_render_nav_menu() {
@@ -1084,13 +842,13 @@ PY
 
 frpctl_nav_dispatch_command() {
   local cmd="$1"
-  local prompt="" path="" rule_name=""
+  local prompt="" path=""
   local -a toks=()
   # shellcheck disable=SC2206
   toks=($cmd)
   case "$cmd" in
-    "set network-object"|"set network-group"|"set service-object"|"set service-group"|"set permission-object"|"set permission-group"|"set remote-access"|"set internet-access"|"set ai-access"|"set ai-identity")
-      prompt="Name (? help, 0 or empty cancels): "
+    "set proxy")
+      prompt="Proxy URL such as http://proxy.example:8080 (? help, 0 or empty cancels): "
       ;;
     "test configuration"|"system diff configuration"|"system apply configuration")
       prompt="Configuration file path or '-' for pasted YAML (? help, 0 or empty cancels): "
@@ -1115,16 +873,6 @@ frpctl_nav_dispatch_command() {
       echo "No changes were applied."
       return 0
     fi
-    rule_name="${path#"${path%%[![:space:]]*}"}"
-    rule_name="${rule_name%"${rule_name##*[![:space:]]}"}"
-    rule_name="$(printf '%s' "$rule_name" | tr '[:upper:]' '[:lower:]')"
-    case "$cmd:$rule_name" in
-      "set remote-access:enabled"|"set remote-access:disabled"|"set internet-access:enabled"|"set internet-access:disabled"|"set ai-access:enabled"|"set ai-access:disabled")
-        echo "ERROR: this name is reserved for policy enforcement. Choose another rule name." >&2
-        echo "No changes were applied." >&2
-        return 1
-        ;;
-    esac
     toks+=("$path")
   fi
   frpctl_dispatch ${toks[@]+"${toks[@]}"} || true
@@ -1145,225 +893,12 @@ frpctl_nav_prompt_id() {
   printf '%s' "$value"
 }
 
-# Prefer numbered inventory selection; still allow typing a selector.
-# kind: clients | groups | acls | service-profiles | egress-profiles | fixed-tcp | local-services
-frpctl_select_inventory() {
-  local kind="$1"
-  local prompt="${2:-Select: }"
-  local payload key choice
-  case "$kind" in
-    clients) key="names" ;;
-    groups) key="groups" ;;
-    acls) key="access_lists" ;;
-    service-profiles) key="service_profiles" ;;
-    egress-profiles) key="egress" ;;
-    local-services) key="local_services" ;;
-    fixed-tcp) key="fixed_tcp" ;;
-    *) key="" ;;
-  esac
-  payload="$(frpctl_grammar_payload 2>/dev/null || true)"
-  # Bash 3.2 (macOS /bin/bash): avoid mapfile/readarray.
-  _frpctl_inv_items=()
-  while IFS= read -r _frpctl_inv_line || [[ -n "${_frpctl_inv_line:-}" ]]; do
-    [[ -n "${_frpctl_inv_line}" ]] || continue
-    _frpctl_inv_items+=("$_frpctl_inv_line")
-  done < <(python3 - "$payload" "$key" "$kind" <<'PY'
-import json, sys
-payload = sys.argv[1] or '{}'
-key = sys.argv[2]
-kind = sys.argv[3]
-try:
-    data = json.loads(payload) if payload else {}
-except Exception:
-    data = {}
-items = []
-if key and key != 'fixed_tcp':
-    raw = data.get(key) or []
-    if key == 'names':
-        meta = {str(c.get('id')): c for c in (data.get('clients') or []) if isinstance(c, dict)}
-        for mid in raw:
-            mid = str(mid)
-            info = meta.get(mid) or {}
-            label = str(info.get('label') or info.get('hostname') or '').strip()
-            items.append(label or mid)
-    else:
-        items = [str(x) for x in raw if str(x).strip()]
-elif kind in ('fixed-tcp', 'fixed_tcp'):
-    import os, sqlite3
-    from pathlib import Path
-    from urllib.parse import quote
-    root = os.environ.get('FRP_CTL_TEST_ROOT') or os.environ.get('FRP_DEPLOY_TEST_ROOT') or ''
-    cfg_path = Path(root + '/etc/drlink/config.json') if root else Path('/etc/drlink/config.json')
-    cfg = {}
-    if cfg_path.is_file():
-        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-    raw_path = str(cfg.get('control_db_file') or '/var/lib/drlink/drlink.db')
-    path = Path(raw_path)
-    if root and not str(path).startswith(root):
-        path = Path(root + str(path))
-    if path.is_file():
-        uri = 'file:%s?mode=ro' % quote(str(path.resolve()), safe='/:')
-        conn = sqlite3.connect(uri, uri=True)
-        try:
-            rows = conn.execute(
-                "SELECT name FROM service_objects "
-                "WHERE lower(type) = 'fixed-tcp' ORDER BY name COLLATE NOCASE"
-            )
-            items.extend(str(row[0]) for row in rows if str(row[0]).strip())
-        except sqlite3.Error:
-            pass
-        finally:
-            conn.close()
-seen = set()
-out = []
-for item in items:
-    if item in seen:
-        continue
-    seen.add(item)
-    out.append(item)
-for item in out:
-    print(item)
-PY
-)
-  if ((${#_frpctl_inv_items[@]} > 0)); then
-    local i=1
-    for item in ${_frpctl_inv_items[@]+"${_frpctl_inv_items[@]}"}; do
-      echo "$i) $item"
-      i=$((i + 1))
-    done
-    echo "Or type a selector."
-  fi
-  choice="$(frpctl_read_step "$prompt" "")" || { frpctl_read_abort $?; return 1; }
-  choice="${choice#"${choice%%[![:space:]]*}"}"
-  choice="${choice%"${choice##*[![:space:]]}"}"
-  [[ -n "$choice" ]] || return 1
-  if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#_frpctl_inv_items[@]} )); then
-    printf '%s' "${_frpctl_inv_items[$((choice - 1))]}"
-    return 0
-  fi
-  printf '%s' "$choice"
-}
-
-frpctl_select_client_service() {
-  local client="$1"
-  local prompt="${2:-SERVICE: }"
-  local payload choice
-  payload="$(frpctl_grammar_payload 2>/dev/null || true)"
-  # Bash 3.2 (macOS /bin/bash): avoid mapfile/readarray.
-  _frpctl_svc_items=()
-  while IFS= read -r _frpctl_svc_line || [[ -n "${_frpctl_svc_line:-}" ]]; do
-    [[ -n "${_frpctl_svc_line}" ]] || continue
-    _frpctl_svc_items+=("$_frpctl_svc_line")
-  done < <(python3 - "$payload" "$client" <<'PY'
-import json, sys
-try:
-    data = json.loads(sys.argv[1] or '{}')
-except Exception:
-    data = {}
-client = sys.argv[2]
-services = data.get('services') or {}
-hits = services.get(client)
-if hits is None:
-    for key, vals in services.items():
-        if str(key).startswith(client) or str(key) == client:
-            hits = vals
-            break
-for sid in sorted(hits or []):
-    print(sid)
-PY
-)
-  if ((${#_frpctl_svc_items[@]} > 0)); then
-    local i=1
-    for sid in ${_frpctl_svc_items[@]+"${_frpctl_svc_items[@]}"}; do
-      echo "$i) $sid"
-      i=$((i + 1))
-    done
-    echo "Or type a service id."
-  fi
-  choice="$(frpctl_read_step "$prompt" "")" || { frpctl_read_abort $?; return 1; }
-  choice="${choice#"${choice%%[![:space:]]*}"}"
-  choice="${choice%"${choice##*[![:space:]]}"}"
-  [[ -n "$choice" ]] || return 1
-  if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#_frpctl_svc_items[@]} )); then
-    printf '%s' "${_frpctl_svc_items[$((choice - 1))]}"
-    return 0
-  fi
-  printf '%s' "$choice"
-}
-
 frpctl_nav_workflow() {
   local workflow="$1"
   local id path value profile
   case "$workflow" in
     create_zero_touch) frpctl_guided_client_onboarding ;;
     create_enrollment) frpctl_guided_manual_enrollment ;;
-    manage_client) frpctl_manage_clients ;;
-    manage_host)
-      frpctl_dispatch show managed-hosts || return $?
-      id="$(frpctl_nav_prompt_id "Managed Host name (? help, 0 or empty cancels): " true)" || return 1
-      if [[ -z "$id" ]]; then echo "Cancelled."; return 0; fi
-      frpctl_dispatch show managed-host "$id" || return $?
-      echo "Group membership: set managed-host $id group <GROUP>"
-      while true; do
-        echo "1) Agent details"
-        echo "2) Remote Services"
-        echo "3) Addresses"
-        echo "4) Retire Managed Host (reference checks and confirmation required)"
-        echo "5) Back"
-        value="$(frpctl_read_menu 5 Back "Select: " "5")" || { frpctl_eof_note; return $?; }
-        case "$value" in
-          1) frpctl_dispatch show managed-host "$id" agent || return $? ;;
-          2) frpctl_dispatch show managed-host "$id" remote-services || return $? ;;
-          3) frpctl_dispatch show managed-host "$id" addresses || return $? ;;
-          4) if frpctl_dispatch unset managed-host "$id"; then return 0; fi ;;
-          5|'') return 0 ;;
-          *) echo "ERROR: select 1-5 (? for help, 0 to go back)" >&2 ;;
-        esac
-      done
-      ;;
-    create_remote_service)
-      id="$(frpctl_nav_prompt_id "Remote Service name (? help, 0 or empty cancels): " true)" || return 1
-      if [[ -z "$id" ]]; then
-        echo "Cancelled."
-        echo "No changes were applied."
-        return 0
-      fi
-      # Dispatch the canonical name-only form so the v2.4 backend enters the
-      # interactive Remote Service wizard instead of a bare usage dead-end.
-      frpctl_dispatch set remote-service "$id" || true
-      ;;
-    manage_remote_service)
-      frpctl_dispatch show remote-services || return $?
-      id="$(frpctl_nav_prompt_id "Remote Service name (? help, 0 or empty cancels): " true)" || return 1
-      if [[ -z "$id" ]]; then echo "Cancelled."; return 0; fi
-      frpctl_dispatch show remote-service "$id" || return $?
-      echo "1) Edit destination, Service Object or enabled state (review before apply)"
-      echo "2) Delete (interactive confirmation required)"
-      echo "3) Back"
-      value="$(frpctl_read_menu 3 Back "Select: " "3")" || { frpctl_eof_note; return $?; }
-      case "$value" in
-        1) frpctl_dispatch set remote-service "$id" ;;
-        2) frpctl_dispatch unset remote-service "$id" ;;
-        3|'') return 0 ;;
-        *) echo "ERROR: select 1-3 (? for help, 0 to go back)" >&2; return 1 ;;
-      esac
-      ;;
-    manage_host_group_membership)
-      frpctl_dispatch show managed-hosts || return $?
-      id="$(frpctl_nav_prompt_id "Managed Host name or ID (? help, 0 cancels): " true)" || return 1
-      [[ -n "$id" ]] || return 0
-      frpctl_dispatch show managed-host-groups || return $?
-      value="$(frpctl_nav_prompt_id "Managed Host Group (? help, 0 cancels): " true)" || return 1
-      [[ -n "$value" ]] || return 0
-      echo "1) Add membership"
-      echo "2) Remove membership"
-      echo "3) Back"
-      path="$(frpctl_read_menu 3 Back "Select: " "3")" || return 1
-      case "$path" in
-        1) frpctl_dispatch set managed-host "$id" group "$value" ;;
-        2) frpctl_dispatch unset managed-host "$id" group "$value" ;;
-      esac
-      ;;
     edit_host_group)
       frpctl_dispatch show managed-host-groups || return $?
       id="$(frpctl_nav_prompt_id "Managed Host Group (? help, 0 cancels): " true)" || return 1
@@ -1389,27 +924,6 @@ frpctl_nav_workflow() {
       [[ -n "$value" ]] || return 0
       frpctl_dispatch system diff "$id" "$value"
       ;;
-    import_mcp_certificate)
-      path="$(frpctl_nav_prompt_id "Certificate file path (? help, 0 cancels): " true)" || return 1
-      [[ -n "$path" ]] || return 0
-      value="$(frpctl_nav_prompt_id "Private key file path (? help, 0 cancels): " true)" || return 1
-      [[ -n "$value" ]] || return 0
-      # Empty means the certificate already contains its chain; 0 cancels.
-      profile="$(frpctl_read_step "Optional chain file path (Enter skips, ? help, 0 cancels): " "")" || return 1
-      if [[ -n "$profile" ]]; then
-        frpctl_dispatch system certificate import "$path" "$value" "$profile"
-      else
-        frpctl_dispatch system certificate import "$path" "$value"
-      fi
-      ;;
-    create_group)
-      id="$(frpctl_nav_prompt_id "Group name: ")" || return 1
-      frpctl_dispatch set managed-host-group "$id" || true
-      ;;
-    manage_group)
-      id="$(frpctl_select_inventory groups "Group: ")" || return 1
-      frpctl_manage_one_group "$id"
-      ;;
     revoke_enrollment)
       id="$(frpctl_nav_prompt_id "Enrollment ID: ")" || return 1
       frpctl_dispatch unset enrollment "$id" || true
@@ -1418,178 +932,9 @@ frpctl_nav_workflow() {
       id="$(frpctl_nav_prompt_id "Enrollment ID: ")" || return 1
       frpctl_dispatch unset enrollment "$id" || true
       ;;
-    client_services)
-      id="$(frpctl_select_inventory clients "CLIENT: ")" || return 1
-      frpctl_dispatch show client "$id" services || true
-      ;;
-    release_service)
-      id="$(frpctl_select_inventory clients "CLIENT: ")" || return 1
-      value="$(frpctl_select_client_service "$id" "SERVICE: ")" || return 1
-      frpctl_dispatch unset client "$id" service "$value" || true
-      ;;
-    create_access_list)
-      id="$(frpctl_nav_prompt_id "ACL name: ")" || return 1
-      frpctl_dispatch set acl "$id" || true
-      ;;
-    manage_access_list)
-      id="$(frpctl_select_inventory acls "ACL: ")" || return 1
-      frpctl_manage_one_acl "$id"
-      ;;
-    assign_access)
-      path="$(frpctl_select_inventory acls "ACL: ")" || return 1
-      id="$(frpctl_select_inventory clients "CLIENT: ")" || return 1
-      value="$(frpctl_select_client_service "$id" "SERVICE: ")" || return 1
-      frpctl_dispatch set acl "$path" service "$id" "$value" || true
-      ;;
-    public_access)
-      id="$(frpctl_select_inventory clients "CLIENT: ")" || return 1
-      value="$(frpctl_select_client_service "$id" "SERVICE: ")" || return 1
-      echo
-      echo "Current ACL assignment:"
-      frpctl_dispatch show access-service "$id" "$value" || true
-      echo
-      echo "This will make the Remote Service PUBLIC."
-      path="$(frpctl_read_step "Continue? [y/N]: " "N")" || { frpctl_read_abort $?; return $?; }
-      case "$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')" in
-        y|yes)
-          path="$(python3 - "$(frpctl_path /etc/drlink/config.json)" "${FRP_CTL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-}}" "$id" "$value" <<'PY'
-import json, sys
-from pathlib import Path
-cfg_path = Path(sys.argv[1]); root = sys.argv[2] or ''; client = sys.argv[3]; service = sys.argv[4]
-cfg = json.loads(cfg_path.read_text(encoding='utf-8')) if cfg_path.is_file() else {}
-access = Path(str(cfg.get('access_control_file') or '/var/lib/drlink/access-control.json'))
-reg = Path(str(cfg.get('registry_file') or ''))
-if root:
-    if str(access) and not str(access).startswith(root):
-        access = Path(root + str(access))
-    if str(reg) and not str(reg).startswith(root):
-        reg = Path(root + str(reg))
-reg_state = json.loads(reg.read_text(encoding='utf-8')) if reg.is_file() else {}
-clients = reg_state.get('clients') or {}
-mid = client if client in clients else None
-if mid is None:
-    for cand, rec in clients.items():
-        if cand.startswith(client) or str((rec or {}).get('label') or '') == client or str((rec or {}).get('hostname') or '') == client:
-            mid = cand
-            break
-state = json.loads(access.read_text(encoding='utf-8')) if access.is_file() else {}
-binding = ((state.get('service_access') or {}).get(mid) or {}).get(service) or {}
-lid = binding.get('access_list_id')
-lst = (state.get('access_lists') or {}).get(lid) or {}
-print(lst.get('name') or lid or '')
-PY
-)" || true
-          if [[ -z "$path" ]]; then
-            echo "ERROR: service is already PUBLIC or has no ACL assignment." >&2
-            return 1
-          fi
-          frpctl_dispatch unset acl "$path" service "$id" "$value" || true
-          ;;
-        *) echo "Cancelled." ;;
-      esac
-      ;;
-    test_access)
-      id="$(frpctl_select_inventory clients "CLIENT: ")" || return 1
-      value="$(frpctl_select_client_service "$id" "SERVICE: ")" || return 1
-      path="$(frpctl_nav_prompt_id "Source IP: ")" || return 1
-      frpctl_dispatch test acl "$id" "$value" "$path" || true
-      ;;
-    create_service_profile)
-      id="$(frpctl_nav_prompt_id "Profile name: ")" || return 1
-      frpctl_dispatch set service-profile "$id" || true
-      ;;
-    manage_service_profile)
-      id="$(frpctl_select_inventory service-profiles "Profile: ")" || return 1
-      frpctl_manage_one_service_profile "$id"
-      ;;
-    delete_service_profile)
-      id="$(frpctl_select_inventory service-profiles "Profile: ")" || return 1
-      frpctl_dispatch unset service-profile "$id" || true
-      ;;
-    explain_egress)
-      echo
-      echo "Check whether this access would be allowed"
-      echo "(policy + DNS evaluation; not a live connection test)."
-      echo
-      frpctl_dispatch test internet || true
-      ;;
-    create_egress_profile)
-      id="$(frpctl_nav_prompt_id "Profile name: ")" || return 1
-      frpctl_dispatch set internet-profile "$id" || true
-      ;;
-    manage_egress_profile)
-      id="$(frpctl_select_inventory egress-profiles "Profile: ")" || return 1
-      frpctl_manage_one_egress_profile "$id"
-      ;;
-    import_egress)
-      path="$(frpctl_nav_prompt_id "Import file path: ")" || return 1
-      frpctl_dispatch system import internet-profile "$path" || true
-      ;;
-    diff_egress)
-      id="$(frpctl_select_inventory egress-profiles "Profile: ")" || return 1
-      path="$(frpctl_nav_prompt_id "Import file path: ")" || return 1
-      frpctl_dispatch system diff internet-profile "$id" "$path" || true
-      ;;
-    create_egress_tcp)
-      id="$(frpctl_nav_prompt_id "Fixed TCP name: ")" || return 1
-      frpctl_dispatch set fixed-tcp "$id" || true
-      ;;
-    show_access_log)
-      id="$(frpctl_select_inventory clients "CLIENT: ")" || return 1
-      value="$(frpctl_select_client_service "$id" "SERVICE: ")" || return 1
-      frpctl_dispatch show access-log "$id" "$value" || true
-      ;;
-    manage_egress_tcp)
-      id="$(frpctl_select_inventory fixed-tcp "Fixed TCP: ")" || return 1
-      frpctl_manage_one_fixed_tcp "$id"
-      ;;
-    view_egress_recipe)
-      id="$(frpctl_nav_prompt_id "Template name: ")" || return 1
-      frpctl_dispatch show internet-template "$id" || true
-      ;;
-    apply_egress_recipe)
-      id="$(frpctl_nav_prompt_id "Template name: ")" || return 1
-      profile="$(frpctl_nav_prompt_id "New profile name: ")" || return 1
-      frpctl_dispatch set internet-profile "$profile" template "$id" || true
-      ;;
-    set_public_hostname)
-      value="$(frpctl_nav_prompt_id "Remote Service public hostname: ")" || return 1
-      frpctl_dispatch set server public-hostname "$value" || true
-      ;;
-    set_bootstrap_hostname)
-      value="$(frpctl_nav_prompt_id "Bootstrap hostname: ")" || return 1
-      frpctl_dispatch set server bootstrap-hostname "$value" || true
-      ;;
     restore_backup)
       path="$(frpctl_select_backup_archive)" || return 1
       frpctl_dispatch system restore "$path" || true
-      ;;
-    edit_service|enable_service|disable_service)
-      id="$(frpctl_select_inventory local-services "Service: ")" || return 1
-      case "$workflow" in
-        edit_service)
-          echo
-          echo "1) target-host"
-          echo "2) target-port"
-          echo "3) name"
-          echo "4) health-type"
-          echo "5) Back"
-          path="$(frpctl_read_menu 5 Back "Select property: " "")" || { frpctl_eof_note; return $?; }
-          case "$path" in
-            1) path="target-host" ;;
-            2) path="target-port" ;;
-            3) path="name" ;;
-            4) path="health-type" ;;
-            *) return 0 ;;
-          esac
-          value="$(frpctl_nav_prompt_id "New value: ")" || return 1
-          frpctl_dispatch set service "$id" "$path" "$value" || true
-          echo
-          echo "Legacy local service draft recorded. Use current Remote Service commands, then run: system synchronize"
-          ;;
-        enable_service) frpctl_dispatch set service "$id" enabled || true ;;
-        disable_service) frpctl_dispatch unset service "$id" enabled || true ;;
-      esac
       ;;
     help) frpctl_menu_commands ;;
     *)
@@ -2015,489 +1360,14 @@ EOF
   echo "ERROR: select ${lo}-${hi}. Enter ? for help, or 0 to go back." >&2
 }
 
-frpctl_zt_validate_field() {
-  # args: kind value -> prints normalized value on success; stderr + rc=1 on failure
-  local kind="$1" value="$2"
-  python3 - "$kind" "$value" <<'PY'
-import re, sys
-kind, value = sys.argv[1], sys.argv[2]
-text = (value or "").strip()
-
-def fail(msg):
-    print("ERROR: %s" % msg, file=sys.stderr)
-    raise SystemExit(1)
-
-if kind == "label":
-    if not text:
-        fail("Managed Host name cannot be blank.")
-    if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
-        fail("Managed Host name must not contain control characters or newlines")
-    if len(text) > 64:
-        fail("Managed Host name must be at most 64 characters")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}", text):
-        fail("invalid Managed Host name")
-    print(text)
-elif kind == "service_id":
-    if not text:
-        fail("Service ID is required.")
-    lowered = text.lower()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", lowered):
-        fail("invalid service ID; use lowercase letters, digits, '.', '_' or '-' (max 32)")
-    print(lowered)
-elif kind == "target_host":
-    if (
-        not text
-        or len(text) > 253
-        or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text)
-        or any(c in text for c in " /\\;|&$`'\"<>")
-    ):
-        fail("invalid target host")
-    print(text)
-elif kind == "target_port":
-    try:
-        port = int(text)
-    except ValueError:
-        fail("invalid target port; must be an integer 1-65535")
-    if port < 1 or port > 65535:
-        fail("invalid target port; must be an integer 1-65535")
-    print(str(port))
-else:
-    fail("unknown validation kind")
-PY
-}
-
-# Preserve nested cancellation until the outer Zero-Touch workflow.
-frpctl_zt_nested_abort() {
-  local rc="${1:-1}"
-  frpctl_read_abort "$rc" || true
-  return "$rc"
-}
-frpctl_zt_finish_cancel() {
-  local rc=0
-  "$@" || rc=$?
-  if [[ "$rc" == 3 ]]; then return 0; fi
-  return "$rc"
-}
-frpctl_zt_identify_then_run() {
-  local rc=0
-  frpctl_zt_prompt_client_identification || rc=$?
-  if [[ "$rc" == 3 ]]; then return 0; fi
-  if [[ "$rc" != 0 ]]; then return "$rc"; fi
-  frpctl_zt_finish_cancel "$@"
-}
-
-frpctl_zt_prompt_client_identification() {
-  local name="" note="" proxy=""
-  echo
-  echo "Managed Host details"
-  echo "===================="
-  echo
-  while true; do
-    name="$(frpctl_read_step "Managed Host name: " "")" || { frpctl_zt_nested_abort $?; return $?; }
-    if name="$(frpctl_zt_validate_field label "$name")"; then
-      break
-    fi
-  done
-  note="$(frpctl_read_step "Description [optional]: " "")" || { frpctl_zt_nested_abort $?; return $?; }
-  note="${note#"${note%%[![:space:]]*}"}"
-  note="${note%"${note##*[![:space:]]}"}"
-  proxy="$(frpctl_read_step "Customer proxy URL [optional, http://host:port]: " "")" || { frpctl_zt_nested_abort $?; return $?; }
-  proxy="${proxy#"${proxy%%[![:space:]]*}"}"
-  proxy="${proxy%"${proxy##*[![:space:]]}"}"
-  _FRP_ZT_CLIENT_NAME="$name"
-  _FRP_ZT_NOTE="$note"
-  _FRP_ZT_PROXY="$proxy"
-  return 0
-}
-
-frpctl_zt_prompt_ssh() {
-  local port=""
-  echo
-  echo "SSH"
-  echo "==="
-  echo
-  while true; do
-    port="$(frpctl_read_step "SSH port [22]: " "22")" || { frpctl_zt_nested_abort $?; return $?; }
-    if port="$(frpctl_zt_validate_field target_port "$port")"; then
-      break
-    fi
-  done
-  _FRP_ZT_SSH_PORT="$port"
-  return 0
-}
-
-frpctl_zt_preflight() {
-  # Check the real Server's configured HTTPS Bootstrap route
-  # *before* asking the user for a Managed Host name or service targets.
-  # Dry-run unit tests only validate menu grammar/dispatch (no real PKI).
-  local platform="${1:-linux}"
-  if [[ "${FRP_CTL_DRY_RUN:-}" == "1" ]]; then
-    return 0
-  fi
-  frpctl_run frp-create-client --preflight-zero-touch --platform "$platform"
-}
-
-frpctl_zt_invoke_create_client() {
-  # Usage: frpctl_zt_invoke_create_client [extra frp-create-client args...]
-  local -a args=()
-  if [[ -n "${_FRP_ZT_PLATFORM:-}" ]]; then
-    args+=(--platform "$_FRP_ZT_PLATFORM")
-  fi
-  args+=("$@")
-  if [[ -n "${_FRP_ZT_CLIENT_NAME:-}" ]]; then
-    args+=(--client-name "$_FRP_ZT_CLIENT_NAME")
-  fi
-  # Always pass --note after guided identification so a blank description does
-  # not trigger a second Managed Host details prompt in the backend.
-  if [[ -n "${_FRP_ZT_CLIENT_NAME:-}" ]]; then
-    args+=(--note "${_FRP_ZT_NOTE:-}")
-  fi
-  if [[ -n "${_FRP_ZT_PROXY:-}" ]]; then
-    args+=(--proxy "$_FRP_ZT_PROXY")
-  fi
-  frpctl_run frp-create-client ${args[@]+"${args[@]}"}
-}
-
-frpctl_zt_run_ssh() {
-  _FRP_ZT_SSH_PORT=""
-  _FRP_ZT_PLATFORM="${_FRP_ZT_PLATFORM:-linux}"
-  if [[ -z "${_FRP_ZT_CLIENT_NAME:-}" ]]; then
-    _FRP_ZT_CLIENT_NAME=""
-    _FRP_ZT_NOTE=""
-    frpctl_zt_prompt_client_identification || return $?
-  fi
-  frpctl_zt_prompt_ssh || return $?
-  frpctl_zt_invoke_create_client \
-    --one-line \
-    --ssh \
-    --ssh-port "$_FRP_ZT_SSH_PORT"
-}
-
-frpctl_zt_run_rdp() {
-  local rdp_port=""
-  _FRP_ZT_PLATFORM=windows
-  if [[ -z "${_FRP_ZT_CLIENT_NAME:-}" ]]; then
-    _FRP_ZT_CLIENT_NAME=""
-    _FRP_ZT_NOTE=""
-    frpctl_zt_prompt_client_identification || return $?
-  fi
-  echo
-  echo "RDP"
-  echo "==="
-  echo
-  echo "This installer does not enable Remote Desktop or change Windows Firewall."
-  while true; do
-    rdp_port="$(frpctl_read_step "RDP port [3389]: " "3389")" || { frpctl_zt_nested_abort $?; return $?; }
-    if rdp_port="$(frpctl_zt_validate_field target_port "$rdp_port")"; then
-      break
-    fi
-  done
-  frpctl_zt_invoke_create_client --one-line --rdp --rdp-port "$rdp_port"
-}
-
-frpctl_zt_run_management() {
-  if [[ -z "${_FRP_ZT_CLIENT_NAME:-}" ]]; then
-    _FRP_ZT_CLIENT_NAME=""
-    _FRP_ZT_NOTE=""
-    frpctl_zt_prompt_client_identification || return $?
-  fi
-  frpctl_zt_invoke_create_client --one-line
-}
-
-frpctl_zt_service_payload() {
-  # args: preset id name host port
-  python3 - "$@" <<'PY'
-import json, sys
-preset = sys.argv[1]
-sid = sys.argv[2]
-name = sys.argv[3]
-host = sys.argv[4]
-port = int(sys.argv[5])
-payload = {
-    "id": sid,
-    "name": name,
-    "protocol": "tcp",
-    "local_ip": host,
-    "local_port": port,
-    "preset": preset,
-    "enabled": True,
-}
-print(json.dumps(payload))
-PY
-}
-
-frpctl_zt_prompt_service_fields() {
-  # Sets _FRP_ZT_SVC_JSON for one service. Args: preset default_id default_name default_host default_port
-  local preset="$1" default_id="$2" default_name="$3" default_host="$4" default_port="$5"
-  local sid host port name
-  while true; do
-    if [[ -n "$default_id" ]]; then
-      sid="$(frpctl_read_step "Service ID [${default_id}]: " "$default_id")" || { frpctl_zt_nested_abort $?; return $?; }
-    else
-      sid="$(frpctl_read_step "Service ID: " "")" || { frpctl_zt_nested_abort $?; return $?; }
-    fi
-    if sid="$(frpctl_zt_validate_field service_id "$sid")"; then
-      break
-    fi
-  done
-  while true; do
-    host="$(frpctl_read_step "Target host [${default_host}]: " "$default_host")" || { frpctl_zt_nested_abort $?; return $?; }
-    if host="$(frpctl_zt_validate_field target_host "$host")"; then
-      break
-    fi
-  done
-  while true; do
-    if [[ -n "$default_port" ]]; then
-      port="$(frpctl_read_step "Target port [${default_port}]: " "$default_port")" || { frpctl_zt_nested_abort $?; return $?; }
-    else
-      port="$(frpctl_read_step "Target port: " "")" || { frpctl_zt_nested_abort $?; return $?; }
-    fi
-    if port="$(frpctl_zt_validate_field target_port "$port")"; then
-      break
-    fi
-  done
-  name="$default_name"
-  if [[ "$preset" == "custom" ]]; then
-    name="$(frpctl_read_step "Display name [${sid}]: " "$sid")" || { frpctl_zt_nested_abort $?; return $?; }
-    name="${name#"${name%%[![:space:]]*}"}"
-    name="${name%"${name##*[![:space:]]}"}"
-    [[ -n "$name" ]] || name="$sid"
-  fi
-  _FRP_ZT_SVC_JSON="$(frpctl_zt_service_payload "$preset" "$sid" "$name" "$host" "$port")" || return 1
-  return 0
-}
-
-frpctl_zt_write_services_file() {
-  # argv[1]=path, remaining=JSON object strings
-  python3 - "$@" <<'PY'
-import json, sys
-path = sys.argv[1]
-items = []
-for raw in sys.argv[2:]:
-    items.append(json.loads(raw))
-with open(path, "w", encoding="utf-8") as fh:
-    json.dump(items, fh)
-    fh.write("\n")
-PY
-}
-
-frpctl_zt_run_services() {
-  local choice services_file="" rc=0
-  local -a svc_jsons=()
-  _FRP_ZT_SVC_JSON=""
-  _FRP_ZT_PLATFORM="${_FRP_ZT_PLATFORM:-linux}"
-
-  if [[ -z "${_FRP_ZT_CLIENT_NAME:-}" ]]; then
-    _FRP_ZT_CLIENT_NAME=""
-    _FRP_ZT_NOTE=""
-    frpctl_zt_prompt_client_identification || return $?
-  fi
-
-  while true; do
-    echo
-    echo "Configure services"
-    echo "=================="
-    echo
-    echo "1) Add SSH"
-    echo "2) Add HTTP"
-    echo "3) Add HTTPS"
-    echo "4) Add Custom TCP"
-    echo "5) Finish"
-    echo "6) Cancel"
-    echo
-    choice="$(frpctl_read_menu 6 Cancel "Select: " "")" || { frpctl_eof_note; return $?; }
-    case "$choice" in
-      1)
-        _FRP_ZT_SVC_JSON=""
-        if frpctl_zt_prompt_service_fields ssh ssh SSH 127.0.0.1 22; then
-          svc_jsons+=("$_FRP_ZT_SVC_JSON")
-          echo "Added SSH service."
-        else
-          rc=$?
-          # 0 cancels only this service; EOF aborts the workflow.
-          if [[ "$rc" != 3 ]]; then return "$rc"; fi
-        fi
-        ;;
-      2)
-        _FRP_ZT_SVC_JSON=""
-        if frpctl_zt_prompt_service_fields http http HTTP 127.0.0.1 80; then
-          svc_jsons+=("$_FRP_ZT_SVC_JSON")
-          echo "Added HTTP service."
-        else
-          rc=$?
-          # 0 cancels only this service; EOF aborts the workflow.
-          if [[ "$rc" != 3 ]]; then return "$rc"; fi
-        fi
-        ;;
-      3)
-        _FRP_ZT_SVC_JSON=""
-        if frpctl_zt_prompt_service_fields https https HTTPS 127.0.0.1 443; then
-          svc_jsons+=("$_FRP_ZT_SVC_JSON")
-          echo "Added HTTPS service."
-        else
-          rc=$?
-          # 0 cancels only this service; EOF aborts the workflow.
-          if [[ "$rc" != 3 ]]; then return "$rc"; fi
-        fi
-        ;;
-      4)
-        _FRP_ZT_SVC_JSON=""
-        if frpctl_zt_prompt_service_fields custom "" "Custom TCP" 127.0.0.1 ""; then
-          svc_jsons+=("$_FRP_ZT_SVC_JSON")
-          echo "Added Custom TCP service."
-        else
-          rc=$?
-          # 0 cancels only this service; EOF aborts the workflow.
-          if [[ "$rc" != 3 ]]; then return "$rc"; fi
-        fi
-        ;;
-      5)
-        if [[ ${#svc_jsons[@]} -eq 0 ]]; then
-          echo "ERROR: add at least one service, or choose Cancel." >&2
-          continue
-        fi
-        break
-        ;;
-      6|"")
-        echo "Cancelled."
-        return 0
-        ;;
-      *)
-        echo "ERROR: select 1-6 (? for help, 0 to go back)" >&2
-        ;;
-    esac
-  done
-
-  services_file="$(mktemp)" || return 1
-  chmod 600 "$services_file" || {
-    rm -f "$services_file"
-    return 1
-  }
-  if ! frpctl_zt_write_services_file "$services_file" ${svc_jsons[@]+"${svc_jsons[@]}"}; then
-    rm -f "$services_file"
-    return 1
-  fi
-  if [[ "${FRP_CTL_DRY_RUN:-}" == "1" ]]; then
-    printf 'SERVICES_JSON '
-    tr -d '\n' <"$services_file"
-    printf '\n'
-  fi
-  frpctl_zt_invoke_create_client --one-line --services-file "$services_file"
-  rc=$?
-  rm -f "$services_file"
-  return "$rc"
-}
-
-frpctl_guided_zero_touch_linux() {
-  local choice
-  # An invalid selector must not discard the already-entered Managed Host draft.
-  while true; do
-    echo
-    echo "How do you want to configure this Managed Host?"
-    echo
-    echo "1) SSH only"
-    echo "2) Choose Remote Services"
-    echo "3) Back"
-    echo
-    choice="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-    case "$choice" in
-      1) _FRP_ZT_PLATFORM=linux; frpctl_zt_finish_cancel frpctl_zt_run_ssh; return $? ;;
-      2) _FRP_ZT_PLATFORM=linux; frpctl_zt_finish_cancel frpctl_zt_run_services; return $? ;;
-      3|"") return 0 ;;
-      *) frpctl_menu_selection_error 1 3 "$choice" ;;
-    esac
-  done
-}
-
-frpctl_guided_zero_touch_windows() {
-  local choice
-  # An invalid selector must not discard the already-entered Managed Host draft.
-  while true; do
-    echo
-    echo "How do you want to configure this Managed Host?"
-    echo
-    echo "1) RDP only"
-    echo "2) SSH only"
-    echo "3) Choose Remote Services"
-    echo "4) Back"
-    echo
-    choice="$(frpctl_read_menu 4 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-    case "$choice" in
-      1) frpctl_zt_finish_cancel frpctl_zt_run_rdp; return $? ;;
-      2) _FRP_ZT_PLATFORM=windows; frpctl_zt_finish_cancel frpctl_zt_run_ssh; return $? ;;
-      3) _FRP_ZT_PLATFORM=windows; frpctl_zt_finish_cancel frpctl_zt_run_services; return $? ;;
-      4|"") return 0 ;;
-      *) frpctl_menu_selection_error 1 4 "$choice" ;;
-    esac
-  done
-}
-
-frpctl_guided_zero_touch_macos() {
-  # macOS uses the same bash Zero-Touch installer as Linux; bootstrap detects Darwin
-  # and installs launchd. Do not add a dead menu entry — this is the real path.
-  local choice
-  # An invalid selector must not discard the already-entered Managed Host draft.
-  while true; do
-    echo
-    echo "How do you want to configure this Managed Host?"
-    echo
-    echo "1) SSH only"
-    echo "2) Choose Remote Services"
-    echo "3) Back"
-    echo
-    choice="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-    case "$choice" in
-      1) _FRP_ZT_PLATFORM=linux; frpctl_zt_finish_cancel frpctl_zt_run_ssh; return $? ;;
-      2) _FRP_ZT_PLATFORM=linux; frpctl_zt_finish_cancel frpctl_zt_run_services; return $? ;;
-      3|"") return 0 ;;
-      *) frpctl_menu_selection_error 1 3 "$choice" ;;
-    esac
-  done
-}
-
 frpctl_guided_zero_touch() {
-  local choice
-  echo
-  echo "Connect a Managed Host"
-  echo "======================"
-  echo
-  echo "Platform"
-  echo "========"
-  echo
-  echo "1) Linux"
-  echo "2) Windows"
-  echo "3) macOS"
-  echo "4) Back"
-  echo
-  choice="$(frpctl_read_menu 4 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-  case "$choice" in
-    1)
-      frpctl_zt_preflight linux || return 1
-      _FRP_ZT_CLIENT_NAME=""
-      _FRP_ZT_NOTE=""
-      _FRP_ZT_PROXY=""
-      frpctl_zt_identify_then_run frpctl_guided_zero_touch_linux
-      ;;
-    2)
-      frpctl_zt_preflight windows || return 1
-      _FRP_ZT_CLIENT_NAME=""
-      _FRP_ZT_NOTE=""
-      _FRP_ZT_PROXY=""
-      frpctl_zt_identify_then_run frpctl_guided_zero_touch_windows
-      ;;
-    3)
-      frpctl_zt_preflight linux || return 1
-      _FRP_ZT_CLIENT_NAME=""
-      _FRP_ZT_NOTE=""
-      _FRP_ZT_PROXY=""
-      frpctl_zt_identify_then_run frpctl_guided_zero_touch_macos
-      ;;
-    4|"") return 0 ;;
-    *)
-      echo "ERROR: select 1-4 (? for help, 0 to go back)" >&2
-      return 1
-      ;;
-  esac
+  # The Wizard reads the same scripted lines as the menus do.
+  local spool=""
+  if [[ -n "${FRP_CTL_TEST_INPUT:-}" ]]; then
+    frpctl_input_init
+    spool="$_FRP_CTL_INPUT_FILE"
+  fi
+  DRLINK_WIZARD_SPOOL="$spool" frpctl_control_plane_dispatch '{"tokens":["set","enrollment","zero-touch"]}'
 }
 
 frpctl_guided_client_onboarding() {
@@ -2535,12 +1405,21 @@ frpctl_guided_manual_enrollment() {
   echo "================="
   echo
   client_name="$(frpctl_read_step "Managed Host name [optional]: " "")" || { frpctl_read_abort $?; return $?; }
-  lifetime="$(frpctl_read_step "Lifetime [1h]: " "1h")" || { frpctl_read_abort $?; return $?; }
+  lifetime="$(frpctl_read_step "Lifetime [1h; maximum 30d]: " "1h")" || { frpctl_read_abort $?; return $?; }
   [[ -n "$lifetime" ]] || lifetime=1h
   # Fail before Review for invalid lifetimes (same principle as bulk issuance):
   # the operator must not confirm a value the backend will refuse (F-004).
-  if [[ ! "$lifetime" =~ ^([0-9]+)[sSmMhHdD]$ ]] || (( 10#${BASH_REMATCH[1]:0:18} < 1 )); then
-    echo "ERROR: Lifetime must be a positive duration such as 30m, 1h or 1d. No enrollment was issued." >&2
+  local seconds=0
+  if [[ "$lifetime" =~ ^([0-9]{1,9})([sSmMhHdD])$ ]]; then
+    seconds=$((10#${BASH_REMATCH[1]}))
+    case "${BASH_REMATCH[2]}" in
+      [mM]) seconds=$((seconds * 60)) ;;
+      [hH]) seconds=$((seconds * 3600)) ;;
+      [dD]) seconds=$((seconds * 86400)) ;;
+    esac
+  fi
+  if (( seconds < 1 || seconds > 30 * 86400 )); then
+    echo "ERROR: Lifetime must be between 1 second and 30 days (e.g. 30m, 1h or 1d). No enrollment was issued." >&2
     echo "Retry: drlink set enrollment" >&2
     return 2
   fi
@@ -2583,8 +1462,8 @@ frpctl_guided_bulk_enrollment() {
         [1-9]|10) ;;
         *) echo "ERROR: count must be between 1 and 10. No enrollments were issued." >&2; return 2 ;;
       esac
-      prefix="$(frpctl_read "Managed Host label prefix [agent]: " "agent")" || return 1
-      note="$(frpctl_read "Note [optional]: " "")" || return 1
+      prefix="$(frpctl_read_step "Managed Host label prefix [agent]: " "agent")" || { frpctl_read_abort $?; return $?; }
+      note="$(frpctl_read_step "Note [optional]: " "")" || { frpctl_read_abort $?; return $?; }
       args=(--count "$count" --label-prefix "$prefix" --note "$note")
       ;;
     2)
@@ -2628,669 +1507,10 @@ frpctl_guided_bulk_enrollment() {
   printf '  Lifetime: %s\n' "$lifetime"
   echo "Each row issues a separate one-time enrollment command. Protect the output."
   confirm="$(frpctl_read_step "Issue enrollments? [y/N]: " "N")" || { frpctl_read_abort $?; return $?; }
-  case "$confirm" in
-    y|Y|yes|YES) frpctl_run frp-enroll-bulk ${args[@]+"${args[@]}"} ;;
+  case "$(printf '%s' "$confirm" | tr '[:upper:]' '[:lower:]')" in
+    y|yes) frpctl_run frp-enroll-bulk ${args[@]+"${args[@]}"} ;;
     *) echo "Cancelled." ;;
   esac
-}
-
-frpctl_guided_enroll() {
-  local choice
-  echo
-  echo "Create enrollment"
-  echo "================="
-  echo
-  echo "1) Zero-touch SSH (recommended)"
-  echo "2) Manual Enrollment Code"
-  echo "3) Back"
-  echo
-  choice="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-  case "$choice" in
-    1)
-      frpctl_zt_preflight linux || return 1
-      _FRP_ZT_PLATFORM=linux; frpctl_zt_run_ssh
-      ;;
-    2)
-      frpctl_guided_manual_enrollment
-      ;;
-    3|"")
-      return 0
-      ;;
-    *)
-      echo "ERROR: select 1-3 (? for help, 0 to go back)" >&2
-      return 1
-      ;;
-  esac
-}
-
-frpctl_print_manage_client_actions() {
-  echo "1) Overview"
-  echo "2) Remote Services"
-  echo "3) Details and tags"
-  echo "4) Groups"
-  echo "5) Revoke management trust"
-  echo "6) Remove Managed Host from Server"
-  echo "7) Back"
-}
-
-frpctl_manage_one_client() {
-  local mid="$1" action sid label note tag sub value
-  while true; do
-    echo
-    echo "Managed Host: $mid"
-    frpctl_run frp-client-info "$mid" || return 1
-    echo
-    frpctl_print_manage_client_actions
-    echo
-    action="$(frpctl_read_menu 7 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-    case "$action" in
-      1)
-        frpctl_dispatch show client "$mid" || true
-        ;;
-      2)
-        frpctl_dispatch show client "$mid" services || true
-        echo
-        echo "Remote Service definitions are changed on the Agent Host."
-        echo "Use drlink on that Agent Host to add or edit Remote Services."
-        echo
-        echo "1) Release a service reservation"
-        echo "2) Back"
-        sub="$(frpctl_read_menu 2 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1)
-            sid="$(frpctl_read_step "Service ID: " "")" || { frpctl_read_abort $?; continue; }
-            if [[ -z "$sid" ]]; then
-              echo "ERROR: service ID is required" >&2
-              continue
-            fi
-            frpctl_dispatch unset client "$mid" service "$sid" || true
-            ;;
-        esac
-        ;;
-      3)
-        echo
-        echo "1) Set label"
-        echo "2) Unset label"
-        echo "3) Set description"
-        echo "4) Unset description"
-        echo "5) Set tag"
-        echo "6) Unset tag"
-        echo "7) Back"
-        sub="$(frpctl_read_menu 7 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1)
-            label="$(frpctl_read_step "New label: " "")" || { frpctl_read_abort $?; continue; }
-            [[ -n "$label" ]] || { echo "ERROR: label is required" >&2; continue; }
-            frpctl_dispatch set client "$mid" label "$label" || true
-            ;;
-          2) frpctl_dispatch unset client "$mid" label || true ;;
-          3)
-            note="$(frpctl_read_step "New description: " "")" || { frpctl_read_abort $?; continue; }
-            frpctl_dispatch set client "$mid" note "$note" || true
-            ;;
-          4) frpctl_dispatch unset client "$mid" note || true ;;
-          5)
-            tag="$(frpctl_read_step "Tag KEY: " "")" || { frpctl_read_abort $?; continue; }
-            [[ -n "$tag" ]] || { echo "ERROR: tag key is required" >&2; continue; }
-            value="$(frpctl_read_step "Tag VALUE: " "")" || { frpctl_read_abort $?; continue; }
-            frpctl_dispatch set client "$mid" tag "$tag" "$value" || true
-            ;;
-          6)
-            tag="$(frpctl_read_step "Tag key to remove: " "")" || { frpctl_read_abort $?; continue; }
-            [[ -n "$tag" ]] || { echo "ERROR: tag key is required" >&2; continue; }
-            frpctl_dispatch unset client "$mid" tag "$tag" || true
-            ;;
-        esac
-        ;;
-      4)
-        frpctl_dispatch show client "$mid" groups || true
-        echo
-        echo "1) Add Managed Host to group"
-        echo "2) Remove Managed Host from group"
-        echo "3) Back"
-        sub="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1)
-            label="$(frpctl_nav_prompt_id "Group name: ")" || continue
-            frpctl_dispatch set client "$mid" group "$label" || true
-            ;;
-          2)
-            label="$(frpctl_nav_prompt_id "Group name: ")" || continue
-            frpctl_dispatch unset client "$mid" group "$label" || true
-            ;;
-        esac
-        ;;
-      5)
-        frpctl_dispatch unset client "$mid" trust || true
-        ;;
-      6)
-        frpctl_dispatch unset client "$mid" || true
-        return 0
-        ;;
-      7|"")
-        return 0
-        ;;
-      *)
-        echo "ERROR: select 1-7 (? for help, 0 to go back)" >&2
-        ;;
-    esac
-  done
-}
-
-frpctl_manage_clients() {
-  local cfg root choice mid libdir
-  cfg="$(frpctl_path /etc/drlink/config.json)"
-  root="${FRP_CTL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-}}"
-  libdir="${_FRPCTL_DIR}/../lib"
-  echo
-  echo "${FRP_CTL_PRODUCT_NAME} — Managed Host Management"
-  echo "========================================="
-  echo
-  python3 - "$cfg" "$root" "$libdir" <<'PY'
-import importlib.util
-import json
-import sys
-from pathlib import Path
-cfg_path = Path(sys.argv[1])
-root = sys.argv[2]
-libdir = Path(sys.argv[3])
-search = []
-if root:
-    search.append(Path(root) / 'usr/local/lib/drlink/frp_client_registry.py')
-search.append(libdir / 'frp_client_registry.py')
-search.append(Path('/usr/local/lib/drlink/frp_client_registry.py'))
-mod = None
-for path in search:
-    if path.is_file():
-        spec = importlib.util.spec_from_file_location('frp_client_registry', str(path))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        break
-if mod is None:
-    sys.stderr.write('ERROR: missing frp_client_registry.py\n')
-    raise SystemExit(1)
-if not cfg_path.is_file():
-    print('(no registered Managed Hosts)')
-    raise SystemExit(0)
-cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-reg = Path(str(cfg.get('registry_file') or ''))
-if root and not str(reg).startswith(root):
-    reg = Path(root + str(reg))
-state = json.loads(reg.read_text(encoding='utf-8')) if reg.is_file() else {'clients': {}}
-clients = mod.sorted_clients(state)
-if not clients:
-    print('(no registered Managed Hosts)')
-    raise SystemExit(0)
-for idx, (mid, client) in enumerate(clients, start=1):
-    print('%s. %s' % (idx, mod.sanitize_display(mod.display_name(client, mid))))
-    print('   Hostname : %s' % mod.sanitize_display(client.get('hostname') or '-'))
-    print('   ID       : %s' % mod.short_machine_id(mid))
-    print('   State    : %s' % mod.mgmt_status(client))
-    print()
-PY
-  choice="$(frpctl_read_step "Select Managed Host number: " "")" || { frpctl_read_abort $?; return $?; }
-  [[ -n "$choice" ]] || return 0
-  mid="$(python3 - "$cfg" "$root" "$libdir" "$choice" <<'PY'
-import importlib.util
-import json
-import sys
-from pathlib import Path
-cfg_path = Path(sys.argv[1])
-root = sys.argv[2]
-libdir = Path(sys.argv[3])
-choice = sys.argv[4].strip()
-search = []
-if root:
-    search.append(Path(root) / 'usr/local/lib/drlink/frp_client_registry.py')
-search.append(libdir / 'frp_client_registry.py')
-search.append(Path('/usr/local/lib/drlink/frp_client_registry.py'))
-mod = None
-for path in search:
-    if path.is_file():
-        spec = importlib.util.spec_from_file_location('frp_client_registry', str(path))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        break
-if mod is None:
-    raise SystemExit(1)
-cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-reg = Path(str(cfg.get('registry_file') or ''))
-if root and not str(reg).startswith(root):
-    reg = Path(root + str(reg))
-state = json.loads(reg.read_text(encoding='utf-8'))
-clients = mod.sorted_clients(state)
-if not choice.isdigit():
-    raise SystemExit(1)
-idx = int(choice)
-if idx < 1 or idx > len(clients):
-    raise SystemExit(1)
-print(clients[idx - 1][0])
-PY
-)" || {
-    echo "ERROR: invalid Managed Host number" >&2
-    return 1
-  }
-  [[ -n "$mid" ]] || return 1
-  frpctl_manage_one_client "$mid"
-}
-
-frpctl_print_manage_group_actions() {
-  echo "1) Overview"
-  echo "2) Rename / description"
-  echo "3) View members"
-  echo "4) Add Managed Host"
-  echo "5) Remove Managed Host"
-  echo "6) Delete group"
-  echo "7) Back"
-}
-
-frpctl_group_display_name() {
-  local selector="$1" cfg root libdir
-  cfg="$(frpctl_path /etc/drlink/config.json)"
-  root="${FRP_CTL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-}}"
-  libdir="${_FRPCTL_DIR}/../lib"
-  python3 - "$cfg" "$root" "$libdir" "$selector" <<'PY'
-import importlib.util
-import json
-import sys
-from pathlib import Path
-
-cfg_path = Path(sys.argv[1])
-root = sys.argv[2]
-libdir = Path(sys.argv[3])
-selector = sys.argv[4]
-search = []
-if root:
-    search.append(Path(root) / 'usr/local/lib/drlink/frp_client_registry.py')
-search.append(libdir / 'frp_client_registry.py')
-search.append(Path('/usr/local/lib/drlink/frp_client_registry.py'))
-mod = None
-for path in search:
-    if path.is_file():
-        spec = importlib.util.spec_from_file_location('frp_client_registry', str(path))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        break
-if mod is None or not cfg_path.is_file():
-    print(selector)
-    raise SystemExit(0)
-cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-reg = Path(str(cfg.get('registry_file') or ''))
-if root and not str(reg).startswith(root):
-    reg = Path(root + str(reg))
-state = json.loads(reg.read_text(encoding='utf-8')) if reg.is_file() else {'clients': {}, 'groups': {}}
-try:
-    _gid, group = mod.resolve_group_or_exit(state, selector)
-except SystemExit:
-    print(selector)
-    raise SystemExit(0)
-print(mod.sanitize_display(group.get('name') or selector, 64))
-PY
-}
-
-frpctl_manage_one_group() {
-  local gid="$1" action sub name value mid display
-  # Resolve once so invalid selectors fail before the context menu.
-  if ! frpctl_dispatch show managed-host-group "$gid" >/dev/null; then
-    return 1
-  fi
-  display="$(frpctl_group_display_name "$gid" 2>/dev/null || true)"
-  [[ -n "$display" ]] || display="$gid"
-  while true; do
-    echo
-    echo "Group: $display"
-    echo
-    frpctl_print_manage_group_actions
-    echo
-    action="$(frpctl_read_menu 7 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-    case "$action" in
-      1)
-        frpctl_dispatch show managed-host-group "$gid" || true
-        ;;
-      2)
-        echo
-        echo "1) Rename"
-        echo "2) Set description"
-        echo "3) Back"
-        sub="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1)
-            name="$(frpctl_read_step "New name: " "")" || { frpctl_read_abort $?; continue; }
-            [[ -n "$name" ]] || { echo "ERROR: name is required" >&2; continue; }
-            frpctl_dispatch set managed-host-group "$gid" name "$name" || true
-            display="$(frpctl_group_display_name "$gid" 2>/dev/null || true)"
-            [[ -n "$display" ]] || display="$name"
-            ;;
-          2)
-            value="$(frpctl_read_step "New description: " "")" || { frpctl_read_abort $?; continue; }
-            frpctl_dispatch set managed-host-group "$gid" description "$value" || true
-            ;;
-        esac
-        ;;
-      3)
-        frpctl_dispatch show clients "$gid" || true
-        ;;
-      4)
-        mid="$(frpctl_select_inventory clients "CLIENT: ")" || continue
-        frpctl_dispatch set client "$mid" group "$gid" || true
-        ;;
-      5)
-        mid="$(frpctl_select_inventory clients "CLIENT: ")" || continue
-        frpctl_dispatch unset client "$mid" group "$gid" || true
-        ;;
-      6)
-        frpctl_dispatch unset managed-host-group "$gid" || true
-        return 0
-        ;;
-      7|"")
-        return 0
-        ;;
-      *)
-        echo "ERROR: select 1-7 (? for help, 0 to go back)" >&2
-        ;;
-    esac
-  done
-}
-
-frpctl_manage_one_acl() {
-  local acl="$1" action sub value client service
-  if ! frpctl_dispatch show acl "$acl" >/dev/null; then
-    return 1
-  fi
-  while true; do
-    echo
-    echo "ACL: $acl"
-    echo
-    echo "1) Overview"
-    echo "2) Rename / description"
-    echo "3) Sources"
-    echo "4) Services"
-    echo "5) Delete ACL"
-    echo "6) Back"
-    echo
-    action="$(frpctl_read_menu 6 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-    case "$action" in
-      1)
-        frpctl_dispatch show acl "$acl" || true
-        ;;
-      2)
-        echo
-        echo "1) Rename"
-        echo "2) Set description"
-        echo "3) Back"
-        sub="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1)
-            value="$(frpctl_nav_prompt_id "New name: ")" || continue
-            frpctl_dispatch set acl "$acl" name "$value" || true
-            acl="$value"
-            ;;
-          2)
-            value="$(frpctl_read_step "New description: " "")" || { frpctl_read_abort $?; continue; }
-            frpctl_dispatch set acl "$acl" description "$value" || true
-            ;;
-        esac
-        ;;
-      3)
-        echo
-        echo "1) Add source"
-        echo "2) Remove source"
-        echo "3) Back"
-        sub="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1)
-            value="$(frpctl_nav_prompt_id "Source IP or CIDR: ")" || continue
-            frpctl_dispatch set acl "$acl" source "$value" || true
-            ;;
-          2)
-            value="$(frpctl_nav_prompt_id "Source IP or CIDR: ")" || continue
-            frpctl_dispatch unset acl "$acl" source "$value" || true
-            ;;
-        esac
-        ;;
-      4)
-        echo
-        echo "1) Assign service"
-        echo "2) Remove assignment"
-        echo "3) Back"
-        sub="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1)
-            client="$(frpctl_select_inventory clients "CLIENT: ")" || continue
-            service="$(frpctl_select_client_service "$client" "SERVICE: ")" || continue
-            frpctl_dispatch set acl "$acl" service "$client" "$service" || true
-            ;;
-          2)
-            client="$(frpctl_select_inventory clients "CLIENT: ")" || continue
-            service="$(frpctl_select_client_service "$client" "SERVICE: ")" || continue
-            frpctl_dispatch unset acl "$acl" service "$client" "$service" || true
-            ;;
-        esac
-        ;;
-      5)
-        frpctl_dispatch unset acl "$acl" || true
-        return 0
-        ;;
-      6|"")
-        return 0
-        ;;
-      *)
-        echo "ERROR: select 1-6 (? for help, 0 to go back)" >&2
-        ;;
-    esac
-  done
-}
-
-frpctl_manage_one_service_profile() {
-  local profile="$1" action prop value
-  if ! frpctl_dispatch show service-profile "$profile" >/dev/null; then
-    return 1
-  fi
-  while true; do
-    echo
-    echo "Service Profile: $profile"
-    echo
-    echo "1) Overview"
-    echo "2) Edit properties"
-    echo "3) Delete"
-    echo "4) Back"
-    echo
-    action="$(frpctl_read_menu 4 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-    case "$action" in
-      1)
-        frpctl_dispatch show service-profile "$profile" || true
-        ;;
-      2)
-        echo
-        echo "1) name"
-        echo "2) description"
-        echo "3) preset"
-        echo "4) target-host"
-        echo "5) target-port"
-        echo "6) Back"
-        prop="$(frpctl_read_menu 6 Back "Select property: " "")" || { frpctl_eof_note; return $?; }
-        case "$prop" in
-          1) prop="name" ;;
-          2) prop="description" ;;
-          3) prop="preset" ;;
-          4) prop="target-host" ;;
-          5) prop="target-port" ;;
-          *) continue ;;
-        esac
-        value="$(frpctl_nav_prompt_id "New value: ")" || continue
-        frpctl_dispatch set service-profile "$profile" "$prop" "$value" || true
-        if [[ "$prop" == "name" ]]; then
-          profile="$value"
-        fi
-        ;;
-      3)
-        frpctl_dispatch unset service-profile "$profile" || true
-        return 0
-        ;;
-      4|"")
-        return 0
-        ;;
-      *)
-        echo "ERROR: select 1-4 (? for help, 0 to go back)" >&2
-        ;;
-    esac
-  done
-}
-
-frpctl_manage_one_egress_profile() {
-  local profile="$1" action sub value host port proto
-  if ! frpctl_dispatch show internet-profile "$profile" >/dev/null; then
-    return 1
-  fi
-  while true; do
-    echo
-    echo "Internet Profile: $profile"
-    echo
-    echo "1) Overview"
-    echo "2) Rename / description"
-    echo "3) Sources"
-    echo "4) Destinations"
-    echo "5) Enable / disable"
-    echo "6) Export"
-    echo "7) Delete"
-    echo "8) Back"
-    echo
-    action="$(frpctl_read_menu 8 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-    case "$action" in
-      1)
-        frpctl_dispatch show internet-profile "$profile" || true
-        ;;
-      2)
-        echo
-        echo "1) Rename"
-        echo "2) Set description"
-        echo "3) Back"
-        sub="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1)
-            value="$(frpctl_nav_prompt_id "New name: ")" || continue
-            frpctl_dispatch set internet-profile "$profile" name "$value" || true
-            profile="$value"
-            ;;
-          2)
-            value="$(frpctl_read_step "New description: " "")" || { frpctl_read_abort $?; continue; }
-            frpctl_dispatch set internet-profile "$profile" description "$value" || true
-            ;;
-        esac
-        ;;
-      3)
-        echo
-        echo "1) Add source"
-        echo "2) Remove source"
-        echo "3) Back"
-        sub="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1)
-            value="$(frpctl_nav_prompt_id "Source IP or CIDR: ")" || continue
-            frpctl_dispatch set internet-profile "$profile" source "$value" || true
-            ;;
-          2)
-            value="$(frpctl_nav_prompt_id "Source IP or CIDR: ")" || continue
-            frpctl_dispatch unset internet-profile "$profile" source "$value" || true
-            ;;
-        esac
-        ;;
-      4)
-        echo
-        echo "1) Add destination"
-        echo "2) Remove destination"
-        echo "3) Back"
-        sub="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1)
-            host="$(frpctl_nav_prompt_id "Host: ")" || continue
-            port="$(frpctl_nav_prompt_id "Port: ")" || continue
-            proto="$(frpctl_nav_prompt_id "Protocol [https]: ")" || continue
-            [[ -n "$proto" ]] || proto="https"
-            frpctl_dispatch set internet-profile "$profile" destination "$host" "$port" "$proto" || true
-            ;;
-          2)
-            host="$(frpctl_nav_prompt_id "Host: ")" || continue
-            port="$(frpctl_nav_prompt_id "Port: ")" || continue
-            frpctl_dispatch unset internet-profile "$profile" destination "$host" "$port" || true
-            ;;
-        esac
-        ;;
-      5)
-        echo
-        echo "1) Enable"
-        echo "2) Disable"
-        echo "3) Back"
-        sub="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1) frpctl_dispatch set internet-profile "$profile" enabled || true ;;
-          2) frpctl_dispatch unset internet-profile "$profile" enabled || true ;;
-        esac
-        ;;
-      6)
-        frpctl_dispatch system export internet-profile "$profile" || true
-        ;;
-      7)
-        frpctl_dispatch unset internet-profile "$profile" || true
-        return 0
-        ;;
-      8|"")
-        return 0
-        ;;
-      *)
-        echo "ERROR: select 1-8 (? for help, 0 to go back)" >&2
-        ;;
-    esac
-  done
-}
-
-frpctl_manage_one_fixed_tcp() {
-  local name="$1" action sub value
-  if ! frpctl_dispatch show fixed-tcp "$name" >/dev/null; then
-    return 1
-  fi
-  while true; do
-    echo
-    echo "Fixed TCP: $name"
-    echo
-    echo "1) Overview"
-    echo "2) Enable / disable"
-    echo "3) Policy test"
-    echo "4) Delete"
-    echo "5) Back"
-    echo
-    action="$(frpctl_read_menu 5 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-    case "$action" in
-      1)
-        frpctl_dispatch show fixed-tcp "$name" || true
-        ;;
-      2)
-        echo
-        echo "1) Enable"
-        echo "2) Disable"
-        echo "3) Back"
-        sub="$(frpctl_read_menu 3 Back "Select: " "")" || { frpctl_eof_note; return $?; }
-        case "$sub" in
-          1) frpctl_dispatch set fixed-tcp "$name" enabled || true ;;
-          2) frpctl_dispatch unset fixed-tcp "$name" enabled || true ;;
-        esac
-        ;;
-      3)
-        value="$(frpctl_nav_prompt_id "Source IP: ")" || continue
-        frpctl_dispatch test fixed-tcp "$name" "$value" || true
-        ;;
-      4)
-        frpctl_dispatch unset fixed-tcp "$name" || true
-        return 0
-        ;;
-      5|"")
-        return 0
-        ;;
-      *)
-        echo "ERROR: select 1-5 (? for help, 0 to go back)" >&2
-        ;;
-    esac
-  done
 }
 
 frpctl_client_update() {
@@ -3303,33 +1523,6 @@ frpctl_client_update() {
     frpctl_run frp-client update ${extra[@]+"${extra[@]}"} "$@"
   else
     frpctl_run frp-client update "$@"
-  fi
-}
-
-frpctl_status() {
-  if frpctl_is_client; then
-    # Agent Host status: prefer control-plane Agent view, fall back to frpc status.
-    if ! frpctl_control_plane_status; then
-      frpctl_run frp-client status
-    fi
-  elif frpctl_is_server; then
-    # Public Server status is the SQLite-backed v2.4 control-plane view.
-    # frp-server-status remains an internal readiness/upgrade compatibility tool.
-    frpctl_control_plane_status
-  else
-    frpctl_require_install
-    return 1
-  fi
-}
-
-frpctl_update() {
-  if frpctl_is_client; then
-    frpctl_client_update "$@"
-  elif frpctl_is_server; then
-    frpctl_run frp-update "$@"
-  else
-    frpctl_require_install
-    return 1
   fi
 }
 
@@ -3354,14 +1547,6 @@ frpctl_require_server() {
     echo "ERROR: this command is for an installed Data Relay Link server." >&2
     return 1
   fi
-}
-
-frpctl_usage_error() {
-  echo "ERROR: usage: $1" >&2
-  if [[ "${FRP_CTL_REPL:-}" == "1" ]]; then
-    return 0
-  fi
-  return 2
 }
 
 frpctl_help_navigation() {
@@ -3433,6 +1618,15 @@ frpctl_clear_screen() {
   fi
 }
 
+frpctl_backup_seal_module() {
+  local candidate
+  for candidate in "${_FRPCTL_DIR}/../lib/drlink_backup_seal.py" "${_FRPCTL_DIR}/drlink_backup_seal.py" \
+    /usr/local/lib/drlink/drlink_backup_seal.py; do
+    [[ -f "$candidate" ]] && { printf '%s' "$candidate"; return 0; }
+  done
+  return 1
+}
+
 frpctl_restore_backup_dir() {
   local root="${FRP_DEPLOY_TEST_ROOT:-${FRP_CTL_TEST_ROOT:-}}"
   if [[ -n "$root" ]]; then
@@ -3445,9 +1639,9 @@ frpctl_restore_backup_dir() {
 # Read-only preflight for system restore. Prints operator summary.
 # Exit 0 = ok to confirm/continue, 2 = version mismatch / refuse, 1 = other error.
 frpctl_restore_preflight() {
-  local archive="$1"
+  local archive="$1" withdraw="${2:-0}"
   local root="${FRP_DEPLOY_TEST_ROOT:-${FRP_CTL_TEST_ROOT:-}}"
-  python3 - "$archive" "$root" "${_FRPCTL_DIR}" <<'PY'
+  python3 - "$archive" "$root" "${_FRPCTL_DIR}" "$withdraw" <<'PY'
 import json, sys, tarfile, importlib.util, os
 from pathlib import Path
 
@@ -3468,20 +1662,6 @@ try:
         if raw is None:
             raise SystemExit("ERROR: backup manifest is unreadable")
         manifest = json.loads(raw.read().decode("utf-8"))
-        clients = None
-        reservations = None
-        try:
-            reg_member = tf.getmember("payload/var/lib/drlink/registry.json")
-            reg_fh = tf.extractfile(reg_member)
-            if reg_fh is not None:
-                reg = json.loads(reg_fh.read().decode("utf-8"))
-                if isinstance(reg, dict):
-                    clients = len(reg.get("clients") or {})
-                    reserved = reg.get("reserved")
-                    if isinstance(reserved, list):
-                        reservations = len(reserved)
-        except Exception:
-            pass
 except SystemExit:
     raise
 except Exception as exc:
@@ -3516,10 +1696,10 @@ print("  Path        : %s" % archive)
 print("  Created     : %s" % created)
 print("  Version     : %s" % (backup_ver or "unknown"))
 print("  Role        : %s" % role)
-if clients is not None:
-    print("  Managed Hosts: %s" % clients)
-if reservations is not None:
-    print("  Reservations: %s" % reservations)
+held = manifest.get("control_db") or {}
+for label, key in (("Managed Hosts", "managed_hosts"), ("Remote Services", "remote_services")):
+    if isinstance(held, dict) and key in held:
+        print("  %s: %s" % (label, held[key]))
 print()
 print("Backup version    : %s" % (backup_ver or "unknown"))
 print("Installed version : %s" % (installed_ver or "unknown"))
@@ -3539,9 +1719,6 @@ def _load_restore_mod():
         tools_dir.parent / "tools" / "frp-restore",
         Path("/usr/local/sbin/frp-restore"),
     ]
-    env_root = os.environ.get("FRP_SOURCE_ROOT") or os.environ.get("ROOT") or ""
-    if env_root:
-        candidates.insert(0, Path(env_root) / "tools" / "frp-restore")
     seen = set()
     for path in candidates:
         key = str(path)
@@ -3579,6 +1756,12 @@ if restore_mod is not None:
     tmp = None
     try:
         tmp, extracted = restore_mod.validate_to_temp(archive, require_semantic=True)
+        withdraw=sys.argv[4]=="1"
+        if restore_mod.assert_execution_restore_floor(root,extracted,withdraw=withdraw):
+            restore_mod._assert_execution_quiescent(root)
+            print("Execution recovery: local approval will be withdrawn; restored AI identities and Rules disabled; AI credentials revoked.")
+            print("Afterwards: 'set ai-identity <IDENTITY> rotate' and 'set ai-access <RULE> enabled' on the Server, 'system execution configure' on each host.")
+            print()
         impact = restore_mod.calculate_restore_access_security_impact(root, extracted)
         if impact:
             print("Access security impact")
@@ -3630,9 +1813,9 @@ rows = []
 for path in root.iterdir():
     if not path.is_file():
         continue
-    if not path.name.endswith((".tar.gz", ".tgz")):
+    if path.name.startswith(".") or not path.name.endswith((".tar.gz", ".tgz", ".tar.gz.sealed")):
         continue
-    created = "-"
+    created = "encrypted" if path.name.endswith(".sealed") else "-"
     version = "-"
     size = path.stat().st_size
     try:
@@ -3703,15 +1886,15 @@ PY
 }
 
 frpctl_confirm_restore() {
-  local archive="$1"
-  local ans=""
+  local archive="$1" withdraw="${2:-0}"
+  local ans="" read_rc=0
   if [[ ! -t 0 ]]; then
     echo "ERROR: restore requires interactive TTY confirmation." >&2
     echo "Run interactively and answer y." >&2
     echo "No changes were applied." >&2
     return 1
   fi
-  frpctl_restore_preflight "$archive"
+  frpctl_restore_preflight "$archive" "$withdraw"
   local rc=$?
   if [[ "$rc" -eq 2 ]]; then
     return 2
@@ -3721,7 +1904,17 @@ frpctl_confirm_restore() {
   fi
   # Test-input spools and internal passthrough flags cannot supply operator
   # consent for the public interactive-only restore workflow.
-  ans="$(FRP_CTL_TEST_INPUT= frpctl_read_step "Continue with restore? [y/N]: " "N")" || { frpctl_read_abort $?; return $?; }
+  # frpctl_read_abort reports a user cancel as status 0 so wizards can `return $?`.
+  # Here status 0 means "approved", so never return the abort helper's status:
+  # cancel (read status 3) -> 3, end of input / read error -> 1. Only y/yes returns 0.
+  ans="$(FRP_CTL_TEST_INPUT= frpctl_read_step "Continue with restore? [y/N]: " "N")" || {
+    read_rc=$?
+    frpctl_read_abort "$read_rc" || true
+    if [[ "$read_rc" -eq 3 ]]; then
+      return 3
+    fi
+    return 1
+  }
   case "$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')" in
     y|yes) return 0 ;;
     *)
@@ -3816,7 +2009,7 @@ if managed_host_selector is not None:
             file=sys.stderr,
         )
         print("Run: show managed-hosts", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(1)
 
 def _control_token(value):
     # Control metadata contains identifiers, never arbitrary command operands.
@@ -3824,7 +2017,6 @@ def _control_token(value):
     # terminal sequence or a second apparent event into the table.
     text = str(value or "")
     return text if re.fullmatch(r"[A-Za-z0-9_.:@+-]{1,128}", text) else "-"
-
 
 def _control_event(row):
     action = str(row["action"] or "")
@@ -3848,7 +2040,6 @@ def _control_event(row):
     if noun and verb in ("set", "unset", "create", "delete", "upsert"):
         return "%s %s" % (verb, noun)
     return "configuration.change"
-
 
 def _control_record(row):
     result = str(row["result"] or "")
@@ -3882,9 +2073,7 @@ def _control_record(row):
         "result": result,
     }
 
-
 available_feeds = set()
-
 
 def _records():
     if path.is_file():
@@ -3958,14 +2147,12 @@ def _timestamp(rec):
     except (ValueError, OverflowError, OSError):
         return None
 
-
 def _order(rec):
     stamp = _timestamp(rec)
     try:
         return stamp.timestamp() if stamp is not None else float("-inf")
     except (ValueError, OverflowError, OSError):
         return float("-inf")
-
 
 # Both feeds may be large: retain only N matching events in memory and sort
 # the final tail oldest-to-newest. The source iteration order breaks ties.
@@ -4030,7 +2217,6 @@ def _cell(value, width):
     text = "".join(c if c.isprintable() else "?" for c in str(value))
     return text[:width]
 
-
 print("%-19s %-26s %-16s %-18s %-8s %s" % ("TIME (UTC)", "EVENT", "TARGET", "RESULT", "REVISION", "ACTOR"))
 for rec in filtered:
     print(
@@ -4066,177 +2252,12 @@ PY
   printf '%s\n' show set unset test system menu help exit
 }
 
-frpctl_completable_commands() {
-  frpctl_completion_candidates ""
-}
-
-# Read-only hostname list from the local registry. Never prints secret fields.
-frpctl_registry_client_names() {
-  local cfg root
-  cfg="$(frpctl_path /etc/drlink/config.json)"
-  root="${FRP_CTL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-}}"
-  python3 - "$cfg" "$root" <<'PY' 2>/dev/null || true
-import json, sys
-from pathlib import Path
-cfg_path = Path(sys.argv[1])
-root = sys.argv[2]
-if not cfg_path.is_file():
-    raise SystemExit(0)
-try:
-    cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-except Exception:
-    raise SystemExit(0)
-if not isinstance(cfg, dict):
-    raise SystemExit(0)
-reg = Path(str(cfg.get('registry_file') or ''))
-if not str(reg):
-    raise SystemExit(0)
-if root and not str(reg).startswith(root):
-    reg = Path(root + str(reg))
-if not reg.is_file():
-    raise SystemExit(0)
-try:
-    state = json.loads(reg.read_text(encoding='utf-8'))
-except Exception:
-    raise SystemExit(0)
-if not isinstance(state, dict):
-    raise SystemExit(0)
-items = [
-    (str(mid), client)
-    for mid, client in (state.get('clients') or {}).items()
-    if isinstance(client, dict)
-]
-mids = [mid for mid, _client in items]
-
-def unique_short(mid, n=8):
-    text = str(mid)
-    length = min(n, len(text)) or 1
-    while length <= len(text):
-        prefix = text[:length]
-        if sum(1 for item in mids if item.startswith(prefix)) == 1:
-            return prefix
-        length += 1
-    return text
-
-names = []
-for mid, _client in items:
-    cid = unique_short(mid)
-    if cid and '\n' not in cid and '\r' not in cid:
-        names.append(cid)
-for name in sorted(set(names)):
-    print(name)
-PY
-}
-
-# Read-only service IDs for one client. Never prints secret fields.
-frpctl_registry_service_ids() {
-  local query="$1"
-  local cfg root
-  [[ -n "$query" ]] || return 0
-  cfg="$(frpctl_path /etc/drlink/config.json)"
-  root="${FRP_CTL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-}}"
-  python3 - "$cfg" "$root" "$query" <<'PY' 2>/dev/null || true
-import json, sys
-from pathlib import Path
-cfg_path = Path(sys.argv[1])
-root = sys.argv[2]
-query = sys.argv[3]
-if not cfg_path.is_file():
-    raise SystemExit(0)
-try:
-    cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
-except Exception:
-    raise SystemExit(0)
-if not isinstance(cfg, dict):
-    raise SystemExit(0)
-reg = Path(str(cfg.get('registry_file') or ''))
-if not str(reg):
-    raise SystemExit(0)
-if root and not str(reg).startswith(root):
-    reg = Path(root + str(reg))
-if not reg.is_file():
-    raise SystemExit(0)
-try:
-    state = json.loads(reg.read_text(encoding='utf-8'))
-except Exception:
-    raise SystemExit(0)
-if not isinstance(state, dict):
-    raise SystemExit(0)
-matches = []
-for mid, client in (state.get('clients') or {}).items():
-    if not isinstance(client, dict):
-        continue
-    host = str(client.get('hostname') or '')
-    label = str(client.get('label') or '')
-    if host == query or label == query or mid == query or str(mid).startswith(query):
-        matches.append(client)
-if len(matches) != 1:
-    raise SystemExit(0)
-services = matches[0].get('services') or {}
-if not isinstance(services, dict):
-    raise SystemExit(0)
-for sid in sorted(services):
-    sid = str(sid)
-    if sid and '\n' not in sid and '\r' not in sid:
-        print(sid)
-PY
-}
-
 # Print matching completion candidates, one per line.
 # Preserve grammar order (e.g. zero-touch before enrollment). Deduplicate only.
 frpctl_completion_candidates() {
   local line="$1" extra
   extra="$(python3 -c 'import json,sys; print(json.dumps({"line":sys.argv[1]}))' "$line")"
   frpctl_grammar_call complete "$extra" | awk 'NF && !seen[$0]++'
-}
-
-frpctl_common_prefix() {
-  local prefix="$1"
-  shift || true
-  local s
-  [[ $# -gt 0 ]] || { printf '%s' "$prefix"; return 0; }
-  for s in "$@"; do
-    while [[ -n "$prefix" && "$s" != "$prefix"* ]]; do
-      prefix="${prefix%?}"
-    done
-  done
-  printf '%s' "$prefix"
-}
-
-frpctl_line_with_token() {
-  local line="$1"
-  local token="$2"
-  local add_space="${3:-1}"
-  local trailing=0 lastc i
-  local -a words=()
-  local new=""
-  if [[ -n "$line" ]]; then
-    lastc="${line: -1}"
-    if [[ "$lastc" == " " || "$lastc" == $'\t' ]]; then
-      trailing=1
-    fi
-  fi
-  if [[ -n "${line//[[:space:]]/}" ]]; then
-    IFS=$' \t' read -r -a words <<< "$line" || true
-  fi
-  if [[ ${#words[@]} -eq 0 || ( ${#words[@]} -eq 1 && "$trailing" == "0" ) ]]; then
-    new="$token"
-  elif [[ "$trailing" == "1" ]]; then
-    new="${line%"${line##*[![:space:]]}"}"
-    new="${new} ${token}"
-  else
-    new="${words[0]}"
-    if [[ ${#words[@]} -gt 1 ]]; then
-      for (( i=1; i<${#words[@]}-1; i++ )); do
-        new+=" ${words[i]}"
-      done
-      new+=" ${token}"
-    fi
-  fi
-  if [[ "$add_space" == "1" ]]; then
-    new+=" "
-  fi
-  printf '%s' "$new"
 }
 
 # Apply unique/common-prefix completion. Prints the resulting line.
@@ -4303,25 +2324,6 @@ frpctl_repl_disable_completion() {
   _FRP_CTL_BOUND_TAB=""
 }
 
-frpctl_edit_distance() {
-  python3 - "$1" "$2" <<'PY'
-import sys
-a, b = sys.argv[1], sys.argv[2]
-la, lb = len(a), len(b)
-if abs(la - lb) > 3:
-    print(99)
-    raise SystemExit(0)
-prev = list(range(lb + 1))
-for i, ca in enumerate(a, 1):
-    cur = [i]
-    for j, cb in enumerate(b, 1):
-        ins, delete, sub = cur[j - 1] + 1, prev[j] + 1, prev[j - 1] + (ca != cb)
-        cur.append(min(ins, delete, sub))
-    prev = cur
-print(prev[-1])
-PY
-}
-
 frpctl_suggest() {
   local unknown="$1"
   local ranked="" grammar_py=""
@@ -4370,7 +2372,6 @@ frpctl_print_grammar_help() {
   printf '%s\n' "$msg"
 }
 
-
 frpctl_unset_enrollment() {
   local id="$1" state="" ans=""
   if [[ ! "$id" =~ ^[[:xdigit:]]{16}$ ]]; then
@@ -4402,7 +2403,10 @@ frpctl_unset_enrollment() {
       ;;
   esac
 
-  if [[ -t 0 ]]; then
+  if [[ "$_FRPCTL_APPROVED" == "1" ]]; then
+    ans=y
+    echo "Approved with --yes."
+  elif [[ -t 0 ]]; then
     ans="$(FRP_CTL_TEST_INPUT= frpctl_read_step "Continue? [y/N]: " "N")" || { frpctl_read_abort $?; return $?; }
   elif IFS= read -r ans; then
     :
@@ -4433,11 +2437,8 @@ frpctl_unset_enrollment() {
 }
 
 frpctl_dispatch_canonical() {
-  local extra result status action extra_args=""
+  local status="$1" action="$2" result="$3"
   _FRP_CTL_RC=0
-  extra="$(python3 -c 'import json,sys; print(json.dumps({"tokens":sys.argv[1:]}))' "$@")"
-  result="$(frpctl_grammar_call match "$extra")" || return 1
-  status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status",""))' "$result")"
   case "$status" in
     empty|legacy|unknown)
       return 1
@@ -4488,14 +2489,8 @@ frpctl_dispatch_canonical() {
       return 1
       ;;
   esac
-  action="$(frpctl_json_get "$result" action)"
   _FRP_CTL_CANON="$result"
-  set +e
   case "$action" in
-    show_status)
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_status
-      ;;
     show_server_status)
       frpctl_require_server || return 1
       frpctl_load_passthrough "$result"
@@ -4521,30 +2516,10 @@ frpctl_dispatch_canonical() {
         frpctl_require_install || return 1
       fi
       ;;
-    show_clients)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_invoke frp-clients
-      ;;
     show_groups) frpctl_require_server || return 1; frpctl_invoke frp-groups ;;
     show_group)
       frpctl_require_server || return 1
       frpctl_invoke frp-groups "$(frpctl_json_get "$result" group)"
-      ;;
-    show_profiles) frpctl_require_server || return 1; frpctl_invoke frp-profile list ;;
-    show_profile)
-      frpctl_require_server || return 1
-      frpctl_invoke frp-profile show "$(frpctl_json_get "$result" profile)"
-      ;;
-    show_egress_profiles) frpctl_require_server || return 1; frpctl_invoke frp-egress list ;;
-    show_egress_profile)
-      frpctl_require_server || return 1
-      frpctl_invoke frp-egress show "$(frpctl_json_get "$result" profile)"
-      ;;
-    show_client)
-      frpctl_require_server || return 1
-      view="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("view") or "overview")' "$result")"
-      frpctl_invoke frp-client-info "$(frpctl_json_get "$result" client)" "$view"
       ;;
     context_help)
       echo
@@ -4563,37 +2538,13 @@ frpctl_dispatch_canonical() {
       frpctl_load_passthrough "$result"
       frpctl_with_pt frpctl_run frp-upstream
       ;;
-    show_services)
-      if frpctl_is_server; then
-        frpctl_invoke frp-services
-      else
-        frpctl_require_client || return 1
-        frpctl_invoke frp-client list
-      fi
-      ;;
     show_info) frpctl_require_client || return 1; frpctl_invoke frp-client info ;;
-    set_client)
-      frpctl_require_server || return 1
-      frpctl_set_client_from_canon "$result"
-      ;;
     set_group)
       frpctl_require_server || return 1
       frpctl_invoke frp-group-set set \
         "$(frpctl_json_get "$result" group)" \
         "$(frpctl_json_get "$result" property)" \
         "$(frpctl_json_get "$result" value)"
-      ;;
-    set_profile)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_invoke frp-profile set \
-        "$(frpctl_json_get "$result" profile)" \
-        "$(frpctl_json_get "$result" property)" \
-        "$(frpctl_json_get "$result" value)"
-      ;;
-    unset_client)
-      frpctl_require_server || return 1
-      frpctl_unset_client_from_canon "$result"
       ;;
     set_server_hostname)
       frpctl_require_server || return 1
@@ -4611,29 +2562,22 @@ frpctl_dispatch_canonical() {
       frpctl_require_server || return 1
       frpctl_invoke frp-server-set bootstrap-hostname --unset
       ;;
-    set_service)
-      frpctl_require_client || return 1
-      frpctl_invoke frp-client set-service \
-        "$(frpctl_json_get "$result" service)" \
-        "$(frpctl_json_get "$result" property)" \
-        "$(frpctl_json_get "$result" value)"
+    set_server_publication_domain)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set publication-domain "$(frpctl_json_get "$result" value)"
       ;;
-    add_service)
-      frpctl_require_client || return 1
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_invoke frp-client add-service
+    unset_server_publication_domain)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set publication-domain --unset
       ;;
-    enable_service)
-      frpctl_require_client || return 1
-      frpctl_invoke frp-client enable-service "$(frpctl_json_get "$result" service)"
+    set_server_web_publishing)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set web-publishing "$(frpctl_json_get "$result" value)"
       ;;
-    disable_service)
-      frpctl_require_client || return 1
-      frpctl_invoke frp-client disable-service "$(frpctl_json_get "$result" service)"
+    review_server_web_publishing)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set web-publishing "$(frpctl_json_get "$result" value)" --review
       ;;
-    apply) frpctl_require_client || return 1; frpctl_invoke frp-client apply-pending ;;
-    discard) frpctl_require_client || return 1; frpctl_invoke frp-client discard-pending ;;
-    sync) frpctl_require_client || return 1; frpctl_invoke frp-client sync ;;
     client_pause)
       frpctl_require_client || return 1
       if frpctl_is_server; then
@@ -4715,143 +2659,25 @@ frpctl_dispatch_canonical() {
           "$(frpctl_json_get "$result" name)"
       fi
       ;;
-    create_profile)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      if ((${#_frpctl_pt[@]} > 0)); then
-        # Machine/script form already carries create-time flags.
-        frpctl_with_pt frpctl_invoke frp-profile create \
-          "$(frpctl_json_get "$result" name)"
-      else
-        frpctl_guided_service_profile_create "$(frpctl_json_get "$result" name)"
-      fi
-      ;;
-    create_egress_profile)
-      # CLI-008: a new egress profile is always created disabled so an
-      # incomplete policy can never widen outbound access.
-      frpctl_require_server || return 1
-      if [[ -n "$(frpctl_json_get "$result" description)" ]]; then
-        frpctl_invoke frp-egress create \
-          "$(frpctl_json_get "$result" name)" \
-          --disabled \
-          --description \
-          "$(frpctl_json_get "$result" description)"
-      else
-        frpctl_invoke frp-egress create \
-          "$(frpctl_json_get "$result" name)" \
-          --disabled
-      fi
-      ;;
-    set_egress_profile)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_invoke frp-egress set \
-        "$(frpctl_json_get "$result" profile)"
-      ;;
-    add_egress_destination)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      local _eg_profile _eg_host _eg_port _eg_proto _eg_confirm
-      _eg_profile="$(frpctl_json_get "$result" profile)"
-      _eg_host="$(frpctl_json_get "$result" host)"
-      _eg_port="$(frpctl_json_get "$result" port)"
-      _eg_proto="$(frpctl_json_get "$result" protocol)"
-      if [[ -z "$_eg_host" || -z "$_eg_port" ]]; then
-        echo
-        echo "Add Internet Access Destination"
-        echo "==============================="
-        echo
-        _eg_host="$(frpctl_read_step "Destination FQDN: " "")" || { frpctl_read_abort $?; return $?; }
-        [[ -n "$_eg_host" ]] || { echo "ERROR: destination FQDN is required" >&2; return 1; }
-        _eg_port="$(frpctl_read_step "Port [443]: " "443")" || { frpctl_read_abort $?; return $?; }
-        [[ -n "$_eg_port" ]] || _eg_port=443
-        echo
-        echo "Protocol:"
-        echo "  1) HTTPS"
-        echo "  2) HTTP"
-        echo "  3) TCP"
-        echo
-        _eg_proto="$(frpctl_read_choice 3 Protocol "Select: " "1")" || { frpctl_read_abort $?; return $?; }
-        case "$_eg_proto" in
-          2) _eg_proto=http ;;
-          3) _eg_proto=tcp ;;
-          *) _eg_proto=https ;;
-        esac
-        echo
-        _eg_confirm="$(frpctl_read_step "Add destination? [Y/n]: " "Y")" || { frpctl_read_abort $?; return $?; }
-        case "$(printf '%s' "$_eg_confirm" | tr '[:upper:]' '[:lower:]')" in
-          n|no) echo "Cancelled."; return 0 ;;
-        esac
-        frpctl_invoke frp-egress add-destination \
-          "$_eg_profile" "$_eg_host" "$_eg_port" --protocol "$_eg_proto"
-      else
-        if [[ -z "$_eg_proto" ]]; then
-          echo "ERROR: PROTOCOL is required (http, https, or tcp)." >&2
-          return 2
-        fi
-        frpctl_with_pt frpctl_invoke frp-egress add-destination \
-          "$_eg_profile" \
-          "$_eg_host" \
-          "$_eg_port" \
-          --protocol \
-          "$_eg_proto"
-      fi
-      ;;
-    add_egress_source)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_invoke frp-egress add-source \
-        "$(frpctl_json_get "$result" profile)" \
-        "$(frpctl_json_get "$result" cidr)"
-      ;;
-    remove_egress_destination)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      frpctl_remove_internet_destination "$result"
-      ;;
-    create_egress_tcp)
-      frpctl_require_server || return 1
-      frpctl_guided_fixed_tcp_create "$(frpctl_json_get "$result" name)"
-      ;;
-    delete_egress_tcp)
-      frpctl_require_server || return 1
-      frpctl_delete_fixed_tcp "$(frpctl_json_get "$result" name)"
-      ;;
-    remove_egress_source)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_invoke frp-egress remove-source \
-        "$(frpctl_json_get "$result" profile)" \
-        "$(frpctl_json_get "$result" source)"
-      ;;
-    enable_egress_profile)
-      frpctl_require_server || return 1
-      frpctl_invoke frp-egress enable "$(frpctl_json_get "$result" profile)"
-      ;;
-    disable_egress_profile)
-      frpctl_require_server || return 1
-      frpctl_invoke frp-egress disable "$(frpctl_json_get "$result" profile)"
-      ;;
-    delete_egress_profile)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_invoke frp-egress delete "$(frpctl_json_get "$result" profile)"
-      ;;
     delete_group)
       frpctl_require_server || return 1
       # Resolve and review the immutable Group ID and membership in one
       # operation; never resolve a mutable name again after approval.
-      if [[ ! -t 0 ]]; then
+      if [[ "$_FRPCTL_APPROVED" == "1" ]]; then
+        frpctl_invoke frp-group-set delete --yes "$(frpctl_json_get "$result" group)"
+      elif [[ ! -t 0 ]]; then
         echo "ERROR: deleting a Managed Host Group requires interactive confirmation." >&2
-        echo "Run this command interactively and answer y/N." >&2
+        echo "Run this command interactively and answer y/N, or add --yes." >&2
         return 1
+      else
+        FRP_CTL_TEST_INPUT= frpctl_invoke frp-group-set delete "$(frpctl_json_get "$result" group)"
       fi
-      FRP_CTL_TEST_INPUT= frpctl_invoke frp-group-set delete "$(frpctl_json_get "$result" group)"
       ;;
-    delete_profile) frpctl_require_server || return 1; frpctl_invoke frp-profile delete "$(frpctl_json_get "$result" profile)" ;;
     add_group_member)
       frpctl_require_server || return 1
-      frpctl_invoke frp-group-set add-member \
+      local -a group_yes=()
+      [[ "$_FRPCTL_APPROVED" != "1" ]] || group_yes=(--yes)
+      frpctl_invoke frp-group-set add-member ${group_yes[@]+"${group_yes[@]}"} \
         "$(frpctl_json_get "$result" client)" \
         "$(frpctl_json_get "$result" group)"
       ;;
@@ -4861,73 +2687,9 @@ frpctl_dispatch_canonical() {
         "$(frpctl_json_get "$result" client)" \
         "$(frpctl_json_get "$result" group)"
       ;;
-    revoke_client)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_invoke frp-revoke-client "$(frpctl_json_get "$result" client)"
-      ;;
-    revoke_enrollment) frpctl_require_server || return 1; frpctl_invoke frp-enrollment-revoke "$(frpctl_json_get "$result" id)" ;;
     unset_enrollment)
       frpctl_require_server || return 1
       frpctl_unset_enrollment "$(frpctl_json_get "$result" id)"
-      ;;
-    purge_enrollment) frpctl_require_server || return 1; frpctl_invoke frp-enrollment-purge enrollment "$(frpctl_json_get "$result" id)" ;;
-    purge_enrollments) frpctl_require_server || return 1; frpctl_invoke frp-enrollment-purge enrollments --older-than "$(frpctl_json_get "$result" older_than)" ;;
-    release_client)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      _rel_client="$(frpctl_json_get "$result" client)"
-      _rel_ans=""
-      _rel_yes=0
-      for _pt in "${_frpctl_pt[@]+"${_frpctl_pt[@]}"}"; do
-        [[ "$_pt" == "--yes" ]] && _rel_yes=1
-      done
-      if [[ "$_rel_yes" != "1" ]]; then
-        if [[ -n "${FRP_CTL_TEST_INPUT:-}" || -t 0 ]]; then
-          # Backend prints the release summary; only collect confirmation here
-          # when stdin is interactive so one-shot non-TTY can require --yes.
-          :
-        elif IFS= read -r _rel_ans; then
-          if [[ "$_rel_ans" != "RELEASE" ]]; then
-            echo "Cancelled."
-            return 0
-          fi
-          _rel_yes=1
-        else
-          echo "ERROR: releasing a client requires confirmation." >&2
-          echo "Run interactively, or pass --yes:" >&2
-          echo "  unset client ${_rel_client} --yes" >&2
-          _FRP_CTL_RC=1
-          return 0
-        fi
-      fi
-      # Rebuild passthrough without a duplicated public --yes; backend receives
-      # --yes after product-owned confirmation (or when already passed).
-      _rel_pt=()
-      for _pt in "${_frpctl_pt[@]+"${_frpctl_pt[@]}"}"; do
-        [[ "$_pt" == "--yes" ]] && continue
-        _rel_pt+=("$_pt")
-      done
-      if [[ "$_rel_yes" == "1" ]]; then
-        _frpctl_pt=("--yes")
-        if ((${#_rel_pt[@]} > 0)); then
-          _frpctl_pt+=(${_rel_pt[@]+"${_rel_pt[@]}"})
-        fi
-        frpctl_with_pt frpctl_invoke frp-release-client "$_rel_client"
-      else
-        # Interactive TTY: let the backend prompt for RELEASE (no --yes).
-        _frpctl_pt=("${_rel_pt[@]+"${_rel_pt[@]}"}")
-        frpctl_with_pt frpctl_invoke frp-release-client "$_rel_client"
-      fi
-      ;;
-    release_service)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_invoke frp-release-service "$(frpctl_json_get "$result" client)" "$(frpctl_json_get "$result" service)"
-      ;;
-    update_default)
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_update
       ;;
     update_project)
       frpctl_load_passthrough "$result"
@@ -4945,6 +2707,16 @@ frpctl_dispatch_canonical() {
         [[ "${_frp_up_rc}" -eq 0 ]]
       fi
       ;;
+    update_rollback)
+      # Software rollback: the pre-check and the y/N approval live in the
+      # installed updater so the CLI cannot apply without showing them.
+      frpctl_require_server || return 1
+      if [[ "$(frpctl_json_get "$result" rollback_check)" == "1" ]]; then
+        frpctl_run frp-project-update --rollback --check
+      else
+        frpctl_run frp-project-update --rollback
+      fi
+      ;;
     update_frp)
       if ! frpctl_is_server && ! frpctl_is_client; then
         frpctl_require_install || return 1
@@ -4956,22 +2728,40 @@ frpctl_dispatch_canonical() {
       frpctl_require_server || return 1
       frpctl_load_passthrough "$result"
       _restore_path="$(frpctl_json_get "$result" path)"
+      _restore_withdraw="$(frpctl_json_get "$result" withdraw_execution)"
       _restore_rc=0
+      _restore_private=""
+      if [[ -t 0 && -f "$_restore_path" ]]; then
+        # An encrypted backup is opened once, for the review and for the restore.
+        _restore_private="$(mktemp -d)"
+        # shellcheck disable=SC2064  # the path of now: Ctrl-C or a lost terminal must not leave the opened backup
+        trap "rm -rf -- '$_restore_private'" EXIT
+        _restore_path="$(python3 "$(frpctl_backup_seal_module)" open "$_restore_path" "$_restore_private")" || {
+          rm -rf -- "$_restore_private"
+          trap - EXIT
+          _FRP_CTL_RC=1
+          return 0
+        }
+      fi
       # Capture with `cmd || rc=$?` — plain `rc=$?` after a failing call is
       # lost under `set -e`, and a non-zero `return` here is swallowed by the
       # canonical dispatcher which only exports `_FRP_CTL_RC`.
-      frpctl_confirm_restore "$_restore_path" || _restore_rc=$?
-      if [[ "$_restore_rc" -eq 3 ]]; then
-        return 0
-      fi
+      frpctl_confirm_restore "$_restore_path" "$_restore_withdraw" || _restore_rc=$?
       if [[ "$_restore_rc" -ne 0 ]]; then
-        _FRP_CTL_RC="$_restore_rc"
+        [[ -z "$_restore_private" ]] || { rm -rf -- "$_restore_private"; trap - EXIT; }
+        [[ "$_restore_rc" -eq 3 ]] || _FRP_CTL_RC="$_restore_rc"
         return 0
       fi
       # Product-owned interactive confirmation already completed. Pass --yes so
       # frp-restore's authoritative security-impact gate does not double-prompt;
       # it still recalculates against live state immediately before cutover.
-      frpctl_run frp-restore --yes "$_restore_path"
+      if [[ "$_restore_withdraw" == "1" ]]; then
+        frpctl_run frp-restore --yes --withdraw-execution "$_restore_path" || _restore_rc=$?
+      else
+        frpctl_run frp-restore --yes "$_restore_path" || _restore_rc=$?
+      fi
+      [[ -z "$_restore_private" ]] || { rm -rf -- "$_restore_private"; trap - EXIT; }
+      return "$_restore_rc"
       ;;
     doctor)
       if ! type frp_doctor_main >/dev/null 2>&1; then
@@ -4984,43 +2774,6 @@ frpctl_dispatch_canonical() {
     support_bundle)
       frpctl_load_passthrough "$result"
       frpctl_with_pt frpctl_run frp-support-bundle
-      ;;
-    access_cmd)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      _acl_confirm="$(frpctl_json_get "$result" confirm_expired)"
-      if [[ "$_acl_confirm" == "True" || "$_acl_confirm" == "true" ]]; then
-        _acl_rule="$(python3 -c 'import json,sys; pt=json.loads(sys.argv[1]).get("passthrough") or []; print(pt[1] if len(pt)>1 else "")' "$result")"
-        _acl_yes=0
-        for _acl_tok in "${_frpctl_pt[@]+"${_frpctl_pt[@]}"}"; do
-          if [[ "$_acl_tok" == "--yes" ]]; then
-            _acl_yes=1
-            break
-          fi
-        done
-        if [[ "$_acl_yes" -ne 1 ]]; then
-          if [[ ! -t 0 && -z "${FRP_CTL_TEST_INPUT:-}" ]]; then
-            echo "ERROR: removing expired ACL sources requires --yes for automation." >&2
-            _FRP_CTL_RC=1
-            return 0
-          fi
-          echo
-          echo "Remove expired sources from Access Rule \"${_acl_rule}\"?"
-          _acl_ans="$(frpctl_read_step "Continue? [y/N]: " "N")" || { frpctl_read_abort $?; return $?; }
-          case "$(printf '%s' "$_acl_ans" | tr '[:upper:]' '[:lower:]')" in
-            y|yes) ;;
-            *) echo "Cancelled."; return 0 ;;
-          esac
-        fi
-        frpctl_invoke frp-access remove-expired "$_acl_rule" --yes
-      else
-        frpctl_with_pt frpctl_invoke frp-access
-      fi
-      ;;
-    egress_cmd)
-      frpctl_require_server || return 1
-      frpctl_load_passthrough "$result"
-      frpctl_with_pt frpctl_invoke frp-egress
       ;;
     help)
       frpctl_load_passthrough "$result"
@@ -5043,15 +2796,12 @@ frpctl_dispatch_canonical() {
       return 0
       ;;
     *)
-      set -e
       return 1
       ;;
   esac
   _FRP_CTL_RC=$?
-  set -e
   return 0
 }
-
 
 frpctl_find_uninstaller() {
   local kind="$1" cand
@@ -5219,152 +2969,22 @@ frpctl_system_uninstall() {
   frpctl_client_uninstall_flow
 }
 
-frpctl_guided_service_profile_create() {
-  local name="$1" preset target_host target_port confirm
-  echo
-  echo "Create Service Profile"
-  echo "======================"
-  echo
-  echo "Name: $name"
-  echo
-  echo "Preset:"
-  echo "  1) ssh"
-  echo "  2) http"
-  echo "  3) https"
-  echo "  4) custom"
-  echo
-  preset="$(frpctl_read_choice 4 Preset "Select [1]: " "1")" || { frpctl_read_abort $?; return $?; }
-  case "$preset" in
-    2) preset=http ;;
-    3) preset=https ;;
-    4) preset=custom ;;
-    *) preset=ssh ;;
-  esac
-  target_host="$(frpctl_read_step "Target host [127.0.0.1]: " "127.0.0.1")" || { frpctl_read_abort $?; return $?; }
-  [[ -n "$target_host" ]] || target_host=127.0.0.1
-  target_port="$(frpctl_read_step "Target port: " "")" || { frpctl_read_abort $?; return $?; }
-  [[ -n "$target_port" ]] || { echo "ERROR: target port is required" >&2; return 1; }
-  echo
-  echo "Review"
-  echo "------"
-  echo "  name:        $name"
-  echo "  preset:      $preset"
-  echo "  target-host: $target_host"
-  echo "  target-port: $target_port"
-  echo
-  confirm="$(frpctl_read_step "Create profile? [Y/n]: " "Y")" || { frpctl_read_abort $?; return $?; }
-  case "$(printf '%s' "$confirm" | tr '[:upper:]' '[:lower:]')" in
-    n|no) echo "Cancelled."; return 0 ;;
-  esac
-  frpctl_invoke frp-profile create "$name" \
-    --preset "$preset" \
-    --target-host "$target_host" \
-    --target-port "$target_port"
-}
-
-frpctl_guided_fixed_tcp_create() {
-  local name="$1" profile dest listen_port confirm
-  echo
-  echo "Create Fixed TCP entry"
-  echo "======================"
-  echo
-  echo "Name: $name"
-  echo
-  echo "New Fixed TCP entries are created DISABLED."
-  echo
-  profile="$(frpctl_read_step "Internet Access profile: " "")" || { frpctl_read_abort $?; return $?; }
-  [[ -n "$profile" ]] || { echo "ERROR: profile is required" >&2; return 1; }
-  dest="$(frpctl_read_step "TCP destination ID or host:port: " "")" || { frpctl_read_abort $?; return $?; }
-  [[ -n "$dest" ]] || { echo "ERROR: destination is required" >&2; return 1; }
-  listen_port="$(frpctl_read_step "Listen port (blank = auto): " "")" || { frpctl_read_abort $?; return $?; }
-  echo
-  echo "Review"
-  echo "------"
-  echo "  name:        $name"
-  echo "  profile:     $profile"
-  echo "  destination: $dest"
-  echo "  listen-port: ${listen_port:-auto}"
-  echo "  state:       DISABLED"
-  echo
-  confirm="$(frpctl_read_step "Create Fixed TCP entry? [Y/n]: " "Y")" || { frpctl_read_abort $?; return $?; }
-  case "$(printf '%s' "$confirm" | tr '[:upper:]' '[:lower:]')" in
-    n|no) echo "Cancelled."; return 0 ;;
-  esac
-  if [[ -n "$listen_port" ]]; then
-    frpctl_invoke frp-egress tcp create "$name" \
-      --profile "$profile" \
-      --destination "$dest" \
-      --listen-port "$listen_port"
-  else
-    frpctl_invoke frp-egress tcp create "$name" \
-      --profile "$profile" \
-      --destination "$dest"
-  fi
-}
-
-frpctl_delete_fixed_tcp() {
-  local name="$1" confirm
-  echo
-  echo "Delete Fixed TCP entry \"$name\"?"
-  confirm="$(frpctl_read_step "Type DELETE to confirm: " "")" || { frpctl_read_abort $?; return $?; }
-  [[ "$confirm" == "DELETE" ]] || { echo "Cancelled."; return 0; }
-  frpctl_invoke frp-egress tcp delete "$name" --yes
-}
-
-frpctl_remove_internet_destination() {
-  local spec="$1" profile destination host port protocol
-  profile="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("profile",""))' "$spec")"
-  destination="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("destination",""))' "$spec")"
-  host="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("host",""))' "$spec")"
-  port="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("port",""))' "$spec")"
-  protocol="$(python3 -c 'import json,sys; print((json.loads(sys.argv[1]).get("protocol") or "").lower())' "$spec")"
-  if [[ -n "$host" && -n "$port" ]]; then
-    destination="${host}:${port}"
-  fi
-  if [[ -z "$destination" ]]; then
-    echo "ERROR: destination selector is required" >&2
-    return 1
-  fi
-  if [[ -n "$protocol" ]]; then
-    frpctl_with_pt frpctl_invoke frp-egress remove-destination \
-      "$profile" "$destination" --protocol "$protocol"
-  else
-    frpctl_with_pt frpctl_invoke frp-egress remove-destination \
-      "$profile" "$destination"
-  fi
-}
-
-frpctl_set_client_from_canon() {
-  local spec="$1" client prop value
-  client="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("client",""))' "$spec")"
-  prop="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("property",""))' "$spec")"
-  value="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("value",""))' "$spec")"
-  case "$prop" in
-    label) frpctl_invoke frp-client-set "$client" --label "$value" ;;
-    note) frpctl_invoke frp-client-set "$client" --note "$value" ;;
-    tag) frpctl_invoke frp-client-set "$client" --tag "$value" ;;
-    *) echo "ERROR: unknown client setting" >&2; return 1 ;;
-  esac
-}
-
-frpctl_unset_client_from_canon() {
-  local spec="$1" client prop value
-  client="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("client",""))' "$spec")"
-  prop="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("property",""))' "$spec")"
-  value="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("value",""))' "$spec")"
-  case "$prop" in
-    label) frpctl_invoke frp-client-set "$client" --clear-label ;;
-    note) frpctl_invoke frp-client-set "$client" --clear-note ;;
-    tag) frpctl_invoke frp-client-set "$client" --remove-tag "$value" ;;
-    *) echo "ERROR: unknown client setting" >&2; return 1 ;;
-  esac
-}
-
 frpctl_dispatch() {
-  local cmd="${1:-}" canonical_rc=0
+  local cmd="${1:-}" canonical_rc=0 line
   _FRP_CTL_RC=0
   _FRP_CTL_CANON=""
   if [[ -n "$cmd" ]]; then
+    # A menu runs further commands inside this one: what was found out belongs to one of them.
+    local -a matched=()
+    if [[ ${#_FRPCTL_MATCHED[@]} -eq 3 ]]; then
+      matched=("$_FRPCTL_ROLE" ${_FRPCTL_MATCHED[@]+"${_FRPCTL_MATCHED[@]}"})
+      _FRPCTL_MATCHED=()
+    else
+      line="$(frpctl_entry_py)" || return 1
+      while IFS= read -r line; do matched+=("$line"); done < <(python3 "$line" --match "$@")
+      [[ ${#matched[@]} -eq 4 ]] || return 1
+    fi
+    local _FRPCTL_ROLE="${matched[0]}"
     case "$(frpctl_role_token)" in
       conflict)
         if [[ "$cmd" != "system" || "${2:-}" != "diagnostics" ]]; then
@@ -5373,7 +2993,7 @@ frpctl_dispatch() {
         fi
         ;;
     esac
-    frpctl_dispatch_canonical "$@" || canonical_rc=$?
+    frpctl_dispatch_canonical "${matched[@]:1}" || canonical_rc=$?
     if [[ "$canonical_rc" -eq 0 ]]; then
       return "${_FRP_CTL_RC:-0}"
     fi
@@ -5418,180 +3038,12 @@ frpctl_dispatch() {
     menu)
       frpctl_interactive
       ;;
-    status)
-      frpctl_status "$@"
-      ;;
-    doctor)
-      if ! type frp_doctor_main >/dev/null 2>&1; then
-        echo "ERROR: doctor diagnostics are not installed on this host." >&2
-        return 2
-      fi
-      frp_doctor_main "$@"
-      ;;
-    support-bundle)
-      frpctl_run frp-support-bundle "$@"
-      ;;
-    client-status)
-      frpctl_require_client || return 1
-      frpctl_run frp-client status "$@"
-      ;;
-    server-status)
-      frpctl_require_server || return 1
-      frpctl_run frp-server-status "$@"
-      ;;
-    version)
-      echo
-      frpctl_print_version
-      echo
-      ;;
-    update)
-      frpctl_update "$@"
-      ;;
-    client-update)
-      frpctl_require_client || return 1
-      frpctl_client_update "$@"
-      ;;
-    server-update|frp-update)
-      if ! frpctl_is_server && ! frpctl_is_client; then
-        frpctl_require_install || return 1
-      fi
-      frpctl_run frp-update "$@"
-      ;;
-    project-update)
-      frpctl_require_server || return 1
-      frpctl_run frp-project-update "$@"
-      ;;
-    backup)
-      frpctl_require_server || return 1
-      frpctl_run frp-backup "$@"
-      ;;
-    restore)
-      frpctl_require_server || return 1
-      if [[ $# -lt 1 ]]; then
-        frpctl_usage_error "restore <backup>"
-        return $?
-      fi
-      frpctl_run frp-restore "$@"
-      ;;
-    enroll-bulk)
-      frpctl_require_server || return 1
-      frpctl_invoke frp-enroll-bulk "$@"
-      ;;
-    enrollments)
-      frpctl_require_server || return 1
-      frpctl_invoke frp-enrollments "$@"
-      ;;
-    enrollment-revoke)
-      frpctl_require_server || return 1
-      if [[ $# -lt 1 ]]; then
-        frpctl_usage_error "enrollment-revoke <id>"
-        return $?
-      fi
-      frpctl_invoke frp-enrollment-revoke "$@"
-      ;;
-    upstream)
-      frpctl_require_server || return 1
-      frpctl_run frp-upstream "$@"
-      ;;
-    audit)
-      frpctl_require_server || return 1
-      frpctl_audit_tail
-      ;;
-    clear)
-      frpctl_clear_screen
-      ;;
     exit|quit|q)
       if [[ "${FRP_CTL_REPL:-}" == "1" ]]; then
         _FRP_CTL_SHOULD_EXIT=1
         return 0
       fi
       return 0
-      ;;
-    manage)
-      frpctl_require_client || return 1
-      frpctl_invoke frp-client "$@"
-      ;;
-    services)
-      frpctl_require_client || return 1
-      frpctl_invoke frp-client list "$@"
-      ;;
-    info)
-      frpctl_require_client || return 1
-      frpctl_invoke frp-client info "$@"
-      ;;
-    clients)
-      frpctl_require_server || return 1
-      frpctl_invoke frp-clients "$@"
-      ;;
-    enroll|create-client)
-      frpctl_require_server || return 1
-      frpctl_invoke frp-create-client "$@"
-      ;;
-    client|client-info)
-      frpctl_require_server || return 1
-      if [[ $# -lt 1 ]]; then
-        if [[ "$cmd" == "client" ]]; then
-          frpctl_usage_error "client <name>"
-        else
-          frpctl_usage_error "${FRP_CTL_CMD_NAME} client-info <client>"
-        fi
-        return $?
-      fi
-      frpctl_invoke frp-client-info "$@"
-      ;;
-    client-set|edit-client)
-      frpctl_require_server || return 1
-      if [[ $# -lt 1 ]]; then
-        if [[ "${FRP_CTL_REPL:-}" == "1" ]]; then
-          frpctl_usage_error "client-set <client> [--label NAME] [--note TEXT]"
-        else
-          frpctl_usage_error "${FRP_CTL_CMD_NAME} client-set <client> [--label NAME] [--note TEXT]"
-        fi
-        return $?
-      fi
-      frpctl_invoke frp-client-set "$@"
-      ;;
-    revoke|revoke-client)
-      frpctl_require_server || return 1
-      if [[ $# -lt 1 ]]; then
-        if [[ "$cmd" == "revoke" ]]; then
-          frpctl_usage_error "revoke <name>"
-        else
-          frpctl_usage_error "${FRP_CTL_CMD_NAME} revoke-client <client>"
-        fi
-        return $?
-      fi
-      frpctl_invoke frp-revoke-client "$@"
-      ;;
-    release-service)
-      frpctl_require_server || return 1
-      if [[ $# -lt 2 ]]; then
-        if [[ "${FRP_CTL_REPL:-}" == "1" ]]; then
-          frpctl_usage_error "release-service <client> <service-id>"
-        else
-          frpctl_usage_error "${FRP_CTL_CMD_NAME} release-service <client> <service-id>"
-        fi
-        return $?
-      fi
-      frpctl_invoke frp-release-service "$@"
-      ;;
-    release-client)
-      frpctl_require_server || return 1
-      if [[ $# -lt 1 ]]; then
-        if [[ "${FRP_CTL_REPL:-}" == "1" ]]; then
-          frpctl_usage_error "release-client <client>"
-        else
-          frpctl_usage_error "${FRP_CTL_CMD_NAME} release-client <client>"
-        fi
-        return $?
-      fi
-      frpctl_invoke frp-release-client "$@"
-      ;;
-    shell|exec|bash|sh)
-      frpctl_reject_shell
-      ;;
-    '!'*|\!*)
-      frpctl_reject_shell
       ;;
     '')
       if [[ "${FRP_CTL_REPL:-}" == "1" ]]; then
@@ -5735,10 +3187,9 @@ frpctl_repl() {
     if _FRP_CTL_REPL_PY="$(frpctl_repl_py 2>/dev/null)" && python3 -c 'import readline' 2>/dev/null; then
       _FRP_CTL_BOUND_TAB=1
       frpctl_repl_banner
-      FRP_CTL_GRAMMAR_PAYLOAD="$(frpctl_grammar_payload)" \
-        FRPCTL_BIN="${BASH_SOURCE[0]}" \
+      FRPCTL_BIN="${BASH_SOURCE[0]}" \
         PYTHONUNBUFFERED=1 \
-        python3 -u "$_FRP_CTL_REPL_PY" --frpctl "${BASH_SOURCE[0]}"
+        python3 -u "$_FRP_CTL_REPL_PY" --frpctl "${BASH_SOURCE[0]}" --payload-fd 3 3< <(frpctl_grammar_payload)
       trap - INT
       FRP_CTL_REPL=0
       return 0
@@ -5806,6 +3257,13 @@ frpctl_main() {
       ;;
     '')
       frpctl_repl
+      ;;
+    --matched|--approved)
+      [[ "$1" != "--approved" ]] || _FRPCTL_APPROVED=1
+      _FRPCTL_ROLE="$2"
+      _FRPCTL_MATCHED=("${@:3:3}")
+      shift 5
+      frpctl_dispatch "$@"
       ;;
     *)
       frpctl_dispatch "$@"

@@ -8,15 +8,22 @@ from __future__ import annotations
 
 import json
 import itertools
+import logging
 import os
 import sqlite3
-from contextlib import contextmanager
+import threading
+import time
+from collections import deque
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 
 SCHEMA_VERSION = 2
+# Independent of the historical database schema/version: execution authority
+# must not be downgraded to a service-account executor.
+UEI_SECURITY_FLOOR = 2
 APPLICATION_ID = 0x44524C4B  # 'DRLK'
 DEFAULT_DB_REL = "var/lib/drlink/drlink.db"
 BUSY_TIMEOUT_MS = 5000
@@ -62,7 +69,8 @@ class ConnectionWriter:
                 failure = sqlite3.OperationalError(
                     "writer transaction rollback could not be confirmed"
                 )
-                failure.add_note("rollback error type: %s" % type(rollback_error).__name__)
+                if hasattr(failure, "add_note"):  # Python 3.11
+                    failure.add_note("rollback error type: %s" % type(rollback_error).__name__)
                 raise failure from operation_error
             raise
 
@@ -151,6 +159,88 @@ SUPPORTED_PRAGMAS = (
     ("busy_timeout", str(BUSY_TIMEOUT_MS)),
     ("trusted_schema", "OFF"),
 )
+
+
+class Turns:
+    """At most ``limit`` threads run a section at a time; the others wait in line.
+
+    Requests of one process share one interpreter. SQLite calls hand it over at
+    every statement, so thirty runnable threads spent more time on passing it on
+    than on their work. ``first`` is for a section that ends work already begun:
+    it goes before a section that starts new work. New work that has waited for
+    ``OVERDUE_SECONDS`` gets every other place, so neither stops the other.
+    ``pause()`` belongs around every wait for something that another request or
+    process has to do. A section can still be held up inside, by a lock of
+    another process. Then the others go on without it after a while.
+    """
+
+    OVERDUE_SECONDS = 1.0
+    HELD_UP_SECONDS = {True: 1.0, False: 5.0}  # by ``first``
+
+    def __init__(self, limit: int):
+        self._free = max(1, int(limit))
+        self._lock = threading.Lock()
+        self._first = deque()
+        self._later = deque()  # (time of arrival, gate)
+        self._late_was_last = False
+        self._held = threading.local()
+
+    def _take(self, first):
+        with self._lock:
+            if self._free > 0:
+                self._free -= 1
+                return
+            gate = threading.Lock()
+            gate.acquire()
+            line, place = self._first if first else self._later, (time.monotonic(), gate)
+            line.append(place)
+        # Opened by _give(), which hands its own place over.
+        if gate.acquire(timeout=self.HELD_UP_SECONDS[bool(first)]):
+            return
+        with self._lock:
+            if place in line:
+                line.remove(place)
+                self._free -= 1  # one more than the limit, until that one is back
+
+    def _give(self):
+        with self._lock:
+            if self._free < 0:
+                self._free += 1
+                return
+            late = bool(self._later) and (not self._first or (
+                not self._late_was_last and time.monotonic()-self._later[0][0] >= self.OVERDUE_SECONDS))
+            line = self._later if late else self._first
+            self._late_was_last = late
+            if line:
+                line.popleft()[1].release()
+            else:
+                self._free += 1
+
+    @contextmanager
+    def turn(self, first=False):
+        if getattr(self._held, "turn", False):
+            yield
+            return
+        self._take(first)
+        self._held.turn = True
+        try:
+            yield
+        finally:
+            self._held.turn = False
+            self._give()
+
+    @contextmanager
+    def pause(self):
+        if not getattr(self._held, "turn", False):
+            yield
+            return
+        self._held.turn = False
+        self._give()
+        try:
+            yield
+        finally:
+            self._take(True)
+            self._held.turn = True
 
 
 class ControlPlaneError(Exception):
@@ -417,6 +507,11 @@ CREATE TABLE clients (
   agent_heartbeat_at TEXT,
   agent_lifecycle_state TEXT NOT NULL DEFAULT 'legacy',
   ai_executor_platform TEXT NOT NULL DEFAULT 'posix',
+  ai_execution_version INTEGER NOT NULL DEFAULT 0,
+  ai_execution_profile_json TEXT,
+  ai_execution_enrollment TEXT,
+  ai_execution_worker TEXT,
+  ai_execution_epoch INTEGER NOT NULL DEFAULT 0,
   row_version INTEGER NOT NULL DEFAULT 1,
   created_revision INTEGER,
   updated_revision INTEGER,
@@ -640,6 +735,8 @@ CREATE TABLE ai_path_scopes (
   FOREIGN KEY (rule_id) REFERENCES ai_access_rules(id) ON DELETE CASCADE
 );
 
+-- ai_exec_constraints and ai_sessions are no longer written or read. They stay in schema 2 because
+-- an earlier build that a rollback returns to still writes them; the next schema version drops them.
 CREATE TABLE ai_exec_constraints (
   rule_id TEXT PRIMARY KEY,
   timeout_seconds INTEGER,
@@ -743,6 +840,9 @@ CREATE TABLE ai_jobs (
   deadline_at TEXT,
   claim_token TEXT,
   attempt_id TEXT,
+  uei_lease_sequence INTEGER NOT NULL DEFAULT 0,
+  uei_lease_until TEXT,
+  uei_lease_revoked INTEGER NOT NULL DEFAULT 0,
   claimed_at TEXT,
   correlation_id TEXT,
   enqueued_ms INTEGER,
@@ -805,6 +905,261 @@ def current_schema_version(conn: sqlite3.Connection) -> int:
     return int(row[0] or 0)
 
 
+def _floor_constant_from_bytes(raw, name="UEI_SECURITY_FLOOR"):
+    import ast
+    try:
+        tree=ast.parse(raw.decode("utf-8"))
+        values=[node.value.value for node in tree.body if isinstance(node,ast.Assign)
+            and len(node.targets)==1 and isinstance(node.targets[0],ast.Name)
+            and node.targets[0].id==name and isinstance(node.value,ast.Constant)]
+        return values[0] if len(values)==1 and type(values[0]) is int else 0
+    except (ValueError,SyntaxError,UnicodeError):
+        return 0
+
+
+def payload_floor_constant(path, name="UEI_SECURITY_FLOOR"):
+    """Inspect a verified staged payload as data; never import candidate code."""
+    try:
+        if path.is_symlink() or not path.is_file():return 0
+        with path.open("rb") as stream:raw=stream.read(8*1024*1024+1)
+        return _floor_constant_from_bytes(raw,name) if len(raw)<=8*1024*1024 else 0
+    except OSError:return 0
+
+
+def execution_candidate_members(candidate, names, *, bundle=False):
+    """Inspect only exact generated payload members before invoking a candidate.
+
+    The caller already verified artifact SHA/provenance. This is compatibility,
+    not a substitute for authenticity or protection from arbitrary root code.
+    The generated heredoc encoding is parsed as data; no shell is evaluated.
+    """
+    import base64,binascii
+    names=set(names);found={}
+    candidate=Path(candidate)
+    if not bundle:
+        for name in names:
+            path=candidate/name
+            if path.is_symlink() or not path.is_file():continue
+            with path.open("rb") as stream:raw=stream.read(8*1024*1024+1)
+            if len(raw)>8*1024*1024:raise ControlPlaneError("UEI candidate member too large")
+            found[name]=raw
+        return found
+    headers={prefix+b' >"$TMP/'+name.encode("ascii")+b'" <<'+b"'B64'":name
+             for name in names for prefix in (b"base64 -d",b"_frp_b64d")}
+    if candidate.is_symlink() or not candidate.is_file():
+        raise ControlPlaneError("Unsafe candidate bootstrap")
+    member=None;pieces=[];size=0
+    with candidate.open("rb") as stream:
+        while True:
+            line=stream.readline(65537)
+            if not line:break
+            if len(line)>65536:raise ControlPlaneError("Unsupported bootstrap line")
+            line=line.rstrip(b"\r\n")
+            if member is not None:
+                if line==b"B64":
+                    try:found[member]=base64.b64decode(b"".join(pieces),validate=True)
+                    except binascii.Error as exc:raise ControlPlaneError("Invalid candidate member") from exc
+                    member=None;pieces=[];size=0
+                else:
+                    size+=len(line)
+                    if size>12*1024*1024:raise ControlPlaneError("UEI candidate member too large")
+                    pieces.append(line)
+                continue
+            name=headers.get(line)
+            if name is not None:
+                if name in found:raise ControlPlaneError("Duplicate candidate execution member")
+                member=name
+        if member is not None:raise ControlPlaneError("Incomplete candidate execution member")
+    return found
+
+
+def assert_execution_candidate_contract(candidate, role, *, bundle=False):
+    if role not in ("server","agent"):raise ControlPlaneError("Unknown candidate role")
+    modules=("lib/drlink_control_db.py","lib/drlink_mcp_control.py") if role=="server" else (
+        "lib/drlink_v24_runtime.py","lib/drlink_ai_agent.py")
+    unit="server/drlink-mcp-bridge.service"
+    names=(*modules,unit) if role=="server" else modules
+    members=execution_candidate_members(candidate,names,bundle=bundle)
+    compatible=all(_floor_constant_from_bytes(members.get(name,b""))>=UEI_SECURITY_FLOOR for name in modules)
+    if role=="server":
+        directives=set(members.get(unit,b"").splitlines())
+        compatible=compatible and {b"Type=notify",b"NotifyAccess=main",b"WatchdogSec=6s",
+            b"Environment=DRLINK_MCP_NATIVE_OWNER_UNIT=drlink-mcp-bridge.service"}<=directives
+    if not compatible:
+        raise ControlPlaneError("UEI_SECURITY_FLOOR: incompatible candidate before bootstrap execution")
+
+
+
+def has_uei_execution_state(conn: sqlite3.Connection) -> bool:
+    """Detect retained UEI authority/history, without migrating or writing a DB.
+
+    The mere presence of additive schema columns is not a negotiated floor.
+    A reported withdrawal still has a nonzero version/epoch, and negotiation
+    retains ``uei_security_floor`` for the time after a host or Rule is removed.
+    Job reservations prove nothing: earlier releases write them as well.
+    """
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone():
+        if conn.execute("SELECT 1 FROM system_meta WHERE key='uei_security_floor'").fetchone():return True
+    return _has_uei_authority(conn)
+
+
+def uei_floor_unused(conn: sqlite3.Connection) -> bool:
+    """True while this release has only switched unapproved execution off.
+
+    No host, Rule or job carries an approval and none ever did, and no exception
+    was withdrawn or has expired since, so undoing the upgrade loses no owner
+    decision. The mark goes with the first approval and never comes back.
+    """
+    if conn.execute("SELECT 1 FROM system_meta WHERE key='uei_floor_unused'").fetchone() is None:return False
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='ai_execution_exceptions'").fetchone() and conn.execute(
+            "SELECT 1 FROM ai_execution_exceptions WHERE withdrawn_at IS NOT NULL OR expires_at<=?",
+            (utc_now_iso(),)).fetchone():return False
+    return not _has_uei_authority(conn)
+
+
+def _has_uei_authority(conn: sqlite3.Connection) -> bool:
+    for table,columns in (
+        ("clients",("ai_execution_version","ai_execution_epoch","ai_execution_profile_json",
+                    "ai_execution_enrollment","ai_execution_worker")),
+        ("ai_jobs",("uei_lease_sequence","uei_lease_until","uei_lease_revoked")),
+    ):
+        available={row[1] for row in conn.execute("PRAGMA table_info("+table+")")}
+        predicates=[]
+        for column in columns:
+            if column not in available:continue
+            if column in ("ai_execution_version","ai_execution_epoch","uei_lease_sequence","uei_lease_revoked"):
+                predicates.append(column+" != 0")
+            else:predicates.append(column+" IS NOT NULL")
+        if predicates and conn.execute("SELECT 1 FROM "+table+" WHERE "+" OR ".join(predicates)+" LIMIT 1").fetchone():
+            return True
+    cols={row[1] for row in conn.execute("PRAGMA table_info(ai_policy_rules)")}
+    if {"execution_json","destination_ref_kind"}<=cols:
+        for kind,raw in conn.execute("SELECT destination_ref_kind,execution_json FROM ai_policy_rules WHERE execution_json IS NOT NULL"):
+            if kind!="server":return True
+            try:
+                binding=json.loads(raw)
+                if not isinstance(binding,dict) or set(binding)!={"default","accounts"}:return True
+            except (ValueError,TypeError):return True
+    return False
+
+
+def retain_uei_security_floor(conn: sqlite3.Connection) -> None:
+    """Once authority is negotiated, retain the compatibility floor even after
+    the last Rule/host/job is removed. Caller owns the existing transaction."""
+    with ConnectionWriter(conn).batch():
+        prior=conn.execute("SELECT value FROM system_meta WHERE key='uei_security_floor'").fetchone()
+        if prior is not None and (not str(prior[0]).isdigit() or int(prior[0])>UEI_SECURITY_FLOOR):
+            raise ControlPlaneError("Unsupported retained execution security floor")
+        conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES ('uei_security_floor',?)",
+                     (str(UEI_SECURITY_FLOOR),))
+        conn.execute("DELETE FROM system_meta WHERE key='uei_floor_unused'")
+
+
+AGENT_PLATFORM_KEY = "agent_platform:"
+# system_meta key + client id: whether that host has an approval for AI operations and why it refuses one.
+AGENT_EXECUTION_KEY = "agent_execution:"
+EXECUTION_EXCEPTION_MAX_DAYS = 14
+EXECUTION_EXCEPTIONS_SQL = """
+CREATE TABLE IF NOT EXISTS ai_execution_exceptions (
+  client_id TEXT PRIMARY KEY,
+  account TEXT NOT NULL,
+  permissions_json TEXT NOT NULL,
+  approved_by TEXT NOT NULL,
+  approved_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  withdrawn_at TEXT
+);
+"""
+
+
+def execution_exception(conn: sqlite3.Connection, client_id: str, now: Optional[str] = None) -> Optional[dict]:
+    """The exception that is in force for a host whose Agent knows no approvals, or None.
+
+    An administrator named the host, the account, the permissions and the end. It
+    belongs to the enrollment it was approved for and to a clock that runs forward.
+    """
+    row=conn.execute(
+        "SELECT e.account,e.permissions_json,e.approved_at,e.expires_at FROM ai_execution_exceptions e "
+        "JOIN clients c ON c.id=e.client_id WHERE e.client_id=? AND e.withdrawn_at IS NULL AND e.approved_at<=? "
+        "AND e.expires_at>? AND c.created_at<=e.approved_at AND c.ai_execution_version=0",
+        (client_id,now or utc_now_iso(),now or utc_now_iso())).fetchone()
+    if row is None:return None
+    return {"account":row[0],"permissions":json.loads(row[1]),"approved_at":row[2],"expires_at":row[3]}
+
+
+def uei_legacy_disabled(conn: sqlite3.Connection, client_id: Optional[str] = None,
+                        permission: Optional[str] = None) -> bool:
+    """True when nothing may run without an approval: on this Server or, with ``client_id``, on that host.
+
+    An approval is one of three: the execution accounts approved on the host (the
+    account-bound protocol, not this one), the protected local profile of a Windows
+    host, which that host checks for each job, or an exception (execution_exception).
+    """
+    if conn.execute("SELECT 1 FROM system_meta WHERE key IN ('uei_global_cutover','uei_recovery_epoch')").fetchone() is None:
+        return False
+    if client_id is None:return True
+    host=conn.execute("SELECT ai_execution_version,ai_executor_platform FROM clients WHERE id=?",(client_id,)).fetchone()
+    if host is None or host[0]!=0:return True
+    if host[1]=="windows":return False
+    exception=execution_exception(conn,client_id)
+    return exception is None or (permission is not None and permission not in exception["permissions"])
+
+
+def undo_unused_uei_cutover(conn: sqlite3.Connection) -> bool:
+    """Forget a cutover nobody built on, when an older release takes the database back."""
+    with ConnectionWriter(conn).batch():
+        if not uei_floor_unused(conn):return False
+        conn.execute("DELETE FROM system_meta WHERE key IN "
+                     "('uei_global_cutover','uei_security_floor','uei_floor_unused')")
+        if "execution_carried" in {row[1] for row in conn.execute("PRAGMA table_info(ai_policy_rules)")}:
+            conn.execute("UPDATE ai_policy_rules SET execution_carried=0")
+    return True
+
+
+def activate_uei_global_cutover(conn: sqlite3.Connection) -> None:
+    """Only the verified Native owner startup calls this, in the existing
+    writer transaction. From here on nothing starts without an approval.
+
+    A Rule from before keeps its grant: once a host has approved accounts, the
+    Rule means that host's nonadministrative default, until somebody edits whom,
+    where or what it allows. Waiting jobs without an approval end here; one that
+    already runs ends by its own deadline and may still report its result.
+    """
+    with ConnectionWriter(conn).batch():
+        if uei_legacy_disabled(conn):
+            if not uei_floor_unused(conn):retain_uei_security_floor(conn)
+            return
+        first_authority=not has_uei_execution_state(conn)
+        retain_uei_security_floor(conn)
+        conn.execute("INSERT INTO system_meta(key,value) VALUES ('uei_global_cutover',?)",(str(UEI_SECURITY_FLOOR),))
+        if first_authority:
+            conn.execute("INSERT INTO system_meta(key,value) VALUES ('uei_floor_unused','1')")
+        conn.execute("UPDATE ai_policy_rules SET execution_carried=1 "
+                     "WHERE execution_json IS NULL AND destination_ref_kind!='server'")
+        import drlink_transitions
+        for row in conn.execute("SELECT id,client_id,payload_json FROM ai_jobs WHERE status='queued'").fetchall():
+            try:bound=isinstance(json.loads(row[2]).get("authz",{}).get("execution"),dict)
+            except (ValueError,TypeError,AttributeError):bound=False
+            if not bound and uei_legacy_disabled(conn,row[1]):
+                drlink_transitions.transition(conn,"ai_jobs",row[0],frm="queued",to="expired",owner_id=row[1],updates={
+                    "updated_at":utc_now_iso(),
+                    "result_json":json.dumps({"error":"This host has no execution approval"})})
+
+
+def uei_recovery_epoch(conn: sqlite3.Connection):
+    row=conn.execute("SELECT value FROM system_meta WHERE key='uei_recovery_epoch'").fetchone()
+    return row[0] if row else None
+
+
+def execution_maintenance_pending(root=None):
+    """The existing durable Server transaction marker fences AI admission.
+    Network and enrollment operations do not use this guard."""
+    marker=Path(root or "/")/"var/lib/drlink/server-update-pending.json"
+    try:marker.lstat()
+    except FileNotFoundError:return False
+    return True
+
+
 def integrity_check(conn: sqlite3.Connection) -> None:
     row = conn.execute("PRAGMA integrity_check").fetchone()
     if not row or str(row[0]).lower() != "ok":
@@ -812,6 +1167,88 @@ def integrity_check(conn: sqlite3.Connection) -> None:
     fk = conn.execute("PRAGMA foreign_key_check").fetchall()
     if fk:
         raise DatabaseCorruptError("foreign key check failed (%s rows)" % len(fk))
+
+
+# Records of work already done. No access decision reads them, and they are
+# what makes a control DB large. A table missing here is verified, so a new
+# table is covered until it is deliberately listed.
+HISTORY_TABLES = frozenset({
+    "ai_activity", "ai_jobs", "audit_events", "managed_job_reservations", "revision_snapshots",
+})
+
+
+def decision_integrity_check(conn: sqlite3.Connection) -> None:
+    """Verify everything an access decision can read, whatever the history size.
+
+    Every table outside HISTORY_TABLES is checked with its indexes, constraints
+    and foreign keys. Damage confined to stored history cannot change a
+    decision; ``integrity_check`` still reports it to diagnostics, migration,
+    backup and restore.
+    """
+    tables = [row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")]
+    if not tables:
+        raise DatabaseCorruptError("control DB has no schema")
+    scoped = sqlite3.sqlite_version_info >= (3, 33, 0)
+    if not scoped:
+        # Table-scoped verification does not exist there: check the whole file.
+        integrity_check(conn)
+    for name in tables if scoped else ():
+        if name in HISTORY_TABLES:
+            continue
+        quoted = '"%s"' % str(name).replace('"', '""')
+        row = conn.execute("PRAGMA integrity_check(%s)" % quoted).fetchone()
+        if not row or str(row[0]).lower() != "ok":
+            raise DatabaseCorruptError(str(row[0]) if row else "integrity_check failed")
+        if conn.execute("PRAGMA foreign_key_check(%s)" % quoted).fetchone():
+            raise DatabaseCorruptError("foreign key check failed (%s)" % name)
+    if "access_policies" in tables:
+        blocked = [ref for ref in unresolved_references(conn) if ref["widens"]]
+        if blocked:
+            raise DatabaseCorruptError("rule %(rule)s has a %(part)s that no longer exists" % blocked[0])
+
+
+def unresolved_references(conn: sqlite3.Connection) -> list:
+    """Remote Access Rule references that point at nothing.
+
+    These columns name one of two tables, so no foreign key covers them. In a
+    WHITELIST such a reference matches nobody and can only narrow access. In a
+    BLACKLIST it would let through what the Rule was written to stop, so there
+    ``widens`` is true and no decision may be made from this database.
+    """
+    row = conn.execute("SELECT mode, enforcement FROM access_policies WHERE plane='remote'").fetchone()
+    widens = bool(row) and str(row[0] or "").lower() == "blacklist" and str(row[1] or "").lower() != "disabled"
+    found = []
+    for part, table, one, many in (
+            ("source", "rule_sources", "objects", "object_groups"),
+            ("destination", "rule_destinations", "objects", "object_groups"),
+            ("service", "rule_service_refs", "service_objects", "service_groups")):
+        found += [(row[0], part) for row in conn.execute(
+            "SELECT r.name FROM %s x JOIN policy_rules r ON r.id=x.rule_id WHERE r.plane='remote' AND r.enabled "
+            "AND NOT EXISTS (SELECT 1 FROM %s o WHERE o.id=x.ref_id AND x.ref_kind IN ('object','service_object')) "
+            "AND NOT EXISTS (SELECT 1 FROM %s g WHERE g.id=x.ref_id AND x.ref_kind IN ('group','object_group','service_group'))"
+            % (table, one, many))]
+    found += [(row[0], "group member") for row in conn.execute(
+        "SELECT g.name FROM object_group_members m JOIN object_groups g ON g.id=m.group_id "
+        "WHERE m.member_kind='object' AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.id=m.member_id) "
+        "OR m.member_kind!='object' AND NOT EXISTS (SELECT 1 FROM object_groups o WHERE o.id=m.member_id)")]
+    return [{"rule": name, "part": part, "widens": widens} for name, part in found]
+
+
+@contextmanager
+def _connection_setup(conn):
+    """Transfer connection ownership only after every setup check succeeds."""
+    try:
+        yield conn
+    except BaseException as failure:
+        try:
+            conn.close()
+        except sqlite3.Error as close_error:
+            # Preserve the original setup failure; make cleanup uncertainty
+            # visible without disclosing database contents or replacing it.
+            if hasattr(failure, "add_note"):  # Python 3.11
+                failure.add_note("SQLite connection close failed: " + type(close_error).__name__)
+        raise
 
 
 def connect(path: Optional[Path] = None, root: Optional[str] = None, *, create: bool = True) -> sqlite3.Connection:
@@ -822,18 +1259,18 @@ def connect(path: Optional[Path] = None, root: Optional[str] = None, *, create: 
         raise ControlPlaneError("Control DB does not exist: %s" % target)
     uri = "file:%s" % target
     conn = sqlite3.connect(
-        uri, uri=True, isolation_level=None, timeout=BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False
+        uri, uri=True, isolation_level=None, timeout=BUSY_TIMEOUT_MS / 1000.0,
+        check_same_thread=False, factory=MarkableConnection
     )
-    conn.row_factory = sqlite3.Row
-    _apply_pragmas(conn)
-    try:
-        found = current_schema_version(conn) if target.exists() else 0
-    except sqlite3.DatabaseError as exc:
-        conn.close()
-        raise DatabaseCorruptError(str(exc)) from exc
-    if found > SCHEMA_VERSION:
-        conn.close()
-        raise SchemaTooNewError(found, SCHEMA_VERSION)
+    with _connection_setup(conn):
+        conn.row_factory = sqlite3.Row
+        _apply_pragmas(conn)
+        try:
+            found = current_schema_version(conn) if target.exists() else 0
+        except sqlite3.DatabaseError as exc:
+            raise DatabaseCorruptError(str(exc)) from exc
+        if found > SCHEMA_VERSION:
+            raise SchemaTooNewError(found, SCHEMA_VERSION)
     return conn
 
 
@@ -859,26 +1296,118 @@ def connect_read_only(
         timeout=READ_BUSY_TIMEOUT_MS / 1000.0,
         check_same_thread=False,
     )
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA query_only = ON")
-    conn.execute("PRAGMA busy_timeout = %s" % READ_BUSY_TIMEOUT_MS)
-    _apply_trusted_schema_off(conn)
-    try:
-        found = current_schema_version(conn)
-    except sqlite3.DatabaseError as exc:
-        conn.close()
-        raise DatabaseCorruptError(str(exc)) from exc
-    if found > SCHEMA_VERSION:
-        conn.close()
-        raise SchemaTooNewError(found, SCHEMA_VERSION)
-    if found < SCHEMA_VERSION:
-        conn.close()
-        raise ControlPlaneError(
-            "Control DB schema %s requires migration before read-only access "
-            "(current schema %s)." % (found, SCHEMA_VERSION)
-        )
+    with _connection_setup(conn):
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = %s" % READ_BUSY_TIMEOUT_MS)
+        _apply_trusted_schema_off(conn)
+        try:
+            found = current_schema_version(conn)
+        except sqlite3.DatabaseError as exc:
+            raise DatabaseCorruptError(str(exc)) from exc
+        if found > SCHEMA_VERSION:
+            raise SchemaTooNewError(found, SCHEMA_VERSION)
+        if found < SCHEMA_VERSION:
+            raise ControlPlaneError(
+                "Control DB schema %s requires migration before read-only access "
+                "(current schema %s)." % (found, SCHEMA_VERSION)
+            )
     return conn
+
+
+class IdleClaimProbeReader:
+    """Server-owned exclusive idle hint reader; no cached authorization or result.
+
+    A contended reader uses the original fresh-connection path. No cursor
+    or transaction survives the probe. Only a mode=ro query-only connection
+    can be retained, and replacement or validation failure discards it.
+    """
+    IDLE_SECONDS = 2.0
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entry = None
+        self.closed = False
+        self._last_used = 0.0
+
+    def _discard(self):
+        entry, self.entry = self.entry, None
+        if entry is not None:
+            try:
+                entry[2].close()
+            except sqlite3.Error as exc:
+                logging.getLogger(__name__).warning(
+                    'idle claim reader close failed (%s)', type(exc).__name__)
+
+    @staticmethod
+    def _identity(path):
+        st = path.stat()
+        return st.st_dev, st.st_ino
+
+    @staticmethod
+    def _scalar(conn, sql, args=()):
+        with closing(conn.execute(sql, args)) as cursor:
+            return cursor.fetchone()
+
+    def probe(self, path, expected_path, identity, machine_id, fallback):
+        if not self.lock.acquire(blocking=False):
+            return fallback()
+        try:
+            if self.closed:
+                return False
+            if (self.entry is not None and
+                    (self.entry[:2] != (path, identity)
+                     or self._identity(self.entry[0]) != self.entry[1])):
+                self._discard()
+            if (path != expected_path or identity is None
+                    or self._identity(path) != identity):
+                return False
+            if self.entry is None:
+                conn = connect_read_only(path=path)
+                self.entry = (path, identity, conn)
+            conn = self.entry[2]
+            cookie = self._scalar(conn, "PRAGMA schema_version")
+            if (conn.in_transaction or cookie is None
+                    or self._scalar(conn, "PRAGMA query_only")[0] != 1
+                    or current_schema_version(conn) != SCHEMA_VERSION):
+                self._discard()
+                return False
+            row = self._scalar(conn,
+                "SELECT 1 FROM ai_jobs WHERE status='queued' AND client_id=? LIMIT 1",
+                (machine_id,))
+            if (conn.in_transaction or self._identity(path) != identity
+                    or self._scalar(conn, "PRAGMA schema_version") != cookie
+                    or current_schema_version(conn) != SCHEMA_VERSION):
+                self._discard()
+                return False
+            self._last_used = time.monotonic()
+            return row is None
+        except (OSError, sqlite3.Error, ControlPlaneError):
+            self._discard()
+            return False
+        finally:
+            self.lock.release()
+
+    def retire_idle(self):
+        """Called by the server loop; never wait behind a probe."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.entry is not None:
+                if time.monotonic() - self._last_used >= self.IDLE_SECONDS:
+                    self._discard()
+                elif self._identity(self.entry[0]) != self.entry[1]:
+                    self._discard()
+        except OSError:
+            self._discard()
+        finally:
+            self.lock.release()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self._discard()
 
 
 AI_AUTH_SQL = r"""
@@ -986,6 +1515,9 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
             ("deadline_at", "ALTER TABLE ai_jobs ADD COLUMN deadline_at TEXT"),
             ("claim_token", "ALTER TABLE ai_jobs ADD COLUMN claim_token TEXT"),
             ("attempt_id", "ALTER TABLE ai_jobs ADD COLUMN attempt_id TEXT"),
+            ("uei_lease_sequence", "ALTER TABLE ai_jobs ADD COLUMN uei_lease_sequence INTEGER NOT NULL DEFAULT 0"),
+            ("uei_lease_until", "ALTER TABLE ai_jobs ADD COLUMN uei_lease_until TEXT"),
+            ("uei_lease_revoked", "ALTER TABLE ai_jobs ADD COLUMN uei_lease_revoked INTEGER NOT NULL DEFAULT 0"),
             ("claimed_at", "ALTER TABLE ai_jobs ADD COLUMN claimed_at TEXT"),
             # Per-job latency (AUD-21 D6): epoch ms at enqueue, then the three spans.
             ("correlation_id", "ALTER TABLE ai_jobs ADD COLUMN correlation_id TEXT"),
@@ -1024,15 +1556,36 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
                     "UPDATE ai_jobs SET authz_snapshot_version=? WHERE id=?",
                     (version, row["id"]),
                 )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_jobs_claim "
+            "ON ai_jobs(status, client_id, created_at)"
+        )
+        # Result spool accounting, recovery and cleanup look at a few live results among
+        # all finished jobs. Plain indexes: SQLite 3.7 has no partial ones.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_jobs_output_state "
+            "ON ai_jobs(output_state, status, output_cleanup_pending, output_size)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_jobs_output_stage "
+            "ON ai_jobs(output_stage_name)"
+        )
         # Backfill target host from legacy payload JSON so claim can filter in SQL.
         # Use Python JSON parsing — Amazon Linux 2's Python sqlite3 build lacks the
         # SQLite JSON1 SQL functions, and Server init must not depend on them.
-        rows = list(
-            conn.execute(
-                "SELECT id, payload_json FROM ai_jobs "
-                "WHERE client_id IS NULL OR client_id = ''"
-            )
-        )
+        # Finished jobs are kept, so look through the claim index one status at a time
+        # instead of reading every stored job on each new connection.
+        rows = []
+        status = conn.execute("SELECT MIN(status) FROM ai_jobs").fetchone()[0]
+        while status is not None:
+            for missing in ("client_id IS NULL", "client_id = ''"):
+                rows.extend(conn.execute(
+                    "SELECT id, payload_json FROM ai_jobs WHERE status = ? AND " + missing,
+                    (status,),
+                ))
+            status = conn.execute(
+                "SELECT MIN(status) FROM ai_jobs WHERE status > ?", (status,)
+            ).fetchone()[0]
         for row in rows:
             job_id = row[0]
             client_id = _ai_job_client_id_from_payload(row[1])
@@ -1043,10 +1596,6 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
                 "AND (client_id IS NULL OR client_id = '')",
                 (client_id, job_id),
             )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_ai_jobs_claim "
-            "ON ai_jobs(status, client_id, created_at)"
-        )
     return True
 
 
@@ -1100,11 +1649,16 @@ def ensure_ai_jobs_safety_schema_once(conn) -> None:
 
 def ensure_ai_auth_schema(conn: sqlite3.Connection) -> None:
     with ConnectionWriter(conn).batch():
-        _ensure_ai_auth_schema_in_batch(conn)
+        if _ensure_ai_auth_schema_in_batch(conn):
+            conn.execute("UPDATE ai_oauth_dcr_clients SET used_at = created_at "
+                         "WHERE client_id IN (SELECT client_id FROM ai_oauth_tokens)")
 
 
-def _ensure_ai_auth_schema_in_batch(conn: sqlite3.Connection) -> None:
-    """Additive AI auth tables/columns without bumping SCHEMA_VERSION."""
+def _ensure_ai_auth_schema_in_batch(conn: sqlite3.Connection) -> bool:
+    """Additive AI auth tables/columns without bumping SCHEMA_VERSION.
+
+    True when applications got their "used" mark just now and it has to be filled in.
+    """
     cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(ai_principals)")}
     if cols and "auth_mode" not in cols:
         conn.execute(
@@ -1129,10 +1683,18 @@ def _ensure_ai_auth_schema_in_batch(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN kind TEXT NOT NULL DEFAULT 'access'")
     if tok_cols and "rotated_from" not in tok_cols:
         conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN rotated_from TEXT")
+    if tok_cols and "family" not in tok_cols:
+        conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN family TEXT")  # one per sign-in; NULL: from an older release
+    if tok_cols and "used_at" not in tok_cols:
+        conn.execute("ALTER TABLE ai_oauth_tokens ADD COLUMN used_at TEXT")  # first use of an access token
+    unmarked = bool(dcr_cols) and "used_at" not in dcr_cols
+    if unmarked:
+        conn.execute("ALTER TABLE ai_oauth_dcr_clients ADD COLUMN used_at TEXT NOT NULL DEFAULT ''")
     ensure_oauth_pending_completion_schema(conn)
     ensure_enrollment_plans_schema(conn)
     ensure_ai_jobs_safety_schema(conn)
     ensure_ai_activity_correlation_schema(conn)
+    return unmarked
 
 
 def ensure_ai_activity_correlation_schema(conn: sqlite3.Connection) -> None:
@@ -1206,6 +1768,14 @@ def ensure_agent_lifecycle_schema(conn: sqlite3.Connection) -> None:
             )
         if "ai_executor_platform" not in cols:
             conn.execute("ALTER TABLE clients ADD COLUMN ai_executor_platform TEXT NOT NULL DEFAULT 'posix'")
+        for column, definition in (("ai_execution_version","INTEGER NOT NULL DEFAULT 0"),
+                                   ("ai_execution_profile_json","TEXT"),
+                                   ("ai_execution_enrollment","TEXT"),
+                                   ("ai_execution_worker","TEXT"),
+                                   ("ai_execution_epoch","INTEGER NOT NULL DEFAULT 0")):
+            if column not in cols:
+                conn.execute("ALTER TABLE clients ADD COLUMN " + column + " " + definition)
+        conn.execute(EXECUTION_EXCEPTIONS_SQL)
 
 
 def initialize(conn: sqlite3.Connection) -> None:
@@ -1215,47 +1785,66 @@ def initialize(conn: sqlite3.Connection) -> None:
     if found > SCHEMA_VERSION:
         raise SchemaTooNewError(found, SCHEMA_VERSION)
     if found == SCHEMA_VERSION:
-        ensure_ai_auth_schema(conn)
-        ensure_v2_schema(conn)
-        ensure_agent_lifecycle_schema(conn)
+        # Every open still runs the full additive schema repair and integrity
+        # checks. One writer admission replaces three competing admissions.
+        # Reuse only the existing *connection-local* safety mark after a
+        # successful committed pass; never skip migrations on a new connection.
+        owns = not conn.in_transaction
+        cookie = None
+        with ConnectionWriter(conn).batch():
+            ensure_ai_auth_schema(conn)
+            ensure_v2_schema(conn)
+            ensure_agent_lifecycle_schema(conn)
+            if owns and isinstance(conn, MarkableConnection) and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
+            ).fetchone():
+                cookie = _schema_cookie(conn)
         integrity_check(conn)
+        if owns and cookie is not None:
+            setattr(conn, _AI_JOBS_SCHEMA_MARK, cookie)
         return
     if found == 0:
-        execute_schema_script(conn, SCHEMA_SQL)
-        ensure_v2_schema(conn)
-        ensure_agent_lifecycle_schema(conn)
-        now = utc_now_iso()
+        # One commit from the first table to the version: an interrupted or a second opener finds all or nothing.
         with ConnectionWriter(conn).batch():
-            conn.execute(
-                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-                (1, "initial_control_plane", now),
-            )
-            conn.execute(
-                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-                (2, "v24_canonical_objects_policy", now),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
-                ("schema_version", str(SCHEMA_VERSION)),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
-                ("created_at", now),
-            )
-            for plane, status in (
-                ("remote", "active"),
-                ("internet", "active"),
-                ("ai", "not_configured"),
-            ):
-                conn.execute(
-                    "INSERT OR REPLACE INTO runtime_generations"
-                    "(plane, db_revision, generation, status, artifact_path, activated_at, error) "
-                    "VALUES (?, 0, 0, ?, '', ?, '')",
-                    (plane, status, now),
-                )
-            integrity_check(conn)
-        ensure_ai_auth_schema(conn)
-        return
+            found = current_schema_version(conn)
+            if found == 0:
+                execute_schema_script(conn, SCHEMA_SQL)
+                ensure_v2_schema(conn)
+                ensure_agent_lifecycle_schema(conn)
+                now = utc_now_iso()
+                with ConnectionWriter(conn).batch():
+                    conn.execute(
+                        "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                        (1, "initial_control_plane", now),
+                    )
+                    conn.execute(
+                        "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                        (2, "v24_canonical_objects_policy", now),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
+                        ("schema_version", str(SCHEMA_VERSION)),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
+                        ("created_at", now),
+                    )
+                    for plane, status in (
+                        ("remote", "active"),
+                        ("internet", "active"),
+                        ("ai", "not_configured"),
+                    ):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO runtime_generations"
+                            "(plane, db_revision, generation, status, artifact_path, activated_at, error) "
+                            "VALUES (?, 0, 0, ?, '', ?, '')",
+                            (plane, status, now),
+                        )
+                    integrity_check(conn)
+                ensure_ai_auth_schema(conn)
+        if found == 0:
+            return
+        return initialize(conn)
     if found == 1:
         ensure_v2_schema(conn)
         ensure_agent_lifecycle_schema(conn)
@@ -1293,18 +1882,58 @@ def connect_worker(path: Optional[Path] = None, root: Optional[str] = None) -> s
         check_same_thread=False,
         factory=MarkableConnection,
     )
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA synchronous = FULL")
-    conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
-    _apply_trusted_schema_off(conn)
+    with _connection_setup(conn):
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = FULL")
+        conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
+        _apply_trusted_schema_off(conn)
     return conn
 
 
 def open_control_db(root: Optional[str] = None, *, create: bool = True) -> sqlite3.Connection:
     conn = connect(root=root, create=create)
-    initialize(conn)
+    with _connection_setup(conn):
+        initialize(conn)
     return conn
+
+
+def open_unchanged_control_db(path: Path, checked) -> Optional[sqlite3.Connection]:
+    """A worker connection to a DB that ``control_db_receipt`` describes, or None.
+
+    The receipt names the exact file and schema of a connection that passed the
+    complete open. Anything else (a replaced file, a changed schema) needs that
+    complete open again.
+    """
+    identity, cookie = checked
+    if cookie is None or _file_identity(path) != identity:
+        return None
+    conn = connect_worker(path=path)
+    with _connection_setup(conn):
+        if control_db_unchanged(path, conn, checked):
+            setattr(conn, _AI_JOBS_SCHEMA_MARK, cookie)
+            return conn
+    conn.close()
+    return None
+
+
+def control_db_unchanged(path: Path, conn: sqlite3.Connection, checked) -> bool:
+    """True while ``conn`` still reads the exact file and schema of that receipt."""
+    identity, cookie = checked
+    return cookie is not None and _schema_cookie(conn) == cookie and _file_identity(path) == identity
+
+
+def control_db_receipt(path: Path, conn: sqlite3.Connection):
+    """File identity and schema of a completely opened, committed Control DB."""
+    return _file_identity(path), getattr(conn, _AI_JOBS_SCHEMA_MARK, None)
+
+
+def _file_identity(path: Path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
 
 
 def open_control_db_readonly(
@@ -1313,6 +1942,26 @@ def open_control_db_readonly(
     # ``path`` lets a caller that already resolved the live DB (ControlPlane) avoid re-probing the host
     # markers; the connection, PRAGMAs and schema checks are identical.
     return connect_read_only(path=path, root=root)
+
+
+def reserve_public_port(conn, port, client_id, service_id, service_name, *, now=None) -> None:
+    """Record who owns a public port. Every writer goes through here.
+
+    Status changes re-save the same reservation, so its creation time is kept.
+    It starts again only for another owner or after a release.
+    """
+    with ConnectionWriter(conn).batch():
+        conn.execute(
+            "INSERT INTO port_reservations"
+            "(public_port, client_id, service_id, service_name, released, created_at) "
+            "VALUES (?, ?, ?, ?, 0, ?) ON CONFLICT(public_port) DO UPDATE SET "
+            "created_at = CASE WHEN released = 0 AND client_id IS excluded.client_id "
+            "AND (service_id IS excluded.service_id OR (service_id = '' AND service_name = excluded.service_name)) "
+            "THEN created_at ELSE excluded.created_at END, "
+            "client_id = excluded.client_id, service_id = excluded.service_id, "
+            "service_name = excluded.service_name, released = 0",
+            (int(port), client_id, service_id, service_name, now or utc_now_iso()),
+        )
 
 
 def pragma_snapshot(conn: sqlite3.Connection) -> dict:

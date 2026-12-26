@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import hashlib
+import hmac
 import itertools
 import ipaddress
 import drlink_rule_expiry as _rule_expiry
@@ -15,6 +17,7 @@ import drlink_transitions as _transitions
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -25,7 +28,6 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from fnmatch import fnmatch
 from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -33,18 +35,26 @@ from typing import Any, Callable, Iterable, Optional
 from drlink_references import assert_unreferenced
 
 from drlink_control_db import (
+    AGENT_EXECUTION_KEY,
+    AGENT_PLATFORM_KEY,
     SCHEMA_VERSION,
     ControlPlaneError,
+    ConnectionWriter,
     NoOpMutation,
     DatabaseCorruptError,
     SchemaTooNewError,
     connect_worker,
     db_path,
     ensure_ai_jobs_safety_schema_once,
+    decision_integrity_check,
     integrity_check,
     open_control_db,
+    control_db_receipt,
+    control_db_unchanged,
+    open_unchanged_control_db,
     open_control_db_readonly,
     pragma_snapshot,
+    reserve_public_port,
     runtime_dir,
     utc_now_iso,
 )
@@ -59,13 +69,18 @@ AI_JOB_SPOOL_RETENTION_MIN_SECONDS = 60
 AI_JOB_SPOOL_RETENTION_MAX_SECONDS = 365 * 24 * 60 * 60
 
 
+# How long a completion waits for a concurrent consumer to commit 'consumed'.
+AI_JOB_PUBLISH_SETTLE_SECONDS = 2.0
+
+
 def ai_job_spool_retention_seconds() -> int:
     raw = os.environ.get("DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS", "").strip()
     if not raw:
         return AI_JOB_SPOOL_RETENTION_SECONDS
     if not raw.isdecimal():
         raise ControlPlaneError("DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS must be an integer")
-    value = int(raw)
+    # Longer digit strings are out of range and may exceed int()'s own digit limit.
+    value = int(raw) if len(raw) <= 20 else AI_JOB_SPOOL_RETENTION_MAX_SECONDS + 1
     if not AI_JOB_SPOOL_RETENTION_MIN_SECONDS <= value <= AI_JOB_SPOOL_RETENTION_MAX_SECONDS:
         raise ControlPlaneError(
             "DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS must be between %d and %d"
@@ -95,10 +110,42 @@ def revision_snapshot_retention() -> int:
     return value if value >= 0 else REVISION_SNAPSHOT_RETENTION_DEFAULT
 
 
+class OAuthClientAuthError(ControlPlaneError):
+    """The application did not prove the secret it was issued."""
+
+
 class OAuthScopeError(ControlPlaneError):
     """OAuth request exceeds the server/client scope contract."""
 
     oauth_error = "invalid_scope"
+
+
+def _audit_row(row) -> str:
+    """The fields of a stored row for the audit; never a credential or its hash."""
+    left_out = ("id", "row_version", "created_at", "updated_at")
+    return ", ".join("%s=%s" % (key, row[key]) for key in row.keys()
+                     if key not in left_out and row[key] not in (None, "")
+                     and not re.search("hash|secret|token|credential", key))[:400]
+
+
+def _unreadable_for_now(exc: BaseException, job_id) -> bool:
+    """An error of this moment (too many open files, an I/O error) does not say that a result is lost."""
+    if not isinstance(exc, OSError) or exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR):
+        return False
+    LOG.warning("AI_RESULT_SPOOL_UNREADABLE job_id=%s errno=%s", job_id, exc.errno)
+    return True
+
+
+class PublicUrlUnavailableError(ControlPlaneError):
+    """The public MCP address cannot be read now. It is neither missing nor another one."""
+
+    oauth_error = "temporarily_unavailable"
+
+
+class CimdUnavailableError(ControlPlaneError):
+    """The description of an application could not be read now. It says nothing about the application."""
+
+    oauth_error = "temporarily_unavailable"
 
 
 class OAuthPendingCapacityError(ControlPlaneError):
@@ -113,6 +160,135 @@ class OAuthPendingCapacityError(ControlPlaneError):
         super().__init__(
             "too many pending OAuth authorizations; retry after existing requests expire or complete"
         )
+
+
+class OAuthRequestError(ControlPlaneError):
+    """A pending OAuth request lookup or decision failed for a reason the backend can name.
+
+    ``reason`` is one of: not_found, completed, denied, expired, already_approved, not_pending, wrong_identity.
+    ``not_found`` is deliberately not refined: expired and completed rows are deleted, so a missing ID cannot be
+    told apart from a mistyped ID or an ID issued by another server.  The message text is unchanged for callers
+    that match on it; ``bound_identity`` is only set for ``wrong_identity``.
+    """
+
+    def __init__(self, message: str, reason: str, *, bound_identity: Optional[str] = None):
+        super().__init__(message)
+        self.reason = reason
+        self.bound_identity = bound_identity
+
+
+_OAUTH_FAILURE_PARTICIPLE = {"approve": "approved", "deny": "denied"}
+
+
+def _oauth_printable(value) -> str:
+    """Operator-supplied IDs and names are echoed back; never let them carry control characters."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(value))[:200]
+
+
+def oauth_request_failure_guidance(
+    reason: str, pending_id: str, identity: str, *, action: str = "approve",
+    bound_identity: Optional[str] = None,
+) -> str:
+    """Operator-facing text for a failed ``set ai-identity <NAME> approve|deny <PENDING-ID>``.
+
+    Only causes the backend can tell apart are named.  A missing request is reported as "not found" with the
+    checks that apply whatever the cause was.  Only commands that exist are suggested.
+    """
+    rid = _oauth_printable(pending_id)
+    name = _oauth_printable(identity)
+    done = _OAUTH_FAILURE_PARTICIPLE.get(action, "approved")
+    again = "set ai-identity %s %s <NEW-PENDING-ID>" % (name, action)
+    restart = "Start the connection again from the AI client and use the new request ID."
+    if reason == "not_found":
+        head = [
+            "No OAuth request with ID %s was found on this server." % rid,
+            "The ID alone does not show why: it may have been mistyped, issued by a different server, or "
+            "removed after it expired or completed.",
+        ]
+        steps = [
+            "1. Copy the Pending request ID again from the OAuth page in the browser.",
+            "2. Run this command on the server that serves the MCP endpoint (check with: system diagnostics mcp).",
+            "3. If the browser request no longer exists, start the connection again from the AI client and use "
+            "the new ID:",
+            "     %s" % again,
+        ]
+    elif reason == "expired":
+        head = ["OAuth request %s has expired." % rid, "Expired requests cannot be %s." % done]
+        steps = [
+            "Start the connection again from the AI client, then run this before the new request expires:",
+            "  %s" % again,
+        ]
+    elif reason == "completed":
+        head = [
+            "OAuth request %s was already completed through the browser." % rid,
+            "It cannot be %s again." % done,
+        ]
+        steps = [
+            "Check the result with:",
+            "  show ai-identity %s" % name,
+            "If the client still cannot connect, " + restart[0].lower() + restart[1:],
+        ]
+    elif reason == "denied":
+        head = ["OAuth request %s was denied." % rid, "A denied request cannot be approved."]
+        steps = [
+            "If the connection should be allowed, start it again from the AI client and approve the new ID:",
+            "  set ai-identity %s approve <NEW-PENDING-ID>" % name,
+        ]
+    elif reason == "already_approved" and action == "approve":
+        head = ["OAuth request %s was already approved." % rid]
+        steps = [
+            "Return to the waiting browser and select Retry.",
+            "Check the result with:",
+            "  show ai-identity %s" % name,
+        ]
+    elif reason == "already_approved":
+        head = ["OAuth request %s was already approved." % rid, "An approved request cannot be denied."]
+        steps = ["Check the AI Identity state with:", "  show ai-identity %s" % name]
+    elif reason == "wrong_identity":
+        if bound_identity:
+            bound = _oauth_printable(bound_identity)
+            head = [
+                "OAuth request %s is bound to AI Identity '%s', not '%s'." % (rid, bound, name),
+                "Nothing was changed for either identity.",
+            ]
+            steps = [
+                "If '%s' is the intended identity, run:" % bound,
+                "  set ai-identity %s %s %s" % (bound, action, rid),
+                "Otherwise " + restart[0].lower() + restart[1:],
+            ]
+        else:
+            head = ["OAuth request %s is bound to a different AI Identity." % rid]
+            steps = [restart]
+    elif reason == "wrong_endpoint":
+        head = ["OAuth request %s belongs to a different MCP endpoint than this server's." % rid]
+        steps = [
+            "Check this server's endpoint with: system diagnostics mcp",
+            "Start the connection again from the AI client against that endpoint.",
+        ]
+    elif reason == "legacy":
+        head = [
+            "OAuth request %s was bound to an AI Identity before approval and cannot be approved safely." % rid
+        ]
+        steps = ["Start a new OAuth request from the AI client and approve it for the intended AI Identity:",
+                 "  %s" % again]
+    else:  # not_pending and anything else the backend names
+        head = ["OAuth request %s is not in a state that can be %s." % (rid, done)]
+        steps = [restart]
+    return "ERROR:\n%s\n\nNext:\n%s\n\nNo changes were applied." % (
+        "\n".join(head), "\n".join("  " + s if not s.startswith("  ") else s for s in steps))
+
+
+def oauth_request_failure_error(
+    reason: str, pending_id: str, identity: str, *, action: str = "approve",
+    bound_identity: Optional[str] = None,
+) -> ControlPlaneError:
+    """ControlPlaneError carrying the guidance; ``failure_reported`` tells the interactive CLI not to add a
+    second generic failure block (the return code stays 1)."""
+    err = ControlPlaneError(
+        oauth_request_failure_guidance(reason, pending_id, identity, action=action, bound_identity=bound_identity)
+    )
+    err.failure_reported = True
+    return err
 
 
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
@@ -142,7 +318,31 @@ OAUTH_PENDING_MAX_PER_CLIENT = 16
 # One trusted admission source cannot consume the global pool by rotating clients.
 OAUTH_PENDING_MAX_PER_SOURCE = 32
 OAUTH_PENDING_MAX_GLOBAL = 128
+OAUTH_UNUSED_CLIENTS_MAX = 500  # registrations nobody approved yet
+OAUTH_UNUSED_CLIENT_SECONDS = 7 * 24 * 3600
+OAUTH_REFRESH_RETRY_SECONDS = 60  # a repeated request whose answer got lost, not a copy
+PKCE_CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+PKCE_VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 CIMD_FETCH_TIMEOUT = 8
+_CIMD_FETCHES = threading.BoundedSemaphore(4)
+_CIMD_SOURCES: set = set()  # who has a lookup at work; one each
+_CIMD_SOURCES_LOCK = threading.Lock()
+_HOUSEKEEPING = threading.local()
+REVISION_CONFLICT = ("REVISION_CONFLICT\nExpected revision %s but current revision is %s.\n"
+                     "No changes were applied.\nReview current state and retry.")
+
+
+@contextlib.contextmanager
+def ai_housekeeping():
+    """The Server itself looks after jobs here. That is no activity of an AI, unless something is denied."""
+    _HOUSEKEEPING.active = True
+    try:
+        yield
+    finally:
+        _HOUSEKEEPING.active = False
+
+
+CIMD_REFRESH_SECONDS = 24 * 3600
 CIMD_FETCH_MAX_BYTES = 5 * 1024  # IETF CIMD draft recommended maximum
 # Extra special-use destinations beyond ipaddress "public" flags (CGNAT, docs, etc.).
 _CIMD_BLOCKED_NETWORKS = tuple(
@@ -180,11 +380,17 @@ AI_CAPABILITIES = (
     "list_processes",
 )
 FILE_CAPABILITIES = frozenset({"read_file", "write_file", "delete_file", "upload_file", "download_file"})
+UEI_FILE_CAPABILITIES = FILE_CAPABILITIES | {"list_processes"}
+UEI_SHORT_CAPABILITIES = UEI_FILE_CAPABILITIES | {"exec"}
+UEI_WORKERS = frozenset({"file-v1", "native-short-v1", "native-job-v1"})
+UEI_RUNNING_LEASE_SECONDS = 8
+# On top of the time of a long job itself: its start and stop (2), and what the claim time, in
+# whole seconds, leaves out (1). The Agent and the Server count the same.
+UEI_JOB_OVERHEAD_SECONDS = 3
 AI_MUTATING_CAPABILITIES = frozenset({"exec", "write_file", "delete_file", "upload_file"})
 AI_TERMINAL_JOB_STATUSES = frozenset(
     {"done", "timeout", "cancelled", "expired", "recovery_required"}
 )
-AI_ACTIVE_JOB_STATUSES = frozenset({"queued", "running"})
 # Absolute claim/completion deadline includes MCP wait slack past the exec timeout.
 AI_JOB_DISPATCH_GRACE_SECONDS = 10
 # AI-executor freshness. This is not transport connectivity: a host can stay
@@ -282,6 +488,13 @@ def _ai_job_deadline_passed(deadline_at: Optional[str], *, now_iso: Optional[str
     return now >= deadline
 
 
+def last_contact(client) -> Optional[str]:
+    """The last time the host called, for whatever reason. ``last_seen`` alone is the clock of the AI executor,
+    which stands still on a host that may not run AI operations."""
+    times = [client[k] for k in ("last_seen", "agent_heartbeat_at") if k in client.keys() and client[k]]
+    return max(times) if times else None
+
+
 def managed_host_liveness_fresh(last_seen: Optional[str], *, now_iso: Optional[str] = None) -> bool:
     """True when last_seen is within the AI-executor liveness bound."""
     seen = _parse_ai_job_ts(last_seen)
@@ -326,29 +539,6 @@ def _validate_name(value: str, kind: str = "name") -> str:
     return text
 
 
-def _normalize_public_hostname(value: Optional[str]) -> Optional[str]:
-    """Validate and canonicalize a service-owned public DNS hostname.
-
-    This is an operator-provided DNS identity, never a URL, wildcard, IP
-    literal, or listener configuration. TLS remains end-to-end on the
-    existing allocated public port.
-    """
-    try:
-        from frp_hostname import normalize_public_hostname
-        return normalize_public_hostname(value)
-    except ValueError as exc:
-        raise ControlPlaneError(str(exc)) from exc
-
-
-def _normalize_stored_public_hostname(value: Optional[str]) -> Optional[str]:
-    """Validate persisted/server-returned hostname syntax without new-input policy."""
-    try:
-        from frp_hostname import normalize_stored_public_hostname
-        return normalize_stored_public_hostname(value)
-    except ValueError as exc:
-        raise ControlPlaneError(str(exc)) from exc
-
-
 def display_position(position: int) -> int:
     if position >= POSITION_STEP and position % 100 == 0:
         return position // 100
@@ -366,6 +556,12 @@ def _confirm_requested(confirm: Optional[bool]) -> bool:
     return env in ("yes", "y", "1", "true")
 
 
+def canonical_ip(value):
+    """The address, with an IPv4 address written as IPv6 (::ffff:192.0.2.1) as IPv4."""
+    address = ipaddress.ip_address(str(value).strip())
+    return getattr(address, "ipv4_mapped", None) or address
+
+
 def normalize_object_value(obj_type: str, value: str) -> str:
     text = str(value or "").strip()
     if not text:
@@ -373,7 +569,12 @@ def normalize_object_value(obj_type: str, value: str) -> str:
     kind = str(obj_type or "").strip().lower()
     if kind == "host":
         try:
-            return str(ipaddress.ip_address(text))
+            if "%" in text:
+                raise ValueError("zone")
+            address = canonical_ip(text)
+            if address.is_unspecified:
+                raise ValueError("unspecified")
+            return str(address)
         except ValueError:
             # Public diagnostics must not echo submitted credentials or other
             # sensitive material accidentally pasted as an IP address.
@@ -392,7 +593,7 @@ def normalize_object_value(obj_type: str, value: str) -> str:
             ) from None
     if kind == "fqdn":
         host = text.rstrip(".").lower()
-        if not FQDN_RE.fullmatch(host):
+        if not FQDN_RE.fullmatch(host) or host.rsplit(".", 1)[-1].isdigit():
             raise ControlPlaneError(
                 "Invalid FQDN value. Use a DNS hostname (for example, "
                 "api.example.com) without URL, path, or credentials."
@@ -501,10 +702,131 @@ def install_grant_rule_is_live(name, description, now, action="allow") -> bool:
     return expires_at is not None and int(now) < expires_at
 
 
-
 def _is_operation_result(result) -> bool:
     """An `operate()` result: operational or observed state, never a Configuration change."""
     return isinstance(result, dict) and result.get("kind") == "operation"
+
+
+class _BatchState:
+    """Transaction bookkeeping follows the same owner as the SQLite connection."""
+    def __init__(self):
+        self.mode = False
+        self.results = []
+
+
+class RequestSpoolMaintenance:
+    """Bound recovery to a service-owned schedule without sharing DB connections."""
+
+    INTERVAL_SECONDS = 60.0
+    IDLE_MAX = 8
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._identity = None
+        self._last = None
+        self._checked = None  # (path, receipt, time) of the last complete open
+        self._idle = []  # connections no request owns at the moment
+        self._closed = False
+
+    def open_connection(self, root, path):
+        """A connection of its own for one request.
+
+        A complete open reads the whole database (integrity check, schema
+        repair). Doing that for every Agent request cost more than the request
+        itself on a large database. The service repeats it once per interval
+        and whenever the file or its schema changed.
+        """
+        now = time.monotonic()
+        with self._lock:
+            checked = self._checked
+            due = checked is not None and now - checked[2] >= self.INTERVAL_SECONDS
+            if due:
+                # One request repeats it; those beside it go on with the last receipt.
+                self._checked = (checked[0], checked[1], now)
+        if checked is not None and checked[0] == str(path) and not due:
+            conn = self._take_idle(path, checked[1]) or open_unchanged_control_db(path, checked[1])
+            if conn is not None:
+                return conn
+        self._drop_idle()
+        try:
+            conn = open_control_db(root)
+        except BaseException:
+            with self._lock:
+                self._checked = None
+            raise
+        with self._lock:
+            self._checked = (str(path), control_db_receipt(path, conn), now)
+        return conn
+
+    def _take_idle(self, path, receipt):
+        """A connection an earlier request gave back, once it proved to be on the same file and schema.
+
+        Opening one makes SQLite read the whole schema again and prepare every
+        statement again. The request owns the connection alone, exactly as it
+        owns a new one.
+        """
+        while True:
+            with self._lock:
+                if not self._idle:
+                    return None
+                conn = self._idle.pop()
+            try:
+                if control_db_unchanged(path, conn, receipt):
+                    return conn
+            except sqlite3.Error as exc:
+                logging.getLogger(__name__).warning("idle Control DB connection dropped (%s)", type(exc).__name__)
+            conn.close()
+
+    def give_back(self, conn):
+        """Keep the connection of a finished request, unless it is inside a transaction or not needed."""
+        if not conn.in_transaction:
+            with self._lock:
+                if not self._closed and len(self._idle) < self.IDLE_MAX:
+                    self._idle.append(conn)
+                    return
+        conn.close()
+
+    def _drop_idle(self):
+        with self._lock:
+            idle, self._idle = self._idle, []
+        for conn in idle:
+            conn.close()
+
+    def close(self):
+        """Close what is idle now and whatever the requests still running give back."""
+        with self._lock:
+            self._closed = True
+        self._drop_idle()
+
+    def maintain(self, plane):
+        # Do not take the service maintenance lock from inside a write
+        # transaction: another request may hold it while waiting for SQLite.
+        if plane.conn.in_transaction or not plane._ai_spool_retention_valid():
+            return
+        # The schedule tracks the configured root and actual DB identity.
+        # Recovery itself resolves/checks spool paths and handles errors.
+        identity = (str(plane.db_file), plane._db_ident,
+                    str(plane.root), ai_job_spool_retention_seconds())
+        with self._lock:
+            now = time.monotonic()
+            startup = identity != self._identity or plane._db_ident is None
+            if not startup and self._last is not None and now - self._last < self.INTERVAL_SECONDS:
+                return
+            if startup:
+                plane._recover_ai_spool_startup()
+            else:
+                plane._run_ai_spool_periodic()
+            self._identity = identity
+            self._last = time.monotonic()
+
+
+SHARED_ADDRESS_NEXT = "Select all of them as source, or a Network Object with this address"
+
+
+def shared_address_text(address: str, names) -> str:
+    names = list(names)
+    listed = ", ".join(names[:4]) + (" and %d more" % (len(names) - 4) if len(names) > 4 else "")
+    return "Managed Hosts %s reach the Server from the same address, %s" % (listed, address)
 
 
 class ControlPlane:
@@ -518,6 +840,7 @@ class ControlPlane:
         *,
         read_only: bool = False,
         expiry_relay: Optional[str] = None,
+        spool_maintenance: Optional[RequestSpoolMaintenance] = None,
     ):
         self.root = root
         # Unprivileged enforcement points cannot write the Control DB; they hand the first observation of a
@@ -539,56 +862,79 @@ class ControlPlane:
         self.conn = conn or (
             open_control_db_readonly(root, path=self.db_file)
             if self._read_only
-            else open_control_db(root)
+            else open_control_db(root) if spool_maintenance is None
+            else spool_maintenance.open_connection(root, self.db_file)
         )
         self._db_ident = self._db_file_ident()
-        self._batch_mode = False
-        self._batch_results: list = []
+        self._primary_batch_state = _BatchState()
         self._public_revision_guard_consumed = False
         # Serialize threaded MCP Bridge access to the shared SQLite connection.
         self._db_lock = threading.RLock()
         # Agent Bundle / nested Apply: Server-side Remote Service creates to
         # reverse if the local transaction rolls back. Not a distributed txn.
         self._agent_mgmt_side_effects: list = []
-        self._service_sni_refresh_pending = False
         self._ai_spool_sweep_lock = threading.Lock()
         self._ai_spool_sweep_at = 0.0
-        if not self._read_only and self.conn is not None and self._ai_spool_retention_valid():
-            # Recovery is bounded to committed done rows. It is safe to repeat
-            # after a crash and keeps a committed result from silently becoming
-            # a summary-only result on the next Server open.
+        self._request_spool_maintenance = spool_maintenance
+        if not read_only and self.conn is not None:
+            if spool_maintenance is not None:
+                spool_maintenance.maintain(self)
+            elif self._ai_spool_retention_valid():
+                self._recover_ai_spool_startup()
+
+    def _recover_ai_spool_startup(self):
+        # Only a proven invalid spool directory justifies marking every
+        # unavailable output lost. A transient SQLite/I/O error is not proof
+        # that otherwise valid immutable results have disappeared.
+        try:
+            if not self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
+            ).fetchone():
+                return
+            ensure_ai_jobs_safety_schema_once(self.conn)
+        except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_STARTUP_RECOVERY_FAILED error=%s", type(exc).__name__
+            )
+            return
+        try:
+            self._check_spool_path_components(
+                self._ai_job_spool_dir(), allow_missing_leaf=True)
+        except ControlPlaneError:
+            logging.getLogger(__name__).warning("AI_RESULT_SPOOL_STARTUP_INVALID_DIRECTORY")
             try:
-                if self.conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
-                ).fetchone():
-                    ensure_ai_jobs_safety_schema_once(self.conn)
-                    self.recover_ai_job_result_spools()
-                    self.sweep_ai_job_result_spools()
-                    self._ai_spool_sweep_at = time.monotonic()
-            except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
-                # A broken or unavailable spool must not prevent the control
-                # plane from starting. Fail closed for stored output: callers
-                # see explicit loss instead of the short SQLite summary.
-                logging.getLogger(__name__).warning(
-                    "AI_RESULT_SPOOL_STARTUP_RECOVERY_FAILED error=%s",
-                    type(exc).__name__,
-                )
-                try:
-                    with self.batch():
-                        marked = self.conn.execute(
-                            "UPDATE ai_jobs SET output_state='output_lost',"
-                            "output_stage_name=NULL,output_cleanup_pending=0 "
-                            "WHERE status='done' AND (output_state='available' "
-                            "OR COALESCE(output_state,'')='')"
-                        )
-                    if marked.rowcount == 0:
-                        logging.getLogger(__name__).info(
-                            "AI_RESULT_SPOOL_STARTUP_NO_AVAILABLE_ROWS"
-                        )
-                except sqlite3.Error:
-                    logging.getLogger(__name__).warning(
-                        "AI_RESULT_SPOOL_STARTUP_LOSS_MARK_FAILED"
+                with self.batch():
+                    marked = self.conn.execute(
+                        "UPDATE ai_jobs SET output_state='output_lost',"
+                        "output_stage_name=NULL,output_cleanup_pending=0 "
+                        "WHERE status='done' AND (output_state='available' "
+                        "OR COALESCE(output_state,'')='')"
                     )
+                if marked.rowcount == 0:
+                    logging.getLogger(__name__).info(
+                        "AI_RESULT_SPOOL_STARTUP_NO_AVAILABLE_ROWS"
+                    )
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning(
+                    "AI_RESULT_SPOOL_STARTUP_LOSS_MARK_FAILED"
+                )
+            return
+        except (OSError, ValueError, RuntimeError) as exc:
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_STARTUP_PATH_CHECK_FAILED error=%s", type(exc).__name__
+            )
+            return
+        try:
+            self.recover_ai_job_result_spools()
+            self.sweep_ai_job_result_spools()
+            self._ai_spool_sweep_at = time.monotonic()
+        except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
+            # Keep committed output metadata for a later bounded recovery.
+            # Consumers still verify the exact spool and never return summary
+            # data in place of a missing/corrupt full result.
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_STARTUP_RECOVERY_FAILED error=%s", type(exc).__name__
+            )
 
     # --- connection ownership ---------------------------------------------
     # One sqlite3 connection must never be used by two threads at once: that
@@ -606,6 +952,25 @@ class ControlPlane:
     @conn.setter
     def conn(self, value) -> None:
         self.__dict__["_primary_conn"] = value
+
+    def _current_batch_state(self):
+        return getattr(self._tls, "batch_state", None) or self._primary_batch_state
+
+    @property
+    def _batch_mode(self):
+        return self._current_batch_state().mode
+
+    @_batch_mode.setter
+    def _batch_mode(self, value):
+        self._current_batch_state().mode = value
+
+    @property
+    def _batch_results(self):
+        return self._current_batch_state().results
+
+    @_batch_results.setter
+    def _batch_results(self, value):
+        self._current_batch_state().results = value
 
     @staticmethod
     def _close_quietly(conn) -> None:
@@ -689,6 +1054,7 @@ class ControlPlane:
         conn, generation = self._borrow_worker_conn()
         tls.conn = conn
         tls.generation = generation
+        tls.batch_state = _BatchState()
         try:
             yield self
         finally:
@@ -697,6 +1063,7 @@ class ControlPlane:
             generation_now = getattr(tls, "generation", generation)
             tls.conn = None
             tls.generation = None
+            tls.batch_state = None
             self._return_worker_conn(conn_now, generation_now)
 
     def close(self) -> None:
@@ -706,11 +1073,31 @@ class ControlPlane:
             self._invalidate_worker_pool()
             primary = self.__dict__.get("_primary_conn")
             if primary is not None:
-                primary.close()
                 self.conn = None
+                if self._request_spool_maintenance is not None:
+                    self._request_spool_maintenance.give_back(primary)
+                else:
+                    primary.close()
         finally:
             if releaser is not None:
                 releaser()
+
+    def owns_live_request_connection(self) -> bool:
+        """True only for this thread's current private worker connection.
+
+        Shared/injected connections still need the caller's serialization.
+        A retired generation must not enqueue an operation authorized on an
+        older database. Do not silently reopen and reuse that authorization.
+        """
+        tls = self._tls
+        if getattr(tls, "conn", None) is None:
+            return False
+        with self._worker_pool_lock:
+            if (tls.generation != self._worker_generation
+                    or self._db_ident is None
+                    or self._db_file_ident() != self._db_ident):
+                raise ControlPlaneError("Control DB changed during request")
+        return True
 
     def _db_file_ident(self):
         try:
@@ -1133,7 +1520,10 @@ class ControlPlane:
                     info = None
                 if info is not None and not stat.S_ISREG(info.st_mode):
                     raise ControlPlaneError("Cannot complete runtime rollback: artifact path is not a regular file.")
-                target.write_bytes(data)
+                if info is None or target.read_bytes() != data:
+                    part = target.with_name(name + ".tmp")
+                    part.write_bytes(data)
+                    part.replace(target)
                 os.chmod(target, 0o600)
             except ControlPlaneError:
                 raise
@@ -1142,10 +1532,17 @@ class ControlPlane:
                     "Cannot complete runtime rollback: artifact could not be inspected, written, or secured."
                 ) from exc
 
-    def _rollback_precommit_runtime(self, runtime_snapshot: dict[str, bytes]) -> None:
+    def _rollback_precommit_runtime(self, runtime_snapshot: Optional[dict[str, bytes]]) -> None:
+        """Give the open transaction up. Its runtime files go back first, while no other writer can start."""
+        restored = True
         try:
-            self._restore_runtime_activation_snapshot(runtime_snapshot)
-        except Exception:
+            if runtime_snapshot is not None:
+                self._restore_runtime_activation_snapshot(runtime_snapshot)
+        except Exception as exc:
+            LOG.warning("runtime rollback failed: %s", exc)
+            restored = False
+        self._rollback_open_transaction()
+        if not restored:
             self._mark_generation_failed("activation failed; runtime rollback incomplete")
             raise ControlPlaneError(
                 "ERROR:\nApply failed and automatic rollback was not fully successful.\n\n"
@@ -1271,49 +1668,23 @@ class ControlPlane:
             if "no transaction is active" not in str(exc).lower():
                 raise
 
+    def _commit_with_generation(self, configuration: bool) -> None:
+        if not configuration or not self._activation_should_run():
+            self._commit_open_transaction()
+            return
+        artifacts = self._runtime_activation_snapshot()
+        try:
+            self.compile_runtime()
+            self._commit_open_transaction()
+        except BaseException:
+            self._rollback_precommit_runtime(artifacts)
+            raise
+
     def commit_if_autonomous(self) -> None:
         """Commit only when this plane is not participating in an outer batch."""
         if self._batch_mode:
             return
         self._commit_open_transaction()
-        self._flush_service_sni_refresh()
-
-    def _refresh_service_sni_routes(self) -> None:
-        """Regenerate the project-owned frontend after a committed route edit."""
-        if self._batch_mode or self.conn.in_transaction:
-            self._service_sni_refresh_pending = True
-            return
-        from frp_server_config import load_config
-        import frp_frontend
-        root = Path(self.root or '/')
-        config_path = root / 'etc/drlink/config.json'
-        frontend_path = root / 'etc/drlink/frontend.conf'
-        if not frontend_path.is_file() or not config_path.is_file():
-            return
-        config = load_config(config_path)
-        if frp_frontend.normalize_deployment_mode(config.get('deployment_mode')) != 'single443':
-            return
-        if config.get('remote_service_sni_enabled') is not True:
-            return
-        try:
-            import drlink_mcp_tls
-            drlink_mcp_tls.refresh_frontend_config(self.root or '/')
-        except Exception as exc:
-            raise ControlPlaneError(
-                'Remote Service state was saved, but the shared-443 hostname routes '
-                'could not be refreshed. Port-based endpoints remain available; '
-                'shared-443 access is not active.'
-            ) from exc
-
-    def _flush_service_sni_refresh(self) -> None:
-        if not self._service_sni_refresh_pending or self._batch_mode or self.conn.in_transaction:
-            return
-        self._service_sni_refresh_pending = False
-        try:
-            self._refresh_service_sni_routes()
-        except BaseException:
-            self._service_sni_refresh_pending = True
-            raise
 
     @contextlib.contextmanager
     def batch(self, *, isolated: bool = False, transactional: bool = True):
@@ -1323,7 +1694,8 @@ class ControlPlane:
         caller has no open transaction, the outermost batch begins one, so a failure anywhere
         inside leaves nothing behind (F-17). On success it records exactly one Revision if a
         Configuration writer ran inside, and none otherwise (F-18, owner decision O6).
-        Activation stays with the caller. A nested batch, or one entered while the caller
+        That Revision and its runtime generation are one commit: a reader between them would
+        have to refuse every connection. Any further activation stays with the caller. A nested batch, or one entered while the caller
         already holds a transaction, joins that scope and shares its result list.
         ``isolated=True`` starts a private result list (scratch preview, applyability check);
         the enclosing list is restored on exit. The previous mode is restored on every path.
@@ -1334,8 +1706,6 @@ class ControlPlane:
         Yields the active result list.
         """
         previous = (self._batch_mode, self._batch_results)
-        pending_sni_before = self._service_sni_refresh_pending
-        succeeded = False
         owns = bool(transactional and not self._batch_mode and self.conn is not None
                     and not self.conn.in_transaction)
         savepoint = None
@@ -1358,12 +1728,10 @@ class ControlPlane:
                     self._write_revision(
                         "batch", "%d configuration change(s)" % len(configuration),
                         snapshot={"summary": "batch"})
-                self._commit_open_transaction()
+                self._commit_with_generation(bool(configuration))
             elif savepoint:
                 self.conn.execute("RELEASE SAVEPOINT " + savepoint)
-            succeeded = True
         except BaseException:
-            self._service_sni_refresh_pending = pending_sni_before
             if owns:
                 self._rollback_open_transaction()
             elif savepoint:
@@ -1373,8 +1741,6 @@ class ControlPlane:
             raise
         finally:
             self._batch_mode, self._batch_results = previous
-            if succeeded and not self._batch_mode:
-                self._flush_service_sni_refresh()
 
     def _public_expected_revision(self) -> Optional[int]:
         """Return an operator-supplied direct-mutation revision precondition.
@@ -1419,6 +1785,9 @@ class ControlPlane:
             savepoint = "drlink_operate_%d" % next(_SAVEPOINT_IDS)
             self.conn.execute("SAVEPOINT " + savepoint)
         try:
+            expected = self._public_expected_revision()
+            if expected is not None and expected != self.current_revision():
+                raise ConcurrencyError(REVISION_CONFLICT % (expected, self.current_revision()))
             result = writer()
             entity = (result.get("entity") if isinstance(result, dict) else None) or {}
             self._audit(
@@ -1427,6 +1796,7 @@ class ControlPlane:
                 entity_type=str(entity.get("type") or "control"),
                 entity_id=str(entity.get("id") or entity.get("name") or ""),
                 operation=str((result.get("operation") if isinstance(result, dict) else None) or command),
+                before=str((result.get("before") if isinstance(result, dict) else None) or ""),
                 after=str((result.get("after") if isinstance(result, dict) else None) or summary),
             )
             if owns:
@@ -1445,6 +1815,8 @@ class ControlPlane:
                 self.conn.execute("ROLLBACK TO SAVEPOINT " + savepoint)
                 self.conn.execute("RELEASE SAVEPOINT " + savepoint)
             raise
+
+    _reviewed_impacts = None  # a list while a wizard collects what its batch would have asked
 
     def _mutate(
         self,
@@ -1466,6 +1838,8 @@ class ControlPlane:
             )
             if needs_confirm and not self._batch_mode:
                 raise ConfirmationRequired(self._format_impact(impact), impact)
+            if needs_confirm and self._reviewed_impacts is not None:
+                self._reviewed_impacts.append(impact)
         if self._batch_mode:
             owns_transaction = not self.conn.in_transaction
             if owns_transaction:
@@ -1503,28 +1877,24 @@ class ControlPlane:
         # generation mismatches to live fail-closed authorization readers.
         checkpoint = None
         runtime_checkpoint = None
-        if compile_runtime and self._activation_should_run():
-            if activate_before_commit:
-                runtime_checkpoint = self._runtime_activation_snapshot()
-            else:
-                checkpoint = self._pre_activation_checkpoint()
+        if compile_runtime and not activate_before_commit and self._activation_should_run():
+            checkpoint = self._pre_activation_checkpoint()
         public_expected_revision = self._public_expected_revision()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            if compile_runtime and activate_before_commit and self._activation_should_run():
+                # Under the write lock: another writer's files are neither read half-way nor restored later.
+                runtime_checkpoint = self._runtime_activation_snapshot()
             if public_expected_revision is not None:
                 current = self.current_revision()
                 if current != public_expected_revision:
-                    raise ConcurrencyError(
-                        "REVISION_CONFLICT\n"
-                        "Expected revision %s but current revision is %s.\n"
-                        "No changes were applied.\n"
-                        "Review current state and retry."
-                        % (public_expected_revision, current)
-                    )
+                    raise ConcurrencyError(REVISION_CONFLICT % (public_expected_revision, current))
+            # The configuration before this change: system revision and system diff show all of it.
+            before = "revision %d" % self.current_revision()
             if expected:
                 for table, entity_id, version in expected.get("rows") or ():
                     row = self.conn.execute(
-                        "SELECT row_version FROM %s WHERE id = ?" % table, (entity_id,)
+                        "SELECT * FROM %s WHERE id = ?" % table, (entity_id,)
                     ).fetchone()
                     if row is None:
                         raise ControlPlaneError("Object changed while you were editing it.\nNo changes were applied.\nReview current state and retry.")
@@ -1534,6 +1904,7 @@ class ControlPlane:
                             "No changes were applied.\n"
                             "Review current state and retry."
                         )
+                    before += "; " + _audit_row(row)
             result = writer()
             rev = self._write_revision(command, summary, snapshot={"summary": summary})
             if isinstance(result, dict):
@@ -1545,6 +1916,7 @@ class ControlPlane:
                     entity_type=str(entity.get("type") or "control"),
                     entity_id=str(entity.get("id") or entity.get("name") or ""),
                     operation=str(result.get("operation") or command),
+                    before=before,
                     after=str(result.get("after") or summary),
                     impact=json.dumps(impact or {}, sort_keys=True)[:2000],
                 )
@@ -1555,6 +1927,7 @@ class ControlPlane:
                     entity_type="control",
                     entity_id="",
                     operation=command,
+                    before=before,
                     after=summary,
                     impact=json.dumps(impact or {}, sort_keys=True)[:2000],
                 )
@@ -1580,27 +1953,19 @@ class ControlPlane:
             self._cleanup_activation_checkpoint(checkpoint)
             raise
         except ConfirmationRequired:
-            self._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                self._rollback_precommit_runtime(runtime_checkpoint)
+            self._rollback_precommit_runtime(runtime_checkpoint)
             self._cleanup_activation_checkpoint(checkpoint)
             raise
         except ConcurrencyError:
-            self._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                self._rollback_precommit_runtime(runtime_checkpoint)
+            self._rollback_precommit_runtime(runtime_checkpoint)
             self._cleanup_activation_checkpoint(checkpoint)
             raise
         except ControlPlaneError:
-            self._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                self._rollback_precommit_runtime(runtime_checkpoint)
+            self._rollback_precommit_runtime(runtime_checkpoint)
             self._cleanup_activation_checkpoint(checkpoint)
             raise
         except Exception as exc:
-            self._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                self._rollback_precommit_runtime(runtime_checkpoint)
+            self._rollback_precommit_runtime(runtime_checkpoint)
             self._cleanup_activation_checkpoint(checkpoint)
             if isinstance(exc, sqlite3.IntegrityError) and 'unique constraint' in str(exc).lower():
                 raise ConcurrencyError(
@@ -1734,13 +2099,6 @@ class ControlPlane:
         if row:
             return row
         rows = self.conn.execute(
-            "SELECT * FROM clients WHERE id LIKE ?", (text + "%",)
-        ).fetchall()
-        if len(rows) == 1:
-            return rows[0]
-        if len(rows) > 1:
-            raise ControlPlaneError("multiple clients matched")
-        rows = self.conn.execute(
             "SELECT * FROM clients WHERE lower(label) = lower(?)", (text,)
         ).fetchall()
         if len(rows) == 1:
@@ -1764,7 +2122,15 @@ class ControlPlane:
                 return self.conn.execute(
                     "SELECT * FROM clients WHERE id = ?", (ep["client_id"],)
                 ).fetchone()
-        return None
+        # A name comes first. What is left may be the beginning of a Host ID.
+        if not re.fullmatch(r"[0-9A-Za-z-]{8,}", text):
+            return None
+        rows = self.conn.execute(
+            "SELECT * FROM clients WHERE substr(id, 1, ?) = ?", (len(text), text)
+        ).fetchall()
+        if len(rows) > 1:
+            raise ControlPlaneError("multiple clients matched")
+        return rows[0] if rows else None
 
     def require_client(self, selector: str) -> sqlite3.Row:
         row = self.get_client(selector)
@@ -2075,57 +2441,6 @@ class ControlPlane:
             "after": ("ALLOW via %s" % names[0]) if names else "unchanged",
         }
 
-    def unset_object_value(self, name: str, value: str, *, confirm: Optional[bool] = None) -> dict:
-        obj = self.require_object(name)
-        if obj["origin"] == "managed":
-            raise ControlPlaneError("Cannot edit Managed Host values through Object CRUD.")
-        normalized = normalize_object_value(obj["type"], value)
-
-        def write():
-            cur = self.conn.execute(
-                "DELETE FROM object_values WHERE object_id = ? AND (value = ? OR normalized = ?)",
-                (obj["id"], value.strip(), normalized),
-            )
-            if cur.rowcount < 1:
-                raise ControlPlaneError("Value not found on Object %s" % name)
-            self.conn.execute(
-                "UPDATE objects SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (utc_now_iso(), obj["id"]),
-            )
-            return {"entity": {"type": "object", "id": obj["id"], "name": name}, "operation": "remove-value", "after": normalized}
-
-        return self._mutate("unset object %s value %s" % (name, normalized), "remove object value", write, confirm=confirm)
-
-    def set_object_description(self, name: str, text: str) -> dict:
-        obj = self.require_object(name)
-
-        def write():
-            self.conn.execute(
-                "UPDATE objects SET description = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (str(text or ""), utc_now_iso(), obj["id"]),
-            )
-            return {"entity": {"type": "object", "id": obj["id"], "name": name}, "operation": "description"}
-
-        return self._mutate("set object %s description" % name, "set description", write)
-
-    def rename_object(self, name: str, new_name: str) -> dict:
-        obj = self.require_object(name)
-        new_name = _validate_name(new_name, "Object name")
-        if obj["origin"] == "managed":
-            raise ControlPlaneError("Rename a Managed Host with set managed-host / client label, not Object CRUD.")
-
-        def write():
-            clash = self.get_object(new_name)
-            if clash and clash["id"] != obj["id"]:
-                raise ControlPlaneError("Object already exists: %s" % new_name)
-            self.conn.execute(
-                "UPDATE objects SET name = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (new_name, utc_now_iso(), obj["id"]),
-            )
-            return {"entity": {"type": "object", "id": obj["id"], "name": new_name}, "operation": "rename", "after": new_name}
-
-        return self._mutate("set object %s name %s" % (name, new_name), "rename object", write)
-
     def object_references(self, name: str) -> list[dict]:
         obj = self.require_object(name)
         refs = []
@@ -2335,113 +2650,6 @@ class ControlPlane:
             lines.append("(none)")
         return "\n".join(lines) + "\n"
 
-    # --- object groups ----------------------------------------------------
-    def set_object_group(self, name: str, description: Optional[str] = None) -> dict:
-        name = _validate_name(name, "Object Group name")
-
-        def write():
-            existing = self.get_object_group(name)
-            now = utc_now_iso()
-            if existing:
-                if description is not None:
-                    self.conn.execute(
-                        "UPDATE object_groups SET description = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                        (description, now, existing["id"]),
-                    )
-                return {"entity": {"type": "object-group", "id": existing["id"], "name": name}, "operation": "update"}
-            if self.get_object(name):
-                raise ControlPlaneError(
-                    "ERROR:\nPublic name '%s' is already used by a Network Object.\n\n"
-                    "Network Object and Network Group names must be unique across that "
-                    "selector namespace.\n\n"
-                    "No changes were applied." % name
-                )
-            gid = _new_id("ogp")
-            self.conn.execute(
-                "INSERT INTO object_groups(id, name, description, row_version, created_at, updated_at) "
-                "VALUES (?, ?, ?, 1, ?, ?)",
-                (gid, name, description or "", now, now),
-            )
-            return {"entity": {"type": "object-group", "id": gid, "name": name}, "operation": "create"}
-
-        return self._mutate("set object-group %s" % name, "create object group", write)
-
-    def _group_cycle_path(self, start_id: str, adding_member_id: str) -> Optional[list[str]]:
-        names = {}
-        for row in self.conn.execute("SELECT id, name FROM object_groups"):
-            names[row["id"]] = row["name"]
-        graph = {gid: [] for gid in names}
-        for mem in self.conn.execute(
-            "SELECT group_id, member_id FROM object_group_members WHERE member_kind = 'group'"
-        ):
-            graph.setdefault(mem["group_id"], []).append(mem["member_id"])
-        graph.setdefault(start_id, []).append(adding_member_id)
-
-        def dfs(node, stack):
-            if node in stack:
-                cycle = stack[stack.index(node) :] + [node]
-                return [names.get(i, i) for i in cycle]
-            stack.append(node)
-            for nxt in graph.get(node, []):
-                found = dfs(nxt, stack)
-                if found:
-                    return found
-            stack.pop()
-            return None
-
-        return dfs(start_id, [])
-
-    def set_object_group_member(self, group_name: str, member: str) -> dict:
-        grp = self.get_object_group(group_name)
-        if grp is None:
-            self.set_object_group(group_name)
-            grp = self.get_object_group(group_name)
-        kind, ref = self.resolve_ref(member)
-        if kind == "group" and ref["id"] == grp["id"]:
-            raise ControlPlaneError(
-                "Object Group cycle detected.\n\n%s → %s\n\nNo changes were applied."
-                % (group_name, member)
-            )
-        if kind == "group":
-            cycle = self._group_cycle_path(grp["id"], ref["id"])
-            if cycle:
-                raise ControlPlaneError(
-                    "Object Group cycle detected.\n\n%s\n\nNo changes were applied."
-                    % " → ".join(cycle)
-                )
-
-        def write():
-            self.conn.execute(
-                "INSERT OR IGNORE INTO object_group_members(group_id, member_kind, member_id) VALUES (?, ?, ?)",
-                (grp["id"], kind, ref["id"]),
-            )
-            self.conn.execute(
-                "UPDATE object_groups SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (utc_now_iso(), grp["id"]),
-            )
-            return {"entity": {"type": "object-group", "id": grp["id"], "name": grp["name"]}, "operation": "add-member", "after": member}
-
-        return self._mutate("set object-group %s member %s" % (group_name, member), "add group member", write)
-
-    def unset_object_group_member(self, group_name: str, member: str) -> dict:
-        grp = self.get_object_group(group_name)
-        if grp is None:
-            raise ControlPlaneError("Object Group not found: %s" % group_name)
-        kind, ref = self.resolve_ref(member)
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM object_group_members WHERE group_id = ? AND member_kind = ? AND member_id = ?",
-                (grp["id"], kind, ref["id"]),
-            )
-            self.conn.execute(
-                "UPDATE object_groups SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (utc_now_iso(), grp["id"]),
-            )
-            return {"entity": {"type": "object-group", "id": grp["id"], "name": group_name}, "operation": "remove-member"}
-
-        return self._mutate("unset object-group %s member %s" % (group_name, member), "remove group member", write)
-
     def unset_object_group(
         self,
         name: str,
@@ -2589,6 +2797,10 @@ class ControlPlane:
                     other_client = bool(link and link["client_id"] and link["client_id"] != client_id)
                     if existing_named["status"] == "orphaned" or other_client:
                         name = client_id[:8] if client_id[:8] != endpoint_name else ("ep-" + client_id[:10])
+                elif existing_named or self.get_object_group(endpoint_name):
+                    # The operator uses this name for a Network Object or Group. It
+                    # keeps it; an installation must not fail on that.
+                    name = "%s-%s" % (endpoint_name, client_id[:8])
                 if self.get_object_group(name):
                     raise ControlPlaneError(
                         "ERROR:\nPublic name '%s' is already used by a Network Group.\n\n"
@@ -2678,21 +2890,6 @@ class ControlPlane:
 
             rematerialize_published_targets_for_managed_host(self, link["client_id"])
 
-    def set_endpoint_addresses(self, endpoint: str, addresses: list[dict]) -> dict:
-        obj = self.require_object(endpoint)
-        if obj["type"] != "managed_endpoint":
-            raise ControlPlaneError("Not a Managed Host: %s" % endpoint)
-
-        def write():
-            self._replace_addresses(obj["id"], addresses, utc_now_iso())
-            self.conn.execute(
-                "UPDATE objects SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (utc_now_iso(), obj["id"]),
-            )
-            return {"entity": {"type": "managed-endpoint", "id": obj["id"], "name": obj["name"]}, "operation": "addresses"}
-
-        return self._mutate("set endpoint addresses %s" % endpoint, "update address inventory", write)
-
     def endpoint_addresses(self, name: str) -> list[dict]:
         obj = self.require_object(name)
         rows = []
@@ -2748,6 +2945,10 @@ class ControlPlane:
 
     def _retire_client_owned_state(self, client_id: str) -> list[str]:
         """Release reservations and delete Agent-owned published services for a client."""
+        from drlink_web_publication import assert_not_moving
+        assert_not_moving(self,owner_id=client_id)
+        self.conn.execute("DELETE FROM system_meta WHERE key IN (?,?)", (
+            AGENT_PLATFORM_KEY + client_id, AGENT_EXECUTION_KEY + client_id))
         cleaned: list[str] = []
         pubs = list(
             self.conn.execute(
@@ -2948,39 +3149,6 @@ class ControlPlane:
                 confirm=confirm,
             )
 
-    def set_client_label(self, selector: str, label: str) -> dict:
-        client = self.require_client(selector)
-
-        def write():
-            self.conn.execute(
-                "UPDATE clients SET label = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (label, utc_now_iso(), client["id"]),
-            )
-            ep = self.conn.execute(
-                "SELECT o.id FROM objects o JOIN managed_endpoints e ON e.object_id = o.id WHERE e.client_id = ?",
-                (client["id"],),
-            ).fetchone()
-            if ep and label and NAME_RE.fullmatch(label) and not self.get_object(label):
-                self.conn.execute(
-                    "UPDATE objects SET name = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                    (label, utc_now_iso(), ep["id"]),
-                )
-            return {"entity": {"type": "client", "id": client["id"]}, "operation": "label"}
-
-        return self._mutate("set client %s label" % selector, "set label", write)
-
-    def set_client_description(self, selector: str, text: str) -> dict:
-        client = self.require_client(selector)
-
-        def write():
-            self.conn.execute(
-                "UPDATE clients SET description = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (text, utc_now_iso(), client["id"]),
-            )
-            return {"entity": {"type": "client", "id": client["id"]}, "operation": "description"}
-
-        return self._mutate("set client %s description" % selector, "set description", write)
-
     def set_client_tag(self, selector: str, key: str, value: str) -> dict:
         client = self.require_client(selector)
         key = str(key or "").strip()
@@ -2996,18 +3164,6 @@ class ControlPlane:
             return {"entity": {"type": "client", "id": client["id"]}, "operation": "tag"}
 
         return self._mutate("set client tag", "set tag", write)
-
-    def unset_client_tag(self, selector: str, key: str) -> dict:
-        client = self.require_client(selector)
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM client_tags WHERE client_id = ? AND key = ?",
-                (client["id"], key),
-            )
-            return {"entity": {"type": "client", "id": client["id"]}, "operation": "untag"}
-
-        return self._mutate("unset client tag", "unset tag", write)
 
     # --- client groups ----------------------------------------------------
     def set_client_group(self, name: str, description: Optional[str] = None) -> dict:
@@ -3058,52 +3214,286 @@ class ControlPlane:
 
         return self._mutate("set client-group member", "add client group member", write)
 
-    def unset_client_group_member(self, group: str, client_sel: str) -> dict:
-        grp = self.conn.execute(
-            "SELECT * FROM client_groups WHERE name = ? COLLATE NOCASE", (group,)
-        ).fetchone()
-        if grp is None:
-            raise ControlPlaneError("Client Group not found: %s" % group)
-        client = self.require_client(client_sel)
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM client_group_members WHERE group_id = ? AND client_id = ?",
-                (grp["id"], client["id"]),
-            )
-            return {"entity": {"type": "client-group", "id": grp["id"]}, "operation": "remove-member"}
-
-        return self._mutate("unset client-group member", "remove client group member", write)
-
-    def unset_client_group(self, name: str) -> dict:
-        grp = self.conn.execute(
-            "SELECT * FROM client_groups WHERE name = ? COLLATE NOCASE", (name,)
-        ).fetchone()
-        if grp is None:
-            raise ControlPlaneError("Client Group not found: %s" % name)
-        refs = self.conn.execute(
-            "SELECT r.name FROM ai_rule_targets t JOIN ai_access_rules r ON r.id = t.rule_id "
-            "WHERE t.target_kind = 'client-group' AND t.target_id = ?",
-            (grp["id"],),
-        ).fetchall()
-        if refs:
-            raise ControlPlaneError(
-                "Cannot remove Client Group %s.\nReferenced by:\n%s\n\nNo changes were applied."
-                % (name, "\n".join("  ai-access %s" % r["name"] for r in refs))
-            )
-
-        from drlink_references import assert_unreferenced
-        assert_unreferenced(self.conn, "client_group", grp["id"])
-
-        def write():
-            assert_unreferenced(self.conn, "client_group", grp["id"])
-            self.conn.execute("DELETE FROM client_group_members WHERE group_id = ?", (grp["id"],))
-            self.conn.execute("DELETE FROM client_groups WHERE id = ?", (grp["id"],))
-            return {"entity": {"type": "client-group", "id": grp["id"], "name": name}, "operation": "delete"}
-
-        return self._mutate("unset client-group %s" % name, "delete client group", write)
-
     # --- published services / presets -------------------------------------
+    def review_web_name(self, owner_id: str, name: str, hostname: Optional[str]):
+        """Ask DNS about a name that is about to be given; None when the present name stays."""
+        import drlink_web_names as web_names
+
+        old = self.conn.execute(
+            "SELECT id,publication_intent_json FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE "
+            "AND released=0 AND publication_mode='fqdn'", (owner_id, name)).fetchone()
+        if old is not None:
+            intent = json.loads(old["publication_intent_json"])
+            if hostname is None or (hostname == "auto" and intent.get("hostname_intent") == "auto"):
+                return None
+        try:
+            return web_names.review(self, owner_id, name, hostname, existing=old["id"] if old else None)
+        except (OSError, ValueError) as exc:
+            raise ControlPlaneError(str(exc)) from exc
+
+    def reserve_pending_web_publication(
+        self, client_sel: str, name: str, *, destination: str, service: str,
+        enabled: bool, application: Optional[str] = None,
+        hostname: Optional[str] = None, public_scheme: Optional[str] = None,
+        tls_mode: Optional[str] = None, expected_version: Optional[dict] = None,
+        expected_epoch: Optional[str] = None, assigned_hostname: Optional[str] = None,
+        expected_selector: Optional[dict] = None,
+        expected_prior_selector: Optional[dict] = None,
+        origin_fields: Optional[dict] = None,
+        origin_contract: bool = False,
+        name_review=None,
+        enrollment: Optional[str] = None,
+    ) -> dict:
+        """Publish by hostname, or change such a publication, in one transaction.
+
+        ``name_review`` is what DNS said about the names this request may get
+        (``drlink_web_names.review``). A caller that holds a lock asks before it
+        takes the lock; otherwise it is asked here, before the transaction.
+        A Port service is moved by ``drlink_web_publication.start_move`` instead.
+        ``enrollment`` is the one that these names were promised to when it was issued.
+        """
+        from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+        from frp_server_config import load_config
+        from frp_hostname import normalize_public_hostname, WEB_ORIGIN_FIELDS, normalize_web_origin_fields
+        from frp_frontend import web_ingress_reserved_hosts
+        import drlink_web_names as web_names
+
+        name = _validate_name(name, "Remote Service name")
+        if type(enabled) is not bool:
+            raise ControlPlaneError("Remote Service enabled must be boolean")
+        if any(value is not None and not isinstance(value, str)
+               for value in (application, hostname, public_scheme, tls_mode, assigned_hostname)):
+            raise ControlPlaneError("Web publication fields must be strings")
+        if assigned_hostname is not None and (hostname != "auto" or expected_version is None or expected_epoch is None):
+            raise ControlPlaneError("Restoring an automatic FQDN requires auto intent and reviewed publication version/epoch")
+        if expected_selector is not None:
+            from drlink_mgmt_sync import validate_pending_web_selector_review
+            validate_pending_web_selector_review(expected_selector)
+            if expected_version is None or expected_epoch is None:
+                raise ControlPlaneError("FQDN selector review requires publication version and Server epoch")
+        if expected_prior_selector is not None and (expected_version is None or expected_epoch is None):
+            raise ControlPlaneError("Prior FQDN selector review requires publication version and Server epoch")
+        owner_id = self.require_client(client_sel)["id"]
+        receipt = {}
+        if name_review is None and assigned_hostname is None:
+            name_review = self.review_web_name(owner_id, name, hostname)
+
+        def canonical(value):
+            try:
+                return normalize_public_hostname(value)
+            except (TypeError, ValueError) as exc:
+                raise ControlPlaneError(str(exc)) from exc
+
+        def write():
+            nonlocal receipt
+            owner = self.conn.execute("SELECT * FROM clients WHERE id=?", (owner_id,)).fetchone()
+            if owner is None or (owner["trust_status"] or "trusted") != "trusted" or str(owner["status"]).lower() in ("retired","removed","deleted"):
+                raise ControlPlaneError("Managed Host is not eligible for publication")
+            old = self.conn.execute(
+                "SELECT * FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE",
+                (owner_id, name)).fetchone()
+            if expected_epoch is not None:
+                from drlink_mgmt_sync import _check_pending_web_epoch
+                _check_pending_web_epoch(self, expected_epoch)
+            if expected_version is not None:
+                from drlink_mgmt_sync import _parse_expected_publication_version, _check_expected_publication_version
+                _check_expected_publication_version(_parse_expected_publication_version(expected_version),
+                    old if old is not None and not old["released"] else None)
+            if old is not None and not old["released"] and old["publication_mode"] != "fqdn":
+                raise ControlPlaneError(
+                    "Remote Service %s already uses a Port. On the Server move it: set managed-host %s remote-service %s "
+                    "move start hostname <FQDN|auto>" % (old["name"], owner["label"] or owner_id, old["name"]))
+            if self.conn.execute("SELECT 1 FROM managed_remote_service_requests WHERE client_id=? "
+                    "AND name=? COLLATE NOCASE AND status='PENDING'", (owner_id,name)).fetchone():
+                raise ControlPlaneError("Pending managed request conflicts with FQDN reservation")
+            if self.conn.execute("SELECT 1 FROM port_reservations WHERE released=0 AND "
+                    "client_id=? AND service_name=? COLLATE NOCASE", (owner_id,name)).fetchone():
+                raise ControlPlaneError("Pending FQDN conflicts with existing port reservation")
+            if old is not None and old["released"]:
+                # What a deleted Port service left behind does not hold its name. The new one has an
+                # identity of its own, so a late repeat of the deletion does not match it.
+                self.conn.execute("DELETE FROM published_services WHERE id=?", (old["id"],))
+                old = None
+            from drlink_mgmt_sync import assert_prior_pending_web_selector
+            assert_prior_pending_web_selector(self,old,expected_prior_selector)
+            prior = json.loads(old["publication_intent_json"]) if old else {}
+            if old and not isinstance(prior, dict):
+                raise ControlPlaneError("Invalid stored web publication intent")
+            old_origin = {k:prior[k] for k in WEB_ORIGIN_FIELDS if k in prior}
+            if (old_origin or origin_fields is not None) and origin_contract is not True:
+                raise ControlPlaneError("Server requires reviewed origin intent capability; upgrade the Agent")
+            target = resolve_authoritative_remote_target(self, destination=destination,
+                owner_client_id=owner_id, service_name=service)
+            sobj = target["service_object"]
+            if expected_selector is not None:
+                from drlink_mgmt_sync import pending_web_destination_review, pending_web_service_review
+                actual_selector = {"service":pending_web_service_review(sobj),
+                    "destination":pending_web_destination_review(self,owner_id,destination,resolved=target)}
+                if actual_selector != expected_selector:
+                    raise ControlPlaneError("PUBLICATION_CONFLICT: FQDN selector changed after review; no changes applied")
+            from drlink_mgmt_sync import conflicting_remote_service_binding
+            duplicate = conflicting_remote_service_binding(self, owner_id=owner_id, name=name,
+                            destination=destination, service=service, service_object_id=sobj["id"], target=target)
+            if duplicate:
+                raise ControlPlaneError("Destination and Service binding already uses Remote Service %s" % duplicate)
+            app = application if application is not None else prior.get("application", sobj["application"])
+            if sobj["type"] != "tcp" or app not in ("http", "https"):
+                raise ControlPlaneError("FQDN publication requires explicit HTTP/HTTPS ordinary TCP intent")
+            scheme = public_scheme if public_scheme is not None else prior.get("public_scheme", app)
+            if tls_mode is not None:
+                tls = tls_mode
+            elif old and scheme == prior.get("public_scheme"):
+                tls = prior.get("tls_mode")
+            else:
+                tls = "server" if scheme == "https" else None
+            if scheme not in ("http","https") or (scheme == "http" and tls is not None) or (
+                    scheme == "https" and tls not in ("server","passthrough")) or (
+                    tls == "passthrough" and app != "https"):
+                raise ControlPlaneError("Invalid public scheme/TLS mode for origin application")
+            # A plaintext frontend over a TLS origin is not implicitly selected.
+            if (app == "https" and scheme == "http" and public_scheme != "http"
+                    and not (prior.get("application") == "https" and prior.get("public_scheme") == "http")):
+                raise ControlPlaneError("HTTPS origin requires explicit HTTP public scheme")
+            if hostname == "none":
+                raise ControlPlaneError("FQDN publication requires a hostname")
+            cfg_path = Path(self.root or "/") / "etc/drlink/config.json"
+            try:
+                cfg = load_config(cfg_path)
+                reserved = web_ingress_reserved_hosts(self,config=cfg)
+            except Exception as exc:
+                raise ControlPlaneError("Cannot validate Server publication domain/control identities") from exc
+            def unavailable(candidate):
+                return candidate in reserved or self.conn.execute(
+                    "SELECT 1 FROM published_services WHERE public_hostname=? COLLATE NOCASE "
+                    "AND released=0 AND id<>? LIMIT 1",
+                    (candidate, old["id"] if old else "")).fetchone() is not None
+
+            if assigned_hostname is not None:
+                # Export/restore must retain the reviewed assignment, even if
+                # the configured automatic publication domain has changed.
+                # Never replace an unavailable assignment with a fresh one.
+                assigned = canonical(assigned_hostname)
+                own = {n["hostname"] for n in (web_names.names(self).get(old["id"] if old else "") or {}).get("previous", ())}
+                if not assigned or assigned != assigned_hostname or (assigned not in own and unavailable(assigned)):
+                    raise ControlPlaneError("Assigned automatic FQDN is invalid, reserved or already assigned")
+                host_intent = "auto"
+            elif old and (hostname is None or (hostname == "auto" and prior.get("hostname_intent") == "auto")):
+                assigned, host_intent = old["public_hostname"], prior["hostname_intent"]
+                if unavailable(assigned):
+                    raise ControlPlaneError("Existing FQDN now conflicts with Server control identity")
+            else:
+                try:
+                    assigned,host_intent=web_names.choose(self,owner_id,name,
+                        config=cfg,hostname=hostname,existing=old["id"] if old else None,reviewed=name_review,
+                        enrollment=enrollment)
+                except ValueError as exc:
+                    raise ControlPlaneError(str(exc)) from exc
+            try:
+                origin = normalize_web_origin_fields({**old_origin,**(origin_fields or {})},
+                    application=app,tls_mode=tls)
+                if origin.get("origin_trust_ref") and origin.get("origin_trust_ref") != old_origin.get("origin_trust_ref"):
+                    from drlink_mcp_tls import _read_reviewed_origin_trust, McpTlsError
+                    try:
+                        _read_reviewed_origin_trust(self.root,origin["origin_trust_ref"])
+                    except McpTlsError as exc:
+                        raise ValueError(str(exc)) from exc
+            except (ValueError,TypeError) as exc:
+                raise ControlPlaneError(str(exc)) from exc
+            intent = {"application":app,"public_scheme":scheme,"tls_mode":tls,
+                      "hostname_intent":host_intent,"desired_enabled":enabled,**origin}
+            raw = json.dumps(intent, sort_keys=True, separators=(",",":"))
+            sid = old["id"] if old else _new_id("svc")
+            receipt = {"id":sid,"name":old["name"] if old else name,
+                       "generation":int(old["row_version"]) if old else 1,"public_hostname":assigned,
+                       "public_port":None,"publication_mode":"fqdn","state":"PENDING_INGRESS",**intent}
+            if expected_epoch is not None:
+                receipt["server_epoch"] = expected_epoch
+            if name_review is not None and name_review.checked and assigned in name_review.verdicts:
+                verdict = name_review.verdict(assigned)
+                receipt["dns"] = {"state":verdict["state"],"detail":verdict["detail"],
+                                  "advice":web_names.advice(verdict,cfg)}
+            meta = self.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?", (sid,)).fetchone()
+            if old and meta and old["publication_intent_json"] == raw and old["public_hostname"] == assigned and (
+                old["target_host"],old["target_port"],old["target_mode"],meta["service_object_id"],
+                meta["destination_name"],meta["destination_client_id"]) == (
+                target["target_host"],target["target_port"],target["target_mode"],sobj["id"],
+                destination,target.get("destination_client_id")):
+                raise NoOpMutation("Pending web publication unchanged")
+            now = utc_now_iso()
+            if old:
+                receipt["generation"] += 1
+                if assigned != old["public_hostname"]:
+                    from drlink_web_publication import publishing_enabled
+                    web_names.replace(self,sid,old["public_hostname"],assigned,now=int(time.time()),
+                                      keep=bool(prior.get("desired_enabled")) and publishing_enabled(self.root))
+                    kept = web_names.names(self)[sid]["previous"]
+                    if kept:
+                        receipt["previous_hostname"] = kept[0]["hostname"]
+                self.conn.execute("UPDATE published_services SET target_host=?,target_port=?,target_mode=?,"
+                    "public_hostname=?,publication_intent_json=?,row_version=row_version+1,updated_at=? WHERE id=?",
+                    (target["target_host"],target["target_port"],target["target_mode"],assigned,raw,now,sid))
+            else:
+                from drlink_runtime_policy import service_sharing_connection_name
+                other = service_sharing_connection_name(self, owner_id, name)
+                if other:
+                    raise ControlPlaneError(
+                        "The names %s and %s are too alike: both Remote Services would use the same connection name. "
+                        "Choose another name" % (name, other))
+                self.conn.execute("INSERT INTO published_services(id,client_id,name,service_type,target_mode,"
+                    "target_host,target_port,public_hostname,enabled,released,publication_mode,publication_intent_json,"
+                    "created_at,updated_at) VALUES(?,?,?,'tcp',?,?,?,?,0,0,'fqdn',?,?,?)",
+                    (sid,owner_id,name,target["target_mode"],target["target_host"],target["target_port"],assigned,raw,now,now))
+            self.conn.execute("INSERT OR REPLACE INTO remote_service_meta(service_id,status,pool_class,service_object_id,"
+                "destination_name,destination_client_id,pending_allocation,delete_pending,reason,runtime_verified) "
+                "VALUES(?,'DEGRADED','normal',?,?,?,1,0,'Shared web ingress not qualified.',0)",
+                (sid,sobj["id"],destination,target.get("destination_client_id")))
+            return {"entity":{"type":"published-service","id":sid,"name":name},"operation":"reserve-fqdn",
+                    "after":"Hostname %s; no public port" % assigned}
+        try:
+            self._mutate("reserve pending web publication %s" % name, "reserve pending web publication", write)
+        except NoOpMutation:
+            return receipt
+        return receipt
+
+    def cancel_pending_web_publication(self, client_id: str, name: str, *, expected_version: dict,
+                                       expected_epoch: str, expected_prior_selector: Optional[dict] = None,
+                                       origin_contract: bool = False) -> dict:
+        """Remove a service that is published by hostname, under mandatory publication CAS."""
+        from drlink_mgmt_sync import _parse_expected_publication_version, _check_expected_publication_version
+        from drlink_v24 import validate_public_name
+        name = validate_public_name(name, "Remote Service name")
+        expected = _parse_expected_publication_version(expected_version)
+        if expected["id"] is None:
+            raise ControlPlaneError("Cancellation requires an observed pending publication identity")
+        result = {"state":"CANCELLED","id":expected["id"],"name":name}
+
+        def write():
+            from drlink_mgmt_sync import _require_managed_host, _check_pending_web_epoch
+            _require_managed_host(self, client_id)
+            _check_pending_web_epoch(self, expected_epoch)
+            row = self.conn.execute("SELECT * FROM published_services WHERE client_id=? "
+                "AND name=? COLLATE NOCASE AND released=0", (client_id,name)).fetchone()
+            _check_expected_publication_version(expected, row)
+            if row["publication_mode"] != "fqdn" or row["enabled"] or row["public_port"] is not None:
+                raise ControlPlaneError("Only a service published by hostname can be removed this way")
+            from frp_hostname import WEB_ORIGIN_FIELDS
+            prior=json.loads(row["publication_intent_json"])
+            if any(k in prior for k in WEB_ORIGIN_FIELDS) and origin_contract is not True:
+                raise ControlPlaneError("Server requires reviewed origin intent capability; upgrade the Agent")
+            from drlink_mgmt_sync import assert_prior_pending_web_selector
+            assert_prior_pending_web_selector(self,row,expected_prior_selector)
+            if self.conn.execute("SELECT 1 FROM port_reservations WHERE released=0 AND "
+                    "(service_id=? OR (client_id=? AND service_name=? COLLATE NOCASE))",
+                    (row["id"],client_id,row["name"])).fetchone():
+                raise ControlPlaneError("Pending FQDN has an unexpected port reservation")
+            self.conn.execute("DELETE FROM published_services WHERE id=?", (row["id"],))
+            from drlink_web_names import forget
+            forget(self.conn, row["id"])
+            return {"entity":{"type":"published-service","id":row["id"],"name":row["name"]},
+                    "operation":"cancel-fqdn","after":"Hostname publication removed"}
+        self._mutate("cancel pending web publication %s" % name, "cancel pending web publication", write)
+        return result
+
     def set_published_service(
         self,
         client_sel: str,
@@ -3122,14 +3512,16 @@ class ControlPlane:
         name = str(name or "").strip()
         if not name:
             raise ControlPlaneError("Published Service name is required")
-        refresh_sni = False
 
         def write():
-            nonlocal refresh_sni
             existing = self.conn.execute(
                 "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
                 (client["id"], name),
             ).fetchone()
+            if self.conn.execute(
+                    "SELECT 1 FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE "
+                    "AND publication_mode='fqdn'", (client["id"], name)).fetchone():
+                raise ControlPlaneError("Pending FQDN publication cannot use the legacy port setter")
             now = utc_now_iso()
             stype = (service_type or (existing["service_type"] if existing else "tcp")).lower()
             if stype not in ("ssh", "http", "https", "tcp"):
@@ -3158,51 +3550,18 @@ class ControlPlane:
             # Unchanged legacy stored values are grandfathered so an unrelated
             # edit cannot make an otherwise recoverable row unusable.
             if hostname and (existing is None or existing["public_hostname"] != hostname):
-                control_names = set()
+                from frp_frontend import web_ingress_reserved_hosts
+                from frp_server_config import load_config
                 config_path = Path(self.root or "/") / "etc/drlink/config.json"
-                if config_path.is_file():
-                    from frp_server_config import load_config
-                    try:
-                        config = load_config(config_path)
-                        for value in (config.get("public_ip"), config.get("public_host"), config.get("public_hostname"),
-                                      config.get("bootstrap_hostname")):
-                            if value:
-                                try:
-                                    normalized = _normalize_public_hostname(value)
-                                except (ControlPlaneError, ValueError):
-                                    continue
-                                if normalized:
-                                    control_names.add(normalized)
-                    except Exception as exc:
-                        raise ControlPlaneError(
-                            "Cannot validate Remote Service hostname while server hostname configuration is unreadable"
-                        ) from exc
                 try:
-                    import drlink_mcp_tls
-                    mcp_hostname = drlink_mcp_tls.load_state(self).get("hostname")
-                    if mcp_hostname:
-                        normalized = _normalize_public_hostname(mcp_hostname)
-                        if normalized:
-                            control_names.add(normalized)
-                except (ControlPlaneError, ValueError):
-                    raise
-                except Exception as exc:
+                    config = load_config(config_path) if config_path.is_file() else {}
+                    reserved = web_ingress_reserved_hosts(self, config=config, include_legacy_routes=False)
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    raise ControlPlaneError("Cannot validate Remote Service hostname authority inventory") from exc
+                if hostname in reserved:
                     raise ControlPlaneError(
-                        "Cannot validate Remote Service hostname while MCP hostname state is unreadable"
-                    ) from exc
-                if hostname in control_names:
-                    raise ControlPlaneError(
-                        "Public hostname %s is reserved for a server control endpoint" % hostname
+                        "Public hostname %s is reserved for a server control endpoint or external ingress endpoint" % hostname
                     )
-            refresh_sni = bool(
-                (existing and existing["public_hostname"])
-                or hostname
-            ) and (
-                existing is None
-                or existing["public_hostname"] != hostname
-                or int(existing["enabled"]) != int(bool(en))
-                or int(existing["public_port"] or 0) != int(rport)
-            )
             if hostname:
                 conflict = self.conn.execute(
                     "SELECT name FROM published_services WHERE public_hostname=? COLLATE NOCASE "
@@ -3216,6 +3575,9 @@ class ControlPlane:
             if rport is None:
                 rport = self._allocate_port(client["id"], name)
             if existing:
+                if existing["public_port"] != rport:
+                    from drlink_web_publication import assert_not_moving
+                    assert_not_moving(self,owner_id=client["id"],publication_id=existing["id"])
                 unchanged = (
                     existing["service_type"] == stype
                     and existing["target_mode"] == mode
@@ -3258,11 +3620,6 @@ class ControlPlane:
             return {"entity": {"type": "published-service", "id": sid, "name": name}, "operation": "set"}
 
         result = self._mutate("set published-service %s" % name, "set published service", write)
-        if refresh_sni:
-            if self._batch_mode:
-                self._service_sni_refresh_pending = True
-            else:
-                self._refresh_service_sni_routes()
         return result
 
     def _allocate_port(self, client_id: str, service_name: str) -> int:
@@ -3270,48 +3627,9 @@ class ControlPlane:
         used |= {r[0] for r in self.conn.execute("SELECT public_port FROM published_services WHERE public_port IS NOT NULL AND released = 0")}
         for port in range(6000, 6099):
             if port not in used:
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO port_reservations(public_port, client_id, service_id, service_name, released, created_at) "
-                    "VALUES (?, ?, '', ?, 0, ?)",
-                    (port, client_id, service_name, utc_now_iso()),
-                )
+                reserve_public_port(self.conn, port, client_id, "", service_name)
                 return port
         raise ControlPlaneError("no public ports remaining")
-
-    def unset_published_service(self, client_sel: str, name: str, *, release: bool = True) -> dict:
-        client = self.require_client(client_sel)
-        refresh_sni = False
-
-        def write():
-            nonlocal refresh_sni
-            existing = self.conn.execute(
-                "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
-                (client["id"], name),
-            ).fetchone()
-            if existing is None:
-                raise ControlPlaneError("Published Service not found: %s" % name)
-            refresh_sni = bool(existing["public_hostname"])
-            if release:
-                if existing["public_port"]:
-                    self.conn.execute(
-                        "UPDATE port_reservations SET released = 1 WHERE public_port = ?",
-                        (existing["public_port"],),
-                    )
-                self.conn.execute("DELETE FROM published_services WHERE id = ?", (existing["id"],))
-            else:
-                self.conn.execute(
-                    "UPDATE published_services SET enabled = 0, updated_at = ? WHERE id = ?",
-                    (utc_now_iso(), existing["id"]),
-                )
-            return {"entity": {"type": "published-service", "id": existing["id"], "name": name}, "operation": "unset"}
-
-        result = self._mutate("unset published-service %s" % name, "unset published service", write)
-        if refresh_sni:
-            if self._batch_mode:
-                self._service_sni_refresh_pending = True
-            else:
-                self._refresh_service_sni_routes()
-        return result
 
     def set_published_service_enabled(self, client_sel: str, name: str, enabled: bool) -> dict:
         return self.set_published_service(client_sel, name, enabled=enabled)
@@ -3354,66 +3672,20 @@ class ControlPlane:
             lines.append("Via              : %s" % endpoint_name)
         lines.append("Public Port      : %s" % (svc["public_port"] or "-"))
         lines.append("Public Hostname  : %s" % (svc["public_hostname"] or "-"))
-        lines.append("Status           : %s" % ("Enabled" if svc["enabled"] else "Disabled"))
+        if "publication_mode" in svc.keys() and svc["publication_mode"] == "fqdn":
+            intent = json.loads(svc["publication_intent_json"])
+            lines.extend([
+                "Publication      : FQDN (reservation)",
+                "Application      : %s" % intent["application"],
+                "Public Scheme    : %s" % intent["public_scheme"],
+                "TLS Mode         : %s" % (intent["tls_mode"] or "-"),
+                "Desired State    : %s" % ("Enabled" if intent["desired_enabled"] else "Disabled"),
+                "Status           : %s" % __import__("drlink_web_publication").status(self).get(
+                    svc["id"], ("PENDING_INGRESS", ""))[0],
+            ])
+        else:
+            lines.append("Status           : %s" % ("Enabled" if svc["enabled"] else "Disabled"))
         return "\n".join(lines) + "\n"
-
-    def set_service_preset(self, name: str, **fields) -> dict:
-        name = _validate_name(name, "Service Preset name")
-
-        def write():
-            existing = self.conn.execute(
-                "SELECT * FROM service_presets WHERE name = ? COLLATE NOCASE", (name,)
-            ).fetchone()
-            now = utc_now_iso()
-            stype = fields.get("service_type") or fields.get("type")
-            mode = fields.get("target_mode")
-            port = fields.get("target_port")
-            desc = fields.get("description")
-            if existing:
-                self.conn.execute(
-                    "UPDATE service_presets SET service_type = COALESCE(?, service_type), "
-                    "target_mode = COALESCE(?, target_mode), target_port = COALESCE(?, target_port), "
-                    "description = COALESCE(?, description), row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                    (stype, mode, port, desc, now, existing["id"]),
-                )
-                return {"entity": {"type": "service-preset", "id": existing["id"], "name": name}, "operation": "update"}
-            pid = _new_id("prst")
-            self.conn.execute(
-                "INSERT INTO service_presets(id, name, service_type, target_mode, target_port, description, row_version, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
-                (pid, name, stype, mode, port, desc or "", now, now),
-            )
-            return {"entity": {"type": "service-preset", "id": pid, "name": name}, "operation": "create"}
-
-        return self._mutate("set service-preset %s" % name, "set service preset", write)
-
-    def unset_service_preset(self, name: str) -> dict:
-        existing = self.conn.execute(
-            "SELECT * FROM service_presets WHERE name = ? COLLATE NOCASE", (name,)
-        ).fetchone()
-        if existing is None:
-            raise ControlPlaneError("Service Preset not found: %s" % name)
-
-        def write():
-            self.conn.execute("DELETE FROM service_presets WHERE id = ?", (existing["id"],))
-            return {"entity": {"type": "service-preset", "id": existing["id"], "name": name}, "operation": "delete"}
-
-        return self._mutate("unset service-preset %s" % name, "delete service preset", write)
-
-    def apply_preset_to_new_service(self, client_sel: str, service_name: str, preset_name: str) -> dict:
-        preset = self.conn.execute(
-            "SELECT * FROM service_presets WHERE name = ? COLLATE NOCASE", (preset_name,)
-        ).fetchone()
-        if preset is None:
-            raise ControlPlaneError("Service Preset not found: %s" % preset_name)
-        return self.set_published_service(
-            client_sel,
-            service_name,
-            service_type=preset["service_type"],
-            target_mode=preset["target_mode"],
-            target_port=preset["target_port"],
-            from_preset=preset["name"],
-        )
 
     # --- network policy ---------------------------------------------------
     def _get_rule(self, plane: str, name: str) -> Optional[sqlite3.Row]:
@@ -3491,183 +3763,6 @@ class ControlPlane:
     def set_rule_source(self, plane: str, name: str, token: str) -> dict:
         self.set_rule(plane, name)
         return self._assign_rule_ref(plane, name, "source", token)
-
-    def set_rule_destination(self, plane: str, name: str, token: str) -> dict:
-        self.set_rule(plane, name)
-        return self._assign_rule_ref(plane, name, "destination", token)
-
-    def set_rule_service(self, plane: str, name: str, protocol: str, port: int) -> dict:
-        self.set_rule(plane, name)
-        rule = self._require_rule(plane, name)
-        proto = str(protocol or "").strip().lower()
-        if proto in ("https",):
-            proto = "tcp"
-            port = int(port or 443)
-        elif proto in ("http",):
-            proto = "tcp"
-            port = int(port or 80)
-        elif proto not in ("tcp", "udp"):
-            raise ControlPlaneError("protocol must be tcp or udp (http/https accepted)")
-        port = int(port)
-
-        def write():
-            self.conn.execute(
-                "INSERT OR IGNORE INTO rule_services(rule_id, protocol, port) VALUES (?, ?, ?)",
-                (rule["id"], proto, port),
-            )
-            self.conn.execute(
-                "UPDATE policy_rules SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (utc_now_iso(), rule["id"]),
-            )
-            return {"entity": {"type": "%s-access" % plane, "id": rule["id"], "name": name}, "operation": "set-service"}
-
-        return self._mutate("set %s-access service" % plane, "set rule service", write)
-
-    def set_rule_action(self, plane: str, name: str, action: str) -> dict:
-        self.set_rule(plane, name)
-        rule = self._require_rule(plane, name)
-        action = str(action or "").strip().lower()
-        if action not in ("allow", "deny"):
-            raise ControlPlaneError("action must be allow or deny")
-
-        def write():
-            self.conn.execute(
-                "UPDATE policy_rules SET action = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (action, utc_now_iso(), rule["id"]),
-            )
-            return {"entity": {"type": "%s-access" % plane, "id": rule["id"], "name": name}, "operation": "action"}
-
-        return self._mutate("set %s-access action" % plane, "set action", write)
-
-    def set_rule_description(self, plane: str, name: str, text: str) -> dict:
-        self.set_rule(plane, name)
-        rule = self._require_rule(plane, name)
-
-        def write():
-            self.conn.execute(
-                "UPDATE policy_rules SET description = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (text, utc_now_iso(), rule["id"]),
-            )
-            return {"entity": {"type": "%s-access" % plane, "id": rule["id"], "name": name}, "operation": "description"}
-
-        return self._mutate("set %s-access description" % plane, "set description", write)
-
-    def set_rule_expires(self, plane: str, name: str, token: str) -> dict:
-        """Set (24h / RFC3339 offset) or clear (never) the optional Rule expiry.
-
-        WHITELIST allow Rules only. A relative duration is resolved once, here, to a
-        UTC absolute time; nothing else about the Rule changes.
-        """
-        rule = self._require_rule(plane, name)
-        expires_at = _rule_expiry.parse_expires(token)  # ValueError -> nothing changes
-        import drlink_v24 as v24
-
-        if expires_at is not None:
-            if str(rule["action"]).lower() not in ("allow", "match"):
-                raise ControlPlaneError(
-                    "Only an allow Rule can expire. Use 'expires never' or change the action first."
-                )
-            if str(v24.get_access_policy(self, plane).get("mode") or "").lower() == "blacklist":
-                raise ControlPlaneError("A Rule in a BLACKLIST policy cannot expire.")
-
-        def write():
-            self.conn.execute(
-                "UPDATE policy_rules SET expires_at = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (expires_at, utc_now_iso(), rule["id"]),
-            )
-            return {
-                "entity": {"type": "%s-access" % plane, "id": rule["id"], "name": name},
-                "operation": "expires",
-                "before": _rule_expiry.row_expires_at(rule) or "permanent",
-                "after": expires_at or "permanent",
-            }
-
-        return self._mutate("set %s-access expires" % plane, "set rule expiry", write)
-
-    def set_rule_enabled(
-        self, plane: str, name: str, enabled: bool, *, confirm: Optional[bool] = None
-    ) -> dict:
-        rule = self._require_rule(plane, name)
-
-        def write():
-            self.conn.execute(
-                "UPDATE policy_rules SET enabled = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (1 if enabled else 0, utc_now_iso(), rule["id"]),
-            )
-            return {"entity": {"type": "%s-access" % plane, "id": rule["id"], "name": name}, "operation": "enable" if enabled else "disable"}
-
-        impact = None
-        if not enabled and bool(rule["enabled"]):
-            import drlink_v24 as v24
-
-            impact = v24.last_enabled_rule_mutation_impact(
-                self, plane, name, disabling=True
-            )
-
-        return self._mutate(
-            "set %s-access enabled" % plane,
-            "enable/disable rule",
-            write,
-            impact=impact,
-            confirm=confirm,
-        )
-
-    def move_rule(self, plane: str, name: str, *, before: Optional[str] = None, after: Optional[str] = None) -> dict:
-        rule = self._require_rule(plane, name)
-        other_name = before or after
-        other = self._require_rule(plane, other_name)
-
-        def write():
-            rules = list(
-                self.conn.execute(
-                    "SELECT id, position FROM policy_rules WHERE plane = ? ORDER BY position, name",
-                    (plane,),
-                )
-            )
-            ids = [r["id"] for r in rules]
-            ids.remove(rule["id"])
-            idx = ids.index(other["id"])
-            if before:
-                ids.insert(idx, rule["id"])
-            else:
-                ids.insert(idx + 1, rule["id"])
-            for i, rid in enumerate(ids, start=1):
-                self.conn.execute(
-                    "UPDATE policy_rules SET position = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                    (i * POSITION_STEP, utc_now_iso(), rid),
-                )
-            return {"entity": {"type": "%s-access" % plane, "id": rule["id"], "name": name}, "operation": "move"}
-
-        return self._mutate("set %s-access order" % plane, "move rule", write)
-
-    def unset_rule_ref(self, plane: str, name: str, field: str, token: str) -> dict:
-        rule = self._require_rule(plane, name)
-        kind, ref = self.resolve_ref(token)
-        table = "rule_sources" if field == "source" else "rule_destinations"
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM %s WHERE rule_id = ? AND ref_kind = ? AND ref_id = ?" % table,
-                (rule["id"], kind, ref["id"]),
-            )
-            return {"entity": {"type": "%s-access" % plane, "id": rule["id"], "name": name}, "operation": "unset-%s" % field}
-
-        return self._mutate("unset %s-access %s" % (plane, field), "unset rule ref", write)
-
-    def unset_rule_service(self, plane: str, name: str, protocol: str, port: int) -> dict:
-        rule = self._require_rule(plane, name)
-        proto = str(protocol).lower()
-        if proto in ("https", "http"):
-            proto = "tcp"
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM rule_services WHERE rule_id = ? AND protocol = ? AND port = ?",
-                (rule["id"], proto, int(port)),
-            )
-            return {"entity": {"type": "%s-access" % plane, "id": rule["id"], "name": name}, "operation": "unset-service"}
-
-        return self._mutate("unset %s-access service" % plane, "unset service", write)
 
     def unset_rule(
         self, plane: str, name: str, *, confirm: Optional[bool] = None
@@ -3861,11 +3956,12 @@ class ControlPlane:
         return out
 
     # --- evaluation -------------------------------------------------------
-    def _object_matches_ip(self, obj: sqlite3.Row, ip: str, *, role: str) -> bool:
+    def _object_matches_ip(self, obj: sqlite3.Row, ip: str, *, role: str, known: Optional[dict] = None) -> bool:
+        """``known`` holds the values of every object, for a caller that looks at all of them."""
         if obj["type"] == "managed_endpoint":
             # Managed Host participates as a Network Object for source and destination
             # where the context matrix allows it (Internet Access source; Remote Access both).
-            for addr in self.conn.execute(
+            for addr in known["addresses"].get(obj["id"], ()) if known is not None else self.conn.execute(
                 "SELECT address, scope, active FROM endpoint_addresses WHERE endpoint_object_id = ?",
                 (obj["id"],),
             ):
@@ -3874,7 +3970,7 @@ class ControlPlane:
                 if addr["address"] == ip:
                     return True
             return False
-        for val in self._object_values(obj["id"]):
+        for val in self._object_values(obj["id"]) if known is None else known["values"].get(obj["id"], ()):
             if obj["type"] == "host" and val == ip:
                 return True
             if obj["type"] == "network":
@@ -3887,20 +3983,21 @@ class ControlPlane:
                 return True
         return False
 
-    def _object_matches_host(self, obj: sqlite3.Row, host: str) -> bool:
+    def _object_matches_host(self, obj: sqlite3.Row, host: str, known: Optional[dict] = None) -> bool:
+        if obj["type"] not in ("fqdn", "host", "network"):
+            return False
         host_n = str(host).rstrip(".").lower()
+        values = self._object_values(obj["id"]) if known is None else known["values"].get(obj["id"], ())
         if obj["type"] == "fqdn":
-            return any(v.lower() == host_n for v in self._object_values(obj["id"]))
+            return any(v.lower() == host_n for v in values)
         if obj["type"] == "host":
-            return any(v == host for v in self._object_values(obj["id"]))
+            return any(v == host for v in values)
         if obj["type"] == "network":
             try:
                 ip = ipaddress.ip_address(host)
             except ValueError:
                 return False
-            return any(
-                ip in ipaddress.ip_network(v, strict=False) for v in self._object_values(obj["id"])
-            )
+            return any(ip in ipaddress.ip_network(v, strict=False) for v in values)
         return False
 
     def _object_matches_internet_destination(
@@ -3961,6 +4058,35 @@ class ControlPlane:
                 return True
         return False
 
+    def _ref_members(self, kind: str, ref_id: str) -> list:
+        """The objects that a Rule reference stands for."""
+        if kind == "object":
+            row = self.conn.execute("SELECT * FROM objects WHERE id = ?", (ref_id,)).fetchone()
+            return [row] if row else []
+        group = self.conn.execute("SELECT id FROM object_groups WHERE id = ?", (ref_id,)).fetchone()
+        return list(self._expand_group_members(group["id"], set())) if group else []
+
+    def managed_hosts_at(self, address: str) -> dict:
+        """{object id: name} of every Managed Host that the Server knows under this address."""
+        return {row["id"]: row["name"] for row in self.conn.execute(
+            "SELECT o.id, o.name FROM endpoint_addresses a JOIN objects o ON o.id = a.endpoint_object_id "
+            "WHERE a.address = ? AND a.active = 1 AND a.scope NOT IN ('loopback', 'link-local', 'special') "
+            "ORDER BY o.name", (address,))}
+
+    def _ref_covers_destination(self, kind: str, ref_id: str, address: str, named: Optional[sqlite3.Row]) -> bool:
+        """Whether a Rule destination covers one service host.
+
+        ``named`` is the host itself. A Managed Host is known by its identity: the address the Server saw it under
+        belongs to its site, and other Managed Hosts behind the same address are other hosts.
+        """
+        members = self._ref_members(kind, ref_id)
+        host = named is not None and named["type"] == "managed_endpoint"
+        return any(
+            (named is not None and obj["id"] == named["id"])
+            or (not (host and obj["type"] == "managed_endpoint")
+                and self._object_matches_ip(obj, address, role="destination"))
+            for obj in members)
+
     def _ref_contains_managed_endpoint(self, kind: str, ref_id: str) -> bool:
         """Return whether a Network selector contains a Managed Host leaf."""
         if kind == "object":
@@ -3973,18 +4099,6 @@ class ControlPlane:
             obj["type"] == "managed_endpoint"
             for obj in self._expand_group_members(grp["id"], set())
         )
-
-    def _ref_matches_host(self, kind: str, ref_id: str, host: str) -> bool:
-        if kind == "object":
-            obj = self.conn.execute("SELECT * FROM objects WHERE id = ?", (ref_id,)).fetchone()
-            return bool(obj) and self._object_matches_host(obj, host)
-        grp = self.conn.execute("SELECT * FROM object_groups WHERE id = ?", (ref_id,)).fetchone()
-        if not grp:
-            return False
-        for obj in self._expand_group_members(grp["id"], set()):
-            if self._object_matches_host(obj, host):
-                return True
-        return False
 
     def _ref_matches_internet_destination(
         self,
@@ -4025,19 +4139,24 @@ class ControlPlane:
         except Exception:
             return True
 
+    def _known_object_values(self) -> dict:
+        """Values and addresses of all objects, read once instead of once per object."""
+        known = {"values": {}, "addresses": {}}
+        for row in self.conn.execute("SELECT object_id, value FROM object_values ORDER BY object_id, value"):
+            known["values"].setdefault(row["object_id"], []).append(row["value"])
+        for row in self.conn.execute("SELECT endpoint_object_id, address, scope, active FROM endpoint_addresses"):
+            known["addresses"].setdefault(row["endpoint_object_id"], []).append(row)
+        return known
+
     def matching_objects_for_ip(self, ip: str, *, role: str) -> list[str]:
-        names = []
-        for obj in self.conn.execute("SELECT * FROM objects"):
-            if self._object_matches_ip(obj, ip, role=role):
-                names.append(obj["name"])
-        return names
+        known = self._known_object_values()
+        return [obj["name"] for obj in self.conn.execute("SELECT * FROM objects")
+                if self._object_matches_ip(obj, ip, role=role, known=known)]
 
     def matching_objects_for_host(self, host: str) -> list[str]:
-        names = []
-        for obj in self.conn.execute("SELECT * FROM objects"):
-            if self._object_matches_host(obj, host):
-                names.append(obj["name"])
-        return names
+        known = self._known_object_values()
+        return [obj["name"] for obj in self.conn.execute("SELECT * FROM objects")
+                if self._object_matches_host(obj, host, known)]
 
     def evaluate_remote_access(
         self, source_ip: str, destination: str, protocol: str, port: int, *, _ignore_expiry: bool = False
@@ -4058,6 +4177,10 @@ class ControlPlane:
         src_matches = self.matching_objects_for_ip(source_ip, role="source")
         dst_matches = self.matching_objects_for_ip(dest_ip, role="destination")
         dest_obj = self.get_object(destination)
+        if dest_obj and dest_obj["type"] == "managed_endpoint":
+            others = {row["name"] for row in self.conn.execute(
+                "SELECT name FROM objects WHERE type='managed_endpoint' AND id<>?", (dest_obj["id"],))}
+            dst_matches = [name for name in dst_matches if name not in others]
         if dest_obj and dest_obj["name"] not in dst_matches:
             dst_matches.append(dest_obj["name"])
         pol = get_access_policy(self, "remote")
@@ -4096,10 +4219,7 @@ class ControlPlane:
                     break
             dst_ok = False
             for s in self.conn.execute("SELECT ref_kind, ref_id FROM rule_destinations WHERE rule_id = ?", (rule_row["id"],)):
-                if self._ref_matches_ip(s["ref_kind"], s["ref_id"], dest_ip, role="destination"):
-                    dst_ok = True
-                    break
-                if dest_obj and s["ref_kind"] == "object" and s["ref_id"] == dest_obj["id"]:
+                if self._ref_covers_destination(s["ref_kind"], s["ref_id"], dest_ip, dest_obj):
                     dst_ok = True
                     break
             svc_ok = rule_matches_service(self, rule_row["id"], proto, port)
@@ -4139,6 +4259,82 @@ class ControlPlane:
             "effective": action,
         }
 
+    def compile_remote_access(self, destination: str, protocol: str, port: int) -> dict:
+        """``evaluate_remote_access`` for one service and every source at once.
+
+        Returns the source networks an enforcement point needs to reach the same
+        decision without the database: ``policy`` is ``open``, ``whitelist`` or
+        ``blacklist``; each source carries the time its Rule stops counting.
+        """
+        from drlink_v24 import get_access_policy, rule_matches_service
+
+        policy = get_access_policy(self, "remote")
+        if policy["mode"] is None:
+            closed = self._legacy_unmigrated("remote")
+            return {"policy": "whitelist" if closed else "open", "sources": []}
+        if str(policy["enforcement"]).strip().lower() == "disabled":
+            return {"policy": "open", "sources": []}
+        mode = str(policy["mode"]).strip().lower()
+        if mode not in ("whitelist", "blacklist"):
+            return {"policy": "whitelist", "sources": []}
+        named = self.get_object(destination)
+        address = destination
+        try:
+            address = str(ipaddress.ip_address(destination))
+        except ValueError:
+            if named and named["type"] == "managed_endpoint":
+                own = [a["address"] for a in self.endpoint_addresses(named["name"])
+                       if membership_eligible(a["address"]) and a["active"]]
+                address = own[0] if own else destination
+        wire = "tcp" if str(protocol).lower() in ("http", "https") else str(protocol).lower()
+        until_by_net = {}
+        for rule in self.conn.execute("SELECT * FROM policy_rules WHERE plane = 'remote' ORDER BY name"):
+            # An expired Rule stays listed with its time: it admits nothing new
+            # and does not end what it admitted. Disabling it does.
+            if not _rule_expiry.rule_in_effect(rule, ignore_expiry=True) or not rule_matches_service(
+                    self, rule["id"], wire, port):
+                continue
+            if not any(
+                self._ref_covers_destination(d["ref_kind"], d["ref_id"], address, named)
+                for d in self.conn.execute(
+                    "SELECT ref_kind, ref_id FROM rule_destinations WHERE rule_id = ?", (rule["id"],))
+            ):
+                continue
+            until = _rule_expiry.expires_epoch(rule)
+            for source in self.conn.execute(
+                "SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id = ?", (rule["id"],)
+            ):
+                for net in self._ref_networks(source["ref_kind"], source["ref_id"]):
+                    if net in until_by_net and (until is None or until_by_net[net] is None):
+                        until_by_net[net] = None
+                    else:
+                        until_by_net[net] = max(until, until_by_net.get(net, until)) if until is not None else None
+        return {"policy": mode, "sources": [
+            {"net": net, **({} if until is None else {"until": until})}
+            for net, until in sorted(until_by_net.items())
+        ]}
+
+    def _ref_networks(self, kind: str, ref_id: str) -> set:
+        """Every network ``_ref_matches_ip`` accepts for this reference."""
+        if kind == "object":
+            row = self.conn.execute("SELECT * FROM objects WHERE id = ?", (ref_id,)).fetchone()
+            members = [row] if row else []
+        else:
+            row = self.conn.execute("SELECT id FROM object_groups WHERE id = ?", (ref_id,)).fetchone()
+            members = self._expand_group_members(row["id"], set()) if row else []
+        networks = set()
+        for obj in members:
+            if obj["type"] == "managed_endpoint":
+                values = [a["address"] for a in self.conn.execute(
+                    "SELECT address, scope, active FROM endpoint_addresses WHERE endpoint_object_id = ?", (obj["id"],))
+                    if a["active"] and a["scope"] not in ("loopback", "link-local", "special")]
+            elif obj["type"] in ("host", "network"):
+                values = self._object_values(obj["id"])
+            else:
+                continue
+            networks.update(net for net in map(_network_text, values) if net)
+        return networks
+
     def _published_for_destination(self, dest_ip: str, proto: str, port: int, dest_obj: Optional[sqlite3.Row]) -> Optional[dict]:
         for svc in self.conn.execute(
             "SELECT * FROM published_services WHERE enabled = 1 AND released = 0"
@@ -4170,69 +4366,7 @@ class ControlPlane:
                 }
         return None
 
-    def format_remote_explain(self, result: dict) -> str:
-        lines = [
-            "Remote Access Policy Evaluation",
-            "",
-            "Source",
-            "------",
-            result["source_ip"],
-            "Matched:",
-        ]
-        if result["source_matches"]:
-            for name in result["source_matches"]:
-                lines.append("  %s" % name)
-        else:
-            lines.append("  (none)")
-        lines.extend(["", "Destination", "-----------", result["destination"], "Matched:"])
-        if result["destination_matches"]:
-            for name in result["destination_matches"]:
-                lines.append("  %s" % name)
-        else:
-            lines.append("  (none)")
-        lines.extend(["", "Service", "-------", "%s/%s" % (result["protocol"], result["port"]), "", "Rule Evaluation", "---------------"])
-        decided = False
-        for item in result["traces"]:
-            rule = item["rule"]
-            header = "#%s %s" % (rule["display_position"], rule["name"])
-            if not item["evaluated"]:
-                lines.append(header)
-                lines.append("  Not evaluated")
-                lines.append("")
-                continue
-            lines.append(header)
-            lines.append("  Source      %s" % ("MATCH" if item["source"] else "NO MATCH"))
-            lines.append("  Destination %s" % ("MATCH" if item["dest"] else "NO MATCH"))
-            lines.append("  Service     %s" % ("MATCH" if item["service"] else "NO MATCH"))
-            if item["source"] and item["dest"] and item["service"] and not decided:
-                lines.append("")
-                lines.append("FIRST COMPLETE MATCH")
-                lines.append("Action: %s" % rule["action"].upper())
-                decided = True
-            lines.append("")
-        pub = result.get("published")
-        lines.extend(["Published Service", "-----------------"])
-        if pub:
-            lines.append(pub["name"])
-            lines.append("Target Mode : %s" % pub["mode"])
-            if pub["mode"] == "SELF":
-                lines.append("Endpoint    : %s" % pub["endpoint"])
-            else:
-                lines.append("Via         : %s" % pub.get("via"))
-            lines.append("Public Port : %s" % pub.get("public_port"))
-        else:
-            lines.append("(none)")
-        lines.extend(
-            [
-                "",
-                "Final Result",
-                "------------",
-                result["action"] if not result["implicit"] else "implicit DENY",
-                "Reason: %s" % result["reason"],
-            ]
-        )
-        return "\n".join(lines) + "\n"
-
+    @coherent_read
     def evaluate_internet_access(
         self,
         source_ip: str,
@@ -4318,17 +4452,20 @@ class ControlPlane:
                 continue
             rule_rows.append(rule_row)
 
+        # The proxy knows its caller by the address only. It proves a Managed Host where the Rule names every
+        # Managed Host that has this address; another one behind the same router is another host.
+        at_address = self.managed_hosts_at(source_ip)
+
         def _rule_src_svc(rule_row):
             view = self._rule_view(rule_row)
-            src_ok = False
-            managed_source = False
-            for s in self.conn.execute(
-                "SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id = ?", (rule_row["id"],)
-            ):
-                if self._ref_contains_managed_endpoint(s["ref_kind"], s["ref_id"]):
-                    managed_source = True
-                if self._ref_matches_ip(s["ref_kind"], s["ref_id"], source_ip, role="source"):
-                    src_ok = True
+            members = [obj for s in self.conn.execute(
+                "SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id = ?", (rule_row["id"],)).fetchall()
+                for obj in self._ref_members(s["ref_kind"], s["ref_id"])]
+            named_hosts = {obj["id"] for obj in members if obj["type"] == "managed_endpoint"}
+            managed_source = bool(named_hosts)
+            src_ok = bool(at_address) and named_hosts.issuperset(at_address) or any(
+                obj["type"] != "managed_endpoint" and self._object_matches_ip(obj, source_ip, role="source")
+                for obj in members)
             svc_ok = rule_matches_service(self, rule_row["id"], proto, port)
             return view, src_ok, svc_ok, managed_source
 
@@ -4346,23 +4483,34 @@ class ControlPlane:
                     return True
             return False
 
+        # Reuse only within this evaluation, never across policy revisions or
+        # admission/expiry decisions. Both aggregate explanations and the
+        # candidate decisions consume exactly the same rule facts.
+        facts = [(row, _rule_src_svc(row)) for row in rule_rows]
+        destination_matches = {}
+
+        def matches_destination(row, candidate):
+            key = (row["id"], candidate)
+            if key not in destination_matches:
+                destination_matches[key] = _dest_ok(row, candidate)
+            return destination_matches[key]
+
         # Aggregate traces use hostname-level destination match (any candidate).
         traces = []
         matched = []
         ambiguous_managed_source_rules = []
-        for rule_row in rule_rows:
-            view, src_ok, svc_ok, managed_source = _rule_src_svc(rule_row)
+        for rule_row, (view, src_ok, svc_ok, managed_source) in facts:
             if normalized_candidates is None:
-                dst_ok = _dest_ok(rule_row, None)
+                dst_ok = matches_destination(rule_row, None)
             else:
                 dst_ok = False
                 for cand in normalized_candidates:
-                    if _dest_ok(rule_row, cand):
+                    if matches_destination(rule_row, cand):
                         dst_ok = True
                         break
                 # FQDN selectors match hostname without needing a candidate IP.
                 if not dst_ok and not is_ip_literal:
-                    dst_ok = _dest_ok(rule_row, None)
+                    dst_ok = matches_destination(rule_row, None)
             hit = bool(src_ok and dst_ok and svc_ok)
             managed_source_ambiguous = bool(
                 managed_source and not src_ok and dst_ok and svc_ok
@@ -4389,12 +4537,11 @@ class ControlPlane:
             for cand in normalized_candidates:
                 cand_matched = []
                 cand_ambiguous_managed_source = []
-                for rule_row in rule_rows:
-                    view, src_ok, svc_ok, managed_source = _rule_src_svc(rule_row)
+                for rule_row, (view, src_ok, svc_ok, managed_source) in facts:
                     # Per-candidate: Host/CIDR vs cand, or FQDN vs hostname (non-literal).
-                    dst_ok = _dest_ok(rule_row, cand)
+                    dst_ok = matches_destination(rule_row, cand)
                     if not dst_ok and not is_ip_literal:
-                        dst_ok = _dest_ok(rule_row, None)
+                        dst_ok = matches_destination(rule_row, None)
                     if src_ok and dst_ok and svc_ok:
                         cand_matched.append(view)
                     elif managed_source and dst_ok and svc_ok:
@@ -4452,6 +4599,8 @@ class ControlPlane:
                 "address; fail closed for rule(s): %s"
                 % ", ".join(m["name"] for m in ambiguous_managed_source_rules)
             )
+            if len(at_address) > 1:
+                reason += ". %s. %s" % (shared_address_text(source_ip, at_address.values()), SHARED_ADDRESS_NEXT)
         else:
             reason = "No enabled Internet Access rule matched (%s)" % (
                 "ALLOW" if pol["mode"] == "blacklist" else "DENY"
@@ -4479,7 +4628,21 @@ class ControlPlane:
             "implicit": winner is None,
             "reason": reason,
             "effective": action,
+            # Without its addresses a name cannot match these rules; with them it might.
+            "address_rules": bool(
+                action == "DENY" and normalized_candidates is None and str(pol["mode"]).lower() == "whitelist"
+                and str(pol["enforcement"]).lower() == "enabled" and any(
+                    src_ok and svc_ok and self._rule_has_address_destination(rule_row["id"])
+                    for rule_row, (_view, src_ok, svc_ok, _managed) in facts)),
         }
+
+    def _rule_has_address_destination(self, rule_id: str) -> bool:
+        for ref in self.conn.execute("SELECT ref_kind, ref_id FROM rule_destinations WHERE rule_id = ?", (rule_id,)).fetchall():
+            objects = (self.conn.execute("SELECT * FROM objects WHERE id = ?", (ref["ref_id"],)).fetchall()
+                       if ref["ref_kind"] == "object" else self._expand_group_members(ref["ref_id"], set()))
+            if any(obj["type"] != "fqdn" for obj in objects):
+                return True
+        return False
 
     def format_internet_explain(self, result: dict, *, dns: Optional[dict] = None) -> str:
         lines = [
@@ -4523,81 +4686,6 @@ class ControlPlane:
         lines.extend(["Final Result", "------------", result["action"], "Reason: %s" % result["reason"]])
         return "\n".join(lines) + "\n"
 
-    # --- fixed TCP --------------------------------------------------------
-    def set_fixed_tcp(self, name: str, *, dest_host: Optional[str] = None, dest_port: Optional[int] = None, destination_object: Optional[str] = None, listen_port: Optional[int] = None, enabled: Optional[bool] = None) -> dict:
-        name = _validate_name(name, "Fixed TCP name")
-        dest_obj_id = None
-        if destination_object:
-            obj = self.require_object(destination_object)
-            dest_obj_id = obj["id"]
-            vals = self._object_values(obj["id"])
-            if obj["type"] == "host" and vals:
-                dest_host = vals[0]
-            if obj["type"] == "fqdn" and vals:
-                dest_host = vals[0]
-
-        def write():
-            existing = self.conn.execute(
-                "SELECT * FROM fixed_tcp WHERE name = ? COLLATE NOCASE", (name,)
-            ).fetchone()
-            now = utc_now_iso()
-            if existing:
-                self.conn.execute(
-                    "UPDATE fixed_tcp SET dest_host = COALESCE(?, dest_host), dest_port = COALESCE(?, dest_port), "
-                    "destination_object_id = COALESCE(?, destination_object_id), listen_port = COALESCE(?, listen_port), "
-                    "enabled = COALESCE(?, enabled), row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                    (dest_host, dest_port, dest_obj_id, listen_port, (None if enabled is None else int(bool(enabled))), now, existing["id"]),
-                )
-                return {"entity": {"type": "fixed-tcp", "id": existing["id"], "name": name}, "operation": "update"}
-            fid = _new_id("ftcp")
-            lport = listen_port
-            if lport is None:
-                used = {r[0] for r in self.conn.execute("SELECT listen_port FROM fixed_tcp WHERE listen_port IS NOT NULL")}
-                for candidate in range(6200, 6300):
-                    if candidate not in used:
-                        lport = candidate
-                        break
-            self.conn.execute(
-                "INSERT INTO fixed_tcp(id, name, listen_port, dest_host, dest_port, destination_object_id, enabled, row_version, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
-                (fid, name, lport, dest_host, dest_port, dest_obj_id, int(bool(enabled)) if enabled is not None else 0, now, now),
-            )
-            return {"entity": {"type": "fixed-tcp", "id": fid, "name": name}, "operation": "create"}
-
-        return self._mutate("set fixed-tcp %s" % name, "set fixed tcp", write)
-
-    def unset_fixed_tcp(self, name: str) -> dict:
-        existing = self.conn.execute(
-            "SELECT * FROM fixed_tcp WHERE name = ? COLLATE NOCASE", (name,)
-        ).fetchone()
-        if existing is None:
-            raise ControlPlaneError("Fixed TCP entry not found: %s" % name)
-
-        def write():
-            self.conn.execute("DELETE FROM fixed_tcp WHERE id = ?", (existing["id"],))
-            return {"entity": {"type": "fixed-tcp", "id": existing["id"], "name": name}, "operation": "delete"}
-
-        return self._mutate("unset fixed-tcp %s" % name, "delete fixed tcp", write)
-
-    def evaluate_fixed_tcp(self, name: str, source_ip: str) -> dict:
-        entry = self.conn.execute(
-            "SELECT * FROM fixed_tcp WHERE name = ? COLLATE NOCASE", (name,)
-        ).fetchone()
-        if entry is None:
-            raise ControlPlaneError("Fixed TCP entry not found: %s" % name)
-        dest = entry["dest_host"] or ""
-        if entry["destination_object_id"]:
-            vals = [
-                str(v).strip()
-                for v in self._object_values(entry["destination_object_id"])
-                if str(v or "").strip()
-            ]
-            if vals:
-                dest = vals[0]
-        port = int(entry["dest_port"] or 0)
-        policy = self.evaluate_internet_access(source_ip, dest, port, "tcp")
-        return {"entry": name, "source_ip": source_ip, "destination": dest, "port": port, "policy": policy}
-
     # --- AI principals / rules --------------------------------------------
     def get_principal(self, name: str) -> Optional[sqlite3.Row]:
         row = self.conn.execute(
@@ -4606,31 +4694,6 @@ class ControlPlane:
         if row is not None and row["name"] == OAUTH_UNBOUND_PRINCIPAL:
             return None
         return row
-
-    def set_ai_principal(self, name: str, *, description: Optional[str] = None, enabled: Optional[bool] = None) -> dict:
-        name = _validate_name(name, "AI Identity name")
-        if name == OAUTH_UNBOUND_PRINCIPAL:
-            raise ControlPlaneError("reserved AI Identity name")
-
-        def write():
-            existing = self.get_principal(name)
-            now = utc_now_iso()
-            if existing:
-                self.conn.execute(
-                    "UPDATE ai_principals SET description = COALESCE(?, description), "
-                    "enabled = COALESCE(?, enabled), row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                    (description, None if enabled is None else int(bool(enabled)), now, existing["id"]),
-                )
-                return {"entity": {"type": "ai-principal", "id": existing["id"], "name": name}, "operation": "update"}
-            pid = _new_id("aipr")
-            self.conn.execute(
-                "INSERT INTO ai_principals(id, name, description, enabled, credential_status, row_version, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, 'none', 1, ?, ?)",
-                (pid, name, description or "", int(bool(enabled)) if enabled is not None else 0, now, now),
-            )
-            return {"entity": {"type": "ai-principal", "id": pid, "name": name}, "operation": "create"}
-
-        return self._mutate("set ai-principal %s" % name, "set AI principal", write)
 
     def unset_ai_principal(
         self,
@@ -4705,21 +4768,15 @@ class ControlPlane:
         def write():
             now = utc_now_iso()
             self.conn.execute(
-                "UPDATE ai_sessions SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL",
-                (now, principal["id"]),
-            )
-            self.conn.execute(
+                # A new credential is how an operator takes a revoked identity back into use, also
+                # after a restore that withdrew execution. One disabled by configuration stays disabled.
                 "UPDATE ai_principals SET credential_hash = ?, credential_fingerprint = ?, "
+                "enabled = CASE WHEN credential_status = 'revoked' THEN 1 ELSE enabled END, "
                 "credential_status = 'active', auth_mode = COALESCE(NULLIF(auth_mode, ''), 'static-bearer'), "
                 "row_version = row_version + 1, updated_at = ? WHERE id = ?",
                 (digest, fp, now, principal["id"]),
             )
             self._revoke_oauth_tokens(principal["id"], now)
-            sid = _new_id("sess")
-            self.conn.execute(
-                "INSERT INTO ai_sessions(id, principal_id, credential_fingerprint, created_at) VALUES (?, ?, ?, ?)",
-                (sid, principal["id"], fp, now),
-            )
             return {
                 "entity": {"type": "ai-principal", "id": principal["id"], "name": name},
                 "operation": "rotate",
@@ -4740,10 +4797,6 @@ class ControlPlane:
         def write():
             now = utc_now_iso()
             self.conn.execute(
-                "UPDATE ai_sessions SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL",
-                (now, principal["id"]),
-            )
-            self.conn.execute(
                 "UPDATE ai_principals SET credential_hash = NULL, credential_status = 'revoked', "
                 "row_version = row_version + 1, updated_at = ? WHERE id = ?",
                 (now, principal["id"]),
@@ -4762,10 +4815,16 @@ class ControlPlane:
         self.conn.execute("DELETE FROM ai_oauth_codes WHERE principal_id = ?", (principal_id,))
         self.conn.execute("DELETE FROM ai_oauth_pending WHERE principal_id = ?", (principal_id,))
 
-    def _touch_principal(self, principal_id: str) -> None:
+    def _touch_principal(self, principal_id: str, observed_last_seen=None) -> None:
+        # Authentication has already read the current credential row. Do not
+        # compete for a SQLite writer to repeat the exact same second-resolution
+        # activity value. This is metadata, never a cached auth decision.
+        stamp = utc_now_iso()
+        if observed_last_seen == stamp:
+            return
         self.conn.execute(
-            "UPDATE ai_principals SET last_seen = ? WHERE id = ?",
-            (utc_now_iso(), principal_id),
+            "UPDATE ai_principals SET last_seen = ? WHERE id = ? AND last_seen IS NOT ?",
+            (stamp, principal_id, stamp),
         )
 
     def _iso_plus_seconds(self, seconds: int) -> str:
@@ -4774,6 +4833,8 @@ class ControlPlane:
         ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
     def _pkce_s256(self, verifier: str) -> str:
+        if not PKCE_VERIFIER_RE.fullmatch(str(verifier)):
+            return ""  # matches no challenge: those are always 43 characters
         digest = hashlib.sha256(str(verifier).encode("ascii")).digest()
         return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
@@ -4917,6 +4978,17 @@ class ControlPlane:
             "SELECT * FROM ai_oauth_dcr_clients WHERE client_id = ?", (client_id,)
         ).fetchone()
 
+    def is_legacy_oauth_binding(self, client_id: str, identity_name: str) -> bool:
+        """A previously bound dynamic request is not fresh operator consent.
+
+        Identity names are case-insensitive; registered OAuth client IDs are
+        still looked up and exchanged exactly, without case normalization.
+        """
+        return identity_name != OAUTH_UNBOUND_PRINCIPAL and (
+            self._lookup_dcr_client(client_id) is not None
+            or client_id.lower() != identity_name.lower()
+        )
+
     def _oauth_redirect_uri_matches(self, registered_uri: str, requested_uri: str) -> bool:
         """Match exact redirects, plus RFC 8252 dynamic loopback ports.
 
@@ -5037,7 +5109,7 @@ class ControlPlane:
         try:
             infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
         except OSError as exc:
-            raise ControlPlaneError("CIMD metadata fetch failed") from exc
+            raise CimdUnavailableError("CIMD metadata fetch failed") from exc
         allowed: list[str] = []
         seen: set[str] = set()
         for info in infos:
@@ -5068,7 +5140,7 @@ class ControlPlane:
             return True
         return ctype.startswith("application/") and ctype.endswith("+json")
 
-    def _cimd_https_get_pinned(self, parsed, peer_ip: str) -> tuple[int, dict[str, str], bytes]:
+    def _cimd_https_get_pinned(self, parsed, peer_ip: str, seconds: Optional[float] = None) -> tuple[int, dict[str, str], bytes]:
         """HTTPS GET connecting only to a previously validated peer IP (anti-rebinding)."""
         import http.client
         import socket
@@ -5087,13 +5159,30 @@ class ControlPlane:
             raise ControlPlaneError("CIMD destination is not allowed")
 
         context = self._cimd_ssl_context()
-        sock = socket.create_connection((peer, port), timeout=CIMD_FETCH_TIMEOUT)
+        seconds = CIMD_FETCH_TIMEOUT if seconds is None else seconds
+        deadline = time.monotonic() + seconds
+        sock = socket.create_connection((peer, port), timeout=seconds)
         try:
-            ssock = context.wrap_socket(sock, server_hostname=host)
+            ssock = context.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
         except Exception:
             sock.close()
             raise
-        conn = http.client.HTTPSConnection(host, port, timeout=CIMD_FETCH_TIMEOUT, context=context)
+
+        def give_up():
+            with contextlib.suppress(OSError):
+                socket.socket.shutdown(ssock, socket.SHUT_RDWR)
+
+        # A timeout counts from the last byte; this one counts from the start.
+        limit = threading.Timer(max(0.0, deadline - time.monotonic()), give_up)
+        limit.daemon = True
+        limit.start()
+        try:
+            ssock.do_handshake()
+        except Exception:
+            limit.cancel()
+            ssock.close()
+            raise
+        conn = http.client.HTTPSConnection(host, port, timeout=seconds, context=context)
         conn.sock = ssock
         try:
             host_header = host if port == 443 else "%s:%s" % (host, port)
@@ -5110,7 +5199,9 @@ class ControlPlane:
             chunks: list[bytes] = []
             total = 0
             while True:
-                chunk = resp.read(8192)
+                if time.monotonic() > deadline:
+                    raise CimdUnavailableError("CIMD metadata fetch took too long")
+                chunk = resp.read1(8192)
                 if not chunk:
                     break
                 total += len(chunk)
@@ -5120,24 +5211,83 @@ class ControlPlane:
             headers = {str(k).lower(): str(v) for k, v in resp.getheaders()}
             return int(resp.status), headers, b"".join(chunks)
         finally:
+            limit.cancel()
             try:
                 conn.close()
             except OSError:
                 LOG.debug("CIMD HTTPS connection close failed", exc_info=True)
                 pass
 
-    def _fetch_cimd_document(self, url: str) -> dict:
+    def _fetch_cimd_document(self, url: str, source: str = "") -> dict:
+        """Fetch the document in one of a few places, within one time limit from the first lookup to the last byte.
+
+        The address is chosen by whoever asks. A peer that answers slowly must not take
+        the workers that sign-ins and tokens of others need, and one source gets one place.
+        """
+        busy = "too many applications are being looked up; try again in a moment"
+        with contextlib.suppress(ValueError):
+            address = ipaddress.ip_address(source)
+            source = str(ipaddress.ip_network((address, 64), strict=False)) if address.version == 6 else source
+        with _CIMD_SOURCES_LOCK:
+            if source and source in _CIMD_SOURCES:
+                raise CimdUnavailableError(busy)
+            if not _CIMD_FETCHES.acquire(blocking=False):
+                raise CimdUnavailableError(busy)
+            _CIMD_SOURCES.add(source)
+
+        def leave():
+            with _CIMD_SOURCES_LOCK:
+                _CIMD_SOURCES.discard(source)
+                _CIMD_FETCHES.release()
+
+        done: queue.SimpleQueue = queue.SimpleQueue()
+
+        def fetch():
+            try:
+                done.put((self._read_cimd_document(url), None))
+            except Exception as exc:
+                done.put((None, exc))
+            finally:
+                leave()
+
+        try:
+            threading.Thread(target=fetch, name="drlink-cimd", daemon=True).start()
+        except BaseException:
+            leave()
+            raise
+        try:
+            document, failure = done.get(timeout=CIMD_FETCH_TIMEOUT + 2)
+        except queue.Empty:
+            raise CimdUnavailableError("CIMD metadata fetch took too long") from None
+        if failure is not None:
+            raise failure
+        return document
+
+    def _read_cimd_document(self, url: str) -> dict:
         """Fetch CIMD JSON with SSRF-safe destination pinning (no redirect follow)."""
         requested = self._cimd_exact_identifier(url)
         parsed = self._cimd_validate_request_url(requested)
-        peers = self._cimd_resolve_validated_ips(parsed.hostname)
-        peer = peers[0]
-        try:
-            status, headers, raw = self._cimd_https_get_pinned(parsed, peer)
-        except ControlPlaneError:
-            raise
-        except Exception as exc:
-            raise ControlPlaneError("CIMD metadata fetch failed") from exc
+        deadline = time.monotonic() + CIMD_FETCH_TIMEOUT
+        peers = self._cimd_resolve_validated_ips(parsed.hostname)[:3]
+        failure = None
+        for index, peer in enumerate(peers):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise CimdUnavailableError("CIMD metadata fetch took too long") from failure
+            try:
+                # An address that does not answer leaves time for the ones after it.
+                status, headers, raw = self._cimd_https_get_pinned(parsed, peer, left / (len(peers) - index))
+                break
+            except CimdUnavailableError as exc:
+                failure = exc
+            except ControlPlaneError:
+                raise
+            except Exception as exc:
+                failure = exc
+        else:
+            raise CimdUnavailableError("CIMD metadata fetch failed") from failure
+        if status >= 500:
+            raise CimdUnavailableError("CIMD metadata fetch failed")
         if 300 <= status < 400:
             raise ControlPlaneError("CIMD metadata redirect is not allowed")
         if status != 200:
@@ -5154,6 +5304,24 @@ class ControlPlane:
         if not isinstance(meta_client_id, str) or meta_client_id != requested:
             raise ControlPlaneError("CIMD metadata client_id must exactly match the requested URL")
         return doc
+
+    def _prune_oauth_registrations(self) -> None:
+        """Anybody can register an application. Forget the ones no operator ever approved."""
+        unused = ("FROM ai_oauth_dcr_clients WHERE used_at = '' AND client_id NOT IN (SELECT client_id FROM ai_oauth_pending) "
+                  "AND client_id NOT IN (SELECT client_id FROM ai_oauth_codes)")
+        with self._db_lock, self.batch():
+            self.conn.execute("DELETE " + unused + " AND created_at < ?", (self._iso_plus_seconds(-OAUTH_UNUSED_CLIENT_SECONDS),))
+            self.conn.execute(
+                "DELETE FROM ai_oauth_dcr_clients WHERE client_id IN (SELECT client_id " + unused
+                + " ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)", (OAUTH_UNUSED_CLIENTS_MAX - 1,))
+
+    def _assert_oauth_client_secret(self, client_id: str, client_secret: str) -> None:
+        """An application that was issued a secret proves it at the token endpoint."""
+        registration = self._lookup_dcr_client(client_id)
+        expected = registration["client_secret_hash"] if registration is not None else None
+        if expected and not hmac.compare_digest(
+                expected, hashlib.sha256(str(client_secret or "").encode("utf-8")).hexdigest()):
+            raise OAuthClientAuthError("client authentication failed")
 
     def register_oauth_client(self, metadata: dict, *, supported_scopes=("drlink.ai", "offline_access")) -> dict:
         """RFC 7591 Dynamic Client Registration (public clients)."""
@@ -5192,6 +5360,7 @@ class ControlPlane:
             secret = "drcs_" + secrets.token_urlsafe(24)
             secret_hash = hashlib.sha256(secret.encode("utf-8")).hexdigest()
         now = utc_now_iso()
+        self._prune_oauth_registrations()
         self.conn.execute(
             "INSERT INTO ai_oauth_dcr_clients(client_id, redirect_uris, token_endpoint_auth_method, "
             "client_secret_hash, client_name, metadata_url, scope, created_at) VALUES (?, ?, ?, ?, ?, '', ?, ?)",
@@ -5223,8 +5392,13 @@ class ControlPlane:
     def resolve_oauth_authorize_client(self, client_id: str, redirect_uri: str, *, _cimd_doc: Optional[dict] = None) -> dict:
         """Resolve static, DCR, or CIMD client for authorization."""
         redirect_uri = self._validate_oauth_redirect_uri(redirect_uri)
+        # A DCR/CIMD registration identifies the application, not its user.
+        # Older releases also wrote a principal-bound alias for the same ID.
+        # The independent registration takes precedence without touching old
+        # grants, codes, tokens or identity-owned static registrations.
+        dcr = self._lookup_dcr_client(client_id) if _cimd_doc is None else None
         static = self._lookup_oauth_client(client_id)
-        if static is not None:
+        if static is not None and dcr is None and not str(client_id).startswith("https://"):
             allowed = self._redirect_uris_list(static["redirect_uris"])
             if not self._redirect_uri_registered(redirect_uri, allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
@@ -5233,6 +5407,8 @@ class ControlPlane:
             ).fetchone()
             if principal is None:
                 raise ControlPlaneError("AI Identity disabled or missing")
+            if client_id.lower() != principal["name"].lower():
+                raise ControlPlaneError("OAuth application registration missing; reconnect the client")
             return {
                 "client_id": client_id,
                 "principal_id": principal["id"],
@@ -5242,7 +5418,6 @@ class ControlPlane:
                 "unbound": False,
                 "source": "static",
             }
-        dcr = self._lookup_dcr_client(client_id)
         if dcr is not None:
             allowed = self._redirect_uris_list(dcr["redirect_uris"])
             if not self._redirect_uri_registered(redirect_uri, allowed):
@@ -5270,18 +5445,14 @@ class ControlPlane:
             cimd_scopes = tuple(dict.fromkeys(x for x in cimd_scope.split() if x))
             if "drlink.ai" not in cimd_scopes or any(x not in ("drlink.ai", "offline_access") for x in cimd_scopes):
                 raise ControlPlaneError("unsupported scope in CIMD metadata")
-            self.conn.execute(
-                "INSERT OR REPLACE INTO ai_oauth_dcr_clients(client_id, redirect_uris, token_endpoint_auth_method, "
-                "client_secret_hash, client_name, metadata_url, scope, created_at) VALUES (?, ?, 'none', NULL, ?, ?, ?, ?)",
-                (
-                    client_id,
-                    "\n".join(allowed),
-                    str(doc.get("client_name") or "cimd")[:128],
-                    client_id,
-                    " ".join(cimd_scopes),
-                    now,
-                ),
-            )
+            values = ("\n".join(allowed), str(doc.get("client_name") or "cimd")[:128], client_id, " ".join(cimd_scopes), now, client_id)
+            if not self.conn.execute(
+                    "UPDATE ai_oauth_dcr_clients SET redirect_uris = ?, client_name = ?, metadata_url = ?, scope = ?, "
+                    "created_at = ? WHERE client_id = ?", values).rowcount:
+                self._prune_oauth_registrations()
+                self.conn.execute(
+                    "INSERT INTO ai_oauth_dcr_clients(redirect_uris, client_name, metadata_url, scope, created_at, client_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)", values)
             return {
                 "client_id": client_id,
                 "principal_id": self._ensure_oauth_unbound_principal(),
@@ -5363,6 +5534,16 @@ class ControlPlane:
 
         return self._mutate("set ai-identity %s oauth-redirect" % name, "configure credential", write)
 
+    def _oauth_pending_full(self, client_id: str, source: str) -> str:
+        """Whose limit allows no further waiting request, or "". Empty ``source`` (not HTTP) has no limit of its own."""
+        waiting = lambda where="", *values: int(self.conn.execute(  # noqa: E731
+            "SELECT COUNT(*) FROM ai_oauth_pending" + where, values).fetchone()[0])
+        if waiting(" WHERE client_id = ?", client_id) >= OAUTH_PENDING_MAX_PER_CLIENT:
+            return "client"
+        if source and waiting(" WHERE source_addr = ?", source) >= OAUTH_PENDING_MAX_PER_SOURCE:
+            return "source"
+        return "global" if waiting() >= OAUTH_PENDING_MAX_GLOBAL else ""
+
     def create_oauth_pending(
         self,
         *,
@@ -5374,8 +5555,8 @@ class ControlPlane:
         source: str = "",
         scope: str = "drlink.ai offline_access",
     ) -> dict:
-        if not code_challenge:
-            raise ControlPlaneError("code_challenge is required")
+        if not PKCE_CHALLENGE_RE.fullmatch(str(code_challenge or "")):
+            raise ControlPlaneError("code_challenge must be the 43 characters of an S256 challenge")
         requested_scopes = tuple(dict.fromkeys(x for x in str(scope or "drlink.ai offline_access").split() if x))
         if "drlink.ai" not in requested_scopes or any(x not in ("drlink.ai", "offline_access") for x in requested_scopes):
             raise ControlPlaneError("unsupported OAuth scope")
@@ -5383,10 +5564,24 @@ class ControlPlane:
         # CIMD metadata is fetched before the DB lock so a slow peer cannot stall admission.
         cimd_doc = None
         with self._db_lock:
-            static_known = self._lookup_oauth_client(client_id) is not None
-            dcr_known = self._lookup_dcr_client(client_id) is not None
-        if not static_known and not dcr_known and str(client_id).startswith("https://"):
-            cimd_doc = self._fetch_cimd_document(client_id)
+            known = self._lookup_dcr_client(client_id)
+            # A client that describes itself at its URL can change or withdraw a redirect there.
+            dcr_known = known is not None and (
+                not known["metadata_url"] or known["created_at"] > self._iso_plus_seconds(-CIMD_REFRESH_SECONDS))
+            fetch = not dcr_known and str(client_id).startswith("https://")
+            if fetch:
+                self._sweep_expired_oauth_pending()
+                full = self._oauth_pending_full(client_id, str(source or "").strip())
+                if full:
+                    raise OAuthPendingCapacityError(full)
+        if fetch:
+            try:
+                cimd_doc = self._fetch_cimd_document(client_id, str(source or "").strip())
+            except CimdUnavailableError:
+                # A known application signs in with what it last said, for one more period at most.
+                # An answer that withdraws or changes something is not this error.
+                if known is None or known["created_at"] <= self._iso_plus_seconds(-2 * CIMD_REFRESH_SECONDS):
+                    raise
         pending_id = _new_id("oap")
         completion_token = secrets.token_urlsafe(32)
         now = utc_now_iso()
@@ -5406,35 +5601,11 @@ class ControlPlane:
             self.conn.execute("BEGIN IMMEDIATE")
             try:
                 self._sweep_expired_oauth_pending()
-                per_client = int(
-                    self.conn.execute(
-                        "SELECT COUNT(*) AS n FROM ai_oauth_pending WHERE client_id = ?",
-                        (client_id,),
-                    ).fetchone()["n"]
-                )
-                per_source = 0
-                if admission_source:
-                    per_source = int(
-                        self.conn.execute(
-                            "SELECT COUNT(*) AS n FROM ai_oauth_pending WHERE source_addr = ?",
-                            (admission_source,),
-                        ).fetchone()["n"]
-                    )
-                total = int(self.conn.execute("SELECT COUNT(*) AS n FROM ai_oauth_pending").fetchone()["n"])
-                if (
-                    per_client >= OAUTH_PENDING_MAX_PER_CLIENT
-                    or (admission_source and per_source >= OAUTH_PENDING_MAX_PER_SOURCE)
-                    or total >= OAUTH_PENDING_MAX_GLOBAL
-                ):
+                full = self._oauth_pending_full(client_id, admission_source)
+                if full:
                     # Persist expiry reclamation even when the new row is refused.
                     self._commit_open_transaction()
-                    if per_client >= OAUTH_PENDING_MAX_PER_CLIENT:
-                        scope = "client"
-                    elif admission_source and per_source >= OAUTH_PENDING_MAX_PER_SOURCE:
-                        scope = "source"
-                    else:
-                        scope = "global"
-                    raise OAuthPendingCapacityError(scope)
+                    raise OAuthPendingCapacityError(full)
                 self.conn.execute(
                     "INSERT INTO ai_oauth_pending(id, principal_id, client_id, redirect_uri, code_challenge, resource, scope, state, "
                     "created_at, completion_token, status, expires_at, decision_at, consumed_at, code_plain, source_addr) "
@@ -5499,40 +5670,76 @@ class ControlPlane:
         self.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (row["id"],))
 
     def _oauth_approval_lifecycle_error(self, name: str) -> ControlPlaneError:
-        """Revoked and unverified identities stay fail-closed. Approval does not revive them."""
+        """Revoked, disabled and unverified identities stay fail-closed. Approval does not revive them."""
+        row = self.get_principal(name)
+        if row is not None and str(row["credential_status"] or "").lower() == "revoked":
+            step = ("Approval leaves a revoked identity revoked. Take it back into use first, then approve again:\n"
+                    "  set ai-identity %s rotate" % name)
+        elif row is not None and not row["enabled"]:
+            step = "The AI Identity is disabled by configuration (enabled: false). Approval does not enable it."
+        else:
+            step = "Verify the AI Identity explicitly before OAuth approval:\n  set ai-identity %s" % name
         return ControlPlaneError(
-            "ERROR:\nAI Identity '%s' is revoked or not VERIFIED.\n\n"
-            "Verify or reactivate the AI Identity explicitly before OAuth approval.\n"
-            "Approval leaves a revoked identity revoked.\n\n"
-            "No changes were applied." % name
+            "ERROR:\nAI Identity '%s' is revoked, disabled or not VERIFIED.\n\n%s\n\n"
+            "No changes were applied." % (name, step)
         )
 
     def approve_oauth_pending(
         self, pending_id: str, principal_name: Optional[str] = None, *, retain_for_browser: bool = True
     ) -> dict:
-        with self.batch():
-            return self._approve_oauth_pending_in_batch(
-                pending_id, principal_name, retain_for_browser=retain_for_browser)
+        def approve():
+            return self._approve_oauth_pending_in_batch(pending_id, principal_name, retain_for_browser=retain_for_browser)
+
+        if retain_for_browser:
+            return self._decide_oauth_pending(pending_id, "approve", principal_name, approve)
+        with self.batch():      # the sign-in of an identity that is verified already
+            before = self.conn.execute("SELECT client_id, principal_id FROM ai_oauth_pending WHERE id = ?", (pending_id,)).fetchone()
+            answer = approve()
+            self._audit(revision=self.current_revision() or None, action="oauth sign-in", entity_type="ai-identity",
+                        entity_id=before["principal_id"], operation="oauth-sign-in",
+                        after="application=%s request=%s" % (before["client_id"], pending_id))
+            return answer
+
+    def _decide_oauth_pending(self, pending_id: str, decision: str, named: Optional[str], decide: Callable[[], dict]) -> dict:
+        """Who let which application in, or kept it out, stays on record. An answer that is repeated is not a decision."""
+        before = self.conn.execute("SELECT status, client_id FROM ai_oauth_pending WHERE id = ?", (pending_id,)).fetchone()
+        if before is None or before["status"] != "pending":
+            with self.batch():
+                return decide()
+        answer = {}
+
+        def write():
+            answer.update(decide())
+            bound = self.conn.execute(
+                "SELECT i.id, i.name FROM ai_oauth_pending p JOIN ai_principals i ON i.id = p.principal_id WHERE p.id = ?",
+                (pending_id,)).fetchone()
+            return {"entity": {"type": "ai-identity", "id": bound["id"] if bound else "", "name": bound["name"] if bound else ""},
+                    "operation": "oauth-" + decision, "after": "application=%s request=%s" % (before["client_id"], pending_id)}
+
+        self._mutate("set ai-identity %s %s %s" % (named or "-", decision, pending_id), "OAuth request: %s" % decision, write)
+        return answer
 
     def _approve_oauth_pending_in_batch(
         self, pending_id: str, principal_name: Optional[str] = None, *, retain_for_browser: bool = True
     ) -> dict:
         row = self.conn.execute("SELECT * FROM ai_oauth_pending WHERE id = ?", (pending_id,)).fetchone()
         if row is None:
-            raise ControlPlaneError("OAuth request not found")
+            raise OAuthRequestError("OAuth request not found", "not_found")
         if principal_name:
             bound = self.conn.execute("SELECT name FROM ai_principals WHERE id=?", (row["principal_id"],)).fetchone()
             if bound is None or (bound["name"] != OAUTH_UNBOUND_PRINCIPAL
                                  and bound["name"].lower() != principal_name.lower()):
-                raise ControlPlaneError("pending OAuth request is bound to a different AI Identity")
+                raise OAuthRequestError(
+                    "pending OAuth request is bound to a different AI Identity", "wrong_identity",
+                    bound_identity=(bound["name"] if bound is not None else None))
         status = str(row["status"] or "pending")
         if str(row["consumed_at"] or "").strip():
-            raise ControlPlaneError("OAuth request already completed")
+            raise OAuthRequestError("OAuth request already completed", "completed")
         if status == "denied":
-            raise ControlPlaneError("OAuth request was denied")
+            raise OAuthRequestError("OAuth request was denied", "denied")
         if self._oauth_pending_expired(row):
             self._expire_oauth_pending_row(row)
-            raise ControlPlaneError("OAuth request expired")
+            raise OAuthRequestError("OAuth request expired", "expired")
         if status == "approved":
             # Idempotent confirmation while browser has not continued yet.
             # Do not re-emit the authorization code; browser /oauth/continue delivers it once.
@@ -5547,13 +5754,23 @@ class ControlPlane:
                 out["code"] = row["code_plain"]
             return out
         if status != "pending":
-            raise ControlPlaneError("OAuth request is not pending")
+            raise OAuthRequestError("OAuth request is not pending", "not_pending")
         principal = self.conn.execute(
             "SELECT * FROM ai_principals WHERE id = ?", (row["principal_id"],)
         ).fetchone()
         unbound = principal is not None and principal["name"] == OAUTH_UNBOUND_PRINCIPAL
         first_identity_approval = False
+        if principal is not None and self.is_legacy_oauth_binding(row["client_id"], principal["name"]):
+            # A pre-upgrade pending application request may already have been
+            # attributed to the first account. Never rebind or approve it on
+            # ambiguous evidence; the browser must initiate a fresh request.
+            raise ControlPlaneError(
+                "Legacy OAuth application request was bound before approval; "
+                "start a new OAuth request and approve it for the intended AI Identity"
+            )
         if unbound:
+            if self._lookup_dcr_client(row["client_id"]) is None:
+                raise ControlPlaneError("OAuth application registration missing; reconnect the client")
             if not principal_name:
                 raise ControlPlaneError(
                     "DCR/CIMD OAuth approval requires an AI Identity: "
@@ -5578,7 +5795,7 @@ class ControlPlane:
                 target = self.get_principal(name)
                 first_identity_approval = True
             elif not int(target["enabled"] or 0):
-                raise ControlPlaneError("AI Identity not found or disabled: %s" % principal_name)
+                raise self._oauth_approval_lifecycle_error(target["name"])
             elif str(target["credential_status"] or "").lower() not in ("verified", "active"):
                 # Repeat an explicit operator consent for a first-time identity
                 # whose previous approved code has not verified it yet.
@@ -5590,34 +5807,32 @@ class ControlPlane:
                 if str(target["credential_status"] or "").lower() != "pending" or marker is None:
                     raise self._oauth_approval_lifecycle_error(target["name"])
                 first_identity_approval = True
-            # Bind DCR/CIMD client to the approved principal for future static lookups.
+            # Bind this authorization transaction to the approved principal,
+            # never the reusable DCR/CIMD application identifier. Codes and
+            # tokens below already carry the immutable principal_id.
             now = utc_now_iso()
-            dcr = self._lookup_dcr_client(row["client_id"])
-            redirects = dcr["redirect_uris"] if dcr is not None else row["redirect_uri"]
-            allowed_scope = str(dcr["scope"] if dcr is not None else row["scope"] or "drlink.ai")
-            self.conn.execute(
-                "INSERT OR REPLACE INTO ai_oauth_clients(client_id, principal_id, redirect_uris, scope, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (row["client_id"], target["id"], redirects, allowed_scope, now),
-            )
             self.conn.execute(
                 "UPDATE ai_principals SET auth_mode = 'oauth', oauth_subject = COALESCE(NULLIF(oauth_subject, ''), ?), "
-                "row_version = row_version + 1, updated_at = ? WHERE id = ?",
+                "row_version = row_version + 1, updated_at = ? WHERE id = ? "
+                # What does not change must not end the running jobs of this identity.
+                "AND (auth_mode IS NOT 'oauth' OR COALESCE(oauth_subject, '') = '')",
                 (target["name"], now, target["id"]),
             )
             principal_id = target["id"]
         else:
-            if principal is None or not int(principal["enabled"] or 0):
-                raise ControlPlaneError("AI Identity disabled or missing")
-            # pending: in-progress verification ceremony (stage_ai_identity_oauth).
+            if principal is None:
+                raise ControlPlaneError("AI Identity missing")
+            if not int(principal["enabled"] or 0):
+                raise self._oauth_approval_lifecycle_error(principal["name"])
+            # pending: in-progress verification ceremony.
             # verified/active: already trusted. none and other untrusted states are not.
             if str(principal["credential_status"] or "").lower() not in ("pending", "verified", "active"):
                 raise self._oauth_approval_lifecycle_error(principal["name"])
             if principal_name and str(principal["name"]).lower() != str(principal_name).lower():
-                raise ControlPlaneError("pending OAuth request is bound to a different AI Identity")
+                raise OAuthRequestError(
+                    "pending OAuth request is bound to a different AI Identity", "wrong_identity",
+                    bound_identity=principal["name"])
             principal_id = principal["id"]
-        code = "drc_" + secrets.token_urlsafe(24)
-        digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
         now = utc_now_iso()
         if first_identity_approval:
             # Keep a one-use fingerprint of the explicit operator bootstrap.
@@ -5627,7 +5842,7 @@ class ControlPlane:
             prior = self.conn.execute(
                 "SELECT value FROM system_meta WHERE key = ?", (bootstrap_key,)
             ).fetchone()
-            if prior is not None and str(prior["value"]) != digest:
+            if prior is not None:
                 self.conn.execute(
                     "DELETE FROM ai_oauth_codes WHERE code_hash = ? AND principal_id = ? "
                     "AND used_at IS NULL",
@@ -5644,30 +5859,15 @@ class ControlPlane:
                         updates={"decision_at": now, "code_plain": ""})
             self.conn.execute(
                 "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
-                (bootstrap_key, digest),
+                (bootstrap_key, "approval:" + str(pending_id)),
             )
-        self.conn.execute(
-            "INSERT INTO ai_oauth_codes(code_hash, principal_id, client_id, redirect_uri, code_challenge, resource, scope, expires_at, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                digest,
-                principal_id,
-                row["client_id"],
-                row["redirect_uri"],
-                row["code_challenge"],
-                row["resource"],
-                str(row["scope"] or "drlink.ai"),
-                self._iso_plus_seconds(300),
-                now,
-            ),
-        )
         if retain_for_browser:
             _transitions.transition(
                 self.conn, "ai_oauth_pending", pending_id, frm="pending", to="approved",
                 client_id=row["client_id"],
-                updates={"decision_at": now, "code_plain": code, "principal_id": principal_id},
+                updates={"decision_at": now, "principal_id": principal_id},
             )
-            # Browser /oauth/continue is the sole production delivery boundary for the raw code.
+            # Browser /oauth/continue makes the code and is its sole production delivery boundary.
             return {
                 "redirect_uri": row["redirect_uri"],
                 "state": row["state"],
@@ -5676,6 +5876,7 @@ class ControlPlane:
                 "status": "approved",
             }
         # Auto-approve / direct redirect: code is delivered immediately; drop pending.
+        code = self._issue_oauth_code(row, principal_id)
         self.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (pending_id,))
         return {
             "code": code,
@@ -5686,17 +5887,34 @@ class ControlPlane:
             "status": "approved",
         }
 
+    def _issue_oauth_code(self, row, principal_id: str) -> str:
+        """The one-time code of an approved request; only its digest is stored."""
+        code = "drc_" + secrets.token_urlsafe(24)
+        digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        self.conn.execute("DELETE FROM ai_oauth_codes WHERE expires_at < ?", (self._iso_plus_seconds(-86400),))
+        self.conn.execute(
+            "INSERT INTO ai_oauth_codes(code_hash, principal_id, client_id, redirect_uri, code_challenge, resource, scope, expires_at, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (digest, principal_id, row["client_id"], row["redirect_uri"], row["code_challenge"], row["resource"],
+             str(row["scope"] or "drlink.ai"), self._iso_plus_seconds(300), utc_now_iso()))
+        self.conn.execute(
+            "UPDATE system_meta SET value = ? WHERE key = ? AND value = ?",
+            (digest, "oauth_operator_bootstrap:%s" % principal_id, "approval:" + str(row["id"])))
+        return code
+
     def deny_oauth_pending(self, pending_id: str, *, principal_name: Optional[str] = None) -> dict:
         row = self.conn.execute("SELECT * FROM ai_oauth_pending WHERE id = ?", (pending_id,)).fetchone()
         if row is None:
-            raise ControlPlaneError("OAuth request not found")
+            raise OAuthRequestError("OAuth request not found", "not_found")
         if principal_name:
             bound = self.conn.execute("SELECT name FROM ai_principals WHERE id=?", (row["principal_id"],)).fetchone()
             if bound is None or (bound["name"] != OAUTH_UNBOUND_PRINCIPAL
                                  and bound["name"].lower() != principal_name.lower()):
-                raise ControlPlaneError("pending OAuth request is bound to a different AI Identity")
+                raise OAuthRequestError(
+                    "pending OAuth request is bound to a different AI Identity", "wrong_identity",
+                    bound_identity=(bound["name"] if bound is not None else None))
         if str(row["consumed_at"] or "").strip():
-            raise ControlPlaneError("OAuth request already completed")
+            raise OAuthRequestError("OAuth request already completed", "completed")
         status = str(row["status"] or "pending")
         if status == "denied":
             return {
@@ -5706,22 +5924,21 @@ class ControlPlane:
                 "completion_token": row["completion_token"],
             }
         if status == "approved":
-            raise ControlPlaneError("OAuth request already approved")
+            raise OAuthRequestError("OAuth request already approved", "already_approved")
         if self._oauth_pending_expired(row):
             self._expire_oauth_pending_row(row)
-            raise ControlPlaneError("OAuth request expired")
+            raise OAuthRequestError("OAuth request expired", "expired")
         now = utc_now_iso()
-        with self.batch():
+
+        def deny():
             _transitions.transition(
                 self.conn, "ai_oauth_pending", pending_id, frm="pending", to="denied",
                 client_id=row["client_id"],
                 updates={"decision_at": now, "code_plain": ""})
-        return {
-            "status": "denied",
-            "redirect_uri": row["redirect_uri"],
-            "state": row["state"],
-            "completion_token": row["completion_token"],
-        }
+            return {"status": "denied", "redirect_uri": row["redirect_uri"], "state": row["state"],
+                    "completion_token": row["completion_token"]}
+
+        return self._decide_oauth_pending(pending_id, "deny", principal_name, deny)
 
     def complete_oauth_pending_browser(self, completion_token: str) -> dict:
         """Browser completion for manual consent. Token is unguessable and single-use."""
@@ -5730,6 +5947,20 @@ class ControlPlane:
             raise ControlPlaneError("completion token is required")
         with self._db_lock:
             return self._complete_oauth_pending_browser_locked(token)
+
+    def _claim_oauth_row(self, table: str, key: str, value: str, column: str, unclaimed: str, now: str):
+        """Take a one-time row, or return None when another request already has it.
+
+        The write lock is held from the check to the change, across threads'
+        connections and Bridge processes. UPDATE ... RETURNING would say the same in
+        one statement, but needs SQLite 3.35: Enterprise Linux 8 and 9 have less.
+        """
+        with self._db_lock, self.batch():
+            row = self.conn.execute(
+                "SELECT * FROM %s WHERE %s = ? AND %s" % (table, key, unclaimed), (value,)).fetchone()
+            if row is not None:
+                self.conn.execute("UPDATE %s SET %s = ? WHERE %s = ?" % (table, column, key), (now, value))
+        return row
 
     def _complete_oauth_pending_browser_locked(self, token: str) -> dict:
         row = self.conn.execute(
@@ -5742,7 +5973,7 @@ class ControlPlane:
         # Expiry bounds the whole transaction, including post-approval continuation.
         if self._oauth_pending_expired(row):
             self._expire_oauth_pending_row(row)
-            raise ControlPlaneError("OAuth request expired")
+            raise OAuthRequestError("OAuth request expired", "expired")
         status = str(row["status"] or "pending")
         if status == "pending":
             # The waiting page must distinguish an unbound DCR/CIMD request
@@ -5758,23 +5989,17 @@ class ControlPlane:
                 "unbound": principal is None or principal["name"] == OAUTH_UNBOUND_PRINCIPAL,
             }
         now = utc_now_iso()
-        # Statement-scoped claim: RETURNING proves this request owns the row.
-        # Do not use connection-global SELECT changes() under threaded handlers.
-        cur = self.conn.execute(
-            "UPDATE ai_oauth_pending SET consumed_at = ? "
-            "WHERE id = ? AND consumed_at = '' "
-            "RETURNING status, redirect_uri, state, code_plain",
-            (now, row["id"]),
-        )
-        claimed = cur.fetchone()
+        claimed = self._claim_oauth_row(
+            "ai_oauth_pending", "id", row["id"], "consumed_at", "consumed_at = ''", now)
         if claimed is None:
             raise ControlPlaneError("OAuth continuation already used")
         status = str(claimed["status"] or "")
-        code_plain = str(claimed["code_plain"] or "").strip()
         redirect_uri = claimed["redirect_uri"]
         state = claimed["state"]
         # Drop the pending row after consumption so tokens cannot be replayed.
-        self.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (row["id"],))
+        with self.batch():
+            self.conn.execute("DELETE FROM ai_oauth_pending WHERE id = ?", (row["id"],))
+            code = self._issue_oauth_code(claimed, claimed["principal_id"]) if status == "approved" else ""
         if status == "denied":
             return {
                 "status": "denied",
@@ -5783,13 +6008,13 @@ class ControlPlane:
                 "error": "access_denied",
                 "error_description": "The resource owner denied the request",
             }
-        if status != "approved" or not code_plain:
+        if status != "approved":
             raise ControlPlaneError("OAuth request is not completable")
         return {
             "status": "approved",
             "redirect_uri": redirect_uri,
             "state": state,
-            "code": code_plain,
+            "code": code,
         }
 
     def issue_oauth_access_token(
@@ -5802,6 +6027,7 @@ class ControlPlane:
         include_refresh: bool = False,
         rotated_from: Optional[str] = None,
         scope: str = "drlink.ai",
+        family: Optional[str] = None,
     ) -> dict:
         granted = tuple(dict.fromkeys(x for x in str(scope or "drlink.ai").split() if x))
         if "drlink.ai" not in granted or any(x not in ("drlink.ai", "offline_access") for x in granted):
@@ -5811,10 +6037,11 @@ class ControlPlane:
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
         fp = digest[:12]
         now = utc_now_iso()
+        self.conn.execute("DELETE FROM ai_oauth_tokens WHERE expires_at < ?", (self._iso_plus_seconds(-86400),))
         self.conn.execute(
-            "INSERT INTO ai_oauth_tokens(token_hash, principal_id, client_id, resource, expires_at, fingerprint, created_at, kind, rotated_from) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'access', ?)",
-            (digest, principal_id, client_id, resource or "", self._iso_plus_seconds(ttl), fp, now, rotated_from),
+            "INSERT INTO ai_oauth_tokens(token_hash, principal_id, client_id, resource, expires_at, fingerprint, created_at, kind, rotated_from, family) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'access', ?, ?)",
+            (digest, principal_id, client_id, resource or "", self._iso_plus_seconds(ttl), fp, now, rotated_from, family),
         )
         issued = {
             "access_token": token,
@@ -5826,8 +6053,8 @@ class ControlPlane:
             refresh = "drref_" + secrets.token_urlsafe(32)
             rdigest = hashlib.sha256(refresh.encode("utf-8")).hexdigest()
             self.conn.execute(
-                "INSERT INTO ai_oauth_tokens(token_hash, principal_id, client_id, resource, expires_at, fingerprint, created_at, kind, rotated_from) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'refresh', ?)",
+                "INSERT INTO ai_oauth_tokens(token_hash, principal_id, client_id, resource, expires_at, fingerprint, created_at, kind, rotated_from, family) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'refresh', ?, ?)",
                 (
                     rdigest,
                     principal_id,
@@ -5837,6 +6064,7 @@ class ControlPlane:
                     rdigest[:12],
                     now,
                     rotated_from,
+                    family,
                 ),
             )
             issued["refresh_token"] = refresh
@@ -5855,8 +6083,9 @@ class ControlPlane:
         )
 
     def exchange_authorization_code(
-        self, *, code: str, verifier: str, redirect_uri: str, resource: str, client_id: str
+        self, *, code: str, verifier: str, redirect_uri: str, resource: str, client_id: str, client_secret: str = ""
     ) -> Optional[dict]:
+        self._assert_oauth_client_secret(client_id, client_secret)
         digest = hashlib.sha256(str(code or "").encode("utf-8")).hexdigest()
         row = self.conn.execute(
             "SELECT * FROM ai_oauth_codes WHERE code_hash = ? AND used_at IS NULL", (digest,)
@@ -5903,11 +6132,8 @@ class ControlPlane:
             return None
         # Atomically claim the code, including across concurrent exchange
         # requests. Wrong PKCE/client/redirect/resource never reach this step.
-        claimed = self.conn.execute(
-            "UPDATE ai_oauth_codes SET used_at = ? "
-            "WHERE code_hash = ? AND used_at IS NULL RETURNING code_hash",
-            (utc_now_iso(), digest),
-        ).fetchone()
+        claimed = self._claim_oauth_row(
+            "ai_oauth_codes", "code_hash", digest, "used_at", "used_at IS NULL", utc_now_iso())
         if claimed is None:
             return None
         if first_identity_proven:
@@ -5922,7 +6148,10 @@ class ControlPlane:
             )
             self.conn.execute("DELETE FROM system_meta WHERE key = ?", (bootstrap_key,))
             # Authentication establishes identity only. Authorization is configured separately.
+        self.conn.execute(
+            "UPDATE ai_oauth_dcr_clients SET used_at = ? WHERE client_id = ? AND used_at = ''", (utc_now_iso(), client_id))
         return self.issue_oauth_access_token(
+            family=digest,
             principal_id=row["principal_id"],
             client_id=client_id,
             resource=row["resource"] or resource,
@@ -5931,44 +6160,37 @@ class ControlPlane:
         )
 
     def exchange_refresh_token(
-        self, *, refresh_token: str, client_id: str, resource: str
+        self, *, refresh_token: str, client_id: str, resource: str, client_secret: str = ""
     ) -> Optional[dict]:
+        self._assert_oauth_client_secret(client_id, client_secret)
         digest = hashlib.sha256(str(refresh_token or "").encode("utf-8")).hexdigest()
-        now = utc_now_iso()
+        # The old token ends, and the new ones exist, together or not at all.
+        with self._db_lock, self.batch():
+            return self._exchange_refresh_token(digest, client_id, resource, utc_now_iso())
+
+    def _exchange_refresh_token(self, digest: str, client_id: str, resource: str, now: str) -> Optional[dict]:
         row = self.conn.execute(
             "SELECT t.* FROM ai_oauth_tokens t "
             "JOIN ai_principals p ON p.id = t.principal_id "
-            "WHERE t.token_hash = ? AND t.kind = 'refresh' AND t.revoked_at IS NULL "
+            "WHERE t.token_hash = ? AND t.kind = 'refresh' AND t.client_id = ? "
             "AND t.expires_at > ? AND p.enabled = 1 "
             "AND lower(p.credential_status) IN ('verified', 'active')",
-            (digest, now),
+            (digest, str(client_id or ""), now),
         ).fetchone()
+        if row is not None and row["revoked_at"] is not None and not self._answer_was_lost(row):
+            row = None
         if row is None:
-            return None
-        if str(row["client_id"] or "") != str(client_id or ""):
+            self._end_replayed_oauth_family(digest, client_id)
             return None
         stored = str(row["resource"] or "")
-        wanted = str(resource or stored)
-        if wanted != stored:
+        if str(resource or stored) != stored:
             return None
-        # Claim the presented refresh token atomically before anything is issued. The SELECT
-        # above only validates; two requests (threads or Bridge worker processes) can both
-        # pass it, and only one of them may redeem the token (AUD-21 D7).
-        claimed = self.conn.execute(
-            "UPDATE ai_oauth_tokens SET revoked_at = ? "
-            "WHERE token_hash = ? AND kind = 'refresh' AND revoked_at IS NULL "
-            "RETURNING token_hash",
-            (now, digest),
-        ).fetchone()
-        if claimed is None:
-            return None
-        # Rotate: revoke presented refresh (+ sibling access tokens for same client/resource).
-        self.conn.execute(
-            "UPDATE ai_oauth_tokens SET revoked_at = ? WHERE client_id = ? AND resource = ? "
-            "AND principal_id = ? AND revoked_at IS NULL",
-            (now, row["client_id"], stored, row["principal_id"]),
-        )
+        if row["revoked_at"] is None:
+            self.conn.execute("UPDATE ai_oauth_tokens SET revoked_at = ? WHERE token_hash = ?", (now, digest))
+        # Rotate: the tokens of this sign-in end, not those of another one of the same application.
+        self._revoke_oauth_family(row, now)
         return self.issue_oauth_access_token(
+            family=row["family"] or digest,
             principal_id=row["principal_id"],
             client_id=row["client_id"],
             resource=stored,
@@ -5976,6 +6198,44 @@ class ControlPlane:
             rotated_from=digest,
             scope="drlink.ai offline_access",
         )
+
+    def _answer_was_lost(self, row) -> bool:
+        """A client repeats an exchange at once when no answer arrived; what was issued then is still unused.
+
+        It gets new tokens and the unused ones end. After that moment, or when one of
+        the issued tokens has been used or revoked, the old one is worth nothing.
+        """
+        if row["family"] is None or row["revoked_at"] < self._iso_plus_seconds(-OAUTH_REFRESH_RETRY_SECONDS):
+            return False
+        issued = self.conn.execute(
+            "SELECT 1 FROM ai_oauth_tokens WHERE rotated_from = ? AND kind = 'refresh' AND revoked_at IS NULL",
+            (row["token_hash"],)).fetchone()
+        used = self.conn.execute(
+            "SELECT 1 FROM ai_oauth_tokens WHERE family = ? AND kind = 'access' AND created_at >= ? AND used_at IS NOT NULL",
+            (row["family"], row["revoked_at"])).fetchone()
+        return issued is not None and used is None
+
+    def _revoke_oauth_family(self, row, now: str) -> None:
+        """End one sign-in: every token that goes back to the same authorization."""
+        self.conn.execute(
+            "UPDATE ai_oauth_tokens SET revoked_at = ? WHERE client_id IS ? AND resource = ? "
+            "AND principal_id = ? AND family IS ? AND revoked_at IS NULL",
+            (now, row["client_id"], row["resource"], row["principal_id"], row["family"]),
+        )
+
+    def _end_replayed_oauth_family(self, digest: str, client_id: str) -> None:
+        """A refresh token that was exchanged long ago comes back: somebody has a copy.
+
+        Who of the two is the owner cannot be told, so the sign-in ends for both.
+        A client that repeats a request whose answer got lost does so at once.
+        """
+        row = self.conn.execute(
+            "SELECT * FROM ai_oauth_tokens WHERE token_hash = ? AND kind = 'refresh' AND client_id = ? AND family IS NOT NULL "
+            "AND revoked_at < ? AND token_hash IN (SELECT rotated_from FROM ai_oauth_tokens WHERE rotated_from IS NOT NULL)",
+            (digest, str(client_id or ""), self._iso_plus_seconds(-OAUTH_REFRESH_RETRY_SECONDS))).fetchone()
+        if row is not None:
+            LOG.warning("a used refresh token was presented again; the sign-in %s has ended", str(row["family"])[:12])
+            self._revoke_oauth_family(row, utc_now_iso())
 
     def revoke_oauth_credential(self, token: str) -> bool:
         digest = hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
@@ -5985,11 +6245,7 @@ class ControlPlane:
         ).fetchone()
         if row is None:
             return False
-        self.conn.execute(
-            "UPDATE ai_oauth_tokens SET revoked_at = ? WHERE client_id = ? AND resource = ? "
-            "AND principal_id = ? AND revoked_at IS NULL",
-            (now, row["client_id"], row["resource"], row["principal_id"]),
-        )
+        self._revoke_oauth_family(row, now)
         return True
 
     def authenticate_static_bearer(self, token: str) -> Optional[sqlite3.Row]:
@@ -6014,6 +6270,9 @@ class ControlPlane:
         stored = str(row["resource"] or "")
         if str(resource or "") != stored:
             return None
+        if row["used_at"] is None:  # proves that the answer with this token arrived
+            self.conn.execute("UPDATE ai_oauth_tokens SET used_at = ? WHERE token_hash = ?", (now, digest))
+            self.commit_if_autonomous()
         return self.conn.execute("SELECT * FROM ai_principals WHERE id = ?", (row["principal_id"],)).fetchone()
 
     def authenticate_principal(self, token: str, resource: Optional[str] = None) -> Optional[sqlite3.Row]:
@@ -6029,20 +6288,18 @@ class ControlPlane:
             if row is None and not text.startswith("drk_"):
                 row = self.authenticate_oauth_token(text, resource=resource)
         if row is not None:
-            self._touch_principal(row["id"])
+            self._touch_principal(row["id"], row["last_seen"])
         return row
 
     def _ai_agent_credential_key(self, client_id: str) -> str:
         return "ai_agent_hash:%s" % client_id
 
     def _ai_job_spool_dir(self) -> Path:
-        base = Path(self.root) if self.root else Path("/")
         # Canonicalize the parent so platform-standard ancestor links such as
         # macOS /var -> /private/var are resolved once. The ai-jobs leaf is
         # deliberately appended after resolution and remains lstat/O_NOFOLLOW
         # checked by _check_spool_path_components and the file operations.
-        parent = base / "var" / "lib" / "drlink" / "runtime"
-        return parent.resolve(strict=False) / "ai-jobs"
+        return Path(os.path.realpath(os.path.join(self.root or "/", "var/lib/drlink/runtime")), "ai-jobs")
 
     def _ai_job_spool_path(self, job_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(job_id or ""))
@@ -6051,20 +6308,19 @@ class ControlPlane:
     @staticmethod
     def _check_spool_path_components(directory: Path, *, allow_missing_leaf: bool = False) -> None:
         """Reject symlink/non-directory ancestors before touching spool paths."""
-        parts = list(reversed(directory.absolute().parents)) + [directory.absolute()]
-        for index, part in enumerate(parts):
+        names = os.path.abspath(directory).split(os.sep)
+        for index in range(1, len(names) + 1):
             try:
-                info = part.lstat()
+                info = os.lstat(os.sep.join(names[:index]) or os.sep)
             except FileNotFoundError:
-                if allow_missing_leaf and index == len(parts) - 1:
+                if allow_missing_leaf and index == len(names):
                     return
                 continue
             if stat.S_ISLNK(info.st_mode):
                 raise ControlPlaneError("AI result spool path contains a symlink")
-            if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
-                raise ControlPlaneError("AI result spool parent is not a directory")
-        if directory.exists() and not stat.S_ISDIR(directory.lstat().st_mode):
-            raise ControlPlaneError("AI result spool path is not a directory")
+            if not stat.S_ISDIR(info.st_mode):
+                raise ControlPlaneError("AI result spool %s is not a directory"
+                                        % ("path" if index == len(names) else "parent"))
 
     @staticmethod
     def _read_ai_job_spool_file(path: Path) -> bytes:
@@ -6116,13 +6372,6 @@ class ControlPlane:
         self.commit_if_autonomous()
         return token
 
-    def revoke_agent_credential(self, client_id: str) -> None:
-        self.conn.execute(
-            "DELETE FROM system_meta WHERE key = ?",
-            (self._ai_agent_credential_key(client_id),),
-        )
-        self.commit_if_autonomous()
-
     def authenticate_agent(self, token: str) -> Optional[str]:
         digest = hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
         row = self.conn.execute(
@@ -6141,6 +6390,9 @@ class ControlPlane:
 
     def assert_ai_job_claimant(self, client_id: str) -> None:
         """Fail closed when a Managed Host is missing, revoked, or retired."""
+        from drlink_control_db import execution_maintenance_pending
+        if execution_maintenance_pending(self.root):
+            raise ControlPlaneError("AI execution unavailable during Server maintenance")
         row = self.conn.execute(
             "SELECT id, trust_status, status FROM clients WHERE id = ?", (client_id,)
         ).fetchone()
@@ -6170,6 +6422,15 @@ class ControlPlane:
         ``authz_context`` (the operand that was authorized) makes ``claim_ai_jobs`` re-evaluate the
         CURRENT AI Access policy before the job starts; the MCP Bridge always passes it.
         """
+        from drlink_control_db import execution_exception,execution_maintenance_pending
+        if execution_maintenance_pending(self.root):
+            raise ControlPlaneError("AI execution unavailable during Server maintenance")
+        if not (isinstance(authz_context,dict) and isinstance(authz_context.get("execution"),dict)):
+            refused=self.unapproved_execution_refusal(client_id,capability,arguments)
+            if refused is not None:raise ControlPlaneError(refused)
+            exception=execution_exception(self.conn,client_id)
+            if exception is not None and (not authz_valid_until or exception["expires_at"]<authz_valid_until):
+                authz_valid_until=exception["expires_at"]
         ensure_ai_jobs_safety_schema_once(self.conn)
         job_id = _new_id("job")
         now = utc_now_iso()
@@ -6277,6 +6538,13 @@ class ControlPlane:
         """
         if not self._managed_host_admitted(client):
             return False
+        from drlink_control_db import execution_maintenance_pending,uei_legacy_disabled
+        if execution_maintenance_pending(self.root) or uei_legacy_disabled(self.conn,client["id"]):
+            return False
+        # A UEI profile report alone is not qualified execution readiness.
+        # The account-bound claim and native lifecycle will supply this gate.
+        if "ai_execution_version" in client.keys() and client["ai_execution_version"] != 0:
+            return False
         last_seen = client["last_seen"] if "last_seen" in client.keys() else None
         return managed_host_liveness_fresh(last_seen)
 
@@ -6363,7 +6631,47 @@ class ControlPlane:
         return True
 
     def ai_executor_status(self, client) -> str:
-        return "ready" if self.ai_executor_ready(client) else "not_ready"
+        ready = self.ai_executor_ready(client) or self._account_bound_executor_ready(client)
+        return "ready" if ready else "not_ready"
+
+    def _account_bound_executor_ready(self, client) -> bool:
+        """Display only: the host conditions every account-bound admission checks again."""
+        from drlink_control_db import execution_maintenance_pending
+        if client is None or "ai_execution_version" not in client.keys():
+            return False
+        return (client["ai_execution_version"] == 1 and client["ai_execution_worker"] in UEI_WORKERS
+                and bool(client["ai_execution_profile_json"]) and bool(client["ai_execution_enrollment"])
+                and self._managed_host_admitted(client)
+                and managed_host_liveness_fresh(client["last_seen"])
+                and not execution_maintenance_pending(self.root))
+
+    def record_agent_platform(self, client_id: str, platform) -> None:
+        """What a signed heartbeat says the host runs on. It words hints and grants nothing."""
+        if platform not in ("linux", "macos", "windows"):
+            return  # an Agent from before this report
+        key = AGENT_PLATFORM_KEY + client_id
+        known = self.conn.execute("SELECT value FROM system_meta WHERE key=?", (key,)).fetchone()
+        if known is not None and known[0] == platform:
+            return
+        self.conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES (?,?)", (key, platform))
+        if platform == "windows":
+            self.conn.execute("UPDATE clients SET ai_executor_platform='windows' WHERE id=?", (client_id,))
+        self.commit_if_autonomous()
+
+    def record_agent_execution(self, client_id: str, report) -> None:
+        """Why a host runs no AI operation, in its own words. It words hints and grants nothing."""
+        if not isinstance(report, dict) or report.get("state") not in ("approved", "withdrawn", "none"):
+            return  # an Agent from before this report
+        refused = report.get("refused")
+        value = json.dumps({"state": report["state"], "refused": {
+            str(name)[:64]: "".join(c for c in str(reason)[:200] if c.isprintable())
+            for name, reason in sorted((refused if isinstance(refused, dict) else {}).items(), key=str)[:16]}},
+            sort_keys=True)
+        key = AGENT_EXECUTION_KEY + client_id
+        known = self.conn.execute("SELECT value FROM system_meta WHERE key=?", (key,)).fetchone()
+        if known is None or known[0] != value:
+            self.conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES (?,?)", (key, value))
+            self.commit_if_autonomous()
 
     def refresh_managed_host_liveness(self, client_id: str) -> bool:
         """Record signed management activity on the AI-executor clock only.
@@ -6382,14 +6690,8 @@ class ControlPlane:
             return False
         if str(row["status"] or "").lower() in ("retired", "removed", "deleted"):
             return False
-        seen = _parse_ai_job_ts(row["last_seen"])
-        now_dt = datetime.now(timezone.utc)
-        if seen is not None:
-            if seen.tzinfo is None:
-                seen = seen.replace(tzinfo=timezone.utc)
-            age = (now_dt - seen).total_seconds()
-            if 0 <= age < MANAGED_HOST_LIVENESS_REFRESH_SECONDS:
-                return True
+        if self._liveness_refresh_not_due(row["last_seen"]):
+            return True
         now = utc_now_iso()
         self.conn.execute(
             "UPDATE clients SET last_seen = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
@@ -6397,6 +6699,57 @@ class ControlPlane:
         )
         self.commit_if_autonomous()
         return True
+
+    @staticmethod
+    def _liveness_refresh_not_due(last_seen) -> bool:
+        seen = _parse_ai_job_ts(last_seen)
+        if seen is None:
+            return False
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - seen).total_seconds()
+        return 0 <= age < MANAGED_HOST_LIVENESS_REFRESH_SECONDS
+
+    def _assert_request_db_identity(self) -> None:
+        """Reject known replaced DBs on allocator-owned request planes.
+
+        Do not reopen and reuse an admission on a different database.
+        Caller-injected/shared planes retain their existing ownership rules.
+        """
+        if (self._request_spool_maintenance is not None
+                and not self._injected_conn and not self._read_only
+                and (self._db_ident is None
+                     or self._db_file_ident() != self._db_ident)):
+            raise ControlPlaneError("Control DB changed during request")
+
+    def _claim_snapshot_is_idle(self, client_id: str, limit: int) -> bool:
+        """Prove no claim-side mutation is needed using one fresh SQL snapshot.
+
+        Only request-local allocator planes qualify. All nonempty, uncertain,
+        stale or caller-owned paths retain the complete transactional claim.
+        A later enqueue is handled by the existing register-before-look hold
+        protocol, or by the next ordinary claim. Never claim a job here.
+        """
+        if (self._request_spool_maintenance is None or self._injected_conn
+                or self._read_only or self._batch_mode or self.conn.in_transaction
+                or getattr(self._tls, "conn", None) is not None
+                or type(limit) is not int):
+            return False
+        self._assert_request_db_identity()
+        now = utc_now_iso()
+        with contextlib.closing(self.conn.execute(
+            "SELECT c.trust_status,c.status,c.last_seen,"
+            "EXISTS(SELECT 1 FROM ai_jobs j WHERE j.client_id=c.id AND j.status='queued') AS queued,"
+            "EXISTS(SELECT 1 FROM ai_jobs j WHERE j.client_id=c.id AND j.status='running' "
+            "AND j.deadline_at IS NOT NULL AND j.deadline_at<=?) AS stale_running "
+            "FROM clients c WHERE c.id=?", (now, client_id))) as cursor:
+            row = cursor.fetchone()
+        self._assert_request_db_identity()
+        return bool(row is not None
+                    and str(row["trust_status"] or "") == "trusted"
+                    and str(row["status"] or "").lower() not in ("retired", "removed", "deleted")
+                    and not row["queued"] and not row["stale_running"]
+                    and self._liveness_refresh_not_due(row["last_seen"]))
 
     def record_ai_executor_platform(self, client_id: str, platform: str) -> None:
         """Signed Agent claim metadata is a path dialect, never a permission grant."""
@@ -6412,14 +6765,306 @@ class ControlPlane:
         )
         self.commit_if_autonomous()
 
+    def record_uei_executor(self, client_id: str, *, enrollment: str, profile, worker=None) -> None:
+        """Called only after existing signed Management API authentication.
+
+        Persist the non-widening protocol floor and reported profile together.
+        A report is not an execution grant. A newer unsupported version must
+        never be interpreted as the historical inherited-account executor.
+        """
+        import drlink_v24 as v24
+        if not isinstance(enrollment,str) or not re.fullmatch(r'[0-9a-f]{64}',enrollment):
+            raise ControlPlaneError('Invalid execution enrollment binding')
+        if worker is not None and worker not in UEI_WORKERS:
+            raise ControlPlaneError('Unsupported account-bound worker')
+        worker = worker if profile is not None else None
+        encoded = None if profile is None else json.dumps(
+            v24.normalize_approved_execution_profile(profile),sort_keys=True,separators=(',',':'))
+        if encoded is not None and len(encoded.encode('utf-8'))>256*1024:
+            raise ControlPlaneError('Execution approval exceeds supported size')
+        with self.batch():
+            self.assert_ai_job_claimant(client_id)
+            marker=Path(self.root or "/")/"var/lib/drlink/server-update-pending.json"
+            if marker.exists() or marker.is_symlink():
+                raise ControlPlaneError("Execution negotiation unavailable during Server maintenance")
+            from drlink_control_db import retain_uei_security_floor
+            retain_uei_security_floor(self.conn)
+            row = self.conn.execute('SELECT ai_execution_version,ai_execution_profile_json,ai_execution_enrollment,ai_execution_worker FROM clients WHERE id=?',(client_id,)).fetchone()
+            if row['ai_execution_version'] not in (0,1):
+                raise ControlPlaneError('Unsupported persisted execution protocol')
+            prior = row['ai_execution_profile_json']
+            if prior is not None and encoded is not None and row['ai_execution_enrollment']==enrollment:
+                old = v24.normalize_approved_execution_profile(json.loads(prior))
+                new = v24.normalize_approved_execution_profile(json.loads(encoded))
+                if old['generation']==new['generation'] and old!=new:
+                    raise ControlPlaneError('Execution approval changed without a new generation')
+            if (row['ai_execution_version'],row['ai_execution_profile_json'],row['ai_execution_enrollment'],row['ai_execution_worker'])!=(1,encoded,enrollment,worker):
+                self.conn.execute('UPDATE clients SET ai_execution_version=1,ai_execution_profile_json=?,ai_execution_enrollment=?,ai_execution_worker=?,ai_execution_epoch=ai_execution_epoch+1 WHERE id=?',
+                                  (encoded,enrollment,worker,client_id))
+                # Words a hint for the operator, never a permission.
+                if encoded is not None or row['ai_execution_enrollment']!=enrollment:
+                    self.conn.execute('DELETE FROM system_meta WHERE key=?',(v24.EXECUTION_ENDED_KEY+client_id,))
+                elif prior is not None:
+                    self.conn.execute('INSERT OR REPLACE INTO system_meta(key,value) VALUES (?,?)',
+                                      (v24.EXECUTION_ENDED_KEY+client_id,utc_now_iso()))
+
+    def _uei_job_authority(self, principal_id, endpoint_object_id, client_id, capability, arguments):
+        """One complete current rule and exact target profile, in the owner's SQL snapshot."""
+        import drlink_v24 as v24
+        import drlink_rule_expiry as expiry
+        if capability not in UEI_SHORT_CAPABILITIES or not isinstance(arguments,dict):
+            raise ControlPlaneError('Account-bound operation is not supported')
+        if capability=='exec' and 'job_action' in arguments:
+            return self._uei_followup_authority(principal_id,endpoint_object_id,client_id,arguments)
+        allowed = {'endpoint','host','run_as'} | ({'path'} if capability in FILE_CAPABILITIES else set())
+        if capability in ('write_file','upload_file'):
+            allowed |= {'content','encoding'}
+        if capability=='exec':
+            allowed |= {'command','cwd','execution_timeout'}
+            command=arguments.get('command')
+            if 'execution_timeout' in arguments:
+                duration=arguments['execution_timeout']
+                if type(duration) is not int or not 1<=duration<=86400:
+                    raise ControlPlaneError('Invalid account-bound job duration')
+                if 'job_key' in arguments:
+                    allowed.add('job_key')
+                    if not isinstance(arguments['job_key'],str) or not re.fullmatch(r'mhj_[0-9a-f]{32}',arguments['job_key']):
+                        raise ControlPlaneError('Invalid managed job key')
+            if (not isinstance(command,str) or not command.strip() or '\x00' in command
+                    or len(command.encode('utf-8'))>64*1024
+                    or ('cwd' in arguments and not isinstance(arguments['cwd'],str))):
+                raise ControlPlaneError('Invalid account-bound command')
+        if set(arguments)-allowed or ('run_as' in arguments and not isinstance(arguments['run_as'],str)):
+            raise ControlPlaneError('Invalid account-bound operation arguments')
+        self.assert_ai_job_claimant(client_id)
+        client = self.conn.execute('SELECT * FROM clients WHERE id=?',(client_id,)).fetchone()
+        endpoint = self.conn.execute('SELECT * FROM objects WHERE id=?',(endpoint_object_id,)).fetchone()
+        principal = self.conn.execute('SELECT * FROM ai_principals WHERE id=?',(principal_id,)).fetchone()
+        bound = self.client_for_endpoint(endpoint_object_id)
+        if (not principal or not endpoint or endpoint['type']!='managed_endpoint' or endpoint['origin']!='managed'
+                or endpoint['status']=='orphaned' or not bound or bound['id']!=client_id
+                or not managed_host_liveness_fresh(client['last_seen'])
+                or client['ai_execution_version']!=1 or client['ai_execution_worker'] not in UEI_WORKERS
+                or (capability=='exec' and client['ai_execution_worker'] not in ('native-short-v1','native-job-v1'))
+                or (capability=='exec' and 'execution_timeout' in arguments
+                    and client['ai_execution_worker']!='native-job-v1')
+                or not client['ai_execution_profile_json'] or not client['ai_execution_enrollment']
+                or not self._managed_host_admitted(client)):
+            raise ControlPlaneError('Account-bound execution not ready')
+        profile = v24.normalize_approved_execution_profile(json.loads(client['ai_execution_profile_json']))
+        operand = arguments.get('path') if capability in FILE_CAPABILITIES else arguments.get('cwd') if capability=='exec' else None
+        grant = v24.resolve_ai_execution_grant(self,identity=principal['name'],principal_id=principal_id,
+            destination=endpoint['name'],capability=capability,operand=operand,run_as=arguments.get('run_as'),
+            local_accounts=list(profile['accounts']),approved_profile=profile)
+        if grant['action']!='ALLOW':
+            raise ControlPlaneError('No complete account-bound AI Access grant')
+        rule = self.conn.execute('SELECT * FROM ai_policy_rules WHERE id=?',(grant['winner']['id'],)).fetchone()
+        policy = self.conn.execute("SELECT row_version FROM access_policies WHERE plane='ai'").fetchone()
+        if not rule or not policy:
+            raise ControlPlaneError('Account-bound rule disappeared')
+        if capability=='exec' and 'execution_timeout' in arguments:
+            cap=rule['job_timeout_seconds']
+            if cap is not None and (type(cap) is not int or arguments['execution_timeout']>cap):
+                raise ControlPlaneError('Account-bound job duration exceeds Rule cap')
+        refs = v24.ai_authorization_references(self,{'principal_row':principal,'endpoint_row':endpoint,
+            'authorization_policy_row_version':policy['row_version'],'matched_rules':[rule['name']],
+            'matched_rule_versions':[{'id':rule['id'],'row_version':rule['row_version']}]})
+        grant={'version':1,'principal':principal_id,'endpoint':endpoint_object_id,'client':client_id,
+            'enrollment':client['ai_execution_enrollment'],'epoch':client['ai_execution_epoch'],
+            'account':grant['account'],'identity':grant['execution_identity'],'rule':grant['winner'],
+            'references':refs,'capability':capability,'operand':operand,'patterns':grant['patterns'],
+            'arguments_digest':hashlib.sha256(json.dumps(arguments,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest(),
+            'rule_expiry':expiry.row_expires_at(rule)}
+        if capability=='exec' and 'execution_timeout' in arguments:
+            grant['execution_timeout']=arguments['execution_timeout']
+        return grant
+
+    def _uei_followup_authority(self, principal_id, endpoint_object_id, client_id, arguments):
+        # A continuation is an operation on one original native attempt,
+        # not an independent command grant or a model-selected account.
+        action=arguments.get('job_action')
+        fields={'job_action','parent_job_id'}
+        if action=='job_poll':
+            fields|={'stdout_cursor','stderr_cursor','wait_ms'}
+            if any(type(arguments.get(k)) is not int or not 0<=arguments[k]<=2**63-1
+                   for k in ('stdout_cursor','stderr_cursor','wait_ms')) or arguments['wait_ms']>5000:
+                raise ControlPlaneError('Invalid job cursor or wait')
+        elif action=='job_input':
+            fields|={'data_b64','eof'}
+            if type(arguments.get('eof')) is not bool or not isinstance(arguments.get('data_b64'),str) or len(arguments['data_b64'])>87384:
+                raise ControlPlaneError('Invalid job input')
+            import base64
+            try:
+                if len(base64.b64decode(arguments['data_b64'],validate=True))>65536:
+                    raise ValueError('input limit')
+            except ValueError as exc:
+                raise ControlPlaneError('Invalid job input') from exc
+        elif action!='job_stop':
+            raise ControlPlaneError('Invalid job continuation')
+        if set(arguments)!=fields or not isinstance(arguments.get('parent_job_id'),str):
+            raise ControlPlaneError('Invalid job continuation arguments')
+        row=self.conn.execute('SELECT * FROM ai_jobs WHERE id=? AND principal_id=? AND endpoint_object_id=? AND client_id=?',
+            (arguments['parent_job_id'],principal_id,endpoint_object_id,client_id)).fetchone()
+        if not row or row['capability']!='exec' or row['status'] not in ('running','done') or not row['attempt_id'] or not row['claim_token']:
+            raise ControlPlaneError('Original job attempt unavailable')
+        payload=json.loads(row['payload_json']);original_args=payload['arguments']
+        original=(payload.get('authz') or {}).get('execution')
+        if (not isinstance(original,dict) or 'execution_timeout' not in original
+                or 'job_action' in original_args or row['uei_lease_revoked']):
+            raise ControlPlaneError('Original renewable job unavailable or revoked')
+        if action=='job_input':
+            if row['status']!='running' or not row['uei_lease_until'] or _ai_job_deadline_passed(row['uei_lease_until']):
+                raise ControlPlaneError('Original job input authority expired')
+        current=self._uei_job_authority(principal_id,endpoint_object_id,client_id,'exec',original_args)
+        if current!=original:
+            raise ControlPlaneError('Original job authority changed')
+        envelope=dict(original,job_id=row['id'],attempt_id=row['attempt_id'],claim_token=row['claim_token'],
+                      deadline_at=row['deadline_at'],issued_at=row['claimed_at'])
+        digest=lambda value:hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest()
+        grant=dict(original)
+        grant.pop('execution_timeout')
+        grant['arguments_digest']=digest(arguments)
+        grant['continuation']={'job_id':row['id'],'attempt_id':row['attempt_id'],'grant_digest':digest(envelope)}
+        return grant
+
+    def ai_job_execution(self, job_id) -> Optional[dict]:
+        """The account, rule and operand that a job was granted; None for one without an account."""
+        row = self.conn.execute("SELECT payload_json FROM ai_jobs WHERE id=?", (job_id,)).fetchone()
+        try:
+            return json.loads(row[0])["authz"]["execution"] if row else None
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def enqueue_uei_job(self, *, principal_id, endpoint_object_id, client_id, capability, arguments, correlation_id=None):
+        with self.batch():
+            grant = self._uei_job_authority(principal_id,endpoint_object_id,client_id,capability,arguments)
+            job_id = self.enqueue_ai_job(principal_id=principal_id,endpoint_object_id=endpoint_object_id,
+                client_id=client_id,capability=capability,arguments=arguments,patterns=grant['patterns'],
+                timeout=grant.get('execution_timeout',30),
+                correlation_id=correlation_id,authz_valid_until=grant['rule_expiry'],
+                authz_context={'operand':grant['operand'],'references':grant['references'],'execution':grant})
+        return job_id
+
+    def claim_uei_jobs(self,client_id,*,enrollment):
+        self._assert_request_db_identity()
+        ensure_ai_jobs_safety_schema_once(self.conn)
+        with self.batch():
+            self._assert_request_db_identity()
+            return self._claim_ai_jobs_in_batch(client_id,1,uei_enrollment=enrollment)
+
+    def renew_uei_running_job(self, client_id, *, enrollment, request):
+        """Authenticated continuation of an existing Attempt; never claim new work."""
+        import drlink_v24 as v24
+        from drlink_references import revalidate_at_use
+        self._assert_request_db_identity()
+        ensure_ai_jobs_safety_schema_once(self.conn)
+        fields={'job_id','attempt_id','claim_token','grant_digest','sequence','profile'}
+        if (not isinstance(request,dict) or set(request)!=fields
+                or any(not isinstance(request[k],str) or not request[k] or len(request[k])>128
+                       for k in ('job_id','attempt_id','claim_token','grant_digest'))
+                or type(request['sequence']) is not int or not 1<=request['sequence']<2**63-1):
+            raise ControlPlaneError('Invalid execution renewal request')
+        profile=v24.normalize_approved_execution_profile(request['profile'])
+        with self.batch():
+            self._assert_request_db_identity()
+            row=self.conn.execute('SELECT * FROM ai_jobs WHERE id=? AND client_id=?',
+                                  (request['job_id'],client_id)).fetchone()
+            if (not row or row['status']!='running' or row['capability']!='exec'
+                    or row['attempt_id']!=request['attempt_id'] or row['claim_token']!=request['claim_token']):
+                raise ControlPlaneError('Execution renewal attempt unavailable')
+            payload=json.loads(row['payload_json']);authz=payload.get('authz') or {};grant=authz.get('execution')
+            if not isinstance(grant,dict) or grant.get('enrollment')!=enrollment or 'continuation' in grant:
+                raise ControlPlaneError('Execution renewal enrollment changed')
+            envelope=dict(grant,job_id=row['id'],attempt_id=row['attempt_id'],claim_token=row['claim_token'],
+                          deadline_at=row['deadline_at'],issued_at=row['claimed_at'])
+            digest=hashlib.sha256(json.dumps(envelope,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest()
+            if digest!=request['grant_digest'] or not (
+                    # An Agent that lost the answer asks again with the number that was already accepted.
+                    max(1,row['uei_lease_sequence'])<=request['sequence']<=row['uei_lease_sequence']+1):
+                raise ControlPlaneError('Execution renewal digest or sequence changed')
+            now=datetime.now(timezone.utc);until=row['uei_lease_until']
+            try:
+                if row['uei_lease_revoked'] or not row['claimed_at'] or not row['deadline_at']:
+                    raise ControlPlaneError('Execution renewal already revoked')
+                # First renewal must arrive within the bounded original claim;
+                # subsequent grants must be renewed before their own expiry.
+                claimed=_parse_ai_job_ts(row['claimed_at'])
+                duration=grant.get('execution_timeout',30)
+                if (type(duration) is not int or not 1<=duration<=86400
+                        or row['timeout_seconds']!=duration or payload.get('timeout')!=duration):
+                    raise ControlPlaneError('Execution renewal duration changed')
+                hard=min(_parse_ai_job_ts(row['deadline_at']),claimed+timedelta(seconds=duration+UEI_JOB_OVERHEAD_SECONDS))
+                if grant['rule_expiry'] is not None:hard=min(hard,_parse_ai_job_ts(grant['rule_expiry']))
+                # Initial long-job authorization must arrive within the
+                # same short admission window as a normal Command.
+                prior=_parse_ai_job_ts(until) if until else min(hard,claimed+timedelta(seconds=30))
+                if now>=prior or now>=hard:raise ControlPlaneError('Execution renewal expired')
+                client=self.conn.execute('SELECT * FROM clients WHERE id=?',(client_id,)).fetchone()
+                if (not client or not client['ai_execution_profile_json'] or client['ai_execution_enrollment']!=enrollment
+                        or json.loads(client['ai_execution_profile_json'])!=profile):
+                    raise ControlPlaneError('Execution renewal approval changed')
+                current=self._uei_job_authority(row['principal_id'],row['endpoint_object_id'],client_id,row['capability'],payload['arguments'])
+                if current!=grant or authz.get('references')!=grant['references']:
+                    raise ControlPlaneError('Execution renewal rule changed')
+                revalidate_at_use(self.conn,grant['references'])
+                end=min(hard,now+timedelta(seconds=UEI_RUNNING_LEASE_SECONDS))
+                ttl_ms=int((end-now).total_seconds()*1000)
+                if ttl_ms<=0:raise ControlPlaneError('Execution renewal expired')
+            except (ControlPlaneError,ValueError,TypeError,KeyError,AttributeError):
+                self.conn.execute('UPDATE ai_jobs SET uei_lease_revoked=1 WHERE id=? AND attempt_id=?',
+                                  (row['id'],row['attempt_id']))
+                return {'version':1,'state':'revoked','job_id':row['id'],'attempt_id':row['attempt_id'],
+                        'grant_digest':digest,'sequence':request['sequence'],'ttl_ms':0}
+            self.conn.execute('UPDATE ai_jobs SET uei_lease_sequence=?,uei_lease_until=? WHERE id=? AND attempt_id=?',
+                              (request['sequence'],end.isoformat(),row['id'],row['attempt_id']))
+            return {'version':1,'state':'active','job_id':row['id'],'attempt_id':row['attempt_id'],
+                    'grant_digest':digest,'sequence':request['sequence'],'ttl_ms':ttl_ms}
+
+    def unapproved_execution_refusal(self, client_id: str, capability: str, arguments=None) -> Optional[str]:
+        """Why an operation that carries no approved account may not run on this host, or None."""
+        from drlink_control_db import execution_exception,uei_legacy_disabled
+        from drlink_v24 import CAP_TO_PERMISSION
+        if not uei_legacy_disabled(self.conn,client_id):
+            exception=execution_exception(self.conn,client_id) if uei_legacy_disabled(self.conn) else None
+            if exception is None:return None  # not switched over yet, or a Windows host
+            if CAP_TO_PERMISSION.get(capability) not in exception["permissions"]:
+                return ("The exception for this host does not include %s. It allows %s until %s."
+                        % (CAP_TO_PERMISSION.get(capability) or capability,", ".join(exception["permissions"]),exception["expires_at"]))
+            if isinstance(arguments,dict) and arguments.get("op") in ("job_start","job_input"):
+                return "An exception allows no long jobs. Approve execution accounts on the host for them."
+            return None
+        return ("This host has no execution approval. On the host run 'sudo drlink system update product' and "
+                "'sudo drlink system execution configure'; until then nothing runs there for AI.")
+
+    def assert_legacy_ai_claim_allowed(self, client_id: str) -> None:
+        from drlink_control_db import execution_maintenance_pending,uei_legacy_disabled
+        if execution_maintenance_pending(self.root):
+            raise ControlPlaneError("AI execution unavailable during Server maintenance")
+        if uei_legacy_disabled(self.conn,client_id):
+            raise ControlPlaneError("Compatible account-bound execution is required on this host")
+        row = self.conn.execute('SELECT ai_execution_version FROM clients WHERE id=?',(client_id,)).fetchone()
+        if row is None or row['ai_execution_version']!=0:
+            raise ControlPlaneError('Compatible account-bound execution is required')
+
     def claim_ai_jobs(self, client_id: str, limit: int = 4) -> list[dict]:
+        self._assert_request_db_identity()
         ensure_ai_jobs_safety_schema_once(self.conn)
         self._maybe_sweep_ai_job_result_spools()
+        self.assert_legacy_ai_claim_allowed(client_id)
+        if self._claim_snapshot_is_idle(client_id, limit):
+            return []
         with self.batch():
+            self._assert_request_db_identity()
             return self._claim_ai_jobs_in_batch(client_id, limit)
 
-    def _claim_ai_jobs_in_batch(self, client_id: str, limit: int = 4) -> list[dict]:
+    def _claim_ai_jobs_in_batch(self, client_id: str, limit: int = 4, *, uei_enrollment=None) -> list[dict]:
         self.assert_ai_job_claimant(client_id)
+        if uei_enrollment is None:
+            self.assert_legacy_ai_claim_allowed(client_id)
+        else:
+            client = self.conn.execute("SELECT * FROM clients WHERE id=?",(client_id,)).fetchone()
+            if client["ai_execution_version"]!=1 or client["ai_execution_enrollment"]!=uei_enrollment or client["ai_execution_worker"] not in UEI_WORKERS:
+                raise ControlPlaneError("Account-bound claim is not ready")
         self.refresh_managed_host_liveness(client_id)
         now = utc_now_iso()
         self._terminalize_expired_queued_ai_jobs(client_id=client_id, now=now)
@@ -6496,7 +7141,26 @@ class ControlPlane:
                     updates={"updated_at": now, "result_json": json.dumps({"error": "Stored AI job authorization snapshot is invalid"})},
                 )
                 continue
-            lapse = self._queued_ai_job_authorization_lapse(row, payload)
+            execution = authz.get('execution') if isinstance(authz,dict) else None
+            if uei_enrollment is not None or execution is not None:
+                try:
+                    if uei_enrollment is None or not isinstance(execution,dict) or snapshot_version!=1:
+                        raise ControlPlaneError('Account-bound queued grant required')
+                    current = self._uei_job_authority(row['principal_id'],row['endpoint_object_id'],client_id,
+                        row['capability'],payload.get('arguments'))
+                    if (execution!=current or current['enrollment']!=uei_enrollment
+                            or payload.get('patterns')!=current['patterns'] or authz['operand']!=current['operand']
+                            or authz['references']!=current['references'] or payload.get('authz_valid_until')!=current['rule_expiry']
+                            or not row['deadline_at'] or row['deadline_at']!=payload.get('deadline_at')
+                            or row['timeout_seconds']!=current.get('execution_timeout',30)
+                            or payload.get('timeout')!=current.get('execution_timeout',30)):
+                        raise ControlPlaneError('Account-bound queued grant changed')
+                    lapse = None
+                except (ControlPlaneError,ValueError,TypeError,KeyError):
+                    lapse = 'Account-bound queued grant missing or changed'
+            else:
+                lapse = (self.unapproved_execution_refusal(client_id,row['capability'],payload.get('arguments'))
+                         or self._queued_ai_job_authorization_lapse(row, payload))
             if lapse is not None:
                 # The grant that admitted this job no longer holds (Rule removed, disabled, changed,
                 # expired, or the AI Identity was disabled): fail closed, never start it.
@@ -6544,6 +7208,9 @@ class ControlPlane:
                          "claimed_at": now, "updated_at": now,
                          "queue_ms": max(0, _epoch_ms() - int(row["enqueued_ms"] or 0))},
             )
+            if execution is not None:
+                execution = dict(execution,job_id=row['id'],attempt_id=attempt_id,claim_token=claim_token,
+                    deadline_at=row['deadline_at'],issued_at=now)
             claimed.append(
                     {
                         "id": row["id"],
@@ -6554,6 +7221,7 @@ class ControlPlane:
                         "deadline_at": row["deadline_at"] or payload.get("deadline_at"),
                         "claim_token": claim_token,
                         "attempt_id": attempt_id,
+                        **({'execution':execution} if execution is not None else {}),
                     }
                 )
         self.commit_if_autonomous()
@@ -6621,7 +7289,7 @@ class ControlPlane:
             sub.close()
             self._return_probe_conn(probe, probe_generation)
 
-    def _stage_ai_job_result_blob(self, job_id: str, result: dict) -> Path:
+    def _stage_ai_job_result_blob(self, job_id: str, raw: bytes) -> Path:
         """Stage full output privately; publish only after the job CAS commits."""
         spool_dir = self._ai_job_spool_dir()
         spool_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -6633,7 +7301,6 @@ class ControlPlane:
             os.chmod(str(spool_dir), 0o700)
         safe_job_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(job_id or ""))
         tmp = spool_dir / (safe_job_id + "." + secrets.token_hex(12) + ".tmp")
-        raw = json.dumps(result or {}, sort_keys=True).encode("utf-8")
         try:
             fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
@@ -6708,17 +7375,23 @@ class ControlPlane:
         job_args = (str(job_id),) if job_id else ()
         rows = list(self.conn.execute(
             "SELECT id,output_size,output_sha256,output_stage_name,output_state "
-            "FROM ai_jobs WHERE status='done' AND output_size IS NOT NULL "
-            "AND output_stage_name IS NOT NULL "
+            # "+status": use the stage name index, not the one listing every finished job.
+            "FROM ai_jobs WHERE +status='done' AND output_size IS NOT NULL "
+            "AND output_stage_name > '' "
             "AND COALESCE(output_state,'') NOT IN ('consumed','output_lost','output_expired')"
             + job_filter + " ORDER BY updated_at,id LIMIT ?",
             job_args + (row_limit,),
         ))
+        # Two equality lookups, because an OR would read every finished job.
         legacy_rows = list(self.conn.execute(
-            "SELECT id,updated_at FROM ai_jobs WHERE status='done' "
-            "AND output_size IS NULL AND COALESCE(output_state,'')=''"
-            + job_filter + " ORDER BY updated_at,id LIMIT ?",
-            job_args + (row_limit,),
+            "SELECT id,updated_at FROM ("
+            + " UNION ALL ".join(
+                "SELECT id,updated_at FROM ai_jobs WHERE status='done' "
+                "AND output_size IS NULL AND output_state" + missing + job_filter
+                for missing in (" IS NULL", "=''")
+            )
+            + ") ORDER BY updated_at,id LIMIT ?",
+            job_args * 2 + (row_limit,),
         ))
         repaired = lost = legacy_recovered = 0
         bytes_examined = 0
@@ -6744,7 +7417,9 @@ class ControlPlane:
                     )
                     expires_at = expires.replace(microsecond=0).isoformat().replace("+00:00", "Z")
                     state = "available" if expires > datetime.now(timezone.utc) else "output_expired"
-            except (OSError, UnicodeError, ValueError, TypeError, ControlPlaneError):
+            except (OSError, UnicodeError, ValueError, TypeError, ControlPlaneError) as exc:
+                if _unreadable_for_now(exc, row["id"]):
+                    continue
                 state = "output_lost"
             with self.batch():
                 marked = self.conn.execute(
@@ -6774,7 +7449,21 @@ class ControlPlane:
                     if stat.S_ISREG(info.st_mode) and info.st_size == int(row["output_size"]):
                         digest = hashlib.sha256(self._read_ai_job_spool_file(candidate)).hexdigest()
                         valid = secrets.compare_digest(digest, str(row["output_sha256"] or ""))
-                except (OSError, ControlPlaneError):
+                except FileNotFoundError:
+                    # The completing writer can rename the immutable stage
+                    # after our path selection or stat, without clearing its
+                    # committed stage name. A missing stage in that window is
+                    # not evidence of lost output. Recheck the published
+                    # file against the exact committed size and digest.
+                    if candidate == stage:
+                        valid = self._ai_job_spool_file_matches(
+                            final, int(row["output_size"]),
+                            str(row["output_sha256"] or ""))
+                        if valid:
+                            self._fsync_directory(directory)
+                except (OSError, ControlPlaneError) as exc:
+                    if _unreadable_for_now(exc, row["id"]):
+                        continue
                     valid = False
             if valid:
                 if not final.exists() and stage is not None:
@@ -6824,8 +7513,10 @@ class ControlPlane:
                 with self.batch():
                     cleared = self.conn.execute(
                         "UPDATE ai_jobs SET output_stage_name=NULL WHERE id=? "
-                        "AND status='done' AND output_state='available'",
-                        (row["id"],),
+                        "AND status='done' AND output_state='available' "
+                        "AND output_stage_name=? AND output_size=? AND output_sha256=?",
+                        (row["id"], row["output_stage_name"], row["output_size"],
+                         row["output_sha256"]),
                     )
                 if cleared.rowcount == 0:
                     logging.getLogger(__name__).info(
@@ -6842,10 +7533,12 @@ class ControlPlane:
                     marked = self.conn.execute(
                         "UPDATE ai_jobs SET output_state='output_lost',"
                         "output_cleanup_pending=?,output_stage_name=? "
-                        "WHERE id=? AND status='done' AND output_size=? AND output_sha256=?",
+                        "WHERE id=? AND status='done' AND output_state='available' "
+                        "AND output_stage_name=? AND output_size=? AND output_sha256=?",
                         (1 if has_final or stage is not None else 0,
                          stage_name if stage is not None else None,
-                         row["id"], row["output_size"], row["output_sha256"]),
+                         row["id"], row["output_stage_name"],
+                         row["output_size"], row["output_sha256"]),
                     )
                 if marked.rowcount == 1:
                     lost += 1
@@ -6862,7 +7555,7 @@ class ControlPlane:
             raise ControlPlaneError("AI result spool path is not a directory")
         referenced = {
             str(row[0]) for row in self.conn.execute(
-                "SELECT output_stage_name FROM ai_jobs WHERE output_stage_name IS NOT NULL"
+                "SELECT output_stage_name FROM ai_jobs WHERE output_stage_name > ''"
             )
         }
         expired_rows = list(self.conn.execute(
@@ -6883,7 +7576,7 @@ class ControlPlane:
         pending_cleanup = list(self.conn.execute(
             "SELECT id,output_stage_name FROM ai_jobs "
             "WHERE output_state IN ('output_expired','output_lost') "
-            "AND output_cleanup_pending=1 LIMIT ?", (max(1, int(max_entries)),)
+            "AND status='done' AND output_cleanup_pending=1 LIMIT ?", (max(1, int(max_entries)),)
         ))
         removed = deferred = 0
         for row in pending_cleanup:
@@ -6957,6 +7650,9 @@ class ControlPlane:
         return {"removed": removed, "deferred": deferred}
 
     def _maybe_sweep_ai_job_result_spools(self) -> None:
+        if self._request_spool_maintenance is not None:
+            self._request_spool_maintenance.maintain(self)
+            return
         now = time.monotonic()
         if now - self._ai_spool_sweep_at < 60:
             return
@@ -6965,33 +7661,17 @@ class ControlPlane:
             if now - self._ai_spool_sweep_at < 60:
                 return
             self._ai_spool_sweep_at = now
-            try:
-                self.recover_ai_job_result_spools(max_rows=4, max_bytes=16 * 1024 * 1024)
-                self.sweep_ai_job_result_spools()
-            except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
-                logging.getLogger(__name__).warning(
-                    "AI_RESULT_SPOOL_PERIODIC_RECOVERY_FAILED error=%s",
-                    type(exc).__name__,
-                )
+            self._run_ai_spool_periodic()
 
-    def ai_job_spool_status(self) -> dict:
-        """Durable spool counters; no output content or paths are returned."""
-        rows = self.conn.execute(
-            "SELECT COALESCE(output_state,'legacy'),COUNT(*),"
-            "COALESCE(SUM(CASE WHEN output_state='available' THEN output_size ELSE 0 END),0) "
-            "FROM ai_jobs WHERE status='done' GROUP BY COALESCE(output_state,'legacy')"
-        )
-        result = {
-            str(row[0]): {"jobs": int(row[1]), "bytes": int(row[2])}
-            for row in rows
-        }
-        counter = self.conn.execute(
-            "SELECT value FROM system_meta WHERE key='ai_job_spool_files_removed'"
-        ).fetchone()
-        result["cleanup"] = {
-            "files_removed": int(counter[0]) if counter else 0,
-        }
-        return result
+    def _run_ai_spool_periodic(self) -> None:
+        try:
+            self.recover_ai_job_result_spools(max_rows=4, max_bytes=16 * 1024 * 1024)
+            self.sweep_ai_job_result_spools()
+        except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_PERIODIC_RECOVERY_FAILED error=%s",
+                type(exc).__name__,
+            )
 
     def consume_ai_job_result(self, job_id: str) -> Optional[dict]:
         """Return a verified full result; never hide corruption with a summary."""
@@ -7025,6 +7705,8 @@ class ControlPlane:
                 if not isinstance(data, dict):
                     raise ControlPlaneError("AI job output is invalid JSON")
             except (OSError, UnicodeError, ValueError, TypeError, ControlPlaneError) as exc:
+                if _unreadable_for_now(exc, job_id):
+                    raise ControlPlaneError("AI job output cannot be read now. It is kept; try again.") from exc
                 with self.batch():
                     marked = self.conn.execute(
                         "UPDATE ai_jobs SET output_state='output_lost',"
@@ -7100,7 +7782,9 @@ class ControlPlane:
         *,
         claim_token: Optional[str] = None,
         attempt_id: Optional[str] = None,
+        uei_enrollment: Optional[str] = None,
     ) -> None:
+        self._assert_request_db_identity()
         ensure_ai_jobs_safety_schema_once(self.conn)
         self.assert_ai_job_claimant(client_id)
         self.refresh_managed_host_liveness(client_id)
@@ -7125,6 +7809,13 @@ class ControlPlane:
         ):
             raise ControlPlaneError("AI job claim token mismatch")
         expected_attempt = str(row["attempt_id"] or "")
+        context = payload.get('authz') or {}
+        execution = context.get('execution') if isinstance(context,dict) else None
+        if execution is not None:
+            if (not isinstance(execution,dict) or not uei_enrollment
+                    or execution.get('enrollment')!=uei_enrollment or not attempt_id
+                    or not expected_attempt):
+                raise ControlPlaneError('Account-bound completion requires exact enrolled attempt')
         if attempt_id is not None:
             provided_attempt = str(attempt_id or "")
             if expected_attempt and not secrets.compare_digest(
@@ -7158,8 +7849,9 @@ class ControlPlane:
         )
         try:
             with self.batch():
+                self._assert_request_db_identity()
                 current = self.conn.execute(
-                    "SELECT status,client_id,claim_token FROM ai_jobs WHERE id=?",
+                    "SELECT status,client_id,claim_token,attempt_id,payload_json FROM ai_jobs WHERE id=?",
                     (job_id,),
                 ).fetchone()
                 if current is None:
@@ -7173,6 +7865,11 @@ class ControlPlane:
                     expected_token.encode("utf-8"),
                 ):
                     raise ControlPlaneError("AI job claim token mismatch")
+                if execution is not None:
+                    enrolled = self.conn.execute('SELECT ai_execution_enrollment FROM clients WHERE id=?',(client_id,)).fetchone()
+                    if (not enrolled or enrolled[0]!=uei_enrollment or current['attempt_id']!=expected_attempt
+                            or current['payload_json']!=row['payload_json']):
+                        raise ControlPlaneError('Account-bound completion identity changed')
                 if output_state == "available":
                     usage = self.conn.execute(
                         "SELECT COALESCE(SUM(output_size),0),COUNT(*) FROM ai_jobs "
@@ -7186,7 +7883,10 @@ class ControlPlane:
                         # across SQLite connections and processes. Stage only
                         # after the reservation point so concurrent writers
                         # cannot fill the spool with unpublished temporary files.
-                        staged = self._stage_ai_job_result_blob(job_id, full)
+                        # Stage the identical immutable bytes used for the
+                        # capacity reservation and digest, without serializing
+                        # the full result again while owning SQLite's writer.
+                        staged = self._stage_ai_job_result_blob(job_id, raw_spool)
                         output_stage_name = staged.name
                 _transitions.transition(
                     self.conn, "ai_jobs", job_id, frm="running", to="done",
@@ -7216,19 +7916,10 @@ class ControlPlane:
             try:
                 os.replace(str(staged), str(final))
             except FileNotFoundError:
-                if not self._ai_job_spool_file_matches(final, output_size, output_sha256):
-                    # Recovery may have published and a second ControlPlane
-                    # may already have consumed those verified bytes. In that
-                    # case completion remains successful: the committed job
-                    # and its output lifecycle both reached a valid terminal
-                    # state despite this process losing the stage pathname.
-                    current = self.conn.execute(
-                        "SELECT output_state,output_stage_name FROM ai_jobs WHERE id=?",
-                        (job_id,),
-                    ).fetchone()
-                    if not current or current["output_state"] != "consumed" \
-                            or current["output_stage_name"] is not None:
-                        raise
+                if not self._ai_job_published_elsewhere(
+                    job_id, output_stage_name, final, output_size, output_sha256
+                ):
+                    raise
             self._fsync_directory(final.parent)
         elif staged is not None:
             staged.unlink()
@@ -7238,6 +7929,29 @@ class ControlPlane:
                 "AI_RESULT_SPOOL_OUTPUT_EXPIRED size_bytes=%d job_id=%s",
                 output_size, job_id,
             )
+
+    def _ai_job_published_elsewhere(self, job_id, stage_name, final, size, sha256) -> bool:
+        """True once a second ControlPlane is known to have published this stage.
+
+        Recovery may publish the committed stage and a consumer may read it before
+        this process does. The consumer unlinks the file first and commits
+        'consumed' after, so for a moment neither the file nor that state exists:
+        give the row a bounded time to settle before reporting a lost stage.
+        """
+        deadline = time.monotonic() + AI_JOB_PUBLISH_SETTLE_SECONDS
+        while True:
+            if self._ai_job_spool_file_matches(final, size, sha256):
+                return True
+            current = self.conn.execute(
+                "SELECT output_state,output_stage_name FROM ai_jobs WHERE id=?", (job_id,),
+            ).fetchone()
+            if (current is None or current["output_state"] not in ("available", "consumed")):
+                return False
+            if current["output_stage_name"] != stage_name:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
 
     def get_ai_job(self, job_id: str) -> Optional[dict]:
         row = self.conn.execute("SELECT * FROM ai_jobs WHERE id = ?", (job_id,)).fetchone()
@@ -7250,17 +7964,6 @@ class ControlPlane:
             except Exception:
                 out["result"] = {}
         return out
-
-    def wait_ai_job(self, job_id: str, timeout: float) -> dict:
-        deadline = time.monotonic() + max(0.2, float(timeout))
-        while time.monotonic() < deadline:
-            job = self.get_ai_job(job_id)
-            if job and job.get("status") == "done":
-                return job
-            if job and job.get("status") in AI_TERMINAL_JOB_STATUSES:
-                return job
-            time.sleep(0.05)
-        return self.terminalize_ai_job(job_id, "timeout")
 
     def connected_clients(self) -> list[dict]:
         return [
@@ -7276,389 +7979,6 @@ class ControlPlane:
             "SELECT c.* FROM clients c JOIN managed_endpoints e ON e.client_id = c.id WHERE e.object_id = ?",
             (endpoint_obj_id,),
         ).fetchone()
-
-    def _get_ai_rule(self, name: str) -> Optional[sqlite3.Row]:
-        return self.conn.execute(
-            "SELECT * FROM ai_access_rules WHERE name = ? COLLATE NOCASE", (name,)
-        ).fetchone()
-
-    def set_ai_rule(self, name: str) -> dict:
-        name = _validate_name(name, "AI Access rule name")
-
-        def write():
-            existing = self._get_ai_rule(name)
-            if existing:
-                return {"entity": {"type": "ai-access", "id": existing["id"], "name": name}, "operation": "exists"}
-            rid = _new_id("airl")
-            now = utc_now_iso()
-            row = self.conn.execute("SELECT COALESCE(MAX(position), 0) FROM ai_access_rules").fetchone()
-            pos = int(row[0] or 0) + POSITION_STEP if row[0] else POSITION_STEP
-            self.conn.execute(
-                "INSERT INTO ai_access_rules(id, name, position, action, enabled, description, row_version, created_at, updated_at) "
-                "VALUES (?, ?, ?, 'allow', 0, '', 1, ?, ?)",
-                (rid, name, pos, now, now),
-            )
-            return {"entity": {"type": "ai-access", "id": rid, "name": name}, "operation": "create"}
-
-        return self._mutate("set ai-access %s" % name, "create AI rule", write)
-
-    def _require_ai_rule(self, name: str) -> sqlite3.Row:
-        row = self._get_ai_rule(name)
-        if row is None:
-            raise ControlPlaneError("AI Access rule not found: %s" % name)
-        return row
-
-    def set_ai_rule_principal(self, rule: str, principal: str) -> dict:
-        self.set_ai_rule(rule)
-        p = self.get_principal(principal)
-        if p is None:
-            raise ControlPlaneError("AI Identity not found: %s" % principal)
-        r = self._require_ai_rule(rule)
-
-        def write():
-            self.conn.execute(
-                "UPDATE ai_access_rules SET principal_id = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (p["id"], utc_now_iso(), r["id"]),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "principal"}
-
-        return self._mutate("set ai-access principal", "set principal", write)
-
-    def set_ai_rule_target(self, rule: str, kind: str, token: str) -> dict:
-        self.set_ai_rule(rule)
-        r = self._require_ai_rule(rule)
-        kind = str(kind).lower()
-        if kind in ("endpoint", "managed-endpoint"):
-            obj = self.require_object(token)
-            if obj["type"] != "managed_endpoint":
-                raise ControlPlaneError("AI target endpoint must be a Managed Host")
-            tkind, tid = "endpoint", obj["id"]
-        elif kind in ("client-group", "group"):
-            grp = self.conn.execute(
-                "SELECT * FROM client_groups WHERE name = ? COLLATE NOCASE", (token,)
-            ).fetchone()
-            if grp is None:
-                raise ControlPlaneError("Client Group not found: %s" % token)
-            tkind, tid = "client-group", grp["id"]
-        else:
-            raise ControlPlaneError("AI target must be endpoint or client-group")
-
-        def write():
-            self.conn.execute(
-                "INSERT OR IGNORE INTO ai_rule_targets(rule_id, target_kind, target_id) VALUES (?, ?, ?)",
-                (r["id"], tkind, tid),
-            )
-            self.conn.execute(
-                "UPDATE ai_access_rules SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (utc_now_iso(), r["id"]),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "target"}
-
-        return self._mutate("set ai-access target", "set target", write)
-
-    def set_ai_rule_capability(self, rule: str, capability: str) -> dict:
-        self.set_ai_rule(rule)
-        cap = str(capability).strip()
-        if cap not in AI_CAPABILITIES:
-            raise ControlPlaneError("Unknown capability %s. Denied." % cap)
-        r = self._require_ai_rule(rule)
-
-        def write():
-            self.conn.execute(
-                "INSERT OR IGNORE INTO ai_rule_capabilities(rule_id, capability) VALUES (?, ?)",
-                (r["id"], cap),
-            )
-            self.conn.execute(
-                "UPDATE ai_access_rules SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (utc_now_iso(), r["id"]),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "capability"}
-
-        return self._mutate("set ai-access capability", "set capability", write)
-
-    def set_ai_rule_path(self, rule: str, pattern: str) -> dict:
-        self.set_ai_rule(rule)
-        r = self._require_ai_rule(rule)
-        pattern = str(pattern or "").strip()
-        if not pattern.startswith("/"):
-            raise ControlPlaneError("path pattern must be absolute")
-
-        def write():
-            self.conn.execute(
-                "INSERT OR IGNORE INTO ai_path_scopes(rule_id, pattern) VALUES (?, ?)",
-                (r["id"], pattern),
-            )
-            self.conn.execute(
-                "UPDATE ai_access_rules SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (utc_now_iso(), r["id"]),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "path"}
-
-        return self._mutate("set ai-access path", "set path", write)
-
-    def set_ai_rule_exec_timeout(self, rule: str, seconds: int) -> dict:
-        self.set_ai_rule(rule)
-        r = self._require_ai_rule(rule)
-        seconds = int(seconds)
-
-        def write():
-            self.conn.execute(
-                "UPDATE ai_access_rules SET exec_timeout = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (seconds, utc_now_iso(), r["id"]),
-            )
-            self.conn.execute(
-                "INSERT INTO ai_exec_constraints(rule_id, timeout_seconds) VALUES (?, ?) "
-                "ON CONFLICT(rule_id) DO UPDATE SET timeout_seconds = excluded.timeout_seconds",
-                (r["id"], seconds),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "exec-timeout"}
-
-        return self._mutate("set ai-access exec-timeout", "set exec timeout", write)
-
-    def set_ai_rule_action(self, rule: str, action: str) -> dict:
-        self.set_ai_rule(rule)
-        r = self._require_ai_rule(rule)
-        action = str(action).lower()
-        if action not in ("allow", "deny"):
-            raise ControlPlaneError("action must be allow or deny")
-
-        def write():
-            self.conn.execute(
-                "UPDATE ai_access_rules SET action = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (action, utc_now_iso(), r["id"]),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "action"}
-
-        return self._mutate("set ai-access action", "set action", write)
-
-    def set_ai_rule_description(self, rule: str, text: str) -> dict:
-        self.set_ai_rule(rule)
-        r = self._require_ai_rule(rule)
-
-        def write():
-            self.conn.execute(
-                "UPDATE ai_access_rules SET description = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (text, utc_now_iso(), r["id"]),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "description"}
-
-        return self._mutate("set ai-access description", "set description", write)
-
-    def set_ai_rule_enabled(self, rule: str, enabled: bool) -> dict:
-        r = self._require_ai_rule(rule)
-
-        def write():
-            self.conn.execute(
-                "UPDATE ai_access_rules SET enabled = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
-                (1 if enabled else 0, utc_now_iso(), r["id"]),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "enable"}
-
-        return self._mutate("set ai-access enabled", "enable AI rule", write)
-
-    def move_ai_rule(self, name: str, *, before: Optional[str] = None, after: Optional[str] = None) -> dict:
-        rule = self._require_ai_rule(name)
-        other = self._require_ai_rule(before or after)
-
-        def write():
-            rows = list(self.conn.execute("SELECT id FROM ai_access_rules ORDER BY position, name"))
-            ids = [r["id"] for r in rows]
-            ids.remove(rule["id"])
-            idx = ids.index(other["id"])
-            ids.insert(idx if before else idx + 1, rule["id"])
-            for i, rid in enumerate(ids, start=1):
-                self.conn.execute(
-                    "UPDATE ai_access_rules SET position = ?, updated_at = ? WHERE id = ?",
-                    (i * POSITION_STEP, utc_now_iso(), rid),
-                )
-            return {"entity": {"type": "ai-access", "id": rule["id"], "name": name}, "operation": "move"}
-
-        return self._mutate("set ai-access order", "move AI rule", write)
-
-    def unset_ai_rule_target(self, rule: str, kind: str, token: str) -> dict:
-        r = self._require_ai_rule(rule)
-        kind = "endpoint" if "endpoint" in kind else "client-group"
-        if kind == "endpoint":
-            obj = self.require_object(token)
-            tid = obj["id"]
-        else:
-            grp = self.conn.execute(
-                "SELECT id FROM client_groups WHERE name = ? COLLATE NOCASE", (token,)
-            ).fetchone()
-            if not grp:
-                raise ControlPlaneError("Client Group not found")
-            tid = grp["id"]
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM ai_rule_targets WHERE rule_id = ? AND target_kind = ? AND target_id = ?",
-                (r["id"], kind, tid),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "unset-target"}
-
-        return self._mutate("unset ai-access target", "unset target", write)
-
-    def unset_ai_rule_capability(self, rule: str, capability: str) -> dict:
-        r = self._require_ai_rule(rule)
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM ai_rule_capabilities WHERE rule_id = ? AND capability = ?",
-                (r["id"], capability),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "unset-capability"}
-
-        return self._mutate("unset ai-access capability", "unset capability", write)
-
-    def unset_ai_rule_path(self, rule: str, pattern: str) -> dict:
-        r = self._require_ai_rule(rule)
-
-        def write():
-            self.conn.execute(
-                "DELETE FROM ai_path_scopes WHERE rule_id = ? AND pattern = ?",
-                (r["id"], pattern),
-            )
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "unset-path"}
-
-        return self._mutate("unset ai-access path", "unset path", write)
-
-    def unset_ai_rule_exec_timeout(self, rule: str) -> dict:
-        r = self._require_ai_rule(rule)
-
-        def write():
-            self.conn.execute("UPDATE ai_access_rules SET exec_timeout = NULL WHERE id = ?", (r["id"],))
-            self.conn.execute("DELETE FROM ai_exec_constraints WHERE rule_id = ?", (r["id"],))
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": rule}, "operation": "unset-timeout"}
-
-        return self._mutate("unset ai-access exec-timeout", "unset timeout", write)
-
-    def unset_ai_rule(self, name: str) -> dict:
-        r = self._require_ai_rule(name)
-
-        def write():
-            self.conn.execute("DELETE FROM ai_rule_targets WHERE rule_id = ?", (r["id"],))
-            self.conn.execute("DELETE FROM ai_rule_capabilities WHERE rule_id = ?", (r["id"],))
-            self.conn.execute("DELETE FROM ai_path_scopes WHERE rule_id = ?", (r["id"],))
-            self.conn.execute("DELETE FROM ai_exec_constraints WHERE rule_id = ?", (r["id"],))
-            self.conn.execute("DELETE FROM ai_access_rules WHERE id = ?", (r["id"],))
-            return {"entity": {"type": "ai-access", "id": r["id"], "name": name}, "operation": "delete"}
-
-        return self._mutate("unset ai-access %s" % name, "delete AI rule", write)
-
-    def _endpoint_in_client_group(self, endpoint_obj: sqlite3.Row, group_id: str) -> bool:
-        ep = self.conn.execute(
-            "SELECT client_id FROM managed_endpoints WHERE object_id = ?", (endpoint_obj["id"],)
-        ).fetchone()
-        if not ep or not ep["client_id"]:
-            return False
-        row = self.conn.execute(
-            "SELECT 1 FROM client_group_members WHERE group_id = ? AND client_id = ?",
-            (group_id, ep["client_id"]),
-        ).fetchone()
-        return bool(row)
-
-    def evaluate_ai_access(self, principal: str, endpoint: str, capability: str, operand: Optional[str] = None) -> dict:
-        self._ensure_live_conn()
-        cap = str(capability).strip()
-        p = self.get_principal(principal)
-        ep = self.get_object(endpoint)
-        traces = []
-        winner = None
-        path_ok = True
-        if cap not in AI_CAPABILITIES:
-            return {
-                "principal": principal,
-                "endpoint": endpoint,
-                "capability": cap,
-                "operand": operand,
-                "action": "DENY",
-                "implicit": True,
-                "reason": "unknown capability",
-                "winner": None,
-                "traces": [],
-                "principal_row": p,
-                "endpoint_row": ep,
-                "exec_timeout": None,
-            }
-        if p is None or not p["enabled"] or p["credential_status"] == "revoked":
-            return {
-                "principal": principal,
-                "endpoint": endpoint,
-                "capability": cap,
-                "operand": operand,
-                "action": "DENY",
-                "implicit": True,
-                "reason": "unknown, disabled or revoked principal",
-                "winner": None,
-                "traces": [],
-                "principal_row": p,
-                "endpoint_row": ep,
-                "exec_timeout": None,
-            }
-        for row in self.conn.execute("SELECT * FROM ai_access_rules ORDER BY position, name"):
-            if not row["enabled"]:
-                continue
-            view = self._ai_rule_view(row)
-            if winner is not None:
-                traces.append({"rule": view, "evaluated": False})
-                continue
-            prin_ok = bool(p) and row["principal_id"] == p["id"]
-            tgt_ok = False
-            if ep:
-                for t in self.conn.execute(
-                    "SELECT target_kind, target_id FROM ai_rule_targets WHERE rule_id = ?", (row["id"],)
-                ):
-                    if t["target_kind"] == "endpoint" and t["target_id"] == ep["id"]:
-                        tgt_ok = True
-                    elif t["target_kind"] == "client-group" and self._endpoint_in_client_group(ep, t["target_id"]):
-                        tgt_ok = True
-            cap_ok = any(
-                c["capability"] == cap
-                for c in self.conn.execute(
-                    "SELECT capability FROM ai_rule_capabilities WHERE rule_id = ?", (row["id"],)
-                )
-            )
-            constraint_ok = True
-            if cap in FILE_CAPABILITIES:
-                patterns = [x["pattern"] for x in self.conn.execute("SELECT pattern FROM ai_path_scopes WHERE rule_id = ?", (row["id"],))]
-                if not operand or not patterns:
-                    constraint_ok = False
-                else:
-                    constraint_ok = path_allowed(operand, patterns)
-            traces.append(
-                {
-                    "rule": view,
-                    "evaluated": True,
-                    "principal": prin_ok,
-                    "target": tgt_ok,
-                    "capability": cap_ok,
-                    "constraint": constraint_ok,
-                }
-            )
-            if prin_ok and tgt_ok and cap_ok and constraint_ok:
-                winner = view
-                winner["exec_timeout"] = row["exec_timeout"]
-                path_ok = constraint_ok
-        action = winner["action"].upper() if winner else "DENY"
-        return {
-            "principal": principal,
-            "endpoint": endpoint,
-            "capability": cap,
-            "operand": operand,
-            "action": action,
-            "implicit": winner is None,
-            "reason": (
-                "AI Access rule #%s %s" % (winner["display_position"], winner["name"])
-                if winner
-                else "implicit DENY"
-            ),
-            "winner": winner,
-            "traces": traces,
-            "principal_row": p,
-            "endpoint_row": ep,
-            "exec_timeout": winner.get("exec_timeout") if winner else None,
-            "path_ok": path_ok,
-        }
 
     def _ai_rule_view(self, row: sqlite3.Row) -> dict:
         p = None
@@ -7689,50 +8009,6 @@ class ControlPlane:
             "description": row["description"],
         }
 
-    def format_ai_explain(self, result: dict) -> str:
-        lines = [
-            "AI Access Policy Evaluation",
-            "",
-            "Principal : %s" % result["principal"],
-            "Endpoint  : %s" % result["endpoint"],
-            "Capability: %s" % result["capability"],
-        ]
-        if result.get("operand"):
-            lines.append("Operand   : %s" % result["operand"])
-        lines.extend(["", "Rule Evaluation", "---------------"])
-        decided = False
-        for item in result["traces"]:
-            rule = item["rule"]
-            header = "#%s %s" % (rule["display_position"], rule["name"])
-            if not item.get("evaluated"):
-                lines.append(header)
-                lines.append("  Not evaluated")
-                lines.append("")
-                continue
-            lines.append(header)
-            lines.append("  Principal   %s" % ("MATCH" if item.get("principal") else "NO MATCH"))
-            lines.append("  Target      %s" % ("MATCH" if item.get("target") else "NO MATCH"))
-            lines.append("  Capability  %s" % ("MATCH" if item.get("capability") else "NO MATCH"))
-            lines.append("  Constraint  %s" % ("MATCH" if item.get("constraint") else "NO MATCH"))
-            if item.get("principal") and item.get("target") and item.get("capability") and item.get("constraint") and not decided:
-                lines.append("")
-                lines.append("FIRST COMPLETE MATCH")
-                lines.append("Action: %s" % rule["action"].upper())
-                decided = True
-            lines.append("")
-        if result["capability"] == "exec" and result["action"] == "ALLOW":
-            lines.extend(
-                [
-                    "Note",
-                    "----",
-                    "exec can modify the target through shell/OS permissions.",
-                    "A true read-only AI role requires exec disabled.",
-                    "",
-                ]
-            )
-        lines.extend(["Final Result", "------------", result["action"], "Reason: %s" % result["reason"]])
-        return "\n".join(lines) + "\n"
-
     def record_ai_activity(
         self,
         *,
@@ -7744,69 +8020,92 @@ class ControlPlane:
         duration_ms: Optional[int] = None,
         operand: Optional[str] = None,
         correlation_id: Optional[str] = None,
+        outcome: Optional[str] = None,
     ) -> None:
+        if getattr(_HOUSEKEEPING, "active", False) and result != "DENY":
+            return
         p = self.get_principal(principal)
         summary = str(operand or "")
         if len(summary) > 200:
             summary = summary[:197] + "..."
+        if outcome:
+            summary = (summary + " [%s]" % outcome).lstrip()
+        host = self.conn.execute(
+            "SELECT e.client_id FROM objects o JOIN managed_endpoints e ON e.object_id=o.id "
+            "WHERE o.name=? COLLATE NOCASE", (endpoint,)).fetchone()
+        # A fresh install has no config_revisions row yet (OAuth identity creation/approval and
+        # `set mcp-server ...` do not write one) and current_revision() is 0 there.  audit_events.revision
+        # REFERENCES config_revisions(revision), so revision 0 would violate the foreign key and the first
+        # MCP tools/call would fail with "internal error".  "No revision yet" is stored as NULL, exactly as
+        # _audit(revision=None) already does; once a revision exists the rows keep referencing it.
+        revision = self.current_revision() or None
         values = (
             utc_now_iso(),
             p["id"] if p else None,
             principal,
-            None,
+            host[0] if host else None,
             endpoint,
             capability,
             rule or "",
             result,
             duration_ms,
-            self.current_revision(),
+            revision,
             summary,
         )
-        # Only dispatched calls carry a correlation id (AUD-21 D4); every other
-        # audit row keeps the original statement.
-        if correlation_id is None:
+        # Commit both audit ledgers together; no second fsync or partial intent.
+        with ConnectionWriter(self.conn).batch():
+            # Only dispatched calls carry a correlation id (AUD-21 D4); every other
+            # audit row keeps the original statement.
+            if correlation_id is None:
+                self.conn.execute(
+                    "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
+                    "capability, matched_rule, result, duration_ms, revision, operand_summary) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    values,
+                )
+            else:
+                self.conn.execute(
+                    "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
+                    "capability, matched_rule, result, duration_ms, revision, operand_summary, correlation_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    values + (correlation_id,),
+                )
             self.conn.execute(
-                "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
-                "capability, matched_rule, result, duration_ms, revision, operand_summary) "
+                "INSERT INTO audit_events(timestamp, revision, actor, action, entity_type, "
+                "entity_id, operation, before_summary, after_summary, impact_summary, result) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                values,
+                (
+                    utc_now_iso(),
+                    revision,
+                    principal,
+                    "ai %s" % capability,
+                    "ai-principal",
+                    principal,
+                    capability,
+                    "",
+                    "%s %s" % (endpoint, summary[:80]),
+                    rule or "",
+                    result,
+                ),
             )
-        else:
-            self.conn.execute(
-                "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
-                "capability, matched_rule, result, duration_ms, revision, operand_summary, correlation_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                values + (correlation_id,),
-            )
-        self.conn.execute(
-            "INSERT INTO audit_events(timestamp, revision, actor, action, entity_type, "
-            "entity_id, operation, before_summary, after_summary, impact_summary, result) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                utc_now_iso(),
-                self.current_revision(),
-                principal,
-                "ai %s" % capability,
-                "ai-principal",
-                principal,
-                capability,
-                "",
-                "%s %s" % (endpoint, summary[:80]),
-                rule or "",
-                result,
-            ),
-        )
 
-    def list_ai_activity(self, *, principal: Optional[str] = None, endpoint: Optional[str] = None) -> list[dict]:
+    AI_ACTIVITY_LIMIT = 200
+
+    def list_ai_activity(self, *, principal: Optional[str] = None, endpoint: Optional[str] = None,
+                         capabilities=None) -> list[dict]:
+        """The latest entries that match, newest first; at most ``AI_ACTIVITY_LIMIT``."""
         sql = "SELECT * FROM ai_activity WHERE 1=1"
         args: list[Any] = []
+        if capabilities is not None:
+            sql += " AND capability IN (%s)" % ",".join("?" * len(capabilities))
+            args.extend(capabilities)
         if principal:
             sql += " AND principal_name = ?"
             args.append(principal)
         if endpoint:
             sql += " AND endpoint_name = ?"
             args.append(endpoint)
-        sql += " ORDER BY id DESC LIMIT 200"
+        sql += " ORDER BY id DESC LIMIT %d" % self.AI_ACTIVITY_LIMIT
         out = []
         for row in self.conn.execute(sql, args):
             out.append(dict(row))
@@ -7822,7 +8121,7 @@ class ControlPlane:
                     [
                         row["timestamp"],
                         "Principal : %s" % row["principal_name"],
-                        "Endpoint  : %s" % row["endpoint_name"],
+                        "Endpoint  : %s%s" % (row["endpoint_name"], " (%s)" % row["endpoint_id"] if row["endpoint_id"] else ""),
                         "Tool      : %s" % row["capability"],
                         "Path      : %s" % (row["operand_summary"] or "-"),
                         "Rule      : %s" % (row["matched_rule"] or "-"),
@@ -7894,8 +8193,16 @@ class ControlPlane:
         raise ControlPlaneError(error)
 
     def _mark_generation_failed(self, error: str) -> None:
+        """No plane may serve a configuration whose activation is unconfirmed."""
         rev = self.current_revision()
-        self._write_runtime_generation_state("internet", "mismatch", rev, error=error[:500])
+        with self.batch():
+            for plane in ("remote", "internet", "ai"):
+                row = self.conn.execute(
+                    "SELECT status FROM runtime_generations WHERE plane=?", (plane,)
+                ).fetchone()
+                if row is None or row["status"] == "not_configured":
+                    continue
+                self._write_runtime_generation_state(plane, "mismatch", rev, error=error[:500])
 
     def _write_runtime_generation_state(self, plane: str, status: str, revision: int, **fields) -> None:
         """Persist a runtime generation update through its registered state graph."""
@@ -7934,6 +8241,18 @@ class ControlPlane:
             plane, "mismatch", rev, generation=max(rev - 1, 0),
             error="compile/activation failure",
         )
+
+    @coherent_read
+    def decision_status(self) -> dict:
+        """State an access decision depends on; its cost does not grow with history."""
+        generations = {r["plane"]: dict(r) for r in self.conn.execute("SELECT * FROM runtime_generations")}
+        revision = self.current_revision()
+        try:
+            decision_integrity_check(self.conn)
+            healthy = True
+        except Exception:
+            healthy = False
+        return {"db_healthy": healthy, "revision": revision, "generations": generations}
 
     @coherent_read
     def status(self) -> dict:
@@ -8055,7 +8374,8 @@ class ControlPlane:
             mcp = self.mcp_endpoint_status()
             extra.append("MCP Public Endpoint : %s" % (
                 "Healthy" if mcp["remote_ready"] else (
-                    "Not configured" if mcp["public_url"] == "Not configured" else "Warning"
+                    "Not configured" if mcp["public_url"] == "Not configured" else (
+                        self._mcp_service_problem(mcp) or "Warning")
                 )
             ))
             extra.append("Authentication      : %s" % mcp["authentication"])
@@ -8103,10 +8423,11 @@ class ControlPlane:
             tls_state = mcp_tls.load_state(self)
             host = str(tls_state.get("hostname") or "").strip()
             if host and tls_state.get("mode"):
-                return "https://%s/mcp" % host
+                port = str(data.get("frp_control_public_port") or "443")
+                return "https://%s%s/mcp" % (host, "" if port in ("443", "443.0") else ":" + port)
         except Exception as exc:
             LOG.warning("MCP TLS intent unavailable while deriving public URL (%s)", type(exc).__name__)
-            return "Unable to determine (TLS state unavailable)"
+            raise PublicUrlUnavailableError("The MCP TLS state cannot be read now. Try again.") from exc
         override = (os.environ.get("DRLINK_MCP_PUBLIC_URL") or "").strip().rstrip("/")
         if override:
             return override if override.endswith("/mcp") else override + "/mcp"
@@ -8131,12 +8452,34 @@ class ControlPlane:
             return "https://%s/mcp" % host
         return "https://%s:%s/mcp" % (host, port)
 
+    MCP_UNCHECKED = "Configured (not checked)"
+
+    def _mcp_backend_state(self, bind: str) -> str:
+        """Whether the MCP service answers now. Configured says nothing about a service that stopped."""
+        import http.client
+        if self.root and str(self.root) != "/":
+            return self.MCP_UNCHECKED  # the files of another system; its service is not here
+        host, _, port = bind.rpartition(":")
+        connection = http.client.HTTPConnection(host, int(port), timeout=2)
+        try:
+            connection.request("GET", "/healthz")
+            status = connection.getresponse().status
+        except (OSError, http.client.HTTPException) as exc:
+            LOG.debug("MCP service check failed (%s)", type(exc).__name__)
+            return "Not answering"
+        finally:
+            connection.close()
+        return "Healthy" if status == 200 else "Not ready (HTTP %d)" % status
+
     def mcp_endpoint_status(self) -> dict:
         st = self.status()
         cfg = self._read_server_config()
-        public_url = self.mcp_public_url(cfg)
+        try:
+            public_url, known = self.mcp_public_url(cfg), True
+        except PublicUrlUnavailableError:
+            public_url, known = "Unable to determine (TLS state unavailable)", False
         bind = "127.0.0.1:6103"
-        backend = "Healthy" if st.get("mcp_configured") else "Not configured"
+        backend = self._mcp_backend_state(bind) if st.get("mcp_configured") else "Not configured"
         frontend_conf = None
         if self.root:
             frontend_conf = Path(self.root) / "etc" / "drlink" / "frontend.conf"
@@ -8174,7 +8517,7 @@ class ControlPlane:
             "authentication": " / ".join(modes) or "Not configured",
             "auth_model": MCP_AUTH_MODEL,
             "frontend_routed": routed,
-            "remote_ready": bool(routed and public_url != "Not configured" and st.get("mcp_configured")),
+            "remote_ready": bool(known and routed and public_url != "Not configured" and backend in ("Healthy", self.MCP_UNCHECKED)),
         }
 
     def _native_mcp_runtime_settings(self) -> dict | None:
@@ -8194,17 +8537,12 @@ class ControlPlane:
                 with open("/proc/%d/environ" % pid, "rb") as stream:
                     data = stream.read(1024 * 1024 + 1)
                 if len(data) <= 1024 * 1024 and main_pid() == pid:
-                    values = {}
-                    allowed = {b"DRLINK_MCP_SERVER_" + suffix for suffix in (
-                        b"SELF_ENABLED", b"LOCAL_EXEC_ENABLED", b"FULL_CONTROL_ENABLED",
-                        b"ADMIN_ENABLED", b"EXEC_USER", b"ALLOWED_ROOTS",
-                        b"EXEC_ACCOUNTS", b"READ_USER", b"DEFAULT_CWD",
-                        b"LEGACY_ACCOUNT", b"LEGACY_RULE_IDS")}
-                    for item in data.split(b"\0"):
-                        key, sep, value = item.partition(b"=")
-                        if sep and key in allowed:
-                            values[key.decode("ascii")] = value.decode("utf-8")
-                    return values
+                    from drlink_mcp_full_control import running_profile_environment_values, FullControlDenied
+                    try:
+                        return running_profile_environment_values(data)
+                    except FullControlDenied:
+                        LOG.warning("Invalid running Native MCP execution settings")
+                        return None
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as exc:
             LOG.warning(
                 "unable to inspect running Native MCP environment (%s)", type(exc).__name__
@@ -8212,39 +8550,83 @@ class ControlPlane:
             pass
         return None
 
+    def _native_mcp_profile_status(self, values) -> dict:
+        """Use one running-settings snapshot for diagnostics and account discovery."""
+        from drlink_mcp_full_control import execution_profile_status, managed_profile_consistency
+        status = execution_profile_status(values)
+        consistency, reason = managed_profile_consistency(values, self.root or "/")
+        status["profile_consistency"] = consistency
+        status["profile_reason"] = reason
+        if consistency in ("MISMATCH", "INVALID"):
+            status.update(readiness="Not ready", reason=reason)
+        elif consistency == "UNVERIFIED":
+            status.update(readiness="Unknown", reason=reason)
+        return status
+
+    def _native_mcp_approved_snapshot(self):
+        """Return the local approval record and currently resolvable accounts,
+        not a claim that the live MCP owner or an AI grant is ready."""
+        from frp_server_config import load_server_execution_record,server_execution_migration_required,ConfigError
+        import drlink_mcp_full_control as full
+        from pathlib import Path
+        path=Path(self.root or "/")/"etc/drlink/config.json"
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None,{}
+        try:
+            if not server_execution_migration_required(self.root):return None,{}
+            record=load_server_execution_record(self.root)
+            if not record or not record["profile"]:return record,{}
+            accounts,refused=full.approved_accounts(record["profile"])
+            return dict(record,refused=refused),accounts
+        except (ConfigError,OSError,ValueError,ControlPlaneError):
+            # An invalid record must not be mistaken for legacy eligibility.
+            return {"profile":None,"invalid":True},{}
+
     def native_mcp_runtime_status(self) -> dict:
-        from drlink_mcp_full_control import execution_profile_status
-        return execution_profile_status(self._native_mcp_runtime_settings())
+        settings=self._native_mcp_runtime_settings()
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is None:return self._native_mcp_profile_status(settings)
+        status={"self":None,"local":None,"full":None,"admin":None,
+            "profile_consistency":"INVALID" if record.get("invalid") else "STORED",
+            "profile_reason":"Protected local execution approval",
+            "readiness":"Unknown" if accounts else "Not ready",
+            "reason":"Stored approval; live owner/AI operation NOT TESTED" if accounts else
+                     "; ".join("%s: %s"%item for item in sorted((record.get("refused") or {}).items()))
+                     or "No current approved local execution account"}
+        if settings is not None:
+            for key,suffix in (("self","SELF_ENABLED"),("local","LOCAL_EXEC_ENABLED"),
+                               ("full","FULL_CONTROL_ENABLED"),("admin","ADMIN_ENABLED")):
+                raw=settings.get("DRLINK_MCP_SERVER_"+suffix)
+                status[key]=None if raw is None else raw=="1"
+        return status
 
     def _native_mcp_verified_accounts(self, settings):
-        """Use the executor's own account and cwd validation for operator choices."""
+        """Offer only accounts from a consistent and locally launchable profile."""
         import drlink_mcp_full_control as full
-        if full.execution_profile_status(settings)["readiness"] != "Configured":
+        status = self._native_mcp_profile_status(settings)
+        if (status["readiness"] != "Configured" or
+                status["profile_consistency"] != "MATCH"):
             return {}
         try:
             return full.eligible_accounts(settings)
         except (full.FullControlDenied, OSError, ValueError, RuntimeError):
             return {}
 
-    def native_mcp_configured_profile(self) -> dict:
-        """Operator repair hint only, never an authorization or readiness claim."""
-        import drlink_mcp_full_control as full
-        settings = self._native_mcp_runtime_settings()
-        if not settings:
-            return {}
-        try:
-            entries = full._profile_accounts(settings)
-        except full.FullControlDenied:
-            return {}
-        return {"accounts":sorted(entries),
-                "roots":settings.get("DRLINK_MCP_SERVER_ALLOWED_ROOTS","").split(os.pathsep),
-                "reader":settings.get("DRLINK_MCP_SERVER_READ_USER") or None}
-
     def native_mcp_local_accounts(self) -> list[str]:
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is not None:return sorted(accounts)
         return sorted(self._native_mcp_verified_accounts(self._native_mcp_runtime_settings()))
 
     def native_mcp_reader_account(self) -> str | None:
         import drlink_mcp_full_control as full
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is not None:
+            if not record.get("profile"):return None
+            default=record["profile"]["default"]
+            return next((name for name in [default,*sorted(accounts)]
+                if name in accounts and accounts[name].uid!=0 and not accounts[name].approved_administrative),None)
         settings = self._native_mcp_runtime_settings()
         accounts = self._native_mcp_verified_accounts(settings)
         return full.reader_execution_account(accounts, settings) if accounts else None
@@ -8254,7 +8636,8 @@ class ControlPlane:
 
     def native_mcp_account_details(self) -> list[dict]:
         import drlink_mcp_full_control as full
-        accounts = self._native_mcp_verified_accounts(self._native_mcp_runtime_settings())
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is None:accounts=self._native_mcp_verified_accounts(self._native_mcp_runtime_settings())
         return [{"account":name,"uid":account.uid,
                  "cwd":full.default_cwd(account),"roots":list(account.roots)}
                 for name,account in sorted(accounts.items())]
@@ -8264,8 +8647,9 @@ class ControlPlane:
         import drlink_v24 as v24
         import drlink_mcp_full_control as full
         settings = self._native_mcp_runtime_settings()
-        atoms = v24.expand_permissions(self, permission) if (
-            v24.get_permission_object(self, permission) or v24.get_permission_group(self, permission)) else {permission}
+        record,approved_accounts=self._native_mcp_approved_snapshot()
+        status = self.native_mcp_runtime_status() if record is not None else self._native_mcp_profile_status(settings)
+        atoms = v24.asked_permissions(self, permission)
         result = []
         for atom in sorted(atoms):
             if atom == "host-info":
@@ -8274,8 +8658,12 @@ class ControlPlane:
                     "CONFIGURED" if settings.get("DRLINK_MCP_SERVER_SELF_ENABLED")=="1" else "DENY")
                 result.append({"permission":atom,"result":state,"reason":"Server-self endpoint; live call not tested"})
                 continue
-            if settings is None:
-                result.append({"permission":atom,"result":"NOT TESTED","reason":"Running Bridge configuration not verified"})
+            if record is not None:
+                result.append({"permission":atom,"result":"NOT TESTED","reason":status["reason"]})
+                continue
+            if (settings is None or status["profile_consistency"] != "MATCH"
+                    or status["readiness"] != "Configured"):
+                result.append({"permission":atom,"result":"NOT TESTED","reason":status["reason"]})
                 continue
             try:
                 accounts = full.eligible_accounts(settings)
@@ -8315,6 +8703,7 @@ class ControlPlane:
             value = status[key]
             text = "Unknown (not verified)" if value is None else ("Enabled" if value else "Disabled")
             lines.append("%-20s: %s" % (label, text))
+        lines.append("Profile consistency : %s" % status.get("profile_consistency", "UNVERIFIED"))
         lines.append("Executor readiness  : %s" % status["readiness"])
         lines.append("Reason              : %s" % status["reason"])
         for account in self.native_mcp_account_details():
@@ -8326,6 +8715,52 @@ class ControlPlane:
         lines.append("Live AI operation   : NOT TESTED by this diagnostic")
         lines.append("AI Access           : independently evaluated for every call")
         lines.append("Operator settings   : see docs/SERVER_NATIVE_MCP.md; explicit local opt-in required")
+        return lines
+
+    def _mcp_service_problem(self, mcp: dict) -> str:
+        """What is wrong when the MCP service itself does not serve; empty otherwise."""
+        if mcp["backend"] in ("Healthy", "Not configured", self.MCP_UNCHECKED):
+            return ""
+        return "Critical (the MCP service is not serving: %s; see: systemctl status drlink-mcp-bridge)" % mcp["backend"]
+
+    def _mcp_verification_layers(self, mcp: dict, status: dict) -> list[str]:
+        """Separate what was checked from what was only stored, and what is next to run (read-only)."""
+        routed = bool(mcp.get("frontend_routed"))
+        configured = mcp.get("public_url") != "Not configured"
+        if mcp.get("deployment_mode") == "direct":
+            endpoint = "Warning (direct mode has no public HTTPS MCP frontend)"
+        elif not routed:
+            endpoint = "Critical (/mcp is not routed by the HTTPS frontend)"
+        elif not configured:
+            endpoint = "Warning (public URL is not configured)"
+        elif self._mcp_service_problem(mcp):
+            endpoint = self._mcp_service_problem(mcp)
+        else:
+            endpoint = "Healthy"
+        readiness = str(status.get("readiness") or "Unknown")
+        accounts = []
+        try:
+            accounts = list(self.native_mcp_local_accounts())
+        except Exception:
+            accounts = []
+        lines = ["", "MCP verification layers (each is separate)", "------------------------------------------"]
+        lines.append("1 Endpoint / TLS          : %s; reachability and certificate only" % endpoint)
+        lines.append("2 OAuth / AI Identity     : not checked here; query: show ai-identities")
+        lines.append("3 AI Access rules         : evaluated on every call; query: show ai-access")
+        if readiness == "Not ready" or (readiness in ("Disabled", "Unknown") and not accounts):
+            lines.append("4 Local execution approval: NOT APPROVED (%s)" % (status.get("reason") or readiness))
+            lines.append("5 Command execution       : NOT EXECUTABLE until a local execution account is approved")
+            lines.append("Next action               : system execution configure")
+        elif readiness == "Configured":
+            lines.append("4 Local execution approval: configured%s" % (" for: " + ", ".join(accounts) if accounts else ""))
+            lines.append("5 Command execution       : UNVERIFIED; this diagnostic runs no command")
+        else:
+            lines.append("4 Local execution approval: stored approval%s" % (" for: " + ", ".join(accounts) if accounts else ""))
+            lines.append("5 Command execution       : UNVERIFIED; unverified is not the same as not executable")
+            lines.append("Configuration             : no change is advised from this result")
+        lines.append("Note                      : a stored approval, a Healthy endpoint or TLS result, or exit code 0 does not prove that a command runs")
+        if readiness != "Not ready":
+            lines.append("Next query (read-only)    : test ai-access source <AI-IDENTITY> destination <TARGET> permission <PERMISSION>")
         return lines
 
     def diagnostics_mcp(self) -> str:
@@ -8347,7 +8782,8 @@ class ControlPlane:
             lines.append("MCP Public Endpoint : Warning")
             lines.append("Reason              : Public URL is not configured (direct mode has no 443 MCP frontend)")
         else:
-            lines.append("MCP Public Endpoint : %s" % ("Healthy" if public_ok else "Warning"))
+            lines.append("MCP Public Endpoint : %s" % (
+                self._mcp_service_problem(mcp) or ("Healthy" if public_ok else "Warning")))
         lines.append("Backend             : %s" % mcp["backend"])
         lines.append("Backend Bind        : %s" % mcp["bind"])
         lines.append("Public URL          : %s" % mcp["public_url"])
@@ -8375,6 +8811,7 @@ class ControlPlane:
             LOG.warning("MCP TLS diagnostics unavailable (%s)", type(exc).__name__)
             lines.append("TLS details unavailable; inspect MCP TLS diagnostics.")
         lines.extend(self._native_mcp_diagnostics())
+        lines.extend(self._mcp_verification_layers(mcp, self.native_mcp_runtime_status()))
         if mcp["backend"] == "Healthy" and not mcp["remote_ready"]:
             lines.append("")
             lines.append("Backend Healthy alone does not imply MCP Remote Access = Healthy.")
@@ -8591,11 +9028,13 @@ class ControlPlane:
                     "backup metadata revision %s does not match database revision %s"
                     % (meta_revision, db_revision)
                 )
+            from drlink_control_db import has_uei_execution_state
             return {
                 "ok": True,
                 "format": BACKUP_FORMAT,
                 "schema_version": found_schema,
                 "revision": db_revision,
+                "uei_execution_state":has_uei_execution_state(conn),
             }
         finally:
             conn.close()
@@ -8623,9 +9062,10 @@ class ControlPlane:
             try:
                 cleanup_candidate()
             except OSError as cleanup_error:
-                validation_error.add_note(
-                    "temporary validation database cleanup also failed: %s" % cleanup_error
-                )
+                if hasattr(validation_error, "add_note"):  # Python 3.11
+                    validation_error.add_note(
+                        "temporary validation database cleanup also failed: %s" % cleanup_error
+                    )
             raise
         try:
             cleanup_candidate()
@@ -8639,7 +9079,15 @@ class ControlPlane:
     def restore(self, src: str) -> dict:
         """Atomically restore a validated candidate; roll back live DB/runtime on failure."""
         # Full candidate validation before any live checkpoint or cutover.
-        self.backup_validate(src)
+        info=self.backup_validate(src)
+        from drlink_control_db import has_uei_execution_state
+        from frp_server_config import server_execution_migration_required,ConfigError
+        try:
+            local=server_execution_migration_required(self.root)
+        except (ConfigError,OSError,ValueError) as exc:
+            raise ControlPlaneError("Unable to verify local execution floor") from exc
+        if local or info["uei_execution_state"] or has_uei_execution_state(self.conn):
+            raise ControlPlaneError("UEI_SECURITY_FLOOR: database-only restore cannot replace account-bound execution authority; reviewed recovery required")
         previous_revision = self.current_revision()
         checkpoint = self._pre_activation_checkpoint()
         try:
@@ -8670,113 +9118,6 @@ class ControlPlane:
     def list_revisions(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute("SELECT * FROM config_revisions ORDER BY revision DESC LIMIT 200")]
 
-    def upsert_enrollment_plan(
-        self,
-        name: str,
-        *,
-        platform: str = "linux",
-        client_groups: Optional[list] = None,
-        initial_services: Optional[list] = None,
-        description: str = "",
-    ) -> dict:
-        name = _validate_name(name, "Enrollment plan name")
-        platform = str(platform or "linux").strip().lower()
-        if platform not in ("linux", "windows", "macos"):
-            raise ControlPlaneError("enrollment plan platform must be linux|windows|macos")
-        client_groups = list(client_groups or [])
-        initial_services = list(initial_services or [])
-
-        def write():
-            now = utc_now_iso()
-            existing = self.conn.execute(
-                "SELECT * FROM enrollment_plans WHERE lower(name)=lower(?)", (name,)
-            ).fetchone()
-            payload_groups = json.dumps(client_groups, sort_keys=True)
-            payload_services = json.dumps(initial_services, sort_keys=True)
-            if existing:
-                if (
-                    existing["platform"] == platform
-                    and existing["client_groups_json"] == payload_groups
-                    and existing["initial_services_json"] == payload_services
-                    and (existing["description"] or "") == description
-                ):
-                    return {
-                        "entity": {"type": "enrollment-plan", "id": existing["id"], "name": name},
-                        "operation": "noop",
-                    }
-                self.conn.execute(
-                    "UPDATE enrollment_plans SET platform=?, client_groups_json=?, "
-                    "initial_services_json=?, description=?, updated_at=?, updated_revision=? "
-                    "WHERE id=?",
-                    (
-                        platform,
-                        payload_groups,
-                        payload_services,
-                        description,
-                        now,
-                        self._next_revision(),
-                        existing["id"],
-                    ),
-                )
-                return {
-                    "entity": {"type": "enrollment-plan", "id": existing["id"], "name": name},
-                    "operation": "update",
-                }
-            eid = _new_id("epl")
-            self.conn.execute(
-                "INSERT INTO enrollment_plans(id, name, platform, client_groups_json, "
-                "initial_services_json, description, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (eid, name, platform, payload_groups, payload_services, description, now, now),
-            )
-            return {"entity": {"type": "enrollment-plan", "id": eid, "name": name}, "operation": "create"}
-
-        return self._mutate("set enrollment-plan %s" % name, "upsert enrollment plan", write)
-
-    def delete_enrollment_plan(self, name: str) -> dict:
-        name = _validate_name(name, "Enrollment plan name")
-
-        def write():
-            row = self.conn.execute(
-                "SELECT id FROM enrollment_plans WHERE lower(name)=lower(?)", (name,)
-            ).fetchone()
-            if not row:
-                return {"entity": {"type": "enrollment-plan", "name": name}, "operation": "absent"}
-            self.conn.execute("DELETE FROM enrollment_plans WHERE id = ?", (row["id"],))
-            return {
-                "entity": {"type": "enrollment-plan", "id": row["id"], "name": name},
-                "operation": "delete",
-            }
-
-        return self._mutate("unset enrollment-plan %s" % name, "delete enrollment plan", write)
-
-    def _audit_bundle_attempt(self, plan, *, result: str, result_revision: int) -> None:
-        """Record non-secret ConfigurationBundle metadata (no raw bundle body)."""
-        try:
-            self._audit(
-                revision=int(result_revision),
-                action="system apply configuration",
-                entity_type="configuration-bundle",
-                entity_id=str(getattr(plan, "bundle_name", "") or ""),
-                operation=str(result),
-                after="bundle_hash=%s input=%s" % (
-                    getattr(plan, "bundle_hash", ""),
-                    getattr(plan, "input_path", ""),
-                ),
-                impact=json.dumps(
-                    {
-                        "bundle_hash": getattr(plan, "bundle_hash", ""),
-                        "input_path": getattr(plan, "input_path", ""),
-                        "base_revision": getattr(plan, "base_revision", None),
-                        "result": result,
-                    },
-                    sort_keys=True,
-                )[:2000],
-            )
-            self.commit_if_autonomous()
-        except Exception as exc:
-            LOG.warning("Configuration bundle audit write failed (%s)", type(exc).__name__)
-
     def list_audit(self, *, revision: Optional[int] = None, entity_type: Optional[str] = None, entity_id: Optional[str] = None, principal: Optional[str] = None) -> list[dict]:
         sql = "SELECT * FROM audit_events WHERE 1=1"
         args: list[Any] = []
@@ -8796,10 +9137,35 @@ class ControlPlane:
         return [dict(r) for r in self.conn.execute(sql, args)]
 
 
+def _linked_part(raw: str) -> str:
+    """'/var/run -> /run' for the first link on the way to this path; empty when there is none."""
+    current = Path("/")
+    for part in [p for p in Path(raw).parts if p not in ("/", "")]:
+        current = current / part
+        if current.is_symlink():
+            return "%s -> %s" % (current, os.path.realpath(str(current)))
+    return ""
+
+
+def path_refusal(operand: str) -> str:
+    """Why a file of this host is not opened under this path."""
+    from urllib.parse import unquote
+
+    raw = str(operand or "")
+    if unquote(raw) != raw:
+        return "path contains an encoded character (%XX); name the file as it is on the host"
+    link = _linked_part(raw) if raw.startswith("/") and "\x00" not in raw else ""
+    if link:
+        return ("path goes through a link (%s); use the real path in the request and in the AI Access Rule" % link)
+    return "path is outside allowed scope"
+
+
 def _decoded_absolute_path(operand: str) -> Optional[str]:
     from urllib.parse import unquote
 
-    raw = unquote(unquote(str(operand or "")))
+    raw = str(operand or "")
+    if unquote(raw) != raw:
+        return None  # the file of the decoded name is another file than the one that was named
     if not raw or "\x00" in raw:
         return None
     if not raw.startswith("/"):
@@ -8843,17 +9209,64 @@ def _walk_no_symlink(raw: str) -> Optional[Path]:
         return None
 
 
-def _pattern_prefixes(patterns: list[str]) -> list[tuple[str, str]]:
+def _canonical_posix_path(value) -> bool:
+    return (isinstance(value, str) and value.startswith('/') and not value.startswith('//')
+            and len(value) <= 4096 and '%' not in value and '\\' not in value
+            and not any(ord(c) < 32 for c in value)
+            and (value == '/' or all(part not in ('', '.', '..') for part in value[1:].split('/'))))
+
+
+def canonical_path_scope(pattern: str) -> str:
+    """The path scope as it is stored, or an error that says what to write instead.
+
+    A scope is one absolute path, or a directory with everything below it
+    ('/app/**', 'C:/Data/**'). Server and Agent match exactly these two forms, so
+    any other wildcard would mean one thing on the Server and nothing on a host.
+    """
+    text = str(pattern or "").strip()
+    tree = text.endswith(("/**", "\\**"))
+    base = text[:-3] if tree else text
+    if re.match(r"[A-Za-z]:", base):
+        drive = base + "/" if len(base) == 2 else base
+        valid = windows_absolute_path(drive) is not None and (tree or len(base) > 2)
+    else:
+        valid = _canonical_posix_path(base or "/" if tree else base) and not any(c in "*?[]" for c in base)
+    if valid:
+        return text
+    if not re.match(r"/|[A-Za-z]:", text):
+        reason = "it is not an absolute path"
+    elif any(c in "*?[]" for c in base):
+        reason = "a wildcard is only possible as '/**' at the end"
+    elif {".", ".."} & set(re.split(r"[/\\]", base)):
+        reason = "'.' and '..' are not allowed"
+    else:
+        reason = "it is not a plain path"
+    raise ControlPlaneError(
+        "Path scope '%s' was not accepted: %s. Use an exact path (/app/a.log) or a directory with everything "
+        "below it (/app/**)." % (text, reason))
+
+
+def path_scope_is_canonical(pattern) -> bool:
+    try:
+        canonical_path_scope(pattern)
+    except ControlPlaneError:
+        return False
+    return True
+
+
+def _pattern_prefixes(patterns: list[str], resolve=os.path.realpath) -> list[tuple[str, str]]:
     out = []
     for pattern in patterns:
         patt = str(pattern or "")
+        if not patt.startswith("/") or not path_scope_is_canonical(patt):
+            continue  # stored by a release that did not check it: it opens nothing, as on an Agent
         if patt.endswith("/**"):
             prefix = patt[:-3].rstrip("/")
             kind = "tree"
         else:
             prefix = patt.rstrip("/")
             kind = "exact"
-        prefix_res = os.path.realpath(prefix) if prefix else prefix
+        prefix_res = resolve(prefix) if prefix else prefix
         out.append((kind, str(prefix_res).rstrip("/") or "/"))
     return out
 
@@ -8866,15 +9279,48 @@ def path_allowed(operand: str, patterns: list[str]) -> bool:
     walked = _walk_no_symlink(raw)
     if walked is None:
         return False
-    text = str(walked)
-    for kind, prefix in _pattern_prefixes(patterns):
+    return _in_prefixes(str(walked), _pattern_prefixes(patterns))
+
+
+def remote_path_allowed(operand: str, patterns: list[str]) -> bool:
+    """The match for a path of a Managed Host: by its text, never by the Server's own files.
+
+    A link of the same name on the Server says nothing about the host. The Agent
+    checks the same scopes against its own file system before it opens anything.
+    """
+    raw = _decoded_absolute_path(operand)
+    if not raw or not patterns:
+        return False
+    return _in_prefixes("/" + os.path.normpath(raw).lstrip("/"), _pattern_prefixes(patterns, os.path.normpath))
+
+
+def _in_prefixes(text: str, prefixes: list[tuple[str, str]]) -> bool:
+    for kind, prefix in prefixes:
         if kind == "tree":
             # '/**' is an explicit operator-selected filesystem-wide tree.
             # Joining '/' + '/' otherwise yields '//' and matches nothing.
             boundary = prefix if prefix == "/" else prefix + "/"
             if text == prefix or text.startswith(boundary):
                 return True
-        elif text == prefix or fnmatch(text, prefix):
+        elif text == prefix:
+            return True
+    return False
+
+
+def posix_execution_path_allowed(operand: str, patterns: list[str]) -> bool:
+    """Lexical UEI target path check: never resolve a remote path on the Server.
+
+    Only canonical absolute POSIX paths and existing exact/tree rule scopes.
+    The selected target independently enforces real no-follow/OS checks.
+    """
+    if not _canonical_posix_path(operand):
+        return False
+    for pattern in patterns:
+        if not isinstance(pattern, str):
+            continue
+        tree = pattern.endswith('/**')
+        base = (pattern[:-3] or '/') if tree else pattern
+        if path_scope_is_canonical(pattern) and (operand == base or (tree and operand.startswith(base.rstrip('/')+'/'))):
             return True
     return False
 
@@ -8926,12 +9372,85 @@ def windows_path_allowed(operand: str, patterns: list[str]) -> bool:
 def validate_safe_path(operand: str, patterns: list[str], *, must_exist: bool = False) -> Path:
     raw = _decoded_absolute_path(operand)
     if not raw:
-        raise ControlPlaneError("path must be absolute")
+        raise ControlPlaneError("path must be absolute" if "%" not in str(operand) else path_refusal(operand))
     walked = _walk_no_symlink(raw)
     if walked is None:
-        raise ControlPlaneError("path is outside allowed scope")
+        raise ControlPlaneError(path_refusal(raw))
     if not path_allowed(str(walked), patterns):
         raise ControlPlaneError("path is outside allowed scope")
     if must_exist and not walked.exists():
         raise ControlPlaneError("path does not exist")
     return walked
+
+
+# ---------------------------------------------------------------------------
+# Owner write layer for the Port/Web transition rows.
+#
+# frp_frontend builds its rollback/finalization state out of helpers that run
+# inside a caller-owned write transaction (plane.operate/_mutate/batch). Their SQL
+# lives here, in the writer layer, so that the statements are named, reviewed in
+# one place and refuse to run outside a caller-owned write transaction. Status
+# changes go through drlink_transitions.transition(), never a literal
+# "SET status=". Every function returns the affected row count (the callers
+# compare it to the exact CAS they expect) and raises IllegalTransition when no
+# write transaction is open.
+# ---------------------------------------------------------------------------
+def _require_write_transaction(conn, what: str) -> None:
+    if conn is None or not conn.in_transaction:
+        raise _transitions.IllegalTransition(
+            "%s requires a caller-owned write transaction." % what)
+
+
+def _network_text(value) -> Optional[str]:
+    """Canonical network of a stored address value; None for one that is not an address (a hostname)."""
+    try:
+        return str(ipaddress.ip_network(value, strict=False))
+    except ValueError:
+        return None
+
+
+def published_name_record(conn, key, value) -> None:
+    """Keep, or with None drop, the naming record of a publication."""
+    _require_write_transaction(conn, "published name record")
+    if value is None:
+        conn.execute("DELETE FROM system_meta WHERE key=?", (key,))
+    else:
+        conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)", (key, value))
+
+
+def published_service_port_to_hostname(conn, service_id, *, hostname, intent, move_key) -> None:
+    """Give up the Port of a publication that also has a hostname; the row keeps its identity."""
+    _require_write_transaction(conn, "published service Port to hostname")
+    if conn.execute(
+            "UPDATE published_services SET publication_mode='fqdn', service_type='tcp', public_port=NULL, enabled=0, "
+            "public_hostname=?, publication_intent_json=?, row_version=row_version+1, "
+            "updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') "
+            "WHERE id=? AND released=0 AND publication_mode='port'", (hostname, intent, service_id)).rowcount != 1:
+        raise ControlPlaneError("Remote Service changed while its Port was being released")
+    if conn.execute("UPDATE remote_service_meta SET delete_pending=0 WHERE service_id=?", (service_id,)).rowcount != 1:
+        raise ControlPlaneError("Remote Service has no runtime record")
+    if remote_service_meta_transition(conn, service_id, status="DEGRADED", pending_allocation=1, runtime_verified=0,
+                                      reason="") != 1:
+        raise ControlPlaneError("Remote Service state cannot change now")
+    if conn.execute("DELETE FROM system_meta WHERE key=?", (move_key,)).rowcount != 1:
+        raise ControlPlaneError("The move of this Remote Service is no longer recorded")
+
+
+def remote_service_meta_transition(conn, service_id, *, status, pending_allocation, runtime_verified, reason) -> int:
+    """Move one live (not delete-pending) remote service meta row through the transition table.
+
+    Returns 1 when moved, 0 when the row is missing, delete-pending or changed
+    underneath (the caller turns that into its own CAS error).
+    """
+    _require_write_transaction(conn, "remote service meta transition")
+    row = conn.execute("SELECT status,delete_pending FROM remote_service_meta WHERE service_id=?",
+                       (service_id,)).fetchone()
+    if row is None or row[1] != 0:
+        return 0
+    try:
+        _transitions.transition(
+            conn, "remote_service_meta", service_id, frm=row[0], to=status, reason=reason,
+            updates={"pending_allocation": pending_allocation, "runtime_verified": runtime_verified})
+    except _transitions.TransitionLost:
+        return 0
+    return 1

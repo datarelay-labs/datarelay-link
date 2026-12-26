@@ -7,6 +7,11 @@
 `Data Relay Link` **2.4.0**
 Pinned FRP version: **0.71.0**
 
+
+## Native Runtime trust boundary (expanded NRA architecture)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) changes runtime ownership, not security authority. Native Egress/MCP/Management/Agent/FRP Access transport and bounded File/Process Worker must preserve authenticated versioned private IPC, existing public endpoint/TLS/CA/SNI and proxy contracts, signed request/response MAC, fresh nonce/replay checks, exact validated peer, policy revision/revalidation, revocation and fail-closed state. Async held claims and completions must retain durable ownership and prevent duplicate attempts; disconnected waiters are not authority to cancel or replay jobs. Reuse one Python OAuth/AI Identity/AI Access/Remote Access/policy/SQLite/nonce/audit authority; no parallel policy, stale grants, weaker durability or permission changes. File/Process Worker retains selected OS account, path/symlink/traversal controls, bounded output and actual cleanup. No automatic fallback after authorization/transport failure. Grant Relay TLS and full Windows executor are conditional; no trust weakening or privilege expansion. Focused security/negative contracts during implementation, full applicable security verification after integrated freeze.
+
 ## 1. Security principle
 
 Data Relay Link fails closed on invalid, ambiguous, or unsafe state. Remote Access retains the v2.4 BLACKLIST / WHITELIST compatibility model, while Internet Access and AI Access are WHITELIST-only and deny-by-default.
@@ -145,7 +150,13 @@ No Policy / No Rules → effective ALLOW.
 Rules are not ordered and do not carry per-rule ALLOW/DENY actions.
 Disabling enforcement preserves Mode/Rules but makes policy effective ALLOW ALL.
 
-Policy changes apply immediately to new connections. Established connections are not implicitly terminated by a policy edit.
+A policy change applies at once to new connections. What it does to a connection that is open depends on the way:
+
+| Way | Open connection that the new policy does not allow |
+| --- | --- |
+| Internet Access, Fixed TCP | ended (`POLICY_REVOKED`); the end of a rule's validity alone does not end it |
+| Remote Service published by hostname | ended |
+| Remote Service on a public port | stays until one side closes it |
 
 ## 11. Internet Access boundary
 
@@ -240,7 +251,7 @@ ConfigurationBundle export/input generated for review
 AI-generated configuration blocks
 ```
 
-For the eight-character entry target, issuance grants a sensitive, expiring bearer capability for one automatic first-claim registration. Keep the separate high-entropy single-use enrollment credential out of the entry file, release it only after signed key binding and challenge proof, and require signed enrollment. Anyone who obtains or guesses the locator can attempt first claim; key possession does not independently authenticate the intended Agent. Preserve expiry, rate limiting, atomic binding, revocation, retry identity and existing-key protection. This owner-selected tradeoff is not independent identity authentication or a security qualification PASS. The requested initial `-k` fetch does not authenticate the TLS peer and is not security-qualified. See `ZERO_TOUCH_REGRESSION_CONTROL.md`; retain downstream trust, artifact and enrollment controls.
+For the eight-character entry target, issuance grants a sensitive, expiring bearer capability for one automatic first-claim registration. Keep the separate high-entropy single-use enrollment credential out of the entry file, release it only after signed key binding and challenge proof, and require signed enrollment. Anyone who obtains or guesses the locator can attempt first claim; key possession does not independently authenticate the intended Agent. Preserve expiry, rate limiting, atomic binding, revocation, retry identity and existing-key protection. This owner-selected tradeoff is not independent identity authentication or a security qualification PASS. The first download verifies the Server certificate, or its public key given in the command, and the SHA-256 of the script before it runs. See `ZERO_TOUCH_REGRESSION_CONTROL.md`; retain downstream trust, artifact and enrollment controls.
 
 An Enrollment Code is a one-time authorization credential. Once consumed, it must fail fresh-install/re-enrollment preflight and cannot be used again after uninstall/reinstall. The only exception is crash/lost-response recovery for the **same enrollment transaction**: current clients persist a random 128-bit `operation_id` in protected pending-enrollment state before `/enroll`; the Server binds the successful Enrollment record to that operation ID and permits replay only when the same operation ID, management identity, and service set are presented. A new operation ID is a new transaction and requires a new Enrollment Code. Legacy pending transactions without an operation ID retain only the older same-key/same-services replay compatibility path.
 
@@ -268,7 +279,7 @@ Remote MCP calls terminate at a Data Relay Link server-side bridge. Internal end
 
 ```text
 MCP host
-→ authenticated HTTPS https://<control-host>/mcp
+→ authenticated HTTPS https://<MCP hostname>/mcp   (a name of its own, not the management address)
 → loopback MCP Bridge 127.0.0.1:6103
 → AI Identity (OAuth-bound or supported authenticated credential)
 → AI Access authorization
@@ -322,7 +333,7 @@ download_file
 
 Unknown or ungranted tools are denied.
 
-Each tool invocation is authorized using the current AI Access policy; native Server operations additionally check selected account and Server-local eligibility as specified in [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract). No capability/account/path union across rules. Native Server root requires explicit local and AI-rule approval. Managed Host execution retains the existing Agent identity and platform safeguards. Root can alter the target, including DRLink itself; do not claim isolation from approved root. Authentication remains mandatory but never grants capability access by itself. AI Access is WHITELIST-only: no policy, disabled enforcement, unsupported mode, or no matching enabled Rule is DENY.
+Each tool invocation is authorized using the current AI Access policy; native Server operations additionally check selected account and Server-local eligibility as specified in [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract). No capability/account/path union across rules. Native Server root requires explicit local and AI-rule approval. A Managed Host runs commands only as an account that its owner approved there with `system execution configure` and that the rule names (or the host default). Root can alter the target, including DRLink itself; do not claim isolation from approved root. Authentication remains mandatory but never grants capability access by itself. AI Access is WHITELIST-only: no policy, disabled enforcement, unsupported mode, or no matching enabled Rule is DENY.
 
 ## 20. Read-only AI semantics
 
@@ -345,7 +356,7 @@ timeout/process controls
 optional sandbox/isolation if implemented
 ```
 
-Do not market a role as read-only merely because direct `write_file` is denied. For native Server operations the AI may select only an explicitly approved account; omission uses the unique authorized default. Managed Hosts have no new account-selection setting. No implicit root or automatic retry with elevated privileges. Existing OS-level sudo rights are part of real account authority, and direct-file/cwd scopes do not sandbox a general shell.
+Do not market a role as read-only merely because direct `write_file` is denied. For native Server operations the AI may select only an explicitly approved account; omission uses the unique authorized default. On a Managed Host the same holds for the accounts approved on that host. No implicit root or automatic retry with elevated privileges. Existing OS-level sudo rights are part of real account authority, and direct-file/cwd scopes do not sandbox a general shell.
 
 ## 21. AI path scopes
 
@@ -550,3 +561,47 @@ Manual Enrollment Codes are likewise not reusable as fresh-install credentials a
 An AI Access Rule with destination managed-hosts:trusted matches only a current active managed endpoint linked to a trusted enrolled Agent. The rule includes future trusted Agent enrollments only when the operator explicitly selects this destination; no automatic authorization follows OAuth. Native server:self, unknown endpoints, unrelated Network Objects and untrusted or inactive hosts are excluded. All rule permission, path, Identity and target OS boundaries still apply. Existing named groups remain separate.
 
 Managed Host Group AI Access uses the current authoritative server inventory and a stable group ID, not a Network Group or a mutable name. Only active trusted managed endpoints whose client IDs are current members qualify. Group membership changes change the applicable access; review group membership as a security operation. Missing/corrupt inventory, deleted group, and revoked or removed hosts fail closed for the group rule. Recreating a group with the same name does not restore a prior rule. ConfigurationBundle exports the immutable group selector; the group must exist at import. Existing identity, permission, path and target OS checks still apply.
+
+## UEI threat model (target; qualification pending)
+
+Separate authenticated AI identity, approved execution account and Agent management identity. A complete AI Access rule and current host-local eligibility are jointly necessary; fail closed on missing/default ambiguity, replay, account replacement/group drift, revocation, local expiry and incompatible peers. Protect management keys/state from ordinary account processes, sanitize environment and inherited descriptors, revalidate the exact account before every operation and native launch. Contain tracked descendants across disconnect/restart using verified native OS facilities; process-group-only cleanup is not proof for detached children. An explicitly approved administrator or OS-granted escalation can control the host and Link itself: no claim of isolation from OS administrators. Direct-file restrictions do not constrain general shell. Preserve deny on incompatible restore/downgrade; do not widen old root grants. [Architecture](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target) is a design candidate, not a qualified security boundary.
+
+UEI selects the existing privileged management owner with an account-scoped native launch boundary, not a new cross-UID privileged RPC service. Existing same-UID IPC remains private. Protect owner-owned job and terminal receipt state from selected account code; fail closed on lost authority or unsupported lifecycle. Linux process-group-only termination is insufficient for detached children; the selected target is native nondelegated cgroup containment plus local grant expiry and owner failure watchdog. These primitives were tested in isolated native fixtures, not the installed UEI implementation. POSIX identity continuity is limited by observable OS/provider evidence; uncertain identity requires reapproval. Actual OS administrators can control Link; no guarantee against OS-authorized escalation.
+
+## Accounts of the Server and Agent services
+
+A program that reads what the network sends does not run as root:
+
+| Program | Account | May read | May write |
+|---|---|---|---|
+| FRPS (`drlink-server`) | `drlink-frps` | its own copy of `frps.toml` and token | nothing |
+| Access plugin (`drlink-access`) | `drlink-access` | configuration, Control DB | its connection log |
+| Internet gateways | `drlink-egress` | configuration, Control DB | its connection log |
+| MCP server (network part) | `drlink-mcp-net` | the local control socket | nothing |
+| nginx workers with web publishing | `drlink-frontend` | nothing | its sockets |
+| `drlink-relay`, `drlink-web-authority`, `drlink-web-lane@ID` | one each | see [Web publishing](CONTROL_PLANE_ARCHITECTURE.md#web-publishing-by-hostname) | the relay its connection log |
+| Agent frpc, `drlink-web-client` | `drlink-frpc`, `drlink-web`; on macOS the web connection is `_drlinkweb`, on Windows LOCAL SERVICE | their own configuration | nothing |
+
+Group `drlink-state` gives read access to the configuration and the Control DB. Nothing is writable through it. Group `drlink-run` lets the services without root read the installed program files; other accounts have no access to that directory.
+
+These keep the root identity, because their work needs it: the allocator (it shares the Control DB with root's own
+commands; its capabilities are limited to file ownership and access), the web manager, the MCP control authority and
+the Agent workers that run approved commands as the approved accounts. None of them except the allocator accepts a
+network connection. With the single-443 frontend the allocator listens on `127.0.0.1` and is reached through nginx only;
+in Direct mode it listens on the public management ports itself (443 and 6099 by default) and ends TLS there.
+
+Systemd before 232 (Amazon Linux 2) has no file system protection for services. The accounts above apply there too;
+the capability to bind TCP/443 is then given to the FRPS program file.
+
+### DNS provider token
+
+The token for the automatic wildcard certificate can write DNS records, so it deserves its own limits:
+
+- Make a token for this one zone, with **Zone > Zone > Read** and **Zone > DNS > Edit** only. The product says so when a
+  token can see more than one zone. Do not use a global API key.
+- It is entered without echo or through standard input, stored in a file that only root can read, and never shown again.
+- The product writes TXT records whose names begin with `_acme-challenge` and removes only records that it made. When
+  the challenge name is an alias of another name, or is delegated to other name servers, it stops with that reason.
+- To replace a token, run `system certificate remote-service wildcard set cloudflare` again. To withdraw it, run
+  `wildcard remove` and delete the token at Cloudflare. Withdrawing it at Cloudflare alone keeps the present
+  certificate in use; the next renewal fails and `wildcard status` says why.

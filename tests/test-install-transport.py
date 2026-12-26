@@ -96,6 +96,45 @@ class InstallTransport(unittest.TestCase):
                 )
         self.assertEqual(transport.scoped_command(["/bin/true"], endpoint), ["/bin/true"])
 
+    def test_official_lists_of_mirrors_are_read_from_the_origin(self):
+        rocky = ("[baseos]\nname=Rocky Linux $releasever - BaseOS\n"
+                 "mirrorlist=https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=BaseOS-$releasever$rltype\n"
+                 "#baseurl=http://dl.rockylinux.org/$contentdir/$releasever/BaseOS/$basearch/os/\n"
+                 "gpgcheck=1\nenabled=1\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9\n\n")
+        fedora = ("[fedora]\nname=Fedora\n#baseurl=http://download.example/pub/fedora/linux/releases/$releasever/Everything/$basearch/os/\n"
+                  "metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch\ngpgcheck=1\n")
+        alma = ("[appstream]\nname=AlmaLinux\nmirrorlist=https://mirrors.almalinux.org/mirrorlist/$releasever/appstream\n"
+                "# baseurl=https://repo.almalinux.org/almalinux/$releasever/AppStream/$basearch/os/\nenabled=1\n")
+        own = "[own]\nname=Own\nbaseurl=https://mirror.example.test/9/\n"
+        other = "[epel]\nmetalink=https://mirrors.fedoraproject.org/metalink?repo=epel-9\n#baseurl=https://elsewhere.example/epel/\n"
+        import configparser
+
+        def section(text, name):
+            parsed = configparser.ConfigParser(interpolation=None)
+            parsed.read_string(text)
+            return dict(parsed[name])
+
+        for text, name, url in (
+                (rocky, "baseos", "https://dl.rockylinux.org/$contentdir/$releasever/BaseOS/$basearch/os/"),
+                (fedora, "fedora", "https://dl.fedoraproject.org/pub/fedora/linux/releases/$releasever/Everything/$basearch/os/"),
+                (alma, "appstream", "https://repo.almalinux.org/almalinux/$releasever/AppStream/$basearch/os/")):
+            new = section(transport._with_official_origins(own + text + other), name)
+            self.assertEqual(new["baseurl"], url)
+            self.assertFalse({"mirrorlist", "metalink"} & set(new))
+            before = section(text, name)
+            self.assertEqual(new.get("gpgcheck"), before.get("gpgcheck"))  # packages are checked as before
+            self.assertEqual(new.get("gpgkey"), before.get("gpgkey"))
+        self.assertEqual(transport._with_official_origins(own + other), own + other)
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as target, \
+                mock.patch.object(transport, "YUM_MORE_REPOSITORIES", (source + "/none", source)):
+            Path(source, "own.repo").write_text(own)
+            self.assertEqual(transport.official_repositories(target, source), [])
+            Path(source, "rocky.repo").write_text(rocky)
+            self.assertEqual(transport.official_repositories(target, source), ["--setopt=reposdir=%s,%s" % (target, source)])
+            self.assertEqual(Path(target, "own.repo").read_text(), own)
+            self.assertEqual(Path(source, "rocky.repo").read_text(), rocky)  # the host keeps its files
+        self.assertEqual(transport.official_repositories("/nonexistent", "/nonexistent"), [])
+
     def test_package_manager_arguments_cannot_override_the_grant_proxy(self):
         endpoint = "http://127.0.0.1:43127"
         commands = (

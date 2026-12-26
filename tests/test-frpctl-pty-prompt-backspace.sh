@@ -20,27 +20,17 @@ script = r"""
 set -euo pipefail
 # shellcheck source=tools/frpctl
 FRP_CTL_CMD_NAME=drlink
-# Minimal extract: source only the read helpers by defining stubs then sourcing
-# the real try_read via bash -c copy from tools/frpctl is heavy; inline the
-# contract under test to match frpctl_try_read TTY path.
-frpctl_try_read() {
-  local prompt="$1" value=""
-  if ! IFS= read -e -r -p "$prompt" value; then
-    return 1
-  fi
-  printf '%s' "$value"
-}
-frpctl_read() {
-  local prompt="$1" default="${2:-}" value=""
-  if ! value="$(frpctl_try_read "$prompt")"; then
-    return 1
-  fi
-  if [[ -z "$value" ]]; then
-    value="$default"
-  fi
-  printf 'SUBMITTED=[%s]\n' "$value"
-}
-frpctl_read "Managed Host name: " ""
+frpctl_input_init() { :; }
+"""
+# The functions of the product itself, not a copy of them.
+source = open(os.path.join(root, "tools/frpctl"), encoding="utf-8").read()
+for name in ("frpctl_try_read", "frpctl_read"):
+    found = re.search(r"^%s\(\) \{\n.*?^\}\n" % name, source, re.M | re.S)
+    if not found:
+        raise SystemExit("tools/frpctl has no function " + name)
+    script += found.group(0)
+script += r"""
+printf 'SUBMITTED=[%s]\n' "$(frpctl_read "Managed Host name: " "")"
 """
 
 master, slave = pty.openpty()

@@ -6,8 +6,133 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 
 ## [Unreleased]
 
+### Changed for operators upgrading to this version
+
+- Setting something up starts with a short command and a Wizard: `set enrollment zero-touch` with the Remote Services of the
+  new host (SSH, HTTP, HTTPS, RDP, any TCP port), `set managed-host`, `system certificate`, `set server`, `system execution`
+  and `set ai-access`. Each has `?`, `0` for one step back, a Review with Edit, and changes nothing before Apply. The
+  one-line forms stay.
+- HTTP and HTTPS services chosen in an enrollment get a hostname, and a Port is an explicit choice. Earlier enrollments stay valid.
+- Installing an Agent on a terminal ends with the question which account AI commands may use. Nothing is approved without an answer.
+- `show ai-access`, `show ai-identity`, `show managed-host` and `system diagnostics mcp` name for each host what is
+  missing for AI operations and the next command. An Agent reports when an approved account changed.
+- AI commands on a Managed Host need an execution approval typed on that host
+  (`drlink system execution configure`). A host without one keeps its connection and its Remote
+  Services, and its AI commands are refused with the missing step. `system execution exception`
+  on the Server can allow one host, account, permission and period; nothing is allowed silently.
+- An Agent reports a Remote Service on a Port whose target no longer accepts connections as DEGRADED. A service published
+  under a hostname is visited by the Server every five minutes; one that stops answering is shown as UNVERIFIED with the reason.
+- An Internet Access Rule whose source is a Managed Host no longer opens the Internet for other Managed Hosts behind the
+  same address. Where several have one address, select all of them as source, or a Network Object with that address.
+  `set internet-access` and `test internet-access` name the hosts concerned.
+- An Agent records its platform, so the advice for AI approval fits the host. AI operations do not run on macOS.
+- A path rule of AI Access is one exact path or a directory followed by `/**`. Other wildcards are refused.
+- The one-line Zero-Touch command checks the key of the Server and the digest of the script before
+  anything runs. Commands issued before the update lack these checks; issue new ones. The long tickets and `/i/` links
+  of version 2.3 are not accepted any more.
+- The update removes program files of the earlier version that this version no longer has. Returning to the earlier
+  version brings them back.
+- `system restore` refuses a backup in which a BLACKLIST rule has lost what it blocks, and names such rules of a WHITELIST.
+- The product update compares Agents, Remote Services, web names, access rules and AI commands with
+  their state before the update, and returns to the earlier version when they do not come back.
+- `system backup [FILE] encrypted` protects a backup with a passphrase.
+- The guided menus can delete rules, objects, groups and AI Identities, set the proxy of an Agent, show the local
+  execution approval, and return to the version before the last update.
+- The review before `system restore` counts the Managed Hosts and Remote Services of the backup itself.
+- `--json` on commands that read, `--yes` on commands that ask, and fixed exit codes.
+- A busy Server no longer delays an AI command by seconds. An Agent whose request for work was refused for the moment
+  or whose connection was closed unanswered asks again after 0.1 to 2 seconds (Windows: 0.25 to 5) instead of a fixed pause of 2 (Windows: 5 to 60) seconds, and
+  the MCP server answers `busy` with a retry time instead of `control plane unavailable`. Update the Agents to get this.
+- An AI command that ran out of time is answered with `TIMEOUT` again. Earlier versions could answer
+  `internal error` for every such command from a moment of overlapping requests until the MCP service was restarted.
+- AI file tools read files up to their limit of 1 MiB. Files larger than about 770 KB ended in a time-out or in
+  `control plane unavailable`.
+- A Remote Access Rule for one Managed Host no longer covers other Managed Hosts behind the same public address. Rules
+  that relied on this must name the other hosts as well. Rules for an address or network work as before.
+- Two Remote Services of one Managed Host whose names would share a connection name (for example `web` and `rs-web`, or
+  long names that differ only after 29 characters) are refused when created. An existing pair is refused by itself and
+  no longer affects other services.
+- Access policy taken over from version 2.3 is taken over once. Afterwards the rules on the Server count: a rule that was
+  disabled, deleted or narrowed stays that way through restarts and updates, a new Remote Service gets no rule by itself,
+  and own rules no longer stop an update. **Review the Remote Access and Internet Access rules after this update** if the
+  Server came from 2.3: earlier 2.4 builds could have restored rules.
+- The management service of a busy Server no longer grows with every worker that once wrote the store of used request
+  numbers; before, its memory rose for hours (114 to 186 MiB within one hour at 100 Agents) until all had done so.
+- `system update product` on an Agent whose Server uses a private certificate compares the versions of both again.
+- Removing an Agent also removes `frp-update`, and the Server shows the host as disconnected at once.
+- The public MCP certificate is renewed 30 days before it expires.
+- An Agent keeps exactly the pinned certificate of the Server.
+- A Permission Object or Group may not carry the name of a permission unless it holds exactly that permission.
+  `system diagnostics` names existing ones; they no longer influence other rules.
+- Connections refused without a decision under overload are recorded, one line per port, source and
+  reason every 10 seconds.
+- Internet Access answers over HTTP end when the rule that allowed them is withdrawn, as other connections already did.
+  Names are looked up only when a rule could allow the connection.
+- A Managed Host is selected by its name first and by the beginning of its ID from eight characters on. A command that
+  used a shorter part of an ID must name the host.
+- The output kept for a long AI command on the Server is its latest 1 MiB, with the total size, instead of the first part.
+- A database that is missing or damaged can be restored: `system restore FILE withdraw-execution` brings the configuration
+  back with every AI approval, credential and rule withdrawn. The same command completes a restore that was interrupted.
+  Ctrl-C or a lost terminal during a restore returns to the state before it.
+- `show status` and `system diagnostics mcp` ask the MCP service whether it answers.
+- An Agent names a wrong clock or an unreadable identity file as the cause instead of asking to be enrolled again.
+- A setup command replaces an unfinished setup that the Server no longer accepts or that belongs to another Server.
+- An AI file tool that replaces a file keeps its owner, group and permissions, or refuses when it cannot.
+- `system update engine` on an Agent waits until the Agent is connected again and returns to the earlier engine when it is
+  not. It works with the Bash 3.2 of macOS.
+- Ctrl-C in the interactive CLI lets a command return to the earlier state before it ends; a second Ctrl-C ends it at once.
+- A Managed Host Group that an AI Access Rule uses cannot be deleted, and adding a host to one asks first, because the rule
+  then covers that host too.
+- The wizards show the current members of a group and the rules that a change affects, and ask before access changes. The
+  Remote Service wizard on an Agent starts the connection, as the one-line command does.
+- `unset remote-access RULE` and `unset internet-access RULE` take the rule name only. A command that was interrupted no
+  longer says that nothing changed; its exit code is 130.
+- Checking an AI Identity with its existing client credentials keeps the secret valid. A secret that stopped working after
+  such a check needs `credential rotate`.
+- A host can be enrolled when a Network Object or Group has its name; its policy name then carries the beginning of its ID.
+- A setup command can install missing packages through the Server before the enrollment. `install_repository_allowlist` in
+  the Server configuration decides which repositories an installation may use, also for a mirror of your own.
+- `system certificate remote-service import` replaces stored certificates that cover some of the same names after a
+  question, and one damaged stored certificate no longer keeps others from being stored.
+- An interrupted change of the MCP certificate is completed or undone by the next attempt instead of blocking all later
+  ones. MCP certificates of the private CA name their CA, as strict clients require; older ones are replaced by themselves.
+- An expired certificate of an operator's own site on the shared port is a warning and stops no other change.
+- The setting `remote_service_sni_enabled` is gone. TCP/443 leads to a service only through web publishing, where Remote
+  Access rules see the visitor's address. A Port service keeps its hostname with its port.
+- The frontend goes on working after the distribution has updated nginx: the next change of a certificate or a published
+  name restarts `drlink-frontend` once. Published names can use more connections at a time.
+- A paused Agent stays paused through an update, a new proxy setting and `system restart`; only `system resume` starts it.
+- A full or read-only disk of an Agent no longer ends its Remote Service connections.
+- Reinstalling a Server or changing its deployment mode works after `system execution configure`.
+- On Windows, setup works in every display language and leaves the window open when it fails; AI commands run beside the
+  supervision of the connection, two at a time.
+- `system diagnostics` and the support bundle include the services for AI commands and published hostnames of an Agent.
+- A Remote Service whose destination is another Managed Host behind the same router as the Agent is DEGRADED with the
+  reason; use a Network Object with the address in the local network instead.
+- The automatic wildcard certificate works with the wildcard CNAME record that the Server recommends.
+- The Internet Access connection log names the reason when a browser is refused because of Encrypted ClientHello.
+- A Server installation with the shared HTTPS port refuses to take over any running `nginx.service`, whatever its package.
+
+### Planned — UEI P0 (owner 2026-12-16)
+
+Unified Execution Identity supersedes the historical Server-self-only account-selection target for future qualified Managed Hosts. UEI-1 design/doc reconciliation is in progress; no runtime changes or new supported capability are claimed. See the roadmap. Existing version and qualification gates are unchanged.
+
+### Native Runtime roadmap expansion (development only)
+
+- The first-batch Rust Egress/MCP/POSIX runtime development package `c1414072` is preserved as exact-source evidence.
+- The [NRA roadmap](docs/DATA_RELAY_ROADMAP.md) now includes five outstanding native implementation areas (Egress setup, Management API, Agent communication, File/Process Worker and FRP Access transport); conditional Grant/Windows scope remains bounded. No implementation, deployment or release completion is claimed by this documentation update.
+- Implement the added inventory as one batch before consolidated qualification and tuning; public contracts and single Python authority unchanged.
+
 ### Implemented (feature branch)
 
+- Independent software rollback (Server): `system update check-rollback` (read-only pre-check)
+  and `system update rollback` (pre-check, explicit y/N, apply) return a host to the release from
+  before its last successful product update, using the snapshot that update recorded
+  (`lib/frp_software_rollback.py`, `frp-project-update --rollback`). Refuses without any change when
+  snapshot integrity, host, security floor, configuration identity or approval generation cannot be
+  confirmed; never restores approvals, withdrawals or runtime state; recovers the running release
+  when the return fails and reports that as FAIL. Arbitrary-SHA and archive recovery, `system restore`
+  semantics and snapshot retention are unchanged.
 - Isolated HTTPS E2E environment for the Rust Native MCP server
   (`tools/operator-native-mcp-e2e-isolated.py`): own unit, loopback port, control socket and
   state root; never the live Server DB, nginx, frps or the preview unit; auto-approval,

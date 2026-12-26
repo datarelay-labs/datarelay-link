@@ -10,8 +10,6 @@ import json
 import os
 import re
 import secrets
-import shutil
-import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -31,8 +29,6 @@ def durable_replace(tmp, path):
     return mod.durable_replace(tmp, path)
 
 
-LABEL_MAX_LEN = 64
-NOTE_MAX_LEN = 1024
 HOSTNAME_MAX_LEN = 253
 TAG_KEY_MAX_LEN = 64
 TAG_VALUE_MAX_LEN = 128
@@ -44,7 +40,6 @@ GROUP_ID_HEX_LEN = 8
 RESERVED_GROUP_NAMES = frozenset({'all', 'ungrouped'})
 SYSTEM_GROUP_ALL = 'all'
 SYSTEM_GROUP_UNGROUPED = 'ungrouped'
-LABEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$')
 TAG_KEY_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 TAG_VALUE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/@+ -]{0,127}$')
 GROUP_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
@@ -184,91 +179,6 @@ def validate_hostname(value, required=False):
     return validate_text_field(value, 'hostname', HOSTNAME_MAX_LEN, required=required)
 
 
-def passive_listening_ports():
-    """Return (ports, known) from ss without connecting to any socket."""
-    binary = shutil.which('ss')
-    if not binary:
-        return set(), False
-    for args in ([binary, '-H', '-lnt'], [binary, '-lnt']):
-        try:
-            proc = subprocess.run(
-                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=5, check=False, universal_newlines=True,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        if proc.returncode != 0:
-            continue
-        ports = set()
-        for line in proc.stdout.splitlines():
-            fields = line.split()
-            if not fields or fields[0] in ('State', 'Netid'):
-                continue
-            for field in fields:
-                match = re.search(r':(\d+)$', field.rstrip(']'))
-                if match:
-                    port = int(match.group(1))
-                    if 1 <= port <= 65535:
-                        ports.add(port)
-                    break
-        return ports, True
-    return set(), False
-
-
-def passive_port_state(port, snapshot=None):
-    try:
-        port = int(port)
-    except (TypeError, ValueError):
-        return 'unknown'
-    ports, known = snapshot if snapshot is not None else passive_listening_ports()
-    if not known:
-        return 'unknown'
-    return 'online' if port in ports else 'offline'
-
-
-def inventory_online_status(client, snapshot=None):
-    """Aggregate enabled-service reachability for server client list."""
-    services = enabled_services(client)
-    if not services:
-        return 'MGMT-ONLY'
-    states = [passive_port_state(svc.get('remote_port'), snapshot) for _sid, svc in services]
-    if all(state == 'unknown' for state in states):
-        return 'UNKNOWN'
-    online = sum(1 for state in states if state == 'online')
-    offline = sum(1 for state in states if state == 'offline')
-    if online == len(services) and offline == 0:
-        return 'ONLINE'
-    if offline == len(services) and online == 0:
-        return 'OFFLINE'
-    if online > 0 and offline > 0:
-        return 'PARTIAL'
-    if online > 0:
-        return 'PARTIAL'
-    return 'OFFLINE'
-
-
-def validate_label(value, required=False):
-    text = '' if value is None else str(value).strip()
-    if not text:
-        if required:
-            raise ValueError('client name/label is required')
-        return ''
-    if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
-        raise ValueError('client name/label must not contain control characters')
-    if len(text) > LABEL_MAX_LEN:
-        raise ValueError('client name/label must be at most %s characters' % LABEL_MAX_LEN)
-    if not LABEL_RE.fullmatch(text):
-        raise ValueError(
-            'client name/label must start with an alphanumeric character '
-            'and may contain letters, digits, space, ".", "_" and "-"'
-        )
-    return text
-
-
-def validate_note(value):
-    return validate_text_field(value, 'note', NOTE_MAX_LEN)
-
-
 def validate_tag_key(value):
     text = '' if value is None else str(value).strip()
     if not text:
@@ -299,21 +209,6 @@ def validate_tag_value(value):
             'letters, digits, space, ".", "_", ":", "/", "@", "+", and "-"'
         )
     return text
-
-
-def parse_tag_assignment(value):
-    text = '' if value is None else str(value)
-    if '=' not in text:
-        raise ValueError('tag must use key=value format')
-    key, tag_value = text.split('=', 1)
-    return validate_tag_key(key), validate_tag_value(tag_value)
-
-
-def client_matches_tags(client, filters):
-    tags = (client or {}).get('tags') or {}
-    if not isinstance(tags, dict):
-        return False
-    return all(tags.get(key) == value for key, value in filters)
 
 
 def short_machine_id(machine_id, length=SHORT_MACHINE_ID_LEN):
@@ -362,34 +257,6 @@ def mgmt_status(client):
     return 'legacy'
 
 
-def enabled_services(client):
-    services = (client or {}).get('services') or {}
-    if not isinstance(services, dict):
-        return []
-    items = []
-    for sid, svc in services.items():
-        if not isinstance(svc, dict):
-            continue
-        if svc.get('enabled', True) is False:
-            continue
-        items.append((sid, svc))
-    return sorted(
-        items,
-        key=lambda kv: (
-            kv[1].get('remote_port') is None,
-            kv[1].get('remote_port') or 0,
-            kv[0],
-        ),
-    )
-
-
-def first_ssh_service(client):
-    for sid, svc in enabled_services(client):
-        if str(svc.get('preset') or '').strip().lower() == 'ssh':
-            return sid, svc
-    return None, None
-
-
 def sorted_clients(state):
     items = []
     for mid, client in ((state or {}).get('clients') or {}).items():
@@ -414,82 +281,32 @@ def format_candidate_table(matches):
 
 
 def resolve_client(state, query):
-    """Resolve a client selector with CLIENT ID precedence.
+    """Find the one Host that ``query`` names: its ID, its label, its hostname, or the first 8 or more characters of its ID.
 
-    Priority:
-      1. exact CLIENT ID (machine_id)
-      2. unique CLIENT ID prefix
-      3. exact unique label
-      4. exact unique hostname
-
-    Labels and hostnames must never shadow an actual CLIENT ID or unique
-    CLIENT ID prefix (critical for destructive commands).
+    A label comes before a hostname. A name that is also the beginning of the ID
+    of another Host is refused with both, because the caller may remove a Host.
     """
     query = '' if query is None else str(query).strip()
     if not query:
         raise ClientLookupError('client identifier is required')
     clients = sorted_clients(state)
+    for item in clients:
+        if item[0] == query:
+            return item
 
-    exact_mid = [item for item in clients if item[0] == query]
-    if len(exact_mid) == 1:
-        return exact_mid[0]
-    if len(exact_mid) > 1:
-        raise ClientLookupError('multiple clients matched', exact_mid)
+    def named(field):
+        return [item for item in clients
+                if str(item[1].get(field) or '').strip().lower() == query.lower()]
 
-    prefix_matches = [
-        item for item in clients
-        if item[0].startswith(query)
-    ]
-    if len(prefix_matches) == 1:
-        return prefix_matches[0]
-    if len(prefix_matches) > 1:
-        raise ClientLookupError('multiple clients matched', prefix_matches)
-
-    label_matches = [
-        item for item in clients
-        if str(item[1].get('label') or '').strip().lower() == query.lower()
-    ]
-    if len(label_matches) == 1:
-        return label_matches[0]
-    if len(label_matches) > 1:
-        raise ClientLookupError('multiple clients matched', label_matches)
-
-    host_matches = [
-        item for item in clients
-        if str(item[1].get('hostname') or '').strip().lower() == query.lower()
-    ]
-    if len(host_matches) == 1:
-        return host_matches[0]
-    if len(host_matches) > 1:
-        raise ClientLookupError('multiple clients matched', host_matches)
-
-    raise ClientLookupError('client not found')
-
-
-def find_client_id_by_label(state, label, exclude_id=None):
-    """Return client id with the same label (case-insensitive), else None."""
-    wanted = str(label or '').strip().lower()
-    if not wanted:
-        return None
-    for mid, client in sorted_clients(state):
-        if exclude_id and mid == exclude_id:
-            continue
-        if str((client or {}).get('label') or '').strip().lower() == wanted:
-            return mid
-    return None
-
-
-def find_client_id_by_hostname(state, hostname, exclude_id=None):
-    """Return client id with the same hostname (case-insensitive), else None."""
-    wanted = str(hostname or '').strip().lower()
-    if not wanted:
-        return None
-    for mid, client in sorted_clients(state):
-        if exclude_id and mid == exclude_id:
-            continue
-        if str((client or {}).get('hostname') or '').strip().lower() == wanted:
-            return mid
-    return None
+    matches = named('label') or named('hostname')
+    if len(query) >= 8:
+        known = [item[0] for item in matches]
+        matches += [item for item in clients if item[0].startswith(query) and item[0] not in known]
+    if len(matches) > 1:
+        raise ClientLookupError('multiple clients matched', matches)
+    if not matches:
+        raise ClientLookupError('client not found')
+    return matches[0]
 
 
 def resolve_client_or_exit(state, query):
@@ -499,7 +316,7 @@ def resolve_client_or_exit(state, query):
         if exc.matches:
             sys.stderr.write('ERROR: multiple Managed Hosts matched.\n\n')
             sys.stderr.write(format_candidate_table(exc.matches).replace('CLIENT ID', 'HOST ID', 1))
-            sys.stderr.write('\nUse a longer Host ID prefix.\n')
+            sys.stderr.write('\nUse the complete Host ID.\n')
         elif str(exc) == 'client not found':
             shown = sanitize_display(query, 128)
             sys.stderr.write('ERROR: Managed Host not found: %s\n' % shown)
@@ -723,25 +540,6 @@ def clients_in_group(state, selector):
 
 def group_member_count(state, selector):
     return len(clients_in_group(state, selector))
-
-
-def client_group_memberships(state, client):
-    """Return known memberships; raise ValueError on malformed or dangling IDs."""
-    groups = ensure_groups_map(state)
-    ids = client_group_ids(client)
-    out = []
-    dangling = []
-    for gid in ids:
-        group = groups.get(gid)
-        if isinstance(group, dict):
-            out.append((gid, group))
-        else:
-            dangling.append(gid)
-    if dangling:
-        raise ValueError(
-            'client references unknown group id(s): %s' % ', '.join(dangling)
-        )
-    return out
 
 
 def group_invariant_issues(state):

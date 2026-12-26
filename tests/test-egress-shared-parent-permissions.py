@@ -70,25 +70,6 @@ class SharedParentPermissionPreservation(unittest.TestCase):
             "fixture parent should not start as 0700 (would hide regression)",
         )
 
-    def test_ACCESS_MUTATION_PRESERVES_EGRESS_STATE_PERMISSIONS(self):
-        path = self.var_lib / "access-control.json"
-        state = ACL.empty_access_state()
-        ACL.save_access_state(state, path=path)
-        self._assert_parents_unchanged()
-        # Second mutation (inode replace) must still leave parent alone.
-        state = ACL.load_access_state(path=path)
-        ACL.save_access_state(state, path=path)
-        self._assert_parents_unchanged()
-
-    def test_SERVICE_PROFILE_MUTATION_PRESERVES_EGRESS_STATE_PERMISSIONS(self):
-        path = self.var_lib / "service-profiles.json"
-        state = PROF.empty_profiles_state()
-        PROF.save_profiles_state(state, path=path)
-        self._assert_parents_unchanged()
-        state = PROF.load_profiles_state(path=path)
-        PROF.save_profiles_state(state, path=path)
-        self._assert_parents_unchanged()
-
     def test_AUDIT_LOG_CREATE_PRESERVES_EGRESS_LOG_PERMISSIONS(self):
         os.environ["FRP_AUDIT_LOG"] = "/var/log/drlink/audit.jsonl"
         ok = AUDIT.emit("test.event", actor="unit-test", details={"n": 1})

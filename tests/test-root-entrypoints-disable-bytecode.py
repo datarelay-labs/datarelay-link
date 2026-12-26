@@ -11,12 +11,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_ENTRYPOINTS = (
-    "frp-backup", "frp-clients", "frp-restore", "frp-create-client",
-    "frp-client-info", "frp-client-set", "frp-enroll-bulk",
+    "frp-backup", "frp-restore", "frp-create-client", "frp-enroll-bulk",
     "frp-enrollment-purge", "frp-enrollment-revoke", "frp-enrollments",
-    "frp-group-set", "frp-groups", "frp-release-client",
-    "frp-release-service", "frp-revoke-client", "frp-server-set",
-    "frp-services", "frp-set-client-installer-url", "frp-support-bundle",
+    "frp-group-set", "frp-groups", "frp-server-set", "frp-support-bundle",
 )
 
 
@@ -90,7 +87,7 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "before bytecode suppression"):
             self.assert_suppression_before_product_import(late_spec_loader,
                                                           "spec-loader-negative-control")
-        for name in ("tools/frp-server-status", "tools/frp-upstream"):
+        for name in ("tools/frp-upstream",):
             source = (ROOT / name).read_text()
             self.assertIn("export PYTHONDONTWRITEBYTECODE=1", source, name)
             self.assertLess(source.index("export PYTHONDONTWRITEBYTECODE=1"), source.index("python3"),
@@ -129,9 +126,8 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
                         "PATH": str(bin_dir) + os.pathsep + env.get("PATH", "/usr/bin:/bin")})
             (root / "home").mkdir()
 
-            no_args = {"frp-client-info", "frp-services"}
             for name in PYTHON_ENTRYPOINTS:
-                args = [] if name in no_args else ["--help"]
+                args = ["--help"]
                 with self.subTest(entrypoint=name):
                     proc = subprocess.run([sys.executable, str(tools / name), *args],
                                           cwd=root, env=env, capture_output=True,
@@ -158,7 +154,6 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
             # the same lib payload and a stub curl; no host service is used.
             shell_tree = root / "shell-tree"
             (shell_tree / "tools").mkdir(parents=True)
-            shutil.copy2(ROOT / "tools/frp-server-status", shell_tree / "tools/frp-server-status")
             shutil.copy2(ROOT / "tools/frp-upstream", shell_tree / "tools/frp-upstream")
             shutil.copytree(ROOT / "lib", shell_tree / "lib",
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -175,34 +170,14 @@ class RootEntrypointBytecodeTest(unittest.TestCase):
             shell_env = dict(env, PYTHONPATH=str(shell_tree / "lib"),
                              PATH=str(probe_bin) + os.pathsep + env["PATH"])
             env["FRP_DEPLOY_TEST_ROOT"] = str(deploy)
-            status = subprocess.run(["bash", str(shell_tree / "tools/frp-server-status")],
-                                    cwd=root, env=shell_env, capture_output=True, text=True, timeout=15)
-            self.assertIn(status.returncode, (0, 1), status.stdout + status.stderr)
             upstream = subprocess.run(["bash", str(shell_tree / "tools/frp-upstream")],
                                        cwd=root, env=shell_env, capture_output=True, text=True, timeout=15)
             self.assertIn(upstream.returncode, (0, 1), upstream.stdout + upstream.stderr)
             bytecode = list((shell_tree / "lib").rglob("*.pyc"))
             self.assertEqual(bytecode, [], "shell entrypoints wrote bytecode: " + repr(bytecode))
 
-            # Only frp-server-status imports product modules from lib (its
-            # version-identity step). frp-upstream's only Python step parses
-            # JSON with the standard library, so removing its export cannot
-            # write lib bytecode and there is no failure mode to reproduce;
-            # its export stays covered by the static check below.
-            upstream_text = (shell_tree / "tools" / "frp-upstream").read_text()
-            self.assertIn("export PYTHONDONTWRITEBYTECODE=1", upstream_text)
-            for name, command in (("frp-server-status", ["bash", "{script}"]),):
-                script = shell_tree / "tools" / (name + "-unprotected")
-                original = (shell_tree / "tools" / name).read_text()
-                self.assertIn("export PYTHONDONTWRITEBYTECODE=1", original)
-                script.write_text(original.replace("export PYTHONDONTWRITEBYTECODE=1\n", "", 1))
-                proc = subprocess.run([part.format(script=str(script)) for part in command],
-                                      cwd=root, env=shell_env, capture_output=True, text=True, timeout=15)
-                self.assertIn(proc.returncode, (0, 1), proc.stdout + proc.stderr)
-                self.assertTrue(list((shell_tree / "lib").rglob("*.pyc")),
-                                name + " negative control did not reproduce bytecode writes")
-                for pyc in (shell_tree / "lib").rglob("*.pyc"):
-                    pyc.unlink()
+            # Its only Python step parses JSON with the standard library, so removing the export
+            # would write nothing here; the text above is the check.
 
 
 if __name__ == "__main__":

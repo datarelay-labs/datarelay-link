@@ -52,6 +52,10 @@ class SbomDependencyInventory(unittest.TestCase):
     def setUpClass(cls):
         cls.doc = GEN.build_sbom(ROOT, source_commit=COMMIT)
         cls.pkgs = by_name(cls.doc)
+        cargo = [p for p in cls.doc['packages'] if p['SPDXID'].startswith('SPDXRef-Package-Cargo-')]
+        cls.cargo = {(p['name'], p['versionInfo']): p for p in cargo}
+        if len(cls.cargo) != len(cargo):
+            raise AssertionError("duplicate Cargo package identity")
         cls.rels = {(r['spdxElementId'], r['relationshipType'], r['relatedSpdxElement'])
                     for r in cls.doc['relationships']}
 
@@ -61,9 +65,9 @@ class SbomDependencyInventory(unittest.TestCase):
         for lock in locks:
             for name, version, checksum in lock_packages(lock):
                 with self.subTest(lock=lock.parent.name, crate=name):
-                    self.assertIn(name, self.pkgs)
-                    pkg = self.pkgs[name]
-                    self.assertEqual(pkg['versionInfo'], version)
+                    key = (name, version)
+                    self.assertIn(key, self.cargo)
+                    pkg = self.cargo[key]
                     if checksum:
                         self.assertEqual(
                             [c['checksumValue'] for c in pkg['checksums']], [checksum])
@@ -73,19 +77,33 @@ class SbomDependencyInventory(unittest.TestCase):
                     self.assertTrue(pkg['comment'].startswith('scope=shipped'))
 
     def test_native_dependency_edges_come_from_the_lock_graph(self):
-        libc = self.pkgs['libc']['SPDXID']
-        own = set()
-        for lock in sorted((ROOT / 'native').glob('*/Cargo.lock')):
-            text = lock.read_text(encoding='utf-8')
-            for block in text.split('[[package]]')[1:]:
-                if 'source = ' not in block and 'dependencies = [' in block:
-                    own.add(re.search(r'^name = "([^"]+)"', block, re.M).group(1))
-        self.assertEqual(len(own), 2, own)
-        for crate in sorted(own):
-            with self.subTest(crate=crate):
-                self.assertIn((self.pkgs[crate]['SPDXID'], 'DEPENDS_ON', libc), self.rels)
-                self.assertIn(('SPDXRef-Package-DataRelayLink', 'CONTAINS',
-                               self.pkgs[crate]['SPDXID']), self.rels)
+        locks = sorted((ROOT / 'native').glob('*/Cargo.lock'))
+        self.assertTrue(locks)
+        root_count = 0
+        edge_count = 0
+        for lock in locks:
+            keys = {(name, version) for name, version, _ in lock_packages(lock)}
+            for block in lock.read_text(encoding='utf-8').split('[[package]]')[1:]:
+                name = re.search(r'^name = "([^"]+)"', block, re.M).group(1)
+                version = re.search(r'^version = "([^"]+)"', block, re.M).group(1)
+                key = (name, version)
+                self.assertIn(key, self.cargo)
+                source = self.cargo[key]['SPDXID']
+                if not re.search(r'^source = ', block, re.M):
+                    root_count += 1
+                    self.assertIn(('SPDXRef-Package-DataRelayLink', 'CONTAINS', source), self.rels)
+                deps = re.search(r'^dependencies = \[(.*?)^\]', block, re.M | re.S)
+                for dep in re.findall(r'"([^"]+)"', deps.group(1)) if deps else ():
+                    parts = dep.split()
+                    candidates = {k for k in keys if k[0] == parts[0]
+                                  and (len(parts) == 1 or k[1] == parts[1])}
+                    self.assertEqual(len(candidates), 1, (lock, dep))
+                    target = candidates.pop()
+                    self.assertIn(target, self.cargo)
+                    self.assertIn((source, 'DEPENDS_ON', self.cargo[target]['SPDXID']), self.rels)
+                    edge_count += 1
+        self.assertGreaterEqual(root_count, len(locks))
+        self.assertGreater(edge_count, 0)
 
     def test_runtime_os_requirements_are_inventoried_from_the_installer(self):
         text = (ROOT / 'lib' / 'frp-common.sh').read_text(encoding='utf-8')

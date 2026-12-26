@@ -20,7 +20,17 @@ need() {
 }
 
 # --- Guidance text ----------------------------------------------------------
-frp_ux_print_all_guidance >"$WORKDIR/guide.out"
+{
+  frp_ux_intro
+  frp_ux_enrollment_help
+  frp_ux_defaults_help
+  frp_ux_service_id_help ssh
+  frp_ux_target_host_help
+  for preset in ssh http https custom; do frp_ux_target_port_help "$preset"; done
+  frp_ux_add_service_menu
+  frp_ux_empty_services_help
+  frp_ux_configured_services_help
+} >"$WORKDIR/guide.out"
 need "$WORKDIR/guide.out" 'Enrollment Code' 'enrollment heading'
 need "$WORKDIR/guide.out" 'sudo drlink set enrollment' 'enrollment source command'
 grep -qE 'sudo drlink (create zero-touch|create enrollment|set enrollment|set client)' \

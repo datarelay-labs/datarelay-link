@@ -65,9 +65,11 @@ class SystemBackupHelp(unittest.TestCase):
 
     def test_plain_path_and_default_still_create_backup(self):
         rc, _t, backup, _v = self._run(["backup", "/var/tmp/x.tar.gz"])
-        backup.assert_called_once_with("/var/tmp/x.tar.gz")
+        backup.assert_called_once_with("/var/tmp/x.tar.gz", False)
         rc, _t, backup, _v = self._run(["backup"])
-        backup.assert_called_once_with("")
+        backup.assert_called_once_with("", False)
+        rc, _t, backup, _v = self._run(["backup", "/var/tmp/x.sealed", "encrypted"])
+        backup.assert_called_once_with("/var/tmp/x.sealed", True)
 
     def test_restore_help_prints_usage_and_never_restores(self):
         for token in ("help", "-h", "--help"):

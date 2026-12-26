@@ -40,6 +40,9 @@ def make_plane(status, runtime_verified, reason=""):
         " destination_client_id TEXT, enabled INTEGER, status TEXT, reason TEXT,"
         " runtime_verified INTEGER, endpoint_port INTEGER, pending_allocation INTEGER,"
         " delete_pending INTEGER, enrollment_seed INTEGER, updated_at TEXT);"
+        # Same shape as the control-plane schema (lib/drlink_control_db.py): the sticky
+        # Port-retirement guard read by agent_port_web_executions() lives here.
+        "CREATE TABLE system_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
     )
     conn.execute(
         "INSERT INTO agent_remote_services VALUES ('svc-rs','svc','this-host','',1,?,?,?,6001,0,0,0,'')",
@@ -58,7 +61,6 @@ class OnlineCatalogEditSync(unittest.TestCase):
         report = mock.Mock(side_effect=ack)
         patches = [
             mock.patch.object(v24, "project_enrolled_services_into_agent_catalog", return_value=[]),
-            mock.patch.object(v24, "repair_enrolled_lan_seed_destinations", return_value=[]),
             mock.patch.object(v24, "_bootstrap_seed_names", return_value=set()),
             mock.patch.object(v24, "detect_server_reachable", return_value=True),
             mock.patch.object(v24, "sync_agent_catalog_from_server"),

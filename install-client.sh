@@ -149,16 +149,31 @@ collect_services() {
   collect_services_interactive || return 1
 }
 
+offer_local_execution() {
+  # AI commands run as an account that the administrator of this host approves.
+  # Asked once, at a terminal; an update or a restart never asks again.
+  local tool
+  [[ "$OSTYPE" == linux* && "${FRP_SKIP_EXECUTION_SETUP:-}" != "1" && "${FRP_SKIP_SYSTEMD:-}" != "1" \
+     && -z "${FRP_CLIENT_TEST_ROOT:-}" ]] || return 0
+  tool="$(frp_client_path /usr/local/bin/drlink)"
+  [[ -x "$tool" ]] && { : </dev/tty >/dev/tty; } 2>/dev/null || return 0
+  DRLINK_EXECUTION_STEP=install "$tool" system execution </dev/tty >/dev/tty 2>&1 \
+    || echo "The approval for AI commands is not finished. Run: sudo drlink system execution"
+}
+
 print_complete() {
-  local server="$1" services_json_file="$2" alias="${3:-}"
+  local server="$1" services_json_file="$2" alias="${3:-}" meta_file="${4:-}"
   if [[ -z "$alias" && -f "$services_json_file" ]]; then
     alias="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print(d.get("public_hostname","") if isinstance(d,dict) else "")' "$services_json_file" 2>/dev/null || true)"
   fi
   if frp_zero_touch_active || [[ "${FRP_ZERO_TOUCH_COMPLETE:-}" == "1" ]]; then
-    python3 - "$server" "$services_json_file" "$alias" <<'PY'
+    python3 - "$server" "$services_json_file" "$alias" "$meta_file" <<'PY'
 import json, sys
 from pathlib import Path
 server = sys.argv[1]
+web = []
+if sys.argv[4] and Path(sys.argv[4]).is_file():
+    web = json.loads(Path(sys.argv[4]).read_text(encoding='utf-8')).get('web_services') or []
 raw = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
 alias = (sys.argv[3] or '').strip()
 if isinstance(raw, dict) and 'services' in raw:
@@ -184,7 +199,10 @@ def host_for_url(text):
 print()
 print('Data Relay Link Agent setup complete.')
 print()
-if not services:
+if web and not services:
+    print('Enrollment finished. Review Remote Service status with:')
+    print('  sudo drlink show remote-services')
+elif not services:
     print('Management identity enrolled (management-only mode).')
     print('No Remote Services are configured and no public ports were allocated.')
     print('Add a Remote Service later with: sudo drlink')
@@ -193,6 +211,16 @@ else:
     print('  sudo drlink show remote-services')
 print('You can close this terminal.')
 print()
+for item in web:
+    if item.get('error'):
+        print('%s is not published: %s' % (item['name'], item['error']))
+        print('Continue on the Server: sudo drlink set managed-host')
+    else:
+        print('%s by hostname:' % item['name'])
+        print('  %s://%s' % (item['scheme'], item['hostname']))
+        print('  It answers as soon as DNS, the certificate and the application are ready.')
+        print('  State, on the Server: sudo drlink show managed-services')
+    print()
 for item in services:
     if item.get('enabled', True) is False:
         continue
@@ -418,6 +446,7 @@ EOF3
     return 1
   }
   frp_write_compatible_systemd_unit "$lifecycle_unit_src" /etc/systemd/system/drlink-lifecycle.service
+  frp_client_prepare_unprivileged "$_FRP_INSTALL_CLIENT_DIR"
 }
 
 frp_client_service_reload() {
@@ -433,6 +462,13 @@ frp_client_note_enrolled_proxies_verified() {
   fi
   FRP_ENROLLED_PROXIES_VERIFIED=1
   return 0
+}
+
+# Test-only: the terminal is lost at the named point of the installation.
+frp_client_install_interruption_hook() {
+  [[ "${FRP_CLIENT_HOOK_INTERRUPT_AT:-}" == "$1" ]] || return 0
+  echo "ERROR: simulated interruption ($1)" >&2
+  exit 1
 }
 
 # Pass the flag only into this python3 process. Test roots and FRP_SKIP_SYSTEMD
@@ -706,6 +742,18 @@ frp_client_upgrade_from_this_tree() {
   return "$rc"
 }
 
+frp_client_redeem_setup() {
+  # Uses the variables of frp_client_main; sets ENROLL_ID and ENROLL_SECRET.
+  echo "Completing one-time setup ..."
+  frp_redeem_bootstrap_locator "$ALLOCATOR_URL" "$MACHINE_ID" "$HOSTNAME_VALUE" \
+    "$SERVICES_FILE" ENROLL_ID ENROLL_SECRET || return 1
+  FRP_ZERO_TOUCH_COMPLETE=1
+  FRP_SERVICES_JSON="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1],encoding="utf-8"))))' "$SERVICES_FILE")"
+  export FRP_SERVICES_JSON
+  services_load_from_env
+  unset FRP_SERVICES_JSON
+}
+
 frp_client_main() {
   if [[ ${EUID} -ne 0 && -z "${FRP_CLIENT_TEST_ROOT:-}" ]]; then
     echo "ERROR: run as root, e.g. curl ... | sudo env FRP_ALLOCATOR_URL=... bash" >&2
@@ -742,12 +790,21 @@ frp_client_main() {
       # old pending file intact until the new code passes preflight and the
       # replacement pending transaction is atomically written below.
       FRP_REPLACE_PENDING=1
+    elif frp_zero_touch_active && frp_pending_enroll_is_for_another_server; then
+      echo "An unfinished setup belongs to another DRLink Server; this command starts over." >&2
+      # Its certificate is public and comes again with that Server's own command.
+      rm -f "$(frp_allocator_ca_path)"
+      FRP_REPLACE_PENDING=1
     else
       FRP_RESUME_PENDING=1
     fi
   fi
 
-  if frp_client_has_existing_install; then
+  # Files alone do not make an install complete: while the enrollment
+  # transaction is pending, the steps after them (lifecycle worker, Remote
+  # Service activation) have not all run, so running it again must finish them.
+  if [[ "$FRP_RESUME_PENDING" != "1" && "$FRP_REPLACE_PENDING" != "1" ]] \
+      && frp_client_has_existing_install; then
     if frp_zero_touch_active && frp_client_installed_agent_payload_damaged; then
       echo "Installed Agent files are missing or damaged; repairing from the qualified DRLink Server bundle." >&2
       frp_client_verify_fresh_source_provenance || {
@@ -843,11 +900,11 @@ frp_client_main() {
   SERVICES_FILE="$(mktemp)"
   ALLOCATED_FILE="$(mktemp)"
   ENROLL_META_FILE="$(mktemp)"
-  _FRP_CLIENT_ENROLL_TMPDIR="$(frp_secure_mktemp_dir)"
+  _FRP_CLIENT_ENROLL_TMPDIR="$(frp_secure_mktemp_dir)" || return 1
   chmod 600 "$SERVICES_FILE" "$ALLOCATED_FILE" "$ENROLL_META_FILE"
   _frp_client_enroll_tmp_cleanup() {
     rm -rf "$_FRP_CLIENT_ENROLL_TMPDIR" "$SERVICES_FILE" "$ALLOCATED_FILE" "$ENROLL_META_FILE"
-    unset FRP_TOKEN ENROLL_SECRET FRP_ENROLLMENT_CODE TOKEN_CIPHERTEXT FRP_BOOTSTRAP_TICKET FRP_BOOTSTRAP_LOCATOR FRP_CLIENT_OPERATION_ID
+    unset FRP_TOKEN ENROLL_SECRET FRP_ENROLLMENT_CODE TOKEN_CIPHERTEXT FRP_BOOTSTRAP_LOCATOR FRP_CLIENT_OPERATION_ID
   }
   # Sourced callers (tests, frpctl wrappers) already own EXIT. Replacing or
   # chaining that trap leaks test allocators or SIGSEGVs bash on restore.
@@ -922,16 +979,7 @@ frp_client_main() {
     : # Enrollment Code/Ticket was already redeemed in a prior attempt; a
       # Bootstrap Ticket is single-use and must not be redeemed again.
   elif frp_zero_touch_active; then
-    echo "Completing one-time setup ..."
-    if ! frp_redeem_bootstrap_ticket "$ALLOCATOR_URL" "$MACHINE_ID" "$HOSTNAME_VALUE" \
-      "$SERVICES_FILE" ENROLL_ID ENROLL_SECRET; then
-      return 1
-    fi
-    FRP_ZERO_TOUCH_COMPLETE=1
-    FRP_SERVICES_JSON="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1],encoding="utf-8"))))' "$SERVICES_FILE")"
-    export FRP_SERVICES_JSON
-    services_load_from_env
-    unset FRP_SERVICES_JSON
+    frp_client_redeem_setup || return 1
   fi
 
   if [[ "$FRP_RESUME_PENDING" == "1" && "$RESUME_PHASE" == "enrolled" ]]; then
@@ -947,9 +995,25 @@ frp_client_main() {
     frp_pending_enroll_write redeemed "$MACHINE_ID" "$HOSTNAME_VALUE" "$ALLOCATOR_URL" \
       "$ENROLL_ID" "$ENROLL_SECRET" "$SERVICES_FILE"
     echo "Validating enrollment and requesting persistent public ports ..."
-    frp_enroll_services "$ALLOCATOR_URL" "$ENROLL_ID" "$ENROLL_SECRET" \
-      "$MACHINE_ID" "$HOSTNAME_VALUE" "$SERVICES_FILE" "$ALLOCATED_FILE" "$ENROLL_META_FILE" \
-      || exit 1
+    if ! frp_enroll_services "$ALLOCATOR_URL" "$ENROLL_ID" "$ENROLL_SECRET" \
+      "$MACHINE_ID" "$HOSTNAME_VALUE" "$SERVICES_FILE" "$ALLOCATED_FILE" "$ENROLL_META_FILE"; then
+      [[ "${FRP_ENROLL_REJECTED:-0}" == "1" && "$FRP_RESUME_PENDING" == "1" ]] && frp_zero_touch_active || exit 1
+      # The Server will never accept the unfinished setup again. Only now is the
+      # new command used; the old record stays until the new one replaces it.
+      echo "The unfinished setup is no longer valid; continuing with the new command." >&2
+      FRP_RESUME_PENDING=0
+      FRP_CLIENT_OPERATION_ID="$(openssl rand -hex 16)"
+      export FRP_CLIENT_OPERATION_ID
+      if ! frp_client_redeem_setup; then
+        echo "Create a new setup command on the DRLink Server (each command works once) and run it here." >&2
+        exit 1
+      fi
+      frp_pending_enroll_write redeemed "$MACHINE_ID" "$HOSTNAME_VALUE" "$ALLOCATOR_URL" \
+        "$ENROLL_ID" "$ENROLL_SECRET" "$SERVICES_FILE"
+      frp_enroll_services "$ALLOCATOR_URL" "$ENROLL_ID" "$ENROLL_SECRET" \
+        "$MACHINE_ID" "$HOSTNAME_VALUE" "$SERVICES_FILE" "$ALLOCATED_FILE" "$ENROLL_META_FILE" \
+        || exit 1
+    fi
     frp_pending_enroll_write enrolled "$MACHINE_ID" "$HOSTNAME_VALUE" "$ALLOCATOR_URL" \
       "$ENROLL_ID" "$ENROLL_SECRET" "$SERVICES_FILE" "$ALLOCATED_FILE" "$ENROLL_META_FILE"
     if [[ "${FRP_CLIENT_HOOK_CRASH_AFTER_ENROLL:-}" == "1" ]]; then
@@ -1001,7 +1065,7 @@ frp_client_main() {
       frp_emit_failure_class DOWNLOAD_FAILED
       exit 1
     fi
-    if ! frp_allocator_curl -fL --proto '=https' --tlsv1.2 --retry 3 -o "$ARCHIVE" "$URL"; then
+    if ! frp_allocator_curl -fL --max-time 3600 --speed-limit 1024 --speed-time 60 --proto '=https' --tlsv1.2 --retry 3 -o "$ARCHIVE" "$URL"; then
       frp_qualified_artifact_missing "$(frp_os)" "$FRP_ARCH"
       frp_emit_failure_class DOWNLOAD_FAILED
       exit 1
@@ -1105,6 +1169,7 @@ frp_client_main() {
     fi
   fi
 
+  frp_client_install_interruption_hook runtime
   render_access_info "$ACCESS_INFO" "$FRP_SERVER" "$SERVICES_FILE" "${FRP_PUBLIC_HOSTNAME:-}"
   frp_write_client_state "$(frp_client_state_path)" "$ALLOCATOR_URL" "$FRP_SERVER" \
     "$FRP_SERVER_PORT" "$HOSTNAME_VALUE" "$MACHINE_ID" "$HOST_ID" "$SERVICES_FILE" \
@@ -1128,11 +1193,7 @@ frp_client_main() {
     frp_client_verify_config "$FRPC_TOML" || exit 1
   fi
 
-  # Local state (client-state.json + frpc.toml + management identity, all
-  # written above) is now committed. The crash-safe recovery transaction is
-  # no longer needed; clear it so it is never replayed against a future,
-  # unrelated Enrollment Code.
-  frp_pending_enroll_clear
+  frp_client_install_interruption_hook state
 
   # Agent lifecycle presence is mandatory even for management-only enrollment
   # and must not depend on the optional AI worker. Start it only after the
@@ -1161,7 +1222,13 @@ frp_client_main() {
   fi
   unset FRP_ENROLLED_PROXIES_VERIFIED
 
-  print_complete "$FRP_SERVER" "$SERVICES_FILE" "${FRP_PUBLIC_HOSTNAME:-}"
+  # Every step has run. Until here a lost terminal or a reboot is finished by
+  # running the same command again; from here the transaction must be gone so
+  # that it is never replayed against a future, unrelated Enrollment Code.
+  frp_pending_enroll_clear
+
+  offer_local_execution
+  print_complete "$FRP_SERVER" "$SERVICES_FILE" "${FRP_PUBLIC_HOSTNAME:-}" "$ENROLL_META_FILE"
   if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" != "1" ]]; then
     _frp_client_enroll_tmp_cleanup
   fi
@@ -1214,6 +1281,11 @@ if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" == "1" ]]; then
         ;;
     esac
   done
+  if [[ "${FRP_CLIENT_UPGRADE:-}" != "1" && ( "${FRP_CLIENT_UPDATE_CHECK:-}" == "1" || -n "${FRP_CLIENT_UPDATE_SOURCE:-}" ) ]]; then
+    echo "ERROR: --check and --source belong to --upgrade" >&2
+    frp_client_installer_usage >&2
+    exit 2
+  fi
   if [[ "${FRP_CLIENT_UPGRADE:-}" == "1" ]]; then
     frp_client_upgrade_from_this_tree
     exit $?

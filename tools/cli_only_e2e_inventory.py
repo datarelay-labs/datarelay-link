@@ -185,10 +185,6 @@ def utc_now():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
-def default_targets(group: str) -> str:
-    return host_registry.targets(None, group)
-
-
 def scopes(content: str, host_inventory=None) -> list[dict[str, str]]:
     result = []
     for match in SCENARIO_RE.finditer(content):

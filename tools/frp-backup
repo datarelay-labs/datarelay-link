@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import importlib.util
 import json
 import os
 import shutil
+import signal
+import sqlite3
 import stat
 import sys
 sys.dont_write_bytecode = True
@@ -33,13 +36,10 @@ def _load_state_paths():
     candidates = []
     try:
         here = Path(__file__).resolve()
-        candidates.append(here.parent.parent / "lib" / "frp_state_paths.py")
+        candidates += [here.parent / "frp_state_paths.py", here.parent.parent / "lib" / "frp_state_paths.py"]
     except NameError:
         # compile()/exec() harnesses may omit __file__.
         pass
-    env_root = os.environ.get("ROOT") or os.environ.get("FRP_SOURCE_ROOT") or ""
-    if env_root:
-        candidates.append(Path(env_root) / "lib" / "frp_state_paths.py")
     candidates.append(Path("/usr/local/lib/drlink/frp_state_paths.py"))
     for path in candidates:
         if path.is_file():
@@ -69,6 +69,7 @@ OPTIONAL_TREES = (
     *_STATE_PATHS.backup_tree_roots(),
 )
 CONTROL_DB_REL = "var/lib/drlink/drlink.db"
+NONCES_REL = "var/lib/drlink/mgmt-nonces.json"
 
 
 def fail(message: str) -> "NoReturn":
@@ -86,8 +87,6 @@ def sha256(path: Path) -> str:
 
 def snapshot_sqlite(source: Path, target: Path) -> None:
     """Capture a consistent SQLite snapshot (includes WAL state via backup API)."""
-    import sqlite3
-
     target.parent.mkdir(parents=True, exist_ok=True)
     src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
     try:
@@ -110,8 +109,6 @@ def snapshot_sqlite(source: Path, target: Path) -> None:
 
 def control_db_manifest_fields(db_path: Path) -> dict:
     """Bind canonical DB schema/revision into the DR manifest when readable."""
-    import sqlite3
-
     info: dict = {"path": CONTROL_DB_REL}
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -138,6 +135,8 @@ def control_db_manifest_fields(db_path: Path) -> dict:
             revision = 0
         if schema > 0:
             info["schema_version"] = schema
+            for name, table in (("managed_hosts", "clients"), ("remote_services", "published_services")):
+                info[name] = int(conn.execute("SELECT COUNT(*) FROM " + table).fetchone()[0])
         info["revision"] = revision
     finally:
         conn.close()
@@ -302,10 +301,66 @@ def create_backup(root: Path, output: Path, *, secure_parent: bool) -> None:
         return
     locks = _load_locks()
     timeout = float(os.environ.get("FRP_BACKUP_LOCK_TIMEOUT", "30"))
-    with locks.acquire_control_locks(root, timeout=timeout):
-        _hold_lock_hook()
-        files = collect_files(root)
-        _stage_backup(root, output, files, secure_parent=secure_parent)
+    try:
+        with locks.acquire_maintenance_locks(root, timeout=timeout):
+            _hold_lock_hook()
+            files = collect_files(root)
+            _stage_backup(root, output, files, secure_parent=secure_parent)
+    except locks.LockTimeout as exc:
+        fail(str(exc))
+
+
+def _take_in_nonce_journal(source: Path, target: Path) -> None:
+    """Add what the allocator has appended beside its nonce store since the last full write.
+
+    The archive keeps the one file that every version reads. A damaged store or
+    journal is archived as it is; the allocator refuses it on its own.
+    """
+    try:
+        lines = source.with_name("mgmt-nonces.journal").read_text(encoding="ascii").split("\n")[:-1]
+        store = json.loads(target.read_text(encoding="utf-8"))
+        store["nonces"].update((key, int(expiry)) for key, expiry in (line.rsplit(" ", 1) for line in lines))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+    target.write_text(json.dumps(store, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _to_disk(path: Path) -> None:
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _remove_left_copies(work: Path) -> None:
+    """What a killed backup left here in plain text. The caller holds the maintenance locks."""
+    for left in work.glob(".frp-backup-*"):
+        if left.is_dir() and not left.is_symlink():
+            shutil.rmtree(left, ignore_errors=True)
+        else:
+            left.unlink(missing_ok=True)
+    for left in work.glob(".server-backup-*.plain"):
+        # Another backup may be sealing its own right now.
+        if time.time() - left.lstat().st_mtime > 86400:
+            left.unlink(missing_ok=True)
+
+
+def _end_on_signal() -> None:
+    """A lost session or a Ctrl+C in the console must not leave copies of the keys behind."""
+    def stop(number, _frame):
+        raise SystemExit(128 + number)
+    for name in ("SIGTERM", "SIGHUP"):
+        signal.signal(getattr(signal, name), stop)
+
+
+def _reason(exc: Exception) -> str:
+    if isinstance(exc, sqlite3.Error):
+        return "the stored state cannot be read (%s). Run: system diagnostics" % exc
+    if getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT):
+        return "no space is left%s. Free some space or name a file on another disk" % (
+            " for %s" % exc.filename if exc.filename else "")
+    return str(exc)
 
 
 def _stage_backup(root: Path, output: Path, files: list[tuple[str, Path]], *, secure_parent: bool) -> None:
@@ -326,8 +381,14 @@ def _stage_backup(root: Path, output: Path, files: list[tuple[str, Path]], *, se
         fail("refusing to overwrite a symlink")
     if _lexists(output) and not output.is_file():
         fail("backup output must be a regular file")
+    if _lexists(output):
+        fail("%s exists already and is not replaced; name another file" % output)
 
-    with tempfile.TemporaryDirectory(prefix=".frp-backup-", dir=str(output.parent)) as tmp_name:
+    # The copies of keys and tokens stay in the directory that only root reads, wherever the backup goes.
+    work = root / "var/lib/drlink/backups"
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _remove_left_copies(work)
+    with tempfile.TemporaryDirectory(prefix=".frp-backup-", dir=str(work)) as tmp_name:
         stage = Path(tmp_name)
         payload = stage / "payload"
         entries = []
@@ -339,13 +400,27 @@ def _stage_backup(root: Path, output: Path, files: list[tuple[str, Path]], *, se
                     snapshot_sqlite(source, target)
                 except Exception:
                     if os.environ.get("FRP_BACKUP_RAW_SNAPSHOT") == "1":
-                        # Pre-restore evidence may include a damaged DB file.
+                        # Pre-restore evidence may include a damaged DB file. Its last changes are in the log beside it.
                         shutil.copyfile(source, target)
+                        for suffix in ("-wal", "-shm"):
+                            beside = Path(str(source) + suffix)
+                            if beside.is_file() and not beside.is_symlink():
+                                kept = Path(str(target) + suffix)
+                                shutil.copyfile(beside, kept)
+                                os.chmod(kept, 0o600)
+                                entries.append({"path": rel + suffix, "sha256": sha256(kept), "mode": 0o600})
                     else:
                         raise
                 mode = 0o600
             else:
-                shutil.copyfile(source, target)
+                try:
+                    shutil.copyfile(source, target)
+                except FileNotFoundError:
+                    if rel.startswith("var/log/"):
+                        continue  # a log that was rotated away since the list was made
+                    raise
+                if rel == NONCES_REL:
+                    _take_in_nonce_journal(source, target)
                 mode = stat.S_IMODE(source.stat().st_mode)
             os.chmod(target, mode)
             entries.append({"path": rel, "sha256": sha256(target), "mode": mode})
@@ -392,33 +467,66 @@ def _stage_backup(root: Path, output: Path, files: list[tuple[str, Path]], *, se
                 archive.add(checksums, arcname="checksums.sha256", recursive=False)
                 archive.add(payload, arcname="payload", recursive=True)
             os.chmod(temp_archive, 0o600)
+            _to_disk(temp_archive)
             os.replace(temp_archive, output)
-            os.chmod(output, 0o600)
+            _to_disk(output.parent)
         finally:
             if temp_archive.exists():
                 temp_archive.unlink()
 
 
+def _load_seal():
+    here = Path(__file__).resolve()
+    sys.path[:0] = [str(p) for p in (here.parent.parent / "lib", here.parent, Path("/usr/local/lib/drlink"))]
+    import drlink_backup_seal
+
+    return drlink_backup_seal
+
+
 def main() -> int:
-    if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] in {"-h", "--help"}):
-        print("Usage: frp-backup [OUTPUT.tar.gz]")
-        return 0 if len(sys.argv) == 2 else 2
+    words = sys.argv[1:]
+    encrypted = words[-1:] == ["encrypted"]
+    if encrypted:
+        words.pop()
+    if len(words) > 1 or words[:1] in (["-h"], ["--help"]):
+        print("Usage: frp-backup [OUTPUT] [encrypted]")
+        return 0 if len(words) == 1 else 2
     test_root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
     if os.geteuid() != 0 and not test_root:
         fail("run with sudo")
+    _end_on_signal()
     root = Path(test_root or "/")
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    default = root / f"var/lib/drlink/backups/server-backup-{now}.tar.gz"
-    if len(sys.argv) == 2:
-        output = _validate_user_path(sys.argv[1], what="backup output path")
+    default = root / f"var/lib/drlink/backups/server-backup-{now}.tar.gz{'.sealed' if encrypted else ''}"
+    output = default
+    if words:
+        output = _validate_user_path(words[0], what="backup output path")
         parent = output.parent
         if not parent.is_dir() or _is_symlink(parent):
             fail("backup parent directory does not exist")
-        create_backup(root, output, secure_parent=False)
+    if encrypted:
+        seal = _load_seal()
+        if _lexists(output) and (_is_symlink(output) or not output.is_file()):
+            fail("backup output must be a regular file")
+        if _lexists(output):
+            fail("%s exists already and is not replaced; name another file" % output)
+        plain = default.with_name(".%s.plain" % default.name)  # never where the operator sends the backup
+        try:
+            passphrase = seal.ask(new=True)
+            create_backup(root, plain, secure_parent=True)
+            seal.seal(plain, output, passphrase)
+        except (seal.SealError, OSError, sqlite3.Error) as exc:
+            fail(_reason(exc))
+        finally:
+            plain.unlink(missing_ok=True)
+        print("Without the passphrase nobody can open this backup, you included.")
     else:
-        output = default
-        create_backup(root, output, secure_parent=True)
-    print("WARNING: this backup contains private keys, authentication tokens, and enrollment secrets.")
+        try:
+            create_backup(root, output, secure_parent=not words)
+        except (OSError, sqlite3.Error) as exc:
+            fail(_reason(exc))
+        print("WARNING: this backup contains private keys, authentication tokens, and enrollment secrets.")
+        print("'system backup [PATH] encrypted' protects one that leaves this Server with a passphrase.")
     print(f"Backup created: {output}")
     _audit_emit("backup.created", details={"path": str(output.name)})
     return 0

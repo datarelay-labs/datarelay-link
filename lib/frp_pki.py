@@ -16,7 +16,6 @@ import ipaddress
 import os
 import re
 import shutil
-import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -144,41 +143,6 @@ def normalize_fingerprint(value):
     return hexstr
 
 
-def fingerprints_match(left, right):
-    try:
-        return normalize_fingerprint(left) == normalize_fingerprint(right)
-    except PkiError:
-        return False
-
-
-def parse_https_url_host(url):
-    text = str(url or '').strip()
-    if not text.lower().startswith('https://'):
-        raise PkiError('allocator public URL must be HTTPS')
-    rest = text[8:]
-    if '/' in rest:
-        rest = rest.split('/', 1)[0]
-    if rest.startswith('['):
-        end = rest.find(']')
-        if end < 0:
-            raise PkiError('invalid allocator public URL host')
-        return rest[1:end]
-    if ':' in rest:
-        host, _port = rest.rsplit(':', 1)
-        return host
-    return rest
-
-
-def format_https_url(host, port, path='/enroll'):
-    host = str(host).strip()
-    port = int(port)
-    if is_ip_address(host) and ':' in host:
-        host = '[' + host + ']'
-    if port == 443:
-        return 'https://%s%s' % (host, path)
-    return 'https://%s:%s%s' % (host, port, path)
-
-
 def _write_mode(path, data, mode):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -219,8 +183,12 @@ def _expected_files(paths):
     return (paths['ca_key'], paths['ca_crt'], paths['server_key'], paths['server_crt'])
 
 
+def _filled(path):
+    return path.is_file() and path.stat().st_size > 0
+
+
 def classify_pki_state(paths):
-    present = [p.is_file() and p.stat().st_size > 0 for p in _expected_files(paths)]
+    present = [_filled(p) for p in _expected_files(paths)]
     if all(present):
         return 'complete'
     if not any(present):
@@ -294,6 +262,16 @@ def write_openssl_config(path, dns, ips, ca=False):
         'extendedKeyUsage = serverAuth',
         'subjectAltName = @alt_names',
         '',
+        # Only for signing: a request has no authority yet. OpenSSL 1.1.1 adds no
+        # identifier by itself, and Python 3.13 and later refuse a leaf without it.
+        '[v3_issued]',
+        'basicConstraints = CA:FALSE',
+        'keyUsage = critical,digitalSignature,keyEncipherment',
+        'extendedKeyUsage = serverAuth',
+        'subjectAltName = @alt_names',
+        'subjectKeyIdentifier = hash',
+        'authorityKeyIdentifier = keyid',
+        '',
         '[alt_names]',
     ]
     for idx, name in enumerate(dns, start=1):
@@ -301,6 +279,14 @@ def write_openssl_config(path, dns, ips, ca=False):
     for idx, addr in enumerate(ips, start=1):
         lines.append('IP.%s = %s' % (idx, addr))
     Path(path).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def plain_ip(text):
+    """One spelling for an address: OpenSSL writes IPv6 in capitals and in full."""
+    try:
+        return ipaddress.ip_address(text).compressed
+    except ValueError:
+        return text
 
 
 def read_cert_sans(cert_path):
@@ -334,16 +320,21 @@ def read_cert_sans(cert_path):
             if item.startswith('DNS:'):
                 dns.add(item[4:].strip())
             elif item.startswith('IP Address:'):
-                ips.add(item[len('IP Address:'):].strip())
+                ips.add(plain_ip(item[len('IP Address:'):].strip()))
             elif item.startswith('IP:'):
-                ips.add(item[3:].strip())
+                ips.add(plain_ip(item[3:].strip()))
         break
     return dns, ips
 
 
+def cert_names_its_authority(cert_path):
+    text = _run([openssl_bin(), 'x509', '-in', str(cert_path), '-noout', '-text']).stdout
+    return 'Authority Key Identifier' in text
+
+
 def cert_covers_identities(cert_path, dns, ips):
     have_dns, have_ips = read_cert_sans(cert_path)
-    return set(dns).issubset(have_dns) and set(ips).issubset(have_ips)
+    return set(dns).issubset(have_dns) and {plain_ip(ip) for ip in ips}.issubset(have_ips)
 
 
 def verify_cert_signed_by_ca(ca_crt, server_crt):
@@ -354,34 +345,36 @@ def verify_cert_signed_by_ca(ca_crt, server_crt):
         raise PkiError('server certificate is not signed by the local CA') from exc
 
 
-def _genrsa(path):
-    openssl = openssl_bin()
-    _run([openssl, 'genrsa', '-out', str(path), str(RSA_BITS)])
-    os.chmod(str(path), 0o600)
+def _genrsa(path, workdir):
+    fresh = Path(workdir) / path.name
+    _run([openssl_bin(), 'genrsa', '-out', str(fresh), str(RSA_BITS)])
+    _write_mode(path, fresh.read_bytes(), 0o600)
 
 
 def generate_ca(paths, workdir):
     openssl = openssl_bin()
     cfg = Path(workdir) / 'ca.cnf'
     write_openssl_config(cfg, ['Data Relay Link CA'], [], ca=True)
-    _genrsa(paths['ca_key'])
+    fresh = Path(workdir) / 'ca.crt'
+    _genrsa(paths['ca_key'], workdir)
     _run([
         openssl, 'req', '-new', '-x509',
         '-days', str(CA_DAYS),
         '-key', str(paths['ca_key']),
-        '-out', str(paths['ca_crt']),
+        '-out', str(fresh),
         '-config', str(cfg),
         '-extensions', 'v3_ca',
     ])
-    os.chmod(str(paths['ca_crt']), 0o644)
+    _write_mode(paths['ca_crt'], fresh.read_bytes(), 0o644)
 
 
 def issue_server_cert(paths, dns, ips, workdir):
     openssl = openssl_bin()
     cfg = Path(workdir) / 'server.cnf'
     write_openssl_config(cfg, dns, ips, ca=False)
-    if not paths['server_key'].is_file():
-        _genrsa(paths['server_key'])
+    if not _filled(paths['server_key']):
+        _genrsa(paths['server_key'], workdir)
+    fresh = Path(workdir) / 'server.crt'
     csr = Path(workdir) / 'server.csr'
     _run([
         openssl, 'req', '-new',
@@ -394,10 +387,10 @@ def issue_server_cert(paths, dns, ips, workdir):
         '-in', str(csr),
         '-CA', str(paths['ca_crt']),
         '-CAkey', str(paths['ca_key']),
-        '-out', str(paths['server_crt']),
+        '-out', str(fresh),
         '-days', str(SERVER_DAYS),
         '-extfile', str(cfg),
-        '-extensions', 'v3_server',
+        '-extensions', 'v3_issued',
     ]
     if paths['serial'].is_file():
         cmd.extend(['-CAserial', str(paths['serial'])])
@@ -405,7 +398,7 @@ def issue_server_cert(paths, dns, ips, workdir):
         cmd.append('-CAcreateserial')
         cmd.extend(['-CAserial', str(paths['serial'])])
     _run(cmd)
-    os.chmod(str(paths['server_crt']), 0o644)
+    _write_mode(paths['server_crt'], fresh.read_bytes(), 0o644)
     os.chmod(str(paths['server_key']), 0o600)
 
 
@@ -452,12 +445,16 @@ def ensure_pki(pki_dir, public_host, extra_hosts=None):
     paths['dir'].mkdir(parents=True, exist_ok=True)
     os.chmod(str(paths['dir']), 0o700)
     state = classify_pki_state(paths)
-    if state == 'partial':
-        raise PkiError(
-            'allocator PKI is incomplete or corrupted; refusing to replace the CA. '
-            'Expected ca.key, ca.crt, server.key, and server.crt in %s.'
-            % paths['dir']
-        )
+    if state == 'partial' and not _filled(paths['ca_crt']) and not _filled(paths['server_crt']):
+        state = 'absent'  # interrupted before there was a CA certificate: nobody can trust this key yet
+    elif state == 'partial':
+        try:
+            verify_key_matches_cert(paths['ca_key'], paths['ca_crt'], 'CA', paths['dir'])
+        except PkiError as exc:
+            raise PkiError(
+                'the CA in %s is incomplete (ca.key and ca.crt belong together) and is not replaced, because every '
+                'Agent trusts it. Restore both files from a backup and run this again. To give up this CA, move the '
+                'directory away; every Agent then has to be enrolled again.' % paths['dir']) from exc
     dns, ips = collect_identities(public_host, extra_hosts)
     workdir = tempfile.mkdtemp(prefix='frp-pki.')
     try:
@@ -465,9 +462,12 @@ def ensure_pki(pki_dir, public_host, extra_hosts=None):
             generate_ca(paths, workdir)
             issue_server_cert(paths, dns, ips, workdir)
             action = 'generated'
+        elif state == 'partial':
+            issue_server_cert(paths, dns, ips, workdir)
+            action = 'reissued-server'
         else:
             validate_existing_materials(paths)
-            if cert_covers_identities(paths['server_crt'], dns, ips):
+            if cert_covers_identities(paths['server_crt'], dns, ips) and cert_names_its_authority(paths['server_crt']):
                 action = 'reused'
             else:
                 issue_server_cert(paths, dns, ips, workdir)
@@ -486,20 +486,24 @@ def ensure_pki(pki_dir, public_host, extra_hosts=None):
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-def atomic_install_trusted_ca(src_pem_path, dest_path, expected_fingerprint=None, downloaded=False):
-    dest = Path(dest_path)
-    actual = fingerprint_from_cert_file(src_pem_path, downloaded=downloaded)
-    if expected_fingerprint is not None:
-        wanted = normalize_fingerprint(expected_fingerprint)
-        if actual != wanted:
-            raise PkiError('CA fingerprint mismatch')
-    pem = Path(src_pem_path).read_bytes()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    _write_mode(dest, pem if pem.endswith(b'\n') else pem + b'\n', 0o644)
-    if os.geteuid() == 0:
-        os.chown(str(dest), 0, 0)
-        os.chmod(str(dest.parent), stat.S_IMODE(dest.parent.stat().st_mode))
-    return actual
+def renew_incomplete_server_cert(pki_dir):
+    """Issue the Server certificate again, for the same names, when it does not name its CA.
+
+    Python 3.13 and later refuse such a certificate. A product update calls this;
+    the CA and the key stay, so no Agent notices.
+    """
+    paths = pki_paths(pki_dir)
+    if classify_pki_state(paths) != 'complete' or cert_names_its_authority(paths['server_crt']):
+        return False
+    validate_existing_materials(paths)
+    dns, ips = read_cert_sans(paths['server_crt'])
+    workdir = tempfile.mkdtemp(prefix='frp-pki.')
+    try:
+        issue_server_cert(paths, sorted(dns), sorted(ips), workdir)
+        validate_existing_materials(paths)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    return True
 
 
 def main(argv=None):
@@ -511,6 +515,9 @@ def main(argv=None):
     p_ensure.add_argument('--public-host', required=True)
     p_ensure.add_argument('--url-host', default='')
     p_ensure.add_argument('--extra-host', action='append', default=[])
+
+    p_renew = sub.add_parser('renew-incomplete')
+    p_renew.add_argument('--pki-dir', required=True)
 
     p_fp = sub.add_parser('fingerprint')
     p_fp.add_argument('--cert', required=True)
@@ -530,6 +537,10 @@ def main(argv=None):
             sys.stdout.write('TLS_CA_CERT=%s\n' % result['ca_crt'])
             sys.stdout.write('TLS_SERVER_CERT=%s\n' % result['server_crt'])
             sys.stdout.write('TLS_SERVER_KEY=%s\n' % result['server_key'])
+            return 0
+        if args.cmd == 'renew-incomplete':
+            sys.stdout.write('SERVER_CERTIFICATE=%s\n' % (
+                'renewed' if renew_incomplete_server_cert(args.pki_dir) else 'unchanged'))
             return 0
         if args.cmd == 'fingerprint':
             sys.stdout.write(fingerprint_from_cert_file(args.cert) + '\n')

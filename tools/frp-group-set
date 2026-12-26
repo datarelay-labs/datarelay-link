@@ -5,9 +5,11 @@ import fcntl
 import importlib.util
 import json
 import os
+import sqlite3
 import sys
 sys.dont_write_bytecode = True
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = os.environ.get('FRP_DEPLOY_TEST_ROOT', '')
 
@@ -61,6 +63,13 @@ def parse_registry(state):
     return state
 
 
+def refuse_revision_precondition():
+    """This command changes no configuration revision, so the revision cannot protect it."""
+    if os.environ.get('DRLINK_EXPECTED_REVISION', '').strip():
+        fail('DRLINK_EXPECTED_REVISION does not protect this command. Run it without the variable. '
+             'No changes were applied.')
+
+
 def read_registry():
     """Read-only load used for confirmation previews (no lock held)."""
     path = registry_path()
@@ -74,6 +83,7 @@ def read_registry():
 
 
 def mutate_registry(callback):
+    refuse_revision_precondition()
     path = registry_path()
     if not path.exists():
         fail('registry.json is missing (authoritative registry state required)')
@@ -182,6 +192,56 @@ def group_member_ids(state, gid):
     ]
 
 
+def ai_rules_for(gid):
+    """(name, enabled) of the AI Access Rules that this group is the destination of."""
+    path = Path(ROOT + '/var/lib/drlink/drlink.db')
+    if not path.exists():
+        return []
+    try:
+        conn = sqlite3.connect('file:%s?mode=ro' % quote(str(path)), uri=True, timeout=10)
+        try:
+            if 'destination_ref_kind' not in {row[1] for row in conn.execute('PRAGMA table_info(ai_policy_rules)')}:
+                return []
+            return [(str(name), bool(enabled)) for name, enabled in conn.execute(
+                "SELECT name, enabled FROM ai_policy_rules WHERE destination_ref_kind='managed-host-group' "
+                "AND destination_ref_id=? ORDER BY name", (gid,))]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        fail('unable to check which AI Access Rules use the group: %s. No changes were applied.' % exc)
+
+
+def refuse_used_group(gid, name):
+    rules = ai_rules_for(gid)
+    if rules:
+        fail('Managed Host Group "%s" is the destination of AI Access Rule%s %s.\n'
+             'Change or remove the rule first: unset ai-access <RULE>. No changes were applied.'
+             % (name, 's' if len(rules) > 1 else '', ', '.join('"%s"' % rule for rule, _enabled in rules)))
+
+
+def confirm_group_member(selector, group_selector, yes=False):
+    """Adding a host to a group that AI rules use gives these rules one more host."""
+    state = read_registry()
+    mid, client = CREG.resolve_client_or_exit(state, selector)
+    gid, group = CREG.resolve_manual_group_or_exit(state, group_selector)
+    rules = [] if gid in (client.get('group_ids') or []) else [rule for rule, enabled in ai_rules_for(gid) if enabled]
+    if not rules:
+        return
+    print('AI Access Rules that will also cover this Managed Host: %s' % ', '.join(rules))
+    print('Their AI Identities get the permissions of these rules on it.')
+    if yes:
+        return
+    if not sys.stdin.isatty():
+        fail('this widens AI access and needs a confirmation: answer in a terminal or add --yes. No changes were applied.')
+    try:
+        answer = input('Add Managed Host %s to group "%s"? [y/N]: ' % (
+            CREG.sanitize_display(mid, 16), CREG.sanitize_display(group.get('name') or gid, 64))).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = ''
+    if answer not in ('y', 'yes'):
+        raise SystemExit('Cancelled. No changes were applied.')
+
+
 def confirm_group_delete(selector, yes=False):
     """Show delete impact and confirm before mutating.
 
@@ -194,6 +254,7 @@ def confirm_group_delete(selector, yes=False):
     gid, group = CREG.resolve_manual_group_or_exit(state, selector)
     name = CREG.sanitize_display(group.get('name') or gid, 64)
     members = group_member_ids(state, gid)
+    refuse_used_group(gid, name)
     if yes:
         return gid, str(group.get('name') or ''), members
     if not sys.stdin.isatty():
@@ -235,6 +296,7 @@ def cmd_delete(args):
             fail('Managed Host Group name changed while waiting for confirmation; re-run the command')
         if sorted(str(mid) for mid in group_member_ids(state, gid)) != expected:
             fail('group membership changed while waiting for confirmation; re-run the command')
+        refuse_used_group(gid, name)
         for client in state['clients'].values():
             if not isinstance(client, dict):
                 continue
@@ -259,6 +321,9 @@ def cmd_delete(args):
 
 
 def change_membership(args, adding):
+    if adding:
+        confirm_group_member(args.client, args.group, yes=args.yes)
+
     def change(state):
         mid, client = CREG.resolve_client_or_exit(state, args.client)
         gid, group = CREG.resolve_manual_group_or_exit(state, args.group)
@@ -314,6 +379,7 @@ def build_parser():
         member = subs.add_parser(command)
         member.add_argument('client')
         member.add_argument('group')
+        member.add_argument('--yes', action='store_true', help='confirm that AI access is widened')
         member.set_defaults(func=lambda args, add=adding: change_membership(args, add))
     return parser
 

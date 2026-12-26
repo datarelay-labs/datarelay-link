@@ -68,7 +68,6 @@ class ActivationAcknowledgementTests(unittest.TestCase):
         # sync loop catches the failure while its supervisor remains active.
         import importlib.util
         import socket
-        from types import SimpleNamespace
         root = Path(__file__).resolve().parents[1]
         module_path = root / 'server/drlink-tcp-egress.py'
         spec = importlib.util.spec_from_file_location('drlink_tcp_egress_activation_test', module_path)
@@ -78,7 +77,7 @@ class ActivationAcknowledgementTests(unittest.TestCase):
             occupied.bind(('127.0.0.1', 0))
             occupied.listen(1)
             port = occupied.getsockname()[1]
-            state = SimpleNamespace(_servers={}, cache=mock.MagicMock())
+            state = module.TcpEgressState(mock.MagicMock())
             # Listener inventory now reads a private pinned policy snapshot.
             # Provide a healthy isolated plane rather than the obsolete shared
             # snapshot fixture; retain the actual socket bind collision.
@@ -90,7 +89,7 @@ class ActivationAcknowledgementTests(unittest.TestCase):
                  mock.patch('sys.stderr', new_callable=io.StringIO) as err:
                 module.sync_listeners(state)
             self.assertEqual(state._servers, {})
-            state.cache._cp.open_isolated.assert_called_once_with()
+            state.cache._cp.open_isolated.assert_called_once_with(reloaded=True)
             isolated_plane.close.assert_called_once_with()
             self.assertIn('failed to bind tcp relay relay1', err.getvalue())
         # The same port can bind again after the competing listener exits.
@@ -193,7 +192,8 @@ class ActivationAcknowledgementTests(unittest.TestCase):
     def test_active_runtime_returns_zero(self):
         with mock.patch('drlink_v24_cli._verify_access_rule_runtime', return_value=None) as check:
             self.assertEqual(cli._access_rule_activation_result(None, 'remote-access', 'a'), 0)
-            self.assertEqual(cli._access_rule_activation_result(None, 'internet-access', 'b'), 0)
+            with mock.patch.object(cli.v24, 'internet_rule_shared_address_note', return_value=''):
+                self.assertEqual(cli._access_rule_activation_result(None, 'internet-access', 'b'), 0)
         # The barrier is computed after the mutation and passed to the verifier.
         self.assertGreater(check.call_args.kwargs['after'], 0)
 

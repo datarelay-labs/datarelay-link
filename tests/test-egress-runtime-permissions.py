@@ -2,6 +2,7 @@
 """Egress runtime permission contract after atomic rewrite / restore helpers."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
 import pwd
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,6 +26,9 @@ def _load(name: str, rel: str):
 
 
 EG = _load("frp_egress_control", "lib/frp_egress_control.py")
+import egress_state  # noqa: E402
+
+egress_state.attach(EG)
 CFG = _load("frp_server_config", "lib/frp_server_config.py")
 
 
@@ -175,6 +180,25 @@ class EgressRuntimeLeastPrivilegeTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.inventory.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.runtime.stat().st_mode), 0o710)
         self.assertEqual(stat.S_IMODE(self.internet.stat().st_mode), 0o640)
+
+    def test_sharing_an_open_database_keeps_its_locks(self):
+        import sqlite3
+        import subprocess
+        with mock.patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "lib"), *sys.path]):
+            import frp_egress_control as egress
+        db = self.root / "locked.db"
+        with contextlib.closing(sqlite3.connect(str(db), isolation_level=None)) as conn:
+            conn.execute("CREATE TABLE t(x)")
+            conn.execute("BEGIN EXCLUSIVE")
+            conn.execute("INSERT INTO t VALUES(1)")
+            other = [sys.executable, "-c", "import sqlite3,sys\ntry: sqlite3.connect(sys.argv[1],timeout=0).execute('BEGIN IMMEDIATE')\n"
+                     "except sqlite3.OperationalError as e: print(e)\nelse: print('free')", str(db)]
+            self.assertIn("locked", subprocess.check_output(other, text=True))
+            with mock.patch.object(egress.os, "chown"):     # only root gives files away
+                egress._share(db, os.getgid(), 0o640)
+            self.assertEqual(db.stat().st_mode & 0o777, 0o640)
+            self.assertIn("locked", subprocess.check_output(other, text=True), "closing a descriptor dropped the lock of this process")
+            conn.execute("COMMIT")
 
     def test_acl_path_never_grants_inventory_read(self):
         from unittest import mock

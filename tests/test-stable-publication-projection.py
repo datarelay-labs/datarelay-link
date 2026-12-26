@@ -291,7 +291,7 @@ def main() -> int:
         fail("release.yaml missing %s" % sbom_contract)
     if "operational_e2e_command: bash tests/run-release-qualification-passes.sh" in contract:
         fail("contract would run the two-pass wrapper once per full_e2e_passes")
-    if "221.139.249.113" in contract or "129.225.184.60" in contract:
+    if "221.139.249.113" in contract or "129.225.184." in contract:
         fail("release.yaml contains a lab or live address")
     print("PASS RELEASE_CONTRACT")
     print("STABLE_PUBLICATION_PROJECTION_TEST=PASS")

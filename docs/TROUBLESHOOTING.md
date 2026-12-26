@@ -3,6 +3,9 @@
 > **Status:** v2.4 operator guide
 > **Authority:** This guide does not redefine product behavior. Use the Product Master and CLI Master for normative semantics.
 
+
+> **Native Runtime scope update (2026-12-14):** For the [expanded NRA roadmap](DATA_RELAY_ROADMAP.md), distinguish native asset selection and explicit legacy mode, Egress setup/relay, MCP public transport versus signed Management/Agent path, file/process helper execution, FRP callback transport and existing authoritative policy/nonce/job state. Record actual exact-source mode, counters, receipt and failure class; do not infer permission from connectivity, retry an ambiguous mutation, bypass TLS or claim an untested installed path. Remaining native paths are development work, not new public diagnostics commands.
+
 ## 1. Start with identity and role
 
 Run:
@@ -104,6 +107,14 @@ Then inspect the owning Remote Service.
 
 An ALLOW result does not prove destination reachability or runtime health.
 
+To see why a real connection was blocked, read the connection log on the Server as root. No `show` command prints it:
+
+```text
+/var/log/drlink/access/connections.jsonl
+```
+
+Each line is one JSON object. `count`, where present, says how many equal connections the line stands for. The useful fields are `timestamp`, `source_ip`, `client_label`, `service_id`, `public_port`, `decision` (`ALLOW` or `DENY`), `reason`, `rule` (the matching rule, if any) and `policy_generation`. The file is rotated at 5 MB to `connections.jsonl.1` to `.5`; rotated files older than 7 days are deleted. `access_conn_log_file` in `/etc/drlink/config.json` holds the path.
+
 ## 6. Internet Access failure
 
 Use:
@@ -132,6 +143,8 @@ the listener by editing internal JSON or weakening policy.
 
 ## 7. AI Access failure
 
+Start with `sudo drlink show ai-access` on the Server. It names each host of a Rule with its state and the one command to run next, and where to run it. `NO_COMPLETE_EXECUTION_GRANT` and the other codes in an answer to an AI client stay the same; `test ai-access` explains them.
+
 Check separately:
 
 ```text
@@ -139,7 +152,7 @@ AI authentication
 AI Access policy
 destination selector
 Permission Object / Permission Group
-identity/target effective native Server execution accounts and default cwd (Managed Hosts retain Agent execution)
+execution account and default folder that the owner approved on the target host (`system execution status` there)
 local account eligibility and direct-file roots
 target OS permissions
 ```
@@ -150,7 +163,7 @@ Test:
 test ai-access source <AI_IDENTITY> destination <DESTINATION> permission <PERMISSION>
 ```
 
-Authentication failure is not corrected by disabling policy enforcement. For native Server execution, use effective target discovery to identify authorized accounts/default cwd. For Managed Hosts check the central Rule and existing Agent readiness; no additional local AI setup. Do not guess paths, retry denied commands as root or widen access to fix diagnostics. Distinguish local readiness from live authenticated MCP success; use the explicit reviewed AI Access workflow for any needed changes.
+Authentication failure is not corrected by disabling policy enforcement. For native Server execution, use effective target discovery to identify authorized accounts/default cwd. For qualified Managed Hosts check the central Rule, Agent readiness and approved host default; missing or incompatible UEI setup denies AI execution without disabling connectivity. Do not change the Agent service identity to repair execution. Do not guess paths, retry denied commands as root or widen access to fix diagnostics. Distinguish local readiness from live authenticated MCP success; use the explicit reviewed AI Access workflow for any needed changes.
 
 ## 8. ConfigurationBundle rejected
 
@@ -284,15 +297,47 @@ Distinguish product failure from environment prerequisites before weakening prod
 
 ## Zero-Touch re-enrollment
 
-If this machine was enrolled before, retire its previous Managed Host on the Server
-with `sudo drlink unset managed-host <HOST>` before issuing a new one-time command.
+If this machine was enrolled before, enroll it with a code from `sudo drlink set enrollment manual`:
+it keeps the Managed Host with its Remote Services and public ports. A Zero-Touch command never replaces
+the key of a Managed Host that exists. To start over instead, retire the Managed Host on the Server with
+`sudo drlink unset managed-host <HOST>`, which releases its ports, and then issue a new one-time command.
 The Server intentionally returns the same invalid-ticket error for every cause;
 this hint does not identify the cause.
 
-## Planned installation/Agent proxy diagnostics (IE/AP)
+## Installation or Agent behind a customer proxy
 
-Use existing `show status` and `system diagnostics` after implementation. Distinguish initial downloader/proxy connection or 407 authentication failure, CONNECT destination/port denial, TLS trust failure, expired installation grant, repository DENY/unavailability, and FRP TCP/WSS rejection. Report selected route and endpoint without credentials. Do not advise global proxy changes, direct Internet fallback or disabled TLS verification. For a 443-only proxy, check the existing single-443 deployment and configured hostname; do not change Server mode automatically. Use planned Agent `show proxy`, `set proxy <URL>`, `unset proxy`; no re-enrollment for a proxy change. See roadmap and Deployment Modes. Not yet supported.
+`curl: (56) ... 407` from the installation command means that the proxy asks for a user name and password: add `-U <user name>` after the proxy address and run it again. Use `show status` and `system diagnostics` afterwards. Distinguish initial downloader/proxy connection or 407 authentication failure, CONNECT destination/port denial, TLS trust failure, expired installation grant, repository DENY/unavailability, and FRP TCP/WSS rejection. Report selected route and endpoint without credentials. Do not advise global proxy changes, direct Internet fallback or disabled TLS verification. For a 443-only proxy, check the existing single-443 deployment and configured hostname; do not change Server mode automatically. Use `show proxy`, `set proxy <URL>` and `unset proxy` on the Agent; a proxy change needs no re-enrollment.
 
 ## Planned Rust Native Universal MCP diagnostics
 
 For the Universal MCP candidate only, use the existing MCP Server Settings and diagnostics entry point to distinguish HTTPS routing/certificate, OAuth metadata/redirect, operator consent, identity verification, AI Access denial, and execution failures. Validate the actual negotiated client version and canonical issuer/resource; do not disable TLS, broaden permissions, reset credentials or switch to a retired Python public server to mask a failure. Follow [UMCP-5–7](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30).
+
+## A published hostname does not work
+
+`show remote-service <NAME>` on the Agent, or `show managed-host <HOST> remote-services` on the Server, has the lines
+`Status`, `From outside` and `To do`. `system diagnostics` on the Server checks DNS, the certificate and all names at once.
+
+| What it says | What to do |
+|---|---|
+| `PENDING_INGRESS` | The Server's view of the service gives the reason: no certificate, no Rule, or an Agent that is not connected |
+| DNS is not set | Add the record that is shown, once for all names: `*.<publication-domain>` |
+| DNS points elsewhere | The name has a record of its own. Correct it, or give the service another name |
+| DNS does not answer | Look at the DNS server that this Server uses (`/etc/resolv.conf`) |
+| not reachable | Open TCP/443 (and TCP/80 for plain HTTP) on the way to this Server |
+| TLS fails | `system certificate remote-service status`; a withdrawn or expired certificate of exactly this name comes before a wildcard |
+| not confirmed | The Rules do not admit the Server itself. Open the address once from an admitted client |
+| the service does not answer | Look at the target on or behind the Agent |
+
+Certificate for all names, `system certificate remote-service wildcard status`:
+
+| Cause | What to do |
+|---|---|
+| `DNS_TOKEN_INVALID` | The token is wrong, expired or was withdrawn. Set a new one |
+| `DNS_TOKEN_NOT_ALLOWED`, `DNS_ZONE_NOT_FOUND` | Give the token Zone Read and DNS Edit for this zone |
+| `DNS_DELEGATED` | The domain, or its `_acme-challenge` name, is served by other name servers than Cloudflare's |
+| `DNS_NOT_VISIBLE` | The name servers did not show the record in time. It is tried again |
+| `DNS_RATE_LIMITED`, `ACME_RATE_LIMIT` | It is tried again when the limit ends |
+| `DNS_PROVIDER_UNREACHABLE` | The Server cannot reach `api.cloudflare.com` |
+
+EL 8 has no `python3-acme` for its Python 3.9. There the automatic issue commands say `DEPENDENCY_MISSING`; import a
+certificate instead.

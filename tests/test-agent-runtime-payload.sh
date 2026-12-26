@@ -53,6 +53,26 @@ PY
 pass AGENT_FRESH_INSTALL_MODULE_COMPLETENESS
 pass AGENT_RUNTIME_LINEAGE_MATCH
 
+# Load from the staged installed Agent tree only, not the source checkout.
+python3 -I - "$FRP_CLIENT_TEST_ROOT/usr/local/lib/drlink" <<'PYAGENT' || fail "WEB_CONNECTION_INSTALLED_IMPORT_CLOSURE"
+import sys
+from pathlib import Path
+installed=Path(sys.argv[1])
+sys.path.insert(0,str(installed))
+import drlink_frpc_supervisor
+import drlink_mgmt_sync
+import frp_frontend
+assert Path(frp_frontend.__file__).parent==installed
+import tempfile
+import drlink_web_agent
+with tempfile.TemporaryDirectory() as root:
+    connection=drlink_web_agent.Connection(root)
+    connection.dir.mkdir(parents=True)
+    key,csr=connection._new_key()
+assert 'PRIVATE KEY' in key and 'BEGIN CERTIFICATE REQUEST' in csr
+PYAGENT
+pass WEB_CONNECTION_INSTALLED_IMPORT_CLOSURE
+
 # Plant stale critical modules, then reinstall from current source.
 for stale in drlink_control_cli.py drlink_v24_cli.py drlink_v24_bundle.py; do
   printf 'STALE_MODULE_FROM_OLD_HEAD\n' > "$FRP_CLIENT_TEST_ROOT/usr/local/lib/drlink/$stale"

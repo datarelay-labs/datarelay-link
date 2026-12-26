@@ -76,7 +76,7 @@ class NewUserConnBurstTests(unittest.TestCase):
         try:
             # Audit payloads are not part of this admission-capacity experiment.
             with mock.patch.object(plugin.RP, "authorize_remote", return_value={"decision": plugin.RP.DECISION_ALLOW}), \
-                 mock.patch.object(plugin.ACL, "emit_conn_log", return_value=None):
+                 mock.patch.object(plugin.ACL, "emit_conn_logs", return_value=None):
                 with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
                     futures = [pool.submit(request, i) for i in range(64)]
                     barrier.wait(timeout=10)
@@ -90,7 +90,7 @@ class NewUserConnBurstTests(unittest.TestCase):
         print("P006_ISOLATED_PLUGIN_NEWUSERCONN_BURST=" + json.dumps({
             "attempted": 64, "admitted": sum(status == 200 and not body.get("reject") for status, body in answers),
             "statuses": dict(statuses), "active_peak": cache.peak,
-            "configured_slots": server.max_concurrent,
+            "configured_slots": server.max_waiting,
         }, sort_keys=True))
         self.assertEqual(len(answers), 64)
         self.assertEqual(
@@ -152,7 +152,7 @@ class NewUserConnRealSQLiteBurstTests(unittest.TestCase):
                     connection.close()
 
             try:
-                with mock.patch.object(fixture.plugin.ACL, "emit_conn_log", return_value=None):
+                with mock.patch.object(fixture.plugin.ACL, "emit_conn_logs", return_value=None):
                     with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
                         futures = [pool.submit(request, i) for i in range(64)]
                         barrier.wait(timeout=10)

@@ -129,15 +129,11 @@ def hux_bundle_005(env: ScenarioEnv) -> None:
     domain="bundle",
 )
 def hux_bundle_006(env: ScenarioEnv) -> None:
-    from drlink_configuration_bundle import prepare_plan
     from drlink_v24_bundle import prepare_v24_plan
 
     h = env.ensure_server()
     raw = _yaml_bundle()
-    try:
-        plan = prepare_v24_plan(h.server_plane, raw)
-    except Exception:
-        plan = prepare_plan(h.server_plane, raw)
+    plan = prepare_v24_plan(h.server_plane, raw)
     env.recorder.note("stdin YAML accepted; plan=%s" % type(plan).__name__)
     expect_true(plan is not None, "stdin YAML plan failed")
 

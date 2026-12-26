@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_plane import ControlPlane
 import drlink_control_cli as cli
 import drlink_mgmt_sync as mgmt
+import product_fixtures  # noqa: E402,F401
 import drlink_upgrade_reconcile as UR
 import drlink_v24 as v24
 import frp_mgmt_auth as MGMT
@@ -724,6 +725,88 @@ class StatusParityTests(unittest.TestCase):
                         allow_unverified=True,
                     )[0], 'DEGRADED')
 
+    def test_a_target_that_goes_away_is_reported_by_the_next_heartbeat(self):
+        """It stayed HEALTHY until the Agent synchronized in full, for example during a Server upgrade."""
+        import socket
+        from unittest import mock
+        import drlink_v24_runtime as runtime
+
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        v24.set_service_object(self.server, 'watched-target', type='tcp', port=port, oneshot=True)
+        with mock.patch.dict(os.environ, {'FRP_DEPLOY_TEST_ROOT': self.agent_tmp}):
+            created = v24.set_remote_service_agent(
+                self.agent, 'watched', destination='this-host', service='watched-target',
+                enabled=True, oneshot=True, root=self.agent_tmp)
+            endpoint = created['view']['endpoint_port']
+            proxy_id = runtime.remote_service_proxy_id('watched')
+            record = {'id': proxy_id, 'local_ip': '127.0.0.1', 'local_port': port, 'remote_port': endpoint}
+            Path(self.agent_tmp, 'etc/frp/frpc.toml').write_text(
+                '[[proxies]]\nname = "agent-a-%s"\nlocalIP = "127.0.0.1"\nlocalPort = %s\nremotePort = %s\n'
+                % (proxy_id, port, endpoint))
+
+            def heartbeat():
+                with mock.patch.object(runtime, '_isolated_skip_fixture', return_value=False), \
+                     mock.patch.object(runtime, 'load_client_state',
+                                       return_value={'host_id': 'agent-a', 'services': {proxy_id: record}}), \
+                     mock.patch.object(runtime, 'build_desired_runtime_services', return_value={proxy_id: record}), \
+                     mock.patch.object(runtime, 'desired_runtime_drift', return_value=False), \
+                     mock.patch.object(runtime, '_configured_v24_runtime_ports', return_value={'watched': endpoint}), \
+                     mock.patch.object(runtime, '_current_runtime_ready', return_value=True), \
+                     mock.patch.object(runtime, 'apply_agent_runtime') as apply, \
+                     mock.patch.object(runtime, '_restart_frpc') as restart:
+                    result = v24.synchronize_agent_remote_services(
+                        self.agent, root=self.agent_tmp, server_verification_only=True)
+                apply.assert_not_called()
+                restart.assert_not_called()
+                row = self.server.conn.execute(
+                    "SELECT m.status,m.reason FROM remote_service_meta m JOIN published_services s "
+                    "ON m.service_id=s.id WHERE s.name='watched'").fetchone()
+                return result['status'], row['status'], row['reason']
+
+            self.assertEqual(heartbeat(), ('SYNCHRONIZED', 'HEALTHY', ''))
+            listener.close()
+            for _ in range(2):
+                self.assertEqual(heartbeat(), ('DEGRADED', 'DEGRADED', v24.DESTINATION_UNREACHABLE_REASON))
+            with socket.socket() as again:
+                again.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                again.bind(('127.0.0.1', port))
+                again.listen(1)
+                self.assertEqual(heartbeat(), ('SYNCHRONIZED', 'HEALTHY', ''))
+
+    def test_targets_are_checked_without_disturbing_them(self):
+        import socket
+        from unittest import mock
+        import drlink_v24_runtime as runtime
+        with socket.socket() as local:
+            local.bind(('127.0.0.1', 0))
+            local.listen(1)
+            port = local.getsockname()[1]
+            if sys.platform.startswith('linux'):
+                with mock.patch.object(runtime.socket, 'create_connection') as connect:
+                    self.assertTrue(runtime.target_answers('127.0.0.1', port))
+                    connect.assert_not_called()
+                    self.assertFalse(runtime._listens_locally('127.0.0.2', port))
+        self.assertFalse(runtime.target_answers('127.0.0.1', port))
+        attempts = []
+
+        def connect(address, timeout=None):
+            attempts.append(address)
+            if len(attempts) in (1, 3, 4):  # one lost attempt is not an outage; two are
+                raise OSError('timed out')
+            return mock.MagicMock()
+        clock = [1000.0]
+        with mock.patch.object(runtime.socket, 'create_connection', side_effect=connect), \
+             mock.patch.object(runtime.time, 'monotonic', side_effect=lambda: clock[0]):
+            for _ in range(5):
+                self.assertTrue(runtime.target_answers('192.0.2.10', 22))
+            self.assertEqual(len(attempts), 2)
+            clock[0] += runtime.TARGET_PROBE_SECONDS + 1
+            self.assertFalse(runtime.target_answers('192.0.2.10', 22))
+            self.assertTrue(runtime.target_answers('192.0.2.10', 22))
+
     def test_runtime_generation_fixture_requires_exact_isolated_skip(self):
         from unittest import mock
         import drlink_v24_runtime as runtime
@@ -746,13 +829,24 @@ class StatusParityTests(unittest.TestCase):
         from unittest import mock
         import drlink_v24_runtime as runtime
 
-        for platform_name in ('darwin', 'win32', 'freebsd14'):
+        # macOS has its own launchd proof; an unreadable answer fails closed.
+        with mock.patch.object(runtime.sys, 'platform', 'darwin'), \
+             mock.patch.object(runtime.subprocess, 'check_output',
+                               side_effect=OSError('launchctl unavailable')):
+            self.assertFalse(runtime._current_runtime_ready(None, 'agent-a', {}))
+        for platform_name in ('win32', 'freebsd14'):
             with self.subTest(platform=platform_name), \
                  mock.patch.object(runtime.sys, 'platform', platform_name), \
-                 mock.patch.object(runtime.subprocess, 'check_output') as output:
+                 mock.patch.object(runtime.subprocess, 'check_output',
+                                   return_value='\tstate = waiting\n') as output:
                 self.assertFalse(runtime._current_runtime_ready(
                     None, 'agent-a', {}))
-                output.assert_not_called()
+                if platform_name == 'darwin':
+                    output.assert_called_once_with(
+                        ['launchctl', 'print', 'system/' + runtime._DARWIN_FRPC_LABEL],
+                        text=True, timeout=5, stderr=runtime.subprocess.DEVNULL)
+                else:
+                    output.assert_not_called()
 
     def test_idle_heartbeat_demotes_lost_proxy_and_recovers_without_replay(self):
         from unittest import mock
@@ -1357,6 +1451,7 @@ class StatusParityTests(unittest.TestCase):
         real_set = v24.set_remote_service_agent
         real_sync = v24.sync_agent_catalog_from_server
         real_dependency = v24._service_dependency_status
+        real_proof = v24._agent_runtime_live_verified
         # The race fixture has no real listener; model a reachable target.
         with mock.patch.dict(os.environ, {"FRP_SKIP_SYSTEMD": "1",
                                          "DRLINK_SERVER_REACHABLE": "1"}), \
@@ -1395,9 +1490,18 @@ class StatusParityTests(unittest.TestCase):
                     self.assertNotIn('name = "agent-a-%s"' % proxy,
                                      Path(self.agent_tmp, "etc/frp/frpc.toml").read_text())
 
-                    armed = False
+                    armed = proving = False
                     replay_fetches = 0
                     edits = []
+
+                    def proof(plane, *, root=None):
+                        # Asks for dependencies too, before synchronize takes its snapshot.
+                        nonlocal proving
+                        proving = True
+                        try:
+                            return real_proof(plane, root=root)
+                        finally:
+                            proving = False
 
                     def reenable():
                         with mock.patch.object(v24, "sync_agent_catalog_from_server",
@@ -1410,7 +1514,7 @@ class StatusParityTests(unittest.TestCase):
                     def dependency(plane, svc):
                         nonlocal armed
                         result = real_dependency(plane, svc)
-                        if svc == service:
+                        if svc == service and not proving:
                             armed = True  # synchronize has already snapshotted DISABLED
                             if phase == 0:
                                 reenable()
@@ -1426,6 +1530,7 @@ class StatusParityTests(unittest.TestCase):
                         return result
 
                     with mock.patch.object(v24, "_service_dependency_status", side_effect=dependency), \
+                            mock.patch.object(v24, "_agent_runtime_live_verified", side_effect=proof), \
                             mock.patch.object(v24, "sync_agent_catalog_from_server", side_effect=catalog):
                         result = v24.synchronize_agent_remote_services(self.agent, root=self.agent_tmp)
                     self.assertEqual(len(edits), 1, result)
@@ -2037,7 +2142,7 @@ class StaleEndpointTruthTests(unittest.TestCase):
         shown = self._show_agent("ssh-access")
         # Port preservation is the contract under test; host display follows
         # resolve_public_endpoint_host and must not require invented drlink.local.
-        self.assertIn(":%s" % port, shown)
+        self.assertRegex(shown, r"(?m)^Endpoint: ssh -p %d <username>@\S+$" % port)
         self.assertNotIn("Pending allocation", shown)
 
     def test_DEPENDENCY_INVALID_NO_REALLOCATION(self):
@@ -2108,7 +2213,8 @@ class StaleEndpointTruthTests(unittest.TestCase):
         endpoint_host = str(agent["endpoint_host"] or "").strip()
         self.assertTrue(endpoint_host)
         self.assertNotEqual(endpoint_host, "drlink.local")
-        self.assertIn("%s:%s" % (endpoint_host, agent["endpoint_port"]), shown)
+        self.assertIn("Endpoint: ssh -p %s <username>@%s" %
+                      (agent["endpoint_port"], endpoint_host), shown)
         os.environ.pop("DRLINK_SERVER_REACHABLE", None)
 
     def test_AGENT_STATUS_COUNTS_LOCAL_REMOTE_SERVICES(self):
@@ -3037,6 +3143,55 @@ class AgentPushFalseHealthyTests(unittest.TestCase):
         self.assertEqual(self._agent_external_state(name), ("HEALTHY", 1))
         final = self._server_status(name)
         self.assertEqual((final["status"], int(final["runtime_verified"] or 0)), ("HEALTHY", 1))
+
+    def test_explicit_synchronize_keeps_a_verified_service_next_to_one_that_claims_nothing(self):
+        # One disabled or one failing Remote Service took HEALTHY away from every other
+        # service at each explicit synchronize, although their proxies kept serving.
+        from unittest import mock
+
+        name = "sync-neighbour"
+        self._noop_sync_fixture(name)
+        env = {"FRP_DEPLOY_TEST_ROOT": self.agent_tmp, "DRLINK_SKIP_ACTIVATION": "1"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(v24, "_probe_tcp", return_value=True):
+            for other, service in (("sync-disabled", "http"), ("sync-failing", "https")):
+                v24.set_remote_service_agent(
+                    self.agent, other, destination="this-host", service=service,
+                    enabled=other == "sync-failing", oneshot=True, root=self.agent_tmp,
+                    server_reachable=True,
+                )
+        self.agent.conn.execute(
+            "UPDATE agent_remote_services SET status='HEALTHY', reason='', runtime_verified=1 "
+            "WHERE name=?", (name,))
+        self.agent.conn.execute(
+            "UPDATE agent_remote_services SET status='DEGRADED', reason='Target is not reachable.', "
+            "runtime_verified=0 WHERE name='sync-failing'")
+        self.agent.conn.commit()
+        self.assertEqual(self._agent_external_state("sync-disabled"), ("DISABLED", 0))
+
+        states = []
+        real_upsert = mgmt.upsert_remote_service_on_server
+        real_report = mgmt.report_remote_service_status_on_server
+
+        def upsert(**kwargs):
+            states.append(self._agent_external_state(name))
+            return real_upsert(**kwargs)
+
+        def report(*, root, services):
+            states.append(self._agent_external_state(name))
+            return real_report(root=root, services=services)
+
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            v24, "_probe_tcp", return_value=True
+        ), mock.patch.object(
+            mgmt, "upsert_remote_service_on_server", side_effect=upsert
+        ), mock.patch.object(
+            mgmt, "report_remote_service_status_on_server", side_effect=report
+        ):
+            v24.synchronize_agent_remote_services(self.agent, root=self.agent_tmp)
+
+        self.assertTrue(states, "synchronize never reported anything")
+        self.assertEqual(sorted(set(states)), [("HEALTHY", 1)])
+        self.assertEqual(self._agent_external_state(name), ("HEALTHY", 1))
 
     def test_explicit_synchronize_still_fails_closed_when_live_verification_is_lost(self):
         # Guard for the p52 fix: holding HEALTHY is only allowed while the LIVE proof

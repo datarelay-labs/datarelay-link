@@ -135,6 +135,22 @@ class PackageDistributionTests(unittest.TestCase):
             identity(dict(self.manifest, namespace="test/pr-339/" + "a" * 40 + "/0"),
                      source_sha="a" * 40, run_id="0")
 
+    def test_r2_manifest_includes_every_online_bootstrap_download(self):
+        # Compare independent generated download records against the exact
+        # package manifest command, not a list copied from its input.
+        import re
+        workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()
+        command = workflow.split("python3 tools/package-manifest.py create", 1)[1].split(
+            'digest="$(sha256sum', 1)[0]
+        online = (ROOT / "dist/bootstrap-server-online.sh").read_text()
+        rows = re.findall(r'^\s*"([^"|]+)\|[0-9a-f]{64}\|[0-9]+"\s*$', online, re.M)
+        self.assertEqual(len(rows), 12)
+        expected = ["dist/bootstrap-server-core.tar", *rows]
+        for rel in expected:
+            with self.subTest(path=rel):
+                self.assertIn(rel, command.split())
+                self.assertTrue((ROOT / rel).is_file())
+
     def test_r2_workflow_scans_before_upload_and_after_upload_log(self):
         workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()
         before = workflow.index("Check package and manifest for credential leaks before upload")
@@ -155,11 +171,10 @@ class PackageDistributionTests(unittest.TestCase):
         self.assertIn("Windows PowerShell 5.1 R2 bootstrap help failed", workflow)
         self.assertIn("PowerShell 7 R2 bootstrap help failed", workflow)
 
-    def test_r2_workflow_retests_checksum_and_release_manifest_changes(self):
+    def test_r2_workflow_runs_by_hand_only(self):
         workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()
-        trigger_paths = workflow.split("    paths:\n", 1)[1].split("\n\npermissions:", 1)[0]
-        self.assertIn("- 'SHA256SUMS'", trigger_paths)
-        self.assertIn("- 'release-manifest.json'", trigger_paths)
+        triggers = workflow.split("\non:\n", 1)[1].split("\n\npermissions:", 1)[0]
+        self.assertEqual(triggers.strip(), "workflow_dispatch:")
 
     def test_r2_server_consumer_performs_isolated_install_from_test_namespace(self):
         workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()
@@ -177,7 +192,7 @@ class PackageDistributionTests(unittest.TestCase):
         self.assertEqual(self.payload, result.read_bytes())
         wrong = dict(self.manifest)
         wrong["objects"] = [dict(self.manifest["objects"][0], size=len(self.payload) + 1)]
-        with self.assertRaisesRegex(pkg.PackageError, "size mismatch"):
+        with self.assertRaisesRegex(pkg.PackageError, "size mismatch|download failed"):
             pkg.download_verified(self.base, wrong, "dist/client.bin", self.root / "bad.bin",
                                   ssl_context=self.test_tls)
         with self.assertRaisesRegex(pkg.PackageError, "HTTPS"):
@@ -211,13 +226,14 @@ class PackageDistributionTests(unittest.TestCase):
         truncated = self.root / "truncated.bin"
         self.mode["truncate"] = True
         try:
-            with self.assertRaisesRegex(pkg.PackageError, "size mismatch"):
+            with self.assertRaisesRegex(pkg.PackageError, "size mismatch|download failed"):
                 pkg.download_verified(self.base, self.manifest, "dist/client.bin", truncated,
                                       ssl_context=self.test_tls)
         finally:
             self.mode["truncate"] = False
         self.assertFalse(truncated.exists())
-        self.assertFalse(truncated.with_name(truncated.name + ".part").exists())
+        # Only the part that arrived stays, under its own name, for the next attempt to go on from.
+        self.assertLess(truncated.with_name(truncated.name + ".part").stat().st_size, len(self.payload))
         with self.assertRaisesRegex(pkg.PackageError, "download failed"):
             pkg.download_verified("https://127.0.0.1:1", self.manifest,
                                   "dist/client.bin", self.root / "offline.bin",

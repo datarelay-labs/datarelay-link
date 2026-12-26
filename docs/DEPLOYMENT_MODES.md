@@ -26,6 +26,9 @@ Remote Service alias and is not the Private CA / FRP control identity. See
 
 The addresses `203.0.113.10` and `192.0.2.50` are documentation-only (RFC 5737).
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) adds native Egress connection setup, Management API, Agent communication and FRP Access transport without changing Direct or Enterprise single-443 public endpoints, TLS roles, configured CA/SNI, customer proxy or official FRP. Native Grant Relay transport remains conditional (NRA-5A); no extra public listener or direct download fallback. First-batch c1414072 is development evidence, not installed activation. Implement all selected runtime paths before integrated native deployment qualification.
+
 ## Why single-443 exists
 
 Some enterprise networks allow TCP to a non-standard port but reset TLS
@@ -131,7 +134,7 @@ do not type WebSocket paths or backend ports.
 
 Deployment mode is a Server property; customer proxy is independently optional per Agent. Direct normally uses native FRP TLS on 443 and management HTTPS on 6099 (or configured ports); single-443 uses HTTPS/WSS on 443. Bootstrap, installer/update, management and control must consistently use the configured authority and selected customer CONNECT proxy, if any. The customer proxy connects to DRLink, not to upstream repositories. Existing published Remote Service endpoints and operator-side access remain unchanged.
 
-For dependency download, reuse the existing Controlled Egress engine via a scoped enrollment/update grant; no new reverse relay, policy engine or public port. Prove the minimal HTTPS/WSS ingress adaptation or scoped local transport to that engine before coding beyond the proof. Plain proxy environment variables do not chain two proxies. Test both native FRP TCP and WSS through actual CONNECT proxies; a proxy may reject native TLS, nonstandard ports or long-lived tunnels. Single-443 may be needed for a strict 443-only customer; no automatic mode switch or direct fallback, and no TLS trust downgrade. Existing independently configured entry/control hostnames must be checked: a single FQDN claim requires all advertised Agent endpoints to use the configured customer-facing FQDN. Preserve operator-side published Remote Service ports and separately configured ordinary Internet Access. Planned, not qualified.
+For dependency download, reuse the existing Controlled Egress engine via a scoped enrollment/update grant; no new reverse relay, policy engine or public port. Plain proxy environment variables do not chain two proxies. Test both native FRP TCP and WSS through actual CONNECT proxies; a proxy may reject native TLS, nonstandard ports or long-lived tunnels. Single-443 may be needed for a strict 443-only customer; no automatic mode switch or direct fallback, and no TLS trust downgrade. Existing independently configured entry/control hostnames must be checked: a single FQDN claim requires all advertised Agent endpoints to use the configured customer-facing FQDN. Preserve operator-side published Remote Service ports and separately configured ordinary Internet Access.
 
 ## Frontend choice
 
@@ -166,12 +169,11 @@ the distro unit. Uninstall never enables or starts distro `nginx.service`.
 - Agents open TLS to public TCP/443 (looks like HTTPS).
 - nginx presents the existing project `server.crt` / `server.key` under the
   existing private CA.
-- `/ca.crt`, `/healthz`, `/enroll`, and `/bootstrap/redeem` are an nginx
-  allowlist proxied to `https://127.0.0.1:<allocator_listen>` with
-  `proxy_ssl_verify on`, the project CA, and `proxy_ssl_name localhost`.
-  nginx `proxy_ssl_verify` does not reliably match iPAddress SANs, so the
-  loopback backend is verified as `DNS:localhost` (present on every project
-  leaf). The public certificate identity for clients is unchanged. Other
+- The enrollment and management paths of the Agents (`/ca.crt`, `/healthz`, `/enroll...`, `/bootstrap/...`, `/v1/...`,
+  `/i/...`, `/artifacts/...` and the eight-character entry address) are an nginx allowlist proxied to
+  `https://127.0.0.1:<allocator_listen>` with `proxy_ssl_verify on`, the project CA, and `proxy_ssl_name localhost`.
+  nginx `proxy_ssl_verify` does not reliably match iPAddress SANs, so the loopback backend is verified as
+  `DNS:localhost` (present on every project leaf). The public certificate identity for clients is unchanged. Other
   paths return 404.
 - `GET /~!frp` is the FRP 0.71.0 WebSocket path (`FrpWebsocketPath`), matched
   with an exact `location =`. After HTTP Upgrade, nginx proxies to
@@ -243,11 +245,13 @@ Recommended sequence:
    `FRP_DEPLOYMENT_MODE=single443` and `FRP_CONFIRM_MODE_SWITCH=yes`
    (or type `SWITCH` on a TTY).
 3. Re-enroll Agents using the selected mode's generated installer instructions:
-   create a fresh enrollment on the Server with `sudo drlink set enrollment zero-touch`,
+   create a code on the Server with `sudo drlink set enrollment manual`,
    then follow the Agent uninstall/reinstall lifecycle in [INSTALLATION.md](INSTALLATION.md).
    An existing Agent must explicitly confirm `sudo drlink system uninstall` before
    the generated first-time installer can run. Uninstall removes local enrollment
-   credentials and configuration; on Windows only the non-secret persistent machine
+   credentials and configuration, among them the key that identifies the Agent. A Zero-Touch command
+   never replaces the key of a Managed Host that exists; the code of a manual enrollment does. Do not
+   remove the Managed Host first: that releases its public ports. On Windows only the non-secret persistent machine
    binding remains outside the Agent root to support re-enrollment to the same
    Managed Host ID. It does not retire Server Managed Host records or reservations.
    Review and reapply the exported desired configuration through the new Agent's
@@ -267,9 +271,10 @@ explicit Agent enrollment/reinstall workflow for Direct-mode connection settings
 The installer does **not** change OCI Security Lists, AWS security groups,
 UFW, firewalld, or host iptables.
 
-Direct mode public inbound: **TCP/443**, **TCP/6099**, **TCP/6000-6098**.
-Single-443 public inbound: **TCP/443**, **TCP/6000-6098** only. Do not publish
-the allocator backend (default 6099) or the FRP control backend (default 7000).
+Direct mode public inbound: **TCP/443**, **TCP/6099**, **TCP/6000-6098** (Remote Services), **TCP/6200-6299** (Fixed TCP).
+Single-443 public inbound: **TCP/443**, **TCP/6000-6098**, **TCP/6200-6299**. In both modes **TCP/6102** is needed only by
+hosts that use Internet Access through this Server; permit it from their addresses only. Do not publish the allocator
+backend of single-443 (default 6099) or the FRP control backend (default 7000).
 
 Some OCI Ubuntu images ship iptables INPUT with SSH ACCEPT and a catch-all
 REJECT that is **not** UFW. Opening the public ports above in the cloud
@@ -302,3 +307,7 @@ Environment: `FRP_DEPLOYMENT_MODE=direct|single443`,
 Internal backend ports can be overridden with the existing
 `FRP_CONTROL_LISTEN_PORT` and `FRP_ALLOCATOR_LISTEN_PORT` variables.
 The WebSocket path is not an installer setting.
+
+## UEI independence of deployment topology (target)
+
+Direct and single-443 transport choices remain unchanged. For either mode, UEI account eligibility is local to the actual execution target and never inferred from a Relay route, service account or connectivity. Missing/unsupported execution configuration denies AI execution without disabling Remote/Internet Access. No additional public listener or authorization system is introduced.

@@ -112,10 +112,18 @@ if [[ -z "$AMD" || -z "$ARM" ]]; then
   exit 2
 fi
 
-python3 - "$ROOT" "$VERSION" "$AMD" "$ARM" <<'PY'
+DARWIN="${FRP_NEW_SHA256_DARWIN_ARM64:-}"
+WINDOWS="${FRP_NEW_SHA256_WINDOWS_AMD64:-}"
+if [[ ! "$DARWIN" =~ ^[0-9a-f]{64}$ || ! "$WINDOWS" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "ERROR: the compatibility report covers Linux only. Set FRP_NEW_SHA256_DARWIN_ARM64 and" >&2
+  echo "FRP_NEW_SHA256_WINDOWS_AMD64 to the digests of the macOS and Windows archives of FRP $VERSION as well." >&2
+  exit 2
+fi
+
+python3 - "$ROOT" "$VERSION" "$AMD" "$ARM" "$DARWIN" "$WINDOWS" <<'PY'
 from pathlib import Path
 import re, sys
-root, version, amd, arm = sys.argv[1:]
+root, version, amd, arm, darwin, windows = sys.argv[1:]
 ver = Path(root) / "VERSION"
 text = ver.read_text()
 text = re.sub(r"^FRP_VERSION=.*$", f"FRP_VERSION={version}", text, flags=re.M)
@@ -125,8 +133,19 @@ ct = common.read_text()
 ct = re.sub(r'FRP_VERSION="\$\{FRP_VERSION:-[^}]+\}"', f'FRP_VERSION="${{FRP_VERSION:-{version}}}"', ct, count=1)
 ct = re.sub(r'FRP_SHA256_AMD64="\$\{FRP_SHA256_AMD64:-[^}]+\}"', f'FRP_SHA256_AMD64="${{FRP_SHA256_AMD64:-{amd}}}"', ct, count=1)
 ct = re.sub(r'FRP_SHA256_ARM64="\$\{FRP_SHA256_ARM64:-[^}]+\}"', f'FRP_SHA256_ARM64="${{FRP_SHA256_ARM64:-{arm}}}"', ct, count=1)
+paths = Path(root) / "windows" / "lib" / "FrpPaths.ps1"
+pt = paths.read_bytes().decode("utf-8")
+old = re.search(r'FRP_VERSION="\$\{FRP_VERSION:-([^}]+)\}"', common.read_text()).group(1)
+old_windows = re.search(r'FRP_SHA256_WINDOWS_AMD64:-([0-9a-f]{64})', ct).group(1)
+for name, digest in (("DARWIN_ARM64", darwin), ("WINDOWS_AMD64", windows)):
+    ct, changed = re.subn(r'FRP_SHA256_%s:-[0-9a-f]{64}' % name, 'FRP_SHA256_%s:-%s' % (name, digest), ct, count=1)
+    if changed != 1:
+        raise SystemExit("ERROR: lib/frp-common.sh names no %s digest" % name)
+if pt.count("'%s'" % old) != 1 or pt.count("'%s'" % old_windows) != 1:
+    raise SystemExit("ERROR: windows/lib/FrpPaths.ps1 does not name FRP %s and its digest once" % old)
+paths.write_bytes(pt.replace("'%s'" % old, "'%s'" % version).replace("'%s'" % old_windows, "'%s'" % windows).encode("utf-8"))
 common.write_text(ct)
-print(f"Updated VERSION and lib/frp-common.sh to FRP {version}")
+print(f"Updated VERSION, lib/frp-common.sh and windows/lib/FrpPaths.ps1 to FRP {version}")
 print("Now run tests, ./scripts/build-bundles.sh, ./scripts/update-sha256sums.sh")
 print("Do not tag until OCI acceptance.")
 PY

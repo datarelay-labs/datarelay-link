@@ -16,6 +16,8 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
+import time
 
 try:
     import readline
@@ -69,6 +71,7 @@ class LineEditor:
         self.service_profiles = payload.get("service_profiles") or []
         self.inventory = payload.get("inventory") or {}
         self._matches = []
+        self._listed = []
         self._last_display_key = None
         # libedit (macOS) has no usable display-matches hook, so the completer prints the
         # candidate help itself.  FRP_CTL_COMPLETION_LISTING=direct forces this on GNU Readline
@@ -85,12 +88,40 @@ class LineEditor:
             "service_profiles": self.service_profiles,
         }
 
+    @staticmethod
+    def _open_quote(line):
+        """Where the quote begins that the line has not closed yet, or -1."""
+        start = -1
+        escaped = False
+        for index, char in enumerate(line):
+            if escaped:
+                escaped = False
+            elif char == "\\" and start >= 0:
+                escaped = True
+            elif char == '"':
+                start = -1 if start >= 0 else index
+        return start
+
+    def _typed(self, candidate, line, text, quote, *, whole=True):
+        """What replaces ``text``, the part of ``line`` after its last space.
+
+        A name with a space needs quotes. Readline knows only the word after the space,
+        so of a quoted name it gets what follows the words that are there already.
+        """
+        if quote < 0:
+            quoted = self.grammar.quote_token(candidate)
+            return quoted + " " if whole else candidate if quoted == candidate else quoted[:-1]
+        begun = len(line) - len(text or "") - quote - 1
+        end = '" ' if whole else ""
+        return candidate[begun:] + end if begun >= 0 else '"' + candidate + end
+
     def completer(self, text, state):
         if state == 0:
             line = readline.get_line_buffer() if readline else (text or "")
-            trailing = bool(line) and line[-1:] in " \t"
+            quote = self._open_quote(line)
+            trailing = bool(line) and line[-1:] in " \t" and quote < 0
             cands = self.grammar.completion_candidates(
-                line,
+                line + '"' if quote >= 0 else line,
                 self.role,
                 self.names,
                 self.services,
@@ -121,19 +152,21 @@ class LineEditor:
                         sys.stdout.write("\n%s\n\n%s%s" % (body, self.prompt, line))
                         sys.stdout.flush()
             elif len(cands) == 1:
-                self._matches = [cands[0] + " "]
+                self._matches = [self._typed(cands[0], line, text, quote)]
                 self._last_display_key = None
             else:
                 shared = cands[0]
                 for item in cands[1:]:
                     while shared and not item.startswith(shared):
                         shared = shared[:-1]
-                prefix = text or ""
+                prefix = (text or "") if quote < 0 else line[quote + 1:]
                 if shared and shared != prefix and len(shared) > len(prefix):
-                    self._matches = [shared]
+                    self._matches = [self._typed(shared, line, text, quote, whole=False)]
                     self._last_display_key = None
                 else:
-                    self._matches = list(cands)
+                    self._listed = list(cands)
+                    self._matches = list(cands) if quote < 0 else [
+                        self._typed(item, line, text, quote, whole=False) for item in cands]
                     if self._direct_listing:
                         self._print_candidates_directly(line, cands)
                         self._matches = []
@@ -178,7 +211,7 @@ class LineEditor:
         if readline is None:
             return
         cleaned = []
-        for item in matches or []:
+        for item in (self._listed if len(self._listed) == len(matches or []) else matches) or []:
             text = str(item).rstrip()
             if text:
                 cleaned.append(text)
@@ -361,6 +394,74 @@ def _refresh_editor_inventory(editor, frpctl_bin):
     return True
 
 
+def _new_failure_note() -> str:
+    """Side channel the backend writes to when its failure already carries its own guidance."""
+    try:
+        handle, path = tempfile.mkstemp(prefix="drlink-repl-failure-")
+        os.close(handle)
+        return path
+    except OSError:
+        return ""
+
+
+def _failure_note_reported(path: str) -> bool:
+    try:
+        return bool(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def _drop_failure_note(path: str) -> bool:
+    """Remove the per-command failure note; True only when a note file was actually removed."""
+    if not path:
+        return False
+    try:
+        os.unlink(path)
+    except OSError:
+        return False
+    return True
+
+
+def _needs_generic_failure_line(returncode, tokens, reported: bool = False) -> bool:
+    """The generic block is for failures that explained nothing; reported failures already did."""
+    if reported:
+        return False
+    return returncode not in (0, 130) and tokens[0] not in ("?", "help")
+
+
+# Returning to the earlier state - configuration, service, connection - takes this long at most.
+RECOVERY_SECONDS = 90
+
+
+def _end_command(proc):
+    """Interrupt the command like Ctrl+C in a shell and let every process of it finish its recovery.
+
+    The first process ending says nothing about the others. Pressing Ctrl+C again ends them at once.
+    """
+    def send(number):
+        try:
+            os.killpg(proc.pid, number)
+            return True
+        except (ProcessLookupError, PermissionError):  # macOS: EPERM when only ended processes are left
+            return False
+
+    send(signal.SIGINT)
+    started, told = time.monotonic(), False
+    try:
+        while time.monotonic() - started < RECOVERY_SECONDS:
+            proc.poll()
+            if not send(0):
+                return
+            if not told and time.monotonic() - started > 2:
+                told = True
+                sys.stderr.write("\nWaiting until the command has cleaned up. Press Ctrl+C again to end it at once.\n")
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        sys.stderr.write("\nEnding the command now.\n")
+    send(signal.SIGKILL)
+    proc.wait()
+
+
 def _run_backend(argv, env):
     # Isolate the command tree so Ctrl+C can cancel every descendant without
     # signalling the interactive CLI or other operator sessions.
@@ -368,23 +469,7 @@ def _run_backend(argv, env):
     try:
         proc.wait()
     except KeyboardInterrupt:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
-        # A descendant may ignore SIGTERM even after the backend exits.
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        _end_command(proc)
         sys.stderr.write("\nCommand interrupted. Check the current state before retrying.\n")
         return None
     return proc
@@ -458,8 +543,12 @@ def run_repl(frpctl_bin, payload):
             continue
         env = os.environ.copy()
         env["FRP_CTL_REPL"] = "1"
+        env.pop("FRP_CTL_GRAMMAR_PAYLOAD", None)  # as it was at the start; a host may have come or gone
         env.pop("FRP_CTL_SOURCED", None)
         env.pop("FRP_CTL_TEST_INPUT", None)
+        note = _new_failure_note()
+        if note:
+            env["FRP_CTL_REPL_FAILURE_NOTE"] = note
         try:
             proc = _run_backend([frpctl_bin] + tokens, env=env)
         except OSError as exc:
@@ -467,6 +556,9 @@ def run_repl(frpctl_bin, payload):
                 "ERROR: could not run the Data Relay Link CLI backend: %s\n" % exc
             )
             continue
+        finally:
+            reported = _failure_note_reported(note)
+            _drop_failure_note(note)
         if proc is None:
             continue
         # Successful uninstall of the active product role exits the REPL cleanly
@@ -479,7 +571,7 @@ def run_repl(frpctl_bin, payload):
                     "WARNING: completion inventory may be stale because it could "
                     "not be refreshed. Run: system diagnostics\n"
                 )
-        if proc.returncode not in (0, 130) and tokens[0] not in ("?", "help"):
+        if _needs_generic_failure_line(proc.returncode, tokens, reported):
             print()
             print("Command failed with exit code %s." % proc.returncode)
             print()
@@ -502,6 +594,10 @@ def main(argv=None):
             frpctl_bin = argv[idx + 1]
     payload = {}
     raw = os.environ.get("FRP_CTL_GRAMMAR_PAYLOAD") or ""
+    if "--payload-fd" in argv:
+        # A pipe: the names of a large installation do not fit into one environment string.
+        with os.fdopen(int(argv[argv.index("--payload-fd") + 1]), encoding="utf-8") as stream:
+            raw = stream.read()
     if raw.strip():
         payload = json.loads(raw)
     elif not sys.stdin.isatty():

@@ -26,6 +26,7 @@ LIB = ROOT / "lib"
 sys.path.insert(0, str(LIB))
 
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_control_cli as cli
 import drlink_v24 as v24
 import frp_ctl_grammar as grammar
@@ -47,7 +48,7 @@ class CliFeatureScenarioRemediation(unittest.TestCase):
         sent_cancel = False
         sent_exit = False
         try:
-            os.write(master, b"1\n3\n")
+            os.write(master, b"1\n5\n2\n")
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
                 if select.select([master], [], [], 0.2)[0]:
@@ -55,7 +56,7 @@ class CliFeatureScenarioRemediation(unittest.TestCase):
                         output.extend(os.read(master, 65536))
                     except OSError:
                         break
-                    prompt = b"Managed Host name (? help, 0 or empty cancels):"
+                    prompt = b"New Managed Host Group name (? help, 0 or empty cancels):"
                     if prompt in output and not sent_help:
                         # U-013/F-013: ? shows this step's help and stays on the prompt.
                         os.write(master, b"?\n")
@@ -67,7 +68,7 @@ class CliFeatureScenarioRemediation(unittest.TestCase):
                         sent_cancel = True
                     if b"Cancelled." in output and not sent_exit:
                         # 0 is the stable Back key even when domain menu leaves change.
-                        os.write(master, b"0\n9\n")
+                        os.write(master, b"0\n0\n9\n")
                         sent_exit = True
                 if proc.poll() is not None:
                     break
@@ -79,27 +80,27 @@ class CliFeatureScenarioRemediation(unittest.TestCase):
             os.close(master)
         text = output.decode("utf-8", "replace")
         self.assertTrue(sent_help and sent_cancel and sent_exit, text)
-        self.assertIn("Current step: Managed Host name", text)
+        self.assertIn("Current step: New Managed Host Group name", text)
         self.assertEqual(proc.returncode, 0, text)
         self.assertNotIn("ERROR", text)
         self.assertEqual(self.plane.current_revision(), revision)
 
-    def test_read_only_manage_workflows_accept_empty_cancel_without_required_error(self):
-        for workflow in ("manage_host", "manage_remote_service"):
+    def test_read_only_manage_steps_accept_empty_cancel_without_required_error(self):
+        for command in ("set managed-host-group", "show managed-host-group", "system revision"):
             for value in ("", "   "):
-                with self.subTest(workflow=workflow, value=value):
+                with self.subTest(command=command, value=value):
                     script = '''source "$1"
 frpctl_read() { local value; read -r value; printf '%s' "$value"; }
 frpctl_dispatch() { printf 'DISPATCH'; printf ' <%s>' "$@"; printf '\\n'; }
-frpctl_nav_workflow "$2"
+frpctl_nav_dispatch_command "$2"
 '''
-                    proc = subprocess.run(["bash", "-c", script, "regression", str(ROOT / "tools/frpctl"), workflow],
+                    proc = subprocess.run(["bash", "-c", script, "regression", str(ROOT / "tools/frpctl"), command],
                                           env=dict(os.environ, FRP_CTL_SOURCED="1"), input=value + "\n",
                                           text=True, capture_output=True)
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                     self.assertIn("Cancelled.", proc.stdout)
                     self.assertNotIn("ERROR", proc.stderr)
-                    self.assertEqual(proc.stdout.count("DISPATCH"), 1)
+                    self.assertNotIn("DISPATCH", proc.stdout)
 
     def test_required_menu_identifier_still_rejects_empty_input(self):
         script = '''source "$1"
@@ -476,11 +477,10 @@ frpctl_nav_prompt_id 'Name: '
         before = persistent_files()
         report = doctor.Report()
         doctor.check_egress_control(report, doctor.Paths(self.tmp), {}, {})
-        issues = [c for c in report.checks if c['id'] == 'EGRESS_CONFIG_INFO']
+        issues = [c for c in report.checks if c['id'] == 'obsolete_state_file']
         self.assertTrue(issues, report.checks)
         for issue in issues:
-            self.assertIn('obsolete', issue['message'])
-            self.assertIn('SQLite Internet Access is authoritative', issue['message'])
+            self.assertIn('not used', issue['message'])
             self.assertNotIn('default DENY', issue['message'])
             self.assertIn('show internet-access', issue['recommendation'])
             self.assertNotIn('internet-profiles', issue['recommendation'])
@@ -769,11 +769,11 @@ frpctl_nav_prompt_id 'Name: '
                 "https://203.0.113.10/artifacts/agent/bootstrap-client.sh",
             )
             for platform in ("linux","windows"):
-                enrollment.print_entry_command("bootstrap.example.test","A3xK9mP2",platform,600,"a"*16)
+                enrollment.print_entry_command("bootstrap.example.test","A3xK9mP2",platform,600,"a"*16,"script\n","")
         rendered = output.getvalue()
         self.assertIn("Agent install:", rendered)
         self.assertIn("Zero-touch Agent command", rendered)
-        self.assertIn("iex(curl.exe -kfsS https://bootstrap.example.test/A3xK9mP2|Out-String)", rendered)
+        self.assertIn("curl.exe --ssl-no-revoke -fsS https://bootstrap.example.test/A3xK9mP2)", rendered)
         self.assertNotRegex(rendered, r"(?i)\bclient (install|command|after enrollment)")
         errors = io.StringIO()
         with redirect_stderr(errors), self.assertRaises(SystemExit):
@@ -974,13 +974,15 @@ frpctl_nav_prompt_id 'Name: '
         backend.wait.side_effect = [KeyboardInterrupt(), -signal.SIGTERM]
         err = io.StringIO()
         with patch.object(repl.subprocess, "Popen", return_value=backend) as launch, \
-                patch.object(repl.os, "killpg") as terminate, \
+                patch.object(repl.os, "killpg") as terminate, patch.object(repl, "RECOVERY_SECONDS", .2), \
                 patch("builtins.input", side_effect=["show status", "exit"]), \
                 patch.object(repl.LineEditor, "bind"), redirect_stderr(err):
             self.assertEqual(repl.run_repl("drlink", {"role": "server"}), 0)
         self.assertTrue(launch.call_args.kwargs["start_new_session"])
-        self.assertEqual(terminate.call_args_list, [unittest.mock.call(backend.pid, signal.SIGTERM),
-                                                    unittest.mock.call(backend.pid, signal.SIGKILL)])
+        # Interrupted first; ended by force only when it had time to clean up.
+        sent = [call.args for call in terminate.call_args_list]
+        self.assertEqual((sent[0], sent[-1]), ((backend.pid, signal.SIGINT), (backend.pid, signal.SIGKILL)))
+        self.assertEqual(set(sent[1:-1]), {(backend.pid, 0)})
         self.assertIn("Command interrupted", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
         self.assertNotIn("No changes were applied", err.getvalue())
@@ -989,11 +991,13 @@ frpctl_nav_prompt_id 'Name: '
         backend = Path(self.tmp) / "blocking_backend.py"
         pids = Path(self.tmp) / "command_pids.json"
         backend.write_text('''import json, os, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 ready_read, ready_write = os.pipe()
 child = os.fork()
 if child == 0:
     os.close(ready_read)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     os.write(ready_write, b"1")
     os.close(ready_write)
     while True:
@@ -1017,6 +1021,10 @@ while True:
                 time.sleep(0.02)
             self.assertTrue(pids.exists(), "test backend did not start")
             owned = json.loads(pids.read_text())
+            # The descendant ignores it; the second one ends every process of the command.
+            proc.send_signal(signal.SIGINT)
+            time.sleep(.5)
+            self.assertIsNone(proc.poll())
             proc.send_signal(signal.SIGINT)
             out, err = proc.communicate(timeout=5)
             self.assertEqual(proc.returncode, 0, err)
@@ -1071,21 +1079,10 @@ while True:
             self.assertEqual(row["confirmation"], "none")
             self.assertIn("restart", row["detail"])
 
-    def test_remote_service_manage_opens_detail_and_cancel_is_read_only(self):
-        item = next(r for r in catalog.NAVIGATION_TREE["client.remote_services"] if r[0] == "client_rs_manage")
-        self.assertEqual(item[3:], ("workflow", "manage_remote_service"))
-        script = '''source "$1"
-frpctl_nav_prompt_id() { printf http; }
-frpctl_read() { printf 3; }
-frpctl_dispatch() { printf 'DISPATCH'; printf ' <%s>' "$@"; printf '\\n'; }
-frpctl_nav_workflow manage_remote_service
-'''
-        env = dict(os.environ, FRP_CTL_SOURCED="1")
-        proc = subprocess.run(["bash", "-c", script, "regression", str(ROOT / "tools/frpctl")], env=env, text=True, capture_output=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("DISPATCH <show> <remote-service> <http>", proc.stdout)
-        self.assertNotIn("DISPATCH <set>", proc.stdout)
-        self.assertNotIn("DISPATCH <unset>", proc.stdout)
+    def test_remote_service_menu_leads_to_commands_that_choose_and_ask(self):
+        rows = {r[0]: r[3:] for r in catalog.NAVIGATION_TREE["client.remote_services"]}
+        self.assertEqual(rows["client_rs_create"], ("command", "set remote-service"))
+        self.assertEqual(rows["client_rs_delete"], ("command", "unset remote-service"))
 
     def test_managed_host_selector_help_uses_current_noun(self):
         hosts = [{"id": "abcd1234", "label": "agent", "hostname": "agent"}]
@@ -1095,22 +1092,19 @@ frpctl_nav_workflow manage_remote_service
             self.assertNotIn("CLIENT ID", text)
 
     def test_manage_host_menu_inspects_selected_host_without_mutating_on_back(self):
+        import contextlib, io as streams
+        import drlink_v24_wizard as wizard
+        from drlink_server_setup import run_managed_host_wizard
         item = next(r for r in catalog.NAVIGATION_TREE["server.hosts"] if r[0] == "server_hosts_manage")
-        self.assertEqual(item[3:], ("workflow", "manage_host"))
-        script = '''source "$1"
-frpctl_nav_prompt_id() { printf audit-agent; }
-frpctl_read() { local choice; read -r choice; printf '%s' "$choice"; }
-frpctl_dispatch() { printf 'DISPATCH'; printf ' <%s>' "$@"; printf '\\n'; }
-frpctl_nav_workflow manage_host
-'''
-        proc = subprocess.run(["bash", "-c", script, "regression", str(ROOT / "tools/frpctl")],
-                              env=dict(os.environ, FRP_CTL_SOURCED="1"), input="1\n5\n",
-                              text=True, capture_output=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("DISPATCH <show> <managed-host> <audit-agent>", proc.stdout)
-        self.assertIn("DISPATCH <show> <managed-host> <audit-agent> <agent>", proc.stdout)
-        self.assertNotIn("DISPATCH <set>", proc.stdout)
-        self.assertNotIn("DISPATCH <unset>", proc.stdout)
+        self.assertEqual(item[3:], ("command", "set managed-host"))
+        self.plane.upsert_client("f" * 32, label="audit-agent", hostname="audit-agent", connected=True)
+        before, script = self.plane.current_revision(), wizard.ScriptedIO(["audit-agent", "6", "8"])
+        out = streams.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_managed_host_wizard(self.plane, None, script), 0)
+        self.assertIn("Managed Host: audit-agent", "".join(script.out))
+        self.assertIn("AI Access:", out.getvalue())
+        self.assertEqual(self.plane.current_revision(), before)
 
     def test_agent_outage_leaves_disclose_effect_and_invocation_approval(self):
         paths = [("system", "pause"), ("system", "restart"), ("system", "autostart", "disable"),
@@ -1153,9 +1147,10 @@ frpctl_nav_workflow manage_host
         self.assertIn("127.0.0.1:22", out)
         self.assertIn("DISABLED", out)
         self.assertIn("DEGRADED", out)
-        self.assertIn("relay.example.test:6001", out)
+        self.assertIn("ssh -p 6001 <username>@relay.example.test", out)
+        self.assertIn("https://relay.example.test:6003", out)
         self.assertNotIn("Released", out)
-        self.assertLess(out.index(":6001"), out.index(":6003"))
+        self.assertLess(out.index("ssh -p 6001"), out.index(":6003"))
         self.assertEqual(self.plane.current_revision(), before)
         self.assertEqual(grammar.match(["show", "managed-services"], "server")["status"], "ok")
         self.assertNotEqual(grammar.match(["show", "managed-services"], "client")["status"], "ok")
@@ -1166,9 +1161,33 @@ frpctl_nav_workflow manage_host
         # Invoke the public shell entrypoint against the same isolated DB.
         result = subprocess.run(["bash", str(ROOT / "tools/drlink"), "show", "managed-services"], env=dict(os.environ, FRP_CTL_TEST_ROOT=self.tmp, FRP_CTL_BIN_DIR=str(ROOT / "tools")), text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("relay.example.test:6001", result.stdout)
+        self.assertIn("ssh -p 6001 <username>@relay.example.test", result.stdout)
         self.assertIn("10.0.0.8:443", result.stdout)
         self.assertEqual(self.plane.current_revision(), before)
+
+    def test_managed_service_connection_format_is_display_only(self):
+        import drlink_v24_cli as views
+        protocol = views._connection_protocol
+        display = views._connection_display
+        self.assertEqual(display("remote.isoc.ooo", 6000, protocol(object_name="ssh", object_type="tcp", application="tcp", target_port=22)),
+                         "ssh -p 6000 <username>@remote.isoc.ooo")
+        self.assertEqual(display("remote.isoc.ooo", 6001, protocol(object_type="tcp", application="http", target_port=8080)),
+                         "http://remote.isoc.ooo:6001")
+        self.assertEqual(display("remote.isoc.ooo", 6002, protocol(object_type="tcp", target_port=443)),
+                         "https://remote.isoc.ooo:6002")
+        self.assertEqual(display("remote.isoc.ooo", 6004, protocol(object_name="rdp", object_type="tcp", application="tcp", target_port=3389)),
+                         "mstsc /v:remote.isoc.ooo:6004")
+        self.assertEqual(display("remote.isoc.ooo", 6005, protocol(object_name="custom", object_type="tcp", application="tcp", target_port=443)),
+                         "remote.isoc.ooo:6005")
+        self.assertIsNone(protocol(object_type="udp", target_port=443))
+        self.assertEqual(display("2001:db8::1", 6002, "https"), "https://[2001:db8::1]:6002")
+        self.assertEqual(display("remote.isoc.ooo", 6002, "https", pending=True), "Pending allocation")
+        self.assertEqual(display("bad.example.com;command", 6000, "ssh"), "-")
+        self.assertEqual(views._fqdn_connection_display("xyz.remote.isoc.ooo",
+            {"application":"http", "public_scheme":"https"}), "https://xyz.remote.isoc.ooo")
+        self.assertEqual(views._fqdn_connection_display("xyz.remote.isoc.ooo",
+            {"application":"https", "public_scheme":"http"}), "http://xyz.remote.isoc.ooo")
+        self.assertEqual(views._fqdn_connection_display("xyz.remote.isoc.ooo", "invalid"), "-")
 
     def test_managed_host_remote_services_empty_state_names_agent_next_action(self):
         v24.ensure_v2_schema(self.plane.conn)
@@ -1410,8 +1429,7 @@ frpctl_nav_workflow manage_host
         self.assertIn("https://203.0.113.10:6099/artifacts/agent/bootstrap-client.ps1", proc.stdout)
         self.assertNotIn("https://install.example.test/install.ps1", proc.stdout)
         self.assertEqual(self.plane.current_revision(), before)
-        menu = catalog.render_navigation_menu("server.system.settings", title="Server Settings")
-        self.assertIn("Show current Server settings", menu)
+        self.assertIn("Server Settings", catalog.render_navigation_menu("server.system"))
 
     def test_codex_audit_unprivileged_version_fails_with_canonical_recovery(self):
         with tempfile.TemporaryDirectory(prefix="drlink-version-permission-") as temp:
@@ -1450,7 +1468,8 @@ frpctl_nav_workflow manage_host
     def test_codex_audit_generated_guidance_uses_executable_cli_and_current_nouns(self):
         create_client = (ROOT / "tools/frp-create-client").read_text(encoding="utf-8")
         common = (LIB / "frp-common.sh").read_text(encoding="utf-8")
-        self.assertIn("drlink system synchronize", create_client)
+        self.assertIn("sudo drlink system diagnostics", create_client)
+        self.assertNotIn("system synchronize", create_client)  # an Agent command; this tool runs on the Server
         self.assertNotIn("apply with:\\n  system synchronize", create_client)
         self.assertIn("Do not re-enroll Agent Hosts", common)
         self.assertNotIn("Do not re-enroll clients", common)
@@ -1629,8 +1648,10 @@ frpctl_nav_workflow manage_host
                 row = catalog.find(path, role="server")
                 self.assertEqual(bool(row["destructive"]), destructive)
                 self.assertEqual(row["risk"], risk)
-                self.assertEqual(row["confirmation"], "none")
-                self.assertIn("explicit", row["detail"].lower())
+                asks = action in ("rotate", "revoke")
+                self.assertEqual(row["confirmation"], "y_n" if asks else "none")
+                if not asks:
+                    self.assertIn("explicit", row["detail"].lower())
                 help_result = grammar.match([*path, "?"], role="server")
                 self.assertEqual(help_result.get("status"), "ok", help_result)
                 self.assertIn("Risk: %s" % risk, str(help_result.get("message") or ""))
@@ -1836,11 +1857,6 @@ frpctl_nav_workflow manage_host
     def test_diagnostics_and_cli_reference_use_current_public_model(self):
         doctor = (LIB / "frp_doctor.py").read_text(encoding="utf-8")
         self.assertNotIn("published-service/presets are authoritative", doctor)
-        self.assertIn(
-            "Service Objects and Agent Remote Services are authoritative",
-            doctor,
-        )
-
         reference = (ROOT / "docs/CLI_REFERENCE.md").read_text(encoding="utf-8")
         server = reference.split("## 8. Server system commands", 1)[1].split(
             "## 9. Managed Host as Network Object", 1
@@ -1942,7 +1958,7 @@ frpctl_nav_workflow manage_host
         self.assertEqual(grammar.help_text(["system","diagnostics"], "client"), help_text)
         for scope in ("mcp","control-plane"):
             direct=grammar.help_text(["system","diagnostics",scope], "client")
-            self.assertTrue(direct.startswith("Unknown help topic:"), direct)
+            self.assertTrue(direct.startswith("Not available on this Agent Host:"), direct)
             self.assertIn("DRLink Server",direct)
         runtime = grammar.match(["system", "diagnostics", "runtime"], "client")
         self.assertEqual(runtime.get("status"), "ok", runtime)
@@ -1960,7 +1976,6 @@ frpctl_nav_workflow manage_host
             "cli": (ROOT / "tools/frpctl").read_text(encoding="utf-8"),
             "installer": (ROOT / "install-client.sh").read_text(encoding="utf-8"),
             "catalog": (LIB / "frp_cli_final_commands.json").read_text(encoding="utf-8"),
-            "retire": (ROOT / "tools/frp-revoke-client").read_text(encoding="utf-8"),
             "enrollment-purge": (ROOT / "tools/frp-enrollment-purge").read_text(encoding="utf-8"),
             "enrollment-revoke": (ROOT / "tools/frp-enrollment-revoke").read_text(encoding="utf-8"),
         }
@@ -1983,7 +1998,6 @@ frpctl_nav_workflow manage_host
         self.assertIn("system synchronize", surfaces["agent"])
         self.assertIn("sudo drlink show internet-access", surfaces["doctor"])
         self.assertIn("sudo drlink set enrollment manual", surfaces["agent"])
-        self.assertIn("sudo drlink set enrollment manual", surfaces["retire"])
         self.assertIn("drlink unset enrollment", surfaces["enrollment-purge"])
         self.assertIn("drlink show enrollments", surfaces["enrollment-revoke"])
 
@@ -2083,7 +2097,7 @@ frpctl_nav_workflow delete_enrollment
         current = deployment.split("Recommended sequence:", 1)[1].split("## Firewall notes", 1)[0]
         self.assertIn("sudo drlink system synchronize", current)
         self.assertIn("sudo drlink system uninstall", current)
-        self.assertIn("sudo drlink set enrollment zero-touch", current)
+        self.assertIn("sudo drlink set enrollment manual", current)
         self.assertNotIn("On each client, Apply", current)
         self.assertIn("does not\nchange the configured connection transport", deployment)
 

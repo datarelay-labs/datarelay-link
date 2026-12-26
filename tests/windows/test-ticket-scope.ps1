@@ -6,6 +6,7 @@
 # never asks for more than the ticket granted.
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot '_import.ps1')
+. (Join-Path $PSScriptRoot 'helpers/entry-request.ps1')
 
 function Assert-FrpEnrollServicesOmitLocalRdp {
     param($Services, [string]$Message)
@@ -34,8 +35,8 @@ function Install-FrpTestPinnedCa {
 }
 
 try {
-    $enrollId = 'enroll-id-scope'
-    $enrollSecret = 'enroll-secret-scope-do-not-use'
+    $enrollId = '0123456789abcdef'
+    $enrollSecret = ('ab' * 32)
     $frpToken = 'frp-plaintext-token-scope'
 
     # Ticket grants nothing: management-only enrollment.
@@ -44,7 +45,8 @@ try {
 
     function Invoke-FrpHttpsJson {
         param([string]$Method, [string]$Url, [string]$Body, [hashtable]$Headers, [string]$CaPath, [int]$TimeoutSec = 30)
-        if ($Url -like '*/bootstrap/redeem') {
+        if ($Url -like '*/bootstrap/entry/request') { return (Get-FrpTestEntryRequestResponse -Body $Body) }
+        if ($Url -like '*/bootstrap/entry/redeem') {
             return (Get-FrpCanonicalJson -Object ([ordered]@{
                         enrollment_code = "$enrollId.$enrollSecret"
                         services        = @($script:TicketServices)
@@ -79,7 +81,7 @@ try {
     $env:FRP_SERVICES_JSON = $servicesJson
 
     $rc = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha `
-        -BootstrapTicket 'bt1.deadbeef.deadbeef' -ServicesJson $servicesJson -SkipStart -SkipDownload
+        -BootstrapLocator 'A3xK9mP2' -ServicesJson $servicesJson -SkipStart -SkipDownload
     Assert-FrpEqual 0 $rc 'management-only zero-touch succeeds'
 
     Assert-FrpTrue ($null -ne $script:EnrollBody) '/enroll was called'
@@ -109,7 +111,7 @@ try {
     $script:EnrollBody = $null
 
     $rc2 = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha2 `
-        -BootstrapTicket 'bt1.deadbeef.deadbeef' -ServicesJson $servicesJson -SkipStart -SkipDownload
+        -BootstrapLocator 'A3xK9mP2' -ServicesJson $servicesJson -SkipStart -SkipDownload
     Assert-FrpEqual 0 $rc2 'ssh ticket zero-touch completes'
     $sent2 = $script:EnrollBody | ConvertFrom-Json
     Assert-FrpEqual 1 @($sent2.services).Count 'ticket service count preserved'
@@ -120,21 +122,24 @@ try {
     # list is a valid management-only ticket.
     function Invoke-FrpHttpsJson {
         param([string]$Method, [string]$Url, [string]$Body, [hashtable]$Headers, [string]$CaPath, [int]$TimeoutSec = 30)
+        if ($Url -like '*/bootstrap/entry/request') { return (Get-FrpTestEntryRequestResponse -Body $Body) }
         return (Get-FrpCanonicalJson -Object ([ordered]@{ enrollment_code = "$enrollId.$enrollSecret" }))
     }
+    $identity = New-FrpEcdsaIdentity
+    $registration = @{ AllocatorUrl = 'https://example.test/enroll'; Locator = 'A3xK9mP2'; MachineId = 'm'; Hostname = 'h'
+        PrivatePem = $identity.PrivatePem; PublicPem = $identity.PublicPem }
     $threwMissing = $false
     try {
-        Invoke-FrpBootstrapRedeem -AllocatorUrl 'https://example.test/enroll' `
-            -Ticket 'bt1.deadbeef.deadbeef' -MachineId 'm' -Hostname 'h' | Out-Null
-    } catch { $threwMissing = $true }
+        Invoke-FrpEntryRegistration @registration | Out-Null
+    } catch { $threwMissing = $_.Exception.Message -match 'invalid enrollment response' }
     Assert-FrpTrue $threwMissing 'missing services field in redeem response is rejected'
 
     function Invoke-FrpHttpsJson {
         param([string]$Method, [string]$Url, [string]$Body, [hashtable]$Headers, [string]$CaPath, [int]$TimeoutSec = 30)
+        if ($Url -like '*/bootstrap/entry/request') { return (Get-FrpTestEntryRequestResponse -Body $Body) }
         return (Get-FrpCanonicalJson -Object ([ordered]@{ enrollment_code = "$enrollId.$enrollSecret"; services = @() }))
     }
-    $redeemed = Invoke-FrpBootstrapRedeem -AllocatorUrl 'https://example.test/enroll' `
-        -Ticket 'bt1.deadbeef.deadbeef' -MachineId 'm' -Hostname 'h'
+    $redeemed = Invoke-FrpEntryRegistration @registration
     Assert-FrpEqual 0 @($redeemed.Services).Count 'empty services list is a valid management-only ticket'
 
     Write-FrpTestPass 'test-ticket-scope'

@@ -10,8 +10,15 @@ FRP_VERSION=0.71.0
 
 Published tags are immutable. Preparing the 2.4.0 immutable tag is a later qualification step. Published tags remain immutable and must never be moved, recreated, retargeted, or deleted.
 
+## NRA batch execution note (2026-12-13)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) requires a single integrated candidate after NRA-0–5 and consolidated audit/fix, then NRA-6 qualification. Do not run a separate whole-product regression/soak/Full User E2E after every subtask; use targeted development tests and necessary CI. This note changes scheduling only: every applicable checklist item and the two complete Full Real E2E PASS runs on the same exact HEAD remain mandatory. No item may be checked using planned architecture, stale evidence or unexecuted tests. No release/merge authority.
+
+**2026-12-14 expanded inventory:** NRA-1A/2A/2B/4A/3A must be implemented and wired, conditional NRA-5A/4B disposition recorded and canonical assets/package refreshed before final integrated qualification. First-batch `c1414072` results remain exact-candidate evidence only. Targeted compile/contract/security tests during the additional source batch; consolidated tests, tuning, native OS lifecycle, mixed load/soak and actual user/client acceptance after freeze. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
+
 ## 1. Candidate identity
 
+- [ ] MCP response times of the exact candidate meet [`performance/MCP_ACCEPTANCE.md`](performance/MCP_ACCEPTANCE.md): three runs with 100 Agents, one with 30, and the one-hour mixed load.
 - [ ] `PROJECT_VERSION=2.4.0`.
 - [ ] Candidate identity is an exact-SHA development build, or an optional `2.4.0-rc.N` / `preview` build. Preview/RC is not mandatory.
 - [ ] `SOURCE_HEAD` is the exact 40-character SHA.
@@ -101,7 +108,7 @@ DB_CORRUPTION_FAIL_CLOSED=
 
 ## 6. Remote Services
 
-- [ ] Remote Service mutation is Agent Host-local; Server inspection is read-only for configuration.
+- [ ] Remote Service changes apply on the owning Agent Host; a change from the Server is a request that stays PENDING until the Agent has applied it.
 - [ ] Each Remote Service binds one destination and one Service Object.
 - [ ] TCP and Fixed TCP Service Objects are supported; UDP Remote Service is rejected.
 - [ ] Another-host destination uses the current Agent Host as Relay Host.
@@ -153,7 +160,6 @@ DB_CORRUPTION_FAIL_CLOSED=
 - [ ] AI permission/target/path impact.
 - [ ] Access broadening identified.
 - [ ] Access narrowing identified.
-- [ ] New/removed shadowing identified.
 - [ ] Effective-action changes identified.
 - [ ] Interactive broadening defaults to No.
 
@@ -233,7 +239,7 @@ DB_CORRUPTION_FAIL_CLOSED=
 - [ ] retained ChatGPT owner/UI evidence is bound to the exact provenance HEAD, source HEAD, bootstrap-server artifact SHA256, and public HTTPS `/mcp` endpoint.
 - [ ] the owner/UI `mcp_endpoint` exactly matches the `public_mcp_endpoint` retained by both exact-candidate qualification passes and the combined qualification evidence package.
 - [ ] owner/UI evidence capture time is at/after the exact provenance commit and not implausibly in the future.
-- [ ] qualification rejects missing/stale/incomplete ChatGPT owner/UI evidence before destructive Real E2E begins.
+- [ ] qualification records missing/stale/incomplete ChatGPT owner/UI evidence as `BLOCKED` before Real E2E begins and never ends as PASS without it; the independent functional tests continue.
 - [ ] stable attestation revalidates the actual owner/UI evidence payload and derives acceptance/hash/HEAD instead of trusting free-form PASS/hash inputs.
 - [ ] stable v2.4.0 attestation requires protected GitHub Environment `stable-release-owner-ui` approval; caller input cannot synthesize `trusted_owner_ui_review=PASS`.
 - [ ] protected owner/UI approval is bound to the exact prevalidated owner/UI evidence SHA256; digest mismatch fails closed.
@@ -275,8 +281,8 @@ CHATGPT_OWNER_UI_ALLOW_DENY=
 - [ ] direct CLI and equivalent bundle have semantic parity.
 - [ ] ordinary CLI and ConfigurationBundle acceptance is performed directly by the operator; no external AI configuration adviser or mirror is required.
 - [ ] retained AI Identity/Access, OAuth, and Native MCP behavior is qualified separately in applicable scenarios.
-- [ ] unsupported existing-client local target changes report `CLIENT_ACTION_REQUIRED`.
-- [ ] bundle enrollment plans issue 0 secrets during apply.
+- [ ] a Server Bundle with Remote Services of an Agent is refused; a managed Remote Service request stays `PENDING` until the Agent has applied it.
+- [ ] applying a Bundle creates no enrollment and no secret.
 - [ ] Zero-Touch issuance request max = 10.
 - [ ] active unused Zero-Touch tickets max = 10.
 - [ ] each ticket is unique/single-use and consumed atomically.
@@ -540,3 +546,7 @@ BLOCKERS=
 ## Pending IE/AP release acceptance
 
 When the owner-approved IE/AP scope is admitted to a release candidate, require the exact-candidate restricted-network installation, proxy isolation, update/reboot, denial and real Remote Access evidence defined in Full User E2E. No new proxy engine or port, no direct fallback, no trust downgrade. Existing release gates remain mandatory; this planned scope has no PASS receipt.
+
+## UEI release gate additions (target)
+
+Before marking UEI complete, require documented final architecture and all-path document/public-surface reconciliation, exact source/derived artifact integrity, real native account/HOME/ownership/OS-permission checks, supported-platform containment and offline expiry/revocation/restart, mixed-version/upgrade/downgrade/rollback/restore deny-floor, default/optional-account UX and actual authorized/denied MCP operations. Preserve all existing full real/user E2E and release gates; no source/fixture-only PASS or implicit production approval.

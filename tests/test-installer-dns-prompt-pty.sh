@@ -18,24 +18,17 @@ import time
 root = sys.argv[1]
 script = r"""
 set -euo pipefail
-prompt() {
-  local label="$1" default="$2" var="$3"
-  local value="" prompt_text
-  if [[ -n "$default" ]]; then
-    prompt_text="${label} [${default}]: "
-  else
-    prompt_text="${label}: "
-  fi
-  IFS= read -e -r -p "$prompt_text" value </dev/tty || true
-  printf -v "$var" '%s' "${value:-$default}"
-  if [[ -n "${!var}" ]]; then
-    printf 'RESULT=[%s]\n' "${!var}"
-  else
-    printf 'RESULT=[not configured]\n'
-  fi
-}
+frp_has_tty() { :; }
+"""
+# The function of the installer itself, not a copy of it.
+source = open(os.path.join(root, "install-server.sh"), encoding="utf-8").read()
+found = re.search(r"^prompt\(\) \{\n.*?^\}\n", source, re.M | re.S)
+if not found:
+    raise SystemExit("install-server.sh has no function prompt")
+script += found.group(0) + r"""
 FRP_PUBLIC_HOSTNAME=""
 prompt "Public DNS hostname [optional]" "" FRP_PUBLIC_HOSTNAME
+printf 'RESULT=[%s]\n' "${FRP_PUBLIC_HOSTNAME:-not configured}"
 """
 
 master, slave = pty.openpty()

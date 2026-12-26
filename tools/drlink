@@ -5,7 +5,7 @@ set -euo pipefail
 
 # The private backend RPC is used only by REPL inventory refresh. It must not
 # bypass the canonical grammar through the public frontend.
-if [[ "${1:-}" == "--print-grammar-payload" ]]; then
+if [[ "${1:-}" == "--print-grammar-payload" || "${1:-}" == "--matched" || "${1:-}" == "--approved" ]]; then
   echo "ERROR: that option is not a public Data Relay Link command." >&2
   echo "Use: drlink help commands" >&2
   exit 2

@@ -389,6 +389,7 @@ if ! env \
   FRP_UPDATE_TEST_CURL_LOG="$PAIRED_LOG" \
   FRP_UPDATE_TEST_ARCHIVE="$WORKDIR/paired-server-frp.tar.gz" \
   FRP_UPDATE_TEST_ARCHIVE_SHA="$PAIRED_SHA" \
+  FRP_SHA256_AMD64="$PAIRED_SHA" \
   FRP_UPDATE_TEST_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
   PATH="$WORKDIR/paired-curl-bin:$PATH" \
   "$UPDATE" --role client >"$WORKDIR/paired-client-update.out" 2>&1; then
@@ -418,6 +419,7 @@ auth.method = "token"
 auth.token = "paired-client-token-fixture"
 EOF
 PAIRED_TCP_LOG="$WORKDIR/paired-tcp-curl.log"
+# A Server that publishes another package with a matching checksum list is refused.
 if env \
   FRP_UPDATE_TEST_HARNESS=1 \
   FRP_UPDATE_TEST_MARKER="$MARKER" \
@@ -428,6 +430,25 @@ if env \
   FRP_UPDATE_TEST_CURL_LOG="$PAIRED_TCP_LOG" \
   FRP_UPDATE_TEST_ARCHIVE="$WORKDIR/paired-server-frp.tar.gz" \
   FRP_UPDATE_TEST_ARCHIVE_SHA="$PAIRED_SHA" \
+  FRP_UPDATE_TEST_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
+  PATH="$WORKDIR/paired-curl-bin:$PATH" \
+  "$UPDATE" --role client >"$WORKDIR/paired-other-update.out" 2>&1; then
+  fail "a package other than the tested one was installed from the paired Server"
+fi
+grep -q 'FAILURE_CLASS=INTEGRITY_FAILED' "$WORKDIR/paired-other-update.out" || fail "other package: failure class"
+[[ "$("$PAIRED_TCP/usr/local/bin/frpc" --version)" == *"0.70.0"* ]] || fail "other package: the installed program changed"
+pass "AGENT_FRP_UPDATE_REFUSES_A_PACKAGE_THAT_IS_NOT_THE_TESTED_ONE"
+if env \
+  FRP_UPDATE_TEST_HARNESS=1 \
+  FRP_UPDATE_TEST_MARKER="$MARKER" \
+  FRP_DEPLOY_TEST_ROOT="$PAIRED_TCP" \
+  FRP_CLIENT_TEST_ROOT="$PAIRED_TCP" \
+  FRP_UPDATE_ROOT="$PAIRED_TCP" \
+  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
+  FRP_UPDATE_TEST_CURL_LOG="$PAIRED_TCP_LOG" \
+  FRP_UPDATE_TEST_ARCHIVE="$WORKDIR/paired-server-frp.tar.gz" \
+  FRP_UPDATE_TEST_ARCHIVE_SHA="$PAIRED_SHA" \
+  FRP_SHA256_AMD64="$PAIRED_SHA" \
   FRP_UPDATE_TEST_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
   PATH="$WORKDIR/paired-curl-bin:$PATH" \
   "$UPDATE" --role client >"$WORKDIR/paired-tcp-update.out" 2>&1; then
@@ -869,7 +890,11 @@ ROLE_LOCK_READY="$WORKDIR/shared-host-role.ready"
   flock -n 9
   chmod 600 "$ROLE_LOCK"
   : >"$ROLE_LOCK_READY"
-  sleep 2
+  # Held until both updates have been refused, however long they take to start.
+  for _ in $(seq 1 6000); do
+    [[ ! -f "$ROLE_LOCK_READY" ]] && break
+    sleep 0.05
+  done
 ) &
 role_lock_holder=$!
 for attempt in $(seq 1 100); do
@@ -888,7 +913,7 @@ for update_tree in "$L" "$L_AGENT"; do
     FRP_UPDATE_HOOK_SKIP_SYSTEMD=0 \
     DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
     "$UPDATE" --check >"$L_OUT" 2>&1; then
-    wait "$role_lock_holder"
+    rm -f "$ROLE_LOCK_READY"; wait "$role_lock_holder"
     fail "FRP update bypassed a concurrent shared host-role operation for $update_tree"
   fi
   grep -Eq 'another Server or Agent .* already running' "$L_OUT" || {
@@ -896,6 +921,7 @@ for update_tree in "$L" "$L_AGENT"; do
     fail "FRP update did not report the shared host-role lock conflict for $update_tree"
   }
 done
+rm -f "$ROLE_LOCK_READY"
 wait "$role_lock_holder"
 python3 - "$ROLE_LOCK" <<'PY'
 import os, stat, sys
@@ -919,32 +945,37 @@ if env \
   "$UPDATE" --check >"$WORKDIR/case-l-directory-lock.out" 2>&1; then
   fail "FRP update bypassed the portable shared host-role directory lock"
 fi
-grep -q 'shared host-role directory lock exists' "$WORKDIR/case-l-directory-lock.out" || {
+grep -q 'another Server or Agent installation/update holds' "$WORKDIR/case-l-directory-lock.out" || {
   cat "$WORKDIR/case-l-directory-lock.out" >&2
   fail "FRP update did not report portable shared lock contention"
 }
 rm -rf "$ROLE_DIR_LOCK"
 mkdir "$ROLE_DIR_LOCK"
 printf '99999999\n' >"$ROLE_DIR_LOCK/pid"
-if env \
-  FRP_UPDATE_TEST_HARNESS=1 \
-  FRP_UPDATE_TEST_MARKER="$MARKER" \
-  FRP_DEPLOY_TEST_ROOT="$L" \
-  FRP_CLIENT_TEST_ROOT="$L" \
-  FRP_UPDATE_ROOT="$L" \
-  FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
-  FRP_UPDATE_HOOK_FORCE_DIRECTORY_LOCK=1 \
-  DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
-  "$UPDATE" --check >"$WORKDIR/case-l-stale-lock.out" 2>&1; then
-  fail "FRP update removed a stale portable role lock without operator review"
-fi
-grep -q 'shared host-role directory lock exists' "$WORKDIR/case-l-stale-lock.out" || {
-  cat "$WORKDIR/case-l-stale-lock.out" >&2
-  fail "FRP update did not explain fail-closed stale lock handling"
-}
-[[ -d "$ROLE_DIR_LOCK" && "$(cat "$ROLE_DIR_LOCK/pid")" == 99999999 ]] ||
-  fail "FRP update modified the stale directory lock"
-rm -rf "$ROLE_DIR_LOCK"
+# The lock of a killed owner is taken over, by one of several that wait for it.
+winners="$WORKDIR/case-l-winners"
+: >"$winners"
+waiting=()
+for n in 1 2 3 4 5 6; do
+  ROLE_LOCK="$ROLE_LOCK" bash -c '
+    . "$1/lib/frp-common.sh"
+    frp_acquire_host_role_directory_lock "$ROLE_LOCK" 2>/dev/null || exit 0
+    echo "$$" >>"$2"
+    while [[ -f "$2" ]]; do sleep 0.05; done
+    frp_release_host_role_directory_lock "$ROLE_LOCK"
+  ' bash "$ROOT" "$winners" &
+  waiting+=("$!")
+done
+# Until all but the winner have given up: how long that takes depends on the machine.
+for _ in $(seq 300); do
+  [[ -s "$winners" && "$(jobs -rp | wc -l)" -le 1 ]] && break
+  sleep 0.1
+done
+[[ "$(wc -l <"$winners")" -eq 1 && "$(cat "$winners")" == "$(cat "$ROLE_DIR_LOCK/pid")" ]] ||
+  fail "the lock of a dead owner went to $(wc -l <"$winners") installers"
+rm -f "$winners"
+wait "${waiting[@]}"
+[[ ! -e "$ROLE_DIR_LOCK" && ! -e "$ROLE_DIR_LOCK.takeover" ]] || fail "the taken lock was not released"
 
 # Run the Server's actual no-flock helper in another process while the updater
 # attempts the same portable lock protocol.
@@ -961,7 +992,7 @@ SERVER_LOCK_READY="$WORKDIR/case-l-server-lock.ready"
   }
   frp_acquire_server_lock || exit 1
   : >"$SERVER_LOCK_READY"
-  sleep 2
+  while [[ -f "$SERVER_LOCK_READY" ]]; do sleep 0.05; done  # held until the check is over
   frp_release_server_lock
 ) &
 SERVER_LOCK_HOLDER=$!
@@ -988,12 +1019,13 @@ if env \
   wait "$SERVER_LOCK_HOLDER" 2>/dev/null || true
   fail "FRP updater bypassed the Server process portable shared lock"
 fi
-grep -qF 'shared host-role directory lock exists' "$WORKDIR/case-l-server-lock.out" || {
+grep -qF 'another Server or Agent installation/update holds' "$WORKDIR/case-l-server-lock.out" || {
   cat "$WORKDIR/case-l-server-lock.out" >&2
   kill "$SERVER_LOCK_HOLDER" 2>/dev/null || true
   wait "$SERVER_LOCK_HOLDER" 2>/dev/null || true
   fail "FRP updater did not report Server portable lock contention"
 }
+rm -f "$SERVER_LOCK_READY"
 wait "$SERVER_LOCK_HOLDER"
 pass "CASE L FRP update joins shared host-role lock"
 
@@ -1012,7 +1044,7 @@ CLIENT_LOCK_READY="$WORKDIR/case-m-agent-lock.ready"
   exec 9>>"$CLIENT_LOCK"
   flock -n 9
   : >"$CLIENT_LOCK_READY"
-  sleep 2
+  while [[ -f "$CLIENT_LOCK_READY" ]]; do sleep 0.05; done  # held until the check is over
 ) &
 client_lock_holder=$!
 for attempt in $(seq 1 100); do
@@ -1021,15 +1053,18 @@ for attempt in $(seq 1 100); do
 done
 [[ -f "$CLIENT_LOCK_READY" ]] || fail "Agent lifecycle lock holder did not start"
 if run_update "$M" --check >"$WORKDIR/case-m.out" 2>&1; then
+  rm -f "$CLIENT_LOCK_READY"
   wait "$client_lock_holder"
   fail "CASE M Agent updater bypassed the Agent lock due to stale Server artifacts"
 fi
 grep -q 'another Data Relay Link Agent management operation is already running' \
   "$WORKDIR/case-m.out" || {
   cat "$WORKDIR/case-m.out" >&2
+  rm -f "$CLIENT_LOCK_READY"
   wait "$client_lock_holder"
   fail "CASE M Agent updater did not use its role-specific lifecycle lock"
 }
+rm -f "$CLIENT_LOCK_READY"
 wait "$client_lock_holder"
 pass "CASE M Agent update stays on Agent lifecycle lock"
 
@@ -1195,6 +1230,7 @@ env FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_TEST_MARKER="$MARKER" \
   IEAP_TEST_URL_LOG="$L_URL_LOG" IEAP_TEST_FRP_FIXTURE="$FRP_FIXTURE" \
   IEAP_TEST_FRP_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
   IEAP_TEST_ADAPTER="$WORKDIR/install-transport-adapter-shim" \
+  FRP_SHA256_AMD64="$(sha256sum "$FRP_FIXTURE" | cut -d" " -f1)" \
   bash -c 'source "$1/lib/frp-client-common.sh"; \
     frp_client_install_grant_python() { printf "%s\n" "$IEAP_TEST_ADAPTER"; }; \
     source "$1/tools/frp-update" --role client' _ "$ROOT" \

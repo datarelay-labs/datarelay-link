@@ -19,6 +19,7 @@ import yaml  # noqa: E402
 import drlink_rule_expiry as rx  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 from drlink_v24_bundle import apply_v24_plan, export_configuration_v24, prepare_v24_plan  # noqa: E402
 
 T0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)

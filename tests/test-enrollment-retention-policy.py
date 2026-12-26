@@ -281,7 +281,7 @@ def test_module_never_substitutes_a_retention_default(tmp: Path) -> None:
         "'frp_port_allocator', sys.argv[1] + '/server/frp-port-allocator.py')\n"
         "alloc = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(alloc)\n"
-        "alloc.issue_bootstrap_ticket(sys.argv[2], sys.argv[3], [], 600, 'no-cfg')\n"
+        "alloc.issue_bootstrap_ticket(sys.argv[2], sys.argv[3], [], 600, 'no-cfg', entry_platform='linux')\n"
     )
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"

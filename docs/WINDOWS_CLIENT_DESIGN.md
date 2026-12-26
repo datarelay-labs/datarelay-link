@@ -2,13 +2,20 @@
 
 FRP pin: **0.71.0** (Windows amd64 zip SHA256 pinned in `lib/frp-common.sh`)
 
+
+## Executor and supervisor follow-up (NRA-3/4, planned)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) establishes a cross-platform executor lifecycle contract with existing Unix process-group/pipe and Windows Job Object paths, account/AI Access constraints, bounded output, cancellation, durable job recovery, and process-tree/handle cleanup. Measure Windows startup/working set, handles and long jobs; decide persistent native executor scope before the integrated candidate is frozen. A full Windows Rust rewrite is conditional on a separate scope decision; PowerShell installation/recovery is retained. Apply focused regressions during development and real native Windows acceptance in the single integrated NRA-6 campaign.
+
+NRA-2B and NRA-4A in the [expanded roadmap](DATA_RELAY_ROADMAP.md) require explicit Windows compatibility design for native Agent transport and bounded worker integration. Retain existing Job Object and PowerShell lifecycle until separately authorized and measured full port (NRA-4B). No alternate privilege, CA/proxy, state or installer contract.
+
 ## Reusable server protocol
 
 Windows does **not** fork enrollment. It reuses:
 
 | Area | Contract |
 | --- | --- |
-| Bootstrap | `POST /bootstrap/redeem` accepts internal `bt1.<id>.<secret>` only. The eight-character root-path locator authorizes first signed claim; the separate enrollment code is released after key binding and signed challenge |
+| Bootstrap | `POST /bootstrap/entry/request` and `/bootstrap/entry/redeem`. The eight-character root-path locator authorizes first signed claim; the separate enrollment code is released after key binding and signed challenge |
 | Enroll | `POST /enroll` — enrollment HMAC or mgmt ECDSA |
 | CA | `GET /ca.crt` — DER SHA-256 pin via `FRP_ALLOCATOR_CA_SHA256` |
 | Token | OpenSSL `Salted__` + PBKDF2-HMAC-SHA256 (200000) + AES-256-CBC |
@@ -22,7 +29,7 @@ Windows does **not** fork enrollment. It reuses:
 | --- | --- | --- |
 | Installer | `bootstrap-client.sh` | `bootstrap-client.ps1` |
 | Paths | `/etc/frp`, `/etc/drlink` | `C:\ProgramData\drlink\` |
-| Process | systemd | background process + optional autostart later |
+| Process | systemd | background process started by a Scheduled Task |
 | machine_id | `/etc/machine-id` or random `client-id` | random id persisted under ProgramData |
 | Crypto CLI | OpenSSL | .NET `System.Security.Cryptography` |
 | HTTPS client | curl `--cacert` | curl.exe when present; else request-local .NET pin |
@@ -51,7 +58,7 @@ Sensitive files: ACL for `SYSTEM` + `Administrators` only.
 
 `set enrollment zero-touch` → platform menu → Linux or Windows (RDP-first).
 
-Fixed Windows entry target: `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)`. Administrator PowerShell with native curl.exe, no client-side DataRelay prerequisite. Public/private HTTPS use the same form. All subsequent artifact downloads, verification, automatic first-claim enrollment and retry belong to Bootstrap. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md); native acceptance pending.
+Windows entry: one PowerShell line issued by the Server with a fixed eight-character target such as `https://remote.xdr.ooo/A3xK9mP2`. It verifies the certificate or the pinned public key of the Server and the SHA-256 of the script before `iex`. Administrator PowerShell with native curl.exe, no client-side DataRelay prerequisite. Public/private HTTPS use the same form. All subsequent artifact downloads, verification, automatic first-claim enrollment and retry belong to Bootstrap. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md); native acceptance pending.
 
 ### Planned Agent-local proxy and installation egress
 
@@ -62,9 +69,9 @@ Reuse curl.exe/PowerShell downloader, existing Windows settings storage and FRP 
 **ENROLL ONCE / RUN MANY TIMES**
 
 - First run: redeem + enroll + write state/config + start drlink-client
-- Later: repeating the same entry command resumes existing identity/config/ports without new enrollment; implementation and native verification pending
+- Later: on an enrolled host the entry command is refused and changes nothing; an installation that stopped after enrollment resumes with the same identity and ports
 
-Autostart (Service / Task Scheduler) is **optional**, not MVP-blocking.
+Autostart is a Scheduled Task that every enrollment with a service creates.
 
 ## CLI interaction contract
 
@@ -72,7 +79,7 @@ Windows uses the same Agent Host public command model as Linux/macOS. The native
 
 ## Security invariants
 
-- No global TLS bypass; fixed entry target has an initial request-local `-k` exception, which does not authenticate the peer. This is a recorded security qualification issue.
+- No TLS bypass. For a private certificate the entry command switches off only the CA check of its one request and accepts only the pinned public key.
 - `/ca.crt` may use one-shot unauthenticated TLS; fingerprint must match
 - All later calls use pinned CA
 - No ticket/token/private key in logs
@@ -86,3 +93,7 @@ Windows uses the same Agent Host public command model as Linux/macOS. The native
 - Mock allocator HTTPS where feasible
 - Linux `./tests/run-all.sh` must remain PASS
 - Native Windows generated entry must match the canonical command fields, with public/private HTTPS and FQDN/IP parity, retry, and automatic first-claim enrollment verified.
+
+## UEI native Windows boundary (target)
+
+Bind approved account identity to an actual Windows token and stable SID/account generation, profile, groups and existing rights. Use the existing Windows executor/Job Object as the native boundary; qualify token/profile loading and descendant containment without password storage or SYSTEM fallback. Account name alone is not an identity proof. Revocation, offline expiry, restart and old backup must preserve the execution floor; unsupported account/token paths fail closed. Windows implementation and actual native evidence are pending, not a Linux parity claim.

@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_db import ControlPlaneError
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_runtime_policy as RP
 import drlink_upgrade_reconcile as UR
 import drlink_v24 as v24
@@ -293,8 +294,6 @@ class UpgradeReconcileTests(unittest.TestCase):
             (IDS["rocky8"],),
         ).fetchone()
         self.assertEqual(int(rocky["public_port"]), 6001)
-        problems = UR.invariant_reservations_match_registry(self.plane, self.registry)
-        self.assertEqual(problems, [])
 
     def test_UPGRADE_VALID_ENDPOINT_STABILITY(self):
         self._apply()

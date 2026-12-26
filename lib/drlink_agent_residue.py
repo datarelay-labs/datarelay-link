@@ -124,7 +124,8 @@ def plan(paths):
             if stat.S_ISDIR(ent.st_mode):
                 if not subdirs or entry.name not in subdirs:
                     raise Protected()
-                scan(entry, subdirs[entry.name])
+                inner = subdirs[entry.name]
+                scan(entry, *(inner if isinstance(inner, tuple) else (inner,)))
             elif allow(entry):
                 add_file(entry)
             else:
@@ -164,8 +165,11 @@ def plan(paths):
     scan(state, lambda p: False)
     scan(logs, lambda p: bool(re.fullmatch(r"frpc(?:\.stdout|\.stderr)?\.log(?:\.[0-9]+)?", p.name)))
     scan(opt, lambda p: False)
+    native = {Path(name).parent.name for name in LIB_FILES if name.startswith("native/")}
     scan(lib, lambda p: p.name in LIB_FILES,
-         {"__pycache__": lambda p: any(
+         {"native": (lambda p: False, dict.fromkeys(
+             native, lambda p: "native/%s/%s" % (p.parent.name, p.name) in LIB_FILES)),
+          "__pycache__": lambda p: any(
              p.name.startswith(name[:-3] + ".") and p.name.endswith(".pyc")
              for name in AGENT_LIB_FILES if name.endswith(".py"))})
 

@@ -26,11 +26,12 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from drlink_control_db import ControlPlaneError, utc_now_iso
+from drlink_control_db import ControlPlaneError, reserve_public_port, utc_now_iso
 from drlink_control_plane import ControlPlane
 import drlink_transitions as _transitions
 
@@ -41,6 +42,8 @@ MGMT_MAC_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 # Tests may assign a callable(stage: str). Production leaves this unset.
 _MIGRATION_CHECKPOINT = None
 LEGACY_CLIENT_METADATA_MARKER = "legacy_v23_client_metadata_migrated"
+# One per policy: the v2.3 files stay on disk, so without it every start would write their rules again.
+LEGACY_POLICY_MARKER = "legacy_v23_policy_migrated:"
 
 
 def _truthy(value: Any) -> bool:
@@ -98,6 +101,51 @@ def is_v24_runtime_projection(
     return False
 
 
+INVENTORY_RECOVERY = "Restore it from a backup: sudo drlink system restore <PATH>"
+
+
+def _has_clients(db_file: Path) -> bool:
+    if not db_file.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            return conn.execute("SELECT 1 FROM clients LIMIT 1").fetchone() is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False  # the caller opens the same database and reports its state
+
+
+def take_over_legacy_inventory(root) -> bool:
+    """Make the registry.json of 2.3 the inventory of this version, once. True when it was taken over.
+
+    Only this file holds the management identity of each Agent; the control database does not. The
+    allocator reads nothing but the new file. Once the hosts are in the control database the old file
+    no longer counts: it can be older than what the Server did since.
+    """
+    from frp_control_locks import durable_replace
+
+    base = Path(root) if root else Path("/")
+    legacy = base / "var/lib/drlink/registry.json"
+    current = base / "var/lib/drlink/runtime/client-inventory.json"
+    if current.exists() or not legacy.is_file() or _has_clients(base / "var/lib/drlink/drlink.db"):
+        return False
+    current.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=current.name + ".", suffix=".tmp", dir=str(current.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(legacy.read_bytes())
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        durable_replace(tmp, current)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return True
+
+
 def load_authoritative_registry(
     root: Optional[str] = None,
     cfg: Optional[dict] = None,
@@ -115,11 +163,14 @@ def load_authoritative_registry(
     candidates.extend(
         [
             base / "var/lib/drlink/runtime/client-inventory.json",
-            base / "var/lib/drlink/registry.json",
         ]
     )
+    # The file of 2.3 counts only until its hosts are in the control database: later it is old.
+    legacy = base / "var/lib/drlink/registry.json"
+    legacy_counts = not _has_clients(base / "var/lib/drlink/drlink.db")
+    if legacy_counts:
+        candidates.append(legacy)
     seen: set[str] = set()
-    last_error = None
     for path in candidates:
         key = str(path)
         if key in seen:
@@ -130,18 +181,13 @@ def load_authoritative_registry(
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            last_error = "registry unreadable at %s: %s" % (path, exc)
-            continue
+            return None, None, "registry unreadable at %s: %s. %s" % (path, exc, INVENTORY_RECOVERY)
         if not isinstance(data, dict):
-            last_error = "registry is not an object at %s" % path
-            continue
+            return None, None, "registry is not an object at %s. %s" % (path, INVENTORY_RECOVERY)
         if "clients" not in data or not isinstance(data.get("clients"), dict):
-            last_error = "registry missing clients object at %s" % path
-            continue
+            return None, None, "registry missing clients object at %s. %s" % (path, INVENTORY_RECOVERY)
         return data, path, None
-    if last_error:
-        return None, None, last_error
-    return None, None, "authoritative registry not found"
+    return None, None, "authoritative registry not found" + ("" if legacy_counts else ". " + INVENTORY_RECOVERY)
 
 
 def registry_endpoint_owners(registry: dict) -> dict[int, dict]:
@@ -569,6 +615,15 @@ def resolve_authoritative_remote_target(
     if target_port < 1 or target_port > 65535:
         raise ControlPlaneError("Service Object '%s' has an invalid port" % service)
 
+    return {"service_object": sobj, "target_port": target_port,
+            **resolve_authoritative_destination(plane, destination=destination,
+                owner_client_id=owner_client_id, destination_client_id=destination_client_id,
+                server_bound_client_id=server_bound_client_id)}
+
+
+def resolve_authoritative_destination(plane, *, destination, owner_client_id,
+                                      destination_client_id=None, server_bound_client_id=None):
+    """Resolve the named destination independently of the Service Object."""
     dest = str(destination or "").strip()
     if not dest:
         raise ControlPlaneError("Remote Service destination is required")
@@ -682,8 +737,6 @@ def resolve_authoritative_remote_target(
             )
 
     return {
-        "service_object": sobj,
-        "target_port": target_port,
         "target_host": target_host,
         "target_mode": target_mode,
         "destination_client_id": bound,
@@ -965,6 +1018,8 @@ def effective_remote_service_status(
     """
     if pub is None:
         return "DEGRADED", "Published Service is missing.", False
+    if "publication_mode" in pub.keys() and pub["publication_mode"] == "fqdn":
+        return "DEGRADED", "Shared web ingress not qualified.", False
     if not pub["enabled"]:
         return "DISABLED", "", False
     dest = str(meta["destination_name"] if meta else "") or ""
@@ -1051,6 +1106,28 @@ def effective_remote_service_status(
     return "DEGRADED", reason, False
 
 
+def _pending_web_registry_conflicts(plane: ControlPlane, registry: dict) -> list[dict]:
+    """A pending FQDN must never acquire an old registry port or alias."""
+    conflicts = []
+    for row in plane.conn.execute(
+        "SELECT client_id,name FROM published_services WHERE publication_mode='fqdn' AND released=0"
+    ):
+        client = (registry.get("clients") or {}).get(row["client_id"]) or {}
+        if not isinstance(client, dict):
+            continue
+        services = client.get("services") or {}
+        if not isinstance(services, dict):
+            continue
+        aliases = {row["name"].casefold(), remote_service_proxy_id(row["name"]).casefold()}
+        for sid, svc in services.items():
+            if not isinstance(svc, dict):
+                continue
+            if str(sid).casefold() in aliases or str(svc.get("name") or "").casefold() in aliases:
+                conflicts.append({"client_id": row["client_id"], "name": row["name"],
+                                  "proxy_id": str(sid), "remote_port": svc.get("remote_port")})
+    return conflicts
+
+
 def preview_upgrade_reconciliation(plane: ControlPlane, registry: dict) -> dict:
     clients = registry.get("clients") if isinstance(registry.get("clients"), dict) else {}
     owners = registry_endpoint_owners(registry)
@@ -1062,6 +1139,7 @@ def preview_upgrade_reconciliation(plane: ControlPlane, registry: dict) -> dict:
     stale_reservations = []
     health_repairs = []
     preserved_endpoints = []
+    pending_web_conflicts = _pending_web_registry_conflicts(plane, registry)
 
     sqlite_ids = {r["id"] for r in plane.conn.execute("SELECT id FROM clients")}
     for cid, rec in clients.items():
@@ -1152,6 +1230,7 @@ def preview_upgrade_reconciliation(plane: ControlPlane, registry: dict) -> dict:
         or duplicate_projections
         or stale_reservations
         or health_repairs
+        or pending_web_conflicts
         or legacy_metadata.get("pending")
     )
     return {
@@ -1168,6 +1247,7 @@ def preview_upgrade_reconciliation(plane: ControlPlane, registry: dict) -> dict:
         "stale_reservations": stale_reservations,
         "health_repairs": health_repairs,
         "preserved_endpoints": preserved_endpoints,
+        "pending_web_conflicts": pending_web_conflicts,
         "legacy_client_metadata": legacy_metadata,
         "has_work": has_work,
         "endpoint_owners": {str(k): v for k, v in owners.items()},
@@ -1216,16 +1296,19 @@ def _import_legacy_service(plane: ControlPlane, client_id: str, sid: str, rec: d
         pub = _published_for(plane, client_id, str(sid).strip().lower())
         if pub is not None:
             with plane.batch():
-                plane.conn.execute(
-                    "INSERT OR REPLACE INTO port_reservations"
-                    "(public_port, client_id, service_id, service_name, released, created_at) "
-                    "VALUES (?, ?, ?, ?, 0, ?)",
-                    (int(remote_port), client_id, pub["id"], pub["name"], utc_now_iso()),
-                )
+                reserve_public_port(plane.conn, int(remote_port), client_id, pub["id"], pub["name"])
 
 
 def _release_stale_port(plane: ControlPlane, port: int, pub=None, meta=None, reason: str = "") -> None:
     with plane.batch():
+        from drlink_web_publication import assert_not_moving
+        for reservation in plane.conn.execute(
+                "SELECT client_id,service_id,service_name FROM port_reservations WHERE public_port=? AND released=0",
+                (port,)):
+            assert_not_moving(plane,owner_id=reservation["client_id"],
+                publication_id=reservation["service_id"],name=reservation["service_name"])
+        if pub is not None:
+            assert_not_moving(plane,owner_id=pub["client_id"],publication_id=pub["id"])
         plane.conn.execute(
             "UPDATE port_reservations SET released = 1 WHERE public_port = ?",
             (port,),
@@ -1649,48 +1732,35 @@ def _rule_service_name(plane: ControlPlane, rule_id: str) -> str:
     return str(sobj["name"]) if sobj else ""
 
 
-def _projection_satisfied(plane: ControlPlane, family: str, rules: list[dict], *, restrictive: bool) -> bool:
-    if not restrictive:
-        return True
+def _legacy_policy_done(plane: ControlPlane, family: str) -> bool:
+    row = plane.conn.execute("SELECT value FROM system_meta WHERE key = ?", (LEGACY_POLICY_MARKER + family,)).fetchone()
+    return row is not None and str(row["value"]) == "1"
+
+
+def _legacy_policy_steps(plane: ControlPlane, registry: dict) -> tuple[Optional[dict], dict]:
+    """What is left of the v2.3 policy migration: the plan and, for each open policy, ``migrate`` or ``adopt``.
+
+    A policy that already has a mode was migrated by a version without the marker, or set by the operator. What it says
+    now is what counts: rules the operator changed, disabled or deleted stay that way.
+    """
     import drlink_v24 as v24
 
-    pol = v24.get_access_policy(plane, family)
-    if pol.get("mode") != "whitelist":
-        return False
-    if str(pol.get("enforcement") or "enabled").lower() != "enabled":
-        return False
-    existing = {
-        str(row["name"])
-        for row in plane.conn.execute("SELECT name FROM policy_rules WHERE plane = ?", (family,))
-    }
-    wanted = {rule["name"] for rule in rules}
-    if existing != wanted:
-        return False
-    for rule in rules:
-        row = plane._get_rule(family, rule["name"])
-        if row is None or not row["enabled"]:
-            return False
-        if _rule_ref_names(plane, row["id"], "rule_sources") != set(rule["sources"]):
-            return False
-        if _rule_ref_names(plane, row["id"], "rule_destinations") != {rule["destination"]}:
-            return False
-        if _rule_service_name(plane, row["id"]) != rule["service"]:
-            return False
-    return True
+    steps = {family: "migrate" if v24.get_access_policy(plane, family).get("mode") is None else "adopt"
+             for family in ("remote", "internet") if not _legacy_policy_done(plane, family)}
+    if not steps:
+        return None, {}
+    try:
+        plan = _plan_legacy_policy(plane, registry)
+    except ControlPlaneError:
+        if "migrate" in steps.values():
+            raise
+        return None, steps  # Unreadable old files do not matter to a policy that no longer comes from them.
+    return plan, {family: step for family, step in steps.items() if plan[family + "_restrictive"]}
 
 
 def legacy_policy_pending(plane: ControlPlane, registry: dict) -> bool:
-    """True when restrictive legacy policy is not yet the canonical projection."""
-    plan = _plan_legacy_policy(plane, registry)
-    if not plan["remote_restrictive"] and not plan["internet_restrictive"]:
-        return False
-    remote_ok = _projection_satisfied(
-        plane, "remote", plan["remote_rules"], restrictive=plan["remote_restrictive"]
-    )
-    internet_ok = _projection_satisfied(
-        plane, "internet", plan["internet_rules"], restrictive=plan["internet_restrictive"]
-    )
-    return not (remote_ok and internet_ok)
+    """True while a restrictive v2.3 policy is not recorded as migrated."""
+    return bool(_legacy_policy_steps(plane, registry)[1])
 
 
 def legacy_restrictive_unmigrated(plane: ControlPlane, family: str) -> bool:
@@ -1698,9 +1768,12 @@ def legacy_restrictive_unmigrated(plane: ControlPlane, family: str) -> bool:
 
     Corrupt or unsupported legacy files are treated as unmigrated so evaluation
     cannot fall open to No Policy ALLOW. After a successful projection the plane
-    mode is whitelist and this latch is not consulted.
+    mode is whitelist and this latch is not consulted. A policy that was migrated
+    and that the operator reset afterwards has no mode by the operator's choice.
     """
     try:
+        if _legacy_policy_done(plane, family):
+            return False
         if family == "remote":
             access = _load_access_state(plane)
             if access is None:
@@ -1795,29 +1868,32 @@ def _apply_rule_set(plane: ControlPlane, family: str, rules: list[dict], *, rest
         _checkpoint("legacy-policy-rule")
 
 
+def _correct_lan_destinations(plane: ControlPlane, rules: list[dict]) -> None:
+    """Earlier 2.4 builds named the Managed Host as destination of a LAN service. Only an otherwise unchanged rule is corrected."""
+    import drlink_v24 as v24
+
+    for rule in rules:
+        old = rule.get("legacy_destination", rule["destination"])
+        row = plane._get_rule("remote", rule["name"])
+        if old == rule["destination"] or row is None:
+            continue
+        if (_rule_ref_names(plane, row["id"], "rule_sources") == set(rule["sources"])
+                and _rule_ref_names(plane, row["id"], "rule_destinations") == {old}
+                and _rule_service_name(plane, row["id"]) == rule["service"]):
+            v24.set_access_rule(plane, "remote", rule["name"], destination=rule["destination"],
+                                enabled=bool(row["enabled"]), oneshot=True)
+
+
 def _apply_legacy_policy(plane: ControlPlane, registry: dict) -> None:
-    plan = _plan_legacy_policy(plane, registry)
-    if _projection_satisfied(
-        plane, "remote", plan["remote_rules"], restrictive=plan["remote_restrictive"]
-    ) and _projection_satisfied(
-        plane, "internet", plan["internet_rules"], restrictive=plan["internet_restrictive"]
-    ):
-        return
-    remote_rules = plan['remote_rules']
-    if any(rule['destination'] != rule.get('legacy_destination', rule['destination']) for rule in remote_rules):
-        historical = [dict(rule, destination=rule.get('legacy_destination', rule['destination']))
-                      for rule in remote_rules]
-        import drlink_v24 as v24
-        remote = v24.get_access_policy(plane, 'remote')
-        if (remote.get('mode') is not None
-                and not _projection_satisfied(plane, 'remote', remote_rules, restrictive=plan['remote_restrictive'])
-                and not _projection_satisfied(plane, 'remote', historical, restrictive=plan['remote_restrictive'])):
-            raise _legacy_policy_error(
-                'Existing Remote Access policy differs from both the canonical and historical migration '
-                'projection. Operator modifications were preserved; review the policy before reconciliation.'
-            )
-    _apply_rule_set(plane, "remote", plan["remote_rules"], restrictive=plan["remote_restrictive"])
-    _apply_rule_set(plane, "internet", plan["internet_rules"], restrictive=plan["internet_restrictive"])
+    plan, steps = _legacy_policy_steps(plane, registry)
+    for family, step in steps.items():
+        if step == "migrate":
+            _apply_rule_set(plane, family, plan[family + "_rules"], restrictive=True)
+        elif family == "remote" and plan is not None:
+            _correct_lan_destinations(plane, plan["remote_rules"])
+        with plane.batch():
+            plane.conn.execute("INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, '1')",
+                               (LEGACY_POLICY_MARKER + family,))
 
 
 def legacy_enrolled_lan_projection_repairs(plane: ControlPlane, registry: dict) -> list:
@@ -1916,6 +1992,8 @@ def apply_upgrade_reconciliation(
     if not isinstance(registry, dict) or not isinstance(registry.get("clients"), dict):
         raise ControlPlaneError("upgrade reconcile: registry is missing a clients object")
     plan = preview_upgrade_reconciliation(plane, registry)
+    if plan["pending_web_conflicts"]:
+        raise ControlPlaneError("Pending FQDN conflicts with legacy registry service; no reconciliation applied")
     policy_pending = legacy_policy_pending(plane, registry)
     legacy_lan_repairs = legacy_enrolled_lan_projection_repairs(plane, registry)
     if not plan["has_work"] and not policy_pending and not legacy_lan_repairs:
@@ -1923,6 +2001,19 @@ def apply_upgrade_reconciliation(
 
     def write():
         with plane.batch():
+            if _pending_web_registry_conflicts(plane, registry):
+                raise ControlPlaneError("Pending FQDN conflicts with legacy registry service; no reconciliation applied")
+            # Ordinary upgrade repair must not interpret a missing legacy
+            # proxy during a retained migration as permission to free its port.
+            from drlink_web_publication import moving
+            retained_owners = registry_endpoint_owners(registry)
+            for sid in moving(plane):
+                source = plane.conn.execute("SELECT client_id,name,public_port FROM published_services WHERE id=?", (sid,)).fetchone()
+                owner = retained_owners.get(source["public_port"]) if source else None
+                if (owner is None or not _semantic_owner_match(plane,
+                        client_id=source["client_id"],service_name=source["name"],registry_owner=owner)):
+                    raise ControlPlaneError("A Remote Service is being moved to a hostname, but its Port is missing "
+                                            "from the registry; finish or cancel the move first")
             clients = registry.get("clients") or {}
             sqlite_ids = {r["id"] for r in plane.conn.execute("SELECT id FROM clients")}
             for cid, rec in clients.items():
@@ -1991,12 +2082,7 @@ def apply_upgrade_reconciliation(
                                             "UPDATE published_services SET public_port = ?, updated_at = ? WHERE id = ?",
                                             (want, utc_now_iso(), canon["id"]),
                                         )
-                                    plane.conn.execute(
-                                        "INSERT OR REPLACE INTO port_reservations"
-                                        "(public_port, client_id, service_id, service_name, released, created_at) "
-                                        "VALUES (?, ?, ?, ?, 0, ?)",
-                                        (want, cid_s, canon["id"], canon["name"], utc_now_iso()),
-                                    )
+                                    reserve_public_port(plane.conn, want, cid_s, canon["id"], canon["name"])
                         continue
                     existing = _published_for(plane, cid_s, str(sid))
                     if existing is None:
@@ -2018,12 +2104,7 @@ def apply_upgrade_reconciliation(
                                     "UPDATE published_services SET public_port = ?, updated_at = ? WHERE id = ?",
                                     (want, utc_now_iso(), existing["id"]),
                                 )
-                                plane.conn.execute(
-                                    "INSERT OR REPLACE INTO port_reservations"
-                                    "(public_port, client_id, service_id, service_name, released, created_at) "
-                                    "VALUES (?, ?, ?, ?, 0, ?)",
-                                    (want, cid_s, existing["id"], existing["name"], utc_now_iso()),
-                                )
+                                reserve_public_port(plane.conn, want, cid_s, existing["id"], existing["name"])
 
             # Exact Server-owned bootstrap registry is the only repair authority.
             apply_legacy_enrolled_lan_projection_repairs(plane, legacy_lan_repairs)
@@ -2097,10 +2178,7 @@ def apply_upgrade_reconciliation(
                     status, reason, _stale = effective_remote_service_status(plane, pub, meta, owners)
                 _apply_health(plane, pub, meta, status, reason)
 
-            from drlink_runtime_policy import build_proxy_map
-
             _apply_legacy_policy(plane, registry)
-            build_proxy_map(plane)
             return {
                 "entity": {"type": "upgrade-reconcile", "id": "control-plane", "name": "control-plane"},
                 "operation": "reconcile",
@@ -2173,30 +2251,6 @@ def reconcile_from_allocator(allocator) -> dict:
         except sqlite3.Error:
             # Cleanup failure must not replace the reconciliation result.
             pass
-
-
-def invariant_reservations_match_registry(plane: ControlPlane, registry: dict) -> list[str]:
-    """Return human-readable violations: active SQLite reservation vs registry owner."""
-    owners = registry_endpoint_owners(registry)
-    problems = []
-    for res in plane.conn.execute("SELECT * FROM port_reservations WHERE released = 0"):
-        try:
-            port = int(res["public_port"])
-        except (TypeError, ValueError):
-            problems.append("non-integer reservation port %r" % res["public_port"])
-            continue
-        owner = owners.get(port)
-        if owner is None:
-            problems.append("active reservation for %s has no registry owner" % port)
-            continue
-        cid = str(res["client_id"] or "")
-        name = str(res["service_name"] or "")
-        if not _semantic_owner_match(plane, client_id=cid, service_name=name, registry_owner=owner):
-            problems.append(
-                "reservation %s sqlite=%s/%s registry=%s/%s"
-                % (port, cid[:8], name, str(owner.get("client_id") or "")[:8], owner.get("service_id"))
-            )
-    return problems
 
 
 # Management authentication / continuity fields live in the allocator inventory
@@ -2574,8 +2628,9 @@ def build_client_inventory_from_control_plane(plane: ControlPlane) -> dict:
         note = str(client["description"] or "")
         services: dict[str, dict] = {}
         for svc in plane.conn.execute(
+            # A name published by hostname is no allocator service; the web manager serves it.
             "SELECT * FROM published_services "
-            "WHERE client_id = ? AND released = 0 ORDER BY name COLLATE NOCASE",
+            "WHERE client_id = ? AND released = 0 AND publication_mode <> 'fqdn' ORDER BY name COLLATE NOCASE",
             (cid,),
         ):
             name = str(svc["name"] or "").strip()

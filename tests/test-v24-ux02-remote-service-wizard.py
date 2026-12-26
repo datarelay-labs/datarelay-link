@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -131,6 +132,18 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
         self.assertIn("Editing existing Remote Service 'ssh'", text)
         self.assertIn("Before\n------", text)
         self.assertIn("After\n-----", text)
+
+    def test_review_says_who_may_connect_after_a_new_destination(self):
+        v24.set_network_object(self.plane, "lan-box", type="ip", value="192.168.219.125", oneshot=True)
+        v24.set_remote_service_agent(self.plane, "ssh", destination="this-host", service="ssh",
+                                     enabled=True, root=self.plane.root, server_reachable=False)
+        with mock.patch.object(v24, "managed_host_address_notice", return_value="Connections go to 198.51.100.8"):
+            _rc, text = _run(self.plane, ["lan-box", "5", "", "y", "3"], name="ssh")
+        self.assertIn("leads to lan-box (ssh) from now on, instead of this-host (ssh)", text)
+        self.assertIn("Who may connect follows the Remote Access Rules for the new destination", text)
+        self.assertIn("Connections go to 198.51.100.8", text)
+        _rc, text = _run(self.plane, ["", "5", "", "y", "3"], name="ssh")
+        self.assertNotIn("Who may connect", text)
 
     def test_unregistered_destination_cancel_leaves_authoritative_state_unchanged(self):
         before_services = self.plane.conn.execute(

@@ -5,6 +5,9 @@
 > **Primary CLI:** `drlink`
 > **Authoritative CLI SSOT:** `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) preserves this CLI information architecture. Native Egress/Management/Agent/File/Process/FRP Access runtime work does not add menus, change authorization, or create public tools. First-batch native MCP is already implemented in a development candidate; actual installed acceptance remains pending.
+
 ## 1. Authority
 
 This document is derived from the v2.4 CLI Master. If this document, older screenshots, tests, examples, or implementation disagree with the Master, the Master wins.
@@ -85,7 +88,7 @@ Agent ConfigurationBundle
 local diagnostics
 ```
 
-Remote Service mutation is local to the owning Agent Host. The Server may inspect Remote Service state but does not mutate it.
+A Remote Service belongs to the Agent Host that publishes it. It is changed there, or from the Server with `set managed-host <HOST> remote-service ...`: that sends a request, and the Agent applies it.
 
 ## 4. Common verbs
 
@@ -106,50 +109,103 @@ Data Relay Link — DRLink Server
 │   ├── Connect New Host
 │   ├── Manage Host
 │   ├── Enrollments
+│   │   ├── List enrollments
+│   │   ├── Create manual enrollment code
+│   │   ├── Create enrollment codes in bulk
+│   │   ├── Revoke active enrollment
+│   │   └── Delete terminal enrollment record
 │   ├── Managed Host Groups
-│   └── Managed Services (all published Remote Services)
+│   │   ├── List Managed Host Groups
+│   │   ├── Create Managed Host Group
+│   │   ├── Show Managed Host Group
+│   │   ├── Manage membership
+│   │   ├── Edit Managed Host Group
+│   │   └── Delete Managed Host Group
+│   └── Managed Services
 │
 ├── 2. Network Objects
 │   ├── Network Objects
-│   └── Network Groups
+│   ├── Create Network Object
+│   ├── Delete Network Object
+│   ├── Network Groups
+│   ├── Create Network Group
+│   └── Delete Network Group
 │
 ├── 3. Service Objects
 │   ├── Service Objects
-│   └── Service Groups
+│   ├── Create Service Object
+│   ├── Delete Service Object
+│   ├── Service Groups
+│   ├── Create Service Group
+│   └── Delete Service Group
 │
 ├── 4. Remote Access
 │   ├── Rules
+│   ├── Create Remote Access rule
+│   ├── Delete Remote Access rule
+│   ├── Enable Enforcement
+│   ├── Disable Enforcement (ALLOW ALL)
 │   └── Test / Explain
 │
 ├── 5. Internet Access
 │   ├── Rules
+│   ├── Create Internet Access rule
+│   ├── Delete Internet Access rule
+│   ├── Enable Enforcement
+│   ├── Disable Enforcement (DENY ALL)
 │   └── Test / Explain
 │
 ├── 6. AI Access
 │   ├── MCP Server Settings
 │   ├── AI Identities
 │   ├── Connect or manage AI Identity
+│   ├── Delete AI Identity
 │   ├── Access Rules
 │   ├── Create or edit Access Rule
+│   ├── Delete Access Rule
 │   ├── Permission Objects / Groups
 │   │   ├── Permission Objects
-│   │   └── Permission Groups
+│   │   ├── Create Permission Object
+│   │   ├── Delete Permission Object
+│   │   ├── Permission Groups
+│   │   ├── Create Permission Group
+│   │   └── Delete Permission Group
 │   ├── Enable Enforcement
-│   ├── Disable Enforcement
+│   ├── Disable Enforcement (DENY ALL)
 │   ├── Access Log
 │   └── Test / Explain
 │
 ├── 7. System
+│   ├── Status
+│   ├── Local execution approval
 │   ├── Server Settings
-│   ├── Configuration (Test / Diff / Apply / Export)
-│   ├── Revisions / Rollback
 │   ├── Backup & Restore
+│   │   ├── Create backup
+│   │   └── Restore backup
 │   ├── Updates
+│   │   ├── Update Data Relay Link
+│   │   ├── Check upstream relay-engine release
+│   │   ├── Update Relay Engine (FRP)
+│   │   ├── Check return to the earlier version
+│   │   └── Return to the earlier version
 │   ├── Diagnostics
+│   │   ├── Run health checks
+│   │   └── Create support bundle
 │   ├── Audit Log
+│   ├── Configuration
+│   │   ├── Test Configuration
+│   │   ├── Diff Configuration
+│   │   ├── Apply Configuration
+│   │   └── Export Configuration
 │   ├── Version Information
 │   ├── Uninstall Data Relay Link
+│   ├── Revisions / Rollback
+│   │   ├── List Revisions
+│   │   ├── Show Revision
+│   │   ├── Compare Revisions
+│   │   └── Rollback to Revision
 │   └── Certificates
+│
 ├── 8. Help
 └── 9. Exit
 ```
@@ -162,26 +218,34 @@ The root must identify the role as `DRLink Server`.
 Data Relay Link — Agent Host
 ├── 1. Remote Services
 │   ├── List Remote Services
-│   ├── Create Remote Service
-│   └── Manage Remote Service
+│   ├── Create or change Remote Service
+│   └── Delete Remote Service
 │
 ├── 2. Agent
+│   ├── Show Agent
 │   ├── Pause
 │   ├── Resume
 │   ├── Restart
-│   ├── Autostart (Show / Enable / Disable)
+│   ├── Autostart
+│   │   ├── Show Autostart
+│   │   ├── Enable Autostart
+│   │   └── Disable Autostart
 │   └── Synchronize Remote Services
 │
 ├── 3. Configuration
-│   ├── Test
-│   ├── Diff
-│   ├── Apply
-│   └── Export
+│   ├── Test Configuration
+│   ├── Diff Configuration
+│   ├── Apply Configuration
+│   └── Export Configuration
 │
 ├── 4. System
 │   ├── Status
 │   ├── Connection Information
 │   ├── Diagnostics
+│   ├── Proxy
+│   ├── Set proxy
+│   ├── Remove proxy
+│   ├── Local execution approval
 │   ├── Support Bundle
 │   ├── Version Information
 │   ├── Updates
@@ -197,9 +261,11 @@ The root and `show status` must identify the role as `Agent Host`.
 Diagnostics, support-bundle human output, menus, help, and errors use the same
 `Agent Host` label. `show agent` is a required read-only Agent Host command.
 
-### Planned minimal proxy UX (2026-12-11)
+### Customer proxy
 
-Existing Enrollment guided menu: optional customer Proxy (default No), URL if Yes; generated command adds downloader proxy option only for selected Agent. Existing deployment mode is read, not changed. Agent Host only: `set proxy <URL>`, `show proxy`, `unset proxy`; use existing verbs, completion, guided authentication, status/diagnostics and lifecycle paths. Mask credentials. No new Server-wide Proxy menu, Internet Access policy wizard, download management menu, or additional proxy product. Preserve default Zero-Touch form. This is a pending roadmap contract; update actual command catalog/help/menu/test oracles only with implementing source.
+Server: one optional question in the existing enrollment wizard. Agent Host only: `set proxy <URL>`,
+`show proxy`, `unset proxy`, in the existing help, completion and lifecycle paths. A login is asked for
+on the Agent Host and never shown. There is no Server-wide proxy menu.
 
 ## 7. Canonical terminology
 
@@ -355,7 +421,7 @@ The canonical setup command is `set mcp-server` (MCP Server Settings): Configure
 
 ### MCP Server Settings and AI Access workflow
 
-The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; only This Server Rules include allowed execution accounts and a default. Managed Hosts keep existing Agent execution with centrally managed AI Access and no additional Agent configuration. System owns shared infrastructure and the local Server execution safety ceiling, not a second independent user-facing account wizard. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. These are target requirements pending exact-candidate implementation and E2E.
+The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; UEI extends execution-account selection to qualified Managed Hosts: configure one existing host default locally, reuse AI Access for authorization, and optionally select another explicitly allowed account. The Linux development source implements this local and Rule account interface; installed and exact-candidate qualification remain pending. System owns shared infrastructure and the host-local execution ceiling; reuse existing guided setup, not a separate policy system. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. Exact-candidate qualification and user E2E remain pending.
 
 
 ```text

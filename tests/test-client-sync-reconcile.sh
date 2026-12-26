@@ -18,6 +18,8 @@ cp "$ROOT/lib/frp-client-common.sh" "$TREE/usr/local/lib/drlink/frp-client-commo
 cp "$ROOT/lib/frp-common.sh" "$TREE/usr/local/lib/drlink/frp-common.sh"
 cp "$ROOT/lib/frp_mgmt_auth.py" "$TREE/usr/local/lib/drlink/frp_mgmt_auth.py"
 cp "$ROOT/lib/frp_health_check.py" "$TREE/usr/local/lib/drlink/frp_health_check.py"
+cp "$ROOT/lib/drlink_agent_proxy.py" "$TREE/usr/local/lib/drlink/drlink_agent_proxy.py"
+cp "$ROOT/lib/drlink_install_transport.py" "$TREE/usr/local/lib/drlink/drlink_install_transport.py"
 if [[ -f "$ROOT/lib/frp-macos.sh" ]]; then
   cp "$ROOT/lib/frp-macos.sh" "$TREE/usr/local/lib/drlink/frp-macos.sh"
 fi
@@ -116,18 +118,6 @@ run_reconcile() {
   local rc=$?
   set -e
   RECONCILE_RC=$rc
-}
-
-run_sync() {
-  local out="$WORKDIR/sync.out" err="$WORKDIR/sync.err"
-  set +e
-  FRP_CLIENT_TOOL_SOURCED=1 bash -c '
-    source "$ROOT/tools/frp-client"
-    frp_client_sync
-  ' >"$out" 2>"$err"
-  local rc=$?
-  set -e
-  SYNC_RC=$rc
 }
 
 hmac_response() {
@@ -319,26 +309,6 @@ grep -q 'FAILURE_CLASS=FRPC_RESTART_FAILED' "$WORKDIR/reconcile.err" || fail "re
 grep -q 'RECOVERY_REQUIRED=YES' "$WORKDIR/reconcile.err" || fail "restart recovery flag"
 pass "RECONCILE_FRPC_RESTART_FAILURE"
 
-# 11/12. explicit sync non-zero and no success line
-write_state ''
-export FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE=1
-run_sync
-unset FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE
-[[ "$SYNC_RC" -ne 0 ]] || fail "explicit sync succeeded on failure"
-if grep -q 'Agent synchronization complete.' "$WORKDIR/sync.out"; then
-  fail "sync printed success after failure"
-fi
-grep -q 'allocator unreachable' "$WORKDIR/sync.err" || fail "sync missing error"
-pass "SYNC_FAILURE_NO_SUCCESS_LINE"
-
-write_state ''
-export FRP_CLIENT_RECONCILE_REGISTRY_IDS='["ssh","web"]'
-run_sync
-unset FRP_CLIENT_RECONCILE_REGISTRY_IDS
-[[ "$SYNC_RC" -eq 0 ]] || fail "explicit sync no-op failed"
-grep -q 'Agent synchronization complete.' "$WORKDIR/sync.out" || fail "sync success line missing"
-pass "SYNC_NO_CHANGE_SUCCESS"
-
 # 13. apply does not continue after required reconcile failure
 write_state ''
 python3 - "$TREE/etc/frp/client-state.json" "$TREE/var/lib/drlink/client-draft.json" <<'PY'
@@ -399,6 +369,55 @@ grep -q 'Allocator contacted : NO' "$WORKDIR/local.out" || fail "local-only cont
 grep -q 'frpc restarted      : NO' "$WORKDIR/local.out" || fail "local-only restarted frpc"
 [[ "$(state_json "state['services']['ssh']['name']")" == "Office SSH" ]] || fail "local name not applied"
 pass "LOCAL_ONLY_APPLY"
+
+# 14b. The host execution approval belongs to the local operator, not to a draft:
+# applying a draft copied before a withdrawal (or before the first approval)
+# must leave the current approval record exactly as it is.
+APPROVED='{"machine_id":"fixture","generation":"'"$(printf 'a%.0s' {1..64})"'","profile":{"fixture":"approved"}}'
+WITHDRAWN='{"machine_id":"fixture","generation":"'"$(printf 'b%.0s' {1..64})"'","profile":null}'
+approval_of() {
+  python3 - "$1" <<'PY'
+import json, sys
+from pathlib import Path
+state = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+print(json.dumps(state['execution_identity'], sort_keys=True) if 'execution_identity' in state else '-')
+PY
+}
+for pair in withdrawn:approved absent:approved approved:absent; do
+  write_state ''
+  python3 - "$TREE/etc/frp/client-state.json" "$TREE/var/lib/drlink/client-draft.json" \
+    "${pair%:*}" "${pair#*:}" "$APPROVED" "$WITHDRAWN" <<'PY'
+import json, sys
+from pathlib import Path
+state_path, draft_path = Path(sys.argv[1]), Path(sys.argv[2])
+records = {'approved': json.loads(sys.argv[5]), 'withdrawn': json.loads(sys.argv[6])}
+state = json.loads(state_path.read_text(encoding='utf-8'))
+draft = json.loads(json.dumps(state))
+draft['services']['ssh']['name'] = 'Office SSH'
+for target, key in ((state, sys.argv[3]), (draft, sys.argv[4])):
+    if key in records:
+        target['execution_identity'] = records[key]
+for path, data in ((state_path, state), (draft_path, draft)):
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+PY
+  EXPECTED="$(approval_of "$TREE/etc/frp/client-state.json")"
+  export FRP_SKIP_CONNECTIVITY_CHECK=1 FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE=1
+  export FRP_CLIENT_CANDIDATE="$TREE/var/lib/drlink/client-draft.json"
+  set +e
+  bash -c '
+    source "$ROOT/tools/frp-client"
+    CANDIDATE_FILE="$FRP_CLIENT_CANDIDATE"
+    frp_apply_candidate
+  ' >"$WORKDIR/approval.out" 2>"$WORKDIR/approval.err"
+  APPROVAL_RC=$?
+  set -e
+  unset FRP_SKIP_CONNECTIVITY_CHECK FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE FRP_CLIENT_CANDIDATE
+  [[ "$APPROVAL_RC" -eq 0 ]] || fail "apply failed for $pair rc=$APPROVAL_RC $(cat "$WORKDIR/approval.err")"
+  [[ "$(state_json "state['services']['ssh']['name']")" == "Office SSH" ]] || fail "draft change not applied for $pair"
+  GOT="$(approval_of "$TREE/etc/frp/client-state.json")"
+  [[ "$GOT" == "$EXPECTED" ]] || fail "draft apply changed execution approval ($pair): $GOT"
+done
+pass "DRAFT_APPLY_KEEPS_EXECUTION_APPROVAL"
 
 # public_hostname: set / change / clear / old-server absent / zero-service
 write_state ''

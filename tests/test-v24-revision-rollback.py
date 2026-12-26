@@ -19,7 +19,8 @@ import drlink_control_cli as cli
 import drlink_v24 as v24
 import frp_ctl_grammar as grammar
 from drlink_control_plane import ControlPlane
-from drlink_v24_bundle import apply_v24_plan, prepare_v24_plan
+import product_fixtures  # noqa: E402,F401
+from drlink_v24_bundle import apply_v24_plan, export_configuration_v24, prepare_v24_plan
 
 
 class TTYInput(io.StringIO):
@@ -128,6 +129,67 @@ class RevisionRollbackContract(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("Rollback result: NO CHANGE", out)
         self.assertEqual(self.plane.current_revision(), 4)
+
+    def _bundle(self):
+        return "\n".join(line for line in export_configuration_v24(self.plane).splitlines() if "revision:" not in line.lower())
+
+    def _roll_back(self, revision):
+        before = self._bundle()
+        rc, out, err = self._dispatch(["system", "rollback", str(revision)], TTYInput("y\n" * 5))
+        self.assertEqual(rc, 0, err + out)
+        self.assertIn("Rollback result: APPLIED", out)
+        self.assertNotEqual(self._bundle(), before)
+
+    def _access(self):
+        for name, value in (("office", "192.0.2.1"), ("server", "192.0.2.2")):
+            v24.set_network_object(self.plane, name, type="ip", value=value, oneshot=True)
+        v24.set_service_object(self.plane, "web", type="tcp", port=8080, oneshot=True)
+        v24.set_access_rule(self.plane, "remote", "visitors", mode="whitelist", source="office", destination="server",
+                            service="web", enabled=True, oneshot=True, confirm=True)
+        self.plane.set_ai_principal("ops", enabled=True)
+        self.plane.conn.execute("UPDATE ai_principals SET credential_status='verified'")
+        self.plane.conn.commit()
+        v24.set_permission_object(self.plane, "run", permissions=["command-exec"], oneshot=True)
+        v24.set_ai_access_rule(self.plane, "ops-run", mode="whitelist", source="ops", destination="server:self",
+                               permission="run", enabled=True, oneshot=True, confirm=True)
+        return self.plane.current_revision(), self._bundle()
+
+    def test_rolling_back_a_replaced_object_removes_the_new_one(self):
+        revision, before = self._access()
+        v24.set_network_object(self.plane, "branch", type="ip", value="192.0.2.9", oneshot=True)
+        v24.set_network_group(self.plane, "offices", members=["branch"], oneshot=True)
+        v24.set_access_rule(self.plane, "remote", "visitors", source="offices", oneshot=True, confirm=True)
+        self._roll_back(revision)
+        self.assertEqual(self._bundle(), before)
+
+    def test_one_bundle_replaces_an_object_and_removes_the_old_one(self):
+        self._access()
+        plan = prepare_v24_plan(self.plane, """configurationBundle:
+  context: server
+  networkObjects:
+    - {name: branch, type: ip, value: 192.0.2.9}
+    - {name: office, state: absent}
+  remoteAccess:
+    mode: whitelist
+    enforcement: enabled
+    rules:
+      - {name: visitors, source: branch, destination: server, service: web, enabled: true}
+""")
+        self.assertEqual(apply_v24_plan(self.plane, plan, confirm=True).get("status"), "APPLIED")
+        self.assertIsNone(self._object_value("office"))
+        self.assertEqual(self._object_value("branch"), "192.0.2.9")
+
+    def test_rolling_back_takes_later_additions_to_a_rule_away(self):
+        revision, before = self._access()
+        for change in (
+                lambda: v24.set_access_rule(self.plane, "remote", "visitors", expires="24h", oneshot=True, confirm=True),
+                lambda: v24.set_service_object(self.plane, "web", type="tcp", port=8080, application="http", oneshot=True),
+                lambda: v24.set_ai_access_rule(self.plane, "ops-run", expires="24h", job_timeout_seconds=60,
+                                               execution={"mode": "host-default"}, oneshot=True, confirm=True)):
+            change()
+            self.assertNotEqual(self._bundle(), before)
+            self._roll_back(revision)
+            self.assertEqual(self._bundle(), before)
 
     def test_policy_reset_rollback_uses_apply_safety_pipeline(self):
         v24.set_network_object(

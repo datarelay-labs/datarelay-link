@@ -40,11 +40,14 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "frp_version_identity.py",
     "frp_cli_final_commands.json",
     "frp_service_profiles.py",
+    "drlink_cli.py",
+    "drlink_cli_json.py",
     "frp_ctl_repl.py",
     "frp_control_locks.py",
     "frp_infrastructure_ports.py",
     "drlink_qualified_artifacts.py",
     "drlink_ai_agent.py",
+    "drlink_mcp_full_control.py",
     "drlink_agent_jobs.py",
     "drlink_agent_lifecycle.py",
     "drlink_control_db.py",
@@ -64,6 +67,7 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "drlink_v24_wizard.py",
     "drlink_v24_runtime.py",
     "drlink_frpc_supervisor.py",
+    "frp_frontend.py",
     "drlink_v24_ai_identity.py",
     "drlink_configuration_bundle.py",
     "drlink_mcp_tls.py",
@@ -72,11 +76,20 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "drlink_agent_payload.py",
     "drlink_agent_residue.py",
     "drlink_mcp_runtime.py",
+    "drlink_web_publication.py",
+    "drlink_web_agent.py",
+    "drlink_web_files.py",
+    "drlink_dns.py",
+    "drlink_web_check.py",
+    "drlink_web_names.py",
+    "frp_service_accounts.py",
 )
 
 # Subset used for live lineage proof. A mismatch here is a release blocker
 # even if SOURCE_HEAD metadata claims the current commit.
 AGENT_CRITICAL_LINEAGE_FILES: tuple[str, ...] = (
+    "drlink_ai_agent.py",
+    "drlink_mcp_full_control.py",
     "drlink_control_cli.py",
     "drlink_agent_lifecycle.py",
     "drlink_v24.py",
@@ -87,6 +100,7 @@ AGENT_CRITICAL_LINEAGE_FILES: tuple[str, ...] = (
     "drlink_v24_wizard.py",
     "drlink_v24_runtime.py",
     "drlink_frpc_supervisor.py",
+    "frp_frontend.py",
     "drlink_configuration_bundle.py",
     "drlink_mgmt_sync.py",
     "drlink_agent_proxy.py",
@@ -154,29 +168,4 @@ def verify_payload_match(source_lib: Path, dest_lib: Path) -> list[str]:
             problems.append(
                 "%s source=%s installed=%s" % (name, source_hashes[name], dest_hashes[name])
             )
-    return problems
-
-
-def verify_installed_lineage(libdir: Path, source_lib: Path | None = None) -> list[str]:
-    problems: list[str] = []
-    missing = _require_files(libdir, AGENT_LIB_FILES)
-    if missing:
-        return ["missing: %s" % ", ".join(missing)]
-    live = hash_lib_files(libdir, AGENT_LIB_FILES)
-    manifest_path = libdir / RUNTIME_MANIFEST_NAME
-    if manifest_path.is_file():
-        try:
-            recorded = json.loads(manifest_path.read_text(encoding="utf-8")).get("files") or {}
-        except json.JSONDecodeError:
-            recorded = {}
-        for name in AGENT_CRITICAL_LINEAGE_FILES:
-            expected = recorded.get(name)
-            if not expected:
-                problems.append("%s missing from runtime manifest" % name)
-            elif expected != live.get(name):
-                problems.append(
-                    "%s live=%s manifest=%s" % (name, live.get(name), expected)
-                )
-    if source_lib is not None:
-        problems.extend(verify_payload_match(source_lib, libdir))
     return problems

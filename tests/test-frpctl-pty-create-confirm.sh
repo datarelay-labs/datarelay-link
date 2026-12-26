@@ -77,7 +77,7 @@ env["FRP_SKIP_SYSTEMD"] = "1"
 env.pop("FRP_CTL_TEST_INPUT", None)
 env.pop("FRP_CTL_DRY_RUN", None)
 
-CONFIRM = b"Create this Agent setup? [Y/n]:"
+CONFIRM = b"Who may connect"        # the last line of the Review; its menu follows
 PROMPT = b"drlink> "
 
 def run_session(answers_after_confirm, label):
@@ -116,32 +116,39 @@ def run_session(answers_after_confirm, label):
     def send(data):
         os.write(master, data)
 
-    if not read_until(lambda b: PROMPT in b, timeout=6.0):
+    if not read_until(lambda b: PROMPT in b, timeout=30.0):
         os.kill(pid, 9)
         raise SystemExit("%s: no initial prompt: %r" % (label, buf[-400:]))
 
-    # Guided Zero-Touch: Linux -> name -> blank note -> blank customer proxy
-    # (Direct) -> SSH only -> default port
+    # Guided Zero-Touch: Linux -> name -> blank note -> refused, then blank customer
+    # proxy (Direct) -> 1 hour -> SSH -> default port
     send(b"set enrollment zero-touch\n")
     steps = [
         (b"Platform", b"1\n"),
         (b"Managed Host name:", b"pty-confirm\n"),
         (b"Description", b"\n"),
-        (b"Customer proxy URL", b"\n"),
-        (b"SSH only", b"1\n"),
+        # A refused address is asked again at once, not after every other question.
+        (b"Customer proxy URL", b"http://user:word@proxy.example:3128\n"),
+        (b"must not contain credentials", b"proxy.example\n"),
+        (b"Only a plain http://", b"\n"),
+        (b"stays valid for [1h]:", b"\n"),
+        (b"Select one or more", b"1\n"),
         (b"SSH port", b"\n"),
     ]
     for needle, reply in steps:
-        if not read_until(lambda b, n=needle: n in b, timeout=6.0):
+        if not read_until(lambda b, n=needle: n in b, timeout=30.0):
             os.kill(pid, 9)
             raise SystemExit("%s: missing %r in %r" % (label, needle, buf[-600:]))
         send(reply)
 
-    if not read_until(lambda b: CONFIRM in b, timeout=8.0):
+    if not read_until(lambda b: CONFIRM in b, timeout=30.0):
         os.kill(pid, 9)
         raise SystemExit("%s: missing confirm prompt: %r" % (label, buf[-800:]))
+    if not read_until(lambda b: b"? Help\r\nSelect: " in b[b.index(CONFIRM):], timeout=30.0):
+        os.kill(pid, 9)
+        raise SystemExit("%s: missing Review menu: %r" % (label, buf[-800:]))
     send(answers_after_confirm)
-    read_until(lambda b: b.count(PROMPT) >= 2, timeout=8.0)
+    read_until(lambda b: b.count(PROMPT) >= 2, timeout=30.0)
     send(b"exit\n")
     time.sleep(0.25)
     try:
@@ -150,11 +157,12 @@ def run_session(answers_after_confirm, label):
         pass
     text = buf.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
     collapsed = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
-    same = "Create this Agent setup? [Y/n]: drlink>" in collapsed.replace(" ", " ")
+    after = collapsed[collapsed.index(CONFIRM.decode()):]
+    same = "Select: drlink>" in after
     # Also catch prompt glued with optional spaces but no newline.
-    glued = bool(re.search(r"Create this Agent setup\? \[Y/n\]: *drlink>", collapsed))
-    # Confirm the REPL prompt after the confirm line starts on a new line.
-    new_line = bool(re.search(r"Create this Agent setup\? \[Y/n\]:.*\n(?:.*\n)*drlink>", collapsed))
+    glued = bool(re.search(r"Select: *\S* *drlink>", after))
+    # Confirm the REPL prompt after the Review starts on a new line.
+    new_line = bool(re.search(r"\ndrlink>", after))
     Path(work, label + ".out").write_text(collapsed, encoding="utf-8")
     return {
         "label": label,
@@ -165,17 +173,16 @@ def run_session(answers_after_confirm, label):
         "text": collapsed,
     }
 
-results = [
-    run_session(b"Y\n", "confirm-Y"),
-    run_session(b"\n", "confirm-default"),
-]
+results = [run_session(b"1\n", "apply"), run_session(b"3\n", "cancel")]
+if [item["created"] for item in results] != [True, False]:
+    raise SystemExit("Apply must issue one command and Cancel none: %r" % [item["text"][-600:] for item in results])
 for item in results:
     if item["same"]:
         raise SystemExit("%s: CONFIRM_PROMPT_AND_REPL_SAME_LINE text=%r" % (item["label"], item["text"][-500:]))
     if not item["new_line"]:
         raise SystemExit("%s: REPL_PROMPT_STARTS_NEW_LINE failed text=%r" % (item["label"], item["text"][-500:]))
-print("PTY_CONFIRM_Y_NEWLINE=PASS")
-print("PTY_CONFIRM_DEFAULT_NEWLINE=PASS")
+print("PTY_APPLY_NEWLINE=PASS")
+print("PTY_CANCEL_NEWLINE=PASS")
 print("REPL_PROMPT_STARTS_NEW_LINE=PASS")
 PY
 
@@ -187,7 +194,7 @@ set +e
 direct_rc=$?
 set -e
 [[ "$direct_rc" -ne 0 ]] || fail "direct guided invocation unexpectedly succeeded"
-if grep -q 'Create this Agent setup? [Y/n]: drlink>' "$WORKDIR/direct.out" "$WORKDIR/direct.err"; then
+if grep -q 'Select: *drlink>' "$WORKDIR/direct.out" "$WORKDIR/direct.err"; then
   fail "direct command glued REPL prompt"
 fi
 # A direct guided invocation must never print the persistent REPL prompt.

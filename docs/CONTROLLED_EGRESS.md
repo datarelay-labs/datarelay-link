@@ -5,6 +5,13 @@
 > **Policy model:** deny-by-default WHITELIST Internet Access policy using the shared v2.4 control plane
 > **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
+
+## Unified Native Egress data plane (NRA-1 / NRA-1A)
+
+The first-batch candidate `c1414072` integrates the existing bounded Rust async Worker, private descriptor handoff, native public TCP accept and bounded HTTP framing/exact body/spool I/O. HTTP forwards one framed request and hands off the response direction; CONNECT and Fixed TCP hand off duplex streams. The legacy mode remains the installed default/explicit rollback; worker selection verifies trusted packaged assets and fails closed. This is source/package evidence, not installed qualification.
+
+The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) requires NRA-1A to complete bounded asynchronous validated-IP connection racing (replace per-candidate Python threads and polling), cancellation/loser closure and CONNECT ClientHello framing/parsing work in the existing runtime. DNS/SSRF and canonical hostname/SNI binding, policy/revision/revocation, exact connected kernel peer and audit remain Python authority. Preserve all request/body/spool limits, TLS passthrough and protocol semantics; no re-resolution, implicit fallback or new public listener. Management TLS Installation Grant Relay stays on its current path unless the conditional NRA-5A design preserves its existing grant/trust/endpoint contracts. Qualify actual full-path TCP/TLS CPU/GiB, throughput, latency and failure cases only after expanded implementation; historical relay-only metrics are not installed capacity.
+
 ## 1. Purpose
 
 Internet Access is Data Relay Link's controlled outbound connectivity plane.
@@ -65,9 +72,9 @@ Keep the base agentless HTTP/HTTPS product and its source selectors unchanged. T
 
 **Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust.
 
-Use existing management HTTPS ingress in either deployment mode and a minimal transport to the existing engine, proven with an actual customer CONNECT proxy when configured. No separate reverse file relay or new public forward proxy listener. The native package manager owns dependency selection and metadata/signature validation. Apply relay settings only to installer-owned download processes; ordinary apps, user Internet Access and local services are unaffected. Revoke and close temporary sessions on completion, cancellation, expiry or revocation. Do not fall back to direct external downloads. The actual data connection must authenticate the grant, not merely the grant creation request; server-authorized repository scope and existing protections apply to each connection. Installation grant is independent of ordinary Internet Access activation or policy mode and must not alter that policy. **Implementation gap (PR #344, inspected 2026-12-12 at `7db0fc9e`):** Server-local Agent/FRP artifacts and enrolled product update already exist. The signed Agent grant API and shell helper exist but the dependency installer does not call the helper; pre-enrollment authorization without Python is missing. The current grant returns the existing HTTP Egress listener and creates observed-source-IP Internet Access rules; these are not a qualified same-management-endpoint transport or per-session authorization across shared NAT. The API accepts repository endpoints from the caller, and currently requires WHITELIST mode. Resolve these gaps in the existing IE-1/IE-2 work, not by enabling ordinary Internet Access or exposing another port. No runtime or E2E completion is inferred from this design.
+Use existing management HTTPS ingress in either deployment mode and a minimal transport to the existing engine, proven with an actual customer CONNECT proxy when configured. No separate reverse file relay or new public forward proxy listener. The native package manager owns dependency selection and metadata/signature validation. Apply relay settings only to installer-owned download processes; ordinary apps, user Internet Access and local services are unaffected. Revoke and close temporary sessions on completion, cancellation, expiry or revocation. Do not fall back to direct external downloads. The actual data connection must authenticate the grant, not merely the grant creation request; server-authorized repository scope and existing protections apply to each connection. Installation grant is independent of ordinary Internet Access activation or policy mode and must not alter that policy. The installer uses the helper of section 2.3 for its package manager steps.
 
-See roadmap IE-1/2 and deployment modes; this is planned, not yet supported.
+See deployment modes for the ports of each mode.
 
 ### 2.3 Implemented grant API and Agent helper (IE-1/IE-2)
 
@@ -82,9 +89,9 @@ POST /v1/install-grant/close  {"grant_id": "ig_..."}
 
 Both operations carry the standard management signature, timestamp and nonce, so an unsigned or replayed request is refused and changes nothing. The Server binds the grant to the Agent identity that signed the request and to the source address it actually observed; a grant cannot be closed by another identity.
 
-A grant is stored in the authoritative Internet Access policy (section 3), not in `egress-control.json`: for each requested repository endpoint the Server creates one run-owned Host object for the observed `/32` source, one exact-FQDN object, and one enabled allow rule (`igrant-<id>-<n>`, tcp, port 80 or 443), plus a `0600` record in `install-grants.json` beside the control database. Rules are enabled last, so a partly built grant never allows traffic, and the policy mode is never changed: a grant is refused unless Internet Access is already in WHITELIST mode. Every other destination, port, protocol and source stays at the engine's default DENY. One holder has at most one active grant, grants expire (default 900 s, maximum 3600 s), and expiry, completion, cancellation or revocation removes the grant's own rules and objects; expired grants are closed by the next signed management request (at most every 15 s) and when a new grant is opened. Existing objects and rules are never modified.
+A grant is a record of its own, in `install-grants.json` (mode `0600`) beside the control database. It creates no object and no Internet Access rule, and it does not depend on the policy mode. It names the holder, the repository endpoints out of the list that the Server permits, and the end of its validity; the Server keeps only a digest of the session secret that it returned. Each connection of the installer goes through the management address, proves the secret and names one endpoint of the grant; everything else is refused. One holder has at most one active grant, grants expire (default 900 s, maximum 3600 s), and completion, cancellation or revocation ends the grant and its open connections.
 
-This section describes the grant API and Agent helper only. The Server API and Agent-side helper (`frp_client_install_grant_run`, which opens a grant, runs one command with the endpoint as its process environment and closes the grant) are implemented and tested. The installer and update flows do not call the helper yet; wiring it into the package-manager steps is the planned IE roadmap item in section 2.2 and has not been run on a real restricted network.
+The installer and the update run their package manager steps through the Agent-side helper (`frp_client_install_grant_run`): it opens a grant, runs one command with the endpoint as its process environment, and closes the grant. Without a grant the step is refused; there is no direct download.
 
 The Agent uses the grant only for installer-owned download processes: the response carries the Server's existing Egress listener endpoint, which is applied as process environment for those commands and nothing else. No OS-wide proxy setting is written, the endpoint never carries credentials, and a refused or unusable grant stops the download instead of falling back to a direct route.
 
@@ -201,6 +208,8 @@ The base agentless HTTP/HTTPS proxy observes network source identity. Per-host c
 
 A Managed Host source selector is therefore address-backed, not cryptographic. It matches only when the proxy peer source IP equals an eligible active address reported for that Managed Host. Because Internet Access is WHITELIST-only, an unprovable or NAT-translated Managed Host source does not match and is denied. Use an IP/CIDR selector for the proxy-visible source when that topology must be represented explicitly.
 
+Several Managed Hosts behind one router have the same address. The proxy cannot tell them apart, so a Rule matches there only when its sources name every Managed Host that the Server knows under that address, or the address itself.
+
 ## 6. HTTP
 
 For approved HTTP requests:
@@ -257,6 +266,15 @@ does not indicate that the TLS identity policy was relaxed or bypassed.
 ## 9. ECH
 
 If Encrypted ClientHello prevents required destination/SNI validation in a security path that depends on it, the connection must not silently bypass the check. The implementation may deny the affected connection unless another verified binding mechanism is available.
+
+The Egress refuses every TLS start with the ECH extension, also when a browser sends it only as a placeholder
+("GREASE"). The browser shows a closed connection although `test internet-access` allows the destination. The
+connection log then says `"tls_problem": "ECH present"`. Switch it off for browsers behind this Egress:
+
+| Browser | Policy |
+|---|---|
+| Chrome, Edge | `EncryptedClientHelloEnabled` = false |
+| Firefox | `DisableEncryptedClientHello` = true |
 
 ## 10. DNS resolution
 
@@ -382,9 +400,9 @@ Fixed TCP cannot bypass unsafe destination checks or the effective Internet Acce
 
 Canonical behavior:
 
-> **Policy changes apply immediately to new connections.**
+> **A policy change applies at once: to new connections, and to open ones that it no longer allows.**
 
-An existing established proxy/TCP connection is not implicitly terminated solely because a later policy edit would deny a new connection.
+An open connection through Internet Access or Fixed TCP that the changed policy does not allow is ended with `POLICY_REVOKED`. The end of a rule's validity alone does not end a connection that it admitted.
 
 ## 19. Rule creation safety
 
@@ -584,3 +602,7 @@ protected host configured with standard proxy settings pointing to Data Relay Li
 For APT specifically, qualify a real repository/update workflow using explicitly allowed repository FQDNs. Do not use broad wildcard authorization merely to obtain PASS. Use strict update failure semantics such as `apt-get -o APT::Update::Error-Mode=any update`; if that option is unavailable, explicitly detect any failed required index and count it as FAIL even when APT exits 0. Remove at least one destination actually required by that update path, correlate the failed required index with the Data Relay Link proxy DENY audit, then restore that destination and prove recovery.
 
 The distinct outbound Fixed TCP listener remains an unqualified architecture target for proxy-unaware applications (section 17); it is not an alternative to the mandatory HTTP/HTTPS proxy-aware application qualification above.
+
+## UEI separation from Internet Access (target)
+
+Retain current Internet Access policy and native Egress runtime independently from AI execution readiness. An AI execution account uses the OS and configured network rights; Internet Access does not itself grant Command/File/Process/Job access. UEI failure or incompatible peer must not disable existing Internet Access.

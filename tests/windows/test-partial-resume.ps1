@@ -35,13 +35,13 @@ try {
     New-Item -ItemType Directory -Path (Get-FrpBinDir) -Force | Out-Null
     Set-Content -LiteralPath (Get-FrpFrpcPath) -Value 'dummy'
     $rc = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' `
-        -CaSha256 ('0' * 64) -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload
+        -CaSha256 ('0' * 64) -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload
     Assert-FrpEqual 0 $rc 'resume succeeds'
     Assert-FrpEqual 'installed' (Get-FrpInstallStatus) 'installed after resume'
     Assert-FrpEqual $mid (Get-FrpOrCreateClientId) 'same client id'
 
     $rc2 = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' `
-        -CaSha256 ('0' * 64) -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload
+        -CaSha256 ('0' * 64) -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload
     Assert-FrpEqual 2 $rc2 'refuse re-ticket when installed'
 
     Write-FrpTestPass 'test-partial-resume'

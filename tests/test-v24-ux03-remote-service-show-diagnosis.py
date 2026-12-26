@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -32,6 +33,14 @@ def _row(**kw):
     return base
 
 
+class _EmptyCursor:
+    def __iter__(self):
+        return iter(())
+
+    def fetchone(self):
+        return None
+
+
 class _Conn:
     """Read-only fake: returns one row and records every statement."""
 
@@ -41,13 +50,22 @@ class _Conn:
 
     def execute(self, sql, params=()):
         self.statements.append(sql)
+        if "FROM agent_object_catalog" in sql or "request_receipts" in sql:
+            # No catalog row, no failed request and no pending web reservation in this legacy-service
+            # fixture. The result is both iterated (pending-web scan) and fetchone()d
+            # (connection display), like a real empty cursor.
+            return _EmptyCursor()
         return SimpleNamespace(fetchone=lambda: self.row)
 
 
 class RemoteServiceShowDiagnosisTests(unittest.TestCase):
     def _show(self, row, *, runtime="Healthy", mgmt=True, proof=("HEALTHY", ""),
               intent="active", name=None):
-        plane = SimpleNamespace(root="/", conn=_Conn(row))
+        # An isolated, empty root: the show path resolves the Server endpoint under
+        # <root>/etc/frp and must never depend on (or be denied by) the host's own /etc/frp.
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        plane = SimpleNamespace(root=root.name, conn=_Conn(row))
         with (
             mock.patch.object(cli, "_require_agent"),
             mock.patch.object(cli, "_agent_runtime_level", return_value=runtime),
@@ -99,7 +117,7 @@ class RemoteServiceShowDiagnosisTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("Status: DEGRADED", text)
         self.assertIn("First failing stage: Tunnel/Agent - Server management identity could not be verified", text)
-        self.assertIn("system diagnostics; show managed-hosts", text)
+        self.assertIn("system diagnostics; on the Server: show managed-hosts", text)
         self.assertNotIn("Verification: Current Agent/FRP proxy verified.", text)
 
     def test_unconfirmed_proxy_generation_points_to_synchronize(self):
@@ -126,7 +144,9 @@ class RemoteServiceShowDiagnosisTests(unittest.TestCase):
         self.assertNotIn("Verification: Current Agent/FRP proxy verified.", text)
 
     def test_unknown_service_keeps_original_error_and_adds_no_diagnosis(self):
-        plane = SimpleNamespace(root="/", conn=_Conn(None))
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        plane = SimpleNamespace(root=root.name, conn=_Conn(None))
         with (
             mock.patch.object(cli, "_require_agent"),
             redirect_stdout(io.StringIO()) as out,

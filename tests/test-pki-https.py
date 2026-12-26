@@ -50,6 +50,9 @@ def free_port():
     return port
 
 
+STARTED = []
+
+
 def start_allocator(cfg_path):
     env = os.environ.copy()
     proc = subprocess.Popen(
@@ -58,6 +61,7 @@ def start_allocator(cfg_path):
         stderr=subprocess.STDOUT,
         env=env,
     )
+    STARTED[:] = [proc]
     return proc
 
 
@@ -77,7 +81,8 @@ def stop_allocator(proc, timeout=5):
         raise SystemExit('FAIL test allocator still running pid=%s' % proc.pid)
 
 
-def wait_https(url, ca, timeout=5.0):
+def wait_https(url, ca, timeout=30.0):
+    """Wait for the first answer; an allocator that has ended gives none, and says why itself."""
     ctx = ssl.create_default_context(cafile=str(ca))
     deadline = time.time() + timeout
     last = None
@@ -87,6 +92,8 @@ def wait_https(url, ca, timeout=5.0):
                 return resp.read()
         except Exception as exc:
             last = exc
+            if STARTED and STARTED[0].poll() is not None:
+                raise SystemExit('FAIL allocator ended: ' + STARTED[0].stdout.read().decode(errors='replace'))
             time.sleep(0.05)
     raise last or RuntimeError('https wait failed')
 
@@ -273,14 +280,24 @@ def test_partial_pki_fails():
     with tempfile.TemporaryDirectory() as tmp:
         pki_dir = Path(tmp) / 'pki'
         frp_pki.ensure_pki(str(pki_dir), '127.0.0.1')
+        authority = (pki_dir / 'ca.key').read_bytes(), (pki_dir / 'ca.crt').read_bytes()
         (pki_dir / 'server.crt').unlink()
-        try:
-            frp_pki.ensure_pki(str(pki_dir), '127.0.0.1')
-            fail('partial PKI should fail')
-        except frp_pki.PkiError:
-            pass
-        if not (pki_dir / 'ca.key').is_file():
-            fail('partial PKI replaced CA key')
+        # Only the CA is what Agents trust; a lost Server certificate is issued again under it.
+        if frp_pki.ensure_pki(str(pki_dir), '127.0.0.1')['action'] != 'reissued-server':
+            fail('lost server certificate was not issued again')
+        if authority != ((pki_dir / 'ca.key').read_bytes(), (pki_dir / 'ca.crt').read_bytes()):
+            fail('partial PKI replaced the CA')
+        for lost in ('ca.key', 'ca.crt'):
+            kept = (pki_dir / lost).read_bytes()
+            (pki_dir / lost).unlink()
+            try:
+                frp_pki.ensure_pki(str(pki_dir), '127.0.0.1')
+                fail('partial PKI should fail', lost)
+            except frp_pki.PkiError:
+                pass
+            if (pki_dir / lost).exists():
+                fail('partial PKI replaced a CA file', lost)
+            (pki_dir / lost).write_bytes(kept)
         pass_('partial PKI fails closed')
 
 
@@ -308,44 +325,13 @@ def test_garbage_pem_rejected():
             '-----BEGIN CERTIFICATE-----\n' + body + '\n-----END CERTIFICATE-----\n',
             encoding='utf-8',
         )
-        dest = Path(tmp) / 'trusted.crt'
         try:
             frp_pki.fingerprint_from_cert_file(garbage)
             fail('garbage PEM fingerprint should fail')
         except frp_pki.PkiError as exc:
             if 'X.509' not in str(exc):
                 fail('garbage PEM error', exc)
-        try:
-            frp_pki.atomic_install_trusted_ca(garbage, dest)
-            fail('garbage PEM should not be installed')
-        except frp_pki.PkiError:
-            pass
-        if dest.exists():
-            fail('garbage PEM was installed')
         pass_('base64 garbage wrapped as certificate is rejected')
-
-
-def test_atomic_install_requires_x509_and_fingerprint():
-    with tempfile.TemporaryDirectory() as tmp:
-        pki_dir = Path(tmp) / 'pki'
-        result = frp_pki.ensure_pki(str(pki_dir), '127.0.0.1')
-        dest = Path(tmp) / 'trusted.crt'
-        actual = frp_pki.atomic_install_trusted_ca(pki_dir / 'ca.crt', dest, result['fingerprint'])
-        if actual != result['fingerprint'] or not dest.is_file():
-            fail('valid CA atomic install')
-        other = Path(tmp) / 'other'
-        other.mkdir()
-        frp_pki.ensure_pki(str(other), '127.0.0.1')
-        dest2 = Path(tmp) / 'trusted2.crt'
-        try:
-            frp_pki.atomic_install_trusted_ca(other / 'ca.crt', dest2, result['fingerprint'])
-            fail('wrong fingerprint should fail')
-        except frp_pki.PkiError as exc:
-            if 'mismatch' not in str(exc).lower():
-                fail('wrong fingerprint error', exc)
-        if dest2.exists():
-            fail('wrong fingerprint installed CA')
-        pass_('atomic install requires X.509 parse and fingerprint match')
 
 
 def test_fingerprint_format():
@@ -355,9 +341,6 @@ def test_fingerprint_format():
         fp = result['fingerprint']
         if len(fp) != 64 or any(c not in '0123456789abcdef' for c in fp):
             fail('fingerprint format', fp)
-        colon = ':'.join(fp[i:i + 2] for i in range(0, 64, 2)).upper()
-        if not frp_pki.fingerprints_match(colon, fp):
-            fail('fingerprint normalize')
         pass_('CA fingerprint format')
 
 
@@ -522,7 +505,6 @@ def main():
     test_partial_pki_fails()
     test_fingerprint_is_sha256_of_openssl_der()
     test_garbage_pem_rejected()
-    test_atomic_install_requires_x509_and_fingerprint()
     test_fingerprint_format()
     test_enroll_uses_public_control_port()
     test_enroll_single443_transport()

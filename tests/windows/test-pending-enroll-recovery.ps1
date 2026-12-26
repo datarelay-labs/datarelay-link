@@ -1,6 +1,6 @@
 # test-pending-enroll-recovery.ps1 — Finding A: Zero-Touch lost-response recovery.
 #
-# If the HTTPS response from /bootstrap/redeem or /enroll is lost, or the
+# If the HTTPS response from /bootstrap/entry/redeem or /enroll is lost, or the
 # client crashes after the allocator commits but before local state
 # (client-state.json + frpc.toml + management identity) is written, the
 # client must be able to resume from a local crash-safe pending-enrollment
@@ -14,6 +14,7 @@
 # already persisted (windows/lib/FrpBootstrap.ps1: Invoke-FrpZeroTouch).
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot '_import.ps1')
+. (Join-Path $PSScriptRoot 'helpers/entry-request.ps1')
 
 $script:AllRoots = New-Object 'System.Collections.Generic.List[string]'
 
@@ -55,22 +56,25 @@ function Install-FrpTestPinnedCa {
 }
 
 try {
-    $enrollId = 'enroll-id-1'
-    $enrollSecret = 'enroll-secret-1-do-not-use'
+    $enrollId = '0123456789abcdef'
+    $enrollSecret = ('ab' * 32)
     $frpToken = 'frp-plaintext-token-1'
 
     $script:RedeemCalls = 0
     $script:EnrollCalls = 0
     $script:EnrollShouldFail = $false
+    $script:EnrollRejections = 0
+    $script:EnrollRejection = '{"error":"enrollment code expired","error_class":"AUTH_FAILED"}'
     $script:EnrollOperationIds = New-Object 'System.Collections.Generic.List[string]'
 
-    # Mocked allocator: /bootstrap/redeem and /enroll only (no real network).
+    # Mocked allocator: /bootstrap/entry/redeem and /enroll only (no real network).
     # Overriding the module-level function by re-declaring it in this scope
     # works the same way tests/windows/test-apply-identity-auth.ps1 mocks
     # Invoke-FrpHttpsJson.
     function Invoke-FrpHttpsJson {
         param([string]$Method, [string]$Url, [string]$Body, [hashtable]$Headers, [string]$CaPath, [int]$TimeoutSec = 30)
-        if ($Url -like '*/bootstrap/redeem') {
+        if ($Url -like '*/bootstrap/entry/request') { return (Get-FrpTestEntryRequestResponse -Body $Body) }
+        if ($Url -like '*/bootstrap/entry/redeem') {
             $script:RedeemCalls++
             $resp = [ordered]@{
                 enrollment_code = "$enrollId.$enrollSecret"
@@ -84,6 +88,10 @@ try {
             $script:EnrollCalls++
             $sent = $Body | ConvertFrom-Json
             $script:EnrollOperationIds.Add([string]$sent.operation_id)
+            if ($script:EnrollRejections -gt 0) {
+                $script:EnrollRejections--
+                return $script:EnrollRejection
+            }
             if ($script:EnrollShouldFail) {
                 throw 'ERROR: simulated allocator unreachable (test)'
             }
@@ -107,7 +115,7 @@ try {
     }
 
     # -----------------------------------------------------------------------
-    # 1. "redeemed" phase resume: /bootstrap/redeem succeeds and is
+    # 1. "redeemed" phase resume: /bootstrap/entry/redeem succeeds and is
     #    persisted, but /enroll fails (lost response / allocator
     #    unreachable). Resuming with no ticket must exact-replay /enroll
     #    using the persisted secret and complete the install without ever
@@ -122,7 +130,7 @@ try {
     $threw = $false
     try {
         Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha1 `
-            -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload | Out-Null
+            -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload | Out-Null
     } catch { $threw = $true }
     Assert-FrpTrue $threw 'attempt 1 (enroll failure) throws'
     Assert-FrpEqual 1 $script:RedeemCalls 'attempt 1 redeemed once'
@@ -133,7 +141,7 @@ try {
     Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpStatePath))) 'client-state.json not yet written'
 
     $script:EnrollShouldFail = $false
-    $rc1 = Invoke-FrpZeroTouch -AllocatorUrl '' -CaSha256 '' -BootstrapTicket '' -SkipStart -SkipDownload
+    $rc1 = Invoke-FrpZeroTouch -AllocatorUrl '' -CaSha256 '' -BootstrapLocator '' -SkipStart -SkipDownload
     Assert-FrpEqual 0 $rc1 'resume from redeemed phase succeeds'
     Assert-FrpEqual 1 $script:RedeemCalls 'resume does not re-redeem ticket'
     Assert-FrpEqual 2 $script:EnrollCalls 'resume replays enroll exactly once more'
@@ -153,7 +161,7 @@ try {
     # re-run zero-touch at all -- proving recovery never weakened
     # enroll-once / ticket single-use semantics.
     $rc1b = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha1 `
-        -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload
+        -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload
     Assert-FrpEqual 2 $rc1b 'refuse re-ticket after recovery completed'
     Assert-FrpEqual 1 $script:RedeemCalls 'refusal path never touches the allocator'
     Write-FrpTestPass 'TICKET_SINGLE_USE_PRESERVED_AFTER_RECOVERY'
@@ -163,7 +171,7 @@ try {
     #    the reservation, but the client crashes before client-state.json is
     #    written (simulated via FRP_WINDOWS_HOOK_CRASH_AFTER_ENROLL). Resuming
     #    must reuse the cached response and finish the local commit WITHOUT
-    #    another /enroll (or /bootstrap/redeem) round trip.
+    #    another /enroll (or /bootstrap/entry/redeem) round trip.
     # -----------------------------------------------------------------------
     New-FrpScenarioRoot | Out-Null
     $caSha2 = Install-FrpTestPinnedCa
@@ -175,7 +183,7 @@ try {
     $threw2 = $false
     try {
         Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha2 `
-            -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload | Out-Null
+            -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload | Out-Null
     } catch { $threw2 = $true }
     Remove-Item Env:FRP_WINDOWS_HOOK_CRASH_AFTER_ENROLL -ErrorAction SilentlyContinue
     Assert-FrpTrue $threw2 'attempt 1 (crash-after-enroll hook) throws'
@@ -190,7 +198,7 @@ try {
     Assert-FrpTrue (-not [string]::IsNullOrWhiteSpace([string]$pendingRaw2.mgmt_fingerprint)) 'mgmt fingerprint recorded'
     Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpStatePath))) 'client-state.json not yet written'
 
-    $rc2 = Invoke-FrpZeroTouch -AllocatorUrl '' -CaSha256 '' -BootstrapTicket '' -SkipStart -SkipDownload
+    $rc2 = Invoke-FrpZeroTouch -AllocatorUrl '' -CaSha256 '' -BootstrapLocator '' -SkipStart -SkipDownload
     Assert-FrpEqual 0 $rc2 'resume from enrolled phase succeeds'
     Assert-FrpEqual 1 $script:RedeemCalls 'resume does not re-redeem ticket'
     Assert-FrpEqual 1 $script:EnrollCalls 'resume makes no additional /enroll call'
@@ -213,7 +221,7 @@ try {
     $threw3 = $false
     try {
         Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha3 `
-            -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload | Out-Null
+            -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload | Out-Null
     } catch { $threw3 = $true }
     Remove-Item Env:FRP_WINDOWS_HOOK_CRASH_AFTER_ENROLL -ErrorAction SilentlyContinue
     Assert-FrpTrue $threw3 'mode-check attempt throws'
@@ -225,11 +233,109 @@ try {
         Assert-FrpEqual $enrollSecret ([string]$pendingRaw3.enroll_secret) 'plaintext secret fallback matches on this non-Windows test host'
     }
 
-    $rc3 = Invoke-FrpZeroTouch -AllocatorUrl '' -CaSha256 '' -BootstrapTicket '' -SkipStart -SkipDownload
+    $rc3 = Invoke-FrpZeroTouch -AllocatorUrl '' -CaSha256 '' -BootstrapLocator '' -SkipStart -SkipDownload
     Assert-FrpEqual 0 $rc3 'mode-check resume succeeds'
     $stateText = Get-Content -LiteralPath (Get-FrpStatePath) -Raw
     Assert-FrpTrue (-not ($stateText -match '(?i)secret')) 'client-state.json never contains the word secret'
     Write-FrpTestPass 'PENDING_FILE_SECRET_NEVER_IN_CLIENT_STATE'
+
+    # -----------------------------------------------------------------------
+    # 3b. An unfinished setup that the Server refuses for good, or that belongs
+    #     to another Server, gives way to a new command; a wrong clock does not.
+    # -----------------------------------------------------------------------
+    foreach ($case in @('expired', 'clock', 'other-server')) {
+        New-FrpScenarioRoot | Out-Null
+        $caSha = Install-FrpTestPinnedCa
+        $script:RedeemCalls = 0
+        $script:EnrollCalls = 0
+        $script:EnrollShouldFail = $true
+        try {
+            Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha `
+                -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload | Out-Null
+        } catch { }
+        $script:EnrollShouldFail = $false
+        Assert-FrpTrue (Test-FrpPendingEnrollExists) "$case leaves an unfinished setup"
+        $error1 = if ($case -eq 'clock') { 'request timestamp outside allowed window' } else { 'enrollment code expired' }
+        $script:EnrollRejection = '{"error":"' + $error1 + '","error_class":"AUTH_FAILED"}'
+        if ($case -eq 'other-server') {
+            Assert-FrpTrue (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl 'https://example.test/enroll' -AllocatorUrl 'https://new.example.test/enroll' -CaSha256 $caSha) 'another address'
+            Assert-FrpTrue (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl 'https://example.test/enroll' -AllocatorUrl 'https://example.test/enroll' -CaSha256 ('ab' * 32)) 'another certificate'
+            Assert-FrpTrue (-not (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl 'https://example.test/enroll' -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha)) 'the same Server'
+            continue
+        }
+        $script:EnrollRejections = 1
+        $failed = $false
+        $rc = 1
+        try {
+            $rc = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha `
+                -BootstrapLocator 'B4yL8nQ3' -SkipStart -SkipDownload
+        } catch { $failed = $true }
+        if ($case -eq 'clock') {
+            Assert-FrpTrue $failed 'a wrong clock is reported'
+            Assert-FrpEqual 1 $script:RedeemCalls 'the new command is not used up'
+        } else {
+            Assert-FrpEqual 0 $rc 'the new command completes the setup'
+            Assert-FrpEqual 2 $script:RedeemCalls 'the new command was used'
+            Assert-FrpTrue (Test-FrpIsEnrolled) 'state is committed'
+            Assert-FrpTrue (-not (Test-FrpPendingEnrollExists)) 'no unfinished setup remains'
+        }
+    }
+    Write-FrpTestPass 'STALE_PENDING_GIVES_WAY_TO_A_NEW_COMMAND'
+
+    # -----------------------------------------------------------------------
+    # 3c. A damaged unfinished setup gives way to a new command too. Without one
+    #     the error remains, and nothing is replaced.
+    # -----------------------------------------------------------------------
+    foreach ($case in @('secret', 'public-key', 'private-key')) {
+        New-FrpScenarioRoot | Out-Null
+        $caSha = Install-FrpTestPinnedCa
+        $script:RedeemCalls = 0
+        $script:EnrollCalls = 0
+        $script:EnrollShouldFail = $true
+        try {
+            Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha `
+                -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload | Out-Null
+        } catch { }
+        $script:EnrollShouldFail = $false
+        Assert-FrpTrue (Test-FrpPendingEnrollUsable) "$case starts from a usable setup"
+        if ($case -eq 'secret') {
+            $record = Get-FrpPendingEnrollRaw
+            foreach ($name in @('enroll_secret', 'enroll_secret_dpapi')) {
+                if (@($record.PSObject.Properties.Name) -contains $name) { $record.$name = '' }
+            }
+            [System.IO.File]::WriteAllText((Get-FrpPendingEnrollPath), ($record | ConvertTo-Json -Depth 10))
+        } elseif ($case -eq 'public-key') {
+            Remove-Item -LiteralPath (Get-FrpIdentityPubPath) -Force
+        } else {
+            [System.IO.File]::WriteAllText((Get-FrpIdentityKeyPath), 'damaged')
+        }
+        Assert-FrpTrue (-not (Test-FrpPendingEnrollUsable)) "$case is damaged"
+        if ($case -ne 'private-key') {
+            $failed = $false
+            try { Invoke-FrpZeroTouch -SkipStart -SkipDownload | Out-Null } catch { $failed = $true }
+            Assert-FrpTrue $failed "$case without a new command is reported"
+        }
+        $rc = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' -CaSha256 $caSha `
+            -BootstrapLocator 'B4yL8nQ3' -SkipStart -SkipDownload
+        Assert-FrpEqual 0 $rc "$case gives way to the new command"
+        Assert-FrpEqual 2 $script:RedeemCalls "$case uses the new command"
+        Assert-FrpTrue (Test-FrpIsEnrolled) "$case ends enrolled"
+        Assert-FrpTrue (-not (Test-FrpPendingEnrollExists)) "$case leaves no unfinished setup"
+    }
+
+    # The short command reads the key itself; a damaged one is replaced.
+    New-FrpScenarioRoot | Out-Null
+    Save-FrpIdentityKey -PrivatePem 'damaged' | Out-Null
+    $script:RegisteredPrivatePem = $null
+    function Invoke-FrpEntryRegistration {
+        param($AllocatorUrl, $Locator, $MachineId, $Hostname, $PrivatePem, $PublicPem)
+        $script:RegisteredPrivatePem = $PrivatePem
+        return @{ Services = @(); EnrollmentId = 'id'; EnrollmentSecret = 'secret' }
+    }
+    $new = New-FrpZeroTouchEnrollment -AllocatorUrl 'https://example.test/enroll' -BootstrapLocator 'locator' -MachineId 'm' -Hostname 'h'
+    Assert-FrpEqual $script:RegisteredPrivatePem (Read-FrpIdentityKey) 'the new key is stored'
+    Assert-FrpEqual (Get-FrpPublicKeyPem -PrivatePem (Read-FrpIdentityKey)) $new.PublicPem 'and is the one that registers'
+    Write-FrpTestPass 'DAMAGED_PENDING_GIVES_WAY_TO_A_NEW_COMMAND'
 
     # -----------------------------------------------------------------------
     # 4. Pending write/read/clear helper round-trip (unit-level, independent

@@ -39,6 +39,7 @@ class AgentStaleAckTests(unittest.TestCase):
             "enabled INTEGER, updated_at TEXT, "
             "enrollment_seed INTEGER NOT NULL DEFAULT 0)"
         )
+        self.db.execute("CREATE TABLE system_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.db.execute(
             "INSERT INTO agent_remote_services VALUES ("
             "'owned-service','DEGRADED','Runtime activation pending.',0,1,NULL,0,1,'before',0)"
@@ -128,8 +129,8 @@ class BodyTimeoutTests(unittest.TestCase):
                 pass
             def recv(self, _size):
                 return self.chunks.pop(0)
-        data = gateway._read_exact_body(FragmentBody(), b"ab", 6)
-        self.assertEqual(data, b"abcdef")
+        spool = gateway._spool_exact_body(FragmentBody(), b"ab", 6)
+        self.assertEqual(spool._mem, b"abcdef")
 
 
 if __name__ == "__main__":

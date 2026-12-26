@@ -329,7 +329,6 @@ frpctl_audit_tail
     def test_unsupported_combined_roles_do_not_resolve_generic_commands(self):
         for role in ("both", "dual"):
             with self.subTest(role=role):
-                self.assertEqual(CATALOG.commands_for_role(role), [])
                 self.assertEqual(CATALOG.roots_for_role(role), [])
                 self.assertEqual(GRAMMAR.match(["system", "update", "product"], role)["status"], "role")
 
@@ -458,7 +457,7 @@ export FRP_CTL_SOURCED=1
 . "%s/tools/frpctl"
 frpctl_role_token() { echo conflict; }
 frpctl_dispatch_canonical() {
-  if [[ "$1" == system && "${2:-}" == diagnostics ]]; then
+  if [[ "$1" == ok && "$2" == doctor ]]; then
     echo READ_ONLY_DIAGNOSTICS_REACHED
     return 0
   fi

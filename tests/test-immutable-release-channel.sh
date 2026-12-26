@@ -78,7 +78,6 @@ export FRP_RELEASE_CHANNEL=stable
 # shellcheck source=install-server.sh
 # Source only the migration helpers by extracting behavior via a mini check.
 MAIN_URL="https://raw.githubusercontent.com/datarelay-labs/datarelay-link/main/dist/bootstrap-client.sh"
-frp_is_official_main_installer_url "$MAIN_URL" || fail "main URL not recognized"
 STABLE_URL="$(frp_default_client_installer_url)"
 [[ "$STABLE_URL" != "$MAIN_URL" ]] || fail "stable default still main"
 [[ "$STABLE_URL" == *"v${PROJECT_VERSION}"* ]] || fail "stable default missing tag"

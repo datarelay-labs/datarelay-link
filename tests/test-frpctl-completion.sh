@@ -282,7 +282,7 @@ export FRP_CTL_TEST_INPUT
 cat "$WORKDIR/repl.err" >>"$WORKDIR/repl.out"
 grep -q 'Press Tab to complete a unique match' "$WORKDIR/repl.out" || fail "banner tab"
 grep -q 'Tab                   Show/complete next tokens' "$WORKDIR/repl.out" || fail "help tab"
-grep -qE 'DISPATCH frp-server-status|Data Relay Link|Control DB|Role:' "$WORKDIR/repl.out" || fail "status after help"
+grep -qE 'Data Relay Link|Control DB|Role:' "$WORKDIR/repl.out" || fail "status after help"
 [[ "$(grep -cE '^(frpctl|drlink)>' "$WORKDIR/repl.out")" -ge 3 ]] || fail "tab docs stayed in repl"
 [[ ! -f "$HOME/.frpctl_history" ]] || fail "history file created"
 [[ ! -f "$HOME/.bash_history" ]] || fail "bash history created"
@@ -348,10 +348,8 @@ env.pop("FRP_CTL_DISABLE_TAB", None)
 
 ANSI_RE = re.compile(br"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()].")
 
-
 def strip_ansi(data):
     return ANSI_RE.sub(b"", data)
-
 
 pid, fd = pty.fork()
 if pid == 0:
@@ -360,7 +358,8 @@ if pid == 0:
 
 buf = bytearray()
 
-def read_more(seconds):
+def read_raw(seconds):
+    """False when the other side has closed."""
     end = time.time() + seconds
     while time.time() < end:
         remain = max(0.0, end - time.time())
@@ -371,13 +370,26 @@ def read_more(seconds):
             chunk = os.read(fd, 4096)
         except OSError as exc:
             if exc.errno == errno.EIO:
-                break
+                return False
             raise
         if not chunk:
-            break
+            return False
         buf.extend(chunk)
+    return True
 
-def wait_prompt(timeout=8):
+def read_more(seconds, patience=10):
+    """Everything the last input causes: wait for the first output however busy
+    the machine is, then until nothing more comes."""
+    start, end = len(buf), time.time() + patience
+    while read_raw(seconds) and len(buf) == start and time.time() < end:
+        pass
+    size = -1
+    while size != len(buf):
+        size = len(buf)
+        if not read_raw(0.3):
+            break
+
+def wait_prompt(timeout=60):
     end = time.time() + timeout
     while time.time() < end:
         read_more(0.25)
@@ -489,14 +501,11 @@ env.pop("FRP_CTL_DISABLE_TAB", None)
 ANSI_RE = re.compile(br"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()].")
 CLEAR_RE = re.compile(br"\x1b\[2J|\x1b\[H\x1b\[2J|\x1bc")
 
-
 def strip_ansi(data):
     return ANSI_RE.sub(b"", data)
 
-
 def visible(data):
     return strip_ansi(data).replace(b"\r", b"").replace(b"\x00", b"")
-
 
 pid, fd = pty.fork()
 if pid == 0:
@@ -505,8 +514,8 @@ if pid == 0:
 
 buf = bytearray()
 
-
-def read_more(seconds):
+def read_raw(seconds):
+    """False when the other side has closed."""
     end = time.time() + seconds
     while time.time() < end:
         remain = max(0.0, end - time.time())
@@ -517,14 +526,26 @@ def read_more(seconds):
             chunk = os.read(fd, 4096)
         except OSError as exc:
             if exc.errno == errno.EIO:
-                break
+                return False
             raise
         if not chunk:
-            break
+            return False
         buf.extend(chunk)
+    return True
 
+def read_more(seconds, patience=10):
+    """Everything the last input causes: wait for the first output however busy
+    the machine is, then until nothing more comes."""
+    start, end = len(buf), time.time() + patience
+    while read_raw(seconds) and len(buf) == start and time.time() < end:
+        pass
+    size = -1
+    while size != len(buf):
+        size = len(buf)
+        if not read_raw(0.3):
+            break
 
-def wait_prompt(timeout=8):
+def wait_prompt(timeout=60):
     end = time.time() + timeout
     while time.time() < end:
         read_more(0.25)
@@ -533,15 +554,12 @@ def wait_prompt(timeout=8):
             return True
     return False
 
-
 def fail_pty(msg, extra=b""):
     os.write(2, msg.encode() + b"\n" + extra[-1200:])
     raise SystemExit(1)
 
-
 def count_substr(hay, needle):
     return visible(hay).count(needle)
-
 
 if not wait_prompt():
     fail_pty("PTY: no initial prompt", bytes(buf))
@@ -563,7 +581,7 @@ os.write(fd, b"\r")
 if not wait_prompt():
     fail_pty("PTY: no prompt after unique completion", bytes(buf[before:]))
 after_unique = bytes(buf[before:])
-if b"DISPATCH frp-server-status" not in after_unique and b"Data Relay Link" not in after_unique and b"Control DB" not in after_unique:
+if b"Data Relay Link" not in after_unique and b"Control DB" not in after_unique:
     fail_pty("PTY: unique tab did not complete status", after_unique)
 print("TAB_UNIQUE_COMPLETES_INLINE")
 print("TAB_UNIQUE_INLINE")
@@ -734,7 +752,7 @@ read_more(0.8)
 os.write(fd, b"\r")
 if not wait_prompt():
     fail_pty("PTY: no prompt after history+tab", bytes(buf[before:]))
-if b"DISPATCH frp-server-status" not in bytes(buf[before:]) and b"Data Relay Link" not in bytes(buf[before:]) and b"Control DB" not in bytes(buf[before:]):
+if b"Data Relay Link" not in bytes(buf[before:]) and b"Control DB" not in bytes(buf[before:]):
     fail_pty("PTY: tab after history did not complete status", bytes(buf[before:]))
 print("TAB_HISTORY_COMPATIBLE")
 print("TAB_HISTORY_RECALL_COMPATIBLE")

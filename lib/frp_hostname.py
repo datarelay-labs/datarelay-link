@@ -51,6 +51,25 @@ def normalize_public_hostname(value: Optional[str]) -> Optional[str]:
     return host
 
 
+def normalize_requested_hostname(value: str, domain: Optional[str] = None) -> str:
+    """A hostname as an operator types it: ``auto``, one label, or a full DNS name.
+
+    One label is a name below the Server's publication domain; it is completed
+    when ``domain`` is known. Anything with a dot is used exactly as given.
+    """
+    text = str(value or "").strip().rstrip(".").lower()
+    if text == "auto":
+        return text
+    if text and "." not in text:
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", text) or text == "none":
+            raise ValueError("a name below the publication domain has letters, digits and hyphens only")
+        return normalize_public_hostname(text + "." + domain) if domain else text
+    host = normalize_public_hostname(text)
+    if not host:
+        raise ValueError("enter auto, a name such as portal, or a full DNS name")
+    return host
+
+
 def preserve_stored_public_hostname(value: Optional[str]) -> Optional[str]:
     """Return a canonical stored FQDN, preserving legacy non-FQDN values."""
     try:
@@ -82,3 +101,77 @@ def normalize_public_hostname_change(
     if parsed == previous:
         return previous
     return normalize_public_hostname(candidate)
+
+
+# TLS identity suffix of private relay lanes on a Server whose control address
+# is an IP literal. It is only presented as SNI to that address and is never
+# resolved; `.internal` is reserved for private use.
+RELAY_CONTROL_SUFFIX = "control.drlink.internal"
+
+
+WEB_ORIGIN_FIELDS = ("origin_host", "origin_tls_name", "origin_trust_ref")
+WEB_ORIGIN_CLI_FIELDS = dict(zip(WEB_ORIGIN_FIELDS, ("origin-host","origin-tls-name","origin-trust")))
+WEB_ORIGIN_BUNDLE_FIELDS = dict(zip(WEB_ORIGIN_FIELDS, ("originHost","originTlsName","originTrustRef")))
+
+
+def _origin_dns_name(value):
+    # Canonical ASCII DNS labels, including private single-label origins.
+    # No wildcards, interpolation, paths, control characters or userinfo.
+    if not isinstance(value,str) or not value or len(value)>253 or value!=value.lower():
+        raise ValueError("origin DNS name must be canonical lowercase ASCII")
+    if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",label)
+           for label in value.split(".")):
+        raise ValueError("invalid origin DNS name")
+    return value
+
+
+def _is_address(value):
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def normalize_web_origin_fields(values, *, application, tls_mode):
+    """Validate explicit origin overrides, never change the relay destination.
+
+    Values are canonical ASCII; none/null means clear. HTTP Host may carry an
+    explicit port. TLS verification identity is DNS-only. Passthrough cannot
+    rewrite HTTP or TLS; a plaintext origin has no TLS trust settings.
+    """
+    if not isinstance(values,dict) or set(values)-set(WEB_ORIGIN_FIELDS):
+        raise ValueError("invalid web origin fields")
+    result={}
+    for key,value in values.items():
+        if value is None or value=="none":
+            continue
+        if not isinstance(value,str) or not value:
+            raise ValueError("invalid web origin override")
+        if key=="origin_trust_ref":
+            if not re.fullmatch(r"[a-z][a-z0-9-]{0,62}",value):
+                raise ValueError("origin trust must be a named Server trust reference")
+        elif key=="origin_tls_name":
+            _origin_dns_name(value)
+            # Agents validate this too and have no Server PKI module.
+            if _is_address(value):
+                raise ValueError("origin TLS name must be a DNS name")
+        else:
+            if value.startswith("["):
+                match=re.fullmatch(r"\[([0-9a-f:]+)\](?::([1-9][0-9]{0,4}))?",value)
+                if not match or str(ipaddress.IPv6Address(match[1]))!=match[1]:
+                    raise ValueError("invalid canonical IPv6 origin Host")
+                port=match[2]
+            else:
+                host,sep,port=value.partition(":")
+                if sep and not re.fullmatch(r"[1-9][0-9]{0,4}",port):
+                    raise ValueError("invalid origin Host port")
+                _origin_dns_name(host)
+            if port and int(port)>65535:
+                raise ValueError("invalid origin Host port")
+        result[key]=value
+    if result and tls_mode=="passthrough":
+        raise ValueError("origin overrides are not applicable to TLS passthrough")
+    if application!="https" and set(result)&{"origin_tls_name","origin_trust_ref"}:
+        raise ValueError("origin TLS name/trust require HTTPS origin")
+    return result

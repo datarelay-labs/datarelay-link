@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_plane import ControlPlane, ControlPlaneError
 import drlink_control_cli as cli
 import drlink_mgmt_sync as mgmt
+import product_fixtures  # noqa: E402,F401
 import drlink_v24 as v24
 import frp_cli_catalog as catalog
 import frp_mgmt_auth as MGMT
@@ -79,7 +80,7 @@ class OneshotStrictPartialEdit(unittest.TestCase):
         v24.set_network_object(self.plane, "src", type="ip", value="198.51.100.10", oneshot=True)
         rev = self.plane.current_revision()
         rc, _out, err = self._run("set", "network-object", "src", "valu", "198.51.100.11")
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
         self.assertIn("does not accept 'valu'", err)
         self.assertIn("No changes were applied.", err)
         self.assertEqual(self._object_values("src"), ["198.51.100.10"])
@@ -91,7 +92,7 @@ class OneshotStrictPartialEdit(unittest.TestCase):
         rc, _out, err = self._run(
             "set", "network-object", "src", "value", "198.51.100.11", "value", "198.51.100.12"
         )
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
         self.assertIn("Duplicate field 'value'", err)
         self.assertEqual(self._object_values("src"), ["198.51.100.10"])
         self.assertEqual(self.plane.current_revision(), rev)
@@ -108,7 +109,7 @@ class OneshotStrictPartialEdit(unittest.TestCase):
     def test_network_object_new_incomplete_rejected(self):
         rev = self.plane.current_revision()
         rc, _out, err = self._run("set", "network-object", "new-src", "value", "198.51.100.10")
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
         self.assertIn("incomplete", err.lower())
         self.assertIsNone(self.plane.get_object("new-src"))
         self.assertEqual(self.plane.current_revision(), rev)
@@ -117,12 +118,12 @@ class OneshotStrictPartialEdit(unittest.TestCase):
         v24.set_service_object(self.plane, "web", type="tcp", port=8080, oneshot=True)
         rev = self.plane.current_revision()
         rc1, _o1, err1 = self._run("set", "service-object", "web", "prt", "8443")
-        self.assertEqual(rc1, 1)
+        self.assertEqual(rc1, 2)
         self.assertIn("does not accept 'prt'", err1)
         rc2, _o2, err2 = self._run(
             "set", "service-object", "web", "port", "8443", "port", "9443"
         )
-        self.assertEqual(rc2, 1)
+        self.assertEqual(rc2, 2)
         self.assertIn("Duplicate field 'port'", err2)
         row = v24.get_service_object(self.plane, "web")
         self.assertEqual(int(row["port"]), 8080)
@@ -159,7 +160,7 @@ class OneshotStrictPartialEdit(unittest.TestCase):
     def test_service_object_new_incomplete_rejected(self):
         rev = self.plane.current_revision()
         rc, _out, err = self._run("set", "service-object", "new-web", "port", "8080")
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
         self.assertIn("incomplete", err.lower())
         self.assertIsNone(v24.get_service_object(self.plane, "new-web"))
         self.assertEqual(self.plane.current_revision(), rev)
@@ -189,7 +190,7 @@ class OneshotStrictPartialEdit(unittest.TestCase):
             "source",
             "src",
         )
-        self.assertEqual(rc_r, 1)
+        self.assertEqual(rc_r, 2)
         self.assertIn("Duplicate field 'source'", err_r)
         rc_i, _o_i, err_i = self._run(
             "set",
@@ -207,7 +208,7 @@ class OneshotStrictPartialEdit(unittest.TestCase):
             "dst",
             "enabled",
         )
-        self.assertEqual(rc_i, 1)
+        self.assertEqual(rc_i, 2)
         self.assertIn("Duplicate field 'destination'", err_i)
         self.assertEqual(self.plane.current_revision(), rev)
 
@@ -246,17 +247,17 @@ class OneshotStrictPartialEdit(unittest.TestCase):
 
         rev = self.plane.current_revision()
         rc_new, _o_new, err_new = self._run("set", "ai-access", "missing-rule", "enabled")
-        self.assertEqual(rc_new, 1)
+        self.assertEqual(rc_new, 2)
         self.assertIn("incomplete", err_new.lower())
         rc_unk, _o_unk, err_unk = self._run(
             "set", "ai-access", "allow-bot", "permisison", "read-only"
         )
-        self.assertEqual(rc_unk, 1)
+        self.assertEqual(rc_unk, 2)
         self.assertIn("does not accept 'permisison'", err_unk)
         rc_dup, _o_dup, err_dup = self._run(
             "set", "ai-access", "allow-bot", "source", "bot", "source", "bot"
         )
-        self.assertEqual(rc_dup, 1)
+        self.assertEqual(rc_dup, 2)
         self.assertIn("Duplicate field 'source'", err_dup)
         self.assertEqual(self.plane.current_revision(), rev)
 
@@ -272,25 +273,25 @@ class OneshotStrictPartialEdit(unittest.TestCase):
         rc_po, _o_po, err_po = self._run(
             "set", "permission-object", "read-only", "permisions", "host-info"
         )
-        self.assertEqual(rc_po, 1)
+        self.assertEqual(rc_po, 2)
         self.assertIn("does not accept 'permisions'", err_po)
 
         rc_ng, _o_ng, err_ng = self._run(
             "set", "network-group", "office", "member", "a"
         )
-        self.assertEqual(rc_ng, 1)
+        self.assertEqual(rc_ng, 2)
         self.assertIn("does not accept 'member'", err_ng)
 
         rc_sg, _o_sg, err_sg = self._run(
             "set", "service-group", "admin", "members", "ssh", "members", "ssh"
         )
-        self.assertEqual(rc_sg, 1)
+        self.assertEqual(rc_sg, 2)
         self.assertIn("Duplicate field 'members'", err_sg)
 
         rc_pg, _o_pg, err_pg = self._run(
             "set", "permission-group", "ops", "members", "read-only", "extra", "x"
         )
-        self.assertEqual(rc_pg, 1)
+        self.assertEqual(rc_pg, 2)
         self.assertIn("does not accept 'extra'", err_pg)
         self.assertEqual(self.plane.current_revision(), rev)
 
@@ -314,7 +315,7 @@ class OneshotStrictPartialEdit(unittest.TestCase):
             "enabled",
             "disabled",
         )
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
         self.assertIn("Contradictory or duplicate enabled/disabled", err)
         self.assertEqual(self.plane.current_revision(), rev)
 
@@ -414,7 +415,7 @@ class RemoteServiceStrictPartialEdit(unittest.TestCase):
         rc_unk, _o_unk, err_unk = self._run_agent(
             "set", "remote-service", "db-via-a", "destinatino", "database-prod"
         )
-        self.assertEqual(rc_unk, 1)
+        self.assertEqual(rc_unk, 2)
         self.assertIn("does not accept 'destinatino'", err_unk)
         rc_dup, _o_dup, err_dup = self._run_agent(
             "set",
@@ -425,7 +426,7 @@ class RemoteServiceStrictPartialEdit(unittest.TestCase):
             "service",
             "https",
         )
-        self.assertEqual(rc_dup, 1)
+        self.assertEqual(rc_dup, 2)
         self.assertIn("Duplicate field 'service'", err_dup)
         after = self._agent_row("db-via-a")
         self.assertEqual(after["destination_client_id"], before["destination_client_id"])

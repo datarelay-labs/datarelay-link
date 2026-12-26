@@ -47,6 +47,7 @@ function New-FrpClientToml {
         [void]$lines.Add('transport.protocol = "wss"')
         [void]$lines.Add(('transport.tls.trustedCaFile = "{0}"' -f (Escape-FrpTomlString $TrustedCaFile)))
     }
+    foreach ($line in @(Get-FrpCustomerProxyTomlLine)) { [void]$lines.Add($line) }
 
     # Runtime log. Every failure path tells the operator to read this file, so
     # frpc must actually write it. maxDays bounds retention (frpc rotates and
@@ -115,32 +116,9 @@ function New-FrpClientToml {
     $tmp = Join-Path $dir ("frpc.toml." + [guid]::NewGuid().ToString('N') + '.tmp')
     [System.IO.File]::WriteAllText($tmp, $text)
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $DestinationPath -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $DestinationPath
     Restrict-FrpFileAcl -Path $DestinationPath
     return $DestinationPath
-}
-
-function Test-FrpClientToml {
-    param([string]$TomlPath, [string]$FrpcPath)
-    if (-not $TomlPath) { $TomlPath = Get-FrpTomlPath }
-    if (-not $FrpcPath) { $FrpcPath = Get-FrpFrpcPath }
-    if (-not (Test-Path -LiteralPath $FrpcPath)) {
-        return @{ Ok = $false; Skipped = $true; Message = 'frpc.exe not available' }
-    }
-    if (-not (Test-Path -LiteralPath $TomlPath)) {
-        return @{ Ok = $false; Skipped = $false; Message = 'frpc.toml missing' }
-    }
-    # On Linux test hosts frpc.exe cannot run; skip.
-    if (-not (Test-FrpIsWindowsHost)) {
-        return @{ Ok = $true; Skipped = $true; Message = 'verify skipped on non-Windows host' }
-    }
-    $p = Start-Process -FilePath $FrpcPath -ArgumentList @('verify', '-c', $TomlPath) -Wait -PassThru -NoNewWindow `
-        -RedirectStandardOutput (Join-Path (Get-FrpLogsDir) 'verify.out') `
-        -RedirectStandardError (Join-Path (Get-FrpLogsDir) 'verify.err')
-    if ($p.ExitCode -eq 0) {
-        return @{ Ok = $true; Skipped = $false; Message = 'ok' }
-    }
-    return @{ Ok = $false; Skipped = $false; Message = 'frpc verify failed' }
 }
 
 function Get-FrpTokenFromToml {
@@ -149,7 +127,8 @@ function Get-FrpTokenFromToml {
     if (-not (Test-Path -LiteralPath $TomlPath)) { return $null }
     foreach ($line in [System.IO.File]::ReadAllLines($TomlPath)) {
         if ($line -match '^\s*auth\.token\s*=\s*"(.*)"\s*$') {
-            return $Matches[1]
+            # The reverse of Escape-FrpTomlString.
+            return [regex]::Replace($Matches[1], '\\([\\"])', '$1')
         }
     }
     return $null

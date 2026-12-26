@@ -13,6 +13,15 @@ Development builds must display an identity equivalent to `2.4.0-dev+g<shortsha>
 (with exact Source HEAD shown separately), not plain `2.4.0`.
 Current pinned Relay Engine (FRP): **v0.71.0**
 
+
+## Native Runtime architecture direction (expanded 2026-12-14)
+
+The [NRA-0–6 roadmap](DATA_RELAY_ROADMAP.md) is the canonical design/implementation inventory. The first-batch development candidate `c1414072` contains native asynchronous Egress relay/accept and HTTP body I/O, existing Rust MCP front end/control transport and POSIX process/pipe helpers; it has reproducible Linux x86_64/ARM64 and macOS ARM64 assets, but is not an installed or release qualification.
+
+The selected additional Rust source inventory (NRA-1A, NRA-2A, NRA-2B, NRA-4A and NRA-3A) is closed at the approved hybrid boundaries; integrated correctness, performance and installed qualification remain open. Retain the existing Installation Grant Relay and Windows executor this cycle; no blanket rewrite. Python retains sole CLI, configuration, identity, authorization, policy, durable job, nonce and SQLite/audit authority; official FRP remains Go, with existing Shell/PowerShell installation/recovery and Windows Job Objects. Maintain public endpoints, trust, account boundaries, existing rollback and supported platform contracts.
+
+With the admitted source inventory implemented, reconcile the integrated candidate before consolidated qualification and measured tuning. Use focused compilation/contract/security tests and incremental commits; one integrated audit, asset/package refresh and qualification campaign after the selected paths are wired. Preserve the existing mandatory two same-HEAD Full Real E2E release gates. No runtime activation or release authorization is inferred.
+
 ## 1. Product definition
 
 Data Relay Link is a lightweight secure connectivity gateway for isolated and restricted networks.
@@ -30,6 +39,17 @@ Remote Access     outside → approved internal Remote Service
 Internet Access   managed/protected source → approved outside destination
 AI Access         authenticated AI Identity → approved target permissions
 ```
+
+### Shared HTTPS ingress ownership
+
+The product owns its generated frontend and product endpoint roles. Operator
+applications may share the HTTPS frontend using the protected external vhost
+manifest (structured vhosts or reviewed native HTTP includes). Install,
+upgrade, certificate activation and restore must preserve registered external
+authorities and reject unsupported/conflicting intent rather than silently
+remove it. Verified external TLS and differential health are activation
+requirements; external application lifecycle and certificate issuance remain
+operator responsibilities. See `FRP_UPGRADE.md`.
 
 ## 2. Product family
 
@@ -129,7 +149,7 @@ Agent ConfigurationBundle
 local diagnostics
 ```
 
-Remote Service mutation is local to the Agent Host. Server inspection is read-only for Remote Service configuration. Live Agent↔Server catalog synchronization and endpoint allocation are authenticated with the enrolled Agent management identity.
+A Remote Service belongs to the Agent Host that publishes it. It is changed there, or from the Server with `set managed-host <HOST> remote-service ...`: that sends a request, and the Agent applies it. Live Agent↔Server catalog synchronization and endpoint allocation are authenticated with the enrolled Agent management identity.
 
 ## 7. Managed Host and Agent
 
@@ -139,7 +159,7 @@ A DRLink Agent is the software installed on that Managed Host.
 
 A Managed Host is usable as a Network Object selector where the policy context allows it, but Managed Host lifecycle remains under Managed Host commands.
 
-`show managed-services` lists all non-released Server-managed mappings, ordered by public port: public endpoint, Managed Host, service name, target and recorded status. It does not mutate service state or prove end-to-end target reachability. `show managed-host-groups` lists groups and counts; `show managed-host-group <GROUP>` lists actual member IDs, names and hostnames, or an explicit empty result. Group membership changes preserve Agent identity, Remote Services and public ports. Managed Host Groups are distinct from Network Groups.
+`show managed-services` lists all non-released Server-managed mappings, ordered by public port: copy-ready public connection (SSH command, HTTP/HTTPS URL, RDP command or generic host:port), Managed Host, service name, target and recorded status. Pending FQDN reservations display their proposed scheme-qualified URL with PENDING_INGRESS, not an active endpoint. It does not mutate service state or prove end-to-end target reachability. `show managed-host-groups` lists groups and counts; `show managed-host-group <GROUP>` lists actual member IDs, names and hostnames, or an explicit empty result. Group membership changes preserve Agent identity, Remote Services and public ports. Managed Host Groups are distinct from Network Groups.
 
 ## 8. Network Objects
 
@@ -218,6 +238,19 @@ Agent Host
 Remote Service supports TCP and Fixed TCP Service Objects. UDP Remote Service is not supported.
 The Remote Service wizards offer only supported (TCP/Fixed TCP) Service Objects and Groups and may create a missing Service Object inline. The Network Group wizard offers Network Objects only (no nested Group creation), and a wizard Apply that changes nothing writes no revision, audit record, or runtime change. The Windows Agent wizard uses free-text prompts without contextual choices; unsupported values are rejected at apply time.
 
+### Web services by hostname
+
+The administrator sets a publication domain, one wildcard DNS record and, once, an API token of the DNS provider. From then on a new Remote Service whose Service Object says HTTP or HTTPS gets its own address, such as `https://linux114-web.remote.example.com`, on the standard ports, on Linux, macOS and Windows Agents alike.
+
+- An HTTPS target is published as `https://` and an HTTP target as `http://`; `public-scheme https` gives an HTTP target an encrypted address with the Server's certificate.
+- The Server names the service after the Managed Host and the Remote Service. The operator sees the name before it is applied and may change it then or later. An assigned address never changes by itself.
+- Changing a hostname, or moving a service from a Port to a hostname, keeps the old address in service until the new one was verified from outside: DNS, connection, certificate and answer.
+- The product reads DNS but never changes an address record. With the provider's token it makes and removes only the TXT records that the certificate authority asks for.
+- Rules, service identity, the Agent connection and the target do not depend on the name. A problem with one name affects no other service.
+- Explicit Port services and TCP services other than HTTP and HTTPS stay as they are.
+
+Contract: [CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md). Design: [Web publishing by hostname](CONTROL_PLANE_ARCHITECTURE.md#web-publishing-by-hostname).
+
 ### v2.4 Custom TCP half-close limitation
 
 Custom TCP remains supported for ordinary bidirectional TCP application traffic and normal connection lifecycle behavior. v2.4 does **not** claim the TCP half-close pattern where a client performs a write-half-close, the target waits for EOF, and the target sends its response only after observing that EOF.
@@ -236,7 +269,7 @@ A policy Rule never creates connectivity.
 
 ### Zero-Touch default and regression-prevention gate
 
-**ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, fingerprint, artifact hash, or installer body in the customer command. All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
+**ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID or installer body in the customer command. It does carry the SHA-256 of the script it downloads and, for a private certificate, the public key of the Server (owner revision 2026-12-24). All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
 
 Linux/macOS and Windows must share the fixed entry behavior; the later-stage installer integrity requirement remains. Signed Zero-Touch LAN destinations
 must not be projected as Agent `this-host`; Server/Agent destination and
@@ -358,13 +391,13 @@ Authentication and AI Access authorization are separate.
 
 ### MCP Server Settings and AI Access workflow
 
-The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; only This Server Rules include allowed execution accounts and a default. Managed Hosts keep existing Agent execution with centrally managed AI Access and no additional Agent configuration. System owns shared infrastructure and the local Server execution safety ceiling, not a second independent user-facing account wizard. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. These are target requirements pending exact-candidate implementation and E2E.
+The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; UEI extends execution-account selection to qualified Managed Hosts: configure one existing host default locally, reuse AI Access for authorization, and optionally select another explicitly allowed account. The Linux UEI development source implements this model, including shared local setup and Rule CLI/Wizard/Bundle; exact-candidate installed qualification remains pending. System owns shared infrastructure and the host-local execution ceiling; reuse existing guided setup, not a separate policy system. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. Exact-candidate qualification and user E2E remain pending.
 
 **v2.4.0 scope decision (current owner, 2026-10-16):** The v2.4.0 target includes the current Managed Host/Network Object/Service Object/Permission Object model, Remote Access, Controlled Internet Access, Zero-Touch enrollment, guided/direct CLI, ConfigurationBundle, revision/audit, product/Relay Engine lifecycle, multi-platform Agent, **AI Identity/AI Access and server-side MCP Bridge**. The MCP/AI-only exclusions in `CLI_ONLY_E2E_SCENARIOS.md` narrow **that test run only**. They are not an MCP deferral to 2.5.0 and do not relax the full v2.4.0 release gates. Record real implementation/candidate bytes and exact Source HEAD; documentation is not proof of feature completion.
 
 For the v2.4.0 target, the server-side MCP Bridge is included as part of AI Access. MCP is an integration layer over this identity and permission model; it does not introduce a separate public `AI Principal` model.
 
-**Execution-account model (owner direction 2026-11-28):** native `server:self` supports explicitly approved existing OS accounts and a default, including root when authorized. Managed Hosts retain existing Agent execution and enrollment; all AI Access permissions and target scopes are centrally configured on the Server, without per-Agent AI setup or account switching. See the canonical execution-account contract. Installed qualification remains pending.
+**Execution-account model (owner direction 2026-12-16, P0 UEI):** one existing default OS account per qualified host, including Server-self and Managed Hosts, with optional explicitly authorized alternatives. AI Access, OAuth and the existing CLI/Wizard remain the public control model. Command, File, Process, Async Job and Restart Recovery share one identity contract. Link is not IAM, PAM or PEDM. No implicit root/SYSTEM inheritance or fallback; unconfigured or incompatible AI execution is denied, while network connectivity remains available. Existing OS authority and escalation rights are real; direct-file scopes do not sandbox a shell. The historical 2026-11-28 Server-self-only design is superseded; actual installed support remains subject to UEI-4 qualification.
 
 Stable v2.4.0 qualification is blocked until real ChatGPT owner/UI authentication is proven end to end on a plan/surface that officially supports full MCP at evidence-capture time. The required owner/UI evidence is: OAuth Authorization Code/consent completes through the public MCP endpoint, ChatGPT discovers the exposed tools, one authorized operation succeeds, and one intentionally out-of-scope operation is denied by current AI Access policy. Machine-side SDK/HTTP conformance alone does not satisfy this gate. Because retained owner/UI JSON is external evidence, it is not terminal release authority by itself; stable attestation also requires the independently administered `stable-release-owner-ui` GitHub Environment approval gate.
 
@@ -471,6 +504,20 @@ Data Relay Link does not silently mutate external cloud security groups, custome
 Backup/restore must preserve all persistent product state required for recovery, including identity, Objects/Groups, policy, Remote Service reservation/inventory state that belongs on the Server, trust material, and release provenance.
 
 Restore uses validation and the same mutation safety principles as normal Apply.
+
+For UEI, backup preserves evidence, not a transferable execution grant.
+Supported full recovery with readable quiescent current execution history
+requires explicit reviewed withdrawal: recover network/enrollment and
+configuration, retain the security floor, disable restored AI identities
+and Rules, revoke historical AI credentials, and require fresh approval
+and credential review. Automatic rollback must not resurrect prior
+execution authority. A software rollback must preserve the current
+approval generation. Missing/corrupt current execution history and an
+interrupted UEI journal are RECOVERY_REQUIRED; preserve the journal,
+snapshots and receipts, and use reviewed operator recovery, not automatic
+authority reconstruction. Full loss of the current execution history
+is outside the qualified automatic restore path; it is not a claimed
+recovery success. Installed qualification remains mandatory.
 
 ## 23. CLI model
 

@@ -339,22 +339,6 @@ def test_create_client_installer_resolution():
     if linux != expected_linux:
         fail("NO_PUBLIC_DATALINK_INSTALLER_FALLBACK", linux)
     _assert_no_public_installer(linux, "NO_PUBLIC_DATALINK_INSTALLER_FALLBACK")
-    default_linux = create.default_client_installer_url()
-    default_win = create.default_windows_client_installer_url()
-    _assert_no_public_installer(default_linux, "NO_PUBLIC_DATALINK_INSTALLER_FALLBACK")
-    _assert_no_public_installer(default_win, "NO_PUBLIC_DATALINK_INSTALLER_FALLBACK")
-    os.environ["FRP_EXPECTED_SOURCE_REF"] = "be3e403cf1babf4829406ff773e7daa3a816976f"
-    try:
-        _assert_no_public_installer(
-            create.default_client_installer_url(),
-            "NO_PUBLIC_DATALINK_INSTALLER_FALLBACK",
-        )
-        _assert_no_public_installer(
-            create.default_windows_client_installer_url(),
-            "NO_PUBLIC_DATALINK_INSTALLER_FALLBACK",
-        )
-    finally:
-        os.environ.pop("FRP_EXPECTED_SOURCE_REF", None)
     pass_("NO_PUBLIC_DATALINK_INSTALLER_FALLBACK")
 
 

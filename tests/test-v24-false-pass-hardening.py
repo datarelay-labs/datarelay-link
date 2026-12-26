@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_configuration_bundle import BundleError
 from drlink_control_db import ControlPlaneError
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_v24 as v24
 import drlink_v24_ai_identity as ai_id
 import frp_cli_catalog as catalog
@@ -46,29 +47,6 @@ class FalsePassHardening(unittest.TestCase):
             "DRLINK_OAUTH_CLIENT_SECRET",
         ):
             os.environ.pop(k, None)
-
-    def test_auth_code_production_never_self_approves(self):
-        import ast
-
-        tree = ast.parse(Path(ROOT, "lib/drlink_v24_ai_identity.py").read_text(encoding="utf-8"))
-        for node in tree.body:
-            if isinstance(node, ast.FunctionDef) and node.name == "verify_authorization_code":
-                calls = [
-                    n.attr if isinstance(n, ast.Attribute) else getattr(n, "id", "")
-                    for n in ast.walk(node)
-                    if isinstance(n, (ast.Name, ast.Attribute))
-                ]
-                self.assertNotIn("approve_oauth_pending", calls)
-                break
-        else:
-            self.fail("verify_authorization_code not found")
-
-    def test_AUTH_CODE_WITHOUT_EXTERNAL_APPROVAL_not_verified(self):
-        self.plane.set_ai_principal("claude", enabled=True)
-        with self.assertRaises(ControlPlaneError):
-            ai_id.verify_authorization_code(self.plane, "claude")
-        status = str(self.plane.get_principal("claude")["credential_status"]).lower()
-        self.assertNotEqual(status, "verified")
 
     def test_CLIENT_CREDS_WITHOUT_PROVEN_CREDENTIAL_not_verified(self):
         self.plane.set_ai_principal("custom-ai", enabled=True)

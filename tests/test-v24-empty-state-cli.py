@@ -38,7 +38,6 @@ class EmptyStateCliTests(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
     def test_major_empty_lists_are_explicit(self):
         cases = (
-            (["show", "enrollments"], "No Enrollments"),
             (["show", "managed-hosts"], "No Managed Hosts"),
             (["show", "network-objects"], "No Network Objects"),
             (["show", "network-groups"], "No Network Groups"),
@@ -60,7 +59,7 @@ class EmptyStateCliTests(unittest.TestCase):
         rc, out, err = self.dispatch(["show", "managed-host", "missing-host"])
         self.assertNotEqual(rc, 0)
         self.assertEqual(out, "")
-        self.assertIn("Managed Host not found: missing-host", err)
+        self.assertIn("Managed Host 'missing-host' was not found.", err)
         self.assertNotIn("client not found", err.lower())
 
     def test_policy_and_ai_log_empty_states_are_explicit(self):

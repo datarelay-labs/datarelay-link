@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import argparse
+import base64
+import hashlib
 import ipaddress
 import importlib.util
 import json
@@ -92,78 +94,6 @@ def load_frp_pki():
     )
 
 
-def installed_project_version():
-    """Authoritative project version for installer URL guidance.
-
-    Never invent a version. Missing env and version files fail closed.
-    """
-    env = str(os.environ.get('PROJECT_VERSION') or '').strip()
-    if env:
-        return env
-    for candidate in (
-        remap('/etc/drlink/version'),
-        Path(__file__).resolve().parent.parent / 'VERSION',
-    ):
-        try:
-            text = Path(candidate).read_text(encoding='utf-8')
-        except OSError:
-            continue
-        for line in text.splitlines():
-            if line.startswith('PROJECT_VERSION='):
-                value = line.split('=', 1)[1].strip()
-                if value:
-                    return value
-    raise SystemExit('installed project version unavailable')
-
-
-def installed_release_channel():
-    env = str(os.environ.get('FRP_RELEASE_CHANNEL') or '').strip().lower()
-    if env in ('development', 'dev', 'main'):
-        return 'development'
-    if env in ('preview', 'rc', 'candidate', 'prerelease'):
-        return 'preview'
-    if env == 'stable':
-        return 'stable'
-    for candidate in (
-        remap('/etc/drlink/version'),
-        Path(__file__).resolve().parent.parent / 'VERSION',
-    ):
-        try:
-            text = Path(candidate).read_text(encoding='utf-8')
-        except OSError:
-            continue
-        for line in text.splitlines():
-            if line.startswith('RELEASE_CHANNEL='):
-                value = line.split('=', 1)[1].strip().lower()
-                if value in ('development', 'dev', 'main'):
-                    return 'development'
-                if value in ('preview', 'rc', 'candidate', 'prerelease'):
-                    return 'preview'
-                if value == 'stable':
-                    return 'stable'
-    return ''
-
-
-def installed_source_ref():
-    """Install provenance ref (commit SHA or release tag), never PROJECT_VERSION."""
-    env = str(os.environ.get('FRP_EXPECTED_SOURCE_REF') or '').strip()
-    if env:
-        return env
-    for candidate in (
-        remap('/etc/drlink/version'),
-    ):
-        try:
-            text = Path(candidate).read_text(encoding='utf-8')
-        except OSError:
-            continue
-        for line in text.splitlines():
-            if line.startswith('SOURCE_REF='):
-                value = line.split('=', 1)[1].strip()
-                if value:
-                    return value
-    return ''
-
-
 def load_qualified_artifacts():
     return load_module(
         'drlink_qualified_artifacts',
@@ -227,30 +157,6 @@ def server_local_installer_url(cfg, *, windows=False):
     if not url or _is_forbidden_public_installer_url(url):
         fail_closed_installer(platform)
     return url
-
-
-def default_client_installer_url(cfg=None):
-    """Canonical Server-local Linux Agent installer URL, or empty.
-
-    Never returns a public GitHub/DataRelay/fatedier fallback. Callers that
-    must fail closed should use resolve_configured_installer_url().
-    """
-    if not cfg:
-        return ''
-    try:
-        return server_local_installer_url(cfg, windows=False)
-    except SystemExit:
-        return ''
-
-
-def default_windows_client_installer_url(cfg=None):
-    """Canonical Server-local Windows Agent installer URL, or empty."""
-    if not cfg:
-        return ''
-    try:
-        return server_local_installer_url(cfg, windows=True)
-    except SystemExit:
-        return ''
 
 
 def resolve_configured_installer_url(cfg, *, windows=False):
@@ -479,6 +385,61 @@ def entry_authority_for_cfg(cfg):
     return zt.entry_authority(server_config.bootstrap_authority(cfg))
 
 
+def entry_identity(authority, ca_file):
+    """How a new host recognizes this Server at its entry address: (TLS context, public key pin).
+
+    No pin: any host can verify the certificate by itself. A pin is returned
+    only for a certificate that is certainly ours: issued by this Server's CA, or
+    the very one this Server answers with on its own loopback address. Another
+    one means that something else answers there, and no command is issued.
+    """
+    import socket
+    import ssl
+    url = urlparse('https://' + authority)
+    host, port = url.hostname, url.port or 443
+    if _test_root() and host not in ('127.0.0.1', 'localhost', '::1'):
+        return None, ''
+
+    def leaf(context, address=host):
+        """The certificate that answers, or None when this context does not trust it."""
+        with socket.create_connection((address, port), 5) as raw:
+            try:
+                with context.wrap_socket(raw, server_hostname=host) as tls:
+                    return tls.getpeercert(True)
+            except ssl.SSLError:
+                return None
+
+    def key_pin(certificate):
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        key = x509.load_der_x509_certificate(certificate).public_key()
+        return base64.b64encode(hashlib.sha256(key.public_bytes(
+            Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).digest()).decode('ascii')
+
+    try:
+        own = ssl.create_default_context(cafile=str(ca_file))
+        seen = leaf(own)
+        if seen:
+            return own, key_pin(seen)
+        public = ssl.create_default_context()
+        if leaf(public):
+            return public, ''
+        unverified = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        unverified.check_hostname, unverified.verify_mode = False, ssl.CERT_NONE
+        seen = leaf(unverified)
+        try:
+            local = leaf(unverified, '127.0.0.1')
+        except OSError:
+            local = None
+        if seen and seen == local:
+            return unverified, key_pin(seen)
+    except (OSError, ValueError) as exc:
+        fail('Bootstrap HTTPS endpoint is not reachable (%s); no enrollment was issued. Run sudo drlink system diagnostics '
+             'and sudo drlink system certificate status.' % exc)
+    fail('https://%s answers with a certificate that is neither publicly trusted for this name nor from this Server; '
+         'no enrollment was issued. Check the address and what answers there.' % authority)
+
+
 def validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp):
     """Verify entry routing and downstream installer readiness without issuance."""
     import ssl
@@ -495,16 +456,13 @@ def validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp):
     ca_file = remap(str(cfg.get('tls_ca_cert') or '/etc/drlink/pki/ca.crt'))
     if not ca_fp or not ca_file.is_file() or fingerprint_from_cert(ca_file) != ca_fp:
         fail('allocator CA SHA256 fingerprint is unavailable or inconsistent; no enrollment was issued')
+    context, pin = entry_identity(authority, ca_file)
     if not _test_root():
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 return None
-        # This probe carries no credential. Like the fixed Stage-0 command it
-        # intentionally tests routing, not TLS peer identity.
         opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
-            NoRedirect())
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect())
         try:
             with opener.open('https://' + authority + '/ZT000000', timeout=5):
                 fail('unexpected Bootstrap route response; no enrollment was issued')
@@ -515,11 +473,17 @@ def validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp):
             finally:
                 exc.close()
         except (OSError, ValueError):
-            fail('Bootstrap HTTPS endpoint is not reachable; no enrollment was issued. Run sudo drlink system diagnostics and, if the Server configuration needs to be reconciled, sudo drlink system synchronize.')
+            fail('Bootstrap HTTPS endpoint is not reachable; no enrollment was issued. Run sudo drlink system diagnostics and sudo drlink system certificate status.')
     preflight_installer_url(
         installer, label='Agent installer URL', strict_https=not bool(_test_root()),
         ca_file=ca_file if zt.same_https_origin(installer, allocator) and not _test_root() else None)
-    return authority
+    return authority, pin
+
+
+def entry_script(alloc_mod, cfg, platform, locator, customer_proxy=''):
+    """The script this Server will answer the entry command with, which carries its digest."""
+    script = alloc_mod.render_bootstrap_script(cfg, platform, locator, customer_proxy=customer_proxy)
+    return script or ('# a test tree without artifacts\n' if _test_root() else '')
 
 
 _ZT = None
@@ -698,6 +662,8 @@ def parse_args(argv=None):
         metavar='PATH',
         help='JSON list of services (same schema as FRP_SERVICES_JSON)',
     )
+    p.add_argument('--web-services-file', default='', help=argparse.SUPPRESS)
+    p.add_argument('--reviewed', action='store_true', help=argparse.SUPPRESS)
     p.add_argument(
         '--platform',
         choices=('linux', 'macos', 'windows'),
@@ -751,26 +717,6 @@ def rdp_service(rdp_port):
     }
 
 
-def ps_single_quote(value):
-    return "'" + str(value).replace("'", "''") + "'"
-
-
-def derive_sha256sums_url(installer_url):
-    zt = load_zero_touch()
-    if zt is not None:
-        try:
-            return zt.sha256sums_url_for_installer(installer_url)
-        except ValueError:
-            return ''
-    url = str(installer_url or '').strip()
-    if '/artifacts/' in url:
-        return url.split('/artifacts/', 1)[0] + '/artifacts/SHA256SUMS'
-    suffix = '/dist/bootstrap-client.ps1'
-    if url.endswith(suffix):
-        return url[:-len(suffix)] + '/SHA256SUMS'
-    return ''
-
-
 def load_services_file(path):
     raw_path = Path(path)
     if not raw_path.is_file():
@@ -784,15 +730,27 @@ def load_services_file(path):
     return data
 
 
-def first_ssh_preflight(services):
-    for item in services:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get('preset') or '').strip().lower() != 'ssh':
-            continue
-        port = coerce_port(item.get('local_port')) or 22
-        return port
-    return 22
+def checked_web_services(raw, services, label, cfg):
+    """The reviewed web services once more: the names have to be free at this moment."""
+    here = Path(__file__).resolve()
+    for path in (here.parent.parent / 'lib', Path(ROOT) / 'usr/local/lib/drlink' if ROOT else None, Path('/usr/local/lib/drlink')):
+        if path is not None and (path / 'drlink_web_enrollment.py').is_file():
+            sys.path.insert(0, str(path))
+            break
+    import drlink_web_enrollment as web
+    import drlink_web_names as names
+    from drlink_control_plane import ControlPlane
+    try:
+        services = web.normalize(raw, services)
+        plane = ControlPlane(ROOT or None, read_only=True)
+        try:
+            for service in services:
+                names.choose(plane, None, service['name'], config=cfg, hostname=service['hostname'], owner=label)
+        finally:
+            plane.close()
+    except ValueError as exc:
+        fail('%s. No enrollment was issued; run the Wizard again' % str(exc).rstrip('.'))
+    return services
 
 
 def is_interactive_stdin():
@@ -911,7 +869,7 @@ def _enrollment_track_hints(tracking_id=''):
     return lines
 
 
-def print_client_configuration(name, note, services=None, ssh_port=None):
+def print_client_configuration(name, note, services=None):
     print()
     print('Managed Host configuration')
     print('==========================')
@@ -923,13 +881,6 @@ def print_client_configuration(name, note, services=None, ssh_port=None):
     print('--------')
     print()
     rows = list(services or [])
-    if not rows and ssh_port:
-        rows = [{
-            'preset': 'ssh',
-            'name': 'SSH',
-            'local_ip': '127.0.0.1',
-            'local_port': ssh_port or 22,
-        }]
     if not rows:
         print('(none — management registration only)')
         print()
@@ -1016,15 +967,19 @@ def print_manual(cfg, record, ttl, public_host, control_public, allocator, ca_fp
     print()
 
 
-def print_entry_command(authority, locator, platform, ttl, ticket_id,
+def print_entry_command(authority, locator, platform, ttl, ticket_id, script, pin,
                         client_name='', note='', management_only=False, proxy=''):
     zt = _zt()
     try:
         if zt is None:
             raise ValueError('Zero-Touch helper unavailable')
-        command = zt.render_entry_command(authority, locator, platform, proxy=proxy)
+        if not script:
+            raise ValueError('this Server cannot serve the installation script; run sudo drlink system diagnostics')
+        command = zt.render_entry_command(authority, locator, platform, proxy=proxy, pin=pin,
+                                          digest=zt.entry_script_digest(script, platform))
     except ValueError as exc:
-        fail(str(exc))
+        fail('%s. Enrollment %s was issued without a command; withdraw it with sudo drlink unset enrollment %s.'
+             % (exc, ticket_id, ticket_id))
     print()
     print('Zero-touch Agent command')
     print('========================')
@@ -1039,9 +994,14 @@ def print_entry_command(authority, locator, platform, ttl, ticket_id,
         print('Note: %s' % note)
     print('Run this single line in elevated PowerShell.' if platform == 'windows'
           else 'Send this single line to the remote user.')
-    print('The initial HTTPS fetch does not authenticate the TLS peer.')
+    print('It runs only the script this Server issued: it checks %s and the SHA-256 of the script.'
+          % ('the key of the Server certificate' if pin else 'the Server certificate'))
+    print('After an update of this Server or a new certificate, create a new command.')
     print('This command grants one automatic registration to the first valid Agent claim. Share it privately.')
     print('No additional customer command or Enrollment Code is required.')
+    if proxy:
+        for line in zt.entry_proxy_login_help(platform):
+            print(line)
     prefix = '' if os.environ.get('FRP_CTL_REPL') == '1' else 'sudo drlink '
     print('  %sshow enrollment %s' % (prefix, ticket_id))
     if management_only:
@@ -1068,7 +1028,7 @@ def main(argv=None):
         fail('--rdp-port requires --rdp')
     if sum(bool(v) for v in (a.ssh, a.rdp, a.services_file)) > 1:
         fail('use only one of --ssh, --rdp, or --services-file')
-    if (a.ssh or a.rdp or a.services_file) and not a.one_line:
+    if (a.ssh or a.rdp or a.services_file or a.web_services_file) and not a.one_line:
         fail('--ssh, --rdp, and --services-file require --one-line')
     platform = str(a.platform or 'linux').strip().lower()
     if platform == 'windows' and not (a.one_line or a.preflight_zero_touch):
@@ -1163,7 +1123,7 @@ def main(argv=None):
 
     # Re-check the same gate at issuance: a Server setting or certificate may
     # have changed while the user was filling out the guided service draft.
-    authority = validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp)
+    authority, pin = validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp)
 
     alloc_mod = load_allocator()
     if alloc_mod is None:
@@ -1192,10 +1152,12 @@ def main(argv=None):
     except alloc_mod.ServiceValidationError as exc:
         fail(str(exc))
 
-    ssh_pre_port = first_ssh_preflight(services)
-    print_client_configuration(client_name, note, services=services, ssh_port=ssh_pre_port)
-    if not confirm_client_setup():
-        return 0
+    web_services = checked_web_services(load_services_file(a.web_services_file), services, client_name,
+                                        issuance_cfg) if a.web_services_file else []
+    if not a.reviewed:
+        print_client_configuration(client_name, note, services=services)
+        if not confirm_client_setup():
+            return 0
 
     entry_proxy = str(getattr(a, 'proxy', '') or '').strip()
     if entry_proxy:
@@ -1214,7 +1176,7 @@ def main(argv=None):
         bootstrap_dir = enroll_dir.parent / 'bootstrap'
 
     try:
-        ticket, _enroll_record, ticket_record = alloc_mod.issue_bootstrap_ticket(
+        _enroll_record, ticket_record = alloc_mod.issue_bootstrap_ticket(
             enroll_dir,
             bootstrap_dir,
             services,
@@ -1224,6 +1186,7 @@ def main(argv=None):
             cfg=issuance_cfg,
             entry_platform=platform,
             entry_proxy=entry_proxy,
+            web_services=web_services,
         )
     except Exception as exc:
         if type(exc).__name__ == 'ZeroTouchCapacityError' or 'MAX_ISSUABLE' in str(exc):
@@ -1232,8 +1195,9 @@ def main(argv=None):
 
     ticket_id = str(ticket_record.get('id') or '')
     locator = str(ticket_record.get('_entry_locator') or '')
-    print_entry_command(authority, locator, platform, ttl, ticket_id,
-                        client_name=client_name, note=note, management_only=not services,
+    script = entry_script(alloc_mod, issuance_cfg, platform, locator, entry_proxy)
+    print_entry_command(authority, locator, platform, ttl, ticket_id, script, pin,
+                        client_name=client_name, note=note, management_only=not services and not web_services,
                         proxy=entry_proxy)
     try:
         here = Path(__file__).resolve()

@@ -4,9 +4,9 @@
 P-006 (claude-run-20261112) showed that ~300 simultaneous new connections through
 a Relay Remote Service lost 50% of connections: the frps access plugin
 (NewUserConn authorization) answered HTTP 503 "server busy" once its small
-worker bound (32) and TCP backlog were exhausted. Authorization latency is a
-few milliseconds, so the default capacity must absorb a realistic burst while
-overload beyond the bound still fails closed (covered by test-access-control).
+worker bound (32) and TCP backlog were exhausted. The default capacity must
+absorb a realistic burst from different visitors, while overload beyond the
+bound still fails closed (covered by test-access-control).
 """
 from __future__ import annotations
 
@@ -37,10 +37,11 @@ class AccessPluginBurstCapacityTests(unittest.TestCase):
         plugin = load_plugin()
         self.assertIsNotNone(plugin.AccessServer)
 
-        class FakePlane:
-            def status(self):
-                return {"clients": 1, "services": 1}
+        plugin.RP.authorize_remote_together = lambda _plane, asked, _revision: [
+            {"decision": plugin.RP.DECISION_ALLOW, "source_ip": source} for _proxy, source in asked]
+        plugin.ACL.emit_conn_logs = lambda events, cfg=None: None
 
+        class FakePlane:
             def close(self):
                 pass
 
@@ -56,14 +57,16 @@ class AccessPluginBurstCapacityTests(unittest.TestCase):
         thread.start()
         barrier = threading.Barrier(self.BURST)
 
-        def one():
+        def one(number):
+            payload = json.dumps({"op": "NewUserConn", "content": {
+                "proxy_name": "p", "remote_addr": "198.51.%d.%d:4000" % divmod(number, 250)}})
             barrier.wait(10)
             conn = HTTPConnection("127.0.0.1", port, timeout=10)
             try:
-                conn.request("GET", "/healthz")
+                conn.request("POST", "/access-auth?op=NewUserConn", body=payload)
                 resp = conn.getresponse()
-                resp.read()
-                return resp.status
+                body = json.loads(resp.read())
+                return resp.status if not body["reject"] else body["reject_reason"]
             except OSError:
                 return -1
             finally:
@@ -71,7 +74,7 @@ class AccessPluginBurstCapacityTests(unittest.TestCase):
 
         try:
             with ThreadPoolExecutor(max_workers=self.BURST) as pool:
-                statuses = [f.result() for f in [pool.submit(one) for _ in range(self.BURST)]]
+                statuses = [f.result() for f in [pool.submit(one, number) for number in range(self.BURST)]]
         finally:
             server.shutdown()
             server.server_close()
@@ -79,7 +82,7 @@ class AccessPluginBurstCapacityTests(unittest.TestCase):
 
         bad = [s for s in statuses if s != 200]
         self.assertEqual(
-            bad, [], "%d/%d burst connections rejected: %r" % (len(bad), self.BURST, sorted(set(bad)))
+            bad, [], "%d/%d burst connections rejected: %r" % (len(bad), self.BURST, sorted(map(str, set(bad))))
         )
         self.assertGreaterEqual(plugin.ACCESS_MAX_CONCURRENT, self.BURST)
 

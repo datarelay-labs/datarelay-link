@@ -114,6 +114,21 @@ try {
             }
         }
         Write-FrpTestPass 'windows-orphan-ca-residue (10 cases)'
+
+        # What an earlier version stored: the checked certificate and another one behind it.
+        $strange = $req.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(3))
+        Save-FrpCaCertificate -Certificate $strange -Path $scratch
+        Save-FrpCaCertificate -Certificate $cert -Path $ca
+        [IO.File]::AppendAllText($ca, [IO.File]::ReadAllText($scratch))
+        Remove-Item -LiteralPath $scratch -Force
+        $strange.Dispose()
+        Assert-FrpEqual 2 (Get-FrpCaCertificateCount) 'two certificates before the update'
+        Assert-FrpTrue (Repair-FrpAllocatorCaFile) 'the update reduces the CA file'
+        Assert-FrpEqual 1 (Get-FrpCaCertificateCount) 'one certificate after the update'
+        $observed = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ca)
+        try { Assert-FrpEqual $pin (Get-FrpCertificateDerSha256 -Certificate $observed) 'the checked certificate stays' }
+        finally { $observed.Dispose() }
+        Assert-FrpTrue (-not (Repair-FrpAllocatorCaFile)) 'nothing to do the second time'
     } finally {
         Exit-FrpClientLock
         Remove-Item -LiteralPath $incoming -Force

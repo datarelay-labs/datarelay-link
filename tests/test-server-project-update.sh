@@ -100,15 +100,9 @@ EOF
     >"$tree/var/lib/drlink/service-profiles.json"
   # Current-product fixtures already have Controlled Egress state so project
   # update preserves config.json. Pre-egress bootstrap is covered separately.
-  python3 - "$tree/var/lib/drlink/egress-control.json" "$ROOT/lib/frp_egress_control.py" <<'PY'
-import importlib.util, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-spec = importlib.util.spec_from_file_location("frp_egress_control", sys.argv[2])
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-mod.save_egress_state(mod.empty_egress_state(), path=path)
-PY
+  printf '{\n  "egress_profiles": {},\n  "schema_version": 3,\n  "tcp_relays": {}\n}\n' \
+    >"$tree/var/lib/drlink/egress-control.json"
+  chmod 0640 "$tree/var/lib/drlink/egress-control.json"
   cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=2.0.0
 FRP_VERSION=0.71.0
@@ -159,6 +153,84 @@ run_local() {
   env FRP_SERVER_TEST_ROOT="$tree" FRP_RELEASE_CHANNEL="$TREE_CHANNEL" \
     "$UPDATE" --source "$ROOT" "$@"
 }
+
+test_native_ingress_update() {
+  local tree="$WORKDIR/native-ingress" conf manifest original_version fragment original_hash
+  setup_tree "$tree"
+  conf="$tree/etc/drlink/frontend.conf"
+  manifest="$tree/etc/drlink/frontend-external-vhosts.json"
+  mkdir -p "$tree/operator"
+  PYTHONPATH="$ROOT/lib" python3 - "$tree" <<'PYTEST'
+import sys
+from pathlib import Path
+from frp_pki import ensure_pki
+base=Path(sys.argv[1])
+conf=base/'etc/drlink/frontend.conf'
+paths=[]
+for i,host in enumerate(('native-alpha.example.com','native-beta.example.com')):
+    material=ensure_pki(str(base/'operator'/host),host)
+    fragment=base/'operator'/('%s.conf'%i)
+    fragment.write_text('server { listen 443 ssl; server_name %s; ssl_certificate %s; ssl_certificate_key %s; location / { return 200 "operator"; } }\n'%
+        (host,material['server_crt'],material['server_key']))
+    paths.append(fragment)
+raw=conf.read_text()
+pos=raw.rfind('}')
+conf.write_text(raw[:pos]+''.join('include %s;\n'%p for p in paths)+raw[pos:])
+PYTEST
+  fragment="$tree/operator/0.conf"
+  original_hash="$(sha "$fragment")"
+  original_version="$(sha "$tree/etc/drlink/version")"
+  local legacy_hash="$(sha "$conf")"
+  run_local "$tree" --check >"$WORKDIR/native-ingress-check.out"
+  [[ "$(sha "$conf")" == "$legacy_hash" && ! -e "$manifest" ]] || fail "native ingress check mutated intent"
+  [[ "$(sha "$tree/etc/drlink/version")" == "$original_version" ]] || fail "native ingress check changed version"
+  run_local "$tree" >"$WORKDIR/native-ingress-first.out"
+  [[ "$(sha "$fragment")" == "$original_hash" ]] || fail "native fragment modified"
+  python3 - "$manifest" "$conf" "$tree" <<'PYTEST'
+import json,sys
+from pathlib import Path
+manifest,conf,tree=map(Path,sys.argv[1:])
+doc=json.loads(manifest.read_text())
+paths=[str(tree/'operator'/('%s.conf'%i)) for i in range(2)]
+assert doc=={'schema_version':2,'vhosts':[],'includes':paths,'health_checks':{}},doc
+text=conf.read_text()
+assert all(text.count('include '+p+';')==1 for p in paths)
+assert manifest.stat().st_mode&0o777==0o600
+PYTEST
+  local migrated_hash="$(sha "$conf")" intent_hash="$(sha "$manifest")"
+  run_local "$tree" >"$WORKDIR/native-ingress-repeat.out"
+  grep -q 'Update *: not needed' "$WORKDIR/native-ingress-repeat.out" || fail "native ingress repeat not idempotent"
+  [[ "$(sha "$conf")" == "$migrated_hash" && "$(sha "$manifest")" == "$intent_hash" ]] || fail "native ingress repeat changed files"
+  sed -i 's/return 200 "operator"/return 200 "operator-v2"/' "$fragment"
+  local edited_hash="$(sha "$fragment")"
+  run_local "$tree" --check >"$WORKDIR/native-ingress-drift.out"
+  grep -q 'Update *: available' "$WORKDIR/native-ingress-drift.out" || fail "native ingress drift missed"
+  run_local "$tree" >"$WORKDIR/native-ingress-second.out"
+  [[ "$(sha "$conf")" != "$migrated_hash" && "$(sha "$fragment")" == "$edited_hash" ]] || fail "native ingress drift convergence"
+  [[ "$(sha "$manifest")" == "$intent_hash" ]] || fail "operator manifest rewritten"
+  local before_conf="$(sha "$conf")" before_version="$(sha "$tree/etc/drlink/version")"
+  sed -i 's/operator-v2/operator-v3/' "$fragment"
+  edited_hash="$(sha "$fragment")"
+  if FRP_SERVER_UPGRADE_HOOK_FAIL=runtime-converged run_local "$tree" >"$WORKDIR/native-ingress-rollback.out" 2>&1; then
+    fail "native ingress failure injection unexpectedly passed"
+  fi
+  grep -q 'UPGRADE_ROLLBACK=PASS' "$WORKDIR/native-ingress-rollback.out" || fail "native ingress rollback not confirmed"
+  [[ "$(sha "$conf")" == "$before_conf" && "$(sha "$tree/etc/drlink/version")" == "$before_version" ]] || fail "native ingress rollback product bytes changed"
+  [[ "$(sha "$fragment")" == "$edited_hash" && "$(sha "$manifest")" == "$intent_hash" ]] || fail "native ingress rollback changed operator intent"
+  sed -i 's/native-alpha.example.com/server.example/' "$fragment"
+  edited_hash="$(sha "$fragment")"
+  if run_local "$tree" >"$WORKDIR/native-ingress-invalid.out" 2>&1; then
+    fail "native ingress conflict accepted"
+  fi
+  [[ "$(sha "$conf")" == "$before_conf" && "$(sha "$fragment")" == "$edited_hash" ]] || fail "invalid native ingress changed product/operator bytes"
+  pass "PROJECT_UPDATE_NATIVE_INGRESS_MIGRATION_IDEMPOTENCE_DRIFT_ROLLBACK"
+}
+
+# Same fixture is available independently without replaying other update cases.
+if [[ "${1:-}" == "--native-ingress-only" ]]; then
+  test_native_ingress_update
+  exit 0
+fi
 
 # Check-only validates and reports without changing installed state or backups.
 CHECK="$WORKDIR/check"
@@ -249,8 +321,8 @@ PRE_CA_BEFORE="$(sha "$PRE_EGRESS/etc/drlink/pki/ca.crt")"
 run_local "$PRE_EGRESS" >"$WORKDIR/pre-egress.out"
 grep -q 'Server project update completed successfully' "$WORKDIR/pre-egress.out" ||
   fail "pre-egress success report"
-[[ -f "$PRE_EGRESS/var/lib/drlink/egress-control.json" ]] ||
-  fail "pre-egress did not create egress-control.json"
+[[ ! -e "$PRE_EGRESS/var/lib/drlink/egress-control.json" ]] ||
+  fail "the update created the abolished egress-control.json"
 python3 - "$PRE_EGRESS/etc/drlink/config.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -723,7 +795,6 @@ run_verified() {
   shift
   # Working-tree source is channel=dev; explicit expected channel must match.
   env FRP_SERVER_TEST_ROOT="$tree" FRP_BUNDLE_SHA256="$OCI_CANDIDATE_SHA" \
-    FRP_AUDIT_LOG="$tree/var/log/drlink/audit.jsonl" \
     FRP_RELEASE_CHANNEL="$TREE_CHANNEL" \
     "$UPDATE" --source "$ROOT" "$@"
 }
@@ -936,8 +1007,20 @@ seed_stale_oauth_runtime() {
   cat >"$conf" <<'EOF'
 events {}
 http {
+  # A previously generated product control server: the reviewed shape the
+  # frontend generator recognises (control WebSocket and install-relay
+  # locations under one server_name). An unrecognised inline server is
+  # refused instead of being discarded, so the stale fixture must be one the
+  # product itself generated, here without /oauth/continue.
   server {
     listen 443 ssl;
+    server_name relay.example.test;
+    location = /~!frp {
+      proxy_pass http://127.0.0.1:7000;
+    }
+    location = /bootstrap/install-relay {
+      proxy_pass http://127.0.0.1:6099;
+    }
     location = /oauth/authorize {
       proxy_pass http://127.0.0.1:6103;
     }
@@ -1030,6 +1113,12 @@ for attempt in 1 2; do
     grep -q 'proxy_pass http://127.0.0.1:18544;' "$EXT/etc/drlink/frontend.conf" || fail "check changed config"
   fi
   run_local "$EXT" >"$WORKDIR/ext-$attempt.out" || fail "external vhost update $attempt"
+  # The registry.json of 2.3 is taken over once, whole: only it holds the identity of the Agents.
+  cmp "$EXT/var/lib/drlink/registry.json" "$EXT/var/lib/drlink/runtime/client-inventory.json" >/dev/null ||
+    fail "inventory of 2.3 not taken over (update $attempt)"
+  [[ "$(stat -c %a "$EXT/var/lib/drlink/runtime/client-inventory.json")" == 600 ]] || fail "inventory mode"
+  [[ "$(grep -c '^CLIENT_INVENTORY_MIGRATED' "$WORKDIR/ext-$attempt.out")" == "$((2 - attempt))" ]] ||
+    fail "inventory of 2.3 taken over at update $attempt"
   grep -q 'server_name external.example.test;' "$EXT/etc/drlink/frontend.conf" || fail "external vhost lost"
   grep -q "proxy_pass http://127.0.0.1:$port;" "$EXT/etc/drlink/frontend.conf" || fail "external backend lost"
   [[ "$(sha "$EXT/etc/drlink/frontend-external-vhosts.json")" == "$EXT_MANIFEST_HASH" ]] || fail "operator extension changed"
@@ -1054,6 +1143,8 @@ if grep -q 'server_name external.example.test;' "$EXT/etc/drlink/frontend.conf";
   fail "removed external vhost remains"
 fi
 pass "PROJECT_UPDATE_EXTERNAL_VHOST_TWO_UPGRADES_AND_INVALID_ROLLBACK"
+
+test_native_ingress_update
 
 RB_OAUTH="$WORKDIR/oauth-runtime-rollback"
 setup_tree "$RB_OAUTH"
@@ -1081,6 +1172,15 @@ assert_runtime_matches_disk "$RB_OAUTH" drlink-frontend \
   "$RB_OAUTH/etc/drlink/frontend.conf"
 grep -q 'Agent Host re-enrollment: NOT REQUIRED' "$WORKDIR/rb-oauth.out" &&
   fail "failed update reported re-enroll success"
+# 2.3 goes on with registry.json. The next update must start from that, not from what the failed one made.
+for made in drlink.db runtime/client-inventory.json; do
+  [[ ! -e "$RB_OAUTH/var/lib/drlink/$made" ]] || fail "the failed update left $made"
+done
+sed -i 's/"machine-a"/"machine-b"/' "$RB_OAUTH/var/lib/drlink/registry.json"
+run_local "$RB_OAUTH" >"$WORKDIR/rb-retry.out" || fail "update after a failed one"
+grep -q '"machine-b"' "$RB_OAUTH/var/lib/drlink/runtime/client-inventory.json" || fail "stale inventory after a failed update"
+[[ "$(python3 -c 'import sqlite3, sys; print(*[r[0] for r in sqlite3.connect(sys.argv[1]).execute("SELECT id FROM clients")])' \
+  "$RB_OAUTH/var/lib/drlink/drlink.db")" == "machine-b" ]] || fail "stale hosts after a failed update"
 pass "PROJECT_UPDATE_MCP_FRONTEND_ROLLBACK_RUNTIME"
 
 # Local-source identity is a separate helper. Generic/protected digests stay
@@ -1155,6 +1255,20 @@ INSTALLED_BUNDLE="$(sed -n 's/^BUNDLE_SHA256=//p' "$IDENT/etc/drlink/version" | 
 [[ "$(state_digest "$IDENT")" == "$IDENT_STATE" ]] || fail "local-source identity apply changed protected state"
 grep -q 'Agent Host re-enrollment: NOT REQUIRED' "$WORKDIR/local-id-apply.out" || fail "local-source identity re-enroll"
 pass "LOCAL_SOURCE_CHECK_APPLY_IDENTITY_PARITY"
+
+# A successful upgrade seals its snapshot as the rollback point of that upgrade.
+RB_SNAP="$(find "$IDENT/var/lib/drlink/backups" -mindepth 1 -maxdepth 1 -type d -name 'project-update-*' | sort | tail -1)"
+[[ -n "$RB_SNAP" && -f "$RB_SNAP/rollback-point.json" ]] || fail "successful upgrade recorded no rollback point"
+python3 - "$RB_SNAP/rollback-point.json" "$IDENT/etc/drlink/version" <<'PYRB' || fail "rollback point does not describe the upgrade"
+import json, sys
+point = json.load(open(sys.argv[1]))
+assert point["state"] == "available", point["state"]
+assert point["to"]["ref"] and point["to"]["ref"] != point["from"]["ref"], point
+installed = dict(l.split("=", 1) for l in open(sys.argv[2]).read().splitlines() if "=" in l)
+assert point["to"]["version"] == installed.get("PROJECT_VERSION", point["to"]["version"]), point
+PYRB
+[[ -f "$IDENT/usr/local/lib/drlink/frp_software_rollback.py" ]] || fail "rollback module was not installed"
+pass "UPGRADE_RECORDS_ROLLBACK_POINT"
 
 IDENT_VER="$(sha "$IDENT/etc/drlink/version")"
 IDENT_BACKUPS="$(find "$IDENT/var/lib/drlink/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)"

@@ -4,6 +4,9 @@
 > **Target:** v2.4.0 development
 > **Related:** `PRODUCT_MASTER.md`, `CONTROL_PLANE_ARCHITECTURE.md`, `RELEASE_CHECKLIST.md`, `CHANGELOG.md`
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) is development scope only. First-batch c1414072 is historical exact-candidate package evidence; added runtime implementations require a fresh integrated native asset and package provenance freeze and applicable qualification before stable release. No change to version/tag, supported-client or two same-HEAD Full Real E2E gates.
+
 ## 1. Version source of truth
 
 `VERSION` is the Single source of truth for product identity. Every release document, manifest, and operator-facing version string must match it.
@@ -310,9 +313,11 @@ exact source HEAD
 immutable source ref/tag
 upstream FRP version
 features.mcp_included
-artifact names/sizes/SHA256
+name, path and SHA256 of each generated file in dist/
 qualification evidence for stable
 ```
+
+The manifest does not record file sizes; `size` is optional in the schema. `SHA256SUMS` lists the digest of every release file, those in `dist/` included.
 
 For every v2.4.0 candidate whose bytes contain MCP Bridge/AI Access:
 

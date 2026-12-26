@@ -16,6 +16,7 @@ fi
 usage() {
   cat <<'EOF'
 Usage: frp-project-update [--check] [--source DIR] [--channel CHANNEL]
+       frp-project-update --rollback [--check]
 
 Safely refresh Data Relay Link server management software without changing the
 FRP binary or asking installation questions.
@@ -23,15 +24,23 @@ FRP binary or asking installation questions.
   --check, --dry-run  verify the candidate and report update availability only
   --source DIR        use a local source tree (tests/development)
   --channel CHANNEL   explicit release line: dev or stable
+  --rollback          return to the release before the last successful upgrade of
+                      this host (single use). It shows the pre-check first and
+                      changes nothing until you answer y; with --check it only
+                      shows the pre-check. It cannot be combined with --source
+                      or --channel.
   -h, --help          show this help
 EOF
 }
 
 CHECK_ONLY=0
+ROLLBACK=0
 SOURCE=""
+CHANNEL_GIVEN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check|--dry-run) CHECK_ONLY=1; shift ;;
+    --rollback) ROLLBACK=1; shift ;;
     --source)
       [[ $# -ge 2 ]] || { echo "ERROR: --source requires a directory" >&2; exit 2; }
       SOURCE="$2"
@@ -41,6 +50,7 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "ERROR: --channel requires dev or stable" >&2; exit 2; }
       FRP_RELEASE_CHANNEL="$2"
       export FRP_RELEASE_CHANNEL
+      CHANNEL_GIVEN=1
       shift 2
       ;;
     -h|--help) usage; exit 0 ;;
@@ -53,6 +63,43 @@ if [[ ${EUID} -ne 0 && -z "${FRP_SERVER_TEST_ROOT:-}" ]]; then
   exit 1
 fi
 
+if [[ "$ROLLBACK" == "1" && ( -n "$SOURCE" || "$CHANNEL_GIVEN" == "1" ) ]]; then
+  echo "ERROR: --rollback returns to the previous release of this host; it cannot be combined with --source or --channel." >&2
+  exit 2
+fi
+
+# Even an explicitly selected release line must not bypass a pending
+# recovery journal. The ordinary updater cannot resume a DR transaction.
+frp_txn_validate_role server || exit 1
+
+# Independent software rollback: the installed (current) release verifies and
+# applies the return to the snapshot of the last successful upgrade. Nothing is
+# downloaded and no upstream release identity is resolved.
+if [[ "$ROLLBACK" == "1" ]]; then
+  # An unfinished transaction owns the installed files: a rollback on top of it
+  # could not tell which release is really installed.
+  for pending in "$(frp_txn_marker_path server)" "$(frp_txn_legacy_marker_path)"; do
+    if [[ -e "$pending" || -L "$pending" ]]; then
+      echo "ERROR: RECOVERY_REQUIRED: an unfinished server transaction exists; finish or recover it before a rollback. Nothing was changed." >&2
+      exit 1
+    fi
+  done
+  if [[ -f "${_SCRIPT_DIR}/../lib/frp_software_rollback.py" ]]; then
+    rollback_module="${_SCRIPT_DIR}/../lib/frp_software_rollback.py"
+  else
+    rollback_module=/usr/local/lib/drlink/frp_software_rollback.py
+  fi
+  if [[ ! -f "$rollback_module" ]]; then
+    echo "ERROR: this installation has no software rollback support; nothing was changed." >&2
+    exit 1
+  fi
+  rollback_args=()
+  if [[ "$CHECK_ONLY" == "1" ]]; then
+    rollback_args+=(--check)
+  fi
+  exec python3 "$rollback_module" "${rollback_args[@]+"${rollback_args[@]}"}"
+fi
+
 if ! frp_resolve_project_update_identity; then
   exit 1
 fi
@@ -60,7 +107,28 @@ export FRP_RELEASE_CHANNEL="$FRP_RESOLVED_RELEASE_CHANNEL"
 echo "Resolved release channel : ${FRP_RESOLVED_RELEASE_CHANNEL}"
 echo "Resolved source ref      : ${FRP_RESOLVED_SOURCE_REF}"
 
+# Keep the installed updater in control of compatibility before executing any
+# candidate bootstrap (including --check). Existing artifact authentication
+# remains mandatory; the candidate cannot decide its own security floor.
+frp_server_check_candidate_execution_floor() {
+  local candidate="$1" kind="$2" floor_lib
+  if [[ -f "${_SCRIPT_DIR}/../lib/frp_server_config.py" ]]; then
+    floor_lib="${_SCRIPT_DIR}/../lib"
+  else
+    floor_lib=/usr/local/lib/drlink
+  fi
+  python3 - "$floor_lib" "${FRP_SERVER_TEST_ROOT:-/}" "$candidate" "$kind" <<'PYFLOOR'
+import sys
+sys.path.insert(0,sys.argv[1])
+from frp_server_config import assert_server_execution_candidate_compatible,ConfigError
+from drlink_control_db import ControlPlaneError
+try:assert_server_execution_candidate_compatible(sys.argv[2],sys.argv[3],bundle=sys.argv[4]=="bundle")
+except (ControlPlaneError,ConfigError,OSError,ValueError) as exc:raise SystemExit(str(exc))
+PYFLOOR
+}
+
 if [[ -n "$SOURCE" ]]; then
+  frp_server_check_candidate_execution_floor "$SOURCE" source || exit 1
   # Prefer exact git HEAD for local --source so pretags installs do not emit
   # nonexistent vPROJECT_VERSION Zero-Touch URLs.
   frp_infer_expected_source_ref_from_git_source "$SOURCE"
@@ -75,7 +143,7 @@ if [[ -n "$SOURCE" ]]; then
     bash "${SOURCE}/install-server.sh" "${source_args[@]}"
 fi
 
-tmp="$(frp_secure_mktemp_dir)"
+tmp="$(frp_secure_mktemp_dir)" || exit 1
 trap 'rm -rf "$tmp"' EXIT
 sums="${tmp}/SHA256SUMS"
 bundle="${tmp}/bootstrap-server.sh"
@@ -98,6 +166,7 @@ curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 
   echo "No update changes were applied. Retry drlink system update product after verified artifacts for this release are available." >&2
   exit 1
 }
+frp_verify_release_signature "$sums" "${sums_url}.sig" "$tmp" || exit 1
 expected="$(frp_sha256sum_entry "$sums" dist/bootstrap-server.sh 2>/dev/null || true)"
 if [[ -z "$expected" ]]; then
   echo "ERROR: SHA256SUMS is missing valid metadata for dist/bootstrap-server.sh" >&2
@@ -114,6 +183,7 @@ frp_verify_sha256 "$expected" "$bundle" >/dev/null || {
   echo "ERROR: downloaded server project update failed SHA256 verification" >&2
   exit 1
 }
+frp_server_check_candidate_execution_floor "$bundle" bundle || exit 1
 chmod 0755 "$bundle"
 
 args=(--upgrade)
@@ -124,4 +194,4 @@ FRP_EXPECTED_SOURCE_REF="$FRP_RESOLVED_SOURCE_REF" \
 FRP_EXPECTED_RELEASE_CHANNEL="$FRP_RESOLVED_RELEASE_CHANNEL" \
 FRP_BUNDLE_SHA256="$expected" \
 FRP_RELEASE_CHANNEL="$FRP_RESOLVED_RELEASE_CHANNEL" \
-  exec bash "$bundle" "${args[@]}"
+  bash "$bundle" "${args[@]}"  # not exec: the download is removed afterwards

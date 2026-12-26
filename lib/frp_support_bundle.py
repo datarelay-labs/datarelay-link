@@ -52,6 +52,14 @@ SECRET_KEY_RE = re.compile(
 
 REDACTED = "<redacted>"
 
+# Every service of the product, on a Server or an Agent: status and journal are collected for those installed.
+PRODUCT_UNITS = (
+    "drlink-server", "drlink-allocator", "drlink-access", "drlink-egress", "drlink-tcp-egress", "drlink-frontend",
+    "drlink-relay", "drlink-web-authority", "drlink-web-manager", "drlink-mcp-bridge", "drlink-client", "drlink-web-client",
+    "drlink-lifecycle", "drlink-ai-agent", "drlink-mcp-tls-renew",
+)
+
+
 
 def fail(message: str) -> "NoReturn":
     print("ERROR: %s" % message, file=sys.stderr)
@@ -159,6 +167,10 @@ def validate_output_path(raw: str) -> Path:
         path = Path.cwd() / path
     if ".." in path.parts or "\\" in raw:
         fail("refusing unsafe output path")
+    # macOS: /tmp, /var and /etc are links of the operating system.
+    top = Path(*path.parts[:2])
+    if _is_symlink(top) and os.lstat(top).st_uid == 0:
+        path = Path(os.path.realpath(top), *path.parts[2:])
     _reject_symlink_components(path, "output path")
     return path
 
@@ -252,14 +264,6 @@ def read_identity(path: Path) -> Dict[str, str]:
         }:
             result[key.lower()] = value
     return result
-
-
-def map_path(root: Path, abs_path: str) -> Path:
-    if abs_path.startswith("/"):
-        rel = abs_path[1:]
-    else:
-        rel = abs_path
-    return root / rel
 
 
 class BundleBuilder:
@@ -441,17 +445,8 @@ class BundleBuilder:
 
     def _write_service_status(self) -> None:
         lines: List[str] = []
-        units = [
-            "drlink-server",
-            "drlink-allocator",
-            "drlink-access",
-            "drlink-egress",
-            "drlink-tcp-egress",
-            "drlink-frontend",
-            "drlink-client",
-        ]
         if shutil.which("systemctl") and os.environ.get("FRP_SKIP_SYSTEMD") != "1":
-            for unit in units:
+            for unit in PRODUCT_UNITS:
                 unit_path = self.path("/etc/systemd/system/%s.service" % unit)
                 if not unit_path.is_file():
                     continue
@@ -469,7 +464,7 @@ class BundleBuilder:
             lines.append(redact_text(out.strip() or err.strip() or ("exit=%s" % rc)))
         else:
             lines.append("service status probes skipped (no usable systemd/launchd in this environment)")
-            for unit in units:
+            for unit in PRODUCT_UNITS:
                 unit_path = self.path("/etc/systemd/system/%s.service" % unit)
                 if unit_path.is_file():
                     lines.append("=== %s (unit file present; status probe skipped) ===" % unit)
@@ -592,8 +587,12 @@ class BundleBuilder:
             "services": services_out,
         }
 
+    def _read_inventory(self):
+        """The Managed Hosts as the allocator uses them. The registry.json of 2.3 stays unread."""
+        return self.safe_read_json("/var/lib/drlink/runtime/client-inventory.json")
+
     def _write_registry_summary(self) -> None:
-        data, err = self.safe_read_json("/var/lib/drlink/registry.json")
+        data, err = self._read_inventory()
         if data is None:
             if self.role in ("server", "conflict", "partial_server"):
                 self.skip("registry-summary", err or "missing")
@@ -750,7 +749,7 @@ class BundleBuilder:
             if db_file.is_file():
                 conn = sqlite3.connect("file:%s?mode=ro" % db_file.as_posix(), uri=True)
                 conn.row_factory = sqlite3.Row
-                plane = ControlPlane(root, conn=conn)
+                plane = ControlPlane(root, read_only=True, conn=conn)
             try:
                 meta = mcp_tls.support_bundle_public_meta(plane, self.root)
             finally:
@@ -777,18 +776,7 @@ class BundleBuilder:
     def _write_logs(self) -> None:
         lines: List[str] = []
         if shutil.which("journalctl") and os.environ.get("FRP_SKIP_SYSTEMD") != "1":
-            units = (
-                "drlink-server",
-                "drlink-allocator",
-                "drlink-access",
-                "drlink-egress",
-                "drlink-tcp-egress",
-                "drlink-client",
-                "drlink-frontend",
-                "frps",
-                "frpc",
-            )
-            for unit in units:
+            for unit in PRODUCT_UNITS + ("frps", "frpc"):
                 unit_path = self.path("/etc/systemd/system/%s.service" % unit)
                 if unit not in ("frps", "frpc") and not unit_path.is_file():
                     continue
@@ -872,7 +860,7 @@ class BundleBuilder:
             for line in out.splitlines():
                 if re.search(
                     r"\b(frps|frpc|drlink-server|drlink-allocator|drlink-access|"
-                    r"drlink-egress|drlink-tcp-egress|drlink-client|drlink-frontend|frp-access|"
+                    r"drlink-egress|drlink-tcp-egress|drlink-client|drlink-frontend|drlink-relay|drlink-web|frp-access|"
                     r"frp-egress-gateway)\b",
                     line,
                 ):
@@ -1174,7 +1162,7 @@ class BundleBuilder:
             )
 
         if self.role in ("server", "conflict", "partial_server"):
-            registry, _rerr = self.safe_read_json("/var/lib/drlink/registry.json")
+            registry, _rerr = self._read_inventory()
             clients = (registry or {}).get("clients") if isinstance(registry, dict) else None
             if isinstance(clients, dict):
                 for mid, client in clients.items():

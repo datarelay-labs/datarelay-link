@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""What an Agent or a Server is meant to do survives updates, repairs and a full disk, and trouble is shown."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import drlink_v24 as v24  # noqa: E402
+import frp_doctor  # noqa: E402
+import frp_server_config  # noqa: E402
+import frp_support_bundle  # noqa: E402
+import frp_zero_touch  # noqa: E402
+
+
+class PausedAgent(unittest.TestCase):
+    """A pause closes published services. Only the operator opens them again."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+
+    def shell(self, intent, script):
+        prelude = """
+. lib/frp-client-common.sh
+frp_client_ai_agent_systemd_skipped() { return 1; }
+frp_retire_legacy_client_unit() { :; }
+frp_client_systemctl() { echo "systemctl $*"; }
+frp_regenerate_toml_from_state() { echo regenerated; }
+frp_client_wait_proxies() { echo waited; }
+frp_client_set_lifecycle_intent %s
+""" % intent
+        return subprocess.run(["bash", "-c", prelude + script], cwd=ROOT, text=True, capture_output=True, timeout=60,
+                              env={**os.environ, "FRP_CLIENT_TEST_ROOT": self.root, "FRP_TEST_UNAME_S": "Linux"})
+
+    def test_an_update_keeps_it_closed(self):
+        done = self.shell("paused", "frp_client_activate_linux_runtime_units 1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("systemctl restart drlink-lifecycle", done.stdout)
+        self.assertNotIn("drlink-client", done.stdout)
+        self.assertIn("system resume", done.stdout)
+        self.assertIn("systemctl restart drlink-client", self.shell("running", "frp_client_activate_linux_runtime_units 1").stdout)
+
+    def test_a_restart_points_to_resume(self):
+        done = self.shell("paused", "frp_client_restart_runtime_cmd")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("system resume", done.stderr)
+        self.assertEqual(self.shell("running", "frp_client_restart_runtime_cmd").returncode, 0)
+
+    def test_a_new_proxy_waits_for_resume(self):
+        script = "python3() { :; }; frp_client_is_paused() { return %d; }; frp_client_proxy_activate py dir state token"
+        done = self.shell("paused", script % 0)
+        self.assertEqual((done.returncode, done.stdout), (0, "regenerated\n"), done.stderr)
+        self.assertIn("waited", self.shell("running", script % 1).stdout)
+
+
+class Reinstallation(unittest.TestCase):
+    def test_the_local_approval_is_carried_over(self):
+        record = {"machine_id": "a" * 32, "generation": "g", "profile": None}
+        candidate = frp_server_config.preserve_reinstall_web_config({"server_execution_identity": record}, {"role": "server"})
+        self.assertEqual(candidate["server_execution_identity"], record)
+        self.assertNotIn("server_execution_identity", frp_server_config.preserve_reinstall_web_config({}, {"role": "server"}))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "drlink/config.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps({"role": "server", "server_execution_identity": record}))
+            frp_server_config.atomic_write_config(path, candidate, review_only=True)
+            with self.assertRaises(frp_server_config.ConfigError):
+                frp_server_config.atomic_write_config(path, {"role": "server"}, review_only=True)
+
+
+class Diagnostics(unittest.TestCase):
+    def check(self, units, *, files=()):
+        found = {}
+        facts = {"systemd_usable": True, "units": units}
+        with mock.patch.object(frp_doctor, "check_unit", side_effect=lambda r, f, unit, check, label: found.__setitem__(check, unit)):
+            frp_doctor.check_agent_side_services(None, SimpleNamespace(is_file=lambda p: p in files), facts, "running")
+        return found
+
+    def test_the_service_that_runs_ai_commands_is_checked(self):
+        unit = "/etc/systemd/system/drlink-ai-agent.service"
+        self.assertEqual(self.check({}, files=(unit,)), {"ai_agent_service": "drlink-ai-agent"})
+        self.assertEqual(self.check({"drlink-web-client": {"active": "failed", "enabled": "enabled"}}),
+                         {"web_client_service": "drlink-web-client"})
+        self.assertEqual(self.check({"drlink-web-client": {"active": "inactive", "enabled": "disabled"}}), {})
+
+    def test_the_support_bundle_collects_every_installed_service(self):
+        shipped = {p.stem for d in ("client", "server") for p in (ROOT / d).glob("*.service") if "@" not in p.name}
+        self.assertEqual(shipped - set(frp_support_bundle.PRODUCT_UNITS), set())
+
+
+class WindowsSetup(unittest.TestCase):
+    def test_a_failed_setup_leaves_the_window_and_its_reason(self):
+        text = Path(frp_zero_touch.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("{ exit $rc }", text)
+        self.assertIn("if ($rc -ne 0) { throw ", text)
+
+    def test_accounts_are_named_by_identifier(self):
+        for path in (ROOT / "windows").rglob("*.ps1"):
+            self.assertNotRegex(path.read_text(encoding="utf-8-sig"), r"BUILTIN\\|NT AUTHORITY\\", path.name)
+
+
+class OtherHostBehindTheSameRouter(unittest.TestCase):
+    def target(self, other, own):
+        hosts = {"b": {"id": "b", "name": "HOST-B", "addresses": [other]}, "a": {"id": "a", "name": "HOST-A", "addresses": [own]}}
+        with mock.patch.object(v24, "load_agent_identity", return_value={"machine_id": "a"}), \
+                mock.patch.object(v24, "_managed_host_inventory_by_client_id", side_effect=lambda _db, cid: hosts.get(cid)):
+            return v24._runtime_target_for_managed_host(hosts["b"], v24._shares_address_with(None, hosts["b"], "/x"))
+
+    def test_its_address_is_that_of_the_router(self):
+        target, reason = self.target("198.51.100.7", "198.51.100.7")
+        self.assertIsNone(target)
+        self.assertIn("Use a Network Object", reason)
+        self.assertEqual(self.target("198.51.100.8", "198.51.100.7"), ("198.51.100.8", None))
+
+    def test_the_address_in_use_is_named(self):
+        hosts = {"b": {"id": "b", "name": "HOST-B", "addresses": ["198.51.100.8"]},
+                 "a": {"id": "a", "name": "HOST-A", "addresses": ["198.51.100.7"]}}
+        with mock.patch.object(v24, "load_agent_identity", return_value={"machine_id": "a"}), \
+                mock.patch.object(v24, "_managed_host_client_id_from_name",
+                                  side_effect=lambda _db, name: {"HOST-B": "b", "HOST-A": "a"}.get(name)), \
+                mock.patch.object(v24, "_managed_host_inventory_by_client_id", side_effect=lambda _db, cid: hosts.get(cid)):
+            self.assertIn("go to 198.51.100.8, the address the Server sees Managed Host 'HOST-B' at",
+                          v24.managed_host_address_notice(None, "HOST-B", "/x"))
+            for other in ("HOST-A", "this-host", "lan-object", None):
+                self.assertEqual(v24.managed_host_address_notice(None, other, "/x"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

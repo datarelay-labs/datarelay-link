@@ -189,14 +189,15 @@ def _atomic_private_write(path: Path, text: str) -> None:
             os.unlink(tmp)
 
 
-def candidate_from_url(url: str, config_dir, prompt=None) -> ProxyConfig:
+def candidate_from_url(url: str, config_dir, prompt=None, from_bootstrap=False) -> ProxyConfig:
     """Validate a new proxy and stage it as a 0600 candidate (not yet active).
 
     Credentials never travel in the URL (argv/history); they are requested
     through ``prompt(label, secret)`` when an interactive terminal exists.
+    Zero-Touch already asked for them and hands them over in its environment.
     """
     cfg = parse_proxy_url(url)
-    if cfg.authenticated:
+    if cfg.authenticated and not from_bootstrap:
         raise ProxyConfigError(
             "Do not put credentials in the proxy URL. Enter them when prompted."
         )
@@ -376,7 +377,10 @@ def main(argv=None) -> int:
         if name == "recover":
             p.add_argument("--mode", required=True, choices=("set", "unset"))
         if name == "candidate":
-            p.add_argument("url")
+            source = p.add_mutually_exclusive_group(required=True)
+            source.add_argument("url", nargs="?")
+            source.add_argument("--from-bootstrap", action="store_true",
+                                help="take DRLINK_CUSTOMER_PROXY of the Zero-Touch installation")
         if name in ("probe", "names"):
             p.add_argument("--state", required=True)
     args = ap.parse_args(argv)
@@ -384,10 +388,15 @@ def main(argv=None) -> int:
         if args.cmd == "show":
             print(format_show(_read_store(_dir_store(args.dir))))
         elif args.cmd == "candidate":
-            interactive = sys.stdin.isatty() and sys.stderr.isatty()
-            cfg = candidate_from_url(
-                args.url, args.dir, prompt=_tty_prompt if interactive else None
-            )
+            if args.from_bootstrap:
+                cfg = candidate_from_url(
+                    os.environ.get("DRLINK_CUSTOMER_PROXY", ""), args.dir, from_bootstrap=True
+                )
+            else:
+                interactive = sys.stdin.isatty() and sys.stderr.isatty()
+                cfg = candidate_from_url(
+                    args.url, args.dir, prompt=_tty_prompt if interactive else None
+                )
             print("Proxy candidate: " + cfg.display())
         elif args.cmd == "probe":
             cand = _read_store(Path(args.dir) / CANDIDATE_NAME)

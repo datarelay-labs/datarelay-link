@@ -57,7 +57,8 @@ def _log(line):
         fh.write(line + "\n")
 
 
-def open_install_grant_on_server(*, root=None, repositories, lifetime_sec=None):
+def open_install_grant_on_server(*, root=None, repositories=None, lifetime_sec=None):
+    repositories = ["the-server-decides"] if repositories is None else repositories
     _log("open " + ",".join(repositories))
     if os.environ.get("IG_OPEN_FAILS"):
         raise MgmtSyncError("Server refused the installation grant")
@@ -67,10 +68,10 @@ def open_install_grant_on_server(*, root=None, repositories, lifetime_sec=None):
             "repositories": list(repositories),
             "proxy_url": "http://127.0.0.1:%s" % os.environ.get("IG_PORT", "18080")}
 
-def open_bootstrap_install_grant_on_server(*, root=None, ticket, machine_id, os_family=None):
+def open_entry_install_grant_on_server(*, root=None, locator, machine_id, hostname, key_path, os_family=None):
     _log("bootstrap " + machine_id + " " + str(os_family))
-    if ticket != "fixture-ticket-secret":
-        raise MgmtSyncError("invalid test bootstrap ticket")
+    if locator != "A3xK9mP2" or not os.path.isfile(key_path) or not hostname:
+        raise MgmtSyncError("invalid test bootstrap claim")
     return {"grant_id": "ig_stub", "session_secret": "one-time-session-secret",
             "management_url": "https://server.example.test:443",
             "repositories": ["archive.ubuntu.com:80"]}
@@ -79,15 +80,6 @@ def open_bootstrap_install_grant_on_server(*, root=None, ticket, machine_id, os_
 def close_install_grant_on_server(*, root=None, grant_id):
     _log("close " + str(grant_id))
     return {"grant_id": grant_id, "closed": True}
-
-
-def installer_proxy_env(grant):
-    url = str((grant or {}).get("proxy_url") or "")
-    parsed = urlparse(url)
-    if parsed.scheme != "http" or not parsed.hostname or not parsed.port:
-        raise MgmtSyncError("bad endpoint")
-    endpoint = "http://%s:%d" % (parsed.hostname, int(parsed.port))
-    return {n: endpoint for n in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")}
 
 def allocator_ca_path(root=None):
     return os.path.join(os.path.dirname(__file__), "server-ca.crt")
@@ -172,7 +164,7 @@ pass "missing command is refused before a grant is requested"
 # 6. Native dependency package commands are also inside the scoped grant.
 : >"$CALLS"
 frp_install_package_manager_command /bin/true update || fail "granted package command failed"
-grep -qx 'open archive.ubuntu.com:80,security.ubuntu.com:443' "$CALLS" \
+grep -qx 'open the-server-decides' "$CALLS" \
   || fail "dependency package path did not request the Server OS scope"
 grep -qx 'close ig_stub' "$CALLS" || fail "dependency package grant was not closed"
 pass "dependency package command uses the server-selected OS repository scope"
@@ -214,16 +206,17 @@ grep -qx "__SERVER_DEFAULTS__ -- $WORKDIR/fake-dnf install -y epel-release" "$EP
 pass "Amazon Linux extras and EPEL packages use the Server grant"
 eval "$ORIGINAL_INSTALL_GRANT_RUN"
 
-# 7. Zero-Touch bootstrap uses the one-time ticket authority before enrollment.
+# 7. Zero-Touch bootstrap uses the registered key of the one-time command before enrollment.
 : >"$CALLS"
 DRLINK_CUSTOMER_PROXY="http://zt-proxy.example.test:8080" \
 MACHINE_ID="aabbccddeeff00112233445566778899" \
-FRP_BOOTSTRAP_TICKET="fixture-ticket-secret" \
+FRP_BOOTSTRAP_LOCATOR=A3xK9mP2 \
   frp_client_install_grant_run __SERVER_DEFAULTS__ -- /bin/true
 grep -qx 'bootstrap aabbccddeeff00112233445566778899 ubuntu' "$CALLS" \
   || fail "pre-enrollment bootstrap grant path was not used"
-grep -qx 'close ig_stub' "$CALLS" || fail "bootstrap grant was not closed"
-pass "bootstrap install grant is bound to the existing one-time ticket"
+# Nothing is enrolled yet, so this host cannot sign a close: the Server ends the grant with the enrollment.
+! grep -q '^close' "$CALLS" || fail "an unenrolled host tried to close its grant"
+pass "bootstrap install grant is asked for with the key of the one-time command"
 
 # 8. Server-local artifact fetches use a management-only tunnel, with no grant
 # credential and no redirect following; the only configured target is DRLink.
@@ -234,7 +227,7 @@ MOCKBIN="$WORKDIR/mockbin"
 mkdir -p "$MOCKBIN"
 cat >"$MOCKBIN/curl" <<'SH'
 #!/usr/bin/env bash
-printf 'proxy=%s\n' "${HTTPS_PROXY:-}" >>"$IG_ARTIFACT_CALLS"
+printf 'proxy=%s\n' "${https_proxy:-${HTTPS_PROXY:-}}" >>"$IG_ARTIFACT_CALLS"
 printf 'arg=<%s>\n' "$@" >>"$IG_ARTIFACT_CALLS"
 SH
 chmod 0755 "$MOCKBIN/curl"
@@ -261,9 +254,9 @@ frp_allocator_ca_path() { printf '%s\n' "$STUBLIB/server-ca.crt"; }
 DRLINK_CUSTOMER_PROXY="http://zt-proxy.example.test:8080" \
 NO_PROXY="server.example.test" no_proxy="server.example.test" \
   frp_allocator_curl https://server.example.test/enroll || fail "explicit Zero-Touch curl failed"
-grep -qx 'arg=<--proxy>' "$IG_ARTIFACT_CALLS" || fail "allocator curl omitted the explicit customer proxy"
-grep -qx 'arg=<http://zt-proxy.example.test:8080>' "$IG_ARTIFACT_CALLS" \
+grep -qx 'proxy=http://zt-proxy.example.test:8080' "$IG_ARTIFACT_CALLS" \
   || fail "allocator curl selected the wrong customer proxy"
+if grep -q 'arg=<.*zt-proxy' "$IG_ARTIFACT_CALLS"; then fail "the proxy address, which may hold a password, was an argument"; fi
 grep -qx 'arg=<--noproxy>' "$IG_ARTIFACT_CALLS" || fail "allocator curl did not override no_proxy"
 grep -qx 'arg=<>' "$IG_ARTIFACT_CALLS" || fail "allocator curl did not clear no_proxy"
 pass "Zero-Touch management curl honors explicit proxy without no_proxy bypass"

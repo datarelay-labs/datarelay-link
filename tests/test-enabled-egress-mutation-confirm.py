@@ -39,7 +39,10 @@ class EnabledEgressMutationConfirmTests(unittest.TestCase):
         )
         # Create + complete + enable via library.
         sys.path.insert(0, str(ROOT / "lib"))
+        import egress_state
         import frp_egress_control as EG  # noqa: E402
+
+        egress_state.attach(EG)
 
         self.EG = EG
         self.cfg = {"egress_control_file": "/var/lib/drlink/egress-control.json"}

@@ -1,0 +1,19 @@
+; SELinux policy of the Data Relay Link HTTPS/WSS frontend and web relay.
+; nginx stays in the domain that the distribution gives it, httpd_t. This module
+; adds only what the frontend does beyond an ordinary web server.
+
+; The unit sets NoNewPrivileges. Entering httpd_t is a restriction, not a privilege.
+(allow init_t httpd_t (process2 (nnp_transition nosuid_transition)))
+
+; Local listeners of this product: allocator, MCP bridge and FRP transport (7000).
+(allow httpd_t unreserved_port_t (tcp_socket (name_connect)))
+(allow httpd_t gatekeeper_port_t (tcp_socket (name_connect)))
+
+; Runtime and temporary files of this frontend and the relay sockets that it uses.
+(filecon "/var/run/drlink/frontend(/.*)?" any (system_u object_r httpd_var_run_t ((s0) (s0))))
+(filecon "/var/run/drlink-frontend(/.*)?" any (system_u object_r httpd_var_run_t ((s0) (s0))))
+(filecon "/var/run/drlink-relay(/.*)?" any (system_u object_r httpd_var_run_t ((s0) (s0))))
+(filecon "/var/lib/drlink/nginx(/.*)?" any (system_u object_r httpd_var_lib_t ((s0) (s0))))
+
+; A program, not a library: otherwise the relay would run in the domain of systemd.
+(filecon "/usr/local/lib/drlink/drlink-relay-launch" file (system_u object_r bin_t ((s0) (s0))))

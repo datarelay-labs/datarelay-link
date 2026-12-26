@@ -140,7 +140,7 @@ sudo drlink
 | **Server** | Managed Hosts, Network/Service/Permission Objects and Groups, Access Policies, Internet Access, MCP Server Settings / AI Access, Server ConfigurationBundle |
 | **Agent Host** | Local Agent lifecycle and Remote Services owned by that Agent Host, Agent ConfigurationBundle |
 
-Remote Service mutation is local to the Agent Host that owns it. Server inspection of Remote Service configuration is read-only. When a Remote Service destination is another host, the current Agent Host is the Relay Host.
+A Remote Service belongs to the Agent Host that publishes it. It is changed there, or from the Server with `set managed-host <HOST> remote-service ...`: that sends a request, and the Agent applies it. When a Remote Service destination is another host, the current Agent Host is the Relay Host.
 
 ## Safe quick start / discovery
 
@@ -173,7 +173,7 @@ set enrollment zero-touch
 
 (or Guided menu → Managed Hosts → Connect a Managed Host)
 
-The fixed eight-character entry target is `curl -kfsS https://remote.xdr.ooo/A3xK9mP2|sudo bash` (Linux/macOS) or `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)` (administrator PowerShell). Public/private HTTPS use the same form; no client-side DataRelay prerequisite. Issuance authorizes one automatic first-claim registration; share the short command privately. Later stages handle downloads, verification, enrollment and retry. Initial TLS peer authentication is not provided by `-k`; see [the canonical contract](docs/ZERO_TOUCH_REGRESSION_CONTROL.md). This target is pending product qualification.
+The Server issues one line with a fixed eight-character entry target, for example `https://remote.xdr.ooo/A3xK9mP2`: `sudo bash -c '…'` for Linux/macOS or a line for administrator PowerShell. Public/private HTTPS use the same form; no client-side DataRelay prerequisite. Issuance authorizes one automatic first-claim registration; share the short command privately. Later stages handle downloads, verification, enrollment and retry. The command accepts only this Server and only the script it issued: curl verifies the Server certificate, or for a private certificate the public key in the command, and the SHA-256 is checked before the first line runs. After an update of the Server or a new certificate, create a new command. See [the canonical contract](docs/ZERO_TOUCH_REGRESSION_CONTROL.md). This target is pending product qualification.
 
 After a Managed Host enrolls and a Remote Service is enabled, operators connect with the reserved public endpoint:
 
@@ -368,3 +368,11 @@ See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md) for the controlling term
 ## Planned restricted-network Agent deployment
 
 Owner-approved roadmap: mandatory Server-mediated Agent installation, dependency downloads, update and repair in both Direct and Enterprise single-443, regardless of Internet reachability. Reuse existing Controlled Egress under a short-lived enrollment/Agent grant when external dependencies are needed; optional Agent-local customer CONNECT proxy is independent. No external direct-download fallback or new public port. Existing package managers resolve dependencies; no new proxy engine, package catalog, mirror or cache. Direct and single-443 use configured existing endpoints; no OS-wide settings. See [Roadmap](docs/DATA_RELAY_ROADMAP.md) and [Installation](docs/INSTALLATION.md). Not yet fully implemented or qualified.
+
+## Native Runtime architecture roadmap (expanded)
+
+The [NRA-0–6 integrated roadmap](docs/DATA_RELAY_ROADMAP.md) retains the first-batch Rust Egress/MCP and POSIX runtime implementation and development package `c1414072`. Additional selected Rust work covers Egress connection setup, Management API transport, Agent communication, bounded File/Process Worker and FRP Access Plugin transport. Python retains control/identity/policy/durable state/nonce/audit authority, official FRP stays Go, and Shell/PowerShell installation/recovery and Windows Job Objects are preserved. Grant Relay and full Windows native executor are conditional. Complete all selected implementations together before integrated packaging, functional/security/performance tests and tuning; no extra public endpoints, permissions or release gate changes. This is development scope, not current installed feature or performance qualification.
+
+## Unified Execution Identity (planned)
+
+The 2026-12-16 UEI target applies the existing AI Access model to Server-self and Managed Hosts with one approved existing default OS account per host and optional alternatives. Normal AI tasks need no account parameter or per-operation approval. Unconfigured/unsupported AI execution must deny without disrupting Remote or Internet Access; root/SYSTEM is never implicit. Link is not IAM/PAM/PEDM, and shell commands have the selected OS account’s actual authority. This is planned, not installed support. See [Product Master](docs/PRODUCT_MASTER.md) and [UEI roadmap](docs/DATA_RELAY_ROADMAP.md).

@@ -82,8 +82,6 @@ def hux_ai_003(env: ScenarioEnv) -> None:
         "set",
         "ai-access",
         "allow-exec",
-        "mode",
-        "whitelist",
         "source",
         "automation-bot",
         "destination",

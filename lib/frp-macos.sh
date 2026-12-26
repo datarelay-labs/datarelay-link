@@ -29,9 +29,22 @@ frp_macos_lifecycle_plist_path() {
 }
 
 frp_macos_brew_prefix() {
-  local prefix="" brew_bin=""
+  local prefix="" brew_bin="" candidate
   if [[ -n "${FRP_MACOS_PREFIX:-}" ]]; then
     printf '%s' "$FRP_MACOS_PREFIX"
+    return 0
+  fi
+  # Every later command has to find what the installation wrote, whatever its PATH is.
+  local root="${FRP_CLIENT_TEST_ROOT:-${FRP_CTL_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-}}}}"
+  prefix="$(cat "${root}$(frp_macos_state_root)/cli-prefix" 2>/dev/null || true)"
+  if [[ "$prefix" != /* ]]; then
+    prefix=""
+    for candidate in /usr/local /opt/homebrew; do
+      [[ ! -f "${root}${candidate}/bin/frp-client" ]] || prefix="$candidate"
+    done
+  fi
+  if [[ -n "$prefix" ]]; then
+    printf '%s' "$prefix"
     return 0
   fi
   if frp_command_exists brew; then
@@ -345,6 +358,8 @@ frp_macos_launchd_install() {
   local dest
   dest="$(frp_macos_fs /etc/systemd/system/drlink-client.service)"
   frp_macos_rotate_logs
+  frp_macos_brew_prefix >"$(frp_macos_fs /etc/drlink)/cli-prefix.new" &&
+    mv -f "$(frp_macos_fs /etc/drlink)/cli-prefix.new" "$(frp_macos_fs /etc/drlink)/cli-prefix" || return 1
   frp_require_safe_write_path "$dest" && frp_macos_render_plist "$dest"
 }
 
@@ -376,6 +391,31 @@ frp_macos_lifecycle_set_enabled() {
   frp_launchd_usable || return 0
   case "$action" in enable|disable) ;; *) return 1 ;; esac
   frp_invoke launchctl "$action" "system/${FRP_MACOS_LIFECYCLE_LABEL}" >/dev/null
+}
+
+# The connection of names published by hostname: its job, and the account it runs as.
+frp_macos_web_remove() {
+  local label=com.datarelay.drlink.web account=_drlinkweb i
+  if frp_launchd_usable; then
+    frp_invoke launchctl bootout "system/${label}" >/dev/null 2>&1 || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      frp_invoke launchctl print "system/${label}" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    if frp_invoke launchctl print "system/${label}" >/dev/null 2>&1; then
+      echo "ERROR: ${label} is still running after stop." >&2
+      return 1
+    fi
+  fi
+  rm -f -- "${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-}}${FRP_MACOS_LAUNCHDAEMON_DIR}/${label}.plist" || return 1
+  rm -rf -- "${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-}}${FRP_MACOS_STATE_ROOT_DEFAULT}-web" || return 1
+  [[ -z "${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-}}" ]] || return 0
+  if frp_invoke dscl . -read "/Groups/${account}" RecordName >/dev/null 2>&1; then
+    frp_invoke dscl . -delete "/Groups/${account}" || echo "WARNING: system group ${account} was not removed" >&2
+  fi
+  if frp_invoke dscl . -read "/Users/${account}" RecordName >/dev/null 2>&1; then
+    frp_invoke dscl . -delete "/Users/${account}" || echo "WARNING: system account ${account} was not removed" >&2
+  fi
 }
 
 frp_macos_launchd_stop() {
@@ -436,6 +476,18 @@ frp_macos_lifecycle_running() {
   local pid
   pid="$(frp_macos_lifecycle_pid || true)"
   [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+}
+
+frp_macos_job_enabled() {
+  # enabled, disabled, or unknown: launchctl keeps this apart from whether the job runs.
+  local state
+  state="$(frp_invoke launchctl print-disabled system 2>/dev/null |
+    awk -v label="$1" 'index($0, "\"" label "\"") {
+      if ($0 ~ /=>[[:space:]]*(true|disabled)([[:space:]]|$)/) print "disabled"
+      else if ($0 ~ /=>[[:space:]]*(false|enabled)([[:space:]]|$)/) print "enabled"
+      exit
+    }')"
+  printf '%s' "${state:-unknown}"
 }
 
 frp_macos_launchd_set_enabled() {

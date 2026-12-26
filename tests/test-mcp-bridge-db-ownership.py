@@ -122,6 +122,19 @@ class RequestScopeTests(unittest.TestCase):
             self.assertIsNot(self.plane.conn, old)
             self.assertEqual(self.plane.conn.execute("SELECT 1").fetchone()[0], 1)
 
+    def test_live_request_ownership_requires_current_generation_and_file(self):
+        from unittest import mock
+        from drlink_control_db import ControlPlaneError
+        self.assertFalse(self.plane.owns_live_request_connection())
+        with self.plane.request_scope():
+            self.assertTrue(self.plane.owns_live_request_connection())
+            with mock.patch.object(self.plane,"_db_file_ident",return_value=None):
+                with self.assertRaises(ControlPlaneError):
+                    self.plane.owns_live_request_connection()
+            self.plane._invalidate_worker_pool()
+            with self.assertRaises(ControlPlaneError):
+                self.plane.owns_live_request_connection()
+
     def test_idle_pool_is_bounded(self):
         self._hold_scopes(self.plane.WORKER_POOL_IDLE_MAX + 8)
         self.assertLessEqual(len(self.plane._worker_pool), self.plane.WORKER_POOL_IDLE_MAX)

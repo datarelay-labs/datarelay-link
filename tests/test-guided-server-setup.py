@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""The guided ways of a Server: enrollment with Port and hostname, one Managed Host, certificates, Server names."""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "tests")]
+import drlink_dns as dns  # noqa: E402
+import drlink_server_setup as setup  # noqa: E402
+import drlink_v24 as v24  # noqa: E402
+import drlink_v24_cli as cli  # noqa: E402
+import drlink_v24_wizard as wizard  # noqa: E402
+import drlink_web_enrollment as enrollment  # noqa: E402
+from drlink_control_db import ControlPlaneError  # noqa: E402
+from drlink_control_plane import ControlPlane  # noqa: E402
+
+HERE, DOMAIN, MACHINE = "192.0.2.8", "web.example.com", "aabbccddeeff00112233445566778899"
+
+
+def zone(name):
+    return {"exists": name.endswith("." + DOMAIN), "aliases": [], "addresses": [HERE] if name.endswith("." + DOMAIN) else []}
+
+
+class Guided(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="drlink-guided-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.config_file = self.tmp / "etc/drlink/config.json"
+        self.config_file.parent.mkdir(parents=True)
+        registry = self.tmp / "var/lib/drlink/registry.json"
+        registry.parent.mkdir(parents=True)
+        registry.write_text(json.dumps({"schema_version": 2, "reserved": [], "clients": {}}))
+        self.configure(publication_domain=DOMAIN, web_publishing=True)
+        patches = [mock.patch.dict(os.environ, {"FRP_DEPLOY_TEST_ROOT": str(self.tmp), "DRLINK_TEST_ROOT": str(self.tmp),
+                                                "DRLINK_SKIP_ACTIVATION": "1"}),
+                   mock.patch("drlink_dns.for_server", side_effect=lambda *_a, **_k: dns.Lookup({HERE}, resolver=zone)),
+                   mock.patch.object(setup, "_tool", self.tool)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("DRLINK_CONFIRM", None)
+        self.calls, self.files, self.refuse = [], {}, ()
+        self.plane = ControlPlane(str(self.tmp))
+        self.addCleanup(self.plane.close)
+        v24.ensure_v2_schema(self.plane.conn)
+
+    def configure(self, **values):
+        self.config_file.write_text(json.dumps({
+            "role": "server", "public_ip": HERE, "enrollments_dir": "/var/lib/drlink/enrollments",
+            "registry_file": str(self.tmp / "var/lib/drlink/registry.json"), "port_start": 6000, "port_end": 6098, **values}))
+
+    def tool(self, _plane, name, *args, **_kw):
+        self.calls.append((name, *args))
+        for flag, value in zip(args, args[1:]):
+            if flag.endswith("-file"):
+                self.files[flag] = json.loads(Path(value).read_text())
+        if name == "frp-server-set":
+            data = json.loads(self.config_file.read_text())
+            key = {"hostname": "public_hostname", "publication-domain": "publication_domain",
+                   "web-publishing": "web_publishing"}.get(args[0], args[0].replace("-", "_"))
+            data[key] = {"enabled": True, "disabled": False, "--unset": None}.get(args[1], args[1])
+            self.config_file.write_text(json.dumps({k: v for k, v in data.items() if v is not None}))
+        return 1 if (name, *args)[:2] in self.refuse else 0
+
+    def go(self, run, answers):
+        """Run with these answers. Returns the exit code and everything that was shown."""
+        shown, io = StringIO(), wizard.ScriptedIO(list(answers), out=[])
+        io.out = _Joined(shown)
+        with redirect_stdout(shown):
+            code = run(io)
+        self.assertEqual(io._idx, len(io.answers), "answers left over after:\n" + shown.getvalue()[-1500:])
+        return code, shown.getvalue()
+
+    def host(self, label="test01", machine=MACHINE):
+        self.plane.upsert_client(machine, label=label, hostname=label, connected=True)
+        registry = self.tmp / "var/lib/drlink/registry.json"
+        data = json.loads(registry.read_text())
+        data["clients"][machine] = {"label": label, "services": {}}
+        registry.write_text(json.dumps(data))
+        return self.plane.require_client(machine)
+
+
+class _Joined:
+    def __init__(self, target):
+        self.append = target.write
+
+
+class Enrollment(Guided):
+    START = ["1", "test01", "lab machine", "", ""]     # Linux, name, description, direct, 1h
+
+    def issue(self):
+        return next(c for c in self.calls if c[0] == "frp-create-client" and "--one-line" in c)
+
+    def test_ssh_on_a_port_and_https_by_hostname_as_the_review_says(self):
+        # SSH and HTTPS, their ports, TLS of the application passed through, Apply
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["1,3", "", "", "2", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("https://test01-https." + DOMAIN, text)
+        self.assertIn("ssh -p <port> <username>@", text)
+        command = self.issue()
+        self.assertEqual([command[command.index(f) + 1] for f in ("--platform", "--ttl", "--client-name", "--note")],
+                         ["linux", "1h", "test01", "lab machine"])
+        self.assertNotIn("--proxy", command)
+        self.assertEqual([(s["id"], s["local_port"]) for s in self.files["--services-file"]], [("ssh", 22)])
+        web, = self.files["--web-services-file"]
+        self.assertEqual((web["name"], web["hostname"], web["hostname_intent"], web["tls_mode"], web["local_port"]),
+                         ("https", "test01-https." + DOMAIN, "auto", "passthrough", 443))
+        enrollment.normalize(self.files["--web-services-file"], self.files["--services-file"])
+        self.assertLess(self.calls.index(("frp-create-client", "--preflight-zero-touch", "--platform", "linux")),
+                        self.calls.index(command))
+
+    def test_edit_a_custom_name_and_an_error_keeps_everything_that_was_entered(self):
+        answers = self.START + ["2", "8080", "2", "6", "1", "5", "portal", "1"]
+        _code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), answers)
+        web, = self.files["--web-services-file"]
+        self.assertEqual((web["hostname"], web["hostname_intent"], web["local_port"]), ("portal." + DOMAIN, "explicit", 8080))
+        self.assertIn("http://portal." + DOMAIN, text)
+        self.assertIn("lab machine", self.issue())
+
+    def test_back_returns_one_step_and_keeps_the_earlier_answers(self):
+        answers = ["1", "wrong", "0", "test01", "", "", "", "9", "1", "22x", "2222", "1"]
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), answers)
+        self.assertEqual(code, 0, text)
+        self.assertIn("test01", self.issue())
+        self.assertNotIn("wrong", self.issue())
+        self.assertEqual(self.files["--services-file"][0]["local_port"], 2222)
+        self.assertEqual(sum(c[1] == "--preflight-zero-touch" for c in self.calls), 1)
+
+    def test_publishing_not_ready_is_shown_and_the_operator_chooses(self):
+        self.configure()
+        # HTTPS on 443 -> use a Port instead
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["3", "", "2", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("No publication domain is set", text)
+        self.assertNotIn("--web-services-file", self.files)
+        self.assertEqual(self.files["--services-file"][0]["preset"], "https")
+        # HTTP on 80 -> set it up now: domain, switch
+        self.calls, self.files = [], {}
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["2", "", "1", DOMAIN, "", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertIn(("frp-server-set", "publication-domain", DOMAIN), self.calls)
+        self.assertIn(("frp-server-set", "web-publishing", "enabled"), self.calls)
+        self.assertEqual(self.files["--web-services-file"][0]["hostname"], "test01-http." + DOMAIN)
+
+    def test_two_services_for_one_application_are_named_before_anything_is_issued(self):
+        # HTTPS and Custom TCP on the same port; Apply is refused, the port of the second one is changed
+        answers = self.START + ["3,4", "", "app", "443", "2", "1", "2", "7", "1", "2", "444", "1"]
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), answers)
+        self.assertEqual(code, 0, text)
+        self.assertIn("https and app lead to the same port", text)
+        self.assertEqual(self.files["--services-file"][0]["local_port"], 444)
+
+    def test_what_was_set_up_on_the_way_keeps_the_steps_before_it(self):
+        self.configure()
+        ca = self.tmp / "ca.pem"
+        ca.write_text("x")
+
+        def store(*_a, reference, **_k):
+            (self.tmp / "stored").write_text(reference)
+            return {"reference": reference, "sha256": "0" * 64}
+        with mock.patch("drlink_mcp_tls.stage_remote_service_origin_trust", side_effect=store) as stage, \
+                mock.patch("drlink_v24_cli._sync_web"), \
+                mock.patch.object(setup, "_trusts", lambda _p: ["app-ca"] if (self.tmp / "stored").exists() else []):
+            # HTTPS on 443; domain and switch now; import the CA; at its name 0 goes back to the
+            # certificate, then to the port, which leads on without the setup being done again.
+            answers = self.START + ["3", "", "1", DOMAIN, "", "1", str(ca), "", "0", "0", "8443", "1", "app.internal", "1"]
+            code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), answers)
+        self.assertEqual(code, 0, text)
+        stage.assert_called_once()
+        self.assertEqual(sum(c[0] == "frp-server-set" for c in self.calls), 2)
+        web, = self.files["--web-services-file"]
+        self.assertEqual((web["local_port"], web["origin_trust_ref"], web["origin_tls_name"]), (8443, "app-ca", "app.internal"))
+        self.assertIn("test01", self.issue())
+
+    def test_a_port_that_was_chosen_stays_chosen_when_a_later_step_goes_back(self):
+        self.configure()
+        # HTTPS -> Port; Edit, name, 0: the draft is still there and nothing is asked again
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["3", "", "2", "2", "1", "0", "2", "note", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertEqual(text.count("No publication domain is set"), 1)
+        self.assertEqual(self.files["--services-file"][0]["preset"], "https")
+        self.assertIn("note", self.issue())
+
+    def test_cancel_and_a_refused_preflight_issue_nothing(self):
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["1", "", "4"])
+        self.assertEqual(code, 0)
+        self.assertIn("No enrollment was issued", text)
+        self.refuse = (("frp-create-client", "--preflight-zero-touch"),)
+        code, _text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), ["1"])
+        self.assertEqual(code, 1)
+        self.assertFalse([c for c in self.calls if "--one-line" in c])
+
+    def test_a_name_promised_to_an_open_enrollment_is_not_offered_again(self):
+        tickets = enrollment.tickets_dir(str(self.tmp), json.loads(self.config_file.read_text()))
+        tickets.mkdir(parents=True)
+        record = {"enrollment_id": "e1", "expires_at": 4102444800, "web_services": [{"hostname": "test01-https." + DOMAIN}]}
+        (tickets / "a.json").write_text(json.dumps(record))
+        _code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["3", "", "2", "1"])
+        self.assertEqual(self.files["--web-services-file"][0]["hostname"], "test01-https-2." + DOMAIN, text)
+        (tickets / "a.json").write_text(json.dumps({**record, "completed_at": 1}))
+        self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["3", "", "2", "1"])
+        self.assertEqual(self.files["--web-services-file"][0]["hostname"], "test01-https." + DOMAIN)
+
+    def test_windows_offers_rdp_and_the_last_service_stays(self):
+        code, _text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), ["2", "win", "", "", "", "", "", "1"])
+        self.assertEqual((code, self.files["--services-file"][0]["local_port"]), (0, 3389))
+        self.assertIn("windows", self.issue())
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["", "", "2", "6", "2", "1"])
+        self.assertIn("at least one service", text)
+        self.assertEqual(len(self.files["--services-file"]), 1)
+
+
+class PublishOnEnrollment(Guided):
+    WEB = {"name": "https", "application": "https", "local_ip": "127.0.0.1", "local_port": 443, "public_scheme": "https",
+           "tls_mode": "passthrough", "hostname": "test01-https." + DOMAIN, "hostname_intent": "auto"}
+
+    def publish(self, *services):
+        return enrollment.publish(self.plane, MACHINE, enrollment.normalize(list(services)),
+                                  config=json.loads(self.config_file.read_text()), enrollment_id="e1")
+
+    def test_published_once_and_a_repeated_answer_changes_nothing(self):
+        self.host()
+        first, again = self.publish(self.WEB), self.publish(self.WEB)
+        self.assertEqual([first[0]["hostname"], again[0]["hostname"]], ["test01-https." + DOMAIN] * 2)
+        rows = self.plane.conn.execute("SELECT public_port,publication_mode FROM published_services WHERE client_id=? AND released=0", (MACHINE,)).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(None, "fqdn")])
+        self.assertIsNone(v24.get_access_policy(self.plane, "remote")["mode"])
+
+    def test_a_name_that_is_gone_is_chosen_again_or_reported(self):
+        self.host("other", "b" * 32)
+        other = {**self.WEB, "hostname": "portal." + DOMAIN, "hostname_intent": "explicit", "name": "site", "local_port": 8443}
+        first = enrollment.publish(self.plane, "b" * 32, enrollment.normalize([other, self.WEB]),
+                           config=json.loads(self.config_file.read_text()), enrollment_id="e0")
+        self.assertNotIn("error", first[1], first)
+        self.host()
+        auto, explicit = self.publish(self.WEB, {**other, "name": "site2"})
+        self.assertEqual(auto["hostname"], "test01-https-2." + DOMAIN)
+        self.assertIn("error", explicit)
+        self.assertIn("set managed-host test01 remote-service site2", "\n".join(enrollment.result_lines([explicit], "test01")))
+
+
+class ManagedHost(Guided):
+    def run_host(self, answers, host=MACHINE):
+        return self.go(lambda io: setup.run_managed_host_wizard(self.plane, host, io), answers)
+
+    def test_add_a_port_service_with_its_service_object_in_one_review(self):
+        self.host()
+        # Add, SSH on 2222, name, Apply; Done
+        code, text = self.run_host(["1", "1", "2222", "", "", "1", "8"])
+        self.assertEqual(code, 0, text)
+        request = self.plane.conn.execute("SELECT name,desired_json FROM managed_remote_service_requests").fetchone()
+        desired = json.loads(request["desired_json"])
+        self.assertEqual((request["name"], desired["service"]), ("ssh", "ssh-2222"))
+        self.assertIn("Remote Access decides", text)
+
+    def test_web_service_gets_a_hostname_and_cancel_leaves_nothing_behind(self):
+        self.host()
+        before = [r[0] for r in self.plane.conn.execute("SELECT name FROM service_objects")]
+        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "4", "8"])
+        self.assertIn("test01-https." + DOMAIN, text)
+        self.assertEqual([r[0] for r in self.plane.conn.execute("SELECT name FROM service_objects")], before)
+        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "1", "8"])
+        record = v24.pending_web_managed_record(self.plane, MACHINE, "https")
+        self.assertIsNotNone(record, text)
+        self.assertEqual(record["public_hostname"], "test01-https." + DOMAIN)
+        # Delete it again; the menu shows it and asks
+        code, text = self.run_host(["4", "1", "y", "8"])
+        self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"), text)
+
+    def test_a_web_service_on_a_port_is_an_explicit_choice(self):
+        self.host()
+        # Add, HTTP on 8080, name, on the host itself; on a Port; Apply; Done
+        code, text = self.run_host(["1", "2", "8080", "", "", "2", "1", "8"])
+        self.assertEqual(code, 0, text)
+        request = self.plane.conn.execute("SELECT name,desired_json FROM managed_remote_service_requests").fetchone()
+        self.assertEqual((request["name"], json.loads(request["desired_json"])["service"]), ("http", "http-8080"))
+        self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "http"))
+
+    def test_choose_the_host_from_a_list_and_leave(self):
+        self.host()
+        self.host("test02", "c" * 32)
+        code, text = self.run_host(["2", "8"], host=None)
+        self.assertEqual(code, 0)
+        self.assertIn("Managed Host: test02", text)
+
+
+class Names(Guided):
+    def test_server_settings_validate_and_store(self):
+        self.configure()
+        answers = ["3", "not a name", DOMAIN, "4", "", "1", "link.example.com", "7"]
+        code, text = self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), answers)
+        self.assertEqual(code, 0, text)
+        data = json.loads(self.config_file.read_text())
+        self.assertEqual((data["publication_domain"], data["web_publishing"], data["public_hostname"]), (DOMAIN, True, "link.example.com"))
+        self.assertIn("Publication domain : " + DOMAIN, text)
+
+    def test_certificates_show_every_kind_and_change_nothing_by_looking(self):
+        code, text = self.go(lambda io: setup.run_certificate_wizard(self.plane, io), ["2", "3", "3", "6", "4", "2", "6"])
+        self.assertEqual(code, 0, text)
+        for word in ("MCP Server", "Wildcard", "Published names", "Origin Trust", "*." + DOMAIN):
+            self.assertIn(word, text)
+
+    def test_without_a_terminal_the_usage_is_named(self):
+        for words, hint in ((["server"], "publication-domain"), (["managed-host"], "remote-service")):
+            with self.assertRaisesRegex(ControlPlaneError, hint):
+                cli.handle_set(self.plane, words)
+
+
+class ChooseByList(Guided):
+    def test_set_and_unset_without_a_name_choose_from_what_exists(self):
+        v24.set_service_object(self.plane, "wiki", type="tcp", port=8080, oneshot=True)
+        names = wizard._stored_names(self.plane, "service-object")
+        with mock.patch.object(wizard, "_WIZARD_IO", wizard.ScriptedIO([str(names.index("wiki") + 1)])), redirect_stdout(StringIO()):
+            self.assertEqual(wizard.choose_existing(self.plane, "service-object"), "wiki")
+        io = wizard.ScriptedIO([str(len(names) + 1), "wiki", "wiki2"])
+        self.assertEqual(wizard._name_step(self.plane, io, "service-object"), "wiki2")
+
+
+if __name__ == "__main__":
+    unittest.main()

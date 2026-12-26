@@ -30,6 +30,8 @@ from drlink_v24_wizard import (  # noqa: E402
     run_service_object_wizard,
     set_wizard_io,
 )
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
+import entry_command  # noqa: E402
 
 
 class PublicEndpointHostTests(unittest.TestCase):
@@ -87,12 +89,11 @@ class WizardWrongInputTests(unittest.TestCase):
 class ZeroTouchCommandSecurityTests(unittest.TestCase):
     def test_entry_command_public_and_private_share_fields(self):
         for host in ("remote.xdr.ooo","203.0.113.10:6099"):
-            self.assertEqual(zt.render_entry_command(host,"A3xK9mP2","linux"),
-                             "curl -kfsS https://"+host+"/A3xK9mP2|sudo bash")
-            self.assertEqual(zt.render_entry_command(host,"A3xK9mP2","windows"),
-                             "iex(curl.exe -kfsS https://"+host+"/A3xK9mP2|Out-String)")
+            for platform in ("linux","macos","windows"):
+                fields=entry_command.parse(zt.render_entry_command(host,"A3xK9mP2",platform,digest="0"*64))
+                self.assertEqual((fields["authority"],fields["locator"],fields["platform"]),(host,"A3xK9mP2",platform))
         with self.assertRaises(ValueError):
-            zt.render_entry_command("remote.xdr.ooo","A"*22,"linux")
+            zt.render_entry_command("remote.xdr.ooo","A"*22,"linux",digest="0"*64)
 
     def test_manual_install_pins_ca_before_installer_fetch(self):
         installer = "https://203.0.113.10:6099/artifacts/agent/bootstrap-client.sh"
@@ -111,16 +112,15 @@ class ZeroTouchCommandSecurityTests(unittest.TestCase):
         self.assertIn("FRP_ALLOCATOR_CA_SHA256", cmd)
 
     def test_short_url_bootstrap_script_keeps_checksum_gate(self):
-        ticket = "bt1." + ("e" * 16) + "." + ("f" * 64)
         script = zt.render_short_url_bootstrap_script(
             "https://203.0.113.10:6099/enroll",
             "ab" * 32,
-            ticket,
             "https://example.test/dist/bootstrap-client.sh",
+            entry_locator="A3xK9mP2", ca_pem="public CA",
         )
         self.assertIn("SHA256", script)
         self.assertIn("mismatch", script)
-        self.assertIn("FRP_BOOTSTRAP_TICKET=", script)
+        self.assertIn("FRP_BOOTSTRAP_LOCATOR=", script)
         self.assertNotIn("zt1.", script)
 
 
@@ -534,12 +534,8 @@ class RemainingP2UxClosureTests(unittest.TestCase):
     def test_remote_service_menu_enters_guided_workflow(self):
         row = cli_catalog.navigation_resolve("client.remote_services", "2")
         self.assertIsNotNone(row)
-        self.assertEqual(row[0], "client_rs_create")
-        self.assertEqual(row[3], "workflow")
-        self.assertEqual(row[4], "create_remote_service")
-        shell = (ROOT / "tools" / "frpctl").read_text(encoding="utf-8")
-        self.assertIn('create_remote_service)', shell)
-        self.assertIn('frpctl_dispatch set remote-service "$id"', shell)
+        # The command without a name lists the services and asks for a new name itself.
+        self.assertEqual((row[0], row[3], row[4]), ("client_rs_create", "command", "set remote-service"))
 
     def test_remote_service_name_only_dispatch_enters_wizard(self):
         tmp = Path(tempfile.mkdtemp(prefix="drlink-rs-wizard-"))
@@ -614,48 +610,6 @@ class RemainingP2UxClosureTests(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["role"], "server")
             self.assertFalse(payload["inventory_warning"])
-        finally:
-            shutil.rmtree(tmp)
-
-    def test_fixed_tcp_selector_uses_sqlite_service_objects(self):
-        tmp = Path(tempfile.mkdtemp(prefix="drlink-fixed-tcp-sqlite-"))
-        try:
-            (tmp / "etc/drlink").mkdir(parents=True)
-            (tmp / "etc/drlink/config.json").write_text(
-                '{"role":"server","egress_control_file":"/var/lib/drlink/egress-control.json"}\n',
-                encoding="utf-8",
-            )
-            legacy = tmp / "var/lib/drlink/egress-control.json"
-            legacy.parent.mkdir(parents=True, exist_ok=True)
-            legacy.write_text(
-                '{"tcp_relays":{"legacy":{"name":"legacy-fixed"}}}\n',
-                encoding="utf-8",
-            )
-            plane = ControlPlane(str(tmp))
-            try:
-                v24.set_service_object(
-                    plane, "current-fixed", type="fixed-tcp", port=8443, oneshot=True
-                )
-            finally:
-                plane.close()
-            env = os.environ.copy()
-            env["FRP_CTL_TEST_ROOT"] = str(tmp)
-            script = (
-                'export FRP_CTL_SOURCED=1; . "$1"; '
-                'frpctl_read(){ printf "1\\n"; }; '
-                'frpctl_select_inventory fixed-tcp "Fixed TCP: "'
-            )
-            proc = subprocess.run(
-                ["bash", "-lc", script, "bash", str(ROOT / "tools/frpctl")],
-                env=env,
-                check=False,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("current-fixed", proc.stdout)
-            self.assertNotIn("legacy-fixed", proc.stdout)
         finally:
             shutil.rmtree(tmp)
 

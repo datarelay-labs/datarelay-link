@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_db import ControlPlaneError
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_control_cli as cli
 import drlink_v24 as v24
 from drlink_v24_bundle import apply_v24_plan, prepare_v24_plan
@@ -245,87 +246,6 @@ class AIIdentityOAuth(unittest.TestCase):
         ):
             os.environ.pop(k, None)
 
-    def _external_approve(self, session: dict, principal_name: str = "claude") -> str:
-        """TEST-only external authorization-server actor."""
-        # Immediate code delivery (not the production browser-continue path).
-        approved = self.plane.approve_oauth_pending(
-            session["pending_id"],
-            principal_name=principal_name,
-            retain_for_browser=False,
-        )
-        return approved["code"]
-
-    def test_authorization_code_without_external_approval_not_verified(self):
-        self.plane.set_ai_principal("claude", enabled=True)
-        with self.assertRaises(ControlPlaneError):
-            ai_id.verify_authorization_code(self.plane, "claude")
-        row = self.plane.get_principal("claude")
-        self.assertNotEqual(str(row["credential_status"]).lower(), "verified")
-
-    def test_authorization_code_success_with_external_approval(self):
-        self.plane.set_ai_principal("claude", enabled=True)
-        session = ai_id.begin_authorization_code(self.plane, "claude")
-        code = self._external_approve(session, "claude")
-        result = ai_id.verify_authorization_code(
-            self.plane,
-            "claude",
-            authorization_code=code,
-            code_verifier=session["verifier"],
-            state=session["state"],
-            redirect_uri=session["redirect_uri"],
-            resource=session["resource"],
-        )
-        self.assertEqual(result["auth"], "VERIFIED")
-        row = self.plane.get_principal("claude")
-        self.assertEqual(str(row["credential_status"]).lower(), "verified")
-        dumped = str(result)
-        self.assertNotIn("drauth_", dumped)
-        self.assertNotIn("drc_", dumped)
-
-    def test_authorization_code_wrong_pkce_fails(self):
-        self.plane.set_ai_principal("claude", enabled=True)
-        session = ai_id.begin_authorization_code(self.plane, "claude")
-        code = self._external_approve(session, "claude")
-        with self.assertRaises(ControlPlaneError):
-            ai_id.verify_authorization_code(
-                self.plane,
-                "claude",
-                authorization_code=code,
-                code_verifier="wrong-verifier-value-not-pkce",
-                redirect_uri=session["redirect_uri"],
-                resource=session["resource"],
-            )
-
-    def test_authorization_code_replay_fails(self):
-        self.plane.set_ai_principal("claude", enabled=True)
-        session = ai_id.begin_authorization_code(self.plane, "claude")
-        code = self._external_approve(session, "claude")
-        ai_id.verify_authorization_code(
-            self.plane,
-            "claude",
-            authorization_code=code,
-            code_verifier=session["verifier"],
-            redirect_uri=session["redirect_uri"],
-            resource=session["resource"],
-        )
-        with self.assertRaises(ControlPlaneError):
-            ai_id.verify_authorization_code(
-                self.plane,
-                "claude",
-                authorization_code=code,
-                code_verifier=session["verifier"],
-                redirect_uri=session["redirect_uri"],
-                resource=session["resource"],
-            )
-
-    def test_authorization_code_failure(self):
-        self.plane.set_ai_principal("claude", enabled=True)
-        with self.assertRaises(ControlPlaneError) as ctx:
-            ai_id.verify_authorization_code(self.plane, "claude", force_fail=True)
-        self.assertIn("verification failed", str(ctx.exception).lower())
-        row = self.plane.get_principal("claude")
-        self.assertNotEqual(str(row["credential_status"]).lower(), "verified")
-
     def test_client_credentials_without_secret_not_verified(self):
         self.plane.set_ai_principal("custom-ai", enabled=True)
         with self.assertRaises(ControlPlaneError):
@@ -408,16 +328,8 @@ class AIIdentityOAuth(unittest.TestCase):
                 oneshot=True,
             )
         self.assertIn("VERIFIED", str(ctx.exception))
-        session = ai_id.begin_authorization_code(self.plane, "claude")
-        code = self._external_approve(session, "claude")
-        ai_id.verify_authorization_code(
-            self.plane,
-            "claude",
-            authorization_code=code,
-            code_verifier=session["verifier"],
-            redirect_uri=session["redirect_uri"],
-            resource=session["resource"],
-        )
+        ai_id.verify_client_credentials(
+            self.plane, "claude", client_secret=self.plane.rotate_ai_credential("claude")["token"])
         v24.set_ai_access_rule(
             self.plane,
             "r1",

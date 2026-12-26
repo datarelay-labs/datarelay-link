@@ -3,6 +3,9 @@
 > **Status:** v2.4 development operator guide
 > **Authority:** Product semantics are defined by `PRODUCT_MASTER.md` and the CLI Master. Release provenance rules are defined by `VERSION_POLICY.md`.
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) adds native Management/Agent transport and bounded helpers to the existing candidate; preserve supported OS, Server-mediated artifact/dependency flow, existing Direct/single-443 endpoint, enrollment trust and managed-file verification. Grant Relay stays on its existing management TLS path unless conditional NRA-5A is resolved without changing this contract. Additional source work precedes one integrated asset/package rebuild and actual install/update/rollback qualification. No current installation completion or new public port is inferred.
+
 ## 1. Installation model
 
 Data Relay Link has two runtime roles:
@@ -101,12 +104,9 @@ continues to use its existing 30-second timeout.
 
 An HTTPS Remote Service hostname is a separate browser origin; keep the
 hostname unique and configure operator-owned DNS and a matching certificate on
-the service backend. In `single443` deployment, shared-443 routing is disabled
-by default and requires `remote_service_sni_enabled: true` in server config plus
-a DNS control hostname. When enabled, the project-owned frontend passes TLS through by exact SNI to the service's allocated FRP port. It does not
-rewrite cookies or terminate service TLS. The prior hostname-plus-port endpoint
-remains available, while `direct` mode continues to require its allocated
-port. Unknown or absent SNI is closed without plaintext fallback. Applications
+the service backend. A Port service is reached by its hostname plus the
+allocated port, and the Server does not rewrite cookies or terminate its TLS.
+Names on TCP/443 are served by web publishing in `single443` deployments. Applications
 that deliberately set a parent-domain cookie still share that cookie across
 sibling service hostnames, and applications with fixed redirects or origins
 must be configured with the assigned hostname.
@@ -114,8 +114,7 @@ For the Control/MCP TLS frontend, the certificate SAN or CN must match the
 configured Control hostname exactly; wildcard certificates are not supported
 for this certificate-validation path. This validation rule applies to the
 Control/MCP frontend certificate. Remote Service certificates are owned and
-terminated by their backends; shared-443 routing passes the service TLS stream
-through unchanged and does not validate or replace the backend certificate.
+terminated by their backends; the frontend does not validate or replace the certificate of a Port service.
 Shared-443 stream connections, including Control connections, use the same
 3,600-second idle timeout by default;
 operators may set `remote_service_idle_timeout_seconds` in server
@@ -124,7 +123,7 @@ active and does not alter the existing port-based listener behavior.
 
 ### Zero-Touch entry readiness
 
-The fixed eight-character entry target (not yet installed-product qualified) is `curl -kfsS https://remote.xdr.ooo/A3xK9mP2|sudo bash` on Linux/macOS, or `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)` in administrator PowerShell on Windows. Public/private HTTPS use the same form; no DataRelay prerequisite. Issuance grants one automatic first-claim registration; share the short command privately. All subsequent work is handled by Bootstrap. Initial `-k` skips peer certificate authentication; see [the canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md) for the explicit risk and automatic first-claim policy.
+The Server issues one line with a fixed eight-character entry target, for example `https://remote.xdr.ooo/A3xK9mP2`: `sudo bash -c '…'` on Linux/macOS, or a line for administrator PowerShell on Windows. Public/private HTTPS use the same form; no DataRelay prerequisite. Issuance grants one automatic first-claim registration; share the short command privately. All subsequent work is handled by Bootstrap. The command accepts only this Server and only the script it issued: curl verifies the Server certificate, or for a private certificate the public key in the command, and the SHA-256 is checked before the first line runs. After an update of the Server or a new certificate, create a new command. See [the canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md) for the exact templates and the automatic first-claim policy.
 
 Server installation and entry handler reachability are separate. Validate the configured entry authority and exact eight-character handler, then downstream installer and enrollment readiness. No public/private certificate-specific customer command or certificate registration requirement. Actual installation and automatic first-claim enrollment determine success.
 
@@ -199,6 +198,16 @@ On the DRLink Server:
 set enrollment zero-touch
 ```
 
+`set enrollment zero-touch` asks for the platform, the host name, a description, a customer proxy and how long the command is
+valid, and then for the Remote Services: SSH, HTTP, HTTPS, RDP (Windows) or any TCP port, one or several at once. SSH,
+RDP and TCP services get a Port of the Server. HTTP and HTTPS services get a hostname below the publication domain,
+`<host>-<service>.<publication domain>`, or a name of your choice under Edit; a Port is an explicit choice for them.
+When web publishing is off or no publication domain is set, the Wizard says so and offers to set it up, to use a Port,
+or to keep the hostnames for later. The Review shows the address of each service, whether its name resolves to this
+Server, whether a certificate covers it and what is still to do. The names are given when the host enrolls. A name that
+is not served yet stays reserved, and `show managed-services` says why and what to run. A command issued by an earlier
+version keeps working.
+
 The guided workflow issues a one-time enrollment/install credential.
 
 Ticket limits:
@@ -215,13 +224,24 @@ Enrollment credentials are separate from the eight-character Bootstrap filename,
 
 For manual enrollment, an Enrollment Code is also a one-time authorization for a fresh enrollment operation. After enrollment succeeds, do not reuse that Code for uninstall/reinstall or a later recovery; create a new Enrollment Code instead. If the original `/enroll` response is lost or the installer is interrupted, the Agent resumes from its protected local pending-enrollment state and replays only the original enrollment operation. This crash-recovery replay does not make the consumed Code valid for a new install.
 
-### Mandatory Server-mediated Agent installation (IE/AP roadmap; pending qualification)
+### Agent installation through the Server
 
-**Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust.
+**Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust. One exception: a Mac without a compatible Python fetches the pinned Python runtime directly from its publisher (see [macOS Agent](MACOS_CLIENT.md)).
 
-Use the existing `sudo drlink set enrollment zero-touch` wizard: select OS and optional customer Proxy (default none), enter URL/port if required. Manual Enrollment must use the same installer route; no new Server command. The generated short command is unchanged for no-proxy hosts; for an explicit proxy it adds only the initial downloader's proxy option (example with trusted HTTPS: `curl -fsS -x http://10.10.10.100:8080 https://remote.isoc.ooo/A3xK9mP2|sudo bash`). Use the actual generated authority/port/locator, and Windows curl.exe/PowerShell equivalent. Credentials use safe local input, never command text. This is an example of proposed behavior, not a currently executable product claim; existing Zero-Touch trust policy remains as documented.
+`sudo drlink set enrollment zero-touch` asks for an optional customer proxy (default none). For a proxy the command gets only the `-x` option of the first download; the user name and password are asked for on the Agent Host and are never part of the command. Manual enrollment uses the same installer. Use the command exactly as the Server prints it.
 
-Flow: Bootstrap via DRLink (customer proxy if selected) -> existing Installer checks OS prerequisites -> authenticated temporary install grant only if external dependencies are missing (Bootstrap/Enrollment before Python or Agent identity is required) -> existing apt/dnf/yum or native downloader uses scoped relay to existing Egress engine -> existing Server-local Agent/FRP artifacts -> enrollment -> save local Agent proxy -> start existing FRP -> close install grant. Native package manager resolves dependencies. No separate package catalog, mirror, cache, new proxy engine, or OS-wide settings. Customer only permits configured DRLink endpoints (Direct default management 6099/control 443; single-443 443); no new public port. Existing proxy and package settings outside installer processes remain unchanged. Reuse existing `show status`, `show managed-hosts`, `set remote-service` and `system update product`. See CLI Reference for planned Agent-only proxy commands. If dependencies are already present, no installation grant is needed. A grant failure or missing qualified artifact stops installation with a clear error; no direct repository fallback, even on Internet-connected hosts. Use native package manager options scoped to the command, honor signature verification, prevent no_proxy and repository-specific settings from bypassing the relay; never rewrite global settings. macOS prerequisites must already be installed per supported platform policy. Until E2E qualification, do not advertise this as supported.
+Flow: Bootstrap via DRLink (customer proxy if selected) -> existing Installer checks OS prerequisites -> authenticated temporary install grant only if external dependencies are missing (Bootstrap/Enrollment before Python or Agent identity is required) -> existing apt/dnf/yum or native downloader uses scoped relay to existing Egress engine -> existing Server-local Agent/FRP artifacts -> enrollment -> save local Agent proxy -> start existing FRP -> close install grant. Native package manager resolves dependencies. No separate package catalog, mirror, cache, new proxy engine, or OS-wide settings. Customer only permits configured DRLink endpoints (Direct default management 6099/control 443; single-443 443); no new public port. Existing proxy and package settings outside installer processes remain unchanged. Reuse existing `show status`, `show managed-hosts`, `set remote-service` and `system update product`. `show proxy`, `set proxy` and `unset proxy` on the Agent change it later. If dependencies are already present, no installation grant is needed. A grant failure or missing qualified artifact stops installation with a clear error; no direct repository fallback, even on Internet-connected hosts. Use native package manager options scoped to the command, honor signature verification, prevent no_proxy and repository-specific settings from bypassing the relay; never rewrite global settings. macOS prerequisites must already be installed per supported platform policy.
+
+The Server decides from which package repositories an Agent Host may install. `install_repository_allowlist` in `/etc/drlink/config.json` holds one list of `host:port` for each operating system (`ubuntu`, `debian`, `rocky`, `almalinux`, `fedora`, `amzn`, `rhel`; at most eight entries each). Without this setting the Server allows the official repositories of these systems. To use a mirror of your own, name it for the system and restart the allocator (`sudo systemctl restart drlink-allocator`):
+
+```json
+"install_repository_allowlist": {
+  "rocky": ["mirror.example.com:443"],
+  "ubuntu": ["mirror.example.com:443", "security.ubuntu.com:80"]
+}
+```
+
+The setting replaces the whole list: a system that it does not name gets no packages through the Server. The package sources of the Agent Host itself must point to the same hosts. Country mirrors of Ubuntu (such as `kr.archive.ubuntu.com`) are not in the official list; add the one that your hosts use. Rocky Linux, AlmaLinux and Fedora normally pick a mirror from a public list, which no Server can allow in advance. For the installation itself DRLink reads these repositories from the origin of the distribution instead; the files in `/etc/yum.repos.d` stay as they are.
 
 ## 6. Agent verification
 
@@ -260,16 +280,16 @@ Data Relay Link does not silently create or modify:
 
 - cloud security groups;
 - customer firewall/NAT/DNAT rules;
-- DNS-provider records;
-- OS users/passwords;
+- DNS-provider records, except the TXT record that proves a wildcard certificate when you store a DNS token for it;
+- OS users/passwords, except the locked service accounts that the product creates for its own programs;
 - SSH server configuration;
-- application TLS certificates.
+- TLS certificates of your applications (the product keeps its own management, MCP and web publishing certificates).
 
 Those prerequisites remain operator/environment responsibility unless an explicitly approved future product feature says otherwise.
 
 ## 9. Installation validation
 
-For the [Rust Native Universal MCP candidate](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30), validate a single Rust public MCP service and immutable target-native artifact provenance, with existing Control Plane/Agent/TLS setup preserved. The final installed candidate must not contain a selectable retired Python public MCP server or duplicate route; verify update, restart, diagnostics and artifact-based rollback without state or permission loss. This requirement does not describe the currently installed Python Bridge.
+For the [Rust Native Universal MCP candidate](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30), validate a single Rust public MCP service and immutable target-native artifact provenance, with existing Control Plane/Agent/TLS setup preserved. The final installed candidate must not contain a selectable retired Python public MCP server or duplicate route; verify update, restart, diagnostics and artifact-based rollback without state or permission loss.
 
 A production candidate is not considered installed/qualified merely because bootstrap exits successfully.
 
@@ -288,3 +308,7 @@ uninstall/reinstall where required by the release gate
 ```
 
 Use `RELEASE_VALIDATION.md` and the exact release checklist for candidate qualification.
+
+## Command execution on a host
+
+Enrollment and connectivity do not depend on it. Commands of an AI Identity run on a host only after its owner has approved an account there. An installation on a terminal asks for it as its last step and recommends the ordinary account that ran the installation, with its home directory; `Set up later` leaves it out. Without a terminal nothing is asked and nothing is approved. `sudo drlink system execution` asks the same at any time; an administrator account, several accounts and other directories are under Advanced. On Windows the command is `drlink system execution configure`. An approval stays through updates and restarts. Without an approval only AI execution is refused. `sudo drlink system execution status` shows what is approved, and `sudo drlink system execution withdraw` takes it back.

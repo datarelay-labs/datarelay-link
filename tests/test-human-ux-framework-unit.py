@@ -65,8 +65,8 @@ class SanitizeTests(unittest.TestCase):
         self.assertIn("bt1.<REDACTED>", out)
 
     def test_fixed_entry_locator_redacted_in_context(self):
-        for raw in ("curl -kfsS https://remote.example/A3xK9mP2|sudo bash",
-                    "iex(curl.exe -kfsS https://remote.example/A3xK9mP2|Out-String)",
+        for raw in ("sudo bash -c 's=$(curl -fsS https://remote.example/A3xK9mP2);if",
+                    "$s=(curl.exe -fsS https://remote.example/A3xK9mP2)-join",
                     "FRP_BOOTSTRAP_LOCATOR=A3xK9mP2"):
             self.assertNotIn("A3xK9mP2", sanitize(raw))
         self.assertEqual(sanitize("https://remote.example/enroll"), "https://remote.example/enroll")

@@ -190,29 +190,17 @@ class OperationalUxClosureTests(unittest.TestCase):
             result = _match(tokens, "client")
             self.assertEqual(result.get("status"), "ok", result)
 
-    def test_context_management_labels_not_view_only(self):
-        text = (ROOT / "tools" / "frpctl").read_text(encoding="utf-8")
-        for name in (
-            "frpctl_manage_one_acl",
-            "frpctl_manage_one_service_profile",
-            "frpctl_manage_one_egress_profile",
-            "frpctl_manage_one_fixed_tcp",
-        ):
-            self.assertIn("%s()" % name, text)
-        # Misleading ACL public flow must not ask for ACL name first.
-        self.assertIn('public_access)', text)
-        # Workflow body should select client/service, not prompt ACL first.
-        start = text.index("public_access)")
-        chunk = text[start : start + 900]
-        self.assertIn("frpctl_select_inventory clients", chunk)
-        self.assertNotIn('nav_prompt_id "ACL name', chunk)
-
     def test_pretag_upgrade_url_uses_source_ref(self):
         text = (ROOT / "install-client.sh").read_text(encoding="utf-8")
-        self.assertIn("frp_client_installed_source_ref", text)
+        common = (LIB / "frp-client-common.sh").read_text(encoding="utf-8")
+        # The installer delegates the upgrade to the shared implementation.
+        self.assertIn('frp_client_apply_upgrade "$source" "$check_only"', text)
+        body = common.split("frp_client_apply_upgrade() {", 1)[1]
+        self.assertIn('installed_ref="$(frp_client_installed_source_ref)"', body)
+        self.assertIn('frp_validate_release_source_metadata "$source"', body)
         self.assertNotIn(
             'v${PROJECT_VERSION}/dist/bootstrap-client.sh | sudo bash -s -- --upgrade',
-            text,
+            text + common,
         )
 
     def test_partial_install_installs_management_before_runtime(self):

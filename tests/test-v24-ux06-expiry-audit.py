@@ -17,6 +17,7 @@ import drlink_mcp_bridge as br  # noqa: E402
 import drlink_rule_expiry as rx  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 
 T0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
 LATER = T0 + timedelta(days=3)
@@ -41,7 +42,8 @@ class ExpiryAudit(unittest.TestCase):
 
     def _rule(self, name, expires=None):
         v24.set_ai_access_rule(self.plane, name, mode="whitelist", source="ops", destination=HOST,
-                               permission="run", enabled=True, oneshot=True, expires=expires)
+                               permission="run", enabled=True, oneshot=True, expires=expires,
+                               confirm=True)  # a longer life widens access
 
     def _audit_text(self, needle=None):
         rows = self.plane.conn.execute(

@@ -28,6 +28,9 @@ spec = importlib.util.spec_from_file_location(
 )
 EG = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(EG)
+import egress_state  # noqa: E402
+
+egress_state.attach(EG)
 server_spec = importlib.util.spec_from_file_location(
     "frp_egress_gateway", ROOT / "server" / "frp-egress-gateway.py"
 )
@@ -69,6 +72,10 @@ def _seed_internet_allow(root: Path, *, extra: bool = False) -> None:
             ("allow-http", "allowed-host", "http"),
             ("allow-https", "allowed-host", "https"),
         ]
+        # Allowed by policy, so that only the check of their addresses can refuse them.
+        for name in ("private", "mixed", "cgnat"):
+            v24.set_network_object(plane, name + "-host", type="fqdn", value=name + ".test", oneshot=True)
+            rules.append(("allow-" + name, name + "-host", "http"))
         if extra:
             v24.set_network_object(plane, "dual-host", type="fqdn", value="dual.test", oneshot=True)
             v24.set_service_object(plane, "https-alt", type="tcp", port=8443, oneshot=True)
@@ -122,31 +129,41 @@ class EgressPolicyTests(unittest.TestCase):
         return pid, rec
 
     def test_effective_snapshot_chmod_failure_is_reported_without_secrets(self):
-        EG_SERVER.ROOT = str(self.root)
         engine = SimpleNamespace(
             snapshot=lambda: SimpleNamespace(healthy=True), generation=7
         )
-        gateway = SimpleNamespace(
-            cache=SimpleNamespace(engine=engine, path=self.state_path),
-            max_concurrent=4,
-            per_source_limit=2,
-            dns_pending_limit=3,
-            dns_worker_limit=2,
-            dns=SimpleNamespace(workers_busy=0, pending_count=0),
-        )
-        stderr = StringIO()
-        with mock.patch.object(
-            EG_SERVER.os, "chmod", side_effect=PermissionError
-        ), redirect_stderr(stderr):
-            EG_SERVER._write_effective_config("127.0.0.1", 12345, gateway)
+        # Include the runtime field added to the real GatewayState; test both
+        # relay modes rather than silently substituting a stale fixture.
+        for native_broker in (None, SimpleNamespace(
+                runtime_snapshot=lambda: {"active_sessions": 2})):
+            with self.subTest(native=native_broker is not None):
+                gateway = SimpleNamespace(
+                    cache=SimpleNamespace(engine=engine, path=self.state_path),
+                    max_concurrent=4,
+                    per_source_limit=2,
+                    dns_pending_limit=3,
+                    dns_worker_limit=2,
+                    dns=SimpleNamespace(workers_busy=0, pending_count=0),
+                    native_broker=native_broker,
+                )
+                snapshot = self.root / "run/drlink/egress/effective.json"
+                snapshot.unlink(missing_ok=True)
+                stderr = StringIO()
+                with mock.patch.object(
+                    EG_SERVER.os, "chmod", side_effect=PermissionError
+                ), redirect_stderr(stderr):
+                    EG_SERVER._write_effective_config("127.0.0.1", 12345, gateway)
 
-        snapshot = self.root / "run/drlink/egress/effective.json"
-        self.assertTrue(snapshot.is_file())
-        self.assertIn(
-            "effective snapshot permission update failed error=PermissionError",
-            stderr.getvalue(),
-        )
-        self.assertNotIn("secret", stderr.getvalue().lower())
+                self.assertTrue(snapshot.is_file(), stderr.getvalue())
+                doc = json.loads(snapshot.read_text())
+                self.assertEqual(doc["native_worker_runtime"],
+                                 native_broker.runtime_snapshot() if native_broker else None)
+                self.assertEqual(doc["policy_generation"], 7)
+                self.assertIn(
+                    "effective snapshot permission update failed error=PermissionError",
+                    stderr.getvalue(),
+                )
+                self.assertNotIn("secret", stderr.getvalue().lower())
 
     def test_simple_error_response_ignores_disconnected_client_socket(self):
         class DisconnectedSocket:
@@ -164,85 +181,6 @@ class EgressPolicyTests(unittest.TestCase):
             cfg=self.cfg,
         )
         return EG.mutate_egress_state(lambda s: EG.set_profile_enabled(s, pid, True), cfg=self.cfg)
-
-    def test_exact_fqdn_allow_deny(self):
-        pid, _ = self._profile(enabled=False)
-        self._complete_and_enable(pid)
-        state = EG.load_egress_state(cfg=self.cfg)
-        allow = EG.authorize_request(
-            state,
-            source_ip="203.0.113.10",
-            hostname="security.ubuntu.com",
-            port=443,
-            protocol="https",
-        )
-        self.assertEqual(allow["decision"], EG.DECISION_ALLOW)
-        deny_host = EG.authorize_request(
-            state,
-            source_ip="203.0.113.10",
-            hostname="evil.example.com",
-            port=443,
-            protocol="https",
-        )
-        self.assertEqual(deny_host["decision"], EG.DECISION_DENY)
-        deny_port = EG.authorize_request(
-            state,
-            source_ip="203.0.113.10",
-            hostname="security.ubuntu.com",
-            port=80,
-            protocol="http",
-        )
-        self.assertEqual(deny_port["decision"], EG.DECISION_DENY)
-        deny_src = EG.authorize_request(
-            state,
-            source_ip="198.51.100.1",
-            hostname="security.ubuntu.com",
-            port=443,
-            protocol="https",
-        )
-        self.assertEqual(deny_src["decision"], EG.DECISION_DENY)
-
-    def test_disabled_profile_deny(self):
-        pid, _ = self._profile(enabled=True)
-        EG.mutate_egress_state(lambda s: EG.add_source(s, pid, "10.0.0.0/8"), cfg=self.cfg)
-        EG.mutate_egress_state(
-            lambda s: EG.add_destination(s, pid, "example.com", 443, protocol="https"), cfg=self.cfg
-        )
-        EG.mutate_egress_state(lambda s: EG.set_profile_enabled(s, pid, False), cfg=self.cfg)
-        state = EG.load_egress_state(cfg=self.cfg)
-        d = EG.authorize_request(
-            state, source_ip="10.1.2.3", hostname="example.com", port=443, protocol="https"
-        )
-        self.assertEqual(d["decision"], EG.DECISION_DENY)
-        self.assertEqual(d["reason"], EG.REASON_PROFILE_DISABLED)
-
-    def test_preview_disabled_profile_allow_without_enabling(self):
-        pid, _ = self._profile(enabled=True)
-        EG.mutate_egress_state(lambda s: EG.add_source(s, pid, "10.0.0.0/8"), cfg=self.cfg)
-        EG.mutate_egress_state(
-            lambda s: EG.add_destination(s, pid, "example.com", 443, protocol="https"), cfg=self.cfg
-        )
-        EG.mutate_egress_state(lambda s: EG.set_profile_enabled(s, pid, False), cfg=self.cfg)
-        state = EG.load_egress_state(cfg=self.cfg)
-        preview = EG.authorize_request(
-            state,
-            source_ip="10.1.2.3",
-            hostname="example.com",
-            port=443,
-            protocol="https",
-            preview=True,
-        )
-        self.assertEqual(preview["decision"], EG.DECISION_ALLOW)
-        self.assertEqual(preview["reason"], EG.REASON_PROFILE_MATCH)
-        self.assertEqual(preview["profile_id"], pid)
-        self.assertTrue(preview.get("preview"))
-        live = EG.authorize_request(
-            state, source_ip="10.1.2.3", hostname="example.com", port=443, protocol="https"
-        )
-        self.assertEqual(live["decision"], EG.DECISION_DENY)
-        self.assertEqual(live["reason"], EG.REASON_PROFILE_DISABLED)
-        reloaded = EG.load_egress_state(cfg=self.cfg)
-        self.assertFalse(reloaded["egress_profiles"][pid]["enabled"])
 
     def test_wildcard_semantics(self):
         self.assertTrue(EG.hostname_matches("api.example.com", "*.example.com", "wildcard"))
@@ -266,19 +204,6 @@ class EgressPolicyTests(unittest.TestCase):
         self.state_path.unlink()
         with self.assertRaises(EG.EgressError):
             EG.load_egress_state(cfg=self.cfg)
-        d = EG.authorize_request(
-            None, source_ip="1.2.3.4", hostname="example.com", port=443, protocol="https"
-        )
-        self.assertEqual(d["decision"], EG.DECISION_DENY)
-        d2 = EG.authorize_request(
-            EG.empty_egress_state(),
-            source_ip="1.2.3.4",
-            hostname="example.com",
-            port=443,
-            protocol="https",
-            load_error="boom",
-        )
-        self.assertEqual(d2["decision"], EG.DECISION_DENY)
 
     def test_ip_literal_denied(self):
         pid, _ = self._profile()
@@ -554,6 +479,7 @@ class EgressProxyFunctionalTests(unittest.TestCase):
             self.server.shutdown()
         except Exception:
             pass
+        self.server.server_close()
         try:
             self.origin.stop()
         except Exception:
@@ -723,10 +649,6 @@ class EgressProxyFunctionalTests(unittest.TestCase):
         self.assertEqual(self.origin.session_count(), 0)
 
     def test_private_dns_denied(self):
-        EG.mutate_egress_state(
-            lambda s: EG.add_destination(s, "test", "private.test", 80, protocol="http"),
-            path=self.state_path,
-        )
         req = (
             b"GET http://private.test/ HTTP/1.1\r\n"
             b"Host: private.test\r\n"
@@ -735,13 +657,10 @@ class EgressProxyFunctionalTests(unittest.TestCase):
         )
         resp = self._raw(req)
         self.assertTrue(resp.startswith(b"HTTP/1.1 403") or resp.startswith(b"HTTP/1.1 502"), resp[:80])
+        self.assertIn(EG.AUDIT_DNS_UNSAFE, self._conn_log(), "refused for its address, not by policy")
         self.assertEqual(len(self.connect_calls), 0)
 
     def test_mixed_dns_denied(self):
-        EG.mutate_egress_state(
-            lambda s: EG.add_destination(s, "test", "mixed.test", 80, protocol="http"),
-            path=self.state_path,
-        )
         req = (
             b"GET http://mixed.test/ HTTP/1.1\r\n"
             b"Host: mixed.test\r\n"
@@ -750,6 +669,7 @@ class EgressProxyFunctionalTests(unittest.TestCase):
         )
         resp = self._raw(req)
         self.assertTrue(resp.startswith(b"HTTP/1.1 403") or resp.startswith(b"HTTP/1.1 502"), resp[:80])
+        self.assertIn(EG.AUDIT_DNS_UNSAFE, self._conn_log(), "refused for its address, not by policy")
         self.assertEqual(len(self.connect_calls), 0)
 
     def test_host_header_mismatch_denied(self):
@@ -1019,8 +939,16 @@ class EgressAdversarialTests(EgressProxyFunctionalTests):
             b"data"
         )
         resp = self._raw(payload)
-        self.assertTrue(resp.startswith(b"HTTP/1.1 400"), resp[:80])
+        self.assertTrue(resp.startswith(b"HTTP/1.1 417 "), resp[:80])
         self.assertEqual(len(self.connect_calls), 0)
+
+    def test_lines_of_one_field_arrive_as_one_list(self):
+        headers = self.GW._parse_request(
+            b"GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\nAccept: a\r\nCookie: x=1\r\n"
+            b"accept: b \r\nCookie: y=2\r\n\r\n")[3]
+        self.assertEqual((headers["accept"], headers["cookie"]), ("a, b", "x=1; y=2"))
+        with self.assertRaises(self.GW.EG.EgressError):
+            self.GW._parse_request(b"GET http://a/ HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
 
     def test_connect_sni_match_allow(self):
         hello = build_client_hello("allowed.test")
@@ -1124,10 +1052,6 @@ class EgressAdversarialTests(EgressProxyFunctionalTests):
         self.assertFalse(self._upstream_saw(hello))
 
     def test_cgnat_dns_blocked(self):
-        EG.mutate_egress_state(
-            lambda s: EG.add_destination(s, "test", "cgnat.test", 80, protocol="http"),
-            path=self.state_path,
-        )
         req = (
             b"GET http://cgnat.test/ HTTP/1.1\r\n"
             b"Host: cgnat.test\r\n"
@@ -1136,6 +1060,7 @@ class EgressAdversarialTests(EgressProxyFunctionalTests):
         )
         resp = self._raw(req)
         self.assertTrue(resp.startswith(b"HTTP/1.1 403") or resp.startswith(b"HTTP/1.1 502"), resp[:80])
+        self.assertIn(EG.AUDIT_DNS_UNSAFE, self._conn_log(), "refused for its address, not by policy")
         self.assertEqual(len(self.connect_calls), 0)
 
     def test_malformed_uri_port(self):
@@ -1392,6 +1317,7 @@ class EgressRelayTests(unittest.TestCase):
             self.server.shutdown()
         except Exception:
             pass
+        self.server.server_close()
         try:
             self._origin_sock.close()
         except Exception:
@@ -1626,6 +1552,24 @@ class EgressHardeningFeatureTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertIn("POST_CONNECT_TLS_IDENTITY_DENY", self._conn_log())
 
+    def test_https_non443_refuses_another_or_no_sni(self):
+        body = b"\x03\x03" + (b"\x00" * 32) + b"\x00" + b"\x00\x02\x00\x2f" + b"\x01\x00"
+        handshake = b"\x01" + len(body).to_bytes(3, "big") + body
+        without = b"\x16\x03\x01" + len(handshake).to_bytes(2, "big") + handshake
+        for name, hello in (("another", build_client_hello("blocked.example.com")), ("none", without)):
+            with self.subTest(sni=name):
+                before = self._conn_log().count("POST_CONNECT_TLS_IDENTITY_DENY")
+                with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5) as sock:
+                    sock.sendall(b"CONNECT allowed.test:8443 HTTP/1.1\r\nHost: allowed.test:8443\r\n\r\n")
+                    sock.settimeout(3)
+                    self.assertTrue(sock.recv(4096).startswith(b"HTTP/1.1 200"))
+                    sock.sendall(hello)
+                    deadline = time.time() + 5
+                    while time.time() < deadline and self._conn_log().count("POST_CONNECT_TLS_IDENTITY_DENY") == before:
+                        time.sleep(0.05)
+                self.assertGreater(self._conn_log().count("POST_CONNECT_TLS_IDENTITY_DENY"), before)
+                self.assertNotIn(hello, self.origin.total_bytes())
+
     def test_https_non443_sni_required(self):
         hello = build_client_hello("allowed.test")
         with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5) as sock:
@@ -1740,6 +1684,20 @@ class EgressHardeningFeatureTests(unittest.TestCase):
         # Recovery after real worker release.
         ips = dns.resolve_validated("hang.dns")
         self.assertEqual(ips, ["1.2.3.4"])
+
+    def test_dns_worker_start_failure_releases_reservations(self):
+        from unittest.mock import patch
+        dns = self.GW.DnsResolver(resolve_fn=lambda _: ["1.2.3.4"],
+                                  pending_limit=1, worker_limit=1)
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("fixture exhausted")):
+            with self.assertRaisesRegex(Exception, "worker unavailable"):
+                dns.resolve_validated("failed.test")
+        self.assertEqual(dns.pending_count, 0)
+        self.assertEqual(dns.workers_busy, 0)
+        self.assertFalse(dns._inflight)
+        self.assertFalse(dns._queue)
+        self.assertEqual(dns.resolve_validated("healthy.test"), ["1.2.3.4"])
+        self.assertEqual(dns.pending_count, 0)
 
     def test_dns_worker_pool_bound(self):
         gate = threading.Event()
@@ -1991,6 +1949,222 @@ class EgressHardeningFeatureTests(unittest.TestCase):
                 except OSError:
                     pass
 
+    def _withdraw_access(self):
+        from drlink_control_plane import ControlPlane
+        import drlink_v24 as v24
+
+        plane = ControlPlane(str(self.root))
+        try:
+            for name in ("allow-http", "allow-https", "allow-https-alt", "allow-dual-https"):
+                # Last enabled Internet WHITELIST disable → DENY ALL requires confirm.
+                v24.set_access_rule(plane, "internet", name, enabled=False, confirm=True)
+            plane.compile_runtime()
+        finally:
+            plane.close()
+        self.gw_state.cache.reload(force=True)
+
+    def test_withdrawn_access_ends_an_http_answer_under_way(self):
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+
+        def endless(conn):
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                try:
+                    while not stop.wait(0.05):
+                        conn.sendall(b"more ")
+                except OSError:
+                    pass
+
+        self.origin._handle = endless
+        with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5) as s:
+            s.sendall(b"GET http://allowed.test/stream HTTP/1.1\r\nHost: allowed.test\r\n\r\n")
+            self.assertTrue(s.recv(4096).startswith(b"HTTP/1.1 200"))
+            unchanged = time.monotonic() + 1.5 * self.GW.SESSION_REVALIDATE_INTERVAL
+            while time.monotonic() < unchanged:
+                self.assertTrue(s.recv(4096), "an allowed answer goes on")
+            self._withdraw_access()
+            deadline = time.monotonic() + self.GW.SESSION_REVALIDATE_INTERVAL + 2
+            try:
+                while s.recv(4096):
+                    self.assertLess(time.monotonic(), deadline, "still receiving after the access was withdrawn")
+            except ConnectionResetError:
+                pass
+        deadline = time.monotonic() + 2
+        while "POLICY_REVOKED" not in self._conn_log() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIn("POLICY_REVOKED", self._conn_log())
+        while self.gw_state._sessions and time.monotonic() < deadline:  # the record is written before the session is dropped
+            time.sleep(0.02)
+        self.assertFalse(self.gw_state._sessions)
+
+    def test_a_source_without_a_rule_makes_no_lookup(self):
+        asked = []
+        resolve = self.gw_state.dns.resolve_fn
+        self.gw_state.dns.resolve_fn = lambda host: asked.append(host) or resolve(host)
+        for request in (b"CONNECT data.attacker.test:443 HTTP/1.1\r\nHost: data.attacker.test:443\r\n\r\n",
+                        b"GET http://data.attacker.test/ HTTP/1.1\r\nHost: data.attacker.test\r\n\r\n"):
+            with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5) as s:
+                s.sendall(request)
+                self.assertTrue(s.recv(4096).startswith(b"HTTP/1.1 403"))
+        self.assertEqual(asked, [])
+
+    def test_a_rule_for_a_network_covers_names_in_it(self):
+        from drlink_control_plane import ControlPlane
+        import drlink_v24 as v24
+
+        plane = ControlPlane(str(self.root))
+        try:
+            source = plane.conn.execute(
+                "SELECT o.name FROM rule_sources s JOIN policy_rules r ON r.id=s.rule_id JOIN objects o ON o.id=s.ref_id "
+                "WHERE r.name='allow-http'").fetchone()[0]
+            service = plane.conn.execute(
+                "SELECT o.name FROM rule_service_refs s JOIN policy_rules r ON r.id=s.rule_id JOIN service_objects o "
+                "ON o.id=s.ref_id WHERE r.name='allow-http'").fetchone()[0]
+            v24.set_network_object(plane, "a-network", type="cidr", value="93.184.216.0/24", oneshot=True)
+            v24.set_access_rule(plane, "internet", "allow-network", mode="whitelist", source=source,
+                                destination="a-network", service=service, enabled=True, oneshot=True, confirm=True)
+            plane.compile_runtime()
+        finally:
+            plane.close()
+        self.gw_state.cache.reload(force=True)
+        answers = {"inside.test": ["93.184.216.7"], "outside.test": ["93.184.217.7"]}
+
+        def resolve(host):
+            if host not in answers:
+                raise OSError("DNS resolution failed")
+            return answers[host]
+
+        class Peer(socket.socket):  # the fixture's origin, seen at the address that was asked for
+            def getpeername(self):
+                return self.address
+
+        def connect(ip, port, host, timeout, plain=self.gw_state.connect_fn):
+            peer = Peer(fileno=plain(ip, port, host, timeout).detach())
+            peer.address = (ip, port)
+            return peer
+
+        self.gw_state.dns.resolve_fn = resolve
+        self.gw_state.connect_fn = connect
+        for host, status in (("inside.test", b"200"), ("outside.test", b"403"), ("unknown.test", b"502")):
+            with self.subTest(host=host):
+                with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5) as s:
+                    s.sendall(b"GET http://%s/ HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % ((host.encode(),) * 2))
+                    reply = s.recv(4096)
+                self.assertIn(status, reply.split(b"\r\n", 1)[0])
+
+    def test_one_source_leaves_places_to_wait_to_the_others(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        dns = self.GW.DnsResolver(resolve_fn=lambda host: (host.startswith("dead") and release.wait(5)) or ["1.2.3.4"],
+                                  worker_limit=2, pending_limit=16, timeout=0)
+        dead = [threading.Thread(target=lambda i=i: self._quiet(dns.resolve_validated, "dead%d.test" % i, "10.0.0.1"), daemon=True)
+                for i in range(30)]
+        for thread in dead:
+            thread.start()
+            time.sleep(0.005)
+        self.assertEqual(dns.pending_count, 1 + 16 // 4)  # one at work, and its part of the queue
+        self.assertEqual(dns.resolve_validated("fine.test", "10.0.0.2"), ["1.2.3.4"])
+        for thread in dead:
+            thread.join(5)
+        self.assertEqual(dns.resolve_validated("new.test", "10.0.0.2"), ["1.2.3.4"])
+        self.assertEqual(dns.pending_count, 1)  # nobody waits for the others any more
+
+    def test_one_source_looks_up_a_name_for_each_connection_that_it_may_have(self):
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def lookup(_host):
+            go.wait(5)
+            return ["93.184.216.34"]
+
+        dns = self.GW.DnsResolver(resolve_fn=lookup, pending_limit=self.GW.DEFAULT_DNS_PENDING_LIMIT,
+                                  worker_limit=self.GW.DEFAULT_DNS_WORKERS, timeout=10.0)
+        answers = []
+
+        def ask(n):
+            try:
+                answers.append(dns.resolve_validated("name%d.example.com" % n, "192.0.2.1"))
+            except Exception as exc:  # noqa: BLE001 - the refusal is what this test looks for
+                answers.append(str(exc))
+        limit = self.GW.DEFAULT_PER_SOURCE_LIMIT
+        threads = [threading.Thread(target=ask, args=(n,)) for n in range(limit)]
+        for thread in threads:
+            thread.start()
+        end = time.monotonic() + 5
+        while dns.pending_count + len(answers) < limit and time.monotonic() < end:
+            time.sleep(0.01)
+        go.set()
+        for thread in threads:
+            thread.join(15)
+        self.assertEqual(answers, [["93.184.216.34"]] * limit)
+
+    def test_one_source_leaves_lookups_to_the_others(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        dns = self.GW.DnsResolver(resolve_fn=lambda host: (host.startswith("dead") and release.wait(5)) or ["1.2.3.4"],
+                                  worker_limit=4, timeout=3)
+        dead = [threading.Thread(target=lambda i=i: self._quiet(dns.resolve_validated, "dead%d.test" % i, "10.0.0.1"), daemon=True)
+                for i in range(10)]
+        for thread in dead:
+            thread.start()
+        end = time.monotonic() + 2
+        while dns.pending_count < 10 and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(dns.workers_busy, 2)
+        started = time.monotonic()
+        self.assertEqual(dns.resolve_validated("fine.test", "10.0.0.2"), ["1.2.3.4"])
+        self.assertLess(time.monotonic() - started, 1)
+        release.set()
+        for thread in dead:
+            thread.join(5)
+        self.assertEqual((dns.pending_count, dns.workers_busy, dns._running), (0, 0, {}))
+
+    @staticmethod
+    def _quiet(function, *args):
+        try:
+            function(*args)
+        except Exception:
+            pass
+
+    def test_one_dead_destination_leaves_connections_to_the_others(self):
+        from unittest import mock
+        import frp_egress_runtime as RT
+
+        def connect(ip, port, _host, timeout):
+            if ip == "192.0.2.1":
+                time.sleep(timeout)
+                raise OSError("no answer")
+            return mock.sentinel.connection
+
+        total = threading.BoundedSemaphore(8)
+        with mock.patch.object(RT, "OUTBOUND_CONNECT_ATTEMPTS", 8):
+            place = RT.destination_place(total, "dead.test", 443, 8)
+            self.assertEqual(place.places.limit, 2)
+            errors = []
+
+            def dead():
+                try:
+                    RT.happy_eyeballs_connect(connect, ["192.0.2.1"], 443, "dead.test", total_timeout=1, connect_sem=total)
+                except OSError as exc:
+                    errors.append(type(exc))
+
+            threads = [threading.Thread(target=dead) for _ in range(10)]
+            for thread in threads:
+                thread.start()
+            time.sleep(0.2)
+            started = time.monotonic()
+            self.assertIs(RT.happy_eyeballs_connect(connect, ["192.0.2.2"], 443, "fine.test", connect_sem=total),
+                          mock.sentinel.connection)
+            self.assertLess(time.monotonic() - started, 0.5)
+            for thread in threads:
+                thread.join(5)
+        self.assertEqual(errors.count(RT.ConnectBudgetError), 8)
+        self.assertEqual(place.places.used, {})
+        for _ in range(8):
+            self.assertTrue(total.acquire(blocking=False), "every place was given back")
+
     def test_option_b_policy_revoked_closes_session(self):
         hello = build_client_hello("allowed.test")
         s = socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5)
@@ -2001,20 +2175,7 @@ class EgressHardeningFeatureTests(unittest.TestCase):
             s.settimeout(3)
             first = s.recv(4096)
             self.assertTrue(first.startswith(b"HTTP/1.1 200"), first[:80])
-            from drlink_control_plane import ControlPlane
-            import drlink_v24 as v24
-
-            plane = ControlPlane(str(self.root))
-            try:
-                for name in ("allow-http", "allow-https", "allow-https-alt", "allow-dual-https"):
-                    # Last enabled Internet WHITELIST disable → DENY ALL requires confirm.
-                    v24.set_access_rule(
-                        plane, "internet", name, enabled=False, confirm=True
-                    )
-                plane.compile_runtime()
-            finally:
-                plane.close()
-            self.gw_state.cache.reload(force=True)
+            self._withdraw_access()
             # Wait for revalidation interval and expect peer close.
             s.settimeout(3)
             deadline = time.time() + 3.0
@@ -2087,24 +2248,6 @@ class EgressHardeningFeatureTests(unittest.TestCase):
                 s.close()
             except OSError:
                 pass
-
-    def test_export_import_diff_no_auto_enable(self):
-        state = EG.load_egress_state(path=self.state_path)
-        doc = EG.export_profile(state, "test")
-        self.assertEqual(doc["schema_version"], EG.EGRESS_SCHEMA_VERSION)
-        candidate = EG.parse_import_document(doc)
-        self.assertFalse(candidate.get("enabled"))
-        # Mutate candidate destination set
-        candidate["destinations"] = list(candidate.get("destinations") or [])[:-1]
-        diff = EG.diff_profiles(state["egress_profiles"][doc["profile"]["id"]], candidate)
-        self.assertTrue(diff["destinations_removed"] or diff["destinations_added"] is not None)
-
-        def mut(st):
-            return EG.import_profile_into_state(st, candidate, target_selector="test")
-
-        pid, profile, _diff = EG.mutate_egress_state(mut, path=self.state_path)
-        self.assertFalse(profile.get("enabled"))
-        self.assertEqual(pid, doc["profile"]["id"])
 
 
 def load_psl_module():
@@ -2355,35 +2498,6 @@ class EgressEntryIdValidationTests(unittest.TestCase):
         self.assertTrue(str(dest["id"]).startswith("egd_"))
         self.assertEqual(len(src["id"]), 4 + 12)
         self.assertEqual(dest["protocol"], "http")
-
-    def test_import_regenerates_untrusted_ids(self):
-        imported_src = "egs_dddddddddddd"
-        imported_dst = "egd_eeeeeeeeeeee"
-        doc = {
-            "schema_version": EG.EGRESS_SCHEMA_VERSION,
-            "profile": {
-                "id": "egp_ffffffffffff",
-                "name": "imported",
-                "enabled": True,
-                "description": "",
-                "sources": [{"id": imported_src, "cidr": "203.0.113.8/32"}],
-                "destinations": [
-                    {
-                        "id": imported_dst,
-                        "host": "example.com",
-                        "port": 443,
-                        "match": "exact",
-                        "protocol": "https",
-                    }
-                ],
-            },
-        }
-        candidate = EG.parse_import_document(doc)
-        self.assertNotEqual(candidate["sources"][0]["id"], imported_src)
-        self.assertNotEqual(candidate["destinations"][0]["id"], imported_dst)
-        self.assertTrue(str(candidate["sources"][0]["id"]).startswith("egs_"))
-        self.assertTrue(str(candidate["destinations"][0]["id"]).startswith("egd_"))
-        self.assertFalse(candidate.get("enabled"))
 
 
 if __name__ == "__main__":

@@ -231,7 +231,7 @@ pass "MANUAL_REVOKED_STATE"
 # --- Zero-touch visible + no duplicate ---
 python3 "$CREATE" --one-line --client-name zt-a --note 'zt note' >"$WORK/zt.out"
 ZT_ID="$(awk '/^Enrollment ID:/{print $3; exit}' "$WORK/zt.out")"
-ZT_SECRET="$(sed -nE 's~^curl -kfsS https://[^/]+/([A-Za-z0-9_-]{8})\|sudo bash$~\1~p' "$WORK/zt.out")"
+ZT_SECRET="$(python3 "$ROOT/tests/lib/entry_command.py" "$WORK/zt.out")"
 [[ -n "$ZT_ID" && ${#ZT_ID} -eq 16 ]] || fail "zero-touch tracking id"
 python3 - "$ZT_SECRET" "$ZT_ID" "$TREE/var/lib/drlink/bootstrap" <<'PYINDEX'
 import hashlib,json,sys,re

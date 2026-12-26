@@ -103,7 +103,7 @@ Before signing, fill the missing platform/role/topology/Direct+AI applicability,
 | P-008 | Mixed-service workload — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | P-009 | Multi-host scale — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | P-010 | Internet Access throughput and bidirectional application data — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
-| P-011 | AI/MCP performance — MANDATORY for v2.4.0 | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
+| P-011 | AI/MCP performance — MANDATORY for v2.4.0 | Performance/Soak | REVIEW_REQUIRED (retain current contract; limits in performance/MCP_ACCEPTANCE.md since 2026-12-25) | REVIEW_REQUIRED | PENDING |
 | P-012 | Connection churn and reconnect storm — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | P-013 | Soak / long-duration stability — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | P-014 | Backup/restart/recovery under load — MANDATORY | Performance/Soak | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
@@ -132,3 +132,7 @@ Before signing, fill the missing platform/role/topology/Direct+AI applicability,
 **Known risk examples to map before sign-off:** false-HEALTHY after target outage; CLI rc=0 on activation failure; failed runtime generation/rollback guidance; prior-stable backup validation vs restore rejection; Windows Schannel enrollment; Windows uninstall confirmation/duplicate identity; Server public DNS hostname propagation; stale removed-Agent catalog; macOS sleep/wake Agent stale. These are illustrative, not a complete 14-major enumeration. Verify each against the finding ledger before assigning its regression cell.
 
 **Current-run snapshot warning:** The review prompt reported 18 PASS, 62 PARTIAL, 2 FAIL, 9 BLOCKED_ENVIRONMENT and 25 NOT_RUN (116 total) in an earlier active run. Those are historical reported figures, not claims about today, and are intentionally not imported as matrix outcomes.
+
+## UEI target delta (not executed)
+
+Extend the applicable existing onboarding, AI Access, native operation, Job, configuration, and lifecycle matrix cells with account/default, real OS ownership, local expiry, descendant containment, restart and mixed-version/restore denial evidence. Preserve the original 116 IDs and independently required actual client/Direct dimensions; do not mark planned tests PASS.

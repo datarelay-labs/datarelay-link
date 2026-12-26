@@ -2,7 +2,7 @@
 """Canonical machine_id validation for Data Relay Link.
 
 Immutable client identity must be validated consistently across:
-  - /bootstrap/redeem
+  - /bootstrap/entry/request and /bootstrap/entry/redeem
   - /enroll
   - management mutation authentication
   - management read authentication

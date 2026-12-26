@@ -13,10 +13,16 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::TcpListener;
+mod control_transport;
+mod owner_watchdog;
+#[path = "../../drlink-mcp-runtime/src/file_ops.rs"]
+mod file_ops;
+mod file_worker;
+use control_transport::ControlTransport;
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
 
@@ -27,13 +33,16 @@ const PROTOCOL_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPS_META: &str = "io.modelcontextprotocol/clientCapabilities";
 const INSTRUCTIONS: &str = "Data Relay Link MCP Bridge. Tools operate on authorized Managed Hosts; the Server-self target is optional and separately authorized by AI Access. OAuth authenticates the AI Identity but never grants permissions. DRLink re-evaluates AI Identity and AI Access on each tools/call.";
 
+/// Sources tracked for each purpose.
 const RATE_TABLE_MAX: usize = 4096;
+/// Purpose -> source -> (start of the window, requests in it, its length).
+type Rates = HashMap<String, HashMap<String, (u64, u32, u64)>>;
 
 #[derive(Clone)]
 struct AppState {
-    control_socket: PathBuf,
+    control: ControlTransport,
     public_base: String,
-    rates: Arc<Mutex<HashMap<String, (u64, u32, u64)>>>,
+    rates: Arc<Mutex<Rates>>,
 }
 
 fn rpc_error(id: &Value, code: i64, message: &str, data: Option<Value>) -> Value {
@@ -42,6 +51,17 @@ fn rpc_error(id: &Value, code: i64, message: &str, data: Option<Value>) -> Value
         error["data"] = data;
     }
     json!({"jsonrpc":"2.0", "id":id, "error":error})
+}
+
+/// Set once when the service is told to stop.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Every limit counts one minute at most, so that is when a refused caller may come again.
+async fn tell_when(mut response: Response) -> Response {
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        response.headers_mut().entry(header::RETRY_AFTER).or_insert(HeaderValue::from_static("60"));
+    }
+    response
 }
 
 fn server_info() -> Value {
@@ -74,7 +94,8 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 }
 
 fn requested_protocol(body: &Value, headers: &HeaderMap) -> Option<String> {
-    let params = body.get("params")?;
+    // A request without parameters leaves "params" out.
+    let params = body.get("params").unwrap_or(&Value::Null);
     if let Some(version) = params.get("protocolVersion").and_then(Value::as_str) {
         if !version.trim().is_empty() {
             return Some(version.trim().to_string());
@@ -207,7 +228,12 @@ fn validate_protocol(body: &Value, headers: &HeaderMap) -> Result<(), (StatusCod
         .as_deref()
         .is_some_and(|v| HANDSHAKE_VERSIONS.contains(&v));
     let legacy_shape = requested.is_none()
-        && params_value.is_some_and(|p| !p.get("_meta").is_some_and(Value::is_object));
+        && match body.get("params") {
+            None => true,
+            Some(params) => params
+                .as_object()
+                .is_some_and(|p| !p.get("_meta").is_some_and(Value::is_object)),
+        };
     if classic || legacy_shape {
         let proto = header(headers, "MCP-Protocol-Version");
         if !proto.is_empty() && !HANDSHAKE_VERSIONS.contains(&proto) {
@@ -337,34 +363,7 @@ fn name_bearing(method: &str) -> Option<&'static str> {
 }
 
 async fn control_call(state: &AppState, request: Value) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(&state.control_socket)
-        .await
-        .map_err(|_| "control plane unavailable".to_string())?;
-    let mut bytes =
-        serde_json::to_vec(&request).map_err(|_| "invalid control request".to_string())?;
-    if bytes.len() > 2 * 1024 * 1024 {
-        return Err("control request exceeds limit".to_string());
-    }
-    bytes.push(b'\n');
-    stream
-        .write_all(&bytes)
-        .await
-        .map_err(|_| "control plane write failed".to_string())?;
-    stream
-        .shutdown()
-        .await
-        .map_err(|_| "control plane shutdown failed".to_string())?;
-    let reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .take((2 * 1024 * 1024 + 1) as u64)
-        .read_line(&mut line)
-        .await
-        .map_err(|_| "control plane read failed".to_string())?;
-    if line.len() > 2 * 1024 * 1024 || !line.ends_with('\n') {
-        return Err("invalid control plane response".to_string());
-    }
-    serde_json::from_str(&line).map_err(|_| "invalid control plane response".to_string())
+    state.control.call(request).await
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -437,8 +436,16 @@ fn parse_form(input: &[u8]) -> HashMap<String, String> {
     fields
 }
 
+/// One IPv6 host commonly has a whole /64, so its addresses count together.
+fn rate_source(source: &str) -> String {
+    match source.parse::<std::net::Ipv6Addr>() {
+        Ok(ip) => format!("{:x}/64", u128::from(ip) >> 64),
+        Err(_) => source.to_string(),
+    }
+}
+
 fn rate_limited(state: &AppState, bucket: &str, source: &str, limit: u32, window_s: u64) -> bool {
-    let key = format!("{bucket}:{source}");
+    let key = rate_source(source);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|v| v.as_secs())
@@ -446,13 +453,17 @@ fn rate_limited(state: &AppState, bucket: &str, source: &str, limit: u32, window
     let Ok(mut rates) = state.rates.lock() else {
         return true;
     };
+    let rates = rates.entry(bucket.to_string()).or_default();
     // Only a source that is not tracked yet needs a free slot. Entries are evicted
-    // by their own window; if the table is still full of live windows, refuse the
-    // new source (fail closed) but keep enforcing the limit of tracked sources.
+    // by their own window. A table full of live windows forgets the oldest: many
+    // sources at once must not shut everybody else out.
     if !rates.contains_key(&key) && rates.len() >= RATE_TABLE_MAX {
         rates.retain(|_, (started, _, window)| now.saturating_sub(*started) < *window);
         if rates.len() >= RATE_TABLE_MAX {
-            return true;
+            let oldest = rates.iter().min_by_key(|(_, entry)| entry.0).map(|(source, _)| source.clone());
+            if let Some(source) = oldest {
+                rates.remove(&source);
+            }
         }
     }
     let entry = rates.entry(key).or_insert((now, 0, window_s));
@@ -543,8 +554,14 @@ fn cors(response: &mut Response) {
     );
 }
 
-async fn oauth_metadata(State(state): State<AppState>, uri: Uri) -> Response {
-    let op = control_call(&state, json!({"op":"oauth_metadata"})).await;
+async fn oauth_metadata(
+    State(state): State<AppState>,
+    uri: Uri,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response {
+    let request = json!({"op":"oauth_metadata"});
+    let op = control_call(&state, request).await;
     let Ok(reply) = op else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -723,7 +740,20 @@ async fn oauth_authorize(
     }
 }
 
-async fn oauth_continue(State(state): State<AppState>, uri: Uri) -> Response {
+async fn oauth_continue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    uri: Uri,
+) -> Response {
+    // Every call reads the control database. A waiting page asks a few times a minute.
+    if rate_limited(&state, "continue", &client_source(peer, &headers), 120, 60) {
+        return oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+            Some("authorization rate limit exceeded"),
+        );
+    }
     let token = query_fields(&uri).remove("t").unwrap_or_default();
     let reply = match control_call(&state, json!({"op":"oauth_complete","token":token})).await {
         Ok(value) => value,
@@ -943,6 +973,10 @@ async fn oauth_token(
             Json(reply.get("token").cloned().unwrap_or(json!({}))),
         )
             .into_response();
+        // RFC 6749 section 5.1: no cache on the way may keep the tokens.
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         cors(&mut response);
         response
     } else if reply.get("kind").and_then(Value::as_str) == Some("invalid_client") {
@@ -1094,6 +1128,16 @@ async fn agent_request(
     }
 }
 
+/// The answer of a full lane: nothing was sent to the authority, so the caller may repeat it.
+fn busy_response(id: &Value) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(rpc_error(id, -32001, "busy", Some(json!({"retryable":true,"retry_after_ms":1000})))),
+    )
+        .into_response()
+}
+
 async fn mcp(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1163,6 +1207,15 @@ async fn mcp(
         return unauthorized_response(&state, &id);
     };
     let auth = control_call(&state, json!({"op":"authenticate","bearer":token})).await;
+    if matches!(auth, Err(ref error) if error == control_transport::BUSY) {
+        return busy_response(&id);
+    }
+    if auth.is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(rpc_error(&id, -32603, "control plane unavailable", None)),
+        ).into_response();
+    }
     if !matches!(auth, Ok(ref reply) if reply.get("ok") == Some(&Value::Bool(true))) {
         if rate_limited(&state, "authfail", &source, 30, 60) {
             return (
@@ -1190,7 +1243,9 @@ async fn mcp(
                 json!({"protocolVersion":negotiated,"capabilities":{"tools":{}},"serverInfo":server_info(),"instructions":INSTRUCTIONS}),
             ))
         }
-        "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+        // A notification has no answer, not even that it is unknown. A cancelled call goes on
+        // to its own time limit; server_job_stop and job_stop end a command.
+        name if name.starts_with("notifications/") => return StatusCode::ACCEPTED.into_response(),
         "ping" => Some(if id.is_null() {
             json!({})
         } else {
@@ -1228,20 +1283,31 @@ async fn mcp(
                 )
                     .into_response();
             };
-            let arguments = args.get("arguments").cloned().unwrap_or(json!({}));
+            let arguments = match args.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::Object(given)) => Value::Object(given.clone()),
+                Some(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(rpc_error(&id, -32602, "arguments must be an object", None)),
+                    )
+                        .into_response()
+                }
+            };
             match control_call(
                 &state,
                 json!({"op":"call_tool","bearer":token,"name":name,"arguments":arguments}),
             )
             .await
             {
-                Ok(reply) if reply.get("ok") == Some(&Value::Bool(true)) => Some(rpc_result(
+                Ok(mut reply) if reply.get("ok") == Some(&Value::Bool(true)) => Some(rpc_result(
                     &id,
-                    reply.get("result").cloned().unwrap_or(json!({})),
+                    reply.get_mut("result").map(Value::take).unwrap_or(json!({})),
                 )),
                 Ok(reply) if reply.get("kind").and_then(Value::as_str) == Some("unauthorized") => {
                     return unauthorized_response(&state, &id)
                 }
+                Err(error) if error == control_transport::BUSY => return busy_response(&id),
                 Ok(reply) if reply.get("kind").and_then(Value::as_str) == Some("busy") => {
                     Some(rpc_error(
                         &id,
@@ -1262,7 +1328,14 @@ async fn mcp(
                         ),
                     ))
                 }
-                _ => {
+                // The control plane has answered, so it is there; it did not accept the call.
+                Ok(reply) => Some(rpc_error(
+                    &id,
+                    -32602,
+                    "invalid params",
+                    Some(json!({"reason":reply.get("kind")})),
+                )),
+                Err(_) => {
                     return (
                         StatusCode::SERVICE_UNAVAILABLE,
                         Json(rpc_error(&id, -32603, "control plane unavailable", None)),
@@ -1341,7 +1414,7 @@ async fn options_cors() -> Response {
     response
 }
 
-async fn run_control_adapter(socket: &PathBuf) -> Result<Child, String> {
+async fn run_control_adapter(socket: &PathBuf, owner: Option<&owner_watchdog::OwnerWatchdog>) -> Result<Child, String> {
     if socket.exists() {
         return Err(
             "control socket already exists; refusing to attach to an unknown authority".into(),
@@ -1360,6 +1433,11 @@ async fn run_control_adapter(socket: &PathBuf) -> Result<Child, String> {
     command.arg(program).arg("--socket").arg(socket);
     if let Ok(root) = env::var("DRLINK_MCP_ROOT") {
         command.arg("--root").arg(root);
+    }
+    if let Some(owner) = owner {
+        command.arg("--native-owner-unit").arg(owner.unit())
+            .arg("--native-owner-pid").arg(std::process::id().to_string())
+            .env_remove("NOTIFY_SOCKET");
     }
     command
         .stdin(Stdio::null())
@@ -1393,8 +1471,20 @@ fn remove_owned_control_socket(socket: &PathBuf, identity: Option<(u64, u64)>) {
     }
 }
 
+fn main() {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.len()==1 && args[0]=="--file-worker-v1" {
+        std::process::exit(file_worker::run());
+    }
+    if !args.is_empty() {
+        eprintln!("unsupported native MCP server arguments");
+        std::process::exit(2);
+    }
+    run_server();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run_server() {
     let listen = env::var("DRLINK_MCP_LISTEN").unwrap_or_else(|_| "127.0.0.1".into());
     let port = env::var("DRLINK_MCP_PORT")
         .ok()
@@ -1402,9 +1492,16 @@ async fn main() {
         .unwrap_or(6103);
     let socket = PathBuf::from(
         env::var("DRLINK_MCP_CONTROL_SOCKET")
-            .unwrap_or_else(|_| "/run/drlink/mcp-control.sock".into()),
+            .unwrap_or_else(|_| "/run/drlink-mcp-control/mcp-control.sock".into()),
     );
-    let mut child = match run_control_adapter(&socket).await {
+    let mut owner = match owner_watchdog::OwnerWatchdog::from_environment() {
+        Ok(owner) => owner,
+        Err(error) => {
+            eprintln!("DRLink MCP owner configuration failed: {error}");
+            std::process::exit(1);
+        }
+    };
+    let mut child = match run_control_adapter(&socket, owner.as_ref()).await {
         Ok(child) => child,
         Err(error) => {
             eprintln!("DRLink MCP startup failed: {error}");
@@ -1413,7 +1510,7 @@ async fn main() {
     };
     let socket_identity = control_socket_identity(&socket);
     let bootstrap = AppState {
-        control_socket: socket.clone(),
+        control: ControlTransport::new(socket.clone()),
         public_base: String::new(),
         rates: Arc::new(Mutex::new(HashMap::new())),
     };
@@ -1436,13 +1533,47 @@ async fn main() {
         remove_owned_control_socket(&socket, socket_identity);
         std::process::exit(1);
     }
+    let listener = match bind_listener(&listen, port).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("DRLink MCP startup failed: {error}");
+            terminate_child(child).await;
+            remove_owned_control_socket(&socket, socket_identity);
+            std::process::exit(1);
+        }
+    };
+    let child_pid = child.id().unwrap_or(0);
+    tokio::spawn(async {
+        shutdown_signal().await;
+        STOPPING.store(true, Ordering::SeqCst);
+    });
+    if let Err(error) = drop_privileges() {
+        eprintln!("DRLink MCP startup failed: {error}");
+        terminate_child(child).await;
+        remove_owned_control_socket(&socket, socket_identity);
+        std::process::exit(1);
+    }
+    if let Some(watchdog) = owner.as_mut() {
+        if let Err(error) = watchdog.activate(&bootstrap.control, child_pid).await {
+            eprintln!("DRLink MCP native owner startup failed: {error}");
+            terminate_child(child).await;
+            remove_owned_control_socket(&socket, socket_identity);
+            std::process::exit(1);
+        }
+    }
     let server_result = tokio::select! {
-        result = serve(&listen, port, socket.clone(), public_base) => result,
+        result = serve(listener, socket.clone(), public_base) => result,
+        result = owner_watchdog::maintain(owner, &bootstrap.control, child_pid) => result,
         status = child.wait() => Err(match status {
             Ok(status) => format!("local control adapter exited unexpectedly ({status})"),
             Err(_) => "local control adapter could not be monitored".to_string(),
         }),
     };
+    // A stop reaches the control adapter as well. That it ends, or no longer proves itself, is then right.
+    if server_result.is_err() && !STOPPING.load(Ordering::SeqCst) {
+        sleep(Duration::from_millis(300)).await; // both get the signal; the other one may be faster
+    }
+    let server_result = if STOPPING.load(Ordering::SeqCst) { Ok(()) } else { server_result };
     if let Err(error) = server_result {
         eprintln!("DRLink MCP server failed: {error}");
         terminate_child(child).await;
@@ -1453,20 +1584,43 @@ async fn main() {
     remove_owned_control_socket(&socket, socket_identity);
 }
 
-async fn serve(
-    listen: &str,
-    port: u16,
-    socket: PathBuf,
-    public_base: String,
-) -> Result<(), String> {
+/// The local control authority keeps running as root; from here on this
+/// process, which reads what the network sends, has no privilege left.
+fn drop_privileges() -> Result<(), String> {
+    let Ok(name) = env::var("DRLINK_MCP_RUN_AS") else { return Ok(()) };
+    let account = std::ffi::CString::new(name.clone()).map_err(|_| "invalid service account".to_string())?;
+    // Safety: single call on one thread at startup; the record is copied at once.
+    let (uid, gid) = unsafe {
+        let record = libc::getpwnam(account.as_ptr());
+        if record.is_null() {
+            return Err(format!("system account {name} is missing; run the Server update again"));
+        }
+        ((*record).pw_uid, (*record).pw_gid)
+    };
+    if uid == 0 || gid == 0 {
+        return Err(format!("system account {name} must not be root"));
+    }
+    // Safety: plain system calls; glibc applies the change to every thread.
+    let changed = unsafe {
+        libc::setgroups(0, std::ptr::null()) == 0
+            && libc::setgid(gid) == 0
+            && libc::setuid(uid) == 0
+            && libc::setuid(0) != 0
+            && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+    };
+    if changed { Ok(()) } else { Err("cannot give up root".into()) }
+}
+
+async fn bind_listener(listen: &str, port: u16) -> Result<TcpListener, String> {
     let address: SocketAddr = format!("{}:{}", listen, port)
         .parse()
         .map_err(|_| "invalid listen address".to_string())?;
-    let listener = TcpListener::bind(address)
-        .await
-        .map_err(|_| "cannot bind MCP listener".to_string())?;
+    TcpListener::bind(address).await.map_err(|_| "cannot bind MCP listener".to_string())
+}
+
+async fn serve(listener: TcpListener, socket: PathBuf, public_base: String) -> Result<(), String> {
     let state = AppState {
-        control_socket: socket,
+        control: ControlTransport::new(socket),
         public_base,
         rates: Arc::new(Mutex::new(HashMap::new())),
     };
@@ -1509,6 +1663,7 @@ async fn serve(
             }),
         )
         .layer(DefaultBodyLimit::max(2_000_000))
+        .layer(axum::middleware::map_response(tell_when))
         .with_state(state);
     axum::Server::from_tcp(
         listener
@@ -1542,7 +1697,11 @@ async fn shutdown_signal() {
 async fn terminate_child(mut child: Child) {
     if let Some(pid) = child.id() {
         unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            if libc::kill(pid as libc::pid_t, libc::SIGTERM) != 0 {
+                // It runs as root and this process no longer does. It stops by
+                // itself when its owner is gone, and with the service.
+                return;
+            }
         }
         if tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
@@ -1583,6 +1742,24 @@ mod tests {
     fn classic_initialize_negotiates_supported_versions() {
         let body = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}});
         assert!(validate_protocol(&body, &HeaderMap::new()).is_ok());
+    }
+
+    #[test]
+    fn a_classic_request_may_leave_params_out() {
+        let body = json!({"jsonrpc":"2.0","id":2,"method":"tools/list"});
+        assert!(validate_protocol(&body, &HeaderMap::new()).is_ok());
+        for version in HANDSHAKE_VERSIONS {
+            let headers = forwarded("mcp-protocol-version", version);
+            assert!(validate_protocol(&body, &headers).is_ok(), "{version}");
+        }
+        for version in [MCP_VERSION, "future"] {
+            let headers = forwarded("mcp-protocol-version", version);
+            assert!(validate_protocol(&body, &headers).is_err(), "{version}");
+        }
+        for params in [json!(null), json!([]), json!("x")] {
+            let body = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":params});
+            assert!(validate_protocol(&body, &HeaderMap::new()).is_err());
+        }
     }
 
     #[test]
@@ -1686,7 +1863,7 @@ mod tests {
 
     fn limiter_state() -> AppState {
         AppState {
-            control_socket: PathBuf::from("/nonexistent"),
+            control: ControlTransport::new(PathBuf::from("/nonexistent")),
             public_base: String::new(),
             rates: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -1701,8 +1878,9 @@ mod tests {
 
     /// Seed a limiter entry that started `age_s` seconds ago.
     fn seed_entry(state: &AppState, key: &str, age_s: u64, count: u32, window_s: u64) {
-        state.rates.lock().unwrap().insert(
-            key.to_string(),
+        let (bucket, source) = key.split_once(':').unwrap();
+        state.rates.lock().unwrap().entry(bucket.into()).or_default().insert(
+            source.to_string(),
             (unix_now().saturating_sub(age_s), count, window_s),
         );
     }
@@ -1731,11 +1909,29 @@ mod tests {
     }
 
     #[test]
-    fn a_full_table_of_live_windows_still_refuses_new_sources() {
+    fn many_live_sources_do_not_shut_out_a_new_one() {
         let state = limiter_state();
-        fill_table(&state, 0);
+        fill_table(&state, 10);
+        seed_entry(&state, "authorize:198.51.100.7", 30, 12, 60);
+        for _ in 0..12 {
+            assert!(!rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
+        }
         assert!(rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
-        assert_eq!(state.rates.lock().unwrap().len(), 4096);
+        assert!(!rate_limited(&state, "token", "203.0.113.9", 12, 60), "each purpose has its own table");
+        let rates = state.rates.lock().unwrap();
+        assert_eq!(rates["authorize"].len(), 4096);
+        assert!(!rates["authorize"].contains_key("198.51.100.7"), "the oldest made room");
+    }
+
+    #[test]
+    fn addresses_of_one_ipv6_network_count_together() {
+        let state = limiter_state();
+        for i in 0..3 {
+            assert!(!rate_limited(&state, "token", &format!("2001:db8:1:2::{i:x}"), 3, 60));
+        }
+        assert!(rate_limited(&state, "token", "2001:db8:1:2:ffff::1", 3, 60));
+        assert!(!rate_limited(&state, "token", "2001:db8:1:3::1", 3, 60));
+        assert_eq!(state.rates.lock().unwrap()["token"].len(), 2);
     }
 
     #[test]
@@ -1749,17 +1945,17 @@ mod tests {
             assert!(!rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
         }
         assert!(rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
-        assert_eq!(state.rates.lock().unwrap().len(), 4096);
+        assert_eq!(state.rates.lock().unwrap()["authorize"].len(), 4096);
     }
 
     #[test]
     fn eviction_honours_each_entrys_own_window() {
         let state = limiter_state();
         for i in 0..4095 {
-            seed_entry(&state, &format!("authorize:198.51.100.{i}"), 120, 1, 60);
+            seed_entry(&state, &format!("slow:198.51.100.{i}"), 120, 1, 60);
         }
         seed_entry(&state, "slow:203.0.113.5", 120, 99, 3600);
-        assert!(!rate_limited(&state, "authorize", "203.0.113.9", 12, 60));
-        assert!(state.rates.lock().unwrap().contains_key("slow:203.0.113.5"));
+        assert!(!rate_limited(&state, "slow", "203.0.113.9", 12, 60));
+        assert!(state.rates.lock().unwrap()["slow"].contains_key("203.0.113.5"));
     }
 }

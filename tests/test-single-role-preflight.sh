@@ -473,35 +473,46 @@ wait "$lock_holder"
 flock -n -E 75 "$shared_lock" bash -c 'exit 0'
 echo "SERVER_AGENT_SHARED_LOCK=PASS"
 
-# The portable mkdir lock must fail closed on stale state (deletion can race
-# with a new owner) and release must remove only a directory owned by $$.
+# The portable mkdir lock takes over from a dead owner, and refuses a live one.
 fallback_lock="$WORK/server-agent-fallback.lock"
+take_portable_lock() {
+  DRLINK_HOST_ROLE_LOCK_FILE="$fallback_lock" bash -c '
+    unset FRP_SERVER_TEST_ROOT
+    FRP_SERVER_SOURCED=1
+    . "$1/install-server.sh"
+    frp_server_test_mode() { return 1; }
+    command() {
+      if [[ "${1:-}" == "-v" && "${2:-}" == "flock" ]]; then return 1; fi
+      builtin command "$@"
+    }
+    frp_acquire_server_lock
+  ' bash "$ROOT"
+}
 mkdir "${fallback_lock}.dir"
-printf '99999999\n' >"${fallback_lock}.dir/pid"
-if DRLINK_HOST_ROLE_LOCK_FILE="$fallback_lock" bash -c '
-  unset FRP_SERVER_TEST_ROOT
-  FRP_SERVER_SOURCED=1
-  . "$1/install-server.sh"
-  frp_server_test_mode() { return 1; }
-  command() {
-    if [[ "${1:-}" == "-v" && "${2:-}" == "flock" ]]; then return 1; fi
-    builtin command "$@"
-  }
-  frp_acquire_server_lock
-' bash "$ROOT" >"$WORK/fallback-stale.out" 2>&1; then
-  echo "FAIL Server portable lock removed or bypassed stale shared lock" >&2
+printf '%s\n' "$$" >"${fallback_lock}.dir/pid"
+if take_portable_lock >"$WORK/fallback-live.out" 2>&1; then
+  echo "FAIL Server portable lock bypassed a live owner" >&2
   exit 1
 fi
-grep -qF 'shared host-role directory lock exists' "$WORK/fallback-stale.out" || {
+grep -qF 'another Server or Agent installation/update holds' "$WORK/fallback-live.out" || {
+  cat "$WORK/fallback-live.out" >&2
+  echo "FAIL Server portable lock did not name its owner" >&2
+  exit 1
+}
+[[ "$(cat "${fallback_lock}.dir/pid")" == "$$" ]] || {
+  echo "FAIL Server portable lock modified the lock of a live owner" >&2
+  exit 1
+}
+printf '99999999\n' >"${fallback_lock}.dir/pid"
+take_portable_lock >"$WORK/fallback-stale.out" 2>&1 || {
   cat "$WORK/fallback-stale.out" >&2
-  echo "FAIL Server portable lock did not report stale lock review" >&2
+  echo "FAIL Server portable lock stayed with a dead owner" >&2
   exit 1
 }
-[[ -d "${fallback_lock}.dir" && "$(cat "${fallback_lock}.dir/pid")" == 99999999 ]] || {
-  echo "FAIL Server portable lock modified the pre-existing lock" >&2
-  exit 1
-}
-echo "SERVER_PORTABLE_LOCK_STALE_FAIL_CLOSED=PASS"
+rm -rf "${fallback_lock}.dir"
+mkdir "${fallback_lock}.dir"
+printf '%s\n' "$$" >"${fallback_lock}.dir/pid"
+echo "SERVER_PORTABLE_LOCK_OWNER=PASS"
 
 mkdir -p "$WORK/no-flock-bin"
 python3_path="$(command -v python3)"
@@ -535,7 +546,7 @@ DRLINK_HOST_ROLE_LOCK_FILE="$fallback_lock" bash -c '
   frp_server_test_mode() { return 1; }
   frp_release_server_lock
 ' bash "$ROOT"
-[[ -d "${fallback_lock}.dir" && "$(cat "${fallback_lock}.dir/pid")" == 99999999 ]] || {
+[[ -d "${fallback_lock}.dir" && "$(cat "${fallback_lock}.dir/pid")" == "$$" ]] || {
   echo "FAIL Server lock release removed a directory it did not own" >&2
   exit 1
 }
@@ -722,6 +733,9 @@ with tempfile.TemporaryDirectory(prefix="service-role-preflight-") as temp:
         units = sorted((root / role).glob("drlink-*.service"))
         assert units, role
         for unit in units:
+            # These only carry connections that the guarded Server authority has approved.
+            if unit.name in ("drlink-relay.service", "drlink-web-lane@.service", "drlink-web-client.service"):
+                continue
             assert "--require-role %s" % role in unit.read_text(encoding="utf-8"), unit
     fallback = (root / "install-client.sh").read_text(encoding="utf-8")
     assert "ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role client" in fallback
@@ -748,6 +762,9 @@ for fixture, want in zip(sys.argv[5:10], expected_cli):
     ).splitlines()
     if want == "conflict":
         assert role_checks == ["not-server", "not-client"], (fixture, role_checks)
+        inventory = Path(fixture) / "var/lib/drlink/runtime/client-inventory.json"
+        inventory.parent.mkdir(parents=True, exist_ok=True)
+        inventory.write_text('{"schema_version":2,"clients":{}}\n', encoding="utf-8")
         builder = BundleBuilder(Path(fixture))
         role_info = builder._doctor.detect_role(builder._doctor.Paths(str(fixture)))
         builder.role = role_info["role"]

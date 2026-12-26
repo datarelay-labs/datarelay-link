@@ -130,6 +130,7 @@ frpctl_json_get() { python3 -c 'import json,sys; print(json.loads(sys.argv[1]).g
                 self.assertIn('interactive confirmation', output)
 
     def test_group_tty_real_answers_override_fixture_input(self):
+        self.env.pop('DRLINK_EXPECTED_REVISION')  # refused for a command that it does not protect
         for answer in ('yes\n', 'no\n', '\n'):
             with self.subTest(answer=answer):
                 prompted, output = self.run_tty('group', answer)

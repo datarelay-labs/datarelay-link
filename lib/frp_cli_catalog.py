@@ -23,52 +23,13 @@ C_CLIENT_SERVICE = "client-services"
 C_PROFILE = "service-profiles"
 C_EGRESS = "egress-profiles"
 C_ACCESS_LIST = "access-lists"
-C_PATH = "path"
 C_OBJECT = "objects"
 C_OBJECT_GROUP = "object-groups"
-C_CLIENT_GROUP = "client-groups"
-C_ENDPOINT = "managed-endpoints"
 C_REMOTE_RULE = "remote-access-rules"
 C_INTERNET_RULE = "internet-access-rules"
-C_RA_SOURCE = "remote-access-sources"
-C_RA_DEST = "remote-access-destinations"
-C_IA_SOURCE = "internet-access-sources"
-C_IA_DEST = "internet-access-destinations"
-C_PRESET = "service-presets"
-C_FIXED_TCP = "fixed-tcp"
 C_AI_PRINCIPAL = "ai-principals"
 C_AI_RULE = "ai-access-rules"
 C_NONE = None
-
-CLIENT_PROPS = ("label", "note", "tag")
-SERVER_SETTINGS = (
-    "public-hostname",
-    "bootstrap-hostname",
-)
-GROUP_PROPS = ("name", "description")
-SERVICE_PROPS = (
-    "target-host",
-    "target-port",
-    "name",
-    "health-type",
-    "health-timeout",
-    "health-interval",
-    "health-max-failed",
-    "health-path",
-)
-PROFILE_PROPS = (
-    "name",
-    "description",
-    "preset",
-    "target-host",
-    "target-port",
-    "health-type",
-    "health-timeout",
-    "health-interval",
-    "health-max-failed",
-    "health-path",
-)
-CLIENT_VIEWS = ("services", "tags", "groups")
 
 
 def _arg(name, complete=C_NONE, required=True):
@@ -135,147 +96,6 @@ def _flag(
     return out
 
 
-ENROLL_FLAGS = (
-    _flag(
-        "--one-line",
-        arity=0,
-        description="Print a one-line zero-touch client install command",
-        effect="Emits installer/bootstrap output instead of interactive manual steps",
-        risk="metadata",
-    ),
-    _flag(
-        "--ssh",
-        arity=0,
-        description="Seed an SSH convenience service (127.0.0.1:22)",
-        effect="Requires --one-line; mutually exclusive with --rdp and --services-file",
-        risk="metadata",
-        platform="linux",
-    ),
-    _flag(
-        "--ssh-port",
-        arity=1,
-        metavar="PORT",
-        description="Local SSH listen port (default 22)",
-        type="integer",
-        unit="port",
-        default=22,
-        risk="metadata",
-    ),
-    _flag(
-        "--ttl",
-        arity=1,
-        metavar="DURATION|SECONDS",
-        description=(
-            "Enrollment lifetime as duration (30m|1h|4h|1d) or raw seconds "
-            "(maximum 30d / 2592000 seconds)"
-        ),
-        examples=("4h", "600"),
-        default=600,
-        maximum=2592000,
-        effect="Credential expires automatically after TTL",
-        risk="metadata",
-        type="duration",
-        unit="s|m|h|d|seconds",
-        role="enrollment",
-    ),
-    _flag("--note", arity=1, metavar="TEXT", description="Operator note", risk="metadata"),
-    _flag(
-        "--label",
-        arity=1,
-        metavar="NAME",
-        hidden=True,
-        description="Alias for --client-name",
-        risk="metadata",
-    ),
-    _flag(
-        "--client-name",
-        arity=1,
-        metavar="NAME",
-        description="Administrator label seeded at enrollment",
-        effect="Display metadata only; does not replace client hostname",
-        risk="metadata",
-    ),
-    _flag(
-        "--services-file",
-        arity=1,
-        metavar="PATH",
-        description="JSON service list (same schema as FRP_SERVICES_JSON)",
-        effect="Requires --one-line; mutually exclusive with --ssh and --rdp",
-        risk="metadata",
-        type="path",
-    ),
-    _flag(
-        "--platform",
-        arity=1,
-        choices=("linux", "windows"),
-        default="linux",
-        description="Client platform for the one-line installer command",
-        effect="Windows uses qualified Server-local Agent artifacts",
-        risk="metadata",
-        type="enum",
-    ),
-    _flag(
-        "--rdp",
-        arity=0,
-        description="Windows RDP convenience service (127.0.0.1:3389)",
-        effect="Requires --one-line and --platform windows",
-        risk="metadata",
-        platform="windows",
-    ),
-    _flag(
-        "--rdp-port",
-        arity=1,
-        metavar="PORT",
-        description="Local RDP listen port (default 3389)",
-        effect="Requires --rdp",
-        type="integer",
-        unit="port",
-        default=3389,
-        risk="metadata",
-        platform="windows",
-    ),
-)
-BULK_FLAGS = (
-    "--count",
-    "--csv",
-    "--label-prefix",
-    "--note",
-    _flag(
-        "--ttl",
-        arity=1,
-        hidden=True,
-        metavar="30m|1h|4h|24h",
-        description="Zero-Touch bulk enrollment lifetime (default 1h, maximum 24h / 86400 seconds)",
-        examples=("30m", "1h", "4h", "24h"),
-        effect="Every ticket in the batch expires automatically after the TTL",
-        risk="metadata",
-        type="duration",
-        unit="s|m|h|d|seconds",
-        default=3600,
-        maximum=86400,
-        role="zero-touch",
-    ),
-)
-PROFILE_CREATE_FLAGS = (
-    "--preset",
-    "--target-host",
-    "--target-port",
-    "--description",
-    "--health-type",
-    "--health-timeout",
-    "--health-interval",
-    "--health-max-failed",
-    "--health-path",
-)
-SERVICE_ADD_FLAGS = (
-    "--profile",
-    "--preset",
-    "--id",
-    "--name",
-    "--target-host",
-    "--target-port",
-)
-
 # --- root actions ---------------------------------------------------------
 # (name, roles, category, summary)
 # Categories are display-only groupings for help/menu discoverability.
@@ -288,14 +108,6 @@ ROOTS = (
     ("menu", "any", "Session", "Open the guided menu"),
     ("help", "any", "Session", "Show help"),
     ("exit", "any", "Session", "Exit Data Relay Link"),
-)
-
-CATEGORY_ORDER = (
-    "View",
-    "Change",
-    "Validate",
-    "System",
-    "Session",
 )
 
 
@@ -570,13 +382,6 @@ def _cmd(
     }
 
 
-# Historical inline command table removed. Current product surface is
-# loaded from frp_cli_final_commands.json via _load_final_commands().
-# Prior-release migration fixtures live under tests/fixtures only.
-_MIGRATION_SOURCE_COMMANDS = ()
-
-
-
 # --- FINAL PUBLIC COMMAND SSOT (v2.4.0) -----------------------------------
 # Public grammar is the literal command tree in frp_cli_final_commands.json.
 # Migration source above is retained only as a private reference for internals;
@@ -740,10 +545,6 @@ def _root_has_commands(root, role):
     return False
 
 
-def commands_for_role(role):
-    return [cmd for cmd in COMMANDS if role_allows(cmd["roles"], role)]
-
-
 def subcommands(root, role):
     """Ordered (action, summary) pairs under one root resource."""
     rows = []
@@ -818,15 +619,25 @@ def find(tokens, role=None, include_aliases=False):
         args = (_arg("HOST", C_CLIENT), _arg("remote-service", ["remote-service"]),
                 _arg("<NAME>", C_CLIENT_SERVICE))
         best = dict(best, args=args, tail="any" if setting else None,
-                    tail_fields={"destination": None, "service": None, "enabled": False, "disabled": False}
+                    tail_fields={"destination": None, "service": None, "hostname": None,
+                                 "publication": ["fqdn","port"], "application": ["http","https"],
+                                 "public-scheme": ["http","https"], "tls": ["server","passthrough"],
+                                 "origin-host":None,"origin-tls-name":None,"origin-trust":None,
+                                 "move":["start","finish","cancel"],
+                                 "enabled": False, "disabled": False}
                     if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
-                    confirmation="none" if setting else "y_n",
+                    confirmation="y_n",
                     summary=("Create or edit" if setting else "Delete") + " an owned Remote Service from the Server",
-                    detail="The request is applied by the authenticated owning Agent. "
-                           "PENDING is not active. Remote Access policy is unchanged.",
+                    detail="Port requests are applied by the authenticated owning Agent. "
+                           "A service published by hostname takes effect on the Server at once. "
+                           "New services default to this-host; existing edits preserve destination. "
+                           "Remote Access policy is unchanged.",
                     examples=(("set managed-host ubuntu-prod remote-service https",
-                               "set managed-host ubuntu-prod remote-service https destination this-host service https enabled")
+                               "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled")
                               if setting else ("unset managed-host ubuntu-prod remote-service https",)))
+    if best is not None and best["path"] == ("set", "managed-host") and len(tokens) >= 4 and tokens[3] == "group":
+        # Asks only when AI Access Rules use the group: they cover the host afterwards.
+        best = dict(best, confirmation="y_n")
     if best is not None and best["path"] == ("unset", "managed-host") \
             and len(tokens) >= 4 and tokens[3] == "group":
         # This positional leaf removes inventory membership, not the Host.
@@ -850,9 +661,10 @@ def find(tokens, role=None, include_aliases=False):
         if action in AI_IDENTITY_ACTIONS:
             destructive, risk, operands, detail = AI_IDENTITY_ACTIONS[action]
             args = (_arg("<IDENTITY>", "ai-principals"), _arg(action), *operands)
-            best = dict(best, destructive=destructive, risk=risk, confirmation="none",
+            asks = action in ("rotate", "revoke")
+            best = dict(best, destructive=destructive, risk=risk, confirmation="y_n" if asks else "none",
                         summary="Manage AI Identity: %s" % action, args=args, tail=None,
-                        detail=detail + " The explicit command is the operator decision.",
+                        detail=detail + ("" if asks else " The explicit command is the operator decision."),
                         examples=("set ai-identity example-ai " + action + "".join(" " + a["name"] for a in operands),))
     return best
 
@@ -860,7 +672,6 @@ def find(tokens, role=None, include_aliases=False):
 def resolve_tokens(tokens, role=None):
     """Return canonical input unchanged; the v2.4 public catalog has no aliases."""
     return list(tokens)
-
 
 
 def usage_line(cmd):
@@ -877,40 +688,13 @@ def usage_line(cmd):
 # --- alias expansion ------------------------------------------------------
 
 
-
-
-
-
 # --- canonical -> internal verb-first rewrite -----------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # v2.4 is an unreleased greenfield public CLI. Resource-first and flat
 # compatibility spellings are intentionally not rewritten into canonical
 # action-first commands.
 REWRITES = {}
-AMBIGUOUS_ROOTS = ()
 
 
 def canonical_actions(root):
@@ -935,28 +719,7 @@ def to_internal(tokens):
     work = list(original)
     rest = list(work[len(path):])
 
-    CONTROL_PLANE_RES = {
-        "objects",
-        "object",
-        "object-groups",
-        "object-group",
-        "managed-endpoints",
-        "managed-endpoint",
-        "published-services",
-        "published-service",
-        "service-presets",
-        "service-preset",
-        "remote-access",
-        "internet-access",
-        "client-groups",
-        "client-group",
-        "ai-principals",
-        "ai-principal",
-        "ai-access",
-        "ai-activity",
-        "fixed-tcp",
-        "configuration",
-    }
+    CONTROL_PLANE_RES = {"remote-access", "internet-access", "ai-access", "configuration"}
     if len(path) >= 2 and path[0] in ("show", "set", "unset", "test") and path[1] in CONTROL_PLANE_RES:
         return list(work)
     if path[:3] in (
@@ -984,30 +747,6 @@ def to_internal(tokens):
             return ["remove", "client", rest[0], "group", rest[2]] + rest[3:]
         return list(work)
 
-    if path == ("set", "client"):
-        if not rest:
-            return ["create", "zero-touch"]
-        # set client <CLIENT> group <GROUP>
-        if len(rest) >= 3 and rest[1] == "group":
-            return ["add", "client", rest[0], "group", rest[2]] + rest[3:]
-        # metadata
-        return ["set", "client"] + rest
-
-    if path == ("unset", "client"):
-        if not rest:
-            return ["unset", "client"]
-        client = rest[0]
-        if len(rest) == 1:
-            return ["release", "client", client]
-        if rest[1] == "trust":
-            return ["revoke", "client", client] + rest[2:]
-        if rest[1] == "service" and len(rest) >= 3:
-            return ["release", "service", client, rest[2]] + rest[3:]
-        if rest[1] == "group" and len(rest) >= 3:
-            return ["remove", "client", client, "group", rest[2]] + rest[3:]
-        # metadata label/note/tag
-        return ["unset", "client"] + rest
-
     if path == ("set", "managed-host-group"):
         if not rest:
             return ["set", "group"]
@@ -1027,121 +766,9 @@ def to_internal(tokens):
     if path == ("set", "enrollment", "bulk"):
         return ["create", "enrollments"] + rest
 
-    if path == ("set", "service-profile"):
-        if not rest:
-            return ["set", "service-profile"]
-        if len(rest) == 1:
-            return ["create", "service-profile", rest[0]]
-        # Positional property edit: set service-profile <P> name|preset|… <value>
-        props = (
-            "name", "description", "preset", "target-host", "target-port",
-            "health-type", "health-timeout", "health-interval", "health-max-failed", "health-path",
-        )
-        if len(rest) >= 3 and rest[1] in props:
-            return ["set", "service-profile"] + rest
-        # Create-time machine flags (--preset, --target-host, …).
-        return ["create", "service-profile"] + rest
-
-    if path == ("set", "acl"):
-        if not rest:
-            return ["set", "acl"]
-        if len(rest) == 1:
-            return ["create", "access-list", rest[0]]
-        if len(rest) >= 3 and rest[1] == "source":
-            return ["add", "access-source", rest[0], rest[2]] + rest[3:]
-        if len(rest) >= 4 and rest[1] == "service":
-            # set acl <ACL> service <CLIENT> <SERVICE> → assign list to service
-            return ["set", "access-assign", rest[2], rest[3], rest[0]] + rest[4:]
-        if len(rest) >= 3 and rest[1] in ("name", "description"):
-            return ["set", "access-list", rest[0], rest[1], rest[2]] + rest[3:]
-        # Create-time machine flags (--description / --name). Positional
-        # name|description is metadata edit; --yes marks confirmed edit-info.
-        if any(str(t).startswith("-") for t in rest[1:]):
-            if "--yes" in rest:
-                return ["set", "access-list"] + rest
-            return ["create", "access-list"] + rest
-        return ["set", "access-list"] + rest
-
-    if path == ("set", "access-rule"):
-        if not rest:
-            return ["set", "access-rule"]
-        if len(rest) == 1:
-            return ["create", "access-list", rest[0]]
-        if any(str(t).startswith("-") for t in rest[1:]):
-            if "--yes" in rest:
-                return ["set", "access-list"] + rest
-            return ["create", "access-list"] + rest
-        return ["set", "access-list"] + rest
-
-    if path == ("set", "access-source"):
-        if not rest:
-            return ["set", "access-source"]
-        # --new-source marks atomic replace; otherwise add.
-        if "--new-source" in rest:
-            return ["set", "access-source"] + rest
-        return ["add", "access-source"] + rest
-
-    if path == ("set", "service-access"):
-        return ["set", "access-assign"] + rest
-
-    if path == ("unset", "service-access"):
-        return ["set", "access-public"] + rest
-
-    if path == ("set", "internet-profile"):
-        if not rest:
-            return ["set", "internet-profile"]
-        if len(rest) == 1:
-            return ["create", "egress-profile", rest[0]]
-        if len(rest) >= 2 and rest[1] == "enabled":
-            return ["enable", "egress-profile", rest[0]] + rest[2:]
-        if len(rest) >= 3 and rest[1] == "template":
-            # egress recipe apply <TEMPLATE> --name <NEW_PROFILE>
-            return ["egress", "recipe", "apply", rest[2], "--name", rest[0]] + rest[3:]
-        if len(rest) >= 3 and rest[1] == "source":
-            return ["add", "egress-source", rest[0], rest[2]] + rest[3:]
-        if len(rest) >= 5 and rest[1] == "destination":
-            # Keep positional PROTOCOL for match → backend --protocol mapping.
-            return [
-                "add",
-                "egress-destination",
-                rest[0],
-                rest[2],
-                rest[3],
-                rest[4],
-            ] + rest[5:]
-        if len(rest) >= 3 and rest[1] in ("name", "description"):
-            return ["set", "egress-profile"] + rest
-        return ["set", "egress-profile"] + rest
-
-    if path == ("set", "internet-source"):
-        if len(rest) >= 2:
-            return ["add", "egress-source", rest[0], rest[1]] + rest[2:]
-        return ["add", "egress-source"] + rest
-
-    if path == ("set", "internet-destination"):
-        if len(rest) >= 4:
-            # Keep positional PROTOCOL for match → backend --protocol mapping.
-            return ["add", "egress-destination", rest[0], rest[1], rest[2], rest[3]] + rest[4:]
-        return ["add", "egress-destination"] + rest
 
     if path == ("set", "server"):
         return ["set", "server"] + rest
-
-    if path == ("set", "service"):
-        if not rest:
-            return ["add", "service"]
-        if len(rest) >= 2 and rest[1] == "enabled":
-            return ["enable", "service", rest[0]] + rest[2:]
-        # Create/add with machine flags only: set service --profile …
-        if str(rest[0]).startswith("-"):
-            return ["add", "service"] + rest
-        return ["set", "service"] + rest
-
-    if path == ("unset", "service"):
-        # Only enabled is supported publicly
-        if len(rest) >= 2 and rest[1] == "enabled":
-            return ["disable", "service", rest[0]] + rest[2:]
-        return ["disable", "service"] + rest
 
     if path == ("unset", "managed-host-group"):
         return ["delete", "group"] + rest
@@ -1150,84 +777,10 @@ def to_internal(tokens):
         # State-aware handling is done in the match/dispatch layer.
         return ["unset", "enrollment"] + rest
 
-    if path == ("unset", "service-profile"):
-        return ["delete", "service-profile"] + rest
-
-    if path == ("unset", "acl"):
-        if not rest:
-            return ["unset", "acl"]
-        if len(rest) >= 3 and rest[1] == "source":
-            return ["remove", "access-source", rest[0], rest[2]] + rest[3:]
-        if len(rest) >= 4 and rest[1] == "service":
-            # Preserve the ACL selector so the backend can fail closed when the
-            # service is not actually assigned to that ACL (never silently
-            # broaden via a typo'd selector).
-            return ["access", "unassign", rest[0], rest[2], rest[3]] + rest[4:]
-        return ["delete", "access-list", rest[0]] + rest[1:]
-
-    if path == ("unset", "access-rule"):
-        return ["delete", "access-list"] + rest
-
-    if path == ("unset", "access-source"):
-        return ["remove", "access-source"] + rest
-
-    if path == ("unset", "internet-profile"):
-        if not rest:
-            return ["unset", "internet-profile"]
-        if len(rest) >= 2 and rest[1] == "enabled":
-            return ["disable", "egress-profile", rest[0]] + rest[2:]
-        if len(rest) >= 3 and rest[1] == "source":
-            return ["remove", "egress-source", rest[0], rest[2]] + rest[3:]
-        if len(rest) >= 4 and rest[1] == "destination":
-            return [
-                "remove",
-                "egress-destination",
-                rest[0],
-                rest[2],
-                rest[3],
-            ] + rest[4:]
-        return ["delete", "egress-profile"] + rest
-
-    if path == ("unset", "internet-source"):
-        return ["remove", "egress-source"] + rest
-
-    if path == ("unset", "internet-destination"):
-        return ["remove", "egress-destination"] + rest
 
     if path == ("unset", "server"):
         return ["unset", "server"] + rest
 
-    if path == ("show", "acls"):
-        return ["show", "access-lists"] + rest
-    if path == ("show", "acl"):
-        return ["show", "access-list"] + rest
-    if path == ("show", "access-rules"):
-        return ["show", "access-lists"] + rest
-    if path == ("show", "access-rule"):
-        return ["show", "access-list"] + rest
-    if path == ("show", "internet"):
-        # Product status lives in the control plane. The legacy frp-egress
-        # management command is not installed.
-        return ["show", "internet"] + rest
-    if path == ("show", "internet-profiles"):
-        return ["show", "egress-profiles"] + rest
-    if path == ("show", "internet-profile"):
-        return ["show", "egress-profile"] + rest
-    if path == ("show", "internet-templates"):
-        return ["egress", "recipe", "list"] + rest
-    if path == ("show", "internet-template"):
-        return ["egress", "recipe", "show"] + rest
-
-    if path == ("test", "internet"):
-        # Policy + DNS evaluation is a control-plane command. Optional
-        # PROTOCOL is interpreted there, not by the removed frp-egress tool.
-        return ["test", "internet"] + rest
-    if path == ("test", "fixed-tcp"):
-        return ["egress", "tcp", "explain"] + rest
-    if path == ("test", "acl"):
-        return ["test", "access"] + rest
-    if path == ("test", "access"):
-        return ["test", "access"] + rest
 
     if path == ("system", "version"):
         return ["show", "version"] + rest
@@ -1256,28 +809,10 @@ def to_internal(tokens):
             # Never write a (diagnostic) bundle named after the help token.
             return ["support-bundle", "--help"]
         if rest:
-            return ["support-bundle", "--output", rest[0]] + list(rest[1:])
+            return ["support-bundle", "--output"] + list(rest[1:] if rest[0] == "--output" else rest)
         return ["support-bundle"]
     if path == ("system", "audit"):
         return ["show", "audit"] + rest
-    if path == ("system", "export", "internet-profile"):
-        if len(rest) >= 2:
-            return ["export", "egress", rest[0], "--output", rest[1]] + list(rest[2:])
-        return ["export", "egress"] + rest
-    if path == ("system", "import", "internet-profile"):
-        return ["import", "egress"] + rest
-    if path == ("system", "diff", "internet-profile"):
-        return ["diff", "egress"] + rest
-    if path == ("system", "cleanup", "access-rule"):
-        # system cleanup access-rule <RULE> expired → frp-access remove-expired
-        rule_tokens = [t for t in rest if t != "expired"]
-        return ["access", "remove-expired"] + rule_tokens
-    if path == ("system", "services", "apply"):
-        return ["apply"] + rest
-    if path == ("system", "services", "discard"):
-        return ["discard"] + rest
-    if path == ("system", "services", "sync"):
-        return ["sync"] + rest
     if path == ("system", "pause"):
         return ["pause"] + rest
     if path == ("system", "resume"):
@@ -1307,9 +842,6 @@ def to_internal(tokens):
     if internal is None:
         return list(path) + rest
     return list(internal) + rest
-
-
-
 
 
 def strict_error(tokens):
@@ -1409,11 +941,6 @@ def concise_root(role):
     return root_command_overview(role, detailed=False)
 
 
-def domain_overview(role, detailed=False):
-    """Compatibility alias for root_command_overview."""
-    return root_command_overview(role, detailed=detailed)
-
-
 def root_command_overview(role, detailed=False):
     """Final public root command overview for help / '?'."""
     client, server = role_parts(role)
@@ -1507,6 +1034,8 @@ def domain_help(topic, role):
             "  show managed-services\n"
             "  show managed-host <HOST>\n"
             "  show managed-host <HOST> remote-services\n"
+                "  show managed-host <HOST> remote-services moves\n"
+            "  set managed-host <HOST>\n"
             "  set managed-host <HOST> remote-service <NAME>\n"
             "  unset managed-host <HOST> remote-service <NAME>\n"
             "  show managed-host <HOST> agent\n"
@@ -1560,6 +1089,8 @@ def domain_help(topic, role):
             "  show service-object <NAME> references\n"
             "  set service-object <NAME> type <tcp|udp|fixed-tcp> port <PORT>\n"
             "  set service-object <NAME> port <PORT>\n"
+            "  set service-object <NAME> application <tcp|http|https>\n"
+            "  Application describes ordinary TCP intent; it does not enable shared ingress.\n"
             "  set service-group <NAME> members a,b\n"
             "  show service-group <NAME> references\n"
         )
@@ -1587,7 +1118,9 @@ def domain_help(topic, role):
             return "Managed Services inventory is available on a Data Relay Link server.\n"
         return ("Managed Services\n================\n\n"
                 "  show managed-services\n\n"
-                "List all Server port mappings with host, service, target and status.\n"
+                "List Port and hostname publications with host, service, target and status.\n"
+                "Public connection: SSH command, HTTP/HTTPS URL, RDP command or host:port. Replace <username> before SSH.\n"
+                "INGRESS_READY: visitors reach the hostname. UNVERIFIED: the Server serves it, not confirmed from outside. PENDING_INGRESS: not served yet.\n"
                 "Disabled and pending mappings are included; released mappings are excluded.\n")
     if topic in ("remote-service", "remote-services"):
         if server:
@@ -1596,9 +1129,14 @@ def domain_help(topic, role):
                 "On the Server:\n"
                 "  show managed-services\n"
                 "  show managed-host <HOST> remote-services\n"
+                "  show managed-host <HOST> remote-services moves\n"
                 "  set managed-host <HOST> remote-service <NAME>\n"
                 "  unset managed-host <HOST> remote-service <NAME>\n"
-                "Requests are applied by the owning compatible Agent; PENDING is not active.\n\n"
+                "  set managed-host <HOST> remote-service <NAME> service <SERVICE> enabled|disabled\n"
+                "  set managed-host <HOST> remote-service <NAME> service https publication fqdn enabled\n"
+                "Port requests are applied by the owning Agent; PENDING is not active yet.\n"
+                "With publication fqdn the Server serves the hostname at once when web publishing is enabled.\n"
+                "New services default to this-host.\n\n"
                 "On an Agent Host:\n"
                 "  show remote-services\n"
                 "  set remote-service <NAME>\n"
@@ -1617,8 +1155,12 @@ def domain_help(topic, role):
             "  show remote-services\n"
             "  show remote-service <NAME>\n"
             "  set remote-service <NAME>   (reviewed create/edit wizard)\n"
-            "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled\n"
-            "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
+            "  set remote-service <NAME> service <SERVICE> enabled|disabled\n"
+            "  set remote-service <NAME> service https publication fqdn enabled\n"
+            "  New services default to this-host. Optional destination <DEST>, hostname <FQDN|none> (port) or <auto|FQDN> (FQDN).\n"
+            "  Existing edits preserve omitted fields.\n"
+            "  With publication fqdn the Server serves the hostname at once when web publishing is enabled there.\n"
+            "  unset remote-service <NAME>   (asks y/N; --yes answers it)\n"
         )
     if topic == "internet-access":
         if not server:
@@ -1675,6 +1217,7 @@ def domain_help(topic, role):
             "  set ai-access <RULE> source <IDENTITY> \\\n"
             "      destination <DEST> permission <PERM|GROUP> enabled\n"
             "  set ai-access <RULE> enabled|disabled\n"
+            "  set ai-access <RULE> execution host-default\n"
             "  set ai-access <RULE> job-timeout <seconds|inherit>\n"
             "  set ai-access enabled|disabled\n"
             "The final enabled|disabled form controls global enforcement; it does not create or change a Rule.\n"
@@ -1710,15 +1253,20 @@ def domain_help(topic, role):
             "  system support-bundle",
             "  system update product",
             "  system update engine",
+            "  system execution",
+            "  system history",
+            "  system clear",
             "  system uninstall",
         ]
         if server:
             lines.extend(
                 [
                     "  system update check-engine",
+                    "  system update check-rollback",
+                    "  system update rollback",
                     "  system backup",
                     "  system backup validate <PATH>",
-                    "  system restore <PATH>",
+                    "  system restore <PATH> [withdraw-execution]",
                     "  system revisions",
                     "  system revision <REVISION>",
                     "  system diff <REVISION_A> <REVISION_B>",
@@ -1742,13 +1290,29 @@ def domain_help(topic, role):
                     "  set mcp-server acme-directory <URL>",
                     "  unset mcp-server",
                     "  unset mcp-server purge",
+                    "  system certificate",
                     "  system certificate issue",
                     "  system certificate import <CERT> <KEY> [CHAIN]",
                     "  system certificate renew",
                     "  system certificate status",
                     "  system certificate preflight",
+                    "  system certificate remote-service status",
+                    "  system certificate remote-service wildcard set cloudflare [staging]",
+                    "  system certificate remote-service wildcard status",
+                    "  system certificate remote-service wildcard check",
+                    "  system certificate remote-service wildcard renew",
+                    "  system certificate remote-service wildcard remove",
+                    "  system certificate remote-service issue <FQDN> [auto-renew]",
+                    "  system certificate remote-service renew <FQDN> <REVISION> [auto-renew]",
+                    "  system certificate remote-service import <CERT> <KEY> [CHAIN]",
+                    "  system certificate remote-service import-origin-trust <NAME> <CA>",
+                    "  system certificate remote-service rollback <SCOPE> <REVISION>",
+                    "  system certificate remote-service revoke <SCOPE> <REVISION>",
+                    "  set server",
                     "  set server public-hostname <FQDN>",
                     "  set server bootstrap-hostname <FQDN>",
+                    "  set server publication-domain <FQDN>",
+                    "  set server web-publishing <enabled|disabled> [review]",
                 ]
             )
         if client:
@@ -1809,7 +1373,7 @@ def commands_help(role):
         for cmd in cmds:
             lines.append("  %s" % usage_line(cmd))
         lines.append("")
-    lines.append("See also: help commands")
+    lines.append("Details for one command: help <command words>, for example: help set ai-access")
     if (role or "").strip().lower() in ("unknown", "uninstalled"):
         lines.extend(["", "Role-specific commands are unavailable until installation state is known.",
                       "Run: system diagnostics"])
@@ -1884,8 +1448,23 @@ _SET_OBJECT_IMPACT = (
 
 _IMPACT_BY_PATH = {
     ("system", "restore"): (
+        "Check the archive first with: system backup validate <FILE> (read-only). "
         "Replaces the current server state with the archive contents (a "
-        "pre-restore snapshot is taken first) and restarts services."
+        "pre-restore snapshot is taken first) and restarts services. Credentials, "
+        "access settings and the local execution approval can change to what the archive "
+        "holds; each such effect asks for confirmation."
+    ),
+    ("unset", "enrollment"): (
+        "Active enrollment (pending or bound): withdraws its approval, so the code can no longer "
+        "enroll a host; this is not deleting history. Completed, expired or revoked enrollment: "
+        "removes only the retained record. Running it again after it succeeded finds no active "
+        "enrollment and may remove the retained record instead; check with: show enrollments."
+    ),
+    ("system", "execution"): (
+        "status only reads the stored approval and does not verify that a command really runs. "
+        "configure approves the local accounts, roots and default directory for AI command "
+        "execution. withdraw removes that approval, so AI command execution stops until it is "
+        "configured again. To check real behavior, use: test ai-access (read-only)."
     ),
     ("system", "update", "product"): (
         "Replaces the installed management software and restarts services; "
@@ -1912,9 +1491,10 @@ _IMPACT_BY_PATH = {
         "running Agent is not stopped. Use system autostart enable to undo."
     ),
     ("system", "synchronize"): (
-        "Allocates pending endpoints, applies earlier requested deletes and "
-        "activates Remote Services; activation may interrupt active "
-        "connections."
+        "Allocates pending endpoints, applies earlier requested deletes (those Remote "
+        "Services are removed from this Agent Host now) and activates Remote Services; "
+        "activation may interrupt active connections. A summary of what is pending is "
+        "printed before it applies."
     ),
     ("system", "rollback"): (
         "Re-applies a prior configuration revision after validation, diff and "
@@ -2019,12 +1599,251 @@ def command_impact(cmd):
     return _IMPACT_RISK_FALLBACK.get(cmd.get("risk"), "")
 
 
+_RISK_PLAIN = {
+    "security_change": "changes access or security settings",
+    "security_widening": "can broaden access",
+    "outage": "may interrupt active connections or services",
+    "irreversible": "cannot be undone",
+    "metadata": "changes labels or descriptions only",
+}
+# These ask only in a terminal: they stop the product, or replace all of its state.
+_ASKS_ONLY_IN_A_TERMINAL = {("system", "restore"), ("system", "uninstall"), ("system", "update", "rollback"),
+                            ("system", "execution")}
+
+
+def accepts_yes(cmd):
+    """Whether ``--yes`` answers the question of this command."""
+    return cmd.get("confirmation", "none") != "none" and tuple(cmd["path"]) not in _ASKS_ONLY_IN_A_TERMINAL
+
+
+def _automation(cmd):
+    import drlink_cli_json
+
+    rows = []
+    if tuple(cmd["path"]) in drlink_cli_json.BUILDERS:
+        rows.append(("--json", "One JSON object instead of text"))
+    if accepts_yes(cmd):
+        rows.append(("--yes", "Answer the question with yes; what changes is still shown"))
+    return rows
+
+
+_CONFIRM_PLAIN = {
+    "y_n": "asks y/N before it applies",
+    "conditional_y_n": "asks y/N only when the change broadens or narrows access",
+}
+
+
+# Decision-first lead paragraph (rendered right after the one-line summary) and
+# per-command presentation overrides.  Wording only: no command, argument or behavior changes.
+_HELP_LEAD = {
+    ("show", "managed-services"): (
+        "Managed Services are the Remote Services of ALL Managed Hosts, listed Server-wide. "
+        "For one host: show managed-host <HOST> remote-services. "
+        "On an Agent Host the same objects, for that host only, are called Remote Services: show remote-services."
+    ),
+    ("show", "remote-services"): (
+        "Lists the Remote Services of THIS Agent Host only. "
+        "On the Server the Remote Services of all Managed Hosts are called Managed Services: show managed-services."
+    ),
+    ("show", "managed-hosts"): (
+        "Lists ALL Managed Hosts enrolled with this Server, not this host alone. "
+        "For the state of this host itself: show status."
+    ),
+    ("show", "status"): (
+        "Summary of THIS host in its installed role. More detail: system status (Server only) or "
+        "system info (Agent only, connection information). All enrolled hosts: show managed-hosts (Server); "
+        "this host's services: show remote-services (Agent)."
+    ),
+    ("system", "status"): (
+        "Server only. Detailed status of THIS Server plus its read-only settings; show status is the shorter "
+        "summary. Hosts managed by this Server: show managed-hosts."
+    ),
+    ("system", "info"): (
+        "Agent only. Connection information of THIS Agent Host; show status is the status summary. "
+        "On a Server use: system status."
+    ),
+    ("set", "ai-access"): (
+        "Creates or edits ONE rule: a new name creates it, an existing name edits it. Changing the destination "
+        "REPLACES the old destination; nothing else is deleted. To switch the whole AI Access policy instead, "
+        "use set ai-access enabled|disabled, which affects every rule. Next: show ai-access, then test ai-access."
+    ),
+    ("unset", "managed-host"): (
+        "Three different actions. unset managed-host <HOST> retires the Managed Host (Server trust and inventory "
+        "are removed). unset managed-host <HOST> group <GROUP> removes only that group membership; the host, its "
+        "Remote Services and ports stay. unset managed-host <HOST> remote-service <NAME> queues deletion of one "
+        "Remote Service; the host stays enrolled."
+    ),
+    ("test", "internet-access"): (
+        "Source and service are registered names (Network Object or Group, Service Object or Group), not IP/CIDR "
+        "or protocol:port. Destination is a registered name, a literal IP address or hostname. It only prints the "
+        "policy decision: it opens no connection and changes nothing."
+    ),
+    ("system", "certificate", "remote-service", "revoke"): (
+        "Local only: this Server stops using the certificate and removes its private key. Names that no other "
+        "certificate covers stop being served. It does NOT revoke the certificate at the CA."
+    ),
+    ("system", "certificate", "remote-service", "rollback"): (
+        "Serves the previous certificate of this scope again. Existing connections stay."
+    ),
+}
+
+_HELP_USAGE = {
+    ("test", "internet-access"): (
+        "test internet-access source <SOURCE> destination <DESTINATION> service <SERVICE>"
+    ),
+}
+
+_RISK_PLAIN_BY_PATH = {
+    ("unset", "managed-host"): (
+        "retirement cannot be undone; the group form only changes membership and "
+        "the remote-service form queues one deletion"
+    ),
+}
+
+
+def _plain(table, token):
+    text = table.get(str(token))
+    return " (%s)" % text if text else ""
+
+
+# What each fixed choice of a command does. "?" shows it beside the choice; a
+# choice that is a command of its own uses that command's summary.
+_CHOICE_SUMMARY = {
+    ("set", "server"): {
+        "public-hostname": "Public name of this Server",
+        "bootstrap-hostname": "Name used in installation commands; the public name when unset",
+        "publication-domain": "Domain below which web services get their names",
+        "web-publishing": "enabled or disabled: serve web services by hostname on 443 (and 80)",
+    },
+    ("unset", "server"): {
+        "public-hostname": "Clear the public name of this Server",
+        "bootstrap-hostname": "Use the public name in installation commands again",
+        "publication-domain": "Clear the domain of automatic web names",
+    },
+    ("set", "enrollment"): {
+        "zero-touch": "One command to paste on the new host; valid 1 hour by default, 24 hours at most",
+        "manual": "An Enrollment Code for the interactive installer; valid 30 days at most",
+    },
+    ("set", "mcp-server"): {
+        "hostname": "Public name AI clients connect to",
+        "mode": "How the public certificate is obtained",
+        "contact-email": "Address given to the certificate authority",
+        "acme-environment": "Production or test certificate authority",
+        "acme-directory": "Address of another ACME certificate authority",
+    },
+    ("system", "diagnostics"): {
+        "control-plane": "Configuration database and stored state",
+        "runtime": "Services, ports and connections of this host",
+        "mcp": "AI connection endpoint and its certificate",
+    },
+    ("system", "certificate"): {
+        "remote-service": "Certificates of the web services published by hostname",
+    },
+    ("system", "backup"): {
+        "encrypted": "Encrypt the archive with a passphrase you type",
+    },
+    ("system", "restore"): {
+        "withdraw-execution": "Restore without any approval for AI commands; approve again afterwards",
+    },
+    ("system", "certificate", "remote-service", "issue"): {
+        "auto-renew": "Renew it by itself before it expires",
+    },
+    ("system", "certificate", "remote-service", "renew"): {
+        "auto-renew": "Renew it by itself from now on",
+    },
+    ("system", "certificate", "remote-service", "wildcard", "set"): {
+        "cloudflare": "The DNS provider of the domain; it asks for the API token",
+        "staging": "Use the test certificate authority; browsers do not trust it",
+    },
+    ("show", "network-object"): {"references": "What uses it"},
+    ("show", "network-group"): {"references": "What uses it"},
+    ("show", "service-object"): {"references": "What uses it"},
+    ("show", "service-group"): {"references": "What uses it"},
+    ("system", "execution"): {
+        "status": "Show which OS accounts are approved; not a live test",
+        "configure": "Choose and approve existing OS accounts; asks before it applies",
+        "withdraw": "Withdraw the approval; AI commands and file work are then refused",
+        "exception": "Server: hosts whose Agent knows no approvals; status, approve <HOST> or withdraw <HOST>",
+    },
+    ("set", "ai-identity"): {
+        "rotate": "Replace the credential; the old one stops working",
+        "revoke": "End this Identity's access",
+        "authentication": "Choose how the AI client signs in",
+        "oauth-redirect": "Set the allowed OAuth redirect address",
+        "approve": "Accept a waiting OAuth registration request",
+        "deny": "Refuse a waiting OAuth registration request",
+    },
+    ("set", "managed-host"): {
+        "group": "Put the host into a Managed Host Group",
+        "remote-service": "Create, change or move a Remote Service of the host",
+    },
+    ("unset", "managed-host"): {
+        "group": "Take the host out of a Managed Host Group",
+        "remote-service": "Remove a Remote Service of the host",
+    },
+    ("show", "managed-host"): {
+        "remote-services": "Its Remote Services and their state",
+        "agent": "Its Agent version and connection",
+        "addresses": "Its reported network addresses",
+    },
+}
+
+# What to enter after a field name. An entry for one command wins.
+_FIELD_SUMMARY = {
+    "expires": "24h, 7d, a time with offset (RFC 3339) or never; WHITELIST Rules only",
+    "enabled": "switch on",
+    "disabled": "switch off; the definition stays",
+    "members": "names, separated by commas",
+    ("set", "remote-access", "source"): "Network Object or Network Group the visitor connects from",
+    ("set", "remote-access", "destination"): "Managed Host, Network Object or Network Group that is reached",
+    ("set", "remote-access", "service"): "Service Object or Service Group",
+    ("set", "internet-access", "source"): "Managed Host, Network Object or Network Group that connects out",
+    ("set", "internet-access", "destination"): "Network Object or Network Group on the Internet",
+    ("set", "internet-access", "service"): "Service Object or Service Group (TCP, HTTP, HTTPS)",
+    ("set", "ai-access", "source"): "AI Identity",
+    ("set", "ai-access", "destination"): "Managed Host, Network Group, managed-hosts:trusted or server:self",
+    ("set", "ai-access", "permission"): "Permission Object or Permission Group",
+    ("set", "ai-access", "paths"): "absolute paths files may be used in, such as '/srv/**', separated by commas",
+    ("set", "ai-access", "accounts"): "OS accounts commands may run as, separated by commas",
+    ("set", "ai-access", "job-timeout"): "seconds an asynchronous job may run, 1 to 86400, or inherit",
+    ("set", "ai-access", "default-account"): "the one of these accounts used when none is named",
+    ("set", "network-object", "value"): "address, prefix (192.0.2.0/24) or name, as the type says",
+    ("set", "service-object", "port"): "TCP or UDP port, 1 to 65535",
+    ("set", "permission-object", "permissions"): "permission names, separated by commas",
+    ("set", "remote-service", "destination"): "this-host, or a Network Object this Agent can reach",
+    ("set", "remote-service", "service"): "Service Object",
+    ("set", "remote-service", "hostname"): "auto, or a name below the publication domain",
+    ("set", "remote-service", "origin-host"): "Host header the application expects",
+    ("set", "remote-service", "origin-tls-name"): "name in the application's own certificate",
+    ("set", "remote-service", "origin-trust"): "imported CA that signed the application's certificate",
+}
+
+
+def choice_summary(path, choice):
+    """One line for one fixed choice after ``path``; empty when it says it itself."""
+    text = _CHOICE_SUMMARY.get(tuple(path), {}).get(choice)
+    if text is None:
+        child = find(list(path) + [choice])
+        text = child["summary"] if child and len(child["path"]) == len(path) + 1 else ""
+    return text
+
+
+def field_summary(path, field):
+    return _FIELD_SUMMARY.get(tuple(path) + (field,)) or _FIELD_SUMMARY.get(field) or "value"
+
+
 def command_help(cmd):
     title = " ".join(cmd["path"])
-    lines = [title, "=" * len(title), "", "Usage:", "  %s" % usage_line(cmd), ""]
+    path_key = tuple(cmd["path"])
+    lines = [title, "=" * len(title), "", "Usage:", "  %s" % _HELP_USAGE.get(path_key, usage_line(cmd)), ""]
     lines.append(cmd["summary"])
+    if _HELP_LEAD.get(path_key):
+        lines.extend(["", _HELP_LEAD[path_key]])
     if cmd["detail"]:
         lines.extend(["", cmd["detail"]])
+    impact = command_impact(cmd)
+    if impact:
+        lines.extend(["", "Impact: %s" % impact])
     help_args = cmd.get("help_args", cmd["args"])
     if help_args:
         rows = []
@@ -2036,10 +1855,16 @@ def command_help(cmd):
                 rows.append((arg["name"], "required" if arg["required"] else "optional"))
         lines.extend(["", "Arguments:"])
         lines.extend(_fmt_rows(rows))
+        for arg in help_args:
+            if isinstance(arg["complete"], (list, tuple)):
+                rows = [(str(c), choice_summary(cmd["path"], str(c))) for c in arg["complete"]]
+                if all(text for _name, text in rows):
+                    lines.extend(["", "%s:" % arg["name"]])
+                    lines.extend(_fmt_rows(rows))
     if cmd.get("tail_fields"):
         rows = []
         for field, choices in cmd["tail_fields"].items():
-            description = "one of: %s" % ", ".join(choices) if isinstance(choices, list) else ("switch" if choices is False else "value")
+            description = "one of: %s" % ", ".join(choices) if isinstance(choices, list) else field_summary(cmd["path"], field)
             rows.append((field, description))
         lines.extend(["", "Fields after the name:"])
         lines.extend(_fmt_rows(rows))
@@ -2068,19 +1893,25 @@ def command_help(cmd):
             if flag.get("examples"):
                 bits.append("e.g. %s" % ", ".join(flag["examples"]))
             rows.append((label, "; ".join(bits)))
+    else:
+        rows = []
+    rows += _automation(cmd)
+    if rows:
         lines.extend(["", "Automation options:"])
         lines.extend(_fmt_rows(rows))
     if cmd.get("risk") and cmd["risk"] != "none":
-        lines.extend(["", "Risk: %s" % cmd["risk"]])
+        risk_plain = _plain(_RISK_PLAIN, cmd["risk"])
+        if path_key in _RISK_PLAIN_BY_PATH:
+            risk_plain = " (%s)" % _RISK_PLAIN_BY_PATH[path_key]
+        lines.extend(["", "Risk: %s%s" % (cmd["risk"], risk_plain)])
     if cmd.get("confirmation") and cmd["confirmation"] != "none":
-        lines.extend(["", "Confirmation: %s" % cmd["confirmation"]])
+        lines.extend(["", "Confirmation: %s%s" % (cmd["confirmation"], _plain(_CONFIRM_PLAIN, cmd["confirmation"]))])
+    elif cmd.get("risk") == "outage":
+        lines.extend(["", "Confirmation: none (starts at once, without a question)"])
     if cmd["examples"]:
         lines.extend(["", "Examples:"])
         for item in cmd["examples"]:
             lines.append("  %s" % item)
-    impact = command_impact(cmd)
-    if impact:
-        lines.extend(["", "Impact: %s" % impact])
     if is_destructive(cmd):
         lines.extend(["", "This command is destructive."])
     return "\n".join(lines) + "\n"
@@ -2204,17 +2035,6 @@ def workflow_help(role):
     return "\n".join(lines).rstrip() + "\n"
 
 
-
-
-def parity_paths(role):
-    """Canonical command paths that discovery surfaces must expose."""
-    return [
-        " ".join(cmd["path"])
-        for cmd in COMMANDS
-        if role_allows(cmd["roles"], role) and not cmd.get("hidden")
-    ]
-
-
 def suggestion_roots(role):
     """Root tokens used for 'Did you mean' suggestions (canonical first)."""
     return list(roots_for_role(role))
@@ -2292,8 +2112,8 @@ NAVIGATION_TREE = {
     ),
     "client.remote_services": (
         ("client_rs_list", "List Remote Services", "View configured services and their activation status.", "command", "show remote-services"),
-        ("client_rs_create", "Create Remote Service", "Create a new Agent-owned service and review its endpoint settings.", "workflow", "create_remote_service"),
-        ("client_rs_manage", "Manage Remote Service", "Review or change an existing service, destination or activation.", "workflow", "manage_remote_service"),
+        ("client_rs_create", "Create or change Remote Service", "Choose a service or enter a new name; the Review comes before Apply.", "command", "set remote-service"),
+        ("client_rs_delete", "Delete Remote Service", "Choose a service of this Agent and delete it after confirmation.", "command", "unset remote-service"),
         ("back", "Back", "", "back", None),
     ),
     "client.agent": (
@@ -2302,7 +2122,7 @@ NAVIGATION_TREE = {
         ("client_sys_resume", "Resume", "Restore automatic startup and start the Agent.", "command", "system resume"),
         ("client_sys_restart", "Restart", "Restart the Agent runtime; active connections may be interrupted.", "command", "system restart"),
         ("client_sys_autostart", "Autostart", "Enable or disable Agent startup after the next boot.", "submenu", "client.agent.autostart"),
-        ("client_sync", "Synchronize Remote Services", "Pull the current Server Remote Service catalog.", "command", "system synchronize"),
+        ("client_sync", "Synchronize Remote Services", "Bring this Agent and the Server to the same state. Pending deletions are applied and connections may be interrupted.", "command", "system synchronize"),
         ("back", "Back", "", "back", None),
     ),
     "client.agent.autostart": (
@@ -2318,15 +2138,14 @@ NAVIGATION_TREE = {
         ("client_cfg_export", "Export Configuration", "Export the current configuration as a ConfigurationBundle.", "command", "system export configuration"),
         ("back", "Back", "", "back", None),
     ),
-    "client.services": (
-        ("client_svc_list", "List Remote Services", "View configured services and their activation status.", "command", "show remote-services"),
-        ("client_svc_add", "Create Remote Service", "Create a new Agent-owned service and review its endpoint settings.", "workflow", "create_remote_service"),
-        ("back", "Back", "", "back", None),
-    ),
     "client.system": (
         ("client_sys_status", "Status", "Show overall product and connection state.", "command", "show status"),
         ("client_sys_info", "Connection Information", "Show the configured Server endpoint and connection details.", "command", "system info"),
         ("client_sys_doctor", "Diagnostics", "Diagnose local configuration and service health.", "command", "system diagnostics"),
+        ("client_sys_proxy", "Proxy", "Show the proxy that this Agent uses to reach the Server.", "command", "show proxy"),
+        ("client_sys_proxy_set", "Set proxy", "Use an HTTP proxy to reach the Server; the connection restarts.", "command", "set proxy"),
+        ("client_sys_proxy_unset", "Remove proxy", "Reach the Server without a proxy; the connection restarts.", "command", "unset proxy"),
+        ("client_sys_execution", "Local execution approval", "Which accounts of this host AI commands may use; approve, change or withdraw.", "command", "system execution"),
         ("client_sys_support", "Support Bundle", "Collect diagnostic information for support.", "command", "system support-bundle"),
         ("client_sys_version", "Version Information", "Show installed product and Relay Engine versions.", "command", "system version"),
         (
@@ -2400,7 +2219,7 @@ NAVIGATION_TREE = {
     "server.hosts": (
         ("server_hosts_list", "List Managed Hosts", "List registered Managed Hosts and their connection state.", "command", "show managed-hosts"),
         ("server_zt", "Connect New Host", "Start the guided Zero-Touch Agent connection flow.", "workflow", "create_zero_touch"),
-        ("server_hosts_manage", "Manage Host", "Inspect a host, its services and addresses, or start retirement.", "workflow", "manage_host"),
+        ("server_hosts_manage", "Manage Host", "Choose a host: its Remote Services, hostnames, Groups, state or retirement.", "command", "set managed-host"),
         ("server_enrollments", "Enrollments", "Create, inspect, revoke or clean up enrollment records.", "submenu", "server.clients.enrollments"),
         ("server_host_groups", "Managed Host Groups", "Organize Managed Hosts into named groups.", "submenu", "server.hosts.groups"),
         ("server_managed_services", "Managed Services", "All Remote Services published by enrolled hosts", "command", "show managed-services"),
@@ -2410,46 +2229,35 @@ NAVIGATION_TREE = {
         ("host_groups_list", "List Managed Host Groups", "List groups and their current member counts.", "command", "show managed-host-groups"),
         ("host_groups_create", "Create Managed Host Group", "Create a named group before adding Managed Host membership.", "command", "set managed-host-group"),
         ("host_groups_show", "Show Managed Host Group", "Inspect one group and its current members.", "command", "show managed-host-group"),
-        ("host_groups_manage", "Manage membership", "Add a host to a group or remove one membership.", "workflow", "manage_host_group_membership"),
+        ("host_groups_manage", "Manage membership", "Choose a host, then Groups: add it to a group or take it out.", "command", "set managed-host"),
         ("host_groups_edit", "Edit Managed Host Group", "Change the group name or description.", "workflow", "edit_host_group"),
         ("host_groups_delete", "Delete Managed Host Group", "Delete a group after reference checks and confirmation.", "command", "unset managed-host-group"),
-        ("back", "Back", "", "back", None),
-    ),
-    "server.clients": (
-        ("server_zt", "Connect a new host", "Start the guided Zero-Touch Agent connection flow.", "workflow", "create_zero_touch"),
-        ("server_clients_list", "List Managed Hosts", "List registered Managed Hosts and their connection state.", "command", "show managed-hosts"),
-        ("server_clients_manage", "View or manage a host", "Inspect a host, its services and addresses, or start retirement.", "command", "show managed-hosts"),
-        ("server_enrollments", "Enrollments", "Create, inspect, revoke or clean up enrollment records.", "submenu", "server.clients.enrollments"),
-        ("back", "Back", "", "back", None),
-    ),
-    "server.clients.groups": (
         ("back", "Back", "", "back", None),
     ),
     "server.network_objects": (
         ("server_no_list", "Network Objects", "List registered IP, CIDR and FQDN Network Objects.", "command", "show network-objects"),
         ("server_no_create", "Create Network Object", "Register a named network target for policy and Remote Service selection.", "command", "set network-object"),
+        ("server_no_delete", "Delete Network Object", "Delete one Network Object that no Rule, Group or Remote Service uses.", "command", "unset network-object"),
         ("server_ng_list", "Network Groups", "List named groups of Network Objects.", "command", "show network-groups"),
         ("server_ng_create", "Create Network Group", "Create a named group of existing Network Objects.", "command", "set network-group"),
+        ("server_ng_delete", "Delete Network Group", "Delete one Network Group; its Network Objects remain.", "command", "unset network-group"),
         ("back", "Back", "", "back", None),
     ),
     "server.service_objects": (
         ("server_so_list", "Service Objects", "List named TCP, UDP and Fixed TCP service definitions.", "command", "show service-objects"),
         ("server_so_create", "Create Service Object", "Define a named protocol and port for access rules or Remote Services.", "command", "set service-object"),
+        ("server_so_delete", "Delete Service Object", "Delete one Service Object that no Rule, Group or Remote Service uses.", "command", "unset service-object"),
         ("server_sg_list", "Service Groups", "List groups of Service Objects.", "command", "show service-groups"),
         ("server_sg_create", "Create Service Group", "Create a named group of existing Service Objects.", "command", "set service-group"),
-        ("back", "Back", "", "back", None),
-    ),
-    "server.objects": (
-        ("server_obj_list", "Network Objects", "List registered IP, CIDR and FQDN Network Objects.", "command", "show network-objects"),
-        ("server_obj_create", "Create Network Object", "Register a named network target for policy and Remote Service selection.", "command", "set network-object"),
-        ("server_og_list", "Network Groups", "List named groups of Network Objects.", "command", "show network-groups"),
+        ("server_sg_delete", "Delete Service Group", "Delete one Service Group; its Service Objects remain.", "command", "unset service-group"),
         ("back", "Back", "", "back", None),
     ),
     "server.remote": (
         ("server_ra_list", "Rules", "List Remote Access Rules and their Rule-local state.", "command", "show remote-access"),
         ("server_ra_create", "Create Remote Access rule", "Create or edit one Remote Access Rule; this does not change global enforcement.", "command", "set remote-access"),
-        ("server_ra_enable", "Enable Enforcement", "Enable global Remote Access enforcement.", "command", "set remote-access enabled"),
-        ("server_ra_disable", "Disable Enforcement", "Disable global Remote Access enforcement; this means ALLOW ALL.", "command", "set remote-access disabled"),
+        ("server_ra_delete", "Delete Remote Access rule", "Delete one Remote Access Rule after a review of what changes.", "command", "unset remote-access"),
+        ("server_ra_enable", "Enable Enforcement", "Enable global Remote Access enforcement; requests are evaluated against the saved Rules again.", "command", "set remote-access enabled"),
+        ("server_ra_disable", "Disable Enforcement (ALLOW ALL)", "Disable global Remote Access enforcement; this means ALLOW ALL: every Remote Access request is allowed and saved Rules are kept but ignored. To turn off one Rule only: set remote-access <RULE> disabled.", "command", "set remote-access disabled"),
         ("server_ra_test", "Test / Explain", "Evaluate a Remote Access request against current policy.", "command", "test remote-access"),
         ("back", "Back", "", "back", None),
     ),
@@ -2457,18 +2265,24 @@ NAVIGATION_TREE = {
         ("server_ai_mcp", "MCP Server Settings", "Configure MCP Server connectivity and execution", "command", "set mcp-server"),
         ("server_ai_identities", "AI Identities", "List AI Identities and authentication status", "command", "show ai-identities"),
         ("server_ai_connect", "Connect or manage AI Identity", "Connect and authenticate an AI client identity.", "command", "set ai-identity"),
+        ("server_ai_identity_delete", "Delete AI Identity", "Delete one AI Identity with its credentials.", "command", "unset ai-identity"),
         ("server_ai_rules", "Access Rules", "List AI Access Rules and their Rule-local state.", "command", "show ai-access"),
         ("server_ai_create_rule", "Create or edit Access Rule", "Create or edit one AI Access Rule; this does not change global enforcement.", "command", "set ai-access"),
+        ("server_ai_delete_rule", "Delete Access Rule", "Delete one AI Access Rule after a review of what changes.", "command", "unset ai-access"),
         ("server_ai_permissions", "Permission Objects / Groups", "Review the permission sets available to AI Access Rules.", "submenu", "server.ai.permissions"),
         ("server_ai_enable", "Enable Enforcement", "Enable global AI Access enforcement; existing Rules remain unchanged.", "command", "set ai-access enabled"),
-        ("server_ai_disable", "Disable Enforcement", "Disable global AI Access enforcement; this does not edit a Rule.", "command", "set ai-access disabled"),
+        ("server_ai_disable", "Disable Enforcement (DENY ALL)", "Disable global AI Access enforcement; this means DENY ALL: every AI Access request is blocked and saved Rules are kept but ignored. This does not edit a Rule. To turn off one Rule only: set ai-access <RULE> disabled.", "command", "set ai-access disabled"),
         ("server_ai_log", "Access Log", "Review recorded AI Access decisions.", "command", "show ai-access-log"),
         ("server_ai_test", "Test / Explain", "Evaluate an AI Access request against current policy.", "command", "test ai-access"),
         ("back", "Back", "", "back", None),
     ),
     "server.ai.permissions": (
         ("server_ai_perm", "Permission Objects", "List named permission sets available to AI Access Rules.", "command", "show permission-objects"),
+        ("server_ai_perm_create", "Create Permission Object", "Name a set of permissions for AI Access Rules.", "command", "set permission-object"),
+        ("server_ai_perm_delete", "Delete Permission Object", "Delete one Permission Object that no Rule or Group uses.", "command", "unset permission-object"),
         ("server_ai_perm_groups", "Permission Groups", "List groups of Permission Objects.", "command", "show permission-groups"),
+        ("server_ai_perm_group_create", "Create Permission Group", "Create a named group of Permission Objects.", "command", "set permission-group"),
+        ("server_ai_perm_group_delete", "Delete Permission Group", "Delete one Permission Group; its Permission Objects remain.", "command", "unset permission-group"),
         ("back", "Back", "", "back", None),
     ),
     "server.clients.enrollments": (
@@ -2479,26 +2293,19 @@ NAVIGATION_TREE = {
         ("server_enroll_delete", "Delete terminal enrollment record", "Remove an expired, consumed or revoked enrollment record.", "workflow", "delete_enrollment"),
         ("back", "Back", "", "back", None),
     ),
-    "server.services": (
-        ("server_svc_list", "List Managed Services", "List Server port mappings with host, service, target and status.", "command", "show managed-services"),
-        ("back", "Back", "", "back", None),
-    ),
     "server.internet": (
         ("server_ia_list", "Rules", "List Internet Access Rules and their Rule-local state.", "command", "show internet-access"),
         ("server_ia_create", "Create Internet Access rule", "Create or edit one Internet Access Rule; this does not change global enforcement.", "command", "set internet-access"),
-        ("server_ia_enable", "Enable Enforcement", "Enable global Internet Access enforcement.", "command", "set internet-access enabled"),
-        ("server_ia_disable", "Disable Enforcement", "Disable global Internet Access enforcement; this means DENY ALL.", "command", "set internet-access disabled"),
+        ("server_ia_delete", "Delete Internet Access rule", "Delete one Internet Access Rule after a review of what changes.", "command", "unset internet-access"),
+        ("server_ia_enable", "Enable Enforcement", "Enable global Internet Access enforcement; requests are evaluated against the saved Rules again.", "command", "set internet-access enabled"),
+        ("server_ia_disable", "Disable Enforcement (DENY ALL)", "Disable global Internet Access enforcement; this means DENY ALL: every Internet Access request is blocked and saved Rules are kept but ignored. To turn off one Rule only: set internet-access <RULE> disabled.", "command", "set internet-access disabled"),
         ("server_ia_test", "Test / Explain", "Evaluate an Internet Access request against current policy.", "command", "test internet-access"),
-        ("back", "Back", "", "back", None),
-    ),
-    "server.internet.tcp": (
-        ("server_egt_list", "Fixed TCP Service Objects", "List Service Objects that reserve a fixed TCP port.", "command", "show service-objects"),
-        ("server_egt_create", "Create Fixed TCP Service Object", "Define a named TCP port that Remote Services can publish.", "command", "set service-object"),
         ("back", "Back", "", "back", None),
     ),
     "server.system": (
         ("server_sys_status", "Status", "Show Server health, configured endpoints and runtime state.", "command", "system status"),
-        ("server_sys_settings", "Server Settings", "Review or configure Server endpoints and hostnames.", "submenu", "server.system.settings"),
+        ("server_sys_execution", "Local execution approval", "Which accounts of this Server AI commands may use; approve, change or withdraw.", "command", "system execution"),
+        ("server_sys_settings", "Server Settings", "Public and Bootstrap hostname, publication domain and web publishing.", "command", "set server"),
         ("server_sys_backup", "Backup & Restore", "Create backups, validate them, or restore Server state.", "submenu", "server.system.backup"),
         ("server_sys_updates", "Updates", "Check or apply Data Relay Link and Relay Engine updates.", "submenu", "server.system.updates"),
         ("server_sys_diag", "Diagnostics", "Run health checks or collect a support bundle.", "submenu", "server.system.diagnostics"),
@@ -2507,7 +2314,7 @@ NAVIGATION_TREE = {
         ("server_sys_version", "Version Information", "Show installed product and Relay Engine versions.", "command", "system version"),
         ("server_sys_uninstall", "Uninstall Data Relay Link", "Remove the Server installation from this host.", "command", "system uninstall"),
         ("server_sys_revisions", "Revisions / Rollback", "Inspect configuration history, compare revisions or request rollback.", "submenu", "server.system.revisions"),
-        ("server_sys_certificates", "Certificates", "Check certificate status and prerequisites, or manage certificates.", "submenu", "server.system.certificates"),
+        ("server_sys_certificates", "Certificates", "MCP Server, published names, automatic wildcard and Origin Trust.", "command", "system certificate"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.configuration": (
@@ -2524,20 +2331,6 @@ NAVIGATION_TREE = {
         ("revision_rollback", "Rollback to Revision", "Confirmation required", "command", "system rollback"),
         ("back", "Back", "", "back", None),
     ),
-    "server.system.certificates": (
-        ("certificate_status", "Certificate Status", "Show the configured certificate and its validity.", "command", "system certificate status"),
-        ("certificate_preflight", "Check Prerequisites", "Check DNS, port and configuration prerequisites before issuance.", "command", "system certificate preflight"),
-        ("certificate_issue", "Issue Certificate", "Request and install a certificate for the configured hostname.", "command", "system certificate issue"),
-        ("certificate_import", "Import Certificate", "Install a certificate and matching private key from local files.", "workflow", "import_mcp_certificate"),
-        ("certificate_renew", "Renew Certificate", "Renew the certificate for the configured hostname.", "command", "system certificate renew"),
-        ("back", "Back", "", "back", None),
-    ),
-    "server.system.settings": (
-        ("server_show_settings", "Show current Server settings", "Inspect configured endpoints, hostnames and port range.", "command", "system status"),
-        ("server_set_public", "Remote Service public hostname", "Set the public FQDN used by Remote Service endpoints.", "workflow", "set_public_hostname"),
-        ("server_set_bootstrap", "Bootstrap hostname", "Set the hostname used by the Zero-Touch bootstrap endpoint.", "workflow", "set_bootstrap_hostname"),
-        ("back", "Back", "", "back", None),
-    ),
     "server.system.backup": (
         ("server_bak_create", "Create backup", "Create a consistent backup of Server configuration and state.", "command", "system backup"),
         ("server_bak_restore", "Restore backup", "First validate read-only: system backup validate <PATH>", "workflow", "restore_backup"),
@@ -2547,6 +2340,8 @@ NAVIGATION_TREE = {
         ("server_upd_product", "Update Data Relay Link", "Download and install a verified Data Relay Link update.", "command", "system update product"),
         ("server_upd_upstream", "Check upstream relay-engine release", "Check the available upstream Relay Engine release without installing it.", "command", "system update check-engine"),
         ("server_upd_engine", "Update Relay Engine (FRP)", "Download and install a verified Relay Engine update.", "command", "system update engine"),
+        ("server_upd_check_rollback", "Check return to the earlier version", "Read-only: can this Server return to the version before its last update?", "command", "system update check-rollback"),
+        ("server_upd_rollback", "Return to the earlier version", "Return to the version before the last update; asks first and restarts the services.", "command", "system update rollback"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.diagnostics": (
@@ -2756,23 +2551,6 @@ def _guided_menu_key(role):
     return _nav_key_for_role(role)
 
 
-def _guided_menu_sections(role):
-    key = _guided_menu_key(role)
-    entries = navigation_entries(key)
-    yield None, tuple((a, label, desc) for a, label, desc, _k, _t in entries)
-
-
-def guided_menu_entries(role):
-    """Ordered guided-menu rows for role: list of (n, action_id, label, hint)."""
-    rows = []
-    n = 0
-    for _category, entries in _guided_menu_sections(role):
-        for action_id, label, hint in entries:
-            n += 1
-            rows.append((n, action_id, label, hint))
-    return rows
-
-
 def render_guided_menu(role):
     """Text block for the numbered guided menu (root domains only)."""
     key = _guided_menu_key(role)
@@ -2782,14 +2560,6 @@ def render_guided_menu(role):
         "Agent Host" if key == "client" else "DRLink Server"
     )
     return render_navigation_menu(key, title=title)
-
-
-def guided_menu_action(role, choice):
-    """Resolve a numeric root-menu choice to action_id, or None."""
-    resolved = navigation_resolve(_guided_menu_key(role), choice)
-    if not resolved:
-        return None
-    return resolved[0]
 
 
 # Resource-domain grouping for large Tab / context candidate lists.

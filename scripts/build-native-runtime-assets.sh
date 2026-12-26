@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the bounded Rust runtime libraries for this host with the pinned toolchain.
+# Build the Rust runtime libraries for macOS with the pinned toolchain.
+# The Linux programs come from build-native-linux-assets.py.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -20,7 +21,7 @@ target="${DRLINK_NATIVE_TARGET:-$host_target}"
   exit 1
 }
 case "$target" in
-  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin|x86_64-apple-darwin) ;;
+  aarch64-apple-darwin|x86_64-apple-darwin) ;;
   *) echo "ERROR: unsupported native runtime packaging target: $target" >&2; exit 1 ;;
 esac
 linker="${DRLINK_NATIVE_LINKER:-cc}"
@@ -31,23 +32,14 @@ cargo +1.75.0 build --release --locked --target "$target" \
 cargo +1.75.0 build --release --locked --target "$target" \
   --manifest-path native/drlink-mcp-runtime/Cargo.toml
 
-case "$target" in
-  *apple-darwin) extension=dylib ;;
-  *) extension=so ;;
-esac
+extension=dylib
 out="lib/native/$target"
 mkdir -p "$out"
 install -m 0644 "native/drlink-egress/target/$target/release/libdrlink_egress.$extension" \
   "$out/libdrlink_egress.$extension"
 install -m 0644 "native/drlink-mcp-runtime/target/$target/release/libdrlink_mcp_runtime.$extension" \
   "$out/libdrlink_mcp_runtime.$extension"
-if [[ "$target" == *apple-darwin ]]; then
-  "${DRLINK_NATIVE_STRIP:-strip}" -S \
-    "$out/libdrlink_egress.$extension" "$out/libdrlink_mcp_runtime.$extension"
-else
-  "${DRLINK_NATIVE_STRIP:-strip}" --strip-unneeded \
-    "$out/libdrlink_egress.$extension" "$out/libdrlink_mcp_runtime.$extension"
-fi
+"${DRLINK_NATIVE_STRIP:-strip}" -S "$out/libdrlink_egress.$extension" "$out/libdrlink_mcp_runtime.$extension"
 
 python3 - "$out/runtime-build.json" "$target" "$rust_info" \
   "$linker" "$linker_version" <<'PY'
@@ -79,6 +71,7 @@ payload = {
         "drlink-egress": digest("native/drlink-egress/Cargo.lock"),
         "drlink-mcp-runtime": digest("native/drlink-mcp-runtime/Cargo.lock"),
     },
+    "executables": {},
     "libraries": {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(output.parent.glob("libdrlink_*"))

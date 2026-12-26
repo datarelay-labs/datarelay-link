@@ -5,7 +5,7 @@
 # METADATA_PATHS set in scripts/generate-sbom.py.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-RELEASE_METADATA_RE='^(SHA256SUMS|SOURCE_STAMP|release-manifest\.json|dist/sbom\.spdx\.json|run-logs/)'
+RELEASE_METADATA_RE='^(SHA256SUMS(\.sig)?|SOURCE_STAMP|release-manifest\.json|dist/sbom\.spdx\.json|run-logs/)'
 if [[ ! -f SHA256SUMS ]]; then
   echo "ERROR: SHA256SUMS missing" >&2
   exit 1

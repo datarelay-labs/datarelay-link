@@ -15,8 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # Backend tools whose public CLI must reverse-map into the catalog.
 BACKEND_TOOLS = (
-    ("tools/frp-release-client", "client release"),
-    ("tools/frp-revoke-client", "client revoke"),
     ("tools/frp-create-client", "enrollment create"),
 )
 
@@ -90,20 +88,22 @@ class BackendCatalogReverseParityTests(unittest.TestCase):
         present = sorted(p for p in forbidden if covered(p))
         self.assertEqual(present, [], msg="obsolete catalog paths still present: %s" % present)
 
-    def test_force_exposed_where_needed(self):
-        # Current surface uses unset client / revoke via control-plane paths.
-        # Keep --force discoverable on any remaining release/revoke catalog rows.
-        found = []
-        for cmd in self.cat.COMMANDS:
-            path = "/".join(cmd["path"])
-            if "release" in path or ("revoke" in path and "credential" not in path):
-                found.append(cmd)
-                flags = set(self.cat.flag_names(cmd["flags"], include_hidden=True))
-                if "--force" in flags or "--yes" in flags:
-                    return
-        # No dedicated release/revoke rows is acceptable after public surface
-        # consolidation onto unset client / control plane.
-        self.assertTrue(True)
+    def test_yes_and_the_question_belong_together(self):
+        """--yes answers a question, so it is taken by the commands that ask one, and by no other."""
+        only_in_a_terminal = {"system restore", "system uninstall", "system update rollback", "system execution"}
+        # Settings that go back to their default value; nothing that others use is removed.
+        settings = {"unset mcp-server", "unset server", "unset proxy"}
+        asking = 0
+        for row in self.cat.COMMANDS:
+            path = " ".join(row["path"])
+            asks = row["confirmation"] != "none"
+            asking += asks
+            with self.subTest(command=path):
+                self.assertEqual(self.cat.accepts_yes(row), asks and path not in only_in_a_terminal)
+                self.assertNotIn("--force", self.cat.flag_names(row["flags"], include_hidden=True))
+                if path.startswith("unset ") and path not in settings or path.endswith(" revoke"):
+                    self.assertTrue(asks, "it removes something without asking")
+        self.assertGreater(asking, 20)
 
     def test_create_client_backend_is_not_public_catalog(self):
         # Greenfield v2.4 exposes enrollment through canonical positional

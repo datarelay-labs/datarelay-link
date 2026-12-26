@@ -3,6 +3,10 @@
 > **Status:** v2.4 development operator guide
 > **Authority:** `VERSION_POLICY.md` is normative for version, channel, tag, and provenance behavior.
 
+## Native Runtime migration/rollback (expanded NRA)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) preserves installed identity, service reservations, trust, policy/SQLite/nonce/job state and public interfaces across the first-batch Egress/MCP/POSIX helpers and additional Egress setup, Management/Agent transport, File/Process Worker and FRP Access transport. Reuse the existing package/provenance and managed-file transaction/rollback contracts; ensure existing supported OS and mixed-version behavior, verified artifact selection and no silent downgrade after a failed native exchange. Do not alter TLS roles, identity, public ports, credential scope or Windows recovery. Grant Relay and full Windows rewrite remain conditional. Refresh native assets/package once after all admitted source changes, then verify native install/upgrade/rollback, exact-source lifecycle, security, load and acceptance. Development package `c1414072` is prior first-batch evidence, not current final qualification or installed activation.
+
 ## 1. Product and Relay Engine versions are separate
 
 ```text
@@ -52,8 +56,7 @@ must agree with `SHA256SUMS` before the bundle can execute.
 
 If the Server-local qualified artifact path is missing, invalid, or inconsistent,
 the update fails closed. It does not silently fall back to a public GitHub
-artifact. Explicit engineering update URL overrides remain a separate
-compatibility/testing mechanism rather than the normal operator workflow.
+artifact, and an Agent ignores a different download address from its environment.
 
 ### Windows product update from verified source
 
@@ -127,11 +130,11 @@ re-enroll to repair a software update: the first-time installer rejects an
 already enrolled Agent Host, and uninstall removes local identity/configuration.
 The Relay Engine remains a separate `system update engine` operation.
 
-### Mandatory Agent update and repair egress (target)
+### Agent update and repair through the Server
 
 **Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust.
 
-Existing Agent `system update product` and `system update engine` retain their grammar, source pinning and verification. Use existing Agent identity for a short-lived installation/update Egress grant when dependencies require external downloads, and the Agent-local customer proxy for all DRLink management/artifact/control traffic. Existing Server-local artifact delivery remains authoritative; no new package verification/cache/mirror or direct upstream fallback. Persist proxy selection through upgrade/rollback and service regeneration, with no re-enrollment or endpoint changes; older Agent state defaults to direct. Grant and temporary package-manager settings are cleaned up on success/failure/expiry. Apply the same rule to repair, partial installation recovery and reinstall, including legacy recovery guidance and normal explicit external download overrides. Keep verified local/offline operator-supplied artifacts as a separate no-network recovery path, not a public-download fallback. Preserve rollback and identity, do not silently change trust/endpoint. Server self-update behavior unchanged. Pending IE/AP qualification.
+Existing Agent `system update product` and `system update engine` retain their grammar, source pinning and verification. Use existing Agent identity for a short-lived installation/update Egress grant when dependencies require external downloads, and the Agent-local customer proxy for all DRLink management/artifact/control traffic. Existing Server-local artifact delivery remains authoritative; no new package verification/cache/mirror or direct upstream fallback. Persist proxy selection through upgrade/rollback and service regeneration, with no re-enrollment or endpoint changes; older Agent state defaults to direct. Grant and temporary package-manager settings are cleaned up on success/failure/expiry. Apply the same rule to repair, partial installation recovery and reinstall, including legacy recovery guidance. Keep verified local/offline operator-supplied artifacts as a separate no-network recovery path, not a public-download fallback. Preserve rollback and identity, do not silently change trust/endpoint. Server self-update behavior unchanged.
 
 ## 4. Development and pre-release updates
 
@@ -158,7 +161,9 @@ release provenance
 
 A normal update must not require re-enrollment unless the release explicitly documents an incompatible migration.
 
-The planned [Rust Native Universal MCP migration](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) additionally preserves current AI identities, credentials and revocations, pending approvals, permissions, durable job records, audit and the public MCP issuer/resource, TLS certificates and unrelated Nginx virtual hosts. Verify actual previous-artifact upgrade, restart and rollback on compatible current state; do not restore stale token or policy snapshots over new activity. Remove the obsolete Python public MCP server and selectors only after qualified parity; rollback uses the verified prior artifact, not a parallel live legacy server. Keep required data migrations and unrelated Agent/egress fallback behavior. Drain or explicitly cancel transient Server-local running jobs before service cutover; preserve the existing restart/ownership semantics (old transient job IDs are not portable). Do not replay interrupted commands or report fabricated success; record incomplete output and reconcile durable Managed Host jobs using the existing recovery contract.
+Server project update carries a verified Native MCP execution approval into the protected local approval record: only when the operator-applied managed profile is unmodified, its newest rollout receipt is still `applied`, the accounts still exist with the same UID and the approving AI Access rules are currently effective (enabled, unexpired, identity active). Exactly the same account set, roots, default directory and administrative intent are approved and exactly those effective rules are bound to the legacy account; nothing is inferred or widened. A present record (approved or withdrawn), missing/rolled-back/mismatched evidence, an expired or revoked grant or any conflict creates nothing and prints `EXECUTION_APPROVAL_OWNER_ACTION`; the owner then runs `sudo drlink system execution configure`. The migration is the last mutation of the update; the software-rollback snapshot of that same update may undo only the approval it created (owner-private `execution-migration.json`), never a reapproved, withdrawn or foreign generation.
+
+Since v2.4 the public MCP service is the native `drlink-mcp-server`; the Python MCP server is gone. An update keeps AI identities, credentials and revocations, pending approvals, permissions, durable job records, audit records, the public MCP address and its TLS certificate, and unrelated Nginx virtual hosts. A rollback returns to the verified previous artifact. Commands that ran on the Server itself end with the service; they are recorded as not finished, never as successful, and are not run again. Jobs of Managed Hosts continue.
 
 ## 6. Control-plane migration
 
@@ -204,6 +209,11 @@ If automatic restoration is incomplete, the product must report that truthfully 
 
 Rollback/restore is a configuration mutation and remains subject to validation and security-impact rules.
 
+Update the Server first and the Agents once the Server is to stay. An updated Agent takes no AI work from a Server
+whose version does not name the approved account of each command: after such a Server is rolled back, AI commands to
+that Agent end as timed out, and the Agent logs `Server has no compatible account-bound claim receipt`. Ports keep
+working. Update the Server again, or install the previous version on that Agent as well.
+
 ## 9. Relay Engine upgrade
 
 Relay Engine is the pinned upstream `fatedier/frp` dependency.
@@ -215,3 +225,17 @@ Relay Engine is the pinned upstream `fatedier/frp` dependency.
 Stable publication requires the exact qualified HEAD, immutable tag, immutable artifacts, checksums, release manifest, release notes, and required E2E evidence.
 
 If product/dependency/generated release bytes change after final qualification, qualification must be repeated according to `RELEASE_CHECKLIST.md`.
+
+## UEI migration, downgrade and restore floor (target)
+
+Version negotiation and persisted state must deny incompatible or unconfigured AI execution on both Server and Agent, including an old installed executor, restored backup and supported rollback. Legacy root/SYSTEM or old admin permission alone never creates a new account grant. Preserve identities, policy and Remote/Internet Access; compare exact previous/proposed approved account state and invalidate stale grants. Drain/revoke tracked jobs before unsafe migration, verify recovery identity and never replay an uncertain command. Reject rollback/restore that cannot maintain the floor rather than silently allowing inherited privilege. Native installed upgrade/downgrade/backup/restore qualification is required before UEI activation.
+
+## Services without root
+
+This release creates the system accounts that [SECURITY.md](SECURITY.md#accounts-of-the-server-and-agent-services)
+lists and restarts the affected services once. Port connections through FRPS end at that restart and Agents
+reconnect by themselves. A rollback puts the previous units back; the accounts stay and are unused.
+
+While web publishing is enabled, an update restarts the authority and the manager and leaves the relay running unless
+its program changed, so published connections stay. Replacing the software by a version that does not know web
+publishing is refused until `set server web-publishing disabled`.

@@ -3,6 +3,32 @@
 This repository follows the canonical Engineering System:
 https://github.com/datarelay-labs/engineering-system
 
+
+## Integrated Native Runtime architecture execution (owner decision 2026-12-13)
+
+For the Link NRA-0–6 roadmap in `docs/DATA_RELAY_ROADMAP.md` and #302, treat NRA-0–5 as one integrated improvement batch, not separate full-test or release cycles. At a safe checkpoint, reconcile existing #347/#339/#332/#328 work and architecture boundaries once; preserve current workers and frozen candidates. Resolve conditional scope early, implement all admitted improvements, run targeted deterministic tests and affected security/contract regressions during development, and retain incremental commits. Complete one consolidated audit/fix pass before freezing the integrated candidate for NRA-6. Do not rerun whole-product regression, soak or Full User E2E after each NRA subtask. Required exact-HEAD, native-host, security, release and two same-HEAD complete Full Real E2E PASS gates remain mandatory; candidate changes require applicable requalification. No scope/permission/production/release expansion. Existing explicitly requested independent E2E tasks remain governed by their own contracts; this scheduling rule is for NRA development, not a reason to block them.
+
+## Rust implementation-first execution (owner decision 2026-12-14)
+
+For the admitted NRA workstream, complete all outstanding selected Rust runtime implementation and integration before entering performance tuning or the consolidated qualification campaign. Do not alternate small performance experiments, full regression, artifact rebuilds and new porting work. During implementation, use incremental source commits, compilation and the minimum affected deterministic interface/security tests needed to establish correctness. Existing in-flight CI may finish; triage and record its results, fix blocking defects in the implementation batch, and defer expensive reruns until the integrated candidate. Once the native implementation inventory is closed, reconcile packaging/provenance once, run consolidated functional/security/compatibility/performance tests, fix and tune from measured failures, then execute exact-HEAD platform, soak and public acceptance. Retain existing rollback paths and Python authority; this changes sequencing, not permission, release, security or scope boundaries. Do not claim native completion from a library or unintegrated PoC.
+
+**Expanded inventory (owner 2026-12-14):** NRA-1A/2A/2B/4A/3A in the canonical roadmap are now the additional implementation batch in the existing NRA worktree. First-batch package c1414072 is prior exact-source evidence. Do not start performance tuning before the selected additional Egress setup, Management/Agent transport, File/Process Worker and FRP Access transport are wired; resolve conditional NRA-5A/4B scope without automatic Windows/TLS rewrite. Use focused compile/contract/security tests and source commits, one integrated audit and package/provenance refresh at freeze, then consolidated qualification. Python single authority, Go FRP, existing rollback and separate owner approval boundaries remain.
+
+## Final Rust scope decision (owner 2026-12-14)
+
+The final Rust source inventory is closed after the additional completeness
+audit and fixes. See `docs/NRA_FINAL_RUST_SOURCE_AUDIT_20261214.md` and the
+canonical roadmap. Do not reopen Port Allocator control logic, SQLite,
+Claim/Completion state, native crypto, nonce management, Grant Relay,
+Windows Executor, official Go FRP or CLI/configuration/install/recovery as
+porting tasks in this cycle. Keep Python as sole control authority and the
+approved existing hybrid transport/compatibility paths. Egress Worker
+activation remains separately qualified; do not silently change defaults.
+Continue integration, development artifacts, correctness/performance and
+installed qualification; fix actual defects within the admitted scope.
+A new migration scope requires an explicit owner decision. Rust source
+closure does not imply latency, CPU, installed or release qualification.
+
 ## Context budget
 
 Always read:
@@ -20,7 +46,7 @@ When resuming, reconcile current owner intent, priority, dependencies and branch
 
 ## Execution rules
 
-- **Native-only deployment and testing (owner decision 2026-12-12):** use native Server/Agent OS installations and actual VMs only. Do not design, implement, document, schedule or execute Docker, Kubernetes, LXC/LXD or other container-based deployment or test paths, including CI portability matrices. Preserve normal unit tests and native-host regressions. Historical evidence is not a current capability or authorization.
+- **Native-only deployment and testing (owner decision 2026-12-12):** use native Server/Agent OS installations on the hosts the owner registered. Do not design, implement, document, schedule or execute Docker, Kubernetes, LXC/LXD or other container-based deployment or test paths, including CI portability matrices. Preserve normal unit tests and native-host regressions. Historical evidence is not a current capability or authorization.
 
 - For `project.user_facing: true`, require Surface Reconciliation and Full User E2E on the same exact candidate. Before either named gate, read its entire current repository-local contract and execute it as the applicable User/Operator/Admin persona on the actual public surface. Drivers and scripts may support real actions, never substitute synthetic PASS. Follow `standards/USER_ACCEPTANCE.md`; do not restart the complete gate after every individual fix. Close findings with affected reruns, then one fresh complete confirmation.
 - **Next-chat bootstrap fast path:** perform one bounded lookup when resuming durable work. With no ACTIVE packet, inspect current roadmap/Git/PR facts once and enter safe owner-authorized work; create or repair one packet when continuity needs it, not as a permission prerequisite. `NO_ACTIVE_PACKET` is a scheduling input, not a blocker.
@@ -68,9 +94,10 @@ The selected runtime performs implementation, deterministic testing, and termina
 
 ## Public product and user tests
 
-- **Owner product deployment scope (2026-12-06):** Server deployment is native Linux/systemd and Agent deployment uses supported native platforms. Docker/Compose/container deployment is out of product scope, not a later-release deliverable. Do not create or use containers as substitute E2E hosts. Test-only container distro matrices and security fixtures remain test infrastructure and cannot qualify native product behavior.
+- **Owner product deployment scope (2026-12-06):** Server deployment is native Linux/systemd and Agent deployment uses supported native platforms. Docker/Compose/container deployment is out of product scope, not a later-release deliverable. Do not create or use containers as substitute E2E hosts or test infrastructure.
 - Actual installed `drlink help commands` and the tested HEAD define public CLI truth, then the current CLI Master/reference documents. Do not use an old FRP or other-repository copy as a command oracle.
 - `docs/FULL_USER_E2E_SCENARIOS.md` is the authoritative **116-ID** live user contract. An E2E request starts the independent runnable criteria immediately without a prerequisite FCS, global lab readiness or preliminary code audit.
+- **No virtual machines (owner decision 2026-12-24):** never create, download, start or keep a QEMU/KVM or other virtual machine for development or tests, on the development server or on any other host, also not a temporary one. Use the test hosts registered in the SSH Config of the development server. If none of them can run a test, record it as NOT_RUN with the reason; a VM is not a substitute. The runners that GitHub provides for the pull request checks are not meant by this.
 - **Owner E2E estate rule (2026-12-06):** use only existing explicit SSH Config aliases mapped to test roles in the private inventory. No Docker/Podman/LXC/LXD, container/sandbox replacement, new VM/cloud host or container runtime installation for E2E. Finish started scenarios, clean/reset/reinstall disposable test fixtures and reuse them; busy/dirty hosts are not missing hosts. Independent lanes run concurrently; shared resource conflicts queue. No preparation backup, snapshot, restore of old test state or repeated approval on designated disposable test hosts. Keep actual product backup/restore and security assertions, management access, unrelated owners/evidence and current tool/platform enforcement.
 - **Finish-first without global stops:** use the ordered dependency flow in the common E2E procedure; queue conflicting shared-state operations, run independent eligible work, retain existing working setup when suitable, and clean/reuse on handoff. Busy resources are scheduling work, not missing hosts. A bookkeeping failure or unrelated pending requirement does not stop real independent actions; repair the ledger from actual receipts. Strict evidence and release checks apply at completion, not as additional launch gates.
 - For E2E, do not run separate connection/reachability, SSH host-key, port, ping, or readiness preflight probes. Use the configured SSH settings and start actual scenario actions directly; record errors only from those actions and continue independent work. Preserve normal security enforcement and actual product security test criteria.
@@ -93,3 +120,7 @@ The selected runtime performs implementation, deterministic testing, and termina
 Retained AI/MCP behavior is audited only where applicable by `docs/FULL_USER_E2E_SCENARIOS.md` and `docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md`; there is no separate external AI configuration-adviser command audit.
 `Full User E2E` → `docs/FULL_USER_E2E_SCENARIOS.md`.
 Execute the selected contract rather than creating a new checklist.
+
+## UEI P0 — owner direction 2026-12-16
+
+At the safe integrated checkpoint, UEI-1 precedes UEI implementation. Preserve existing Web/NRA/MCP worktrees and signed scope authority. Follow the canonical roadmap and [document inventory](docs/UEI_DOCUMENT_RECONCILIATION.md); update all affected current docs and public source, explicitly distinguish historical contracts, verify parity before design freeze and after implementation. No competing engine, root fallback, service-account workaround, speculative generated capability, production/account change or release. Reuse the existing execution authority and native workers. Do not claim UEI complete on source-only evidence.

@@ -19,6 +19,7 @@ import drlink_rule_expiry as rx  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 import drlink_v24_cli as v24cli  # noqa: E402
 from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 
 T0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
 EXP = "2026-12-02T12:00:00Z"
@@ -68,7 +69,7 @@ class RemoteInternetOneShot(OneShotExpiryBase):
             v24.set_access_rule(self.plane, "remote", "grant", enabled=True, oneshot=True)
         self.assertEqual(self._row("policy_rules", "grant")["expires_at"], EXP)
         with mock.patch.object(rx, "utcnow", return_value=T0):
-            v24.set_access_rule(self.plane, "remote", "grant", expires="never", oneshot=True)
+            v24.set_access_rule(self.plane, "remote", "grant", expires="never", oneshot=True, confirm=True)
         self.assertIsNone(self._row("policy_rules", "grant")["expires_at"])
 
     def test_invalid_expiry_changes_nothing(self):
@@ -114,7 +115,7 @@ class RemoteInternetOneShot(OneShotExpiryBase):
             self._make("remote", expires="1h")
         later = T0 + timedelta(hours=3)
         with mock.patch.object(rx, "utcnow", return_value=later):
-            v24.set_access_rule(self.plane, "remote", "grant", expires="2h", oneshot=True)
+            v24.set_access_rule(self.plane, "remote", "grant", expires="2h", oneshot=True, confirm=True)
             got = self.plane.evaluate_remote_access("198.51.100.9", "lan", "tcp", 22)
         self.assertEqual(got["action"], "ALLOW")
 
@@ -144,7 +145,9 @@ class CliGrammar(OneShotExpiryBase):
                       "expires", "2026-12-02T21:00:00+09:00")
         self.assertEqual(self._row("policy_rules", "r1")["expires_at"], EXP)
         with mock.patch.object(rx, "utcnow", return_value=T0):
-            rc, text = self._set("remote-access", "r1", "expires", "never")
+            with mock.patch.object(v24cli, "_confirmed", return_value=True), \
+                    mock.patch("drlink_control_cli._confirm_from_stdin", return_value=True):
+                rc, text = self._set("remote-access", "r1", "expires", "never")
         self.assertEqual(rc, 0, text)
         self.assertIsNone(self._row("policy_rules", "r1")["expires_at"])
 
@@ -186,7 +189,7 @@ class AiOneShot(OneShotExpiryBase):
             v24.set_ai_access_rule(self.plane, "ai-grant", enabled=True, oneshot=True)
         self.assertEqual(self._row("ai_policy_rules", "ai-grant")["expires_at"], EXP)
         with mock.patch.object(rx, "utcnow", return_value=T0):
-            v24.set_ai_access_rule(self.plane, "ai-grant", expires="never", oneshot=True)
+            v24.set_ai_access_rule(self.plane, "ai-grant", expires="never", oneshot=True, confirm=True)
         self.assertIsNone(self._row("ai_policy_rules", "ai-grant")["expires_at"])
 
     def test_ai_invalid_expiry_rejected(self):

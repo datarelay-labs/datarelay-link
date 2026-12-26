@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -74,12 +75,19 @@ def strip_toml_comment(s: str) -> str:
 
 
 def unescape_basic(s: str) -> str:
-    return (
-        s.replace(r'\"', '"')
-        .replace(r'\\', '\\')
-        .replace(r'\n', '\n')
-        .replace(r'\t', '\t')
-    )
+    """TOML basic string, read once from left to right; an unknown escape is an error, not a guess."""
+    known = {'b': '\b', 't': '\t', 'n': '\n', 'f': '\f', 'r': '\r', 'e': '\x1b', '"': '"', '\\': '\\'}
+
+    def value(match):
+        mark = match.group(1)
+        if mark in known:
+            return known[mark]
+        code = int(mark[1:], 16) if len(mark) > 1 else 0xD800
+        if code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF:
+            return chr(code)
+        raise MigrationError('the FRP token in frps.toml has an escape sequence that TOML does not know')
+
+    return re.sub(r'\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.|$)', value, s, flags=re.S)
 
 
 def parse_toml_value(raw: str) -> str:
@@ -187,10 +195,11 @@ def generate_token_bytes() -> bytes:
 
 def ensure_server_token(etc_dir: Path, backup=True):
     etc_dir.mkdir(parents=True, exist_ok=True)
-    backup_path = backup_frps_toml(etc_dir) if backup else None
     token_path = etc_dir / 'server_token'
 
     existing, source, source_path = existing_token_bytes(etc_dir)
+    # Only a file that is not from this product yet needs the copy.
+    backup_path = backup_frps_toml(etc_dir) if backup and source != 'server_token' else None
     before_fp = semantic_fingerprint(existing) if existing is not None else None
 
     if source == 'server_token':

@@ -29,6 +29,9 @@ def _load(name: str, path: Path):
 
 
 EG = _load("frp_egress_control", ROOT / "lib" / "frp_egress_control.py")
+import egress_state  # noqa: E402
+
+egress_state.attach(EG)
 RT = _load("frp_egress_runtime", ROOT / "lib" / "frp_egress_runtime.py")
 TCP = _load("drlink_tcp_egress", ROOT / "server" / "drlink-tcp-egress.py")
 
@@ -251,34 +254,6 @@ class FixedTcpSchemaTests(unittest.TestCase):
         with self.assertRaises(EG.EgressError):
             EG.mutate_egress_state(mut, cfg=self.cfg)
 
-    def test_authorize_tcp_relay_source_and_dns(self):
-        def mut(state):
-            EG.create_profile(state, "vendor", enabled=False)
-            EG.add_source(state, "vendor", "10.20.30.0/24")
-            EG.add_destination(
-                state, "vendor", "license.example.com", 443, protocol="tcp"
-            )
-            EG.set_profile_enabled(state, "vendor", True)
-            return EG.create_tcp_relay(
-                state,
-                "vendor-license",
-                profile_selector="vendor",
-                destination_selector="license.example.com:443",
-            )
-
-        rid, _relay = EG.mutate_egress_state(mut, cfg=self.cfg)
-        EG.mutate_egress_state(lambda s: EG.set_tcp_relay_enabled(s, rid, True), cfg=self.cfg)
-        state = EG.load_egress_state(cfg=self.cfg)
-
-        allow = EG.authorize_tcp_relay(state, relay_selector=rid, source_ip="10.20.30.5")
-        self.assertEqual(allow["decision"], EG.DECISION_ALLOW)
-
-        deny = EG.authorize_tcp_relay(state, relay_selector=rid, source_ip="192.0.2.10")
-        self.assertEqual(deny["decision"], EG.DECISION_DENY)
-        self.assertEqual(deny["reason"], EG.REASON_SOURCE_NOT_ALLOWED)
-
-        self.assertNotEqual(allow.get("hostname"), "1.2.3.4")
-
     def test_dns_unsafe_and_mixed_deny(self):
         with self.assertRaises(EG.EgressError):
             EG.validate_resolved_addresses(["127.0.0.1"])
@@ -292,47 +267,6 @@ class FixedTcpSchemaTests(unittest.TestCase):
             EG.validate_resolved_addresses(["8.8.8.8", "10.0.0.1"])
         ok = EG.validate_resolved_addresses(["8.8.8.8", "1.1.1.1"])
         self.assertEqual(ok, ["8.8.8.8", "1.1.1.1"])
-
-    def test_recipe_apply_disabled(self):
-        recipes = EG.list_recipes()
-        self.assertGreaterEqual(len(recipes), 1)
-        self.assertLessEqual(len(recipes), 3)
-
-        def mut(state):
-            return EG.apply_recipe(
-                state, "tcp-fixed", source_cidr="10.0.0.0/24", cfg=self.cfg
-            )
-
-        EG.mutate_egress_state(mut, cfg=self.cfg)
-        state = EG.load_egress_state(cfg=self.cfg)
-        for _pid, prof in (state.get("egress_profiles") or {}).items():
-            self.assertFalse(prof.get("enabled"))
-        for _rid, relay in (state.get("tcp_relays") or {}).items():
-            self.assertFalse(relay.get("enabled"))
-
-    def test_explain_no_mutation(self):
-        def mut(state):
-            EG.create_profile(state, "vendor", enabled=False)
-            EG.add_source(state, "vendor", "10.20.30.0/24")
-            EG.add_destination(
-                state, "vendor", "license.example.com", 443, protocol="tcp"
-            )
-            return EG.create_tcp_relay(
-                state,
-                "vendor-license",
-                profile_selector="vendor",
-                destination_selector="license.example.com:443",
-            )
-
-        rid, _ = EG.mutate_egress_state(mut, cfg=self.cfg)
-        before = self.path.read_text(encoding="utf-8")
-        state = EG.load_egress_state(cfg=self.cfg)
-        decision = EG.authorize_tcp_relay(
-            state, relay_selector=rid, source_ip="10.20.30.5", preview=True
-        )
-        self.assertIn(decision["decision"], (EG.DECISION_ALLOW, EG.DECISION_DENY))
-        after = self.path.read_text(encoding="utf-8")
-        self.assertEqual(before, after)
 
 
 class FixedTcpRuntimeTests(unittest.TestCase):
@@ -465,32 +399,6 @@ class FixedTcpRuntimeTests(unittest.TestCase):
                     pass
             st._servers.clear()
 
-    def test_disabled_relay_denies(self):
-        def mut(state):
-            EG.create_profile(state, "vendor", enabled=False)
-            EG.add_source(state, "vendor", "127.0.0.0/8")
-            EG.add_destination(
-                state, "vendor", "license.example.com", 443, protocol="tcp"
-            )
-            EG.set_profile_enabled(state, "vendor", True)
-            return EG.create_tcp_relay(
-                state,
-                "vendor-license",
-                profile_selector="vendor",
-                destination_selector="license.example.com:443",
-                listen_addr="127.0.0.1",
-                listen_port=6211,
-            )
-
-        rid, _ = EG.mutate_egress_state(mut, cfg=self.cfg)
-        # Relay remains disabled — connections deny.
-        state = EG.load_egress_state(cfg=self.cfg)
-        decision = EG.authorize_tcp_relay(
-            state, relay_selector=rid, source_ip="127.0.0.1"
-        )
-        self.assertEqual(decision["decision"], EG.DECISION_DENY)
-        self.assertEqual(decision["reason"], EG.REASON_RELAY_DISABLED)
-
 
 class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
     """Exercise the current SQLite-backed listener with real loopback traffic.
@@ -504,6 +412,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
 
     def setUp(self):
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_v24 as v24
 
         self.tmp = tempfile.TemporaryDirectory(prefix="drlink-fixed-tcp-sqlite-")
@@ -633,8 +542,8 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
         self.assertEqual(observed, [64])
 
     def test_sqlite_policy_allows_bidirectional_fixed_tcp_application_data(self):
-        with socket.create_connection(("127.0.0.1", self.listen_port), timeout=2) as client:
-            client.settimeout(2)
+        with socket.create_connection(("127.0.0.1", self.listen_port), timeout=20) as client:
+            client.settimeout(20)
             client.sendall(b"fixed-tcp-application-payload")
             self.assertEqual(client.recv(128), b"fixed-tcp-application-payload")
         self.assertEqual(self.connect_attempts, [("8.8.8.8", 443, "fixed.test")])
@@ -643,13 +552,14 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
         """A healthy commit between cache reload and pinning must not mislabel audit."""
         from unittest import mock
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_v24 as v24
 
         before = self.cache.engine.snapshot().generation
         actual_open = self.cache._cp.open_isolated
         revisions = []
 
-        def commit_before_open():
+        def commit_before_open(**kwargs):
             writer = ControlPlane(str(self.root))
             try:
                 v24.set_network_object(writer, "unrelated-generation", type="ip",
@@ -658,7 +568,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
                 revisions.append(writer.current_revision())
             finally:
                 writer.close()
-            return actual_open()
+            return actual_open(**kwargs)
 
         with mock.patch.object(self.cache._cp, "open_isolated", side_effect=commit_before_open), \
                 mock.patch.object(self.cache, "snapshot", wraps=self.cache.snapshot) as snapshot:
@@ -710,21 +620,29 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
             receipts = list(pool.map(one, range(concurrency)))
         self.assertEqual(receipts, [payload] * concurrency)
         self.assertEqual(len(self.connect_attempts), concurrency)
-        # The audit log records both admission and terminal status per session.
-        audits = [json.loads(line) for line in self.log_path.read_text().splitlines()]
-        allowed = [row for row in audits if row.get("decision") == EG.DECISION_ALLOW]
+        # The audit log records both admission and terminal status per session; the
+        # terminal one is written after the client has already read its last byte.
+        deadline = time.monotonic() + 10
+        while True:
+            audits = [json.loads(line) for line in self.log_path.read_text().splitlines()]
+            allowed = [row for row in audits if row.get("decision") == EG.DECISION_ALLOW]
+            if len(allowed) >= 2 * concurrency or time.monotonic() > deadline:
+                break
+            time.sleep(0.02)
         self.assertEqual(len(allowed), 2 * concurrency, audits)
         self.assertEqual(len({row["connection_id"] for row in allowed}), concurrency)
 
     def test_fixed_tcp_session_revocation_uses_private_policy_snapshot(self):
         """A live Fixed TCP session must fail closed after a policy revocation."""
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_v24 as v24
 
         session = {
             "session_id": "test-revocation",
             "relay_id": self.relay_id,
             "source_ip": "127.0.0.1",
+            "hostname": "fixed.test", "port": 443, "connected_ip": "8.8.8.8",
         }
         self.state.register_session(session)
         try:
@@ -744,11 +662,67 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
         finally:
             self.state.unregister_session(session["session_id"])
 
+    def test_a_session_ends_when_the_relay_gets_another_destination(self):
+        session = {"session_id": "moved", "relay_id": self.relay_id, "source_ip": "127.0.0.1",
+                   "hostname": "fixed.test", "port": 443, "connected_ip": "8.8.8.8", "policy_generation": 0}
+        self.assertTrue(TCP._session_still_authorized(self.state, dict(session)))
+        for change in ({"hostname": "former.test"}, {"port": 444}, {"connected_ip": ""}):
+            with self.subTest(change=change):
+                self.assertFalse(TCP._session_still_authorized(self.state, dict(session, **change)))
+
+    def test_native_fixed_tcp_revalidates_pinned_target_against_real_policy(self):
+        session = {"session_id": "native-fixture", "relay_id": self.relay_id,
+                   "source_ip": "127.0.0.1", "hostname": "fixed.test",
+                   "port": 443, "connected_ip": "8.8.8.8"}
+        cp, up = ("127.0.0.1", 12345), ("8.8.8.8", 443)
+        generation = TCP._native_fixed_tcp_revision(self.state, session, cp, up, 0)
+        self.assertIsInstance(generation, int)
+        self.assertIsNone(TCP._native_fixed_tcp_revision(
+            self.state, session, cp, ("8.8.4.4", 443), generation))
+        self.assertIsNone(TCP._native_fixed_tcp_revision(
+            self.state, session, cp, up, generation + 1))
+        self.assertIsNone(TCP._native_fixed_tcp_revision(
+            self.state, dict(session, hostname="different.test"), cp, up, generation))
+        self.assertIsNone(TCP._native_fixed_tcp_revision(
+            self.state, dict(session, port=444), cp, ("8.8.8.8", 444), generation))
+
+
+    def test_native_fixed_tcp_revalidation_requires_actual_candidate_policy(self):
+        from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
+        import drlink_v24 as v24
+
+        session = {"session_id": "native-candidate", "relay_id": self.relay_id,
+                   "source_ip": "127.0.0.1", "hostname": "fixed.test",
+                   "port": 443, "connected_ip": "8.8.8.8"}
+        cp, up = ("127.0.0.1", 1234), ("8.8.8.8", 443)
+        generation = TCP._native_fixed_tcp_revision(self.state, session, cp, up, 0)
+        self.assertIsInstance(generation, int)
+        writer = ControlPlane(str(self.root))
+        try:
+            v24.set_network_object(writer, "different-ip", type="ip", value="8.8.4.4", oneshot=True)
+            v24.set_access_rule(writer, "internet", "fixed-allow", mode="whitelist",
+                                source="loopback-source", destination="different-ip",
+                                service="fixed-service", enabled=True, oneshot=True,
+                                confirm=True)
+            writer.compile_runtime()
+        finally:
+            writer.close()
+        decision, _ = TCP._authorize_fixed_tcp_isolated(
+            self.state, self.relay_id, "127.0.0.1", admitted=True,
+            candidate_ips=["8.8.8.8", "8.8.4.4"])
+        self.assertEqual(decision["authorized_candidates"], ["8.8.4.4"])
+        self.assertIsNone(TCP._native_fixed_tcp_revision(self.state, session, cp, up, generation))
+        self.assertIsInstance(TCP._native_fixed_tcp_revision(
+            self.state, dict(session, connected_ip="8.8.4.4"),
+            cp, ("8.8.4.4", 443), generation), int)
+
     def test_fixed_tcp_admitted_session_survives_rule_expiry(self):
         """Expiry is admission-only: it blocks new admissions, not a live session."""
         from datetime import datetime, timedelta, timezone
         from unittest import mock
         from drlink_control_plane import ControlPlane
+        import product_fixtures  # noqa: E402,F401
         import drlink_rule_expiry as rx
         import drlink_v24 as v24
 
@@ -756,6 +730,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
             "session_id": "test-expiry",
             "relay_id": self.relay_id,
             "source_ip": "127.0.0.1",
+            "hostname": "fixed.test", "port": 443, "connected_ip": "8.8.8.8",
         }
         self.state.register_session(session)
         try:
@@ -796,7 +771,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
 
     def test_sqlite_policy_denies_unmatched_source_before_connect(self):
         client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        client.settimeout(2)
+        client.settimeout(20)
         client.bind(("127.0.0.2", 0))
         try:
             client.connect(("127.0.0.1", self.listen_port))

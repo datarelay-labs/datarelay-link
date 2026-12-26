@@ -33,7 +33,6 @@ assert_contains "$installer_menu" '5\) Back'
 if grep -q 'Service Profile' <<<"$installer_menu"; then
   fail "current Agent enrollment menu offers retired Service Profile"
 fi
-assert_not_contains "$ROOT/tools/frp-set-client-installer-url" '[Cc]lient installer URL'
 USER_DOCS=(
   "$ROOT/README.md"
   "$ROOT/docs/CLI_REFERENCE.md"
@@ -56,7 +55,6 @@ RUNTIME=(
   "$ROOT/lib/frp_pki.py"
   "$ROOT/lib/frp_zero_touch.py"
   "$ROOT/lib/frp-doctor-common.sh"
-  "$ROOT/tools/frp-server-status"
   "$ROOT/tools/frp-client"
   "$ROOT/server/drlink-server.service"
   "$ROOT/server/drlink-egress.service"
@@ -107,7 +105,6 @@ if grep -qE 'frpctl>|FRP Auto Deploy' <<<"$repl_out"; then
   fail "interactive drlink output leaked legacy branding"
 fi
 
-
 # Expanded surfaces: installers, zero-touch helpers, enrollment CLI text.
 EXTRA_RUNTIME=(
   "$ROOT/install-client.sh"
@@ -138,7 +135,6 @@ assert_not_contains "$ROOT/install-client.sh" 'FRP client setup complete|Your FR
 assert_not_contains "$ROOT/lib/frp-client-common.sh" "FRP Server:"
 assert_not_contains "$ROOT/tools/frp-create-client" "FRP Server:"
 assert_not_contains "$ROOT/install-server.sh" 'FRP Control|Internal FRP backend port|this FRP server|FRP control backend'
-
 
 # Explicit allowlist: internal backend filename and historical migration helpers may mention frpctl.
 # This test fails closed on operator-facing docs/runtime above.

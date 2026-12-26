@@ -7,7 +7,6 @@ import json
 import os
 import resource
 import socket
-import statistics
 import sys
 import tempfile
 import threading
@@ -23,6 +22,9 @@ spec_eg = importlib.util.spec_from_file_location(
 )
 EG = importlib.util.module_from_spec(spec_eg)
 spec_eg.loader.exec_module(EG)
+import egress_state  # noqa: E402
+
+egress_state.attach(EG)
 
 
 def build_client_hello(sni: str) -> bytes:

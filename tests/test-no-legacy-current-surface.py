@@ -312,7 +312,12 @@ class LegacyReintroductionGate(unittest.TestCase):
         for target in ('product', 'engine'):
             result = grammar.match(['system', 'update', target, '--source', '/tmp/verified-candidate'], role='server')
             self.assertEqual(result.get('status'), 'error')
-            self.assertIn('Run:\n  system update %s\n' % target, result['message'])
+            # Audit P0-2: a wrong option on a service-interrupting command never advises the
+            # option-less update (which would run it); it states that nothing changed and
+            # points at the read-only help for that command.
+            self.assertIn('Nothing was changed.', result['message'])
+            self.assertIn('help system update %s' % target, result['message'])
+            self.assertNotIn('Run:\n  system update %s\n' % target, result['message'])
             self.assertNotIn('/tmp/verified-candidate', result['message'])
             self.assertEqual(grammar.match(['system','update',target], role='server')['status'], 'ok')
 
@@ -411,7 +416,7 @@ class LegacyReintroductionGate(unittest.TestCase):
 
     def test_windows_agent_never_creates_or_forwards_ssh_login_metadata(self):
         current_windows = (
-            'windows/lib/FrpDraft.ps1', 'windows/lib/FrpState.ps1',
+            'windows/lib/FrpState.ps1',
             'windows/lib/FrpBootstrap.ps1', 'windows/install-client.ps1',
             'windows/tools/FrpClient.ps1',
         )

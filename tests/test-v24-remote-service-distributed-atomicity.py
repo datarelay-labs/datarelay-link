@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 from drlink_control_db import ControlPlaneError
 from drlink_control_plane import ControlPlane
 import drlink_mgmt_sync as mgmt
+import product_fixtures  # noqa: E402,F401
 import drlink_v24 as v24
 from drlink_v24_bundle import apply_v24_plan, prepare_v24_plan
 import frp_mgmt_auth as MGMT
@@ -462,7 +463,7 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         mismatch = v24.managed_remote_service_failure_explanation(
             self.server, MACHINE, dict(base, reason='PUBLICATION_MISMATCH'))
         self.assertIn('reported this request as applied', mismatch)
-        self.assertIn('show remote-service second-https', mismatch)
+        self.assertIn('show managed-host %s remote-services' % MACHINE, mismatch, 'the Server has no show remote-service')
         self.assertNotIn('rejected', mismatch)
         self.assertNotIn('central-https', mismatch)
         self.assertIsNone(v24.managed_remote_service_failure_explanation(

@@ -40,6 +40,16 @@ UNIX_READ_ONLY = (
     'for unit in drlink-client.service drlink-server.service; do '
     'printf "UNIT_%s=" "$unit"; systemctl is-active "$unit" 2>/dev/null || true; done'
 )
+MACOS_READ_ONLY = (
+    'printf "HOST="; hostname; echo ID=macos; printf "VERSION_ID="; sw_vers -productVersion; '
+    'if test -x /usr/local/bin/drlink; then '
+    'echo DRLINK_INSTALLED=YES; sudo -n /usr/local/bin/drlink system version; '
+    'else echo DRLINK_INSTALLED=NO; fi; '
+    'for p in "/Library/Application Support/drlink" /etc/frp /etc/drlink /usr/local/lib/drlink; do '
+    'if test -e "$p"; then printf "STATE_PATH_PRESENT=%s\\n" "$p"; fi; done; '
+    'for plist in /Library/LaunchDaemons/com.datarelay.drlink.*.plist; do '
+    'if test -e "$plist"; then printf "UNIT_%s=registered\\n" "$(basename "$plist" .plist)"; fi; done'
+)
 # Use the official native Windows installation path in docs/WINDOWS_CLIENT.md.
 # A product CLI may not be on PATH, so a where lookup alone is insufficient.
 # Read-only over the assigned existing Windows SSH alias; never install,
@@ -209,6 +219,9 @@ def classify_host(host: dict, result: subprocess.CompletedProcess, expected_sour
     if (alias == "frp-e2e-windows" or host.get("platform_kind") == "windows") and summary["os_id"] != "windows":
         summary["status"] = "NOT_READY"
         summary["reason"] = "Windows native OS identity unverified by read-only probe"
+    elif host.get("platform_kind") == "macos" and summary["os_id"] != "macos":
+        summary["status"] = "NOT_READY"
+        summary["reason"] = "macOS identity unverified by read-only probe"
     elif summary["probe_failed"]:
         summary["status"] = "NOT_READY"
         summary["reason"] = "Native product service/task enumeration failed"
@@ -255,7 +268,8 @@ def classify_host(host: dict, result: subprocess.CompletedProcess, expected_sour
 def collect_host(host: dict, expected_source: str,
                  phase: str = "PREINSTALL_CLEANROOM", timeout: int = 15) -> dict:
     alias = host["ssh_alias"]
-    command = WINDOWS_READ_ONLY if alias == "frp-e2e-windows" or host.get("platform_kind") == "windows" else UNIX_READ_ONLY
+    command = WINDOWS_READ_ONLY if alias == "frp-e2e-windows" or host.get("platform_kind") == "windows" else (
+        MACOS_READ_ONLY if host.get("platform_kind") == "macos" else UNIX_READ_ONLY)
     # Use only the explicitly allowlisted owner's configured SSH alias.
     # Never override its host-key verification policy: disposable lab aliases
     # may have owner-approved ephemeral-host handling in ~/.ssh/config.

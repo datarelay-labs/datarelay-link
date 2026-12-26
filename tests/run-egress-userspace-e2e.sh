@@ -8,7 +8,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "== userspace Controlled Egress Real E2E =="
 ssh "${SSH[@]}" "$SERVER" 'rm -rf /tmp/frp-egress-user-smoke && mkdir -p /tmp/frp-egress-user-smoke/{lib,server}'
-scp "${SSH[@]}" "$ROOT/lib/frp_egress_control.py" "$SERVER:/tmp/frp-egress-user-smoke/lib/"
+scp "${SSH[@]}" "$ROOT/lib/frp_egress_control.py" "$ROOT/tests/egress_state.py" "$ROOT/tests/egress_state_functions.py" \
+  "$SERVER:/tmp/frp-egress-user-smoke/lib/"
 scp "${SSH[@]}" "$ROOT/server/frp-egress-gateway.py" "$SERVER:/tmp/frp-egress-user-smoke/server/"
 
 ssh "${SSH[@]}" "$SERVER" bash -s <<'REMOTE'
@@ -26,6 +27,7 @@ from pathlib import Path
 root=Path(os.environ['FRP_DEPLOY_TEST_ROOT'])
 spec=importlib.util.spec_from_file_location('eg', root/'usr/local/lib/drlink/frp_egress_control.py')
 eg=importlib.util.module_from_spec(spec); spec.loader.exec_module(eg)
+import sys; sys.path.insert(0, '/tmp/frp-egress-user-smoke/lib'); import egress_state; egress_state.attach(eg)
 path=root/'var/lib/drlink/egress-control.json'
 eg.save_egress_state(eg.empty_egress_state(), path=path)
 def mut(st):

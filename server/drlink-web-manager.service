@@ -1,0 +1,27 @@
+[Unit]
+Description=Data Relay Link web manager
+Requires=drlink-web-manager.socket
+After=drlink-web-manager.socket drlink-frontend.service
+# Keep trying: nobody has to come and start it again.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
+ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink_web_manager.py
+Restart=always
+RestartSec=5
+# Creates the files and starts the services of the unprivileged parts. It has
+# no network access and no request reaches it except over its local socket.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/etc/drlink /etc/systemd/system
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

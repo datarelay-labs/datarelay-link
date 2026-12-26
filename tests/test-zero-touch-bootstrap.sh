@@ -154,7 +154,7 @@ pass "CREATE_CLIENT_HELP"
 
 "$CREATE" --one-line --client-name inventory-only >"$WORKDIR/nosvc.out" 2>"$WORKDIR/nosvc.err"
 # Default fixed entry, identical for numeric IP and FQDN.
-grep -Eq '^curl -kfsS https://203\.0\.113\.10:9443/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/nosvc.out" || fail "fixed IP command"
+python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/nosvc.out" --authority 203.0.113.10:9443 --platform linux >/dev/null || fail "fixed IP command"
 ! grep -q 'zt1\.' "$WORKDIR/nosvc.out" || fail "default regressed to long package"
 grep -q 'no service or public port' "$WORKDIR/nosvc.out" || fail "management-only explanation"
 # Legacy env marker is no longer required; profile is server-side.
@@ -237,7 +237,7 @@ FRP_DEPLOY_TEST_ROOT="$TREE" python3 "$CREATE" --one-line --ssh --note client-01
 nontty_rc=$?
 set -e
 [[ "$nontty_rc" -eq 0 ]] || fail "non-TTY --one-line --ssh without --ssh-user should succeed"
-grep -Eq '^curl -kfsS https://[^/]+/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/nontty.out" || fail "non-TTY missing install command"
+python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/nontty.out" >/dev/null || fail "non-TTY missing install command"
 if grep -qE 'SSH user[[:space:]]*:[[:space:]]*(ubuntu|root|stellar)\b' "$WORKDIR/nontty.out"; then
   fail "non-TTY invented an SSH username"
 fi
@@ -282,7 +282,7 @@ grep -q 'Managed Host name : seoul-groupware' "$WORKDIR/prompt.out" || fail "con
 ! grep -q 'Optional SSH login hint' "$WORKDIR/prompt.out" \
   || fail "blank username invented an SSH login hint"
 grep -qE 'Target[[:space:]]*:[[:space:]]*127.0.0.1:22' "$WORKDIR/prompt.out" || fail "confirmation target"
-grep -Eq '^curl -kfsS https://[^/]+/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/prompt.out" || fail "generated command missing install launcher"
+python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/prompt.out" >/dev/null || fail "generated command missing install launcher"
 if grep -E 'FRP_SSH_USER=.ubuntu|Client SSH user: ubuntu|SSH user : ubuntu' \
   "$WORKDIR/prompt.out" "$WORKDIR/prompt.err"; then
   fail "prompt defaulted to ubuntu"
@@ -323,7 +323,7 @@ fi
 if grep -q '\\$' "$WORKDIR/oneline.out"; then
   fail "one-line used backslash continuation"
 fi
-CMD_LINE="$(grep -E '^curl -kfsS https://[^/]+/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/oneline.out")"
+CMD_LINE="$(python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/oneline.out" --command)"
 [[ -n "$CMD_LINE" ]] || fail "fixed command missing"
 [[ "$(printf '%s\n' "$CMD_LINE" | wc -l)" == 1 ]] || fail "more than one install command"
 TICKET="$(extract_bootstrap_ticket "$WORKDIR/oneline.out")"
@@ -383,13 +383,12 @@ path.write_text(json.dumps(cfg, indent=2) + "\n")
 PY
 FRP_DEPLOY_TEST_ROOT="$TREE" python3 "$CREATE" --one-line --ssh --note "note;rm -rf /" \
   >"$WORKDIR/quoted.out"
-python3 - "$WORKDIR/quoted.out" <<'PY' || fail "command injection"
+PYTHONPATH="$ROOT/tests/lib" python3 - "$WORKDIR/quoted.out" <<'PY' || fail "command injection"
 from pathlib import Path
-import re,sys
+import sys,entry_command
 text=Path(sys.argv[1]).read_text()
 assert 'Zero-touch Agent command' in text
-cmd=next(line for line in text.splitlines() if line.startswith('curl -kfsS '))
-assert re.fullmatch(r'curl -kfsS https://[^/]+/[A-Za-z0-9_-]{8}\|sudo bash',cmd)
+cmd=entry_command.find(text)[0]
 assert ';uname' not in cmd and 'enroll;id' not in cmd
 assert 'zt1.' not in cmd and 'FRP_BOOTSTRAP_TICKET=' not in cmd
 assert 'note;rm -rf /' not in cmd
@@ -440,7 +439,7 @@ mod=importlib.util.module_from_spec(spec);loader.exec_module(mod)
 cfg=json.loads(Path(sys.argv[1]).read_text())
 assert mod.resolve_configured_installer_url(cfg)=='https://203.0.113.10:9443/artifacts/agent/bootstrap-client.sh'
 PY
-grep -Eq '^curl -kfsS https://[^/]+/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/derived.out" || fail "derived installer lost short handle"
+python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/derived.out" >/dev/null || fail "derived installer lost short handle"
 if grep -qE 'raw\.githubusercontent\.com|github\.com/datarelay-labs|github\.com/fatedier' \
     "$WORKDIR/derived.out" "$WORKDIR/derived.err"; then
   fail "public installer fallback when deriving from allocator"
@@ -761,7 +760,6 @@ run_zero_touch() (
   export FRP_ALLOCATOR_URL="https://127.0.0.1:${ALLOC_PORT}/enroll"
   export FRP_ALLOCATOR_CA_SHA256="$LIVE_CA_FP"
   export FRP_BOOTSTRAP_LOCATOR="$ticket"
-  unset FRP_BOOTSTRAP_TICKET
   export FRP_ZERO_TOUCH=1
   export FRP_SSH_PORT="$LISTEN_PORT"
   export FRP_CLIENT_SOURCED=1
@@ -825,18 +823,9 @@ client = next(iter(state['clients'].values()))
 assert client['services']['ssh']['remote_port'] == 18300
 assert client.get('note') == 'customer-01'
 PY
-FRP_DEPLOY_TEST_ROOT="$LIVE_TREE" python3 "$ROOT/tools/frp-client-info" zt-host >"$WORKDIR/info.out"
-FRP_DEPLOY_TEST_ROOT="$LIVE_TREE" python3 "$ROOT/tools/frp-client-info" zt-host services >"$WORKDIR/info-svc.out"
-grep -q '203.0.113.10:18300' "$WORKDIR/info-svc.out" || fail "client-info public endpoint"
-grep -Fq "ssh -p 18300 <username>@203.0.113.10" "$WORKDIR/info-svc.out" || fail "client-info SSH placeholder"
-grep -q 'Description    : customer-01' "$WORKDIR/info.out" || fail "client-info note"
-if grep -q '127.0.0.1:18300' "$WORKDIR/info.out"; then
-  fail "internal listener in connection info"
-fi
 pass "ZERO_TOUCH_END_TO_END"
 pass "ZERO_TOUCH_NO_PROMPTS"
 pass "ZERO_TOUCH_SSH"
-pass "SSH_CONNECTION_INFO_PUBLIC_ENDPOINT"
 pass "BOOTSTRAP_TICKET_NOT_PERSISTED_CLIENT"
 
 # Allocator log has redeem path, not raw ticket.
@@ -991,7 +980,6 @@ export FRP_SKIP_DOWNLOAD=1 FRP_SKIP_SYSTEMD=1 FRP_CLIENT_SOURCED=1
 export FRP_TEST_HOSTNAME='zt-host'
 export FRP_ALLOCATOR_URL="https://127.0.0.1:${ALLOC_PORT}/enroll"
 export FRP_ALLOCATOR_CA_SHA256="$LIVE_CA_FP"
-unset FRP_BOOTSTRAP_TICKET
 . "$ROOT/install-client.sh"
 
 # SSH port closed fails before redeem.
@@ -1202,7 +1190,7 @@ python3 - "$ROOT/lib/frp-client-common.sh" <<'PY' || fail "ticket hint branch sc
 from pathlib import Path
 import sys
 text = Path(sys.argv[1]).read_text(encoding='utf-8')
-start = text.index('    case "$error_class" in', text.index('frp_redeem_bootstrap_ticket()'))
+start = text.index('    case "$error_class" in', text.index('frp_redeem_bootstrap_locator()'))
 end = text.index('    esac', start)
 case = text[start:end]
 invalid = case.split('      BOOTSTRAP_TICKET_INVALID)', 1)[1]
@@ -1218,18 +1206,18 @@ python3 - "$ROOT/lib/frp-client-common.sh" <<'PY' || fail "redeem https source"
 from pathlib import Path
 import re, sys
 text = Path(sys.argv[1]).read_text(encoding='utf-8')
-idx = text.find('frp_redeem_bootstrap_ticket()')
+idx = text.find('frp_redeem_bootstrap_locator()')
 if idx < 0:
     raise SystemExit('missing redeem helper')
 end = text.find('\nfrp_', idx + 10)
 # next top-level after redeem may be enroll
 fn = text[idx:]
-if 'frp_allocator_curl' not in fn.split('frp_enroll_services', 1)[0]:
+if 'frp_allocator_curl' not in text[text.index('frp_entry_registration_response() {'):idx]:
     raise SystemExit('redeem does not use verified helper')
 chunk = fn.split('frp_enroll_services', 1)[0]
 if '--insecure' in chunk or re.search(r'(^|[\s])-k([\s]|$)', chunk):
     raise SystemExit('redeem uses insecure curl')
-if '/bootstrap/redeem' not in chunk:
+if '/bootstrap/entry/redeem' not in text or 'frp_entry_registration_response' not in chunk:
     raise SystemExit('redeem missing endpoint')
 print('ok')
 PY

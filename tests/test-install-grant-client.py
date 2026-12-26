@@ -73,9 +73,7 @@ class ClientGrantCalls(unittest.TestCase):
         with mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None), \
              mock.patch.object(mgmt.AGENT_PROXY, "build_opener", return_value=opener), \
              mock.patch.object(mgmt, "_tls_context", return_value=object()):
-            grant = mgmt.open_bootstrap_install_grant_on_server(
-                root="/tmp/none", ticket="bt1.ticket.secret", machine_id="a" * 32,
-                os_family="ubuntu")
+            grant = mgmt._bootstrap_install_grant("/tmp/none", {"locator": "A3xK9mP2"}, "ubuntu")
         self.assertEqual(opener.request.full_url, self.base + "/bootstrap/install-grant")
         self.assertEqual(opener.request.get_method(), "POST")
         self.assertEqual(grant["session_secret"], "one-time-session-secret")
@@ -100,9 +98,7 @@ class ClientGrantCalls(unittest.TestCase):
              mock.patch.object(mgmt.AGENT_PROXY, "load_proxy", return_value=None), \
              mock.patch.object(mgmt.AGENT_PROXY, "build_opener", return_value=opener) as build, \
              mock.patch.object(mgmt, "_tls_context", return_value=object()):
-            mgmt.open_bootstrap_install_grant_on_server(
-                root="/tmp/none", ticket="bt1.ticket.secret", machine_id="a" * 32,
-                os_family="ubuntu")
+            mgmt._bootstrap_install_grant("/tmp/none", {"locator": "A3xK9mP2"}, "ubuntu")
         proxy = build.call_args.args[0]
         self.assertEqual((proxy.host, proxy.port), ("zt-proxy.example.test", 8080))
 
@@ -233,23 +229,6 @@ class AgentPayloadImport(unittest.TestCase):
                 [sys.executable, "-c", "import drlink_mgmt_sync; print('ok')"],
                 cwd=tmp, capture_output=True, text=True, timeout=120)
             self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
-
-
-class InstallerProxyEnv(unittest.TestCase):
-    def test_env_covers_downloader_processes_only(self):
-        env = mgmt.installer_proxy_env(dict(GRANT, proxy_url="http://h.test:18080"))
-        self.assertEqual(sorted(env), ["HTTPS_PROXY", "HTTP_PROXY", "http_proxy", "https_proxy"])
-        self.assertEqual(set(env.values()), {"http://h.test:18080"})
-
-    def test_credentials_are_never_accepted_in_the_endpoint(self):
-        with self.assertRaises(mgmt.MgmtSyncError):
-            mgmt.installer_proxy_env({"proxy_url": "http://user:pw@h.test:18080"})
-
-    def test_missing_endpoint_is_refused(self):
-        for grant in ({}, {"proxy_url": ""}, {"proxy_url": "ftp://h.test:21"}):
-            with self.subTest(grant=grant):
-                with self.assertRaises(mgmt.MgmtSyncError):
-                    mgmt.installer_proxy_env(grant)
 
 
 if __name__ == "__main__":

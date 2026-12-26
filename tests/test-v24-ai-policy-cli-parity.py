@@ -125,7 +125,7 @@ class AccessPolicyDispatch(unittest.TestCase):
             "ssh",
             "enabled",
         )
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
         self.assertIn("mode blacklist|whitelist", err)
         self.assertIn("No changes were applied", err)
         self.assertIsNone(self.plane._get_rule("remote", "first-rule"))
@@ -145,7 +145,7 @@ class AccessPolicyDispatch(unittest.TestCase):
             "https",
             "enabled",
         )
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
         self.assertIn("mode whitelist", err)
         self.assertNotIn("blacklist|whitelist", err)
         self.assertIsNone(self.plane._get_rule("internet", "first-rule"))
@@ -357,7 +357,7 @@ class AccessPolicyDispatch(unittest.TestCase):
             "admin-source",
             "enabled",
         )
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
         self.assertIn("No changes were applied", err)
         self.assertIsNone(self.plane._get_rule("remote", "broken"))
         self.assertEqual(self.plane.current_revision(), rev)
