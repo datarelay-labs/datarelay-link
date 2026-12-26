@@ -17,6 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "tests")]
 import drlink_ai_access_setup as access  # noqa: E402
+import drlink_ai_readiness as readiness  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 import drlink_v24_cli as cli  # noqa: E402
 import drlink_v24_wizard as wizard  # noqa: E402
@@ -94,8 +95,8 @@ class Setup(unittest.TestCase):
         return self.plane.conn.execute("SELECT * FROM ai_policy_rules WHERE name=?", (name,)).fetchone()
 
     def decide(self, identity, host, capability, operand=None, **extra):
-        client = next((c for n, c in access.managed_hosts(self.plane) if n == host), None)
-        approved = access.reported_profile(client)
+        client = next((c for n, c in readiness.managed_hosts(self.plane) if n == host), None)
+        approved = readiness.reported_profile(client)
         return v24.resolve_ai_execution_grant(self.plane, identity=identity, destination=host, capability=capability, operand=operand,
                                               local_accounts=list(approved["accounts"]) if approved else [], approved_profile=approved, **extra)
 
@@ -157,7 +158,7 @@ class Flow(Setup):
         self.assertEqual(self.decide("codex", "test02", "exec", "/home/dev")["action"], "ALLOW")
         access._group_tool(self.plane, "remove-member", B, group)
         self.assertEqual(self.decide("codex", "test02", "exec", "/home/dev")["action"], "DENY")
-        self.assertIn("It is not in the group of Rule codex-group-a-run", access.explain_denial(self.plane, "codex", "test02"))
+        self.assertIn("It is not in the group of Rule codex-group-a-run", readiness.explain_denial(self.plane, "codex", "test02"))
         self.assertEqual(self.rule("codex-group-a-run")["row_version"], version)
 
     def test_cancel_and_back_store_nothing(self):
@@ -182,7 +183,7 @@ class Flow(Setup):
         v24.set_permission_object(self.plane, "profile-read-only", permissions=["host-info"], oneshot=True)
         self.guided(["1", "3", "1", "1", "1"])
         self.assertEqual(sorted(v24.expand_permissions(self.plane, "profile-read-only")), ["host-info"])
-        self.assertEqual(sorted(v24.expand_permissions(self.plane, "profile-read-only-2")), sorted(access.READ_ONLY))
+        self.assertEqual(sorted(v24.expand_permissions(self.plane, "profile-read-only-2")), sorted(readiness.READ_ONLY))
         # What broadens access asks once more after the Review
         code, text = self.guided(["2", "3", "2", "1", "y"], name="codex-test01-read")
         self.assertEqual(code, 0, text)
@@ -193,7 +194,7 @@ class Flow(Setup):
 class Readiness(Setup):
     def test_it_agrees_with_the_real_decision_in_every_combination(self):
         profiles = {"ordinary": profile(account("dev", 1000)), "admin": profile(account("root", 0, "/root", admin=True)), "none": None}
-        permissions = {"read": access.READ_ONLY, "run": access.READ_ONLY | {"command-exec"}, "info": {"host-info"}}
+        permissions = {"read": readiness.READ_ONLY, "run": readiness.READ_ONLY | {"command-exec"}, "info": {"host-info"}}
         for key, wanted in permissions.items():
             v24.set_permission_object(self.plane, "p-" + key, permissions=sorted(wanted), oneshot=True)
         self.host(A, "test01")
@@ -207,9 +208,9 @@ class Readiness(Setup):
             v24.set_ai_access_rule(self.plane, "matrix", mode="whitelist", source="codex", destination="test01", permission="p-" + key,
                                    paths=paths, execution=execution, enabled=True, oneshot=True, confirm=True)
             self.approve(A, approved)
-            entry, = access.rule_readiness(self.plane, self.rule("matrix"))
+            entry, = readiness.rule_readiness(self.plane, self.rule("matrix"))
             if key == "info":       # needs no account; the inventory answers it
-                self.assertEqual(entry["state"], access.READY)
+                self.assertEqual(entry["state"], readiness.READY)
                 v24.unset_ai_access_rule(self.plane, "matrix", confirm=True)
                 continue
             capability, operand = ("exec", None) if key == "run" else ("list_processes", None)
@@ -218,7 +219,7 @@ class Readiness(Setup):
             decision = self.decide("codex", "test01", capability, operand)
             action = decision["action"]
             with self.subTest(kind=kind, permission=key, execution=execution, paths=paths, state=entry["state"]):
-                if entry["state"] == access.READY:
+                if entry["state"] == readiness.READY:
                     self.assertEqual(action, "ALLOW", decision)
                 elif not (key == "read" and entry["state"] == "NO COMMON DIRECTORY"):   # processes need no directory
                     self.assertEqual(action, "DENY")
@@ -234,7 +235,7 @@ class Readiness(Setup):
         name = self.rules()[0]
 
         def shown():
-            return access.show_rule_readiness(self.plane, self.rule(name))
+            return readiness.show_rule_readiness(self.plane, self.rule(name))
         self.assertRegex(shown(), r"test01\s+Allowed\s+dev\s+READY")
         self.assertRegex(shown(), r"mac\s+Denied\s+-\s+NOT SUPPORTED ON MACOS")
         self.assertRegex(shown(), r"win\s+Denied\s+-\s+WINDOWS NEEDS ITS OWN RULE")
@@ -258,16 +259,16 @@ class Readiness(Setup):
         row = self.rule("codex-test01-run")
         reason = "the account changed after its approval (UID)"
         self.plane.record_agent_execution(A, {"state": "approved", "refused": {"dev": reason}})
-        text = access.show_rule_readiness(self.plane, row)
+        text = readiness.show_rule_readiness(self.plane, row)
         self.assertRegex(text, r"test01\s+Allowed\s+dev\s+ACCOUNT CHANGED")
         self.assertIn("Next on test01: sudo drlink system execution\ndev: %s." % reason, text)
         self.approve(A, None)
-        self.assertIn("ACCOUNT CHANGED", access.show_rule_readiness(self.plane, row))
+        self.assertIn("ACCOUNT CHANGED", readiness.show_rule_readiness(self.plane, row))
         self.plane.record_agent_execution(A, {"state": "withdrawn", "refused": {}})
-        self.assertIn("LOCAL APPROVAL WITHDRAWN", access.show_rule_readiness(self.plane, row))
+        self.assertIn("LOCAL APPROVAL WITHDRAWN", readiness.show_rule_readiness(self.plane, row))
         self.approve(A, profile(account("dev", 1000)))
         self.plane.record_agent_execution(A, {"state": "approved", "refused": {}})
-        self.assertRegex(access.show_rule_readiness(self.plane, row), r"test01\s+Allowed\s+dev\s+READY")
+        self.assertRegex(readiness.show_rule_readiness(self.plane, row), r"test01\s+Allowed\s+dev\s+READY")
 
     def test_the_report_of_an_agent_is_bounded_text(self):
         self.host(A, "test01")
@@ -283,11 +284,16 @@ class Readiness(Setup):
         self.host(A, "test01", profile(account("dev", 1000)))
         self.guided(["1", "3", "1", "2", "1"])
         row = self.rule("codex-test01-run")
-        self.assertRegex(access.show_rule_readiness(self.plane, row), r"Last real operation .*\n  test01: none yet")
+        self.assertRegex(readiness.show_rule_readiness(self.plane, row), r"Last real operation .*\n  test01: none yet")
         self.plane.record_ai_activity(principal="codex", endpoint="test01", capability="exec", result="DISPATCHING")
         self.plane.record_ai_activity(principal="codex", endpoint="test01", capability="exec", result="ALLOW")
-        self.assertRegex(access.show_rule_readiness(self.plane, row), r"  test01: \S+ exec succeeded")
-        self.assertIn("codex-test01-run", access.access_diagnostics(self.plane))
+        self.assertRegex(readiness.show_rule_readiness(self.plane, row), r"  test01: \S+ exec succeeded")
+        # What `system diagnostics mcp` really prints
+        import frp_doctor
+        self.plane.conn.commit()
+        text = frp_doctor.run_doctor(str(self.tmp), {}, skip_network=True, scope="mcp")[0]
+        self.assertRegex(text, r"mcp_ai_access +INFO \S+ 1 of 1 AI Access target\(s\) ready")
+        self.assertRegex(text, r"Rule codex-test01-run\n(.*\n)*? +test01 +Allowed +dev +READY")
 
     def test_shown_by_the_commands_people_use(self):
         self.host(A, "test01", profile(account("dev", 1000)))

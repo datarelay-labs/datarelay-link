@@ -65,6 +65,7 @@ for f in \
   "$BASE_DIR/lib/drlink_backup_seal.py" \
   "$BASE_DIR/lib/drlink_execution_exceptions.py" \
   "$BASE_DIR/lib/drlink_ai_access_setup.py" \
+  "$BASE_DIR/lib/drlink_ai_readiness.py" \
   "$BASE_DIR/lib/drlink_server_setup.py" \
   "$BASE_DIR/lib/drlink_web_enrollment.py" \
   "$BASE_DIR/lib/drlink_control_cli.py" \

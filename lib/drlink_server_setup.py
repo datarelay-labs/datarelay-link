@@ -1139,7 +1139,7 @@ class _Retired(Exception):
 
 def run_managed_host_wizard(plane, host=None, io=None) -> int:
     """``set managed-host <HOST>``: everything about one host that is managed on the Server."""
-    from drlink_ai_access_setup import managed_hosts, show_host_access
+    from drlink_ai_readiness import managed_hosts, show_host_access
 
     chosen = {}
 

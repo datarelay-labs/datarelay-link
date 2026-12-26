@@ -88,6 +88,7 @@ files=[
  'lib/drlink_backup_seal.py',
  'lib/drlink_execution_exceptions.py',
  'lib/drlink_ai_access_setup.py',
+ 'lib/drlink_ai_readiness.py',
  'lib/drlink_server_setup.py',
  'lib/drlink_web_enrollment.py',
  'lib/drlink_service_diagnosis.py',

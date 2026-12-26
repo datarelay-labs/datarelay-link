@@ -72,6 +72,7 @@ project usr/local/lib/drlink/drlink_expiry_relay.py 0644 lib/drlink_expiry_relay
 project usr/local/lib/drlink/drlink_backup_seal.py 0644 lib/drlink_backup_seal.py python
 project usr/local/lib/drlink/drlink_execution_exceptions.py 0644 lib/drlink_execution_exceptions.py python
 project usr/local/lib/drlink/drlink_ai_access_setup.py 0644 lib/drlink_ai_access_setup.py python
+project usr/local/lib/drlink/drlink_ai_readiness.py 0644 lib/drlink_ai_readiness.py python
 project usr/local/lib/drlink/drlink_server_setup.py 0644 lib/drlink_server_setup.py python
 project usr/local/lib/drlink/drlink_web_enrollment.py 0644 lib/drlink_web_enrollment.py python
 project usr/local/lib/drlink/drlink_service_diagnosis.py 0644 lib/drlink_service_diagnosis.py python

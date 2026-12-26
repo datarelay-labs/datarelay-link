@@ -1100,7 +1100,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 client["id"],
             )
         )
-        from drlink_ai_access_setup import show_host_access
+        from drlink_ai_readiness import show_host_access
         sys.stdout.write(show_host_access(plane, client))
         return 0
     if res == "enrollment":
@@ -1522,7 +1522,7 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
     if pol.get("mode"):
         lines.append("Mode        : %s" % str(pol["mode"]).upper())
         lines.append("Enforcement : %s" % str(pol.get("enforcement") or "-").upper())
-    from drlink_ai_access_setup import show_rule_readiness
+    from drlink_ai_readiness import show_rule_readiness
     sys.stdout.write("\n".join(lines) + "\n" + show_rule_readiness(plane, row))
     return 0
 
@@ -1597,7 +1597,7 @@ def _show_identity_access(plane, principal) -> None:
             sys.stdout.write("    Server-self rule: %s (separate runtime controls apply)\n" % ("enabled by policy" if active else "not enabled by policy"))
         if not active:
             sys.stdout.write("    Effective policy: DENY (inactive Identity, Rule, permission or enforcement, or an expired Rule)\n")
-        from drlink_ai_access_setup import show_rule_readiness
+        from drlink_ai_readiness import show_rule_readiness
         sys.stdout.write("".join("    %s\n" % line if line else "" for line in show_rule_readiness(plane, row).strip("\n").split("\n")))
     sys.stdout.write("Policy-matched current trusted Managed Hosts: %d\n" % len(authorized))
     sys.stdout.write("Unmatched access: DENY. File operations require matching canonical paths; OS permissions and host connectivity still apply.\n")
@@ -2606,7 +2606,7 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if native:
             rendered = rendered.replace("Readiness   :", "Policy readiness:").replace("Effective Result:", "Policy Result:")
         sys.stdout.write(rendered + v24.macos_link_note(plane, kv["destination"], [kv.get("path") or ""]))
-        from drlink_ai_access_setup import explain_denial
+        from drlink_ai_readiness import explain_denial
         missing = explain_denial(plane, kv["source"], kv["destination"])
         if missing:
             sys.stdout.write("Readiness of the execution on %s:\n  %s\n" % (kv["destination"], missing.replace("\n", "\n  ")))

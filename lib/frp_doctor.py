@@ -3965,6 +3965,12 @@ def check_mcp_tls(report, paths):
                             report.add('ai_execution_approval' if state == WARN else 'ai_execution_exception', state,
                                        text % len(group), '; '.join('%s: %s' % (h['host'], h['detail']) for h in group[:20]),
                                        group[0]['remedy'], 'security')
+                    from drlink_ai_readiness import access_diagnostics
+                    table, ready, total = access_diagnostics(plane)
+                    report.add('mcp_ai_access', INFO, '%d of %d AI Access target(s) ready; no command was run' % (ready, total)
+                               if total else 'No AI Access Rule covers a target', table,
+                               'sudo drlink show ai-access', 'security')
+                    report.display['ai_access'] = table
             finally:
                 plane.close()
     except Exception as exc:
@@ -4116,6 +4122,9 @@ def render_human(report, quiet=False, verbose=False):
             if pending.get('failure_class'):
                 lines.append('Failure class        %s' % pending.get('failure_class'))
             lines.append('')
+
+    if getattr(report, 'scope', '') == 'mcp' and report.display.get('ai_access') and not quiet:
+        lines.extend(report.display['ai_access'].splitlines() + [''])
 
     lines.extend([
         'Summary',
