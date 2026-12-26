@@ -62,8 +62,8 @@ class GuidedPreflight(unittest.TestCase):
         # Choose Back after viewing the Managed Host options; do not issue a ticket.
         steps = ["set enrollment zero-touch", str(platform)]
         if usable:
-            # name, blank description, blank customer proxy (Direct), then Back
-            steps.extend(["escare", "", "", "4" if platform == 2 else "3"])
+            # name, blank description, blank customer proxy (Direct), lifetime, then Cancel
+            steps.extend(["escare", "", "", "", "cancel"])
         steps.append("exit")
         env = dict(os.environ, FRP_CTL_TEST_ROOT=str(self.root),
                    FRP_CTL_TEST_INPUT="\n".join(steps) + "\n",
@@ -100,7 +100,8 @@ class GuidedPreflight(unittest.TestCase):
                     text.index("Zero-Touch prerequisites verified"),
                     text.index("Managed Host details"),
                 )
-                self.assertIn("How do you want to configure this Managed Host?", text)
+                self.assertIn("Remote Services of escare", text)
+                self.assertIn("No enrollment was issued", text)
 
 
 if __name__ == "__main__":

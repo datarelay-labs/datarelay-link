@@ -3968,6 +3968,8 @@ meta={
 }
 if 'public_hostname' in d:
     meta['public_hostname']=str(d.get('public_hostname') or '').strip()
+if isinstance(d.get('web_services'), list):
+    meta['web_services']=d['web_services']
 Path(os.environ['META_FILE']).write_text(json.dumps(meta)+'\n', encoding='utf-8')
 PY
   then

@@ -149,16 +149,31 @@ collect_services() {
   collect_services_interactive || return 1
 }
 
+offer_local_execution() {
+  # AI commands run as an account that the administrator of this host approves.
+  # Asked once, at a terminal; an update or a restart never asks again.
+  local tool
+  [[ "$OSTYPE" == linux* && "${FRP_SKIP_EXECUTION_SETUP:-}" != "1" && "${FRP_SKIP_SYSTEMD:-}" != "1" \
+     && -z "${FRP_CLIENT_TEST_ROOT:-}" ]] || return 0
+  tool="$(frp_client_path /usr/local/bin/drlink)"
+  [[ -x "$tool" ]] && { : </dev/tty >/dev/tty; } 2>/dev/null || return 0
+  DRLINK_EXECUTION_STEP=install "$tool" system execution </dev/tty >/dev/tty 2>&1 \
+    || echo "The approval for AI commands is not finished. Run: sudo drlink system execution"
+}
+
 print_complete() {
-  local server="$1" services_json_file="$2" alias="${3:-}"
+  local server="$1" services_json_file="$2" alias="${3:-}" meta_file="${4:-}"
   if [[ -z "$alias" && -f "$services_json_file" ]]; then
     alias="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print(d.get("public_hostname","") if isinstance(d,dict) else "")' "$services_json_file" 2>/dev/null || true)"
   fi
   if frp_zero_touch_active || [[ "${FRP_ZERO_TOUCH_COMPLETE:-}" == "1" ]]; then
-    python3 - "$server" "$services_json_file" "$alias" <<'PY'
+    python3 - "$server" "$services_json_file" "$alias" "$meta_file" <<'PY'
 import json, sys
 from pathlib import Path
 server = sys.argv[1]
+web = []
+if sys.argv[4] and Path(sys.argv[4]).is_file():
+    web = json.loads(Path(sys.argv[4]).read_text(encoding='utf-8')).get('web_services') or []
 raw = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
 alias = (sys.argv[3] or '').strip()
 if isinstance(raw, dict) and 'services' in raw:
@@ -184,7 +199,10 @@ def host_for_url(text):
 print()
 print('Data Relay Link Agent setup complete.')
 print()
-if not services:
+if web and not services:
+    print('Enrollment finished. Review Remote Service status with:')
+    print('  sudo drlink show remote-services')
+elif not services:
     print('Management identity enrolled (management-only mode).')
     print('No Remote Services are configured and no public ports were allocated.')
     print('Add a Remote Service later with: sudo drlink')
@@ -193,6 +211,16 @@ else:
     print('  sudo drlink show remote-services')
 print('You can close this terminal.')
 print()
+for item in web:
+    if item.get('error'):
+        print('%s is not published: %s' % (item['name'], item['error']))
+        print('Continue on the Server: sudo drlink set managed-host')
+    else:
+        print('%s by hostname:' % item['name'])
+        print('  %s://%s' % (item['scheme'], item['hostname']))
+        print('  It answers as soon as DNS, the certificate and the application are ready.')
+        print('  State, on the Server: sudo drlink show managed-services')
+    print()
 for item in services:
     if item.get('enabled', True) is False:
         continue
@@ -1199,7 +1227,8 @@ frp_client_main() {
   # that it is never replayed against a future, unrelated Enrollment Code.
   frp_pending_enroll_clear
 
-  print_complete "$FRP_SERVER" "$SERVICES_FILE" "${FRP_PUBLIC_HOSTNAME:-}"
+  offer_local_execution
+  print_complete "$FRP_SERVER" "$SERVICES_FILE" "${FRP_PUBLIC_HOSTNAME:-}" "$ENROLL_META_FILE"
   if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" != "1" ]]; then
     _frp_client_enroll_tmp_cleanup
   fi

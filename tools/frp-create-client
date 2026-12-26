@@ -662,6 +662,8 @@ def parse_args(argv=None):
         metavar='PATH',
         help='JSON list of services (same schema as FRP_SERVICES_JSON)',
     )
+    p.add_argument('--web-services-file', default='', help=argparse.SUPPRESS)
+    p.add_argument('--reviewed', action='store_true', help=argparse.SUPPRESS)
     p.add_argument(
         '--platform',
         choices=('linux', 'macos', 'windows'),
@@ -726,6 +728,29 @@ def load_services_file(path):
     if not isinstance(data, list):
         fail('services file must contain a JSON list')
     return data
+
+
+def checked_web_services(raw, services, label, cfg):
+    """The reviewed web services once more: the names have to be free at this moment."""
+    here = Path(__file__).resolve()
+    for path in (here.parent.parent / 'lib', Path(ROOT) / 'usr/local/lib/drlink' if ROOT else None, Path('/usr/local/lib/drlink')):
+        if path is not None and (path / 'drlink_web_enrollment.py').is_file():
+            sys.path.insert(0, str(path))
+            break
+    import drlink_web_enrollment as web
+    import drlink_web_names as names
+    from drlink_control_plane import ControlPlane
+    try:
+        services = web.normalize(raw, services)
+        plane = ControlPlane(ROOT or None, read_only=True)
+        try:
+            for service in services:
+                names.choose(plane, None, service['name'], config=cfg, hostname=service['hostname'], owner=label)
+        finally:
+            plane.close()
+    except ValueError as exc:
+        fail('%s. No enrollment was issued; run the Wizard again' % str(exc).rstrip('.'))
+    return services
 
 
 def is_interactive_stdin():
@@ -1003,7 +1028,7 @@ def main(argv=None):
         fail('--rdp-port requires --rdp')
     if sum(bool(v) for v in (a.ssh, a.rdp, a.services_file)) > 1:
         fail('use only one of --ssh, --rdp, or --services-file')
-    if (a.ssh or a.rdp or a.services_file) and not a.one_line:
+    if (a.ssh or a.rdp or a.services_file or a.web_services_file) and not a.one_line:
         fail('--ssh, --rdp, and --services-file require --one-line')
     platform = str(a.platform or 'linux').strip().lower()
     if platform == 'windows' and not (a.one_line or a.preflight_zero_touch):
@@ -1127,9 +1152,12 @@ def main(argv=None):
     except alloc_mod.ServiceValidationError as exc:
         fail(str(exc))
 
-    print_client_configuration(client_name, note, services=services)
-    if not confirm_client_setup():
-        return 0
+    web_services = checked_web_services(load_services_file(a.web_services_file), services, client_name,
+                                        issuance_cfg) if a.web_services_file else []
+    if not a.reviewed:
+        print_client_configuration(client_name, note, services=services)
+        if not confirm_client_setup():
+            return 0
 
     entry_proxy = str(getattr(a, 'proxy', '') or '').strip()
     if entry_proxy:
@@ -1158,6 +1186,7 @@ def main(argv=None):
             cfg=issuance_cfg,
             entry_platform=platform,
             entry_proxy=entry_proxy,
+            web_services=web_services,
         )
     except Exception as exc:
         if type(exc).__name__ == 'ZeroTouchCapacityError' or 'MAX_ISSUABLE' in str(exc):
@@ -1168,7 +1197,7 @@ def main(argv=None):
     locator = str(ticket_record.get('_entry_locator') or '')
     script = entry_script(alloc_mod, issuance_cfg, platform, locator, entry_proxy)
     print_entry_command(authority, locator, platform, ttl, ticket_id, script, pin,
-                        client_name=client_name, note=note, management_only=not services,
+                        client_name=client_name, note=note, management_only=not services and not web_services,
                         proxy=entry_proxy)
     try:
         here = Path(__file__).resolve()

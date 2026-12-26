@@ -178,6 +178,11 @@ def main(argv=None):
         if row['type'] == 'zero-touch' and re.fullmatch(r'[0-9a-f]{16}', target):
             try:
                 record = json.loads((bootstrap / (target + '.json')).read_text(encoding='utf-8'))
+                for service in record.get('services') or []:
+                    print('Service : %s, port %s, by Port' % (terminal_safe(service.get('id')), terminal_safe(service.get('local_port'))))
+                for service in record.get('web_services') or []:
+                    print('Service : %s, port %s, %s://%s' % tuple(terminal_safe(service.get(key), limit=253) for key in (
+                        'name', 'local_port', 'public_scheme', 'hostname')))
                 approval = record.get('entry_approval')
                 if isinstance(approval, dict):
                     print('Platform: %s' % terminal_safe(approval.get('platform')))

@@ -145,251 +145,96 @@ echo "$manual_set" | grep -q '"action": "create_enrollment"' \
   || fail "set enrollment manual must dispatch create_enrollment"
 pass "SET_ENROLLMENT_ZERO_TOUCH_PUBLIC"
 
-# F005: invalid configuration selection must not discard the earlier name/note.
-# All three platform choices must retry only the mistaken menu step; they
-# must not return to the REPL or silently restart the identification wizard.
-for platform in linux windows macos; do
-  case "$platform" in
-    linux) platform_id=1; option=1; platform_hi=3 ;;
-    windows) platform_id=2; option=2; platform_hi=4 ;;
-    macos) platform_id=3; option=1; platform_hi=3 ;;
-  esac
-  run_repl "$SERVER" "$WORKDIR/zt-invalid-$platform.out" \
-    "set enrollment zero-touch" "$platform_id" "draft-$platform" "keep-$platform" \
-    "" "ec2-user" "$option" 22 exit \
-    || fail "F005 invalid configuration selector $platform"
-  grep -q "ERROR: select 1-${platform_hi}" "$WORKDIR/zt-invalid-$platform.out" \
-    || fail "F005 invalid selector feedback missing for $platform"
-  grep -qF -- "--client-name draft-$platform" "$WORKDIR/zt-invalid-$platform.out" \
-    || fail "F005 draft name lost after invalid selector $platform"
-  grep -qF -- "--note keep-$platform" "$WORKDIR/zt-invalid-$platform.out" \
-    || fail "F005 draft description lost after invalid selector $platform"
-  # The third answer is the optional customer proxy (blank = Direct); it must
-  # not leak into the dispatched command as a proxy value.
-  if grep -qF -- "--proxy" "$WORKDIR/zt-invalid-$platform.out"; then
-    fail "F005 blank customer proxy answer was dispatched as --proxy for $platform"
-  fi
-  ident_count="$(grep -c 'Managed Host details' "$WORKDIR/zt-invalid-$platform.out" || true)"
-  [[ "$ident_count" == "1" ]] || fail "F005 details prompted $ident_count times for $platform"
-done
-pass "F005_ZERO_TOUCH_INVALID_SELECTION_PRESERVES_DRAFT"
-
-# An owner-selected customer proxy is dispatched exactly once, credential-free.
-run_repl "$SERVER" "$WORKDIR/zt-proxy.out" \
-  "set enrollment zero-touch" 1 proxy-zt "" "http://proxy.example.net:3128" 1 22 exit \
-  || fail "zero-touch with customer proxy"
-python3 - "$WORKDIR/zt-proxy.out" <<'PYPROXY' || fail "customer proxy dispatch"
-import json, sys
+# The Wizard: platform, name, description, customer proxy, lifetime, services, their
+# ports, Review. "issued FILE" prints what the backend would get, without paths.
+issued() {
+  python3 - "$1" <<'PYISSUED'
+import json, re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 lines = [x for x in text.splitlines() if x.startswith("DISPATCH_ARGV\t")]
-assert lines, "missing dispatch"
-argv = json.loads(lines[-1].split("\t", 1)[1])
-assert argv.count("--proxy") == 1, argv
-assert argv[argv.index("--proxy") + 1] == "http://proxy.example.net:3128", argv
-PYPROXY
-pass "ZERO_TOUCH_CUSTOMER_PROXY_DISPATCHED"
+assert len(lines) == 1, "dispatches: %d" % len(lines)
+argv = json.loads(lines[0].split("\t", 1)[1])
+at = argv.index("--services-file")
+del argv[at:at + 2]
+print(json.dumps(argv[1:]))
+services = json.loads(re.search(r"^SERVICES_JSON (.+)$", text, re.M).group(1))
+assert not any("ssh_user" in item for item in services), services
+print(json.dumps([[item["preset"], item["id"], item["local_ip"], item["local_port"]] for item in services]))
+PYISSUED
+}
+expect() {  # name, answers..., "=", argv JSON, services JSON
+  local name="$1" out; shift
+  local -a answers=()
+  while [[ "$1" != "=" ]]; do answers+=("$1"); shift; done
+  out="$WORKDIR/zt-$name.out"
+  run_repl "$SERVER" "$out" "set enrollment zero-touch" "${answers[@]}" exit || fail "zero-touch $name"
+  [[ "$(issued "$out")" == "$2"$'\n'"$3" ]] || { issued "$out" >&2; fail "zero-touch $name dispatched something else"; }
+}
 
-# --- Guided: SSH only ---
-# set enrollment zero-touch → platform(Linux) → identity → SSH only
-run_repl "$SERVER" "$WORKDIR/zt-ssh.out" \
-  "set enrollment zero-touch" 1 office-ssh "Seoul office" "" 1 22 exit \
-  || fail "zero-touch ssh guided"
-grep -qiE 'Connect a Managed Host|Managed Host details|zero-touch|Zero-Touch' "$WORKDIR/zt-ssh.out" || fail "zero-touch heading"
-grep -q '1) SSH only' "$WORKDIR/zt-ssh.out" || fail "ssh only option"
-grep -q 'DISPATCH frp-create-client --platform linux --one-line --ssh --ssh-port 22 --client-name office-ssh --note Seoul office' \
-  "$WORKDIR/zt-ssh.out" || fail "ssh only dispatch"
-pass "ZERO_TOUCH_SSH_GUIDED"
-
-# --- Guided: macOS uses the real bash Zero-Touch path (same installer as Linux) ---
-run_repl "$SERVER" "$WORKDIR/zt-macos.out" \
-  "set enrollment zero-touch" 3 office-mac "Mac lab" "" 1 22 exit \
-  || fail "zero-touch macOS guided"
-grep -q '3) macOS' "$WORKDIR/zt-macos.out" || fail "macOS platform option missing"
-grep -q '4) Back' "$WORKDIR/zt-macos.out" || fail "platform Back must be option 4"
-grep -q 'DISPATCH frp-create-client --platform linux --one-line --ssh --ssh-port 22 --client-name office-mac --note Mac lab' \
-  "$WORKDIR/zt-macos.out" || fail "macOS must use bash/linux Zero-Touch dispatch"
+# F005: an invalid selection repeats only the mistaken step and keeps the draft.
+for platform in linux windows macos; do
+  case "$platform" in
+    linux) platform_id=1; backend=linux ;;
+    windows) platform_id=2; backend=windows ;;
+    macos) platform_id=3; backend=linux ;;  # the same installer as Linux; it finds macOS out by itself
+  esac
+  expect "invalid-$platform" "$platform_id" "draft-$platform" "keep-$platform" "" "" "ec2-user" "1" "70000" 2222 9 1 = \
+    "[\"--one-line\", \"--reviewed\", \"--platform\", \"$backend\", \"--ttl\", \"1h\", \"--client-name\", \"draft-$platform\", \"--note\", \"keep-$platform\"]" \
+    '[["ssh", "ssh", "127.0.0.1", 2222]]'
+  [[ "$(grep -c 'ERROR:' "$WORKDIR/zt-invalid-$platform.out")" == 3 ]] || fail "F005 feedback missing for $platform"
+  [[ "$(grep -c 'Managed Host details' "$WORKDIR/zt-invalid-$platform.out")" == 1 ]] || fail "F005 details asked again for $platform"
+done
+pass "F005_ZERO_TOUCH_INVALID_SELECTION_PRESERVES_DRAFT"
+grep -q '3) macOS' "$WORKDIR/zt-invalid-macos.out" || fail "macOS platform option missing"
 pass "MACOS_PUBLIC_ONBOARDING_DISCOVERABLE"
 pass "MACOS_MENU_DEAD_END_NO"
 
-# --- Guided: Windows RDP custom TCP preset ---
-run_repl "$SERVER" "$WORKDIR/zt-rdp.out" \
-  "set enrollment zero-touch" 2 office-rdp "Windows desktop" "" 1 3389 exit \
-  || fail "zero-touch Windows RDP guided"
-grep -qiE 'Windows|Connect a Managed Host|RDP|Managed Host details' "$WORKDIR/zt-rdp.out" \
-  || fail "Windows platform menu"
-grep -q 'DISPATCH frp-create-client --platform windows --one-line --rdp --rdp-port 3389 --client-name office-rdp --note Windows desktop' \
-  "$WORKDIR/zt-rdp.out" || fail "Windows RDP dispatch"
-pass "ZERO_TOUCH_WINDOWS_RDP_GUIDED"
+# An owner-selected customer proxy is dispatched exactly once, credential-free.
+expect proxy 1 proxy-zt "" "http://proxy.example.net:3128" 4h 1 "" 1 = \
+  '["--one-line", "--reviewed", "--platform", "linux", "--ttl", "4h", "--client-name", "proxy-zt", "--note", "", "--proxy", "http://proxy.example.net:3128"]' \
+  '[["ssh", "ssh", "127.0.0.1", 22]]'
+pass "ZERO_TOUCH_CUSTOMER_PROXY_DISPATCHED"
 
-# --- Guided menu: management-only initial onboarding removed ---
-run_repl "$SERVER" "$WORKDIR/zt-mgmt-menu.out" \
-  "set enrollment zero-touch" 1 zt-back "optional note" "" 3 exit \
-  || fail "zero-touch back option"
-grep -q '1) SSH only' "$WORKDIR/zt-mgmt-menu.out" || fail "ssh only option missing"
-grep -q '2) Choose Remote Services' "$WORKDIR/zt-mgmt-menu.out" || fail "choose services option missing"
-grep -q '3) Back' "$WORKDIR/zt-mgmt-menu.out" || fail "back option missing"
-! grep -q 'Connect this machine only' "$WORKDIR/zt-mgmt-menu.out" \
-  || fail "management-only option must be removed from initial onboarding"
-! grep -qi 'management-only' "$WORKDIR/zt-mgmt-menu.out" \
-  || fail "management-only wording must not appear in guided zero-touch"
-if grep -q 'DISPATCH frp-create-client --one-line' "$WORKDIR/zt-mgmt-menu.out"; then
-  fail "Back unexpectedly dispatched zero-touch enrollment"
-fi
-# Blank description accepted without a second Managed Host details prompt.
-run_repl "$SERVER" "$WORKDIR/zt-blank-note.out" \
-  "set enrollment zero-touch" 1 blank-desc "" "" 1 22 exit \
-  || fail "blank description guided"
-ident_count="$(grep -c 'Managed Host details' "$WORKDIR/zt-blank-note.out" || true)"
-[[ "$ident_count" == "1" ]] || fail "CLIENT_IDENTIFICATION_PROMPT_COUNT expected 1 got $ident_count"
-! grep -q 'Client identification' "$WORKDIR/zt-blank-note.out" \
-  || fail "stale Client identification heading"
-grep -qF -- '--client-name blank-desc' "$WORKDIR/zt-blank-note.out" \
-  || fail "blank description missing client-name"
-grep -qF -- '--note' "$WORKDIR/zt-blank-note.out" \
-  || fail "blank description must still pass --note"
+expect ssh 1 office-ssh "Seoul office" "" "" "" "" 1 = \
+  '["--one-line", "--reviewed", "--platform", "linux", "--ttl", "1h", "--client-name", "office-ssh", "--note", "Seoul office"]' \
+  '[["ssh", "ssh", "127.0.0.1", 22]]'
+grep -q 'Connect a Managed Host' "$WORKDIR/zt-ssh.out" || fail "zero-touch heading"
+! grep -qE 'SSH username|SSH user \[|--ssh-user' "$WORKDIR/zt-ssh.out" || fail "obsolete SSH username input resurfaced"
+! grep -qi 'management-only\|only manage' "$WORKDIR/zt-ssh.out" || fail "management-only option must stay out of the onboarding"
+! grep -q 'Client identification' "$WORKDIR/zt-ssh.out" || fail "stale Client identification heading"
+pass "ZERO_TOUCH_SSH_GUIDED"
+pass "SSH_USERNAME_INPUT_REMOVED"
 pass "MANAGEMENT_ONLY_INITIAL_ONBOARDING_REMOVED"
 pass "ZERO_TOUCH_SINGLE_IDENTIFICATION_PROMPT"
 
-# SSH is host/port only; there must be no username step or backend option.
-run_repl "$SERVER" "$WORKDIR/zt-no-ssh-user.out" \
-  "set enrollment zero-touch" 1 no-ssh-user "" "" 1 22 exit \
-  || fail "SSH Zero-Touch without username"
-! grep -qE 'SSH username|SSH user \[|--ssh-user' "$WORKDIR/zt-no-ssh-user.out" \
-  || fail "obsolete SSH username input resurfaced"
-python3 - "$WORKDIR/zt-no-ssh-user.out" <<'PYTEST' || fail "SSH username removed in dispatch"
-import json, sys
-text = open(sys.argv[1], encoding="utf-8").read()
-lines = [x for x in text.splitlines() if x.startswith("DISPATCH_ARGV\t")]
-assert lines, "missing dispatch"
-argv = json.loads(lines[-1].split("\t", 1)[1])
-assert "--ssh-user" not in argv
-assert "--ssh-port" in argv
-assert argv[argv.index("--ssh-port")+1] == "22"
-PYTEST
-pass "SSH_USERNAME_INPUT_REMOVED"
+expect rdp 2 office-rdp "Windows desktop" "" "" RDP "" 1 = \
+  '["--one-line", "--reviewed", "--platform", "windows", "--ttl", "1h", "--client-name", "office-rdp", "--note", "Windows desktop"]' \
+  '[["custom", "rdp", "127.0.0.1", 3389]]'
+pass "ZERO_TOUCH_WINDOWS_RDP_GUIDED"
 
-# --- Guided: multi-service SSH+HTTP ---
-run_repl "$SERVER" "$WORKDIR/zt-multi-http.out" \
-  "set enrollment zero-touch" 1 multi-http "" "" \
-  2 \
-  1 "" "" "" \
-  2 "" "" "" \
-  5 \
-  exit \
-  || fail "zero-touch multi ssh+http"
-grep -q 'SERVICES_JSON ' "$WORKDIR/zt-multi-http.out" || fail "multi-http missing SERVICES_JSON"
-grep -q 'DISPATCH frp-create-client --platform linux --one-line --services-file ' "$WORKDIR/zt-multi-http.out" \
-  || fail "multi-http missing services-file dispatch"
-grep -qF -- '--client-name multi-http' "$WORKDIR/zt-multi-http.out" || fail "multi-http client-name"
-python3 - "$WORKDIR/zt-multi-http.out" <<'PY' || fail "multi-http services content"
-import json, sys, re
-text = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r"^SERVICES_JSON (.+)$", text, re.M)
-if not m:
-    raise SystemExit("no SERVICES_JSON")
-items = json.loads(m.group(1))
-presets = [i.get("preset") for i in items]
-if presets != ["ssh", "http"]:
-    raise SystemExit("presets=%r" % presets)
-ssh = items[0]
-http = items[1]
-if ssh.get("local_ip") != "127.0.0.1" or int(ssh.get("local_port")) != 22:
-    raise SystemExit("ssh target")
-if "ssh_user" in ssh:
-    raise SystemExit("SSH username was unexpectedly persisted")
-if http.get("local_ip") != "127.0.0.1" or int(http.get("local_port")) != 80:
-    raise SystemExit("http target")
-PY
+# This Server has no publication domain: the Wizard says so, and the operator chooses a Port.
+for web in "http 2 80" "https 3 443"; do
+  read -r kind number port <<<"$web"
+  expect "multi-$kind" 1 "multi-$kind" "" "" "" "1,$number" "" "" 2 1 = \
+    "[\"--one-line\", \"--reviewed\", \"--platform\", \"linux\", \"--ttl\", \"1h\", \"--client-name\", \"multi-$kind\", \"--note\", \"\"]" \
+    "[[\"ssh\", \"ssh\", \"127.0.0.1\", 22], [\"$kind\", \"$kind\", \"127.0.0.1\", $port]]"
+  grep -q 'No publication domain is set' "$WORKDIR/zt-multi-$kind.out" || fail "the reason for the Port is missing"
+done
 pass "ZERO_TOUCH_MULTI_SERVICE_GUIDED"
 pass "ZERO_TOUCH_MULTI_SERVICE_SSH_HTTP"
-
-# --- Guided: Choose Remote Services does not request SSH username ---
-run_repl "$SERVER" "$WORKDIR/zt-multi-ssh-blank-user.out" \
-  "set enrollment zero-touch" 1 multi-ssh-blank "" "" \
-  2 \
-  1 "" "" "" \
-  2 "" "" "" \
-  5 \
-  exit \
-  || fail "zero-touch multi-service blank ssh username"
-if grep -qE 'SSH username|SSH user \[|--ssh-user' "$WORKDIR/zt-multi-ssh-blank-user.out"; then
-  fail "removed SSH username prompt resurfaced in multi-service path"
-fi
-python3 - "$WORKDIR/zt-multi-ssh-blank-user.out" <<'PY' || fail "blank ssh username multi-service payload"
-import json, re, sys
-text = open(sys.argv[1], encoding="utf-8").read()
-match = re.search(r"^SERVICES_JSON (.+)$", text, re.M)
-if not match:
-    raise SystemExit("missing SERVICES_JSON")
-items = json.loads(match.group(1))
-if [item.get("preset") for item in items] != ["ssh", "http"]:
-    raise SystemExit(items)
-if items[0].get("id") != "ssh" or "ssh_user" in items[0]:
-    raise SystemExit(items[0])
-if items[0].get("local_ip") != "127.0.0.1" or int(items[0].get("local_port")) != 22:
-    raise SystemExit(items[0])
-if items[1].get("id") != "http" or items[1].get("local_ip") != "127.0.0.1" or int(items[1].get("local_port")) != 80:
-    raise SystemExit(items[1])
-PY
-grep -q 'DISPATCH frp-create-client --platform linux --one-line --services-file ' \
-  "$WORKDIR/zt-multi-ssh-blank-user.out" || fail "blank ssh multi-service enrollment dispatch missing"
 pass "ZERO_TOUCH_MULTI_SERVICE_NO_SSH_USERNAME"
-
-# --- Guided: multi-service SSH+HTTPS ---
-run_repl "$SERVER" "$WORKDIR/zt-multi-https.out" \
-  "set enrollment zero-touch" 1 multi-https "" "" \
-  2 \
-  1 "" "" "" \
-  3 "" "" "" \
-  5 \
-  exit \
-  || fail "zero-touch multi ssh+https"
-python3 - "$WORKDIR/zt-multi-https.out" <<'PY' || fail "multi-https services content"
-import json, sys, re
-text = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r"^SERVICES_JSON (.+)$", text, re.M)
-items = json.loads(m.group(1))
-presets = [i.get("preset") for i in items]
-if presets != ["ssh", "https"]:
-    raise SystemExit("presets=%r" % presets)
-if int(items[1].get("local_port")) != 443:
-    raise SystemExit("https port")
-PY
 pass "ZERO_TOUCH_MULTI_SERVICE_SSH_HTTPS"
 
-# --- Remote LAN target hosts ---
-run_repl "$SERVER" "$WORKDIR/zt-lan.out" \
-  "set enrollment zero-touch" 1 lan-client "lan note" "" \
-  2 \
-  1 ssh 10.10.10.20 22 \
-  2 web 10.10.10.30 80 \
-  5 \
-  exit \
-  || fail "zero-touch remote lan"
-python3 - "$WORKDIR/zt-lan.out" <<'PY' || fail "lan target services"
-import json, sys, re
-text = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r"^SERVICES_JSON (.+)$", text, re.M)
-items = json.loads(m.group(1))
-assert items[0]["preset"] == "ssh"
-assert items[0]["local_ip"] == "10.10.10.20"
-assert int(items[0]["local_port"]) == 22
-assert "ssh_user" not in items[0]
-assert items[1]["preset"] == "http"
-assert items[1]["local_ip"] == "10.10.10.30"
-assert int(items[1]["local_port"]) == 80
-PY
-grep -qF -- '--client-name lan-client --note lan note' "$WORKDIR/zt-lan.out" \
-  || fail "lan client identification"
+# --- Remote LAN target hosts: Edit, the service, where it runs ---
+expect lan 1 lan-client "lan note" "" "" "1,4" "" web 80 \
+  2 6 1 "Where it runs" 2 10.10.10.20 2 7 1 "Where it runs" 2 10.10.10.30 1 = \
+  '["--one-line", "--reviewed", "--platform", "linux", "--ttl", "1h", "--client-name", "lan-client", "--note", "lan note"]' \
+  '[["ssh", "ssh", "10.10.10.20", 22], ["custom", "web", "10.10.10.30", 80]]'
 pass "ZERO_TOUCH_REMOTE_LAN_TARGET"
 
-# Temp services file must not linger after guided multi-service
-leftover="$(find /tmp -maxdepth 1 -name 'tmp.*' -user "$(id -un)" -newer "$WORKDIR/zt-lan.out" 2>/dev/null | head -n 5 || true)"
-# Soft check: DISPATCH path from output must not still exist
+# The services file must not linger.
 svc_path="$(grep -oE -- '--services-file [^ ]+' "$WORKDIR/zt-lan.out" | awk '{print $2}' | tail -n1 || true)"
-if [[ -n "$svc_path" && -e "$svc_path" ]]; then
-  fail "services temp file not deleted: $svc_path"
-fi
+[[ -n "$svc_path" && ! -e "$svc_path" ]] || fail "services temp file not deleted: $svc_path"
 
 # --- Manual enrollment: --options rejected; bare create enrollment is guided ---
 # Both create zero-touch and create enrollment reject GNU --options in the public CLI.
@@ -435,7 +280,7 @@ pass "LEGACY_ONE_LINE_COMPAT"
 
 # --- History must not store secret-looking lines; canonical Zero-Touch command is safe ---
 run_repl "$SERVER" "$WORKDIR/zt-hist.out" \
-  "set enrollment zero-touch" 4 \
+  "set enrollment zero-touch" 0 \
   "FRP_BOOTSTRAP_TICKET=abc.def" \
   "system history" \
   exit || fail "history secret filter"

@@ -3240,6 +3240,7 @@ class ControlPlane:
         origin_fields: Optional[dict] = None,
         origin_contract: bool = False,
         name_review=None,
+        enrollment: Optional[str] = None,
     ) -> dict:
         """Publish by hostname, or change such a publication, in one transaction.
 
@@ -3247,6 +3248,7 @@ class ControlPlane:
         (``drlink_web_names.review``). A caller that holds a lock asks before it
         takes the lock; otherwise it is asked here, before the transaction.
         A Port service is moved by ``drlink_web_publication.start_move`` instead.
+        ``enrollment`` is the one that these names were promised to when it was issued.
         """
         from drlink_upgrade_reconcile import resolve_authoritative_remote_target
         from frp_server_config import load_config
@@ -3380,7 +3382,8 @@ class ControlPlane:
             else:
                 try:
                     assigned,host_intent=web_names.choose(self,owner_id,name,
-                        config=cfg,hostname=hostname,existing=old["id"] if old else None,reviewed=name_review)
+                        config=cfg,hostname=hostname,existing=old["id"] if old else None,reviewed=name_review,
+                        enrollment=enrollment)
                 except ValueError as exc:
                     raise ControlPlaneError(str(exc)) from exc
             try:
@@ -6781,6 +6784,12 @@ class ControlPlane:
             if (row['ai_execution_version'],row['ai_execution_profile_json'],row['ai_execution_enrollment'],row['ai_execution_worker'])!=(1,encoded,enrollment,worker):
                 self.conn.execute('UPDATE clients SET ai_execution_version=1,ai_execution_profile_json=?,ai_execution_enrollment=?,ai_execution_worker=?,ai_execution_epoch=ai_execution_epoch+1 WHERE id=?',
                                   (encoded,enrollment,worker,client_id))
+                # Words a hint for the operator, never a permission.
+                if encoded is not None or row['ai_execution_enrollment']!=enrollment:
+                    self.conn.execute('DELETE FROM system_meta WHERE key=?',(v24.EXECUTION_ENDED_KEY+client_id,))
+                elif prior is not None:
+                    self.conn.execute('INSERT OR REPLACE INTO system_meta(key,value) VALUES (?,?)',
+                                      (v24.EXECUTION_ENDED_KEY+client_id,utc_now_iso()))
 
     def _uei_job_authority(self, principal_id, endpoint_object_id, client_id, capability, arguments):
         """One complete current rule and exact target profile, in the owner's SQL snapshot."""

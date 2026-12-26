@@ -87,14 +87,18 @@ def _owner_name(plane, owner_id):
     return (row["label"] or row["hostname"] or owner_id) if row else owner_id
 
 
-def _in_use(plane, config, existing=None, exclude_migration=None):
-    """Every name this Server already serves or has promised. ``existing`` may keep its own."""
+def _in_use(plane, config, existing=None, exclude_migration=None, *, enrollment=None, also_used=()):
+    """Every name this Server already serves or has promised. ``existing`` and ``enrollment`` may keep their own."""
+    from drlink_web_enrollment import promised
     from frp_frontend import web_ingress_reserved_hosts
 
     reserved = web_ingress_reserved_hosts(plane, config=config, exclude_migration=exclude_migration, own_service=existing)
     own = {n["hostname"] for n in (names(plane).get(existing) or {}).get("previous", ())} if existing else set()
+    waiting = {name for name, owner in promised(plane.root, config).items() if not enrollment or owner != enrollment}
 
     def used(name):
+        if name in waiting or name in also_used:
+            return True
         if name in reserved and name not in own:
             return True
         return plane.conn.execute(
@@ -127,8 +131,10 @@ class Review:
         return not self.checked or name in self.verdicts
 
 
-def review(plane, owner_id, name, hostname, *, config=None, existing=None, exclude_migration=None, lookup=None) -> Review:
-    """Ask DNS about the names this request may get. Call it without holding a lock."""
+def review(plane, owner_id, name, hostname, *, config=None, existing=None, exclude_migration=None, lookup=None, owner=None) -> Review:
+    """Ask DNS about the names this request may get. Call it without holding a lock.
+
+    ``owner`` is the name of a Managed Host that is not enrolled yet."""
     from drlink_dns import UNKNOWN, for_server
     from frp_server_config import load_config
 
@@ -145,7 +151,7 @@ def review(plane, owner_id, name, hostname, *, config=None, existing=None, exclu
         return Review({wanted: found[wanted]}, found[below[0]] if below else None)
     if not domain:
         return Review()
-    used, verdicts, owner = _in_use(plane, config, existing, exclude_migration), {}, _owner_name(plane, owner_id)
+    used, verdicts, owner = _in_use(plane, config, existing, exclude_migration), {}, owner or _owner_name(plane, owner_id)
     free = (n for n in (automatic_name(owner, name, domain, i) for i in range(1, SUFFIX_MAX + 1)) if not used(n))
     result, probe = Review(verdicts), lookup.unclaimed(domain)
     for _ in range(5):
@@ -159,21 +165,22 @@ def review(plane, owner_id, name, hostname, *, config=None, existing=None, exclu
     return result
 
 
-def choose(plane, owner_id, name, *, config, hostname=None, existing=None, exclude_migration=None, reviewed=None) -> tuple:
+def choose(plane, owner_id, name, *, config, hostname=None, existing=None, exclude_migration=None, reviewed=None,
+           owner=None, enrollment=None, also_used=()) -> tuple:
     """(name, "auto" or "explicit"), free at this moment of the caller's transaction."""
     from drlink_dns import NOT_CHECKED, UNKNOWN
 
     reviewed = reviewed or Review(checked=False)
     domain = _domain(config)
     wanted = requested_name(hostname, domain)
-    used = _in_use(plane, config, existing, exclude_migration)
+    used = _in_use(plane, config, existing, exclude_migration, enrollment=enrollment, also_used=also_used)
     if wanted:
         if used(wanted):
             raise WebNameError("The name %s is already used by this Server. Choose another one, or use hostname auto" % wanted)
         return wanted, "explicit"
     if not domain:
         raise WebNameError("This Server cannot name services yet. Set it on the Server first: set server publication-domain <DOMAIN>")
-    owner = _owner_name(plane, owner_id)
+    owner = owner or _owner_name(plane, owner_id)
     for number in range(1, SUFFIX_MAX + 1):
         candidate = automatic_name(owner, name, domain, number)
         if used(candidate):

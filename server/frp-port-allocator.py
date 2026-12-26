@@ -318,11 +318,13 @@ def enrollment_service_projection(existing_services, requested):
     return services
 
 
-def sync_enrollment_to_control_plane(cfg, client, machine_id, *, before_commit=None):
+def sync_enrollment_to_control_plane(cfg, client, machine_id, *, before_commit=None, web=None):
     """Persist enrolled client inventory into SQLite (authoritative).
 
     The allocator may also maintain a derived enrollment inventory projection
     under /var/lib/drlink/runtime/ for transport/reconcile, but SQLite is SSOT.
+    ``web`` holds the web services of the enrollment ("services", "enrollment") and
+    receives in "results" what became of each, in the same transaction.
     """
     if RP is None or not isinstance(client, dict) or not machine_id:
         return False
@@ -340,6 +342,15 @@ def sync_enrollment_to_control_plane(cfg, client, machine_id, *, before_commit=N
                 addresses.append({'address': addr, 'active': True})
         hostname = str(client.get('hostname') or '')
         label = str(client.get('label') or hostname or '')
+
+        def finish():
+            if web and web.get('services'):
+                import drlink_web_enrollment
+                web['results'] = drlink_web_enrollment.publish(
+                    plane, str(machine_id), web['services'], config=cfg, enrollment_id=web['enrollment'])
+            if before_commit is not None:
+                before_commit()
+
         RP.sync_enrolled_client(
             plane,
             client_id=str(machine_id),
@@ -349,7 +360,7 @@ def sync_enrollment_to_control_plane(cfg, client, machine_id, *, before_commit=N
             services=client.get('services') if isinstance(client.get('services'), dict) else {},
             addresses=addresses,
             connected=True,
-            before_commit=before_commit,
+            before_commit=finish,
         )
         return True
     except Exception as exc:
@@ -1137,7 +1148,7 @@ def enrollment_state_dir(enrollments_dir, cfg=None):
     return Path(enrollments_dir).resolve().parent
 
 
-def _prepare_bootstrap_ticket_pair(services, ttl, note='', label='', batch_id=''):
+def _prepare_bootstrap_ticket_pair(services, ttl, note='', label='', batch_id='', web_services=()):
     """Build the enrollment and ticket records. The ticket holds no credential: its locator only routes."""
     services = normalize_services(services)
     ttl = normalize_zero_touch_ttl(ttl)
@@ -1178,6 +1189,11 @@ def _prepare_bootstrap_ticket_pair(services, ttl, note='', label='', batch_id=''
     }
     if batch_id:
         ticket_record['batch_id'] = batch_id
+    if web_services:
+        import drlink_web_enrollment
+        # Apart from the scope that the Agent repeats: these are the Server's own to publish.
+        enroll_record['web_services'] = ticket_record['web_services'] = drlink_web_enrollment.normalize(
+            list(web_services), services)
     return enroll_record, ticket_record
 
 
@@ -1223,6 +1239,7 @@ def _allocate_and_persist_bootstrap_ticket_pair(
     *,
     entry_platform,
     entry_proxy='',
+    web_services=(),
 ):
     """Persist one pair, retrying when a path already exists."""
     # Owner-approved, credential-free customer proxy for this enrollment only.
@@ -1237,6 +1254,7 @@ def _allocate_and_persist_bootstrap_ticket_pair(
             note=note,
             label=label,
             batch_id=batch_id,
+            web_services=web_services,
         )
         # Issuance authorizes one first-claim Agent for the scoped enrollment.
         locator = claim_entry_locator(bootstrap_dir, ticket_record['id'],
@@ -1275,6 +1293,7 @@ def issue_bootstrap_ticket(
     requested_count=1,
     entry_platform,
     entry_proxy='',
+    web_services=(),
 ):
     """Create a bootstrap ticket plus a normal enrollment record; returns (enrollment, ticket).
 
@@ -1325,6 +1344,7 @@ def issue_bootstrap_ticket(
             batch_id=batch_id,
             entry_platform=entry_platform,
             entry_proxy=entry_proxy,
+            web_services=web_services,
         )
 
 
@@ -3988,8 +4008,10 @@ class Allocator:
                                     'registry committed but SQLite synchronization is pending; retry with the same identity and enrollment code',
                                     'RECOVERY_REQUIRED',
                                 )
+                        web = {'services': (record or {}).get('web_services') or [],
+                               'enrollment': str((record or {}).get('id') or enrollment_id or '')}
                         if not sync_enrollment_to_control_plane(
-                                self.cfg, client, machine_id,
+                                self.cfg, client, machine_id, web=web,
                                 before_commit=lambda: _test_enrollment_failure_point(
                                     'AFTER_REGISTRY_COMMIT')):
                             if enrollment_journal is not None:
@@ -4048,6 +4070,8 @@ class Allocator:
                             record['bound_machine_id'] = machine_id
                             record['used_at'] = record.get('used_at') or now_iso
                             record['last_used_at'] = now_iso
+                            if web.get('results'):
+                                record['web_results'] = web['results']
                             if operation_id:
                                 record['operation_id'] = operation_id
                             else:
@@ -4163,6 +4187,8 @@ class Allocator:
         response_payload['token_ciphertext'] = token_ciphertext
         if issued_mac:
             response_payload['mgmt_status'] = 'enrolled'
+        if record.get('web_results'):
+            response_payload['web_services'] = record['web_results']
         response_payload['response_hmac'] = hmac_hex(secret, canonical_json(response_payload))
         return 200, response_payload
 

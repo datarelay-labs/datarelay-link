@@ -888,7 +888,9 @@ def _catalog_help_topic(tokens, role):
         return None
     if _role_parts(role)[1] and tokens[:2] == ["set", "enrollment"] and len(tokens) == 3:
         if tokens[2] == "zero-touch":
-            return "Zero-Touch Enrollment\n=====================\nUsage: set enrollment zero-touch\nCreate a one-time Agent installation command. Default lifetime: 1 hour. Maximum: 24 hours.\n"
+            return ("Zero-Touch Enrollment\n=====================\nUsage: set enrollment zero-touch\nCreate a one-time Agent installation command. Default lifetime: 1 hour. Maximum: 24 hours.\n"
+                    "Guided: platform, name, description, proxy, lifetime, then the Remote Services with their Port or hostname, and a Review.\n"
+                    "0 goes back one step; nothing is issued before Apply.\n")
         if tokens[2] == "manual":
             return "Manual Enrollment\n=================\nUsage: set enrollment manual\nIssue an Enrollment Code for interactive Agent installation. Maximum lifetime: 30 days.\n"
     root = canonical_root(tokens[0])
@@ -1412,6 +1414,7 @@ def context_help(tokens, role, names=None, clients=None):
                         ("bootstrap-hostname", "Optional Zero-Touch HTTPS entry hostname (inherits public-hostname)"),
                         ("publication-domain", "DNS suffix for new web publication intent"),
                         ("web-publishing", "Publish web services by FQDN on TCP/80 and TCP/443"),
+                        ("<Enter>", "Guided: shows the present values and what is missing"),
                     ]
                 )
             if tokens[2] == "web-publishing":
@@ -2170,6 +2173,8 @@ def _match_system(tokens, role, names=None):
             ["system <operation>"],
             avail,
         )
+    if tokens == ["system", "certificate"] and _role_parts(role)[1]:
+        return _control_plane_ok(tokens)  # guided
     discovery = _parent_discovery(tokens, role)
     if discovery is not None:
         return discovery
@@ -2365,17 +2370,7 @@ def _match_set(tokens, role, names=None):
             "web-publishing",
         ]
         if len(tokens) < 3:
-            return incomplete(
-                "Missing server setting.",
-                [
-                    "set server public-hostname <fqdn>",
-                    "set server bootstrap-hostname <fqdn>",
-                    "set server publication-domain <fqdn>",
-                    "set server web-publishing <enabled|disabled>",
-                ],
-                server_settings,
-                tip="drlink help set",
-            )
+            return _control_plane_ok(tokens)  # guided
         setting = tokens[2]
         if setting not in server_settings:
             return incomplete(

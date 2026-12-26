@@ -1,0 +1,1171 @@
+#!/usr/bin/env python3
+"""The guided ways of a Server: enrollment, Managed Hosts, certificates and Server names.
+
+These Wizards collect and show; what they store goes through the same functions as
+the one-line commands. ``0`` leads back one step, and nothing changes before Apply.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import drlink_v24 as v24
+import drlink_v24_wizard as wizard
+from drlink_control_db import ControlPlaneError
+from drlink_v24_wizard import (
+    WizardCancelled, WizardSession, _ask_choice, _ask_several, _ask_text, _ask_yes_no, _emit,
+    rewindable, settle)
+
+DONE = "Done"
+LOOPBACK = "127.0.0.1"
+KINDS = {
+    "SSH": {"kind": "ssh", "name": "ssh", "local_port": 22},
+    "HTTP": {"kind": "http", "name": "http", "local_port": 80, "application": "http", "public_scheme": "http", "tls_mode": None},
+    "HTTPS": {"kind": "https", "name": "https", "local_port": 443, "application": "https", "public_scheme": "https", "tls_mode": "server"},
+    "RDP": {"kind": "rdp", "name": "rdp", "local_port": 3389},
+    "Custom TCP": {"kind": "tcp", "name": "", "local_port": None},
+}
+
+
+def _config(plane) -> dict:
+    from frp_server_config import load_config
+    return load_config(Path(plane.root or "/") / "etc/drlink/config.json")
+
+
+def _menu(plane, io, title, entries, *, lines=()) -> int:
+    """A menu that stays open. An action that is cancelled returns to it."""
+    while True:
+        settle(io)
+        _emit(io, "")
+        for line in (lines() if callable(lines) else lines):
+            _emit(io, line)
+        actions = entries() if callable(entries) else entries
+        try:
+            choice = _ask_choice(io, title, [label for label, _action in actions] + [DONE], zero="Back")
+        except WizardCancelled:
+            return 0
+        if choice == DONE:
+            return 0
+        action = next(run for label, run in actions if label == choice)
+        try:
+            rewindable(io, action, separate=True)
+        except WizardCancelled:
+            _emit(io, "Back to the menu. That step changed nothing.")
+        except (ControlPlaneError, ValueError) as exc:
+            text = str(exc).strip()
+            _emit(io, text if text.startswith("ERROR") else "ERROR: " + text)
+        except SystemExit as exc:
+            if isinstance(exc.code, str):
+                _emit(io, exc.code if exc.code.startswith("ERROR") else "ERROR: " + exc.code)
+
+
+def _tool(plane, name, *args, capture=False) -> int:
+    """Run an installed Server tool as the one-line command does."""
+    from drlink_control_cli import _server_dr_tool_path
+    path = os.environ.get("FRP_CTL_BIN_DIR")
+    path = Path(path) / name if path and (Path(path) / name).exists() else _server_dr_tool_path(name)
+    environment = dict(os.environ)
+    if plane.root and str(plane.root) != "/":
+        environment["FRP_DEPLOY_TEST_ROOT"] = str(plane.root)
+    sys.stdout.flush()
+    if os.environ.get("FRP_CTL_DRY_RUN") == "1":
+        sys.stdout.write("DISPATCH %s\nDISPATCH_ARGV\t%s\n" % (" ".join((name, *args)), json.dumps([name, *args], ensure_ascii=False)))
+        return 0
+    done = subprocess.run([sys.executable, str(path), *args], env=environment, check=False, timeout=900,
+                          stdin=None if sys.stdin.isatty() else subprocess.DEVNULL, capture_output=capture, text=True)
+    if capture and done.returncode:
+        raise ControlPlaneError((done.stderr or done.stdout).strip() or "%s failed" % name)
+    return done.returncode
+
+
+def _file_step(io, label, *, default=None, optional=False) -> str:
+    def valid(value):
+        if optional and not value:
+            return None
+        return None if value and Path(value).is_file() else "There is no such file on this Server."
+    return _ask_text(io, label, default="" if optional and default is None else default, validate=valid,
+                     help_text="A path on this Server, such as /root/ca.pem.")
+
+
+# -- Server names and web publishing ---------------------------------------
+def _dns_name(value, *, clear=False):
+    from frp_hostname import normalize_public_hostname
+    if clear and value.casefold() == "none":
+        return None
+    try:
+        return None if normalize_public_hostname(value) else "Enter a DNS name such as drlink.example.com."
+    except ValueError as exc:
+        return str(exc)
+
+
+def publishing_state(plane) -> dict:
+    """What publishing by hostname needs on this Server: domain, switch, and what DNS and certificates say."""
+    from frp_server_config import publication_domain
+    config = _config(plane)
+    domain, enabled = publication_domain(config), config.get("web_publishing") is True
+    return {"config": config, "domain": domain, "enabled": enabled, "ready": bool(domain and enabled)}
+
+
+def _outside_lines(plane, state) -> list:
+    if not state["domain"]:
+        return []
+    import drlink_web_check
+    try:
+        found = drlink_web_check.outside(plane.root, state["config"])
+    except (OSError, ValueError, ControlPlaneError) as exc:
+        return ["DNS and certificates were not checked: %s" % exc]
+    lines = []
+    for topic, level, text, todo in found:
+        if topic != "names":
+            lines.append("%-12s: %s" % ({"dns": "DNS"}.get(topic, topic.capitalize()), text))
+            if todo:
+                lines.append("%-12s: %s" % ("To do" if level != "ok" else "Note", todo))
+    return lines
+
+
+def _set_server(plane, io, key, value) -> None:
+    settle(io)
+    if _tool(plane, "frp-server-set", key, value):
+        raise ControlPlaneError("The setting was not changed.")
+
+
+def _domain_step(plane, io):
+    present = publishing_state(plane)["domain"]
+    value = _ask_text(io, "Publication domain%s" % (" (none removes it)" if present else ""), default=present or None,
+                      validate=lambda text: _dns_name(text, clear=bool(present)),
+                      help_text="Automatic names go below it: test01-https.<domain>. One DNS record *.<domain> covers all of them.")
+    if value != present:
+        _set_server(plane, io, "publication-domain", "--unset" if value.casefold() == "none" else value)
+
+
+def _publishing_switch_step(plane, io):
+    state = publishing_state(plane)
+    if state["enabled"]:
+        if _ask_yes_no(io, "Turn web publishing off? Every published hostname stops answering; the settings stay", default=False):
+            _set_server(plane, io, "web-publishing", "disabled")
+        return
+    _emit(io, "Published hostnames are served on TCP/443, and on TCP/80 when it is free. Existing addresses stay.")
+    if _ask_yes_no(io, "Turn web publishing on?", default=True):
+        _set_server(plane, io, "web-publishing", "enabled")
+
+
+def _hostname_step(key, label, field, help_text):
+    def run(plane, io):
+        present = str(_config(plane).get(field) or "")
+        value = _ask_text(io, "%s%s" % (label, " (none removes it)" if present else ""), default=present or None,
+                          validate=lambda text: _dns_name(text, clear=bool(present)), help_text=help_text)
+        if value != present:
+            _set_server(plane, io, key, "--unset" if value.casefold() == "none" else value)
+    return run
+
+
+_public_name = _hostname_step("hostname", "Public hostname", "public_hostname",
+                              "Shown in the addresses of services with a Port. It has to lead to this Server.")
+_bootstrap_name = _hostname_step("bootstrap-hostname", "Bootstrap hostname", "bootstrap_hostname",
+                                 "Used in the one-line command of a new enrollment. It has to lead to this Server.")
+
+
+def prepare_publishing(plane, io) -> None:
+    """Domain and switch in one go, for a Wizard that needs hostnames now."""
+    if not publishing_state(plane)["domain"]:
+        _domain_step(plane, io)
+    if not publishing_state(plane)["enabled"]:
+        _publishing_switch_step(plane, io)
+    for line in _outside_lines(plane, publishing_state(plane)):
+        _emit(io, line)
+
+
+def run_server_settings_wizard(plane, io=None) -> int:
+    def lines():
+        state = publishing_state(plane)
+        config = state["config"]
+        return ["Server names and web publishing", "===============================",
+                "Public hostname    : %s" % (config.get("public_hostname") or "not set; addresses show %s" % (config.get("public_ip") or config.get("public_host") or "-")),
+                "Bootstrap hostname : %s" % (config.get("bootstrap_hostname") or "not set; the public hostname or the enrollment address is used"),
+                "Publication domain : %s" % (state["domain"] or "not set; web services cannot get automatic names"),
+                "Web publishing     : %s" % ("on" if state["enabled"] else "off")]
+
+    def step(function):
+        return lambda io: function(plane, io)
+
+    def check(io):
+        for line in _outside_lines(plane, publishing_state(plane)) or ["Set the publication domain first."]:
+            _emit(io, line)
+    return rewindable(io or wizard._io(), lambda io: _menu(plane, io, "Server settings", [
+        ("Public hostname", step(_public_name)), ("Bootstrap hostname", step(_bootstrap_name)),
+        ("Publication domain", step(_domain_step)), ("Web publishing on or off", step(_publishing_switch_step)),
+        ("Check DNS and certificates", check),
+        ("Certificates", lambda io: run_certificate_wizard(plane, io))], lines=lines))
+
+
+# -- certificates -----------------------------------------------------------
+def _certificate_line(record) -> str:
+    return "%s \u2014 %s, until %s%s" % (", ".join(record.get("sans") or ["unreadable record"]), str(record["state"]).lower(), record.get("not_after") or "-",
+                                      ", renewed automatically" if record.get("renewal_mode") == "AUTO_ACME" else "")
+
+
+def _records(plane) -> list:
+    import drlink_mcp_tls as tls
+    return tls.remote_service_certificate_status(plane.root)
+
+
+def _certificate_command(plane, io, *words):
+    """The one-line command, with its own confirmation; the record it prints is shown as one line."""
+    from drlink_control_cli import _system_certificate
+    settle(io)
+    return _system_certificate(plane, list(words))
+
+
+def _pick_record(plane, io, title, usable):
+    records = {_certificate_line(r): r for r in _records(plane) if usable(r)}
+    if not records:
+        raise ControlPlaneError("There is no certificate for this.")
+    return records[_ask_choice(io, title, list(records))]
+
+
+def _mcp_certificate_menu(plane, io):
+    import drlink_mcp_tls as tls
+    tls.require_public_frontend(plane.root)
+
+    def lines():
+        return ["MCP Server certificate: the address AI clients connect to"] + tls.format_status(
+            tls.status_view(plane, plane.root)).rstrip("\n").split("\n")
+
+    def entries():
+        if not tls.load_state(plane).get("hostname"):
+            return [("Set up the name and certificate", lambda io: wizard.run_mcp_server_setup(plane))]
+        return [("Check DNS and prerequisites", lambda io: _certificate_command(plane, io, "preflight")),
+                ("Request the certificate now", lambda io: _certificate_command(plane, io, "issue")),
+                ("Import a certificate from files", import_files),
+                ("Renew now if it is due", lambda io: _certificate_command(plane, io, "renew")),
+                ("Name and settings", lambda io: wizard.run_mcp_server_setup(plane))]
+
+    def import_files(io):
+        words = [_file_step(io, "Certificate file"), _file_step(io, "Private key file")]
+        chain = _file_step(io, "Chain file (Enter for none)", optional=True)
+        if _ask_yes_no(io, "Use this certificate for AI connections now? They may be interrupted for a moment", default=False):
+            _certificate_command(plane, io, "import", *words, *([chain] if chain else []))
+    return _menu(plane, io, "MCP Server certificate", entries, lines=lines)
+
+
+def _wildcard_menu(plane, io):
+    import drlink_mcp_tls as tls
+
+    def set_provider(io):
+        if not publishing_state(plane)["domain"]:
+            _emit(io, "The wildcard certificate is for *.<publication domain>. Set that domain first.")
+            _domain_step(plane, io)
+            if not publishing_state(plane)["domain"]:
+                raise WizardCancelled()
+        _ask_choice(io, "DNS provider of the domain", ["Cloudflare"], default="Cloudflare")
+        real, test = "A certificate that browsers trust", "A test certificate (staging; browsers do not trust it)"
+        choice = _ask_choice(io, "Kind of certificate", [real, test], default=real)
+        _emit(io, "Next the API token is asked for. It is not shown, and it goes into a protected file of this Server only.")
+        _certificate_command(plane, io, "remote-service", "wildcard", "set", "cloudflare", *(["staging"] if choice == test else []))
+
+    def entries():
+        view = tls.wildcard_status(plane.root)
+        found = [("Change the API token or the kind of certificate" if view.get("provider") else
+                  "Set up: obtained and renewed automatically through the DNS provider", set_provider)]
+        if view.get("provider"):
+            found += [("Test the stored API token", lambda io: _certificate_command(plane, io, "remote-service", "wildcard", "check")),
+                      ("Renew now", lambda io: _certificate_command(plane, io, "remote-service", "wildcard", "renew")),
+                      ("Remove the provider and its token", lambda io: _certificate_command(plane, io, "remote-service", "wildcard", "remove"))]
+        return found + [("Import a wildcard certificate from files", lambda io: _import_names(plane, io))]
+
+    def lines():
+        view = tls.wildcard_status(plane.root)
+        return ["Wildcard certificate: one for all names below the publication domain",
+                "  For    : %s" % (view["name"] or "no publication domain is set"),
+                "  State  : %s" % view["detail"]]
+    return _menu(plane, io, "Wildcard certificate", entries, lines=lines)
+
+
+def _import_names(plane, io):
+    words = [_file_step(io, "Certificate file"), _file_step(io, "Private key file")]
+    chain = _file_step(io, "Chain file (Enter for none)", optional=True)
+    if not _ask_yes_no(io, "Check this certificate and serve the names in it?", default=True):
+        raise WizardCancelled()
+    _certificate_command(plane, io, "remote-service", "import", *words, *([chain] if chain else []))
+
+
+def _names_menu(plane, io):
+    from drlink_web_publication import publications
+
+    def automatic(io):
+        return ["auto-renew"] if _ask_yes_no(io, "Renew it automatically before it ends?", default=True) else []
+
+    def issue(io):
+        names = sorted({e["hostname"] for e in publications(plane) if e.get("scheme") == "https" and e.get("tls_mode") == "server"})
+        if not names:
+            raise ControlPlaneError("No service is published by an HTTPS hostname yet. Publish one first: sudo drlink set managed-host <HOST>")
+        name = _ask_choice(io, "Certificate for which name?", names)
+        _certificate_command(plane, io, "remote-service", "issue", name, *automatic(io))
+
+    def renew(io):
+        record = _pick_record(plane, io, "Renew which certificate?", lambda r: len(r.get("sans") or ()) == 1 and not r["sans"][0].startswith("*.") and r.get("revision"))
+        _certificate_command(plane, io, "remote-service", "renew", record["sans"][0], str(record["revision"]), *automatic(io))
+
+    def change(operation, title, usable):
+        def run(io):
+            record = _pick_record(plane, io, title, usable)
+            _certificate_command(plane, io, "remote-service", operation, record["scope_id"], str(record["revision"]))
+        return run
+
+    def lines():
+        records = _records(plane)
+        return ["Certificates of names published by hostname"] + (["  " + _certificate_line(r) for r in records] or ["  none"])
+    return _menu(plane, io, "Certificates of published names", [
+        ("Request a certificate for one name (over TCP/80)", issue), ("Renew one now", renew),
+        ("Import a certificate from files", lambda io: _import_names(plane, io)),
+        ("Go back to the previous certificate of a name", change("rollback", "Go back for which names?", lambda r: r.get("rollback_candidate"))),
+        ("Withdraw a certificate", change("revoke", "Withdraw which certificate?", lambda r: r["state"] != "REVOKED" and r.get("revision")))], lines=lines)
+
+
+def _trusts(plane) -> list:
+    import drlink_mcp_tls as tls
+    return [view["reference"] for view in tls.remote_service_origin_trust_status(plane.root) if view.get("state") != "INVALID"]
+
+
+def _import_trust(plane, io) -> str:
+    import drlink_mcp_tls as tls
+    path = _file_step(io, "CA certificate file (PEM)")
+    suggested, number = "app-ca", 1
+    while suggested in _trusts(plane):
+        number += 1
+        suggested = "app-ca-%d" % number
+    name = _ask_text(io, "Name for this CA", default=suggested, validate=lambda value: None if re.fullmatch(
+        r"[a-z][a-z0-9-]{0,62}", value) else "Use lowercase letters, digits and '-', starting with a letter.")
+    if name in _trusts(plane) and not _ask_yes_no(io, "%s exists already. Replace it for every service that uses it?" % name, default=False):
+        raise WizardCancelled()
+    settle(io)
+    try:
+        view = tls.stage_remote_service_origin_trust(plane.root, reference=name, ca_path=path)
+    except tls.McpTlsError as exc:
+        raise ControlPlaneError(str(exc)) from exc
+    tls._audit(plane, "remote_service_origin_trust_staged", hostname=view["reference"], extra={"sha256": view["sha256"]},
+               purpose="remote-service")
+    from drlink_v24_cli import _sync_web
+    _sync_web(plane)
+    _emit(io, "CA stored as %s." % name)
+    return name
+
+
+def _trust_menu(plane, io):
+    return _menu(plane, io, "Origin Trust", [("Import a CA certificate", lambda io: _import_trust(plane, io))], lines=lambda: [
+        "Origin Trust: the CA that this Server checks an HTTPS application of a host with",
+        "  Stored: %s" % (", ".join(_trusts(plane)) or "none")])
+
+
+def run_certificate_wizard(plane, io=None) -> int:
+    import drlink_mcp_tls as tls
+    if v24.detect_cli_role(plane.root) != "server":
+        raise ControlPlaneError("Certificates are managed on the DRLink Server.")
+
+    def lines():
+        try:
+            mcp = tls.status_view(plane, plane.root)
+            mcp = "%s, %s" % (mcp.get("certificate") or "-", mcp.get("url") or "no name set")
+        except (tls.McpTlsError, OSError, ValueError) as exc:
+            mcp = str(exc)
+        wildcard = tls.wildcard_status(plane.root)
+        return ["Certificates", "============", "MCP Server           : %s" % mcp,
+                "Wildcard             : %s: %s" % (wildcard["name"] or "no publication domain", wildcard["detail"]),
+                "Published names      : %d certificate(s)" % len(_records(plane)),
+                "Origin Trust         : %s" % (", ".join(_trusts(plane)) or "none")]
+    return rewindable(io or wizard._io(), lambda io: _menu(plane, io, "Which certificates?", [
+        ("MCP Server certificate (AI connections)", lambda io: _mcp_certificate_menu(plane, io)),
+        ("Wildcard certificate (all published names)", lambda io: _wildcard_menu(plane, io)),
+        ("Certificates of single published names", lambda io: _names_menu(plane, io)),
+        ("Origin Trust (CA of an HTTPS application on a host)", lambda io: _trust_menu(plane, io)),
+        ("Check DNS and certificates now", lambda io: [_emit(io, line) for line in _outside_lines(plane, publishing_state(plane))
+                                                        or ["Set the publication domain first: sudo drlink set server"]])], lines=lines))
+
+
+# -- one service, for an enrollment and for a Managed Host -----------------
+def origin_step(plane, io, service, *, ask=False) -> None:
+    """How this Server checks an HTTPS application, or that it does not see it at all."""
+    if service.get("application") != "https":
+        for key in ("origin_trust_ref", "origin_tls_name"):
+            service.pop(key, None)
+        return
+    if service.get("public_scheme") != "https":
+        service["tls_mode"] = None
+    trusts = _trusts(plane)
+    stored = {"Check it with the stored CA %s" % name: name for name in trusts}
+    load = "Import the CA that signed it (a PEM file on this Server)"
+    through = "Pass TLS through: visitors get the application's own certificate"
+    later = "Decide later; the hostname does not answer until then"
+    default = (through if service.get("tls_mode") == "passthrough" else
+               next((text for text, name in stored.items() if name == service.get("origin_trust_ref")), None))
+    _emit(io, "The application answers with a certificate of its own. This Server passes nothing on to one it cannot check.")
+    options = list(stored) + [load] + ([through] if service.get("public_scheme") == "https" else []) + [later]
+    choice = _ask_choice(io, "Certificate of the %s application" % service["name"], options, default=default)
+    if choice == through:
+        service.update(tls_mode="passthrough")
+        for key in ("origin_trust_ref", "origin_tls_name", "origin_host"):
+            service.pop(key, None)
+        return
+    service["tls_mode"] = "server" if service.get("public_scheme") == "https" else None
+    if choice == later:
+        service.pop("origin_trust_ref", None)
+        return
+    service["origin_trust_ref"] = stored[choice] if choice in stored else _import_trust(plane, io)
+    _certificate_name_step(io, service)
+
+
+def _certificate_name_step(io, service) -> None:
+    from frp_hostname import normalize_web_origin_fields
+
+    def valid(value):
+        if value == "same":
+            return None
+        try:
+            normalize_web_origin_fields({"origin_tls_name": value}, application="https", tls_mode="server")
+        except ValueError as exc:
+            return str(exc)
+        return None
+    name = _ask_text(io, "Name in the application's certificate (same: the public hostname)",
+                     default=service.get("origin_tls_name") or "same", validate=valid)
+    service.pop("origin_tls_name", None)
+    if name != "same":
+        service["origin_tls_name"] = name
+
+
+def _port_step(io, label, default):
+    return int(_ask_text(io, label, default=str(default) if default else None, validate=lambda text: None if (
+        text.isascii() and text.isdigit() and 1 <= int(text) <= 65535) else "Enter a port from 1 to 65535."))
+
+
+def _service_name_step(io, label, default, taken):
+    def valid(value):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", value):
+            return "Use lowercase letters, digits, '.', '_' or '-', at most 32."
+        if value in taken:
+            return "Another service of this host is called %s." % value
+        try:
+            v24.validate_public_name(value, "Remote Service name")
+        except ControlPlaneError as exc:
+            return str(exc)
+        return None
+    return _ask_text(io, label, default=default or None, validate=valid,
+                     help_text="It is part of the automatic hostname: <Managed Host>-<name>.<publication domain>.")
+
+
+def _hostname_value_step(plane, io, service):
+    from frp_hostname import normalize_requested_hostname
+    domain = publishing_state(plane)["domain"]
+
+    def valid(value):
+        try:
+            normalize_requested_hostname(value)
+        except ValueError as exc:
+            return str(exc)
+        if not domain and (value.casefold() == "auto" or "." not in value):
+            return "This Server has no publication domain, so enter a full DNS name."
+        return None
+    asked = service.get("asked_hostname") or "auto"
+    return normalize_requested_hostname(_ask_text(
+        io, "Hostname (auto, a name such as portal, or a full DNS name)", default=asked, validate=valid,
+        help_text="auto is <Managed Host>-<service>.%s; portal is portal.%s." % ((domain or "<publication domain>",) * 2)))
+
+
+# -- Zero-Touch enrollment --------------------------------------------------
+class _Enrollment:
+    """The draft of one enrollment. Slow checks are kept beside it, so that going back does not repeat them."""
+
+    def __init__(self, plane):
+        self.plane, self.checked, self.names = plane, set(), {}
+
+    def preflight(self, platform):
+        if platform not in self.checked and os.environ.get("FRP_CTL_DRY_RUN") != "1":
+            if _tool(self.plane, "frp-create-client", "--preflight-zero-touch", "--platform", platform):
+                raise _Refused()
+        self.checked.add(platform)
+
+    def web(self, draft) -> dict:
+        """name -> hostname, DNS answer, or the error of that service."""
+        import drlink_web_enrollment as enrollment
+        asked = [{"name": s["name"], "hostname": s.get("asked_hostname") or "auto"} for s in draft["services"] if s["publication"] == "fqdn"]
+        key = json.dumps([draft["name"], asked])
+        if asked and key not in self.names:
+            found, config = {}, _config(self.plane)
+            for number in range(len(asked)):
+                try:
+                    answer = enrollment.propose(self.plane, draft["name"], asked[:number + 1], config=config)[number]
+                except (ValueError, OSError) as exc:
+                    answer = {"error": str(exc)}
+                found[asked[number]["name"]] = answer
+            self.names[key] = found
+        return self.names.get(key, {})
+
+
+class _Refused(Exception):
+    """The tool has said why; nothing was issued."""
+
+
+def _host_name_step(io, default=None):
+    def valid(value):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}", value):
+            return "Use letters, digits, spaces, '.', '_' or '-', at most 64, starting with a letter or digit."
+        return None
+    return _ask_text(io, "Managed Host name", default=default, validate=valid,
+                     help_text="The name you know this machine by. It is part of automatic hostnames.")
+
+
+def _note_step(io, default=""):
+    return _ask_text(io, "Description (optional)", default=default, validate=lambda value: None if len(value) <= 1024
+                     and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value) else "At most 1024 printable characters.")
+
+
+def _proxy_step(io, default=""):
+    import frp_zero_touch
+
+    def valid(value):
+        try:
+            frp_zero_touch.entry_proxy("" if value.casefold() == "none" else value)
+        except ValueError as exc:
+            return str(exc)
+        return None
+    value = _ask_text(io, "Customer proxy URL (optional; Enter for a direct connection)", default=default, validate=valid,
+                      help_text="Only when the host reaches this Server through an HTTP proxy: http://host:port, without a password.")
+    return "" if value.casefold() == "none" else frp_zero_touch.entry_proxy(value)
+
+
+def _lifetime_step(io, default="1h"):
+    def valid(value):
+        match = re.fullmatch(r"([1-9][0-9]{0,8})([smhd])", value.lower())
+        seconds = int(match[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]] if match else 0
+        return None if 0 < seconds <= 86400 else "Enter a time such as 30m, 1h or 24h; at most 24 hours."
+    return _ask_text(io, "The command stays valid for", default=default, validate=valid,
+                     help_text="30m, 1h, 4h or 24h. It works once, and never longer than 24 hours.").lower()
+
+
+def _new_service(io, label, taken):
+    service = {**KINDS[label], "local_ip": LOOPBACK, "publication": "fqdn" if "application" in KINDS[label] else "port"}
+    if not service["name"]:
+        service["name"] = _service_name_step(io, "Name of the TCP service", None, taken)
+    base, number = service["name"], 1
+    while service["name"] in taken:
+        number += 1
+        service["name"] = "%s-%d" % (base, number)
+    service["local_port"] = _port_step(io, "%s port on the host" % (label if label != "Custom TCP" else service["name"]), service["local_port"])
+    return service
+
+
+def _web_readiness_step(plane, io, services) -> None:
+    """Hostnames are the way for web services; without them the operator says what else to do."""
+    web = [s for s in services if s["publication"] == "fqdn"]
+    state = publishing_state(plane) if web else None
+    if not web or state["ready"]:
+        return
+    _emit(io, "")
+    _emit(io, "%s get a hostname of their own, such as https://<host>-https.<domain>. This Server is not ready for that:" %
+          " and ".join(sorted({s["application"].upper() for s in web})))
+    if not state["domain"]:
+        _emit(io, "  No publication domain is set, so there is nothing to put the names below.")
+    if not state["enabled"]:
+        _emit(io, "  Web publishing is off.")
+    prepare, port = "Set it up now", "Use a Port instead for these services"
+    anyway = "Keep the hostnames and set it up later; they do not answer until then"
+    choice = _ask_choice(io, "Web services", [prepare, port] + ([anyway] if state["domain"] else []))
+    if choice == port:
+        for service in web:
+            service["publication"] = "port"
+    elif choice == prepare:
+        prepare_publishing(plane, io)
+        if not publishing_state(plane)["domain"]:
+            for service in web:
+                service["publication"] = "port"
+            _emit(io, "No publication domain was set. The Review shows a Port for these services.")
+
+
+def _service_change_step(plane, io, draft, service) -> None:
+    other = {s["name"] for s in draft["services"] if s is not service}
+    web = "application" in service
+    fields = ["Name", "Port on the host", "Where it runs"] + (["Hostname or Port", "Hostname", "Public address starts with",
+              "Certificate of the application"] if web else [])
+    field = _ask_choice(io, "Change %s" % service["name"], fields)
+    if field == "Name":
+        service["name"] = _service_name_step(io, "Service name", service["name"], other)
+    elif field == "Port on the host":
+        service["local_port"] = _port_step(io, "Port on the host", service["local_port"])
+    elif field == "Where it runs":
+        here = "On the enrolled host itself"
+        if _ask_choice(io, "Where does %s run?" % service["name"], [here, "On another machine that the host reaches"],
+                       default=here if service["local_ip"] == LOOPBACK else None) == here:
+            service["local_ip"] = LOOPBACK
+        else:
+            service["local_ip"] = _target_address_step(io)
+    elif field == "Hostname or Port":
+        name = "By hostname (recommended for web services)"
+        service["publication"] = "fqdn" if _ask_choice(io, "Publish %s" % service["name"], [name, "On a Port of this Server"],
+            default=name if service["publication"] == "fqdn" else "On a Port of this Server") == name else "port"
+        _web_readiness_step(plane, io, [service])
+    elif field == "Hostname":
+        service["asked_hostname"], service["publication"] = _hostname_value_step(plane, io, service), "fqdn"
+    elif field == "Public address starts with":
+        service["public_scheme"] = "https" if _ask_choice(io, "Public address starts with", ["https://", "http://"],
+            default=service["public_scheme"] + "://") == "https://" else "http"
+        service["tls_mode"] = ("server" if service["tls_mode"] != "passthrough" else "passthrough") if service["public_scheme"] == "https" else None
+    else:
+        if service["application"] != "https":
+            _emit(io, "An HTTP application has no certificate. Visitors get the one of this Server.")
+        origin_step(plane, io, service, ask=True)
+
+
+def _enrollment_edit_step(plane, io, draft) -> None:
+    services = {"Service %s (%s, port %s)" % (s["name"], s["kind"].upper(), s["local_port"]): s for s in draft["services"]}
+    fields = ["Managed Host name", "Description", "Customer proxy", "How long the command is valid", "Add a service"] + list(services)
+    field = _ask_choice(io, "Change which value?", fields)
+    if field == "Managed Host name":
+        draft["name"] = _host_name_step(io, draft["name"])
+    elif field == "Description":
+        draft["note"] = _note_step(io, draft["note"])
+    elif field == "Customer proxy":
+        draft["proxy"] = _proxy_step(io, draft["proxy"])
+    elif field == "How long the command is valid":
+        draft["ttl"] = _lifetime_step(io, draft["ttl"])
+    elif field == "Add a service":
+        service = _new_service(io, _ask_choice(io, "Kind of service", _kinds(draft)), {s["name"] for s in draft["services"]})
+        _web_readiness_step(plane, io, [service])
+        if service["publication"] == "fqdn":
+            origin_step(plane, io, service)
+        draft["services"].append(service)
+    else:
+        service, change = services[field], "Change it"
+        if _ask_choice(io, field, [change, "Remove it"], default=change) == change:
+            _service_change_step(plane, io, draft, service)
+        elif len(draft["services"]) == 1:
+            _emit(io, "ERROR: An enrollment has at least one service. Add another one first, or change this one.")
+        else:
+            draft["services"].remove(service)
+
+
+def _kinds(draft) -> list:
+    return [label for label in KINDS if label != "RDP" or draft["platform"] == "windows"]
+
+
+def _connect_example(plane, service) -> str:
+    from drlink_v24_cli import published_host
+    host = published_host(plane)
+    port = "<port>"
+    return {"ssh": "ssh -p %s <username>@%s" % (port, host), "rdp": "mstsc /v:%s:%s" % (host, port),
+            "http": "http://%s:%s" % (host, port), "https": "https://%s:%s" % (host, port)}.get(service["kind"], "%s:%s" % (host, port))
+
+
+def _covering_certificate(plane, hostname) -> str:
+    """Empty when a valid certificate of this Server covers the name; otherwise the reason."""
+    import drlink_mcp_tls as tls
+    try:
+        found = tls._select_remote_service_certificate_from_records(hostname, _records(plane))
+    except tls.McpTlsError as exc:
+        return str(exc)
+    return "" if found else "no certificate on this Server covers this name yet"
+
+
+def web_lines(plane, service, answer, state) -> list:
+    """Address and readiness of one web service, for a Review."""
+    if answer.get("error"):
+        return ["    Address     : NOT POSSIBLE: %s" % answer["error"]]
+    lines = ["    Address     : %s://%s%s" % (service["public_scheme"], answer["hostname"], " (automatic)" if answer["hostname_intent"] == "auto" else "")]
+    dns = answer.get("dns") or {}
+    if dns.get("state") and dns["state"] != "NOT_CHECKED":
+        lines.append("    DNS         : %s" % dns["detail"])
+    if dns.get("advice"):
+        lines.append("    To do       : %s" % dns["advice"])
+    if service["public_scheme"] == "https" and service.get("tls_mode") != "passthrough":
+        missing = _covering_certificate(plane, answer["hostname"])
+        lines.append("    Certificate : %s" % ("ready" if not missing else "NOT READY: %s" % missing))
+        if missing:
+            lines.append("    To do       : sudo drlink system certificate")
+    if service["application"] == "https":
+        lines.append("    Application : %s" % (
+            "TLS is passed through; visitors get its own certificate" if service.get("tls_mode") == "passthrough" else
+            "checked with CA %s%s" % (service["origin_trust_ref"], ", name %s" % service["origin_tls_name"] if service.get("origin_tls_name") else "")
+            if service.get("origin_trust_ref") else "NOT READY: its certificate cannot be checked yet. Edit this service to choose how"))
+    if not state["enabled"]:
+        lines.append("    Not served  : web publishing is off. To do: sudo drlink set server")
+    elif service["public_scheme"] == "http" and not _serves_http(plane):
+        lines.append("    Not served  : TCP/80 of this Server is used by something else. Edit: Public address starts with https://")
+    return lines
+
+
+def _serves_http(plane) -> bool:
+    try:
+        path = Path(plane.root or "/") / "var/lib/drlink/web/frontend.json"
+        return json.loads(path.read_text(encoding="utf-8")).get("http") is not False
+    except (OSError, ValueError):
+        return True     # not known yet; the check from outside says so later
+
+
+def _enrollment_review(plane, enrollment, draft) -> list:
+    lines = ["Platform         : %s" % {"linux": "Linux", "windows": "Windows", "macos": "macOS"}[draft["platform"]],
+             "Managed Host     : %s" % draft["name"], "Description      : %s" % (draft["note"] or "-"),
+             "Reaches Server   : %s" % ("through %s" % draft["proxy"] if draft["proxy"] else "directly"),
+             "Command valid    : %s, once" % draft["ttl"], "", "Remote Services:"]
+    known = plane.conn.execute("SELECT 1 FROM clients WHERE label=? COLLATE NOCASE AND lower(status) NOT IN "
+                               "('retired','removed','deleted')", (draft["name"],)).fetchone()
+    if known:
+        lines.insert(2, "Note             : a Managed Host with this name exists already. Two hosts can share a name, but it is hard to tell them apart.")
+    answers, state = enrollment.web(draft), None
+    for service in draft["services"]:
+        where = "on the host" if service["local_ip"] == LOOPBACK else "on %s, reached through the host" % service["local_ip"]
+        lines.append("  %s: %s, port %s %s" % (service["name"], service["kind"].upper(), service["local_port"], where))
+        if service["publication"] == "fqdn":
+            state = state or publishing_state(plane)
+            lines += web_lines(plane, service, answers[service["name"]], state)
+        else:
+            lines += ["    Address     : %s" % _connect_example(plane, service),
+                      "                  The Server assigns the port when the host enrolls, and it stays."]
+    policy = v24.get_access_policy(plane, "remote")
+    return lines + ["", "Who may connect  : %s" % (
+        "everyone who reaches the address; no Remote Access policy is set" if policy["mode"] is None or str(policy["enforcement"]).lower() == "disabled" else
+        "as the Remote Access policy says (%s). An enrollment does not change it." % str(policy["mode"]).upper())]
+
+
+def _same_application(services):
+    seen = {}
+    for service in services:
+        other = seen.setdefault((service["local_ip"], service["local_port"]), service)
+        if other is not service and "fqdn" in (service["publication"], other["publication"]):
+            return other["name"], service["name"]
+    return None
+
+
+def _issue(plane, draft, answers) -> int:
+    ports, web = [], []
+    for service in draft["services"]:
+        if service["publication"] == "fqdn":
+            answer = answers[service["name"]]
+            item = {key: service.get(key) for key in ("name", "application", "local_ip", "local_port", "public_scheme", "tls_mode",
+                                                      "origin_host", "origin_tls_name", "origin_trust_ref") if service.get(key) is not None}
+            web.append({**item, "hostname": answer["hostname"], "hostname_intent": answer["hostname_intent"]})
+        else:
+            preset = service["kind"] if service["kind"] in ("ssh", "http", "https") else "custom"
+            ports.append({"id": service["name"], "name": service["name"].upper() if service["name"] == service["kind"] else service["name"],
+                          "protocol": "tcp", "local_ip": service["local_ip"], "local_port": service["local_port"], "preset": preset, "enabled": True})
+    # The installer for macOS is the one for Linux; it finds out by itself.
+    args = ["--one-line", "--reviewed", "--platform", "windows" if draft["platform"] == "windows" else "linux", "--ttl", draft["ttl"],
+            "--client-name", draft["name"], "--note", draft["note"]]
+    if draft["proxy"]:
+        args += ["--proxy", draft["proxy"]]
+    with tempfile.TemporaryDirectory(prefix="drlink-enrollment-") as directory:
+        for flag, items in (("--services-file", ports), ("--web-services-file", web)):
+            if items or flag == "--services-file":
+                path = Path(directory) / (flag[2:] + ".json")
+                path.write_text(json.dumps(items) + "\n", encoding="utf-8")
+                args += [flag, str(path)]
+                if os.environ.get("FRP_CTL_DRY_RUN") == "1":
+                    sys.stdout.write("%s %s\n" % ("SERVICES_JSON" if flag == "--services-file" else "WEB_SERVICES_JSON", json.dumps(items)))
+        return _tool(plane, "frp-create-client", *args)
+
+
+def run_enrollment_wizard(plane, io=None) -> int:
+    """``set enrollment zero-touch``: platform, host, services, Review, one line for the host."""
+    enrollment = _Enrollment(plane)
+
+    def run(io):
+        _emit(io, "Connect a Managed Host")
+        _emit(io, "======================")
+        platforms = {"Linux": "linux", "Windows": "windows", "macOS": "macos"}
+        platform = platforms[_ask_choice(io, "Platform", list(platforms))]
+        enrollment.preflight("windows" if platform == "windows" else "linux")
+        _emit(io, "")
+        _emit(io, "Managed Host details")
+        _emit(io, "====================")
+        draft = {"platform": platform, "name": _host_name_step(io), "note": _note_step(io), "proxy": _proxy_step(io),
+                 "ttl": _lifetime_step(io), "services": []}
+        kinds = _kinds(draft)
+        for label in _ask_several(io, "Remote Services of %s" % draft["name"], kinds,
+                                  chosen=["RDP" if platform == "windows" else "SSH"]):
+            draft["services"].append(_new_service(io, label, {s["name"] for s in draft["services"]}))
+        _web_readiness_step(plane, io, draft["services"])
+        for service in draft["services"]:
+            if service["publication"] == "fqdn":
+                origin_step(plane, io, service)
+        while True:
+            lines = _enrollment_review(plane, enrollment, draft)
+            action = wizard._review_menu(io, WizardSession("enrollment", draft["name"], "create"), lines)
+            if action == "cancel":
+                raise WizardCancelled()
+            answers = enrollment.web(draft)
+            if action == "apply":
+                failed = [name for name, answer in answers.items() if answer.get("error")]
+                twice = _same_application(draft["services"])
+                if failed:
+                    _emit(io, "ERROR: %s has no address yet. Edit the service first." % ", ".join(failed))
+                elif twice:
+                    _emit(io, "ERROR: %s and %s lead to the same port of the same machine. Change or remove one." % twice)
+                else:
+                    settle(io)
+                    code = _issue(plane, draft, answers)
+                    if code == 0 or not wizard.is_terminal(io):
+                        return draft, code
+                    _emit(io, "Nothing was issued. Edit what the error names, or Cancel.")
+                continue
+            _enrollment_edit_step(plane, io, draft)
+
+    try:
+        # Prepared answers on standard input work as well; the end of them cancels.
+        draft, code = rewindable(io or (wizard._io() if wizard.wizard_available() else wizard.TtyIO()), run)
+    except WizardCancelled:
+        sys.stdout.write("Cancelled. No enrollment was issued.\n" + wizard._cancel_message())
+        if io is not None or wizard.wizard_available():
+            return 0
+        sys.stderr.write("ERROR: no TTY for interactive menu, and the prepared answers ended before Apply.\n")
+        return 1
+    except _Refused:
+        return 1
+    if code == 0:
+        sys.stdout.write("Next:\n  1. Run the line above on %s%s.\n  2. On this Server: sudo drlink show managed-host \"%s\" remote-services\n" % (
+            draft["name"], " in an administrator PowerShell" if draft["platform"] == "windows" else "", draft["name"]))
+    return code
+
+
+# -- one Managed Host -------------------------------------------------------
+def _services(plane, client) -> list:
+    """Every Remote Service of the host as the lists show it, with its record."""
+    import drlink_web_publication as web
+    from drlink_v24_cli import _SERVICE_ROWS, published_host, service_view
+    rows = plane.conn.execute(_SERVICE_ROWS + "AND s.client_id = ? ORDER BY s.name", (client["id"],)).fetchall()
+    states, outside, host, moving = web.status(plane), web.external(plane), published_host(plane), web.moving(plane)
+    found = []
+    for row in rows:
+        endpoint, status = service_view(plane, client, row, states, outside, host)
+        found.append({"row": row, "name": row["name"], "endpoint": endpoint, "status": status, "move": moving.get(row["id"]),
+                      "fqdn": row["publication_mode"] == "fqdn"})
+    return found
+
+
+def _host_groups(plane, client) -> dict:
+    inventory = v24._managed_host_group_inventory(plane)
+    mine = (inventory.get("clients") or {}).get(client["id"], {}).get("group_ids") or []
+    return {gid: group["name"] for gid, group in (inventory.get("groups") or {}).items() if gid in mine}
+
+
+def _await_request(plane, io, client, request, seconds=45) -> None:
+    """The change is stored as a request; say whether the Agent has done it, instead of assuming so."""
+    if plane.managed_host_connectivity(client) != "connected":
+        _emit(io, "Stored. %s is not connected now; its Agent applies the change when it is back." % (client["label"] or client["id"]))
+        return
+    _emit(io, "Stored. Waiting for the Agent to apply it...")
+    until = time.monotonic() + (seconds if str(plane.root or "/") == "/" else 0)
+    while True:
+        row = plane.conn.execute("SELECT status,reason FROM managed_remote_service_requests WHERE id=?", (request["id"],)).fetchone()
+        if row is None or row["status"] != "PENDING" or time.monotonic() >= until:
+            break
+        time.sleep(1)
+    status = row["status"] if row is not None else "UNKNOWN"
+    if status == "PENDING":
+        _emit(io, "Not applied yet. Look again: sudo drlink show managed-host %s remote-services" % (client["label"] or client["id"]))
+    elif status == "FAILED":
+        _emit(io, "ERROR: the Agent did not apply it (%s). See: sudo drlink show managed-host %s remote-services" % (
+            row["reason"] or "no reason given", client["label"] or client["id"]))
+    else:
+        _emit(io, "Applied by the Agent.")
+
+
+def _tcp_object(plane, service) -> tuple:
+    """(name, exists): the Service Object for this kind and port, an existing one when it fits."""
+    application = service.get("application") or "tcp"
+    rows = plane.conn.execute("SELECT name FROM service_objects WHERE type='tcp' AND port=? AND application=? ORDER BY "
+                              "CASE WHEN name=? THEN 0 ELSE 1 END, name", (service["local_port"], application, service["kind"])).fetchall()
+    if rows:
+        return rows[0]["name"], True
+    base, number = "%s-%d" % (service["kind"], service["local_port"]), 1
+    name = base
+    while v24.get_service_object(plane, name) or plane.conn.execute("SELECT 1 FROM service_groups WHERE name=? COLLATE NOCASE", (name,)).fetchone():
+        number += 1
+        name = "%s-%d" % (base, number)
+    return name, False
+
+
+def _destination_step(plane, io) -> str:
+    """``this-host``, a stored Network Object, or a new address; the caller makes an object of that."""
+    here, address = "On this host itself", "Another IP address or DNS name"
+    if _ask_choice(io, "Where does the application run?", [here, "On another machine that the host reaches"], default=here) == here:
+        return "this-host"
+    objects = {"%s \u2014 %s" % (row["name"], row["value"]): row["name"] for row in v24.list_network_objects(plane)
+               if row["type"] in ("ip", "fqdn")}
+    choice = _ask_choice(io, "Which machine?", list(objects) + [address])
+    return objects[choice] if choice in objects else _target_address_step(io)
+
+
+def _target_address_step(io) -> str:
+    def valid(value):
+        try:
+            v24.enrolled_destination_reference(value)
+        except (ControlPlaneError, ValueError) as exc:
+            return str(exc)
+        return None
+    return _ask_text(io, "Its IP address or DNS name", validate=valid)
+
+
+@contextmanager
+def _objects_for(plane, destination, service):
+    """The names a Remote Service needs. What was made here goes again when the service was not stored."""
+    made, keep = [], []
+    if destination != "this-host" and plane.get_object(destination) is None:
+        _target, name = v24.enrolled_destination_reference(destination)
+        if name and plane.get_object(name) is None:
+            made.append((v24.unset_network_object, name))
+        destination = v24.ensure_enrolled_destination_object(plane, destination)[1] or "this-host"
+    name, exists = _tcp_object(plane, service)
+    if not exists:
+        v24.set_service_object(plane, name, type="tcp", port=service["local_port"], oneshot=True,
+                               **({"application": service["application"]} if service.get("application") else {}))
+        made.append((v24.unset_service_object, name))
+    try:
+        yield destination, name, lambda: keep.append(True)
+    finally:
+        if not keep:
+            for remove, item in made:
+                remove(plane, item, confirm=True)
+
+
+def _add_service(plane, io, client) -> None:
+    services = _services(plane, client)
+    taken = {item["name"].casefold() for item in services}
+    service = _new_service(io, _ask_choice(io, "Kind of service", list(KINDS)), taken)
+    service["name"] = _service_name_step(io, "Service name", service["name"], taken)
+    destination = _destination_step(plane, io)
+    _web_readiness_step(plane, io, [service])
+    with _objects_for(plane, destination, service) as (target, name, stored):
+        if service["publication"] == "fqdn":
+            wizard._reviewed_web_wizard(plane, io, service["name"], client=client, initial={
+                "destination": target, "service": name, "enabled": True})
+            if v24.pending_web_managed_record(plane, client["id"], service["name"]) is not None:
+                stored()
+            return
+        action = wizard._review_menu(io, WizardSession("remote-service", service["name"], "create"), [
+            "Managed Host : %s" % (client["label"] or client["id"]), "Name         : %s" % service["name"],
+            "Runs         : %s, port %s" % ("on the host itself" if target == "this-host" else "on %s" % destination, service["local_port"]),
+            "Address      : %s" % _connect_example(plane, service), "               The Server assigns the port, and it stays.",
+            "Who may connect: Remote Access decides; adding a service changes no Rule."])
+        if action == "edit":
+            wizard.back(io)
+        if action != "apply":
+            raise WizardCancelled()
+        settle(io)
+        result = plane._mutate("set managed-host remote-service request", "Queue Managed Host Remote Service",
+                               lambda: v24.queue_managed_remote_service(plane, client["id"], service["name"], destination=target,
+                                                                        service=name, enabled=True))
+        stored()
+    _await_request(plane, io, client, result)
+    _show_one(plane, io, client, service["name"])
+
+
+def _pick_service(io, services, title):
+    if not services:
+        raise ControlPlaneError("This host has no such Remote Service.")
+    labels = {"%s \u2014 %s, %s" % (s["name"], s["endpoint"], s["status"]): s for s in services}
+    return labels[_ask_choice(io, title, list(labels))]
+
+
+def _show_one(plane, io, client, name) -> None:
+    for item in _services(plane, client):
+        if item["name"].casefold() == name.casefold():
+            _emit(io, "%s: %s \u2014 %s" % (item["name"], item["endpoint"], item["status"]))
+
+
+def _change_service(plane, io, client) -> None:
+    item = _pick_service(io, [s for s in _services(plane, client)], "Change which service?")
+    if item["fqdn"]:
+        wizard._reviewed_web_wizard(plane, io, item["name"], client=client)
+    else:
+        wizard.run_managed_remote_service_wizard(plane, client["id"], item["name"])
+
+
+def _move_service(plane, io, client) -> None:
+    """From a Port to a hostname. Both answer until the hostname is proven and the operator finishes."""
+    import drlink_web_check
+    import drlink_web_names as names
+    import drlink_web_publication as web
+    from drlink_v24_cli import _sync_web
+    item = _pick_service(io, [s for s in _services(plane, client) if not s["fqdn"] and (
+        s["move"] or s["row"]["object_type"] == "tcp" and s["row"]["object_application"] in ("http", "https"))], "Which web service with a Port?")
+    if item["move"]:
+        hostname = item["move"]["hostname"]
+        seen = web.external(plane).get(hostname) or {}
+        _emit(io, "%s answers on its Port and as https://%s." % (item["name"], hostname))
+        _emit(io, "From outside: %s" % drlink_web_check.describe(seen))
+        if seen.get("advice"):
+            _emit(io, "To do: %s" % seen["advice"])
+        finish, cancel = "Finish: check the hostname now, then release the Port", "Cancel the move: keep the Port, withdraw the hostname"
+        choice = _ask_choice(io, "Move of %s" % item["name"], [finish, cancel, "Leave both as they are"])
+        if choice == finish:
+            settle(io)
+            result = web.finish_move(plane, client["id"], item["name"])
+            _emit(io, "https://%s is verified. Port %s is released as soon as the Agent has removed it." % (result["hostname"], result["port"]))
+            _sync_web(plane)
+        elif choice == cancel and _ask_yes_no(io, "Withdraw https://%s and end its connections? The Port stays" % hostname, default=False):
+            settle(io)
+            result = web.cancel_move(plane, client["id"], item["name"])
+            _emit(io, "%s is published on Port %s only." % (result["name"], result["port"]))
+            _sync_web(plane)
+        return
+    if not publishing_state(plane)["ready"]:
+        prepare_publishing(plane, io)
+        if not publishing_state(plane)["ready"]:
+            raise WizardCancelled()
+    application = item["row"]["object_application"]
+    service = {"name": item["name"], "application": application, "public_scheme": "https", "tls_mode": "server", "publication": "fqdn"}
+    if application == "https":
+        _trusted_origin(plane, io, service)
+    while True:
+        try:
+            answer = names.preview(plane, client["id"], item["name"], service.get("asked_hostname") or "auto", config=_config(plane))
+        except ControlPlaneError as exc:
+            answer = {"error": str(exc)}
+        action = wizard._review_menu(io, WizardSession("move", item["name"], "create"), [
+            "Move %s from its Port to a hostname" % item["name"], "    Now         : %s" % item["endpoint"],
+            *web_lines(plane, service, answer, publishing_state(plane)),
+            "", "Both answer after Apply. The Port is released only when you finish the move, and only after the hostname is verified from outside.",
+            "Remote Access Rules stay as they are and apply to both."])
+        if action == "cancel":
+            raise WizardCancelled()
+        if action == "edit":
+            service["asked_hostname"] = _hostname_value_step(plane, io, service)
+            continue
+        if answer.get("error"):
+            _emit(io, "ERROR: Choose another hostname with Edit.")
+            continue
+        break
+    settle(io)
+    result = web.start_move(plane, client["id"], item["name"], hostname=service.get("asked_hostname") or "auto",
+                            origin={k: service[k] for k in ("origin_trust_ref", "origin_tls_name") if service.get(k)})
+    _emit(io, "%s is now also published as https://%s. Port %s keeps working." % (result["name"], result["hostname"], result["port"]))
+    _emit(io, "Open the hostname once from outside, then choose this entry again to finish or cancel.")
+    _sync_web(plane)
+
+
+def _trusted_origin(plane, io, service) -> None:
+    """A move keeps TLS on this Server, so the application's CA has to be known."""
+    stored = {"Check it with the stored CA %s" % name: name for name in _trusts(plane)}
+    load = "Import the CA that signed it (a PEM file on this Server)"
+    _emit(io, "%s is an HTTPS application. This Server checks its certificate before it passes a visitor on." % service["name"])
+    choice = _ask_choice(io, "Certificate of the application", list(stored) + [load])
+    service["origin_trust_ref"] = stored[choice] if choice in stored else _import_trust(plane, io)
+    _certificate_name_step(io, service)
+
+
+def _delete_service(plane, io, client) -> None:
+    from drlink_v24_cli import _sync_web
+    item = _pick_service(io, [s for s in _services(plane, client) if not s["move"]], "Delete which service?")
+    if not _ask_yes_no(io, "Delete %s? %s stops answering and its address is given up" % (item["name"], item["endpoint"]), default=False):
+        raise WizardCancelled()
+    settle(io)
+    pending = v24.pending_web_managed_record(plane, client["id"], item["name"])
+    if pending:
+        v24.change_pending_web_managed(plane, client["id"], item["name"], {}, cancel=True, observed=pending)
+        _sync_web(plane)
+        _emit(io, "Remote Service deleted: %s" % item["name"])
+        return
+    existing = v24._managed_remote_service_definition(plane, client["id"], item["name"])
+    _await_request(plane, io, client, v24.queue_managed_remote_service(plane, client["id"], item["name"], delete=True, expected_definition=existing))
+
+
+def _groups_menu(plane, io, client) -> int:
+    from drlink_ai_access_setup import _group_tool
+    label = client["label"] or client["id"]
+
+    def add(io):
+        mine = _host_groups(plane, client)
+        others = {name: gid for gid, name in v24.list_ai_managed_host_groups(plane).items() if gid not in mine}
+        choice = _ask_choice(io, "Add %s to which group?" % label, list(others), allow_create=[("group", "+ Create a new group")])
+        if choice == "+create:group":
+            from frp_client_registry import validate_group_name
+
+            def valid(name):
+                try:
+                    validate_group_name(name)
+                except ValueError as exc:
+                    return str(exc)
+                return "This group exists already." if name.casefold() in {n.casefold() for n in others} else None
+            choice = _ask_text(io, "New group name", validate=valid)
+            settle(io)
+            _group_tool(plane, "create", choice)
+            others = {name: gid for gid, name in v24.list_ai_managed_host_groups(plane).items()}
+        rules = [row["name"] for row in plane.conn.execute(
+            "SELECT name FROM ai_policy_rules WHERE enabled=1 AND destination_ref_kind=? AND destination_ref_id=? ORDER BY name",
+            (v24.MANAGED_HOST_GROUP_KIND, others[choice]))]
+        if rules and not _ask_yes_no(io, "AI Access Rules that cover this group: %s. Their AI Identities reach %s from then on. Add it?" % (
+                ", ".join(rules), label), default=False):
+            raise WizardCancelled()
+        settle(io)
+        _group_tool(plane, "add-member", "--yes", client["id"], others[choice])
+        _emit(io, "%s is in group %s." % (label, choice))
+
+    def remove(io):
+        mine = {name: gid for gid, name in _host_groups(plane, client).items()}
+        if not mine:
+            raise ControlPlaneError("%s is in no group." % label)
+        choice = _ask_choice(io, "Take %s out of which group?" % label, list(mine))
+        if not _ask_yes_no(io, "Take %s out of %s? AI Access through that group ends at once" % (label, choice), default=False):
+            raise WizardCancelled()
+        settle(io)
+        _group_tool(plane, "remove-member", client["id"], mine[choice])
+        _emit(io, "%s is no longer in group %s." % (label, choice))
+    return _menu(plane, io, "Groups of %s" % label, [("Add to a group", add), ("Take out of a group", remove)],
+                 lines=lambda: ["Groups: %s" % (", ".join(_host_groups(plane, client).values()) or "none")])
+
+
+class _Retired(Exception):
+    """The host is gone, and so is its menu."""
+
+
+def run_managed_host_wizard(plane, host=None, io=None) -> int:
+    """``set managed-host <HOST>``: everything about one host that is managed on the Server."""
+    from drlink_ai_access_setup import managed_hosts, show_host_access
+
+    def run(io):
+        name = host
+        if name is None:
+            hosts = {"%s \u2014 %s" % (name, plane.managed_host_connectivity(client)): client["id"] for name, client in managed_hosts(plane)}
+            if not hosts:
+                _emit(io, "No Managed Host is enrolled yet. Enroll one: sudo drlink set enrollment zero-touch")
+                return 0
+            name = hosts[_ask_choice(io, "Managed Host", list(hosts), aliases={text.rsplit(" \u2014 ", 1)[0].casefold(): text for text in hosts})]
+        client = plane.require_client(name)
+
+        def lines():
+            current = plane.require_client(client["id"])
+            found = ["Managed Host: %s (%s)" % (current["label"] or current["id"], plane.managed_host_connectivity(current)),
+                     "Groups      : %s" % (", ".join(_host_groups(plane, current).values()) or "none"), "Remote Services:"]
+            for item in _services(plane, current):
+                found.append("  %-16s %s \u2014 %s%s" % (item["name"], item["endpoint"], item["status"],
+                                                      ", also https://%s (move not finished)" % item["move"]["hostname"] if item["move"] else ""))
+            return found + (["  none"] if len(found) == 3 else [])
+
+        def details(io):
+            from drlink_v24_cli import handle_show
+            handle_show(plane, ["managed-host", client["id"], "remote-services"])
+            sys.stdout.write(show_host_access(plane, client))
+        def retire(io):
+            from drlink_v24_cli import handle_unset
+            settle(io)
+            if handle_unset(plane, ["managed-host", client["id"]]) == 0:
+                raise _Retired()
+        return _menu(plane, io, "Manage %s" % (client["label"] or client["id"]), [
+            ("Add a Remote Service", lambda io: _add_service(plane, io, client)),
+            ("Change a Remote Service", lambda io: _change_service(plane, io, client)),
+            ("Move a web service from its Port to a hostname, or finish or cancel a move", lambda io: _move_service(plane, io, client)),
+            ("Delete a Remote Service", lambda io: _delete_service(plane, io, client)),
+            ("Groups", lambda io: _groups_menu(plane, io, client)),
+            ("Show details and AI Access readiness", details),
+            ("Retire this Managed Host", retire)], lines=lines)
+    try:
+        return rewindable(io or wizard._io(), run)
+    except _Retired:
+        return 0
+    except WizardCancelled:
+        sys.stdout.write(wizard._cancel_message())
+        return 0

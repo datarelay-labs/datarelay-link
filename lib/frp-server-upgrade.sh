@@ -19,6 +19,9 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   drlink_rule_expiry.py
   drlink_expiry_relay.py
   drlink_execution_exceptions.py
+  drlink_ai_access_setup.py
+  drlink_server_setup.py
+  drlink_web_enrollment.py
   drlink_mgmt_sync.py
   drlink_agent_proxy.py
   drlink_install_transport.py
@@ -76,6 +79,9 @@ FRP_ACCESS_RUNTIME_HELPERS=(
   drlink_db_watch.py
   drlink_expiry_relay.py
   drlink_execution_exceptions.py
+  drlink_ai_access_setup.py
+  drlink_server_setup.py
+  drlink_web_enrollment.py
   drlink_frpc_supervisor.py
   drlink_mcp_full_control.py
   drlink_mcp_runtime.py
@@ -131,6 +137,9 @@ FRP_EGRESS_RUNTIME_HELPERS=(
   drlink_db_watch.py
   drlink_expiry_relay.py
   drlink_execution_exceptions.py
+  drlink_ai_access_setup.py
+  drlink_server_setup.py
+  drlink_web_enrollment.py
   drlink_frpc_supervisor.py
   drlink_mcp_full_control.py
   drlink_mcp_runtime.py
@@ -193,6 +202,9 @@ FRP_POLICY_RUNTIME_MODULES=(
   drlink_rule_expiry.py
   drlink_expiry_relay.py
   drlink_execution_exceptions.py
+  drlink_ai_access_setup.py
+  drlink_server_setup.py
+  drlink_web_enrollment.py
   drlink_v24.py
   frp_policy_fingerprint.py
 )
@@ -211,6 +223,9 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   drlink_rule_expiry.py
   drlink_expiry_relay.py
   drlink_execution_exceptions.py
+  drlink_ai_access_setup.py
+  drlink_server_setup.py
+  drlink_web_enrollment.py
   frp_client_registry.py
   drlink_v24.py
   drlink_mcp_tls.py

@@ -4,6 +4,7 @@ if ((Test-Path variable:script:FrpBootstrapLoaded) -and $script:FrpBootstrapLoad
 $script:FrpBootstrapLoaded = $true
 
 # When this file lives in windows/lib, package root is windows/
+$script:FrpEnrolledWebServices = @()
 if (-not $script:FrpWindowsSrcRoot) {
     if ($PSScriptRoot) {
         $script:FrpWindowsSrcRoot = Split-Path -Parent $PSScriptRoot
@@ -750,6 +751,7 @@ function Invoke-FrpEnroll {
         throw 'ERROR: allocator returned an unsupported FRP transport'
     }
     $propNames = @($data.PSObject.Properties.Name)
+    $script:FrpEnrolledWebServices = $(if ($propNames -contains 'web_services') { @($data.web_services) } else { @() })
     return @{
         FrpServer       = [string]$data.frp_server
         FrpServerPort   = [int]$data.frp_server_port
@@ -759,6 +761,18 @@ function Invoke-FrpEnroll {
         MgmtStatus      = [string]$data.mgmt_status
         PublicHostname  = [string]$data.public_hostname
         PublicHostnamePresent = ($propNames -contains 'public_hostname')
+    }
+}
+
+function Show-FrpEnrolledWebServices {
+    foreach ($item in @($script:FrpEnrolledWebServices)) {
+        if ((Test-FrpObjectHasProperty -Object $item -Name 'error') -and $item.error) {
+            Write-Host ('{0} is not published: {1}' -f $item.name, $item.error)
+            Write-Host 'Continue on the Server: sudo drlink set managed-host'
+        } else {
+            Write-Host ('{0} by hostname: {1}://{2}' -f $item.name, $item.scheme, $item.hostname)
+            Write-Host '  It answers as soon as DNS, the certificate and the application are ready.'
+        }
     }
 }
 
@@ -899,6 +913,7 @@ function Complete-FrpZeroTouchPostEnroll {
         Write-Host 'Management-only enrollment: no public services; skipping frpc start.'
         Set-FrpInstallStatus -Status 'management_only'
         Write-Host ''
+        Show-FrpEnrolledWebServices
         Write-Host 'Enrollment complete (management-only). Use drlink system info for details.'
         Write-Host 'ENROLL ONCE / RUN MANY TIMES: later starts use existing identity and ports.'
         return 0
@@ -944,6 +959,7 @@ function Complete-FrpZeroTouchPostEnroll {
 
     Set-FrpInstallStatus -Status 'installed'
     Write-Host ''
+    Show-FrpEnrolledWebServices
     Write-Host 'Enrollment complete. Use drlink system info for connection details.'
     Write-Host 'ENROLL ONCE / RUN MANY TIMES: later starts use existing identity and ports.'
     return 0

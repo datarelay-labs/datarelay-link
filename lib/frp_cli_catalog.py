@@ -1035,6 +1035,7 @@ def domain_help(topic, role):
             "  show managed-host <HOST>\n"
             "  show managed-host <HOST> remote-services\n"
                 "  show managed-host <HOST> remote-services moves\n"
+            "  set managed-host <HOST>\n"
             "  set managed-host <HOST> remote-service <NAME>\n"
             "  unset managed-host <HOST> remote-service <NAME>\n"
             "  show managed-host <HOST> agent\n"
@@ -1289,6 +1290,7 @@ def domain_help(topic, role):
                     "  set mcp-server acme-directory <URL>",
                     "  unset mcp-server",
                     "  unset mcp-server purge",
+                    "  system certificate",
                     "  system certificate issue",
                     "  system certificate import <CERT> <KEY> [CHAIN]",
                     "  system certificate renew",
@@ -1306,6 +1308,7 @@ def domain_help(topic, role):
                     "  system certificate remote-service import-origin-trust <NAME> <CA>",
                     "  system certificate remote-service rollback <SCOPE> <REVISION>",
                     "  system certificate remote-service revoke <SCOPE> <REVISION>",
+                    "  set server",
                     "  set server public-hostname <FQDN>",
                     "  set server bootstrap-hostname <FQDN>",
                     "  set server publication-domain <FQDN>",
@@ -2109,8 +2112,8 @@ NAVIGATION_TREE = {
     ),
     "client.remote_services": (
         ("client_rs_list", "List Remote Services", "View configured services and their activation status.", "command", "show remote-services"),
-        ("client_rs_create", "Create Remote Service", "Create a new Agent-owned service and review its endpoint settings.", "workflow", "create_remote_service"),
-        ("client_rs_manage", "Manage Remote Service", "Review or change an existing service, destination or activation.", "workflow", "manage_remote_service"),
+        ("client_rs_create", "Create or change Remote Service", "Choose a service or enter a new name; the Review comes before Apply.", "command", "set remote-service"),
+        ("client_rs_delete", "Delete Remote Service", "Choose a service of this Agent and delete it after confirmation.", "command", "unset remote-service"),
         ("back", "Back", "", "back", None),
     ),
     "client.agent": (
@@ -2142,7 +2145,7 @@ NAVIGATION_TREE = {
         ("client_sys_proxy", "Proxy", "Show the proxy that this Agent uses to reach the Server.", "command", "show proxy"),
         ("client_sys_proxy_set", "Set proxy", "Use an HTTP proxy to reach the Server; the connection restarts.", "command", "set proxy"),
         ("client_sys_proxy_unset", "Remove proxy", "Reach the Server without a proxy; the connection restarts.", "command", "unset proxy"),
-        ("client_sys_execution", "Local execution approval", "Show which accounts of this host AI commands may use; system execution configure changes it.", "command", "system execution"),
+        ("client_sys_execution", "Local execution approval", "Which accounts of this host AI commands may use; approve, change or withdraw.", "command", "system execution"),
         ("client_sys_support", "Support Bundle", "Collect diagnostic information for support.", "command", "system support-bundle"),
         ("client_sys_version", "Version Information", "Show installed product and Relay Engine versions.", "command", "system version"),
         (
@@ -2216,7 +2219,7 @@ NAVIGATION_TREE = {
     "server.hosts": (
         ("server_hosts_list", "List Managed Hosts", "List registered Managed Hosts and their connection state.", "command", "show managed-hosts"),
         ("server_zt", "Connect New Host", "Start the guided Zero-Touch Agent connection flow.", "workflow", "create_zero_touch"),
-        ("server_hosts_manage", "Manage Host", "Inspect a host, its services and addresses, or start retirement.", "workflow", "manage_host"),
+        ("server_hosts_manage", "Manage Host", "Choose a host: its Remote Services, hostnames, Groups, state or retirement.", "command", "set managed-host"),
         ("server_enrollments", "Enrollments", "Create, inspect, revoke or clean up enrollment records.", "submenu", "server.clients.enrollments"),
         ("server_host_groups", "Managed Host Groups", "Organize Managed Hosts into named groups.", "submenu", "server.hosts.groups"),
         ("server_managed_services", "Managed Services", "All Remote Services published by enrolled hosts", "command", "show managed-services"),
@@ -2226,7 +2229,7 @@ NAVIGATION_TREE = {
         ("host_groups_list", "List Managed Host Groups", "List groups and their current member counts.", "command", "show managed-host-groups"),
         ("host_groups_create", "Create Managed Host Group", "Create a named group before adding Managed Host membership.", "command", "set managed-host-group"),
         ("host_groups_show", "Show Managed Host Group", "Inspect one group and its current members.", "command", "show managed-host-group"),
-        ("host_groups_manage", "Manage membership", "Add a host to a group or remove one membership.", "workflow", "manage_host_group_membership"),
+        ("host_groups_manage", "Manage membership", "Choose a host, then Groups: add it to a group or take it out.", "command", "set managed-host"),
         ("host_groups_edit", "Edit Managed Host Group", "Change the group name or description.", "workflow", "edit_host_group"),
         ("host_groups_delete", "Delete Managed Host Group", "Delete a group after reference checks and confirmation.", "command", "unset managed-host-group"),
         ("back", "Back", "", "back", None),
@@ -2301,8 +2304,8 @@ NAVIGATION_TREE = {
     ),
     "server.system": (
         ("server_sys_status", "Status", "Show Server health, configured endpoints and runtime state.", "command", "system status"),
-        ("server_sys_execution", "Local execution approval", "Show which accounts of this Server AI commands may use; system execution configure changes it.", "command", "system execution"),
-        ("server_sys_settings", "Server Settings", "Review or configure Server endpoints and hostnames.", "submenu", "server.system.settings"),
+        ("server_sys_execution", "Local execution approval", "Which accounts of this Server AI commands may use; approve, change or withdraw.", "command", "system execution"),
+        ("server_sys_settings", "Server Settings", "Public and Bootstrap hostname, publication domain and web publishing.", "command", "set server"),
         ("server_sys_backup", "Backup & Restore", "Create backups, validate them, or restore Server state.", "submenu", "server.system.backup"),
         ("server_sys_updates", "Updates", "Check or apply Data Relay Link and Relay Engine updates.", "submenu", "server.system.updates"),
         ("server_sys_diag", "Diagnostics", "Run health checks or collect a support bundle.", "submenu", "server.system.diagnostics"),
@@ -2311,7 +2314,7 @@ NAVIGATION_TREE = {
         ("server_sys_version", "Version Information", "Show installed product and Relay Engine versions.", "command", "system version"),
         ("server_sys_uninstall", "Uninstall Data Relay Link", "Remove the Server installation from this host.", "command", "system uninstall"),
         ("server_sys_revisions", "Revisions / Rollback", "Inspect configuration history, compare revisions or request rollback.", "submenu", "server.system.revisions"),
-        ("server_sys_certificates", "Certificates", "Check certificate status and prerequisites, or manage certificates.", "submenu", "server.system.certificates"),
+        ("server_sys_certificates", "Certificates", "MCP Server, published names, automatic wildcard and Origin Trust.", "command", "system certificate"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.configuration": (
@@ -2326,35 +2329,6 @@ NAVIGATION_TREE = {
         ("revision_show", "Show Revision", "Inspect the saved configuration for one revision.", "command", "system revision"),
         ("revision_diff", "Compare Revisions", "Compare two saved revisions without applying either one.", "workflow", "diff_revisions"),
         ("revision_rollback", "Rollback to Revision", "Confirmation required", "command", "system rollback"),
-        ("back", "Back", "", "back", None),
-    ),
-    "server.system.certificates": (
-        ("certificate_status", "Certificate Status", "Show the configured certificate and its validity.", "command", "system certificate status"),
-        ("certificate_preflight", "Check Prerequisites", "Check DNS, port and configuration prerequisites before issuance.", "command", "system certificate preflight"),
-        ("certificate_issue", "Issue Certificate", "Request and install a certificate for the configured hostname.", "command", "system certificate issue"),
-        ("certificate_import", "Import Certificate", "Install a certificate and matching private key from local files.", "workflow", "import_mcp_certificate"),
-        ("certificate_renew", "Renew Certificate", "Renew the certificate for the configured hostname.", "command", "system certificate renew"),
-        ("remote_certificate_status", "Remote Service Certificate Status", "Show the certificates of names published by hostname.", "command", "system certificate remote-service status"),
-        ("wildcard_status", "Automatic Wildcard Certificate Status", "Show the certificate for all published names and its renewal.", "command", "system certificate remote-service wildcard status"),
-        ("wildcard_set", "Set Up Automatic Wildcard Certificate", "Enter a Cloudflare API token once; the certificate is obtained and renewed automatically.", "command", "system certificate remote-service wildcard set cloudflare"),
-        ("wildcard_check", "Check DNS Provider Access", "Test the stored API token with one temporary DNS record.", "command", "system certificate remote-service wildcard check"),
-        ("wildcard_renew", "Renew Wildcard Certificate Now", "Request a new wildcard certificate at once. Existing connections stay.", "command", "system certificate remote-service wildcard renew"),
-        ("wildcard_remove", "Remove DNS Provider", "Remove the API token; the certificate stays until it expires; confirmation required.", "command", "system certificate remote-service wildcard remove"),
-        ("remote_certificate_issue", "Issue Remote Service Certificate", "Request a certificate for one published hostname by HTTP-01 on TCP/80.", "workflow", "issue_remote_service_certificate"),
-        ("remote_certificate_renew", "Renew Remote Service Certificate", "Renew the certificate of one hostname now. Existing connections stay.", "workflow", "renew_remote_service_certificate"),
-        ("remote_certificate_import", "Import Remote Service Certificate", "Validate a certificate and key and serve them. Existing connections stay.", "workflow", "import_remote_service_certificate"),
-        ("remote_certificate_rollback", "Rollback Remote Service Certificate", "Serve the previous certificate of a scope again.", "workflow", "rollback_remote_service_certificate"),
-        ("remote_certificate_revoke", "Withdraw Remote Service Certificate", "Stop serving a certificate and remove its key here; confirmation required.", "workflow", "revoke_remote_service_certificate"),
-        ("remote_origin_trust_import", "Import Remote Service Origin Trust", "Store the CA that verifies an HTTPS target.", "workflow", "import_remote_service_origin_trust"),
-        ("back", "Back", "", "back", None),
-    ),
-    "server.system.settings": (
-        ("server_show_settings", "Show current Server settings", "Inspect configured endpoints, hostnames and port range.", "command", "system status"),
-        ("server_set_public", "Remote Service public hostname", "Set the public FQDN used by Remote Service endpoints.", "workflow", "set_public_hostname"),
-        ("server_set_bootstrap", "Bootstrap hostname", "Set the hostname used by the Zero-Touch bootstrap endpoint.", "workflow", "set_bootstrap_hostname"),
-        ("server_set_publication_domain", "Publication domain", "Configure the suffix of automatic hostnames.", "workflow", "set_publication_domain"),
-        ("server_enable_web_publishing", "Enable web publishing", "Serve FQDN Remote Services on TCP/80 and TCP/443; keeps existing endpoints.", "command", "set server web-publishing enabled"),
-        ("server_disable_web_publishing", "Disable web publishing", "Ends connections of names published by hostname; settings are kept.", "command", "set server web-publishing disabled"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.backup": (

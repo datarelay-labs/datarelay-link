@@ -209,7 +209,7 @@
     "roles": "server",
     "category": "Onboarding",
     "summary": "Create an Enrollment",
-    "detail": "Manual Enrollment Code: interactive install, maximum lifetime 30d. Zero-Touch: explicit zero-touch mode, default lifetime 1h and maximum 24h. Bulk: interactive reviewed count/UTF-8 CSV issuance (1-10 per batch; at most 10 active unused codes).",
+    "detail": "Manual Enrollment Code: interactive install, maximum lifetime 30d. Zero-Touch: explicit zero-touch mode, default lifetime 1h and maximum 24h. Bulk: interactive reviewed count/UTF-8 CSV issuance (1-10 per batch; at most 10 active unused codes). Zero-Touch asks for the Remote Services as well: web services get a hostname, others a Port, and the Review shows the address, DNS and certificate state of each before anything is issued.",
     "examples": [
       "set enrollment",
       "set enrollment zero-touch",
@@ -502,8 +502,9 @@
     "roles": "server",
     "category": "Server",
     "summary": "Change server settings",
-    "detail": "Set or clear public and Bootstrap hostnames, or the publication domain (the suffix of automatic hostnames). Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic. Use web-publishing enabled to serve Remote Services by hostname on TCP/443, and on TCP/80 when no other program holds it; append review to check the change without applying it.",
+    "detail": "Without a setting: guided, with the present values, DNS and certificate state. Set or clear public and Bootstrap hostnames, or the publication domain (the suffix of automatic hostnames). Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic. Use web-publishing enabled to serve Remote Services by hostname on TCP/443, and on TCP/80 when no other program holds it; append review to check the change without applying it.",
     "examples": [
+      "set server",
       "set server public-hostname frp.example.com",
       "set server bootstrap-hostname bootstrap.example.com",
       "set server publication-domain web.example.com",
@@ -519,12 +520,12 @@
           "publication-domain",
           "web-publishing"
         ],
-        "required": true
+        "required": false
       },
       {
         "name": "<value>",
         "complete": null,
-        "required": true
+        "required": false
       }
     ],
     "tail": "any",
@@ -1668,7 +1669,7 @@
     "roles": "server",
     "category": "AI Access",
     "summary": "Create or edit an AI Access rule",
-    "detail": "Bare set ai-access opens the guided Rule name prompt; a new name creates a Rule and an existing name edits it. set ai-access enabled/disabled controls global enforcement for the entire policy; the Rule-local set ai-access <RULE> enabled/disabled form changes only that Rule. The global tokens enabled and disabled are reserved and cannot be Rule names. A named Rule edits or creates one rule; selecting a new destination replaces the old one. Use execution host-default for an explicitly reviewed nonadministrative target-local default, or accounts and default-account together for This Server or one negotiated Managed Host. Stored intent does not establish local execution eligibility; unqualified hosts deny the new binding. job-timeout <seconds|inherit> limits asynchronous jobs of this Rule. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
+    "detail": "Bare set ai-access is guided: AI Identity, Access Target, Permissions, Run As, Review, Apply; it continues with an existing Rule when you choose one. set ai-access enabled/disabled controls global enforcement for the entire policy; the Rule-local set ai-access <RULE> enabled/disabled form changes only that Rule. The global tokens enabled and disabled are reserved and cannot be Rule names. A named Rule edits or creates one rule; selecting a new destination replaces the old one. Use execution host-default for an explicitly reviewed nonadministrative target-local default, or accounts and default-account together for This Server or one negotiated Managed Host. Stored intent does not establish local execution eligibility; unqualified hosts deny the new binding. job-timeout <seconds|inherit> limits asynchronous jobs of this Rule. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
     "examples": [
       "set ai-access",
       "set ai-access <RULE>",
@@ -2274,7 +2275,7 @@
   },
   {
     "roles": "server",
-    "detail": "MCP public certificate lifecycle. Use an explicit child operation.",
+    "detail": "Without an operation: guided. The MCP Server certificate, the certificates of published names, the automatic wildcard certificate and Origin Trust with their state; request, import, renew, go back or withdraw by choosing from lists. The operations below do the same in one line.",
     "aliases": [],
     "destructive": false,
     "hidden": false,
@@ -2289,8 +2290,9 @@
       "certificate"
     ],
     "category": "System",
-    "summary": "MCP and scoped Remote Service certificate operations",
+    "summary": "Manage every certificate of this Server",
     "examples": [
+      "system certificate",
       "system certificate issue",
       "system certificate import /path/fullchain.pem /path/privkey.pem",
       "system certificate renew",
@@ -2323,7 +2325,7 @@
           "preflight",
           "remote-service"
         ],
-        "required": true
+        "required": false
       }
     ]
   },
@@ -3592,9 +3594,11 @@
     ],
     "roles": "server",
     "category": "Managed Hosts",
-    "summary": "Manage a Managed Host's Group membership or Remote Services",
-    "detail": "Add one existing Managed Host to a Managed Host Group. This changes inventory membership only; it does not create a Network Group, alter policy selectors, remove identity, change Remote Services, or reallocate public ports. The remote-service form queues a typed request for the owning Agent; it does not grant Remote Access policy permissions. Inspect application status with show managed-host <HOST> remote-services. The move form publishes a Port service by hostname as well, and releases the Port when you finish.",
+    "summary": "Manage one Managed Host: Remote Services, Groups, Port and hostname",
+    "detail": "With a host only: guided. Add, change or delete a Remote Service, move a web service from its Port to a hostname and back, and manage Groups, all chosen from lists. The longer forms do one step in one line. The group form adds one existing Managed Host to a Managed Host Group. This changes inventory membership only; it does not create a Network Group, alter policy selectors, remove identity, change Remote Services, or reallocate public ports. The remote-service form queues a typed request for the owning Agent; it does not grant Remote Access policy permissions. Inspect application status with show managed-host <HOST> remote-services. The move form publishes a Port service by hostname as well, and releases the Port when you finish.",
     "examples": [
+      "set managed-host",
+      "set managed-host ubuntu-prod",
       "set managed-host ubuntu-prod group edge",
       "set managed-host ubuntu-prod remote-service https",
       "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled",
@@ -3606,7 +3610,7 @@
       {
         "name": "HOST",
         "complete": "clients",
-        "required": true
+        "required": false
       },
       {
         "name": "group|remote-service",
@@ -3614,12 +3618,12 @@
           "group",
           "remote-service"
         ],
-        "required": true
+        "required": false
       },
       {
         "name": "<GROUP|NAME>",
         "complete": "groups",
-        "required": true
+        "required": false
       }
     ],
     "tail": null,
@@ -4190,8 +4194,8 @@
     ],
     "roles": "any",
     "category": "System",
-    "summary": "Review local execution account approval",
-    "detail": "Configure existing OS accounts on this host or explicitly withdraw approval. The installer account (which only installs) is separate from the host-approved accounts chosen here and from the accounts an AI Access Rule allows per AI; a job needs an account in both, and root only when the host approval and the Rule both name it, in a separate job. The local administrator reviews default account, approved alternatives, administrative opt-in and directories. Status reports stored approval, not a live execution test. Linux native provider only. On the Server, exception status lists every Managed Host with its approval or the missing step; exception approve <HOST> lets a host whose Agent is from before execution approvals run AI operations for 1 to 14 days as the account of that Agent (root), with the account, permissions and days typed by the administrator; exception withdraw <HOST> refuses new operations at once; one that already runs ends at its deadline at the latest, and its AI client can stop it earlier with job_stop.",
+    "summary": "Approve the accounts of this host that AI commands may use",
+    "detail": "At a terminal: guided. It shows the present approval and recommends the account that installed or manages this host with its home directory; an administrator account and more directories are under Advanced. Configure existing OS accounts on this host or explicitly withdraw approval. The installer account (which only installs) is separate from the host-approved accounts chosen here and from the accounts an AI Access Rule allows per AI; a job needs an account in both, and root only when the host approval and the Rule both name it, in a separate job. The local administrator reviews default account, approved alternatives, administrative opt-in and directories. Status reports stored approval, not a live execution test. Linux native provider only. On the Server, exception status lists every Managed Host with its approval or the missing step; exception approve <HOST> lets a host whose Agent is from before execution approvals run AI operations for 1 to 14 days as the account of that Agent (root), with the account, permissions and days typed by the administrator; exception withdraw <HOST> refuses new operations at once; one that already runs ends at its deadline at the latest, and its AI client can stop it earlier with job_stop.",
     "examples": [
       "system execution",
       "system execution status",

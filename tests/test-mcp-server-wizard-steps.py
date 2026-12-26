@@ -26,7 +26,7 @@ class FakeIO:
 
     def ask(self, prompt):
         self.out.append(prompt)
-        return self.answers.pop(0) if self.answers else ""
+        return self.answers.pop(0)
 
     def write(self, text):
         self.out.append(text)
@@ -53,7 +53,7 @@ def run_wizard(answers, view=None, tls_ok=True):
 
 class WizardSteps(unittest.TestCase):
     def test_starts_by_naming_step_one_as_endpoint_and_tls_only(self):
-        rc, text = run_wizard(["", "1", "", "n"])
+        rc, text = run_wizard(["", "1", "", "3"])
         self.assertEqual(rc, 0)
         first = text.index("Step 1 of 2")
         self.assertIn("Endpoint and TLS", text[first:first + 120])
@@ -61,12 +61,12 @@ class WizardSteps(unittest.TestCase):
         self.assertIn("does not set up command execution", text)
 
     def test_cancel_applies_nothing_and_does_not_claim_step_two(self):
-        rc, text = run_wizard(["", "1", "", "n"])
+        rc, text = run_wizard(["", "1", "", "3"])
         self.assertIn("Cancelled. No changes were applied.", text)
         self.assertNotIn("Step 2 of 2", text)
 
     def test_after_activation_step_two_is_separate_and_unverified(self):
-        rc, text = run_wizard(["", "1", "", "y"])
+        rc, text = run_wizard(["", "1", "", "1"])
         self.assertEqual(rc, 0)
         step2 = text[text.index("Step 2 of 2"):]
         self.assertIn("Local command execution", step2)
@@ -86,7 +86,7 @@ class WizardSteps(unittest.TestCase):
         self.assertIn("A valid certificate does not mean commands can run", text)
 
     def test_preflight_failure_stays_in_step_one(self):
-        rc, text = run_wizard(["", "1", "", "y"], tls_ok=False)
+        rc, text = run_wizard(["", "1", "", "1"], tls_ok=False)
         self.assertEqual(rc, 1)
         self.assertNotIn("Step 2 of 2", text)
 

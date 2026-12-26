@@ -16,12 +16,14 @@ Uses isolated fixtures only; never mutates a live host.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -631,15 +633,15 @@ class FrpctlMenuBehaviour(unittest.TestCase):
     def test_client_menu_uses_same_semantics(self):
         rc, out = _run_repl(self.client, ["menu", "1", "0", "?", "6", "exit"], self.home)
         self.assertIn("Menu help", out)
-        self.assertIn("Create a new Agent-owned service", out)
-        self.assertIn("Review or change an existing service", out)
+        self.assertIn("Choose a service or enter a new name; the Review comes before Apply.", out)
+        self.assertIn("Choose a service of this Agent and delete it after confirmation.", out)
         self.assertEqual(len(re.findall(r"^1\) Remote Services$", out, re.M)), 3, out)  # initial, after 0 (back), after ? (stay)
 
     def test_remote_services_menu_explains_create_and_manage_choices(self):
         text = catalog.render_navigation_menu("client.remote_services")
         self.assertIn("View configured services and their activation status", text)
-        self.assertIn("Create a new Agent-owned service", text)
-        self.assertIn("Review or change an existing service", text)
+        self.assertIn("Choose a service or enter a new name; the Review comes before Apply.", text)
+        self.assertIn("Choose a service of this Agent and delete it after confirmation.", text)
 
     def test_every_menu_is_reached_and_every_kind_can_be_deleted(self):
         reached, todo = set(), ["client", "server"]
@@ -660,24 +662,21 @@ class FrpctlMenuBehaviour(unittest.TestCase):
             for command in ("system execution", "system history", "system clear"):
                 self.assertIn("  " + command + "\n", text)
 
-    def test_a_menu_deletion_asks_for_the_name(self):
-        def choose(command, name):
-            script = 'frpctl_dispatch() { echo "DISPATCH $*"; }; frpctl_read_text() { printf "%s" "$NAME"; }\n'
-            source = (ROOT / "tools/frpctl").read_text(encoding="utf-8")
-            start = source.index("frpctl_nav_dispatch_command() {")
-            script += source[start:source.index("\n}\n", start) + 3] + 'frpctl_nav_dispatch_command "$1"\n'
-            done = subprocess.run(["bash", "-c", script, "menu", command], env=dict(os.environ, NAME=name),
-                                  text=True, capture_output=True, stdin=subprocess.DEVNULL)
-            return done.returncode, done.stdout + done.stderr
-        for kind, listed in (("remote-access", "remote-access"), ("ai-identity", "ai-identities"), ("network-object", "network-objects")):
-            code, text = choose("unset " + kind, "old one")
-            self.assertEqual(code, 0, text)
-            self.assertIn("DISPATCH show " + listed + "\n", text)
-            self.assertIn("DISPATCH unset " + kind + " old one\n", text)
-            self.assertNotIn("DISPATCH unset", choose("unset " + kind, "")[1])
-        code, text = choose("unset ai-access", "policy")  # this word would reset the whole policy
-        self.assertNotIn("DISPATCH unset", text)
-        self.assertIn("reserved", text)
+    def test_a_menu_deletion_goes_to_the_command_that_lists_the_names(self):
+        source = (ROOT / "tools/frpctl").read_text(encoding="utf-8")
+        start = source.index("frpctl_nav_dispatch_command() {")
+        script = ('frpctl_dispatch() { echo "DISPATCH $*"; }; frpctl_read_text() { echo ASKED >&2; return 1; }\n'
+                  + source[start:source.index("\n}\n", start) + 3] + 'frpctl_nav_dispatch_command "$1"\n')
+        for verb in ("set", "unset"):
+            for kind in ("remote-access", "internet-access", "ai-access", "ai-identity", "network-object", "permission-group"):
+                done = subprocess.run(["bash", "-c", script, "menu", "%s %s" % (verb, kind)], text=True, capture_output=True,
+                                      stdin=subprocess.DEVNULL)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "DISPATCH %s %s\n" % (verb, kind), ""))
+        # A word that would reset the whole policy is no name: the list holds stored names only.
+        import drlink_v24_wizard as wizard
+        with mock.patch.object(wizard, "_stored_names", return_value=["one", "two"]), \
+                mock.patch.object(wizard, "_WIZARD_IO", wizard.ScriptedIO(["policy", "2"])):
+            self.assertEqual(wizard.choose_existing(None, "ai-access"), "two")
 
     def test_agent_and_system_menus_explain_lifecycle_and_diagnostic_actions(self):
         agent = catalog.render_navigation_menu("client.agent")
@@ -740,9 +739,9 @@ class FrpctlMenuBehaviour(unittest.TestCase):
 
     def test_server_lifecycle_and_recovery_child_menus_describe_every_action(self):
         for key in (
-            "server.hosts.groups", "server.clients.enrollments", "server.system.settings",
+            "server.hosts.groups", "server.clients.enrollments",
             "server.system.backup", "server.system.updates", "server.system.diagnostics",
-            "server.system.revisions", "server.system.certificates",
+            "server.system.revisions",
         ):
             with self.subTest(menu=key):
                 for _action, label, description, kind, _target in catalog.navigation_entries(key):
@@ -770,9 +769,9 @@ class FrpctlMenuBehaviour(unittest.TestCase):
                         self.assertRegex(dispatcher, r"(?m)^\s*%s\)" % re.escape(target))
 
     def test_text_step_help_names_current_step_and_zero_cancels(self):
-        rc, out = _run_repl(self.server, ["menu", "1", "3", "?", "0", "0", "9", "exit"], self.home)
+        rc, out = _run_repl(self.server, ["menu", "1", "5", "2", "?", "0", "0", "0", "9", "exit"], self.home)
         self.assertIn("Input help", out)
-        self.assertIn("Current step: Managed Host name", out)
+        self.assertIn("Current step: New Managed Host Group name", out)
         self.assertIn("stay on this step", out.lower())
         self.assertIn("Cancelled.", out)
         self.assertNotIn("ERROR", out)
@@ -847,103 +846,57 @@ def _source_frpctl(script: str, lines):
 
 
 class FrpctlWizardPrompts(unittest.TestCase):
-    """Bash Wizards (guided create flows) follow the same ?/0 contract as the menus."""
+    """The Zero-Touch Wizard follows the same ?/0 contract as the menus, driven through the real command."""
 
-    FLOW = """
-_FRP_ZT_CLIENT_NAME=test-host
-_FRP_ZT_PLATFORM=linux
-frpctl_zt_invoke_create_client() { echo "INVOKED"; }
-frpctl_zt_run_services
-"""
+    START = ["1", "test-host", "", "", ""]      # Linux, name, no description, no proxy, 1h
+
+    def zero_touch(self, *lines):
+        """(exit code, output, the services of the ticket it would issue or None)"""
+        with tempfile.TemporaryDirectory(prefix="u013-wiz-") as tmp:
+            base = Path(tmp)
+            (base / "home").mkdir()
+            _client, server = _make_trees(base)
+            rc, out = _run_repl(server, ["set enrollment zero-touch", *lines], base / "home")
+        match = re.search(r"^SERVICES_JSON (.+)$", out, re.M)
+        self.assertEqual(match is None, "DISPATCH frp-create-client" not in out, out)
+        return rc, out, None if match is None else json.loads(match.group(1))
 
     def test_choice_step_question_mark_shows_step_help_and_stays(self):
-        rc, out = _source_frpctl(self.FLOW, ["?", "0"])
-        self.assertIn("Menu help", out)
-        self.assertIn("You stay on this step.", out)
+        rc, out, issued = self.zero_touch(*self.START, "?", "cancel", "exit")
+        self.assertIn("Enter the numbers, separated by commas", out)
+        self.assertEqual(out.count("Remote Services of test-host"), 3, out)     # asked, help, asked again
         self.assertIn("Cancelled.", out)
-        self.assertNotIn("INVOKED", out)
-        self.assertEqual(rc, 0, out)
+        self.assertIsNone(issued)
 
     def test_choice_step_rejects_unknown_input_instead_of_silent_default(self):
-        rc, out = _source_frpctl(self.FLOW, ["9", "0"])
-        self.assertIn("ERROR: select 1-6 (? for help, 0 to go back)", out)
-        self.assertNotIn("INVOKED", out)
-        self.assertNotIn("Added", out)  # never proceeded with an invented preset
-        self.assertEqual(rc, 0, out)
+        rc, out, issued = self.zero_touch(*self.START, "9", "cancel", "exit")
+        self.assertIn("ERROR:", out)
+        self.assertNotIn("SSH port on the host", out)
+        self.assertIsNone(issued)
 
-    def test_text_step_help_names_the_step_and_zero_cancels(self):
-        rc, out = _source_frpctl(self.FLOW, ["1", "?", "0", "0"])
-        self.assertIn("Input help", out)
-        self.assertIn("Current step: Service ID", out)
-        self.assertIn("Cancelled.", out)
-        self.assertNotIn("INVOKED", out)
-        self.assertEqual(rc, 0, out)
+    def test_text_step_help_names_the_step_and_zero_goes_back_one_step(self):
+        rc, out, issued = self.zero_touch("1", "?", "0", "cancel", "exit")
+        self.assertIn("Type a value and press Enter.", out)
+        self.assertEqual(out.count("\nPlatform\n"), 2, out)
+        self.assertIsNone(issued)
 
-    def test_cancel_nested_service_id_does_not_append_previous_service(self):
-        # Repro from PR #294 review: Add SSH, cancel the next HTTP service ID.
-        # The previous SSH JSON must not be appended a second time.
-        script = """
-_FRP_ZT_CLIENT_NAME=test-host
-_FRP_ZT_PLATFORM=linux
-frpctl_zt_invoke_create_client() {
-    if [[ "$1" == "--one-line" && "$2" == "--services-file" ]]; then
-        printf 'SERVICES_JSON '
-        cat "$3"
-    else
-        echo "INVOKED_INVALID_ARGS"
-    fi
-}
-frpctl_zt_run_services
-"""
-        rc, out = _source_frpctl(script, ["1", "", "", "", "2", "0", "5"])
-        self.assertEqual(rc, 0, out)
-        match = re.search(r"^SERVICES_JSON (.+)$", out, re.M)
-        self.assertIsNotNone(match, out)
-        import json
-        items = json.loads(match.group(1))
-        self.assertEqual(len(items), 1, items)
-        self.assertEqual(items[0]["id"], "ssh")
-        self.assertNotIn("INVOKED_INVALID_ARGS", out)
+    def test_back_from_the_second_service_never_keeps_or_repeats_the_first(self):
+        # SSH and HTTP; back from the port of HTTP to that of SSH, back to the choice, SSH alone
+        rc, out, issued = self.zero_touch(*self.START, "1,2", "2222", "0", "0", "1", "22", "1", "exit")
+        self.assertEqual([(item["id"], item["local_port"]) for item in issued], [("ssh", 22)], out)
 
-    def test_cancel_nested_service_host_or_port_does_not_append_stale_service(self):
-        for answers in (
-            ["1", "", "", "", "2", "", "0", "5"],
-            ["1", "", "", "", "2", "", "", "0", "5"],
-        ):
-            with self.subTest(answers=answers):
-                script = """
-_FRP_ZT_CLIENT_NAME=test-host
-frpctl_zt_invoke_create_client() {
-    printf 'SERVICES_JSON '
-    cat "$3"
-}
-frpctl_zt_run_services
-"""
-                rc, out = _source_frpctl(script, answers)
-                self.assertEqual(rc, 0, out)
-                match = re.search(r"^SERVICES_JSON (.+)$", out, re.M)
-                self.assertIsNotNone(match, out)
-                import json
-                items = json.loads(match.group(1))
-                self.assertEqual([x["id"] for x in items], ["ssh"])
-
-    def test_cancel_nested_identification_cannot_invoke_enrollment(self):
-        for answers in (["0", "22"], ["test-host", "0", "22"]):
-            with self.subTest(answers=answers):
-                script = """
-_FRP_ZT_CLIENT_NAME=
-frpctl_zt_invoke_create_client() { echo "INVOKED_ENROLLMENT"; }
-frpctl_zt_run_ssh
-"""
-                rc, out = _source_frpctl(script, answers)
-                self.assertIn("Cancelled. No changes were applied.", out)
-                self.assertNotIn("INVOKED_ENROLLMENT", out)
-                self.assertNotEqual(rc, 0, out)
+    def test_cancel_at_any_step_issues_nothing(self):
+        for lines in (["cancel"], ["1", "cancel"], ["1", "test-host", "cancel"], [*self.START, "1", "cancel"],
+                      [*self.START, "1", "", "3"]):
+            with self.subTest(lines=lines):
+                rc, out, issued = self.zero_touch(*lines, "exit")
+                self.assertIn("Cancelled. No enrollment was issued.", out)
+                self.assertIsNone(issued)
 
     def test_end_of_input_inside_wizard_is_announced_and_changes_nothing(self):
-        rc, out = _source_frpctl(self.FLOW, ["1"])
-        self.assertIn("End of input. Cancelled; no changes were applied.", out)
-        self.assertNotIn("INVOKED", out)
+        rc, out, issued = self.zero_touch("1", "test-host")
+        self.assertIn("End of input. Cancelled.", out)
+        self.assertIsNone(issued)
 
     def test_text_prompt_end_of_input_is_announced_not_silent(self):
         # frpctl_read_text is the prompt layer behind F-013 "Managed Host name": Ctrl-D

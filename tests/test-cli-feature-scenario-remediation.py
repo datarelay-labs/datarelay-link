@@ -48,7 +48,7 @@ class CliFeatureScenarioRemediation(unittest.TestCase):
         sent_cancel = False
         sent_exit = False
         try:
-            os.write(master, b"1\n3\n")
+            os.write(master, b"1\n5\n2\n")
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
                 if select.select([master], [], [], 0.2)[0]:
@@ -56,7 +56,7 @@ class CliFeatureScenarioRemediation(unittest.TestCase):
                         output.extend(os.read(master, 65536))
                     except OSError:
                         break
-                    prompt = b"Managed Host name (? help, 0 or empty cancels):"
+                    prompt = b"New Managed Host Group name (? help, 0 or empty cancels):"
                     if prompt in output and not sent_help:
                         # U-013/F-013: ? shows this step's help and stays on the prompt.
                         os.write(master, b"?\n")
@@ -68,7 +68,7 @@ class CliFeatureScenarioRemediation(unittest.TestCase):
                         sent_cancel = True
                     if b"Cancelled." in output and not sent_exit:
                         # 0 is the stable Back key even when domain menu leaves change.
-                        os.write(master, b"0\n9\n")
+                        os.write(master, b"0\n0\n9\n")
                         sent_exit = True
                 if proc.poll() is not None:
                     break
@@ -80,27 +80,27 @@ class CliFeatureScenarioRemediation(unittest.TestCase):
             os.close(master)
         text = output.decode("utf-8", "replace")
         self.assertTrue(sent_help and sent_cancel and sent_exit, text)
-        self.assertIn("Current step: Managed Host name", text)
+        self.assertIn("Current step: New Managed Host Group name", text)
         self.assertEqual(proc.returncode, 0, text)
         self.assertNotIn("ERROR", text)
         self.assertEqual(self.plane.current_revision(), revision)
 
-    def test_read_only_manage_workflows_accept_empty_cancel_without_required_error(self):
-        for workflow in ("manage_host", "manage_remote_service"):
+    def test_read_only_manage_steps_accept_empty_cancel_without_required_error(self):
+        for command in ("set managed-host-group", "show managed-host-group", "system revision"):
             for value in ("", "   "):
-                with self.subTest(workflow=workflow, value=value):
+                with self.subTest(command=command, value=value):
                     script = '''source "$1"
 frpctl_read() { local value; read -r value; printf '%s' "$value"; }
 frpctl_dispatch() { printf 'DISPATCH'; printf ' <%s>' "$@"; printf '\\n'; }
-frpctl_nav_workflow "$2"
+frpctl_nav_dispatch_command "$2"
 '''
-                    proc = subprocess.run(["bash", "-c", script, "regression", str(ROOT / "tools/frpctl"), workflow],
+                    proc = subprocess.run(["bash", "-c", script, "regression", str(ROOT / "tools/frpctl"), command],
                                           env=dict(os.environ, FRP_CTL_SOURCED="1"), input=value + "\n",
                                           text=True, capture_output=True)
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                     self.assertIn("Cancelled.", proc.stdout)
                     self.assertNotIn("ERROR", proc.stderr)
-                    self.assertEqual(proc.stdout.count("DISPATCH"), 1)
+                    self.assertNotIn("DISPATCH", proc.stdout)
 
     def test_required_menu_identifier_still_rejects_empty_input(self):
         script = '''source "$1"
@@ -1079,21 +1079,10 @@ while True:
             self.assertEqual(row["confirmation"], "none")
             self.assertIn("restart", row["detail"])
 
-    def test_remote_service_manage_opens_detail_and_cancel_is_read_only(self):
-        item = next(r for r in catalog.NAVIGATION_TREE["client.remote_services"] if r[0] == "client_rs_manage")
-        self.assertEqual(item[3:], ("workflow", "manage_remote_service"))
-        script = '''source "$1"
-frpctl_nav_prompt_id() { printf http; }
-frpctl_read() { printf 3; }
-frpctl_dispatch() { printf 'DISPATCH'; printf ' <%s>' "$@"; printf '\\n'; }
-frpctl_nav_workflow manage_remote_service
-'''
-        env = dict(os.environ, FRP_CTL_SOURCED="1")
-        proc = subprocess.run(["bash", "-c", script, "regression", str(ROOT / "tools/frpctl")], env=env, text=True, capture_output=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("DISPATCH <show> <remote-service> <http>", proc.stdout)
-        self.assertNotIn("DISPATCH <set>", proc.stdout)
-        self.assertNotIn("DISPATCH <unset>", proc.stdout)
+    def test_remote_service_menu_leads_to_commands_that_choose_and_ask(self):
+        rows = {r[0]: r[3:] for r in catalog.NAVIGATION_TREE["client.remote_services"]}
+        self.assertEqual(rows["client_rs_create"], ("command", "set remote-service"))
+        self.assertEqual(rows["client_rs_delete"], ("command", "unset remote-service"))
 
     def test_managed_host_selector_help_uses_current_noun(self):
         hosts = [{"id": "abcd1234", "label": "agent", "hostname": "agent"}]
@@ -1103,22 +1092,19 @@ frpctl_nav_workflow manage_remote_service
             self.assertNotIn("CLIENT ID", text)
 
     def test_manage_host_menu_inspects_selected_host_without_mutating_on_back(self):
+        import contextlib, io as streams
+        import drlink_v24_wizard as wizard
+        from drlink_server_setup import run_managed_host_wizard
         item = next(r for r in catalog.NAVIGATION_TREE["server.hosts"] if r[0] == "server_hosts_manage")
-        self.assertEqual(item[3:], ("workflow", "manage_host"))
-        script = '''source "$1"
-frpctl_nav_prompt_id() { printf audit-agent; }
-frpctl_read() { local choice; read -r choice; printf '%s' "$choice"; }
-frpctl_dispatch() { printf 'DISPATCH'; printf ' <%s>' "$@"; printf '\\n'; }
-frpctl_nav_workflow manage_host
-'''
-        proc = subprocess.run(["bash", "-c", script, "regression", str(ROOT / "tools/frpctl")],
-                              env=dict(os.environ, FRP_CTL_SOURCED="1"), input="1\n5\n",
-                              text=True, capture_output=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("DISPATCH <show> <managed-host> <audit-agent>", proc.stdout)
-        self.assertIn("DISPATCH <show> <managed-host> <audit-agent> <agent>", proc.stdout)
-        self.assertNotIn("DISPATCH <set>", proc.stdout)
-        self.assertNotIn("DISPATCH <unset>", proc.stdout)
+        self.assertEqual(item[3:], ("command", "set managed-host"))
+        self.plane.upsert_client("f" * 32, label="audit-agent", hostname="audit-agent", connected=True)
+        before, script = self.plane.current_revision(), wizard.ScriptedIO(["audit-agent", "6", "8"])
+        out = streams.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_managed_host_wizard(self.plane, None, script), 0)
+        self.assertIn("Managed Host: audit-agent", "".join(script.out))
+        self.assertIn("AI Access:", out.getvalue())
+        self.assertEqual(self.plane.current_revision(), before)
 
     def test_agent_outage_leaves_disclose_effect_and_invocation_approval(self):
         paths = [("system", "pause"), ("system", "restart"), ("system", "autostart", "disable"),
@@ -1443,8 +1429,7 @@ frpctl_nav_workflow manage_host
         self.assertIn("https://203.0.113.10:6099/artifacts/agent/bootstrap-client.ps1", proc.stdout)
         self.assertNotIn("https://install.example.test/install.ps1", proc.stdout)
         self.assertEqual(self.plane.current_revision(), before)
-        menu = catalog.render_navigation_menu("server.system.settings", title="Server Settings")
-        self.assertIn("Show current Server settings", menu)
+        self.assertIn("Server Settings", catalog.render_navigation_menu("server.system"))
 
     def test_codex_audit_unprivileged_version_fails_with_canonical_recovery(self):
         with tempfile.TemporaryDirectory(prefix="drlink-version-permission-") as temp:

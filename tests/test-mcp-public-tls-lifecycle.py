@@ -1994,8 +1994,7 @@ class McpTlsLifecycleTests(unittest.TestCase):
 
     def test_guided_mcp_setup_review_and_cancel(self):
         with mock.patch("drlink_control_cli._stdin_is_interactive", return_value=True), \
-                mock.patch("builtins.input", side_effect=["mcp.example.test", "1", "ops@example.test"]), \
-                mock.patch("drlink_control_cli._confirm_from_stdin", return_value=False), \
+                mock.patch("builtins.input", side_effect=["mcp.example.test", "1", "ops@example.test", "3"]), \
                 mock.patch.object(mcp_tls, "configure_intent") as config, \
                 mock.patch.object(mcp_tls, "issue_and_activate") as issue:
             from drlink_control_cli import _guide_mcp_server
@@ -2021,8 +2020,7 @@ class McpTlsLifecycleTests(unittest.TestCase):
 
     def test_guided_mcp_setup_approved_preflight_and_activation(self):
         with mock.patch("drlink_control_cli._stdin_is_interactive", return_value=True), \
-                mock.patch("builtins.input", side_effect=["mcp.example.test", "1", "ops@example.test"]), \
-                mock.patch("drlink_control_cli._confirm_from_stdin", return_value=True), \
+                mock.patch("builtins.input", side_effect=["mcp.example.test", "1", "ops@example.test", "1"]), \
                 mock.patch.object(mcp_tls, "preflight_hostname", return_value={"ok": True}) as preflight, \
                 mock.patch.object(mcp_tls, "configure_intent") as config, \
                 mock.patch.object(mcp_tls, "issue_and_activate") as issue:

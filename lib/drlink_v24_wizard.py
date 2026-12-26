@@ -39,6 +39,10 @@ class WizardCancelled(Exception):
     """User cancelled; no authoritative mutation."""
 
 
+class WizardRewind(Exception):
+    """`0` on a later step: the step before it is asked again. Nothing was applied."""
+
+
 class WizardIO:
     def write(self, text: str) -> None:
         raise NotImplementedError
@@ -95,6 +99,125 @@ class ScriptedIO(WizardIO):
         return ans
 
 
+class RewindIO(WizardIO):
+    """The answers of one Wizard, so that `0` leads back to the step before.
+
+    A Wizard asks and reads until Apply, and changes nothing before it. Going back
+    therefore starts it again and gives it the earlier answers without showing the
+    steps a second time. What a Wizard did apply is never repeated: ``settle``.
+    """
+
+    def __init__(self, inner: WizardIO):
+        self.inner = inner
+        self.answers: list[str] = []
+        self.replay: list[str] = []
+
+    def write(self, text: str) -> None:
+        if not self.replay:
+            self.inner.write(text)
+
+    def ask(self, prompt: str = "") -> str:
+        raw = self.replay.pop(0) if self.replay else self.inner.ask(prompt)
+        self.answers.append(raw)
+        return raw
+
+    def ask_secret(self, prompt: str = "") -> str:
+        # Never kept: a step after a secret starts anew.
+        value = self.inner.ask_secret(prompt)
+        self.settle()
+        return value
+
+    def settle(self) -> None:
+        """Something took effect here. `0` does not lead back across it."""
+        self.answers, self.replay = [], []
+
+
+class SpoolIO(WizardIO):
+    """Scripted input shared with the shell menu: one line for each prompt."""
+
+    def __init__(self, path: str, position: str):
+        self.path, self.position = path, position
+
+    def write(self, text: str) -> None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+    def ask(self, prompt: str = "") -> str:
+        self.write(prompt)
+        lines = Path(self.path).read_text(encoding="utf-8").splitlines()
+        at = int(Path(self.position).read_text(encoding="ascii").strip() or 0)
+        if at >= len(lines):
+            self.write("\nEnd of input. Cancelled.\n")
+            raise WizardCancelled()
+        Path(self.position).write_text("%d\n" % (at + 1), encoding="ascii")
+        self.write(lines[at] + "\n")
+        return lines[at]
+
+
+def is_terminal(io: WizardIO) -> bool:
+    """A person at a terminal of this host, not scripted answers."""
+    return isinstance(getattr(io, "inner", io), TtyIO)
+
+
+def _can_go_back(io: WizardIO) -> bool:
+    return isinstance(io, RewindIO) and bool(io.answers)
+
+
+def _zero_label(io: WizardIO) -> str:
+    return "Back" if _can_go_back(io) else "Cancel"
+
+
+def _forget(io: WizardIO) -> None:
+    """The last input was no answer of this step: help, or a value that was refused."""
+    if isinstance(io, RewindIO):
+        io.answers.pop()
+        io.replay = []
+
+
+def _settled(io: WizardIO, answer: str) -> str:
+    """Keep the meaning of an answer, not the number it had in a list that may change."""
+    if isinstance(io, RewindIO) and io.answers:
+        io.answers[-1] = answer
+    return answer
+
+
+def _zero(io: WizardIO):
+    """`0`: the step before, or the end of the Wizard on its first step."""
+    _forget(io)
+    if _can_go_back(io):
+        raise WizardRewind()
+    raise WizardCancelled()
+
+
+def settle(io: WizardIO) -> None:
+    if isinstance(io, RewindIO):
+        io.settle()
+
+
+def back(io: WizardIO):
+    """Edit at a Review without fields of its own: the step before it is asked again."""
+    _zero(io)
+
+
+def rewindable(io: WizardIO, run: Callable[[WizardIO], Any], *, separate: bool = False) -> Any:
+    """Run a Wizard with `0` as the way back. One called inside another shares its steps.
+
+    ``separate`` starts steps of its own: `0` on the first of them ends only this one.
+    """
+    if isinstance(io, RewindIO) and not separate:
+        return run(io)
+    current, before = RewindIO(getattr(io, "inner", io)), _WIZARD_IO
+    set_wizard_io(current)
+    try:
+        while True:
+            try:
+                return run(current)
+            except WizardRewind:
+                current.replay, current.answers = current.answers[:-1], []
+    finally:
+        set_wizard_io(before)
+
+
 def _io() -> WizardIO:
     if _WIZARD_IO is not None:
         return _WIZARD_IO
@@ -102,6 +225,9 @@ def _io() -> WizardIO:
     if env is not None:
         answers = env.split("\n") if env else []
         return ScriptedIO(answers)
+    spool = os.environ.get("DRLINK_WIZARD_SPOOL")
+    if spool:
+        return SpoolIO(spool, spool + ".pos")
     if sys.stdin.isatty() and sys.stdout.isatty():
         return TtyIO()
     raise ControlPlaneError(
@@ -112,7 +238,7 @@ def _io() -> WizardIO:
 def wizard_available() -> bool:
     if _WIZARD_IO is not None:
         return True
-    if os.environ.get("DRLINK_WIZARD_ANSWERS") is not None:
+    if os.environ.get("DRLINK_WIZARD_ANSWERS") is not None or os.environ.get("DRLINK_WIZARD_SPOOL"):
         return True
     try:
         return bool(sys.stdin.isatty() and sys.stdout.isatty())
@@ -175,7 +301,11 @@ def _wizard_help(io: WizardIO, step: str, lines: list[str]) -> None:
     for line in lines:
         _emit(io, line)
     _emit(io, "  ?   Show this help. You stay on this step.")
-    _emit(io, "  0   Cancel the Wizard. No changes are applied (c or cancel also work).")
+    if _can_go_back(io):
+        _emit(io, "  0   Go back to the step before. Your other answers are kept.")
+        _emit(io, "  c   Cancel the Wizard. No changes are applied (cancel also works).")
+    else:
+        _emit(io, "  0   Cancel the Wizard. No changes are applied (c or cancel also work).")
 
 
 def _menu_selection_error(io: WizardIO, raw: str, lo: int, hi: int) -> None:
@@ -185,20 +315,20 @@ def _menu_selection_error(io: WizardIO, raw: str, lo: int, hi: int) -> None:
             "ERROR:\n"
             "This prompt is waiting for a menu selection (%d-%d).\n\n"
             "The entered text looks like a DRLink command.\n\n"
-            "Enter 0 to cancel this Wizard,\n"
+            "Enter %s to cancel this Wizard,\n"
             "then run the command at the drlink> prompt.\n\n"
-            "No changes were applied." % (lo, hi),
+            "No changes were applied." % (lo, hi, "c" if _can_go_back(io) else "0"),
         )
         return
     _emit(
         io,
-        "ERROR: Invalid selection. Select %d-%d, ? for help, or 0 to cancel. "
-        "Stay on this step." % (lo, hi),
+        "ERROR: Invalid selection. Select %d-%d, ? for help, or 0 to %s. "
+        "Stay on this step." % (lo, hi, "go back" if _can_go_back(io) else "cancel"),
     )
 
 
 def _ask_choice(io: WizardIO, title: str, options: list[str], *, allow_create: list[tuple[str, str]] = None, aliases: Optional[dict[str, str]] = None,
-                default: Optional[str] = None) -> str:
+                default: Optional[str] = None, zero: Optional[str] = None) -> str:
     """Return selected option text, or '+create:<kind>' for inline create markers.
 
     ``default`` is the present value of what is edited; Enter keeps it.
@@ -220,10 +350,11 @@ def _ask_choice(io: WizardIO, title: str, options: list[str], *, allow_create: l
             _emit(io, "%d) %s" % (idx, label))
             mapping[str(idx)] = token
             idx += 1
-        _emit(io, "0) Cancel")
+        _emit(io, "0) %s" % (zero or _zero_label(io)))
         _emit(io, "? Help")
         raw = io.ask("Select [%s]: " % default if default else "Select: ").strip()
         if raw == "?":
+            _forget(io)
             _wizard_help(
                 io,
                 title.split("\n")[0],
@@ -232,18 +363,21 @@ def _ask_choice(io: WizardIO, title: str, options: list[str], *, allow_create: l
             )
             continue
         if not raw and default:
-            return default
-        if raw == "0" or _is_cancel(raw):
+            return _settled(io, default)
+        if raw == "0":
+            _zero(io)
+        if _is_cancel(raw):
             raise WizardCancelled()
         if raw in mapping:
-            return mapping[raw]
+            return _settled(io, mapping[raw])
         # Keep stable typed selectors when a friendly display label is used.
         if aliases and raw.lower() in aliases:
-            return aliases[raw.lower()]
+            return _settled(io, aliases[raw.lower()])
         # allow typing the option name directly
-        for opt in options:
+        for opt in list(options) + [token for token in mapping.values() if token.startswith("+create:")]:
             if raw.lower() == opt.lower():
-                return opt
+                return _settled(io, opt)
+        _forget(io)
         _menu_selection_error(io, raw, 1, max(1, idx - 1))
 
 
@@ -264,19 +398,21 @@ def _ask_text(
                 lines.append("  %s" % help_text)
             if default not in (None, ""):
                 lines.append("  Press Enter alone to keep the shown default [%s]." % default)
+            _forget(io)
             _wizard_help(io, prompt, lines)
             continue
         if _is_cancel(raw):
             raise WizardCancelled()
-        if raw == "0" and not (validate and validate("0") is None):
-            # `0` cancels unless it is itself a valid value for this field.
-            raise WizardCancelled()
+        if raw == "0":      # in every field; no value of any Wizard is a lone 0
+            _zero(io)
         if not raw and default is not None:
             raw = default
         if validate:
             err = validate(raw)
             if err:
-                _emit(io, "ERROR: %s" % err)
+                _forget(io)
+                # A sentence made for a command: within a step only its reason counts.
+                _emit(io, "ERROR: %s" % str(err).removeprefix("ERROR:").split("\n\nNo changes were applied")[0].strip())
                 continue
         return raw
 
@@ -291,9 +427,12 @@ def _ask_yes_no(io: WizardIO, prompt: str, *, default: Optional[bool] = None) ->
                 lines.append(
                     "  Press Enter alone for the default (%s)." % ("yes" if default else "no")
                 )
+            _forget(io)
             _wizard_help(io, prompt, lines)
             continue
-        if raw == "0" or _is_cancel(raw):
+        if raw == "0":
+            _zero(io)
+        if _is_cancel(raw):
             raise WizardCancelled()
         if not raw and default is not None:
             return default
@@ -301,7 +440,49 @@ def _ask_yes_no(io: WizardIO, prompt: str, *, default: Optional[bool] = None) ->
             return True
         if raw in ("n", "no"):
             return False
-        _emit(io, "ERROR: Enter y or n. Enter ? for help or 0 to cancel.")
+        _forget(io)
+        _emit(io, "ERROR: Enter y or n. Enter ? for help or 0 to %s." % ("go back" if _can_go_back(io) else "cancel"))
+
+
+def _ask_several(io: WizardIO, title: str, options: list[str], *, chosen=(), none: Optional[str] = None) -> list[str]:
+    """Several of ``options`` by their numbers; ``chosen`` are kept by Enter alone."""
+    chosen = [opt for opt in options if opt in chosen]
+    while True:
+        _emit(io, "")
+        _emit(io, title)
+        _emit(io, "-" * len(title.split("\n")[0]))
+        for number, opt in enumerate(options, 1):
+            _emit(io, "%d) %s%s" % (number, opt, "  [selected]" if opt in chosen else ""))
+        if none:
+            _emit(io, "n) %s" % none)
+        _emit(io, "0) %s" % _zero_label(io))
+        _emit(io, "? Help")
+        keep = ",".join(str(options.index(opt) + 1) for opt in chosen)
+        raw = io.ask("Select one or more, such as 1,2%s: " % (" [%s]" % keep if keep else "")).strip()
+        if raw == "?":
+            _forget(io)
+            _wizard_help(io, title.split("\n")[0], ["  Enter the numbers, separated by commas. Order does not matter."]
+                         + (["  Press Enter alone to keep the selected ones."] if keep else [])
+                         + (["  n  %s." % none] if none else []))
+            continue
+        if raw == "0":
+            _zero(io)
+        if _is_cancel(raw):
+            raise WizardCancelled()
+        if none and raw.lower() == "n":
+            return []
+        if not raw and chosen:
+            _settled(io, "\n".join(chosen))
+            return chosen
+        words = [w.strip() for w in raw.split("\n" if "\n" in raw else ",")]
+        found = [options[int(w) - 1] if w.isdigit() and 0 < int(w) <= len(options) else
+                 next((opt for opt in options if opt.casefold() == w.casefold()), None) for w in words]
+        if raw and None not in found:
+            picked = [opt for opt in options if opt in found]
+            _settled(io, "\n".join(picked) if len(picked) > 1 else picked[0])
+            return picked
+        _forget(io)
+        _menu_selection_error(io, raw, 1, len(options))
 
 
 def _validate_network_value(typ: str, value: str) -> Optional[str]:
@@ -384,6 +565,7 @@ def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Ca
                     type=draft.fields.get("type"),
                     port=int(draft.fields["port"]),
                     oneshot=True,
+                    **({"application": draft.fields["application"]} if draft.fields.get("application") else {}),
                 )
             elif draft.kind == "service-group":
                 v24.set_service_group(
@@ -429,7 +611,7 @@ def _with_drafts(names: list[str], session: WizardSession) -> list[str]:
 
 
 def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: WizardSession,
-                   apply_fn: Callable[[], Any], roots=None, *, io: WizardIO, reviewed=None) -> Any:
+                   apply_fn: Callable[[], Any], roots=None, *, io: WizardIO, reviewed=None, shown: bool = False) -> Any:
     """One atomic Change Plan for a Wizard Apply; an unchanged Apply writes no revision (F-09).
 
     The inline drafts and the primary write share one transaction. When no draft is applied
@@ -438,7 +620,8 @@ def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: Wiz
     unchanged Object or Group leaves the revision, audit and runtime untouched.
 
     ``reviewed`` is what `_reviewed` returned when the Review was prepared: a change that
-    somebody else made since then is not overwritten.
+    somebody else made since then is not overwritten. ``shown`` says that the Review was the
+    whole effect of a new entry, so that Apply is not followed by the same question again.
     """
     unchanged: dict = {}
 
@@ -461,8 +644,16 @@ def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: Wiz
             raise NoOpMutation("%s already current" % command)
         return result
 
+    def apply(confirmed):
+        return plane._mutate(command, summary, lambda: writer(confirmed))
+
     try:
-        return _ask_impact(io, lambda confirmed: plane._mutate(command, summary, lambda: writer(confirmed)))
+        if shown:
+            try:
+                return apply(None)
+            except ConfirmationRequired as exc:
+                return apply(str(exc))
+        return _ask_impact(io, apply)
     except NoOpMutation:
         if "result" not in unchanged:
             raise
@@ -781,11 +972,12 @@ def _review_menu(io: WizardIO, session: WizardSession, lines: list[str], *, offe
     _emit(io, "3) Cancel")
     if offer_web:
         _emit(io, "4) Publish by hostname instead (web)")
-    _emit(io, "0) Cancel (same as 3)")
+    _emit(io, "0) Back" if _can_go_back(io) else "0) Cancel (same as 3)")
     _emit(io, "? Help")
     while True:
         raw = io.ask("Select: ").strip()
         if raw == "?":
+            _forget(io)
             _wizard_help(
                 io,
                 "Review",
@@ -802,21 +994,24 @@ def _review_menu(io: WizardIO, session: WizardSession, lines: list[str], *, offe
             return "apply"
         if raw in ("2", "edit"):
             return "edit"
+        if raw == "0" and isinstance(io, RewindIO) and len(io.answers) > 1:
+            _zero(io)
         if raw in ("3", "0", "cancel", "c"):
             return "cancel"
+        _forget(io)
         if _looks_like_drlink_command(raw):
             _emit(
                 io,
                 "ERROR:\n"
                 "This prompt is waiting for a menu selection (1-3).\n\n"
                 "The entered text looks like a DRLink command.\n\n"
-                "Enter 0 to cancel this Wizard,\n"
+                "Enter 3 to cancel this Wizard,\n"
                 "then run the command at the drlink> prompt.\n\n"
                 "No changes were applied.",
             )
             continue
-        _emit(io, "ERROR: Invalid selection. Type %s, ? for help, or 0 to cancel." %
-              ("1, 2, 3, 4" if offer_web else "1, 2, 3"))
+        _emit(io, "ERROR: Invalid selection. Type %s, ? for help, or 0 to %s." %
+              ("1, 2, 3, 4" if offer_web else "1, 2, 3", "go back" if _can_go_back(io) else "cancel"))
 
 
 def _cancel_message() -> str:
@@ -1450,355 +1645,9 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
         return 0
 
 
-AI_PERMISSION_PROFILES = {
-    "Read-only profile": ("profile-read-only", {"host-info", "process-read", "file-read"}),
-    "Full management profile": ("profile-full-management", set(v24.PERMISSIONS)),
-}
-
-
-def _draft_permission_set(plane, session, name, seen=frozenset()):
-    if name.lower() in seen:
-        raise ControlPlaneError("Permission draft contains a cycle.")
-    for draft in session.inline:
-        if draft.name.lower() != name.lower():
-            continue
-        if draft.kind in ("permission-object", "builtin-permission-profile"):
-            return set(draft.fields["permissions"])
-        if draft.kind == "permission-group":
-            return set().union(*(_draft_permission_set(plane, session, member, seen | {name.lower()})
-                                 for member in draft.fields["members"]))
-    return v24.expand_permissions(plane, name)
-
-
-def _choose_ai_permission_profile(plane, session, choice):
-    name, permissions = AI_PERMISSION_PROFILES[choice]
-    if v24.get_permission_object(plane, name):
-        if v24.expand_permissions(plane, name) != permissions:
-            raise ControlPlaneError("Built-in profile conflicts with an existing permission object; choose Custom.")
-    elif v24.get_permission_group(plane, name):
-        raise ControlPlaneError("Built-in profile conflicts with an existing permission group; choose Custom.")
-    session.inline.append(DraftObject("builtin-permission-profile", name, {"permissions": sorted(permissions)}))
-    return name
-
-
-def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None, io=None) -> int:
-    io = io or _io()
-    existing = plane.conn.execute(
-        "SELECT * FROM ai_policy_rules WHERE name = ? COLLATE NOCASE", (name,)
-    ).fetchone()
-    reviewed = _reviewed(plane, "ai_policy_rules", name)
-    pol = v24.get_access_policy(plane, "ai")
-    session = WizardSession("ai-access", name, "edit" if existing else "create")
-    _emit(io, "AI Access Rule: %s (%s)" % (name, "Edit existing" if existing else "Create new"))
-    _emit(io, "AI Identity authenticates the client; an AI Access Rule grants its destination and permission.")
-    _emit(io, "A Rule name is independent of the AI Identity name. Use a distinct Rule name for another destination.")
-    previous_destination = None
-    previous_execution = None
-    if existing:
-        from drlink_v24_bundle import _ai_rule_view
-        before = _ai_rule_view(plane, existing)
-        previous_destination = before["destination"]
-        previous_execution = before.get("execution")
-        session.before = {
-            "Source": before["source"],
-            "Destination": before["destination"],
-            "Permission": before["permission"],
-            "Paths": ", ".join(before["paths"]) or "-",
-            "Enabled": "YES" if before["enabled"] else "NO",
-            "Async Job cap": str(existing["job_timeout_seconds"] or "inherit") if "job_timeout_seconds" in existing.keys() else "inherit",
-        }
-        if previous_execution:
-            if previous_execution=={"mode":"host-default"}:
-                session.before["Execution"]="host-default"
-            else:
-                session.before["Default account"] = previous_execution["default"]
-                session.before["Accounts"] = ", ".join(previous_execution["accounts"])
-            _emit(io, "An account-bound Rule retains its reviewed destination. Create a separate Rule for another target.")
-        else:
-            _emit(io, "Current destination: %s. Selecting another destination REPLACES it; create a new Rule to add another." % before["destination"])
-    try:
-        while True:
-            session.inline.clear()
-            if pol["mode"] is None and session.policy_mode is None:
-                mode = "whitelist"
-                session.policy_mode = mode
-            else:
-                mode = session.policy_mode or pol["mode"]
-            identities = [
-                r["name"]
-                for r in plane.conn.execute(
-                    "SELECT name FROM ai_principals WHERE name != ? AND enabled=1 AND lower(credential_status) IN ('verified','active') ORDER BY name",
-                    ("__oauth_unbound__",),
-                )
-            ]
-            source = source_identity or _ask_choice(io, "AI Identity (source)", identities or ["(none — create identity first)"])
-            if source_identity is not None:
-                source = next((name for name in identities if name.casefold() == source_identity.casefold()), "")
-            if source_identity is not None and not source:
-                raise ControlPlaneError("Preselected AI Identity is no longer verified.")
-            if source.startswith("("):
-                raise ControlPlaneError(
-                    "ERROR:\nNo verified AI Identity is available.\n\nNo changes were applied."
-                )
-            # AI dispatch targets an enrolled host, not a routed LAN object.
-            # Keep disconnected hosts selectable; connection is not policy.
-            # Existing static objects and rules are never deleted or rewritten.
-            managed = {row["id"]: row["name"] for row in plane.conn.execute(
-                "SELECT o.id, o.name FROM objects o "
-                "JOIN managed_endpoints e ON e.object_id=o.id "
-                "JOIN clients c ON c.id=e.client_id "
-                "WHERE o.type='managed_endpoint' AND o.origin='managed' "
-                "AND o.status!='orphaned' ORDER BY o.name"
-            )}
-            destinations = list(managed.values())
-            for group in plane.conn.execute("SELECT id, name FROM object_groups ORDER BY name"):
-                try:
-                    members = plane._expand_group_members(group["id"], set())
-                except ControlPlaneError:
-                    continue
-                if any(member["id"] in managed for member in members):
-                    destinations.append(group["name"])
-            destinations = [d for d in destinations if d not in (v24.SERVER_SELF_TARGET, v24.TRUSTED_MANAGED_HOSTS_TARGET)]
-            server_label = "This Server (server:self)"
-            destinations += [server_label]
-            trusted_label = "All trusted Managed Hosts (current and future; excludes Server)"
-            group_choices = {v24.MANAGED_HOST_GROUP_PREFIX + gid: "Managed Host Group: %s [%s]" % (label, gid)
-                             for gid, label in v24.list_ai_managed_host_groups(plane).items()}
-            aliases = {v24.SERVER_SELF_TARGET: server_label, v24.TRUSTED_MANAGED_HOSTS_TARGET: trusted_label, **group_choices}
-            destination = _ask_choice(io, "Destination (select existing target or explicit future-host scope)",
-                                      destinations + [trusted_label] + sorted(group_choices.values()), aliases=aliases)
-            if destination == server_label:
-                destination = v24.SERVER_SELF_TARGET
-            if destination in group_choices.values():
-                destination = next(key for key, label in group_choices.items() if label == destination)
-                if not _ask_yes_no(io, "Allow current and future trusted members of this Managed Host Group? Membership changes change access.", default=False):
-                    continue
-            if destination == trusted_label:
-                destination = v24.TRUSTED_MANAGED_HOSTS_TARGET
-            if destination == v24.TRUSTED_MANAGED_HOSTS_TARGET:
-                if not _ask_yes_no(io, "Include ALL current AND future trusted Managed Hosts in this Rule?", default=False):
-                    continue
-            if previous_execution and destination!=previous_destination:
-                _emit(io,"Create a separate Rule for another target; this account-bound Rule is unchanged.")
-                continue
-            perms = [r["name"] for r in plane.conn.execute("SELECT name FROM permission_objects ORDER BY name")]
-            perms += [r["name"] for r in plane.conn.execute("SELECT name FROM permission_groups ORDER BY name")]
-            choice = _ask_choice(
-                io,
-                "Permission",
-                perms + list(AI_PERMISSION_PROFILES),
-                allow_create=[
-                    ("permission-object", "+ Create Permission Object"),
-                    ("permission-group", "+ Create Permission Group"),
-                ],
-            )
-            if choice in AI_PERMISSION_PROFILES:
-                permission = _choose_ai_permission_profile(plane, session, choice)
-            elif choice == "+create:permission-object":
-                permission = _inline_permission_object(io, session, plane)
-            elif choice == "+create:permission-group":
-                permission = _inline_permission_group(io, plane, session)
-            else:
-                permission = choice
-            # A Rule without file permissions has no path scopes; what an earlier version had is cleared.
-            paths: list[str] | None = []
-            capabilities = _draft_permission_set(plane, session, permission)
-            native = destination == v24.SERVER_SELF_TARGET
-            reported=None
-            dynamic=(destination==v24.TRUSTED_MANAGED_HOSTS_TARGET or destination.startswith(v24.MANAGED_HOST_GROUP_PREFIX))
-            if not native and not dynamic:
-                obj=plane.get_object(destination)
-                client=plane.client_for_endpoint(obj["id"]) if obj is not None else None
-                if (client is not None and client["ai_execution_version"]==1
-                        and client["ai_execution_profile_json"] and client["ai_execution_enrollment"]
-                        and client["ai_executor_platform"]!="windows"):
-                    import json
-                    reported=v24.normalize_approved_execution_profile(json.loads(client["ai_execution_profile_json"]))
-            if capabilities & v24.FILE_PERMISSIONS or ((native or reported or dynamic) and "command-exec" in capabilities):
-                existing_paths = v24.list_ai_policy_path_scopes(plane, name) if existing is not None else []
-                default_paths = ",".join(existing_paths) if existing_paths else (
-                    "/**" if existing is None and capabilities == set(v24.PERMISSIONS) else None)
-                def valid_scope(value):
-                    patterns = v24.parse_ai_paths_field(value) if str(value or "").strip() else []
-                    from drlink_control_plane import path_scope_is_canonical
-                    if not patterns or not all(path_scope_is_canonical(p) and (p.startswith("/") or not native)
-                                               for p in patterns):
-                        return ("Input is not a valid absolute path scope. Use /** for all files, /home/** or C:/Data/** "
-                                "(no parent traversal, no other wildcard).")
-                    return None
-                examples = "All files: /**; specific directory: /home/**; multiple directories: /home/**,/opt/**"
-                _emit(io, examples)
-                _emit(io, "Path scopes restrict file operations; OS permissions and execution controls still apply.")
-                raw_paths = _ask_text(io, "Path scopes (file access and initial command directory)" if native else
-                                      "Path scopes (required for file permissions)",
-                                      default=default_paths, validate=valid_scope,
-                                      help_text=examples)
-                paths = v24.parse_ai_paths_field(raw_paths)
-            execution = None
-            management = bool(capabilities & {"command-exec", "file-write", "file-upload", "file-download"})
-            if not native and (management or capabilities & {"process-read","file-read"}) and (reported or dynamic or previous_execution):
-                if dynamic or reported is None:
-                    execution={"mode":"host-default"}
-                    _emit(io,"Execution: each target's approved nonadministrative default; missing approval denies.")
-                else:
-                    choice=_ask_choice(io,"Execution binding",["Host default (nonadministrative)","Explicit approved account"])
-                    if choice=="Host default (nonadministrative)":
-                        execution={"mode":"host-default"}
-                    else:
-                        accounts=[name for name,spec in reported["accounts"].items()
-                            if management or not spec["administrative"]]
-                        if not accounts:raise ControlPlaneError("No reported nonadministrative account")
-                        selected=_ask_choice(io,"Default execution account",accounts)
-                        extra=[account for account in accounts if management and account!=selected and _ask_yes_no(
-                            io,"Also allow execution as %s?"%account,default=False)]
-                        execution=v24.normalize_ai_execution_binding({"default":selected,"accounts":[selected,*extra]})
-                    _emit(io,"Reported account eligibility is not live execution verification.")
-            if destination == v24.SERVER_SELF_TARGET and management:
-                eligible = plane.native_mcp_local_accounts()
-                if not eligible:
-                    if not _ask_yes_no(io, "Configure Server execution now? Required for This Server management", default=False):
-                        raise WizardCancelled()
-                    if _configure_mcp_local_execution(plane, io) != 0:
-                        raise ControlPlaneError("Server execution setup failed; no Rule was applied.")
-                    eligible = plane.native_mcp_local_accounts()
-                    if not eligible:
-                        raise ControlPlaneError("Server execution is not verified; no Rule was applied.")
-                    _emit(io, "Server execution configured separately; cancelling the Rule does not undo that local configuration.")
-                if eligible:
-                    default_account = _ask_choice(io, "Default execution account", eligible)
-                    extra = []
-                    for account in eligible:
-                        if account != default_account and _ask_yes_no(
-                                io, "Also allow execution as %s?" % account,
-                                default=bool(previous_execution and account in previous_execution.get("accounts",[]))):
-                            extra.append(account)
-                    execution = v24.normalize_ai_execution_binding({
-                        "default": default_account, "accounts": [default_account, *extra]})
-                    if "root" in execution["accounts"]:
-                        _emit(io, "Root grants full OS administrative authority, including modification of Data Relay Link.")
-                    if "command-exec" in capabilities:
-                        # An explicitly scoped Rule may not include the local
-                        # account's default directory. Do not silently widen it.
-                        from drlink_control_plane import path_allowed
-                        details = {item["account"]:item for item in plane.native_mcp_account_details()}
-                        info = details.get(default_account)
-                        if info and not path_allowed(info["cwd"], paths or []):
-                            _emit(io, "Default cwd %s is outside this Rule. Commands without an explicit approved cwd will be denied." % info["cwd"])
-                            if not _ask_yes_no(io, "Keep this intentional explicit-cwd-only Rule?", default=False):
-                                continue
-            if native and not management and capabilities & {"process-read", "file-read"}:
-                if not plane.native_mcp_reader_ready():
-                    _emit(io, "Read-only file/process access needs a nonprivileged reader. A root-only profile cannot provide it.")
-                    if not _ask_yes_no(io, "Configure Server execution now to select a reader?", default=False):
-                        raise WizardCancelled()
-                    if _configure_mcp_local_execution(plane, io) != 0 or not plane.native_mcp_reader_ready():
-                        raise ControlPlaneError("Nonprivileged reader is not verified; no Rule was applied.")
-                reader = plane.native_mcp_reader_account()
-                if not reader:
-                    raise ControlPlaneError("Nonprivileged reader changed during review; no Rule was applied.")
-                # Automatically propose the single verified reader, never retain
-                # the old management binding or add a selectable shell account.
-                execution = v24.normalize_ai_execution_binding({"default":reader,"accounts":[reader]})
-                _emit(io, "Read-only executor: " + reader + " (no command execution)")
-            current_job_timeout = (existing["job_timeout_seconds"]
-                                   if existing is not None and "job_timeout_seconds" in existing.keys()
-                                   else None)
-            def valid_job_timeout(value):
-                if not value or str(value).strip().lower() == "inherit":
-                    return None
-                try:
-                    seconds = int(value)
-                except ValueError:
-                    return "Enter 1..86400 seconds or 'inherit' to use the global cap."
-                return None if 1 <= seconds <= 86400 else "Enter 1..86400 seconds or 'inherit' to use the global cap."
-            timeout_text = _ask_text(
-                io, "Async Job timeout cap in seconds (blank %s)" % (
-                    "keeps it; inherit uses the global cap" if current_job_timeout is not None else "inherits global cap"),
-                default=str(current_job_timeout) if current_job_timeout is not None else "",
-                validate=valid_job_timeout,
-            )
-            job_timeout_seconds = (int(timeout_text) if timeout_text and
-                                   timeout_text.strip().lower() != "inherit" else None)
-            if "command-exec" in capabilities:
-                _emit(io, "Command execution uses the target OS account and is not a filesystem sandbox. Review the target execution controls.")
-            enabled = _ask_yes_no(io, "Enabled", default=_enabled_default(session, existing))
-            session.draft = {
-                "Source": source,
-                "Destination": destination,
-                "Permission": permission,
-                "Paths": ", ".join(paths) if paths else "-",
-                "Enabled": "YES" if enabled else "NO",
-                "Async Job cap": str(job_timeout_seconds) if job_timeout_seconds is not None else "inherit",
-            }
-            review_lines = [
-                "Name        : %s" % name,
-                "Source      : %s" % source,
-                "Destination : %s" % destination,
-                "Host scope  : %s" % ("ALL current and future trusted Managed Hosts; excludes server:self" if destination == v24.TRUSTED_MANAGED_HOSTS_TARGET else "Current and future trusted group members" if destination.startswith(v24.MANAGED_HOST_GROUP_PREFIX) else "Selected destination only"),
-                "Permission  : %s" % permission,
-                "Capabilities: %s" % ", ".join(sorted(capabilities)),
-                "Paths       : %s" % (", ".join(paths) if paths else "-"),
-                *v24.macos_link_note(plane, destination, paths).splitlines(),
-                "Enabled     : %s" % ("YES" if enabled else "NO"),
-                "Async Job cap: %s" % ("%s seconds" % job_timeout_seconds if job_timeout_seconds is not None else "inherit global cap"),
-            ]
-            # An execution account that the new permission does not need is not kept unseen.
-            clear_execution = execution is None and bool(previous_execution)
-            if clear_execution:
-                review_lines.append("Accounts    : - (removed; this Permission runs no command)")
-            if execution is not None:
-                if execution=={"mode":"host-default"}:
-                    session.draft["Execution"]="host-default"
-                    review_lines.append("Execution: approved nonadministrative host default; no alternate account")
-                else:
-                    session.draft["Default account"] = execution["default"]
-                    session.draft["Accounts"] = ", ".join(execution["accounts"])
-                    review_lines.extend(["Default account: " + execution["default"],
-                                         "Accounts: " + ", ".join(execution["accounts"])])
-            review_lines.insert(0, "Operation   : %s Rule" % ("UPDATE existing" if existing is not None else "CREATE new"))
-            if previous_destination is not None and previous_destination != destination:
-                review_lines.insert(4, "Replace destination: %s -> %s (this Rule only)" % (previous_destination, destination))
-            review_lines.extend(
-                _expiry_review_lines(
-                    _row_expires(existing),
-                    v24.get_access_policy(plane, "ai").get("mode"),
-                    "set ai-access %s" % name,
-                )
-            )
-            action = _review_menu(
-                io,
-                session,
-                review_lines,
-            )
-            if action == "cancel":
-                sys.stdout.write(_cancel_message())
-                return 0
-            if action == "edit":
-                continue
-
-            def apply_fn():
-                return v24.set_ai_access_rule(
-                    plane,
-                    name,
-                    mode=mode,
-                    source=source,
-                    destination=destination,
-                    permission=permission,
-                    paths=paths,
-                    execution=execution,
-                    clear_execution=clear_execution,
-                    job_timeout_seconds=job_timeout_seconds,
-                    enabled=enabled,
-                    oneshot=True,
-                )
-
-            _wizard_mutate(plane, "set ai-access %s" % name, "wizard ai access", session, apply_fn,
-                           roots=(permission,), io=io, reviewed=reviewed)
-            sys.stdout.write("AI Access rule set: %s\n" % name)
-            return 0
-    except WizardCancelled:
-        sys.stdout.write(_cancel_message())
-        return 0
+def run_ai_access_wizard(plane: ControlPlane, name: Optional[str] = None, *, source_identity=None, io=None) -> int:
+    from drlink_ai_access_setup import run_ai_access_wizard as run
+    return run(plane, name, source_identity=source_identity, io=io)
 
 
 def _cloud_mcp_ready(view):
@@ -1808,7 +1657,7 @@ def _cloud_mcp_ready(view):
             and str(view.get("url", "")).startswith("https://"))
 
 
-def _external_ai_connection(plane, name, io, provider):
+def _external_ai_connection(plane, name, io, provider, *, offer_rule=True):
     """The actual remote client initiates OAuth; no CLI-created verifier or code."""
     import drlink_mcp_tls as tls
     from drlink_control_cli import _guide_mcp_server, _ai_identity_action
@@ -1821,6 +1670,7 @@ def _external_ai_connection(plane, name, io, provider):
                 raise WizardCancelled()
             if _guided_mcp_configuration(plane, io) != 0:
                 return 1
+            settle(io)
             view = tls.status_view(plane, plane.root)
             if not _cloud_mcp_ready(view):
                 _emit(io, "MCP Server is not ready. No AI Identity was authorized.")
@@ -1869,8 +1719,10 @@ def _external_ai_connection(plane, name, io, provider):
         _emit(io, "%s: %r" % (label, value))
     decision = _ask_choice(io, "Review OAuth request", ["Approve", "Deny"])
     if decision == "Deny":
+        settle(io)
         return _ai_identity_action(plane, name, ["deny", pending])
     _ai_identity_action(plane, name, ["approve", pending])
+    settle(io)
     _emit(io, "Approval saved. Return to the waiting browser, select Retry and finish the OAuth connection.")
     _emit(io, "Authentication alone does not grant access. Leaving now does not undo the saved approval.")
     while True:
@@ -1878,6 +1730,7 @@ def _external_ai_connection(plane, name, io, provider):
             choice = _ask_choice(io, "Browser connection", ["Check verification", "Finish later"])
         except WizardCancelled:
             choice = "Finish later"
+        settle(io)
         if choice == "Finish later":
             _emit(io, "Approval saved; connection verification not confirmed. Check show ai-identity %s." % name)
             return 0
@@ -1894,10 +1747,12 @@ def _external_ai_connection(plane, name, io, provider):
                  row["code_challenge"], row["created_at"], v24.utc_now_iso())).fetchone()
             if proof is not None:
                 _emit(io, "AI Identity verified: %s (OAuth exchange confirmed)" % name)
+                if not offer_rule:
+                    return 0
                 try:
-                    if _ask_yes_no(io, "Create a separate AI Access Rule now?", default=False):
-                        rule = _ask_text(io, "AI Access Rule name", validate=lambda x: None if x else "Name is required.")
-                        return run_ai_access_wizard(plane, rule, source_identity=name, io=io)
+                    if _ask_yes_no(io, "Choose now what it may reach (AI Access)?", default=True):
+                        settle(io)
+                        return run_ai_access_wizard(plane, None, source_identity=name, io=io)
                 except WizardCancelled:
                     _emit(io, "Identity verified. No new access rule was applied.")
                 return 0
@@ -1939,16 +1794,24 @@ def _emit_execution_account_roles(io):
     _emit(io,"Default is a normal account; root only when both lists name it, in a separate job. DRLink never escalates or retries as another account.")
 
 
-def _local_execution_review(plane,io,action):
-    """Shared reviewed local workflow. The public caller owns the TTY/root gate."""
-    from drlink_mcp_full_control import approve_execution_profile,approved_accounts,FullControlDenied
-    role,current=_local_execution_record(plane)
-    _load,persist,store_error=_local_execution_store(role)
-    generation=current["generation"] if current else None
-    old=current["profile"] if current else None
-    _emit(io,"Local execution identity — "+v24.role_label(role))
-    _emit_execution_account_roles(io)
-    refused=approved_accounts(old)[1] if old else {}
+def _login_accounts() -> list:
+    """Ordinary OS accounts of this host with a shell and a home of their own."""
+    import pwd
+    found = []
+    for user in pwd.getpwall():
+        if (1000 <= user.pw_uid < 60000 and Path(user.pw_shell or "/bin/sh").name not in ("nologin", "false")
+                and user.pw_dir not in ("", "/") and Path(user.pw_dir).is_dir()):
+            found.append(user)
+    return sorted(found, key=lambda user: user.pw_uid)
+
+
+def _calling_account():
+    """The ordinary account that a person used sudo from; its number has to be the one sudo recorded."""
+    name, uid = os.environ.get("SUDO_USER") or "", os.environ.get("SUDO_UID") or ""
+    return next((user for user in _login_accounts() if user.pw_name == name and str(user.pw_uid) == uid), None)
+
+
+def _show_execution_approval(io, current, old, refused):
     _emit(io,"Current approval: "+("approved, but refused now" if refused else "approved" if old else
         "withdrawn" if current else "not configured"))
     if old:
@@ -1957,73 +1820,172 @@ def _local_execution_review(plane,io,action):
             _emit(io,"%s: roots %s; initial directory %s"%(name,":".join(spec["roots"]),spec["cwd"]))
         for name,reason in refused.items():
             _emit(io,"REFUSED "+name+": "+reason+". Review the account, then: system execution configure")
+
+
+def _execution_settings_advanced(io, before):
+    """Every account, root and directory by hand: several accounts, an administrator, other directories."""
+    import pwd
+    _emit(io,"Choose existing OS accounts explicitly. No AI Access Rule or OS permission is created.")
+    _emit(io,"Command execution is not a filesystem sandbox.")
+    def valid_names(raw):
+        names=raw.split(",")
+        if not names or any(not name or name!=name.strip() for name in names) or len(set(names))!=len(names):
+            return "Enter unique existing OS account names separated by commas."
+        try:
+            for name in names:pwd.getpwnam(name)
+        except KeyError:return "Account does not exist."
+        return None
+    accounts=before["accounts"] if before else {}
+    _emit(io,"Accounts of this host: "+(", ".join(user.pw_name for user in _login_accounts()) or "none with a home")+", root (administrator)")
+    names=_ask_text(io,"Approved existing OS accounts (comma separated)",validate=valid_names,
+        default=",".join(accounts) or None).split(",")
+    selected=names[0] if len(names)==1 else _ask_choice(io,"Default execution account",names,
+        default=before["default"] if before else None)
+    settings={}
+    for name in names:
+        user=pwd.getpwnam(name)
+        spec=accounts.get(name) or {}
+        while True:
+            admin=_ask_yes_no(io,"Explicitly approve administrative execution as "+name+"?",default=False)
+            if user.pw_uid!=0 or admin:
+                break
+            _emit(io,"ERROR: root (UID 0) needs this approval. Answer y, or go back with 0 and leave it out.")
+        def valid_roots(raw):
+            return None if raw and all(Path(path).is_absolute() and Path(path).is_dir() for path in raw.split(":")) else "Enter existing absolute directories."
+        roots=_ask_text(io,"Approved roots for "+name+" (colon separated)",validate=valid_roots,
+            default=":".join(spec.get("roots") or [user.pw_dir])).split(":")
+        cwd=_ask_text(io,"Default initial directory for "+name,default=spec.get("cwd") or roots[0],
+            validate=lambda raw:None if raw and Path(raw).is_absolute() and Path(raw).is_dir() else "Enter an existing absolute directory.")
+        settings[name]={"administrative":admin,"roots":roots,"cwd":cwd}
+    return selected,settings
+
+
+def _home_settings(user):
+    return user.pw_name,{user.pw_name:{"administrative":False,"roots":[user.pw_dir],"cwd":user.pw_dir}}
+
+
+def _choose_execution_settings(io, old, *, installing=False):
+    """(default, accounts), "withdraw", or None to leave everything as it is."""
+    me=_calling_account()
+    others=[user for user in _login_accounts() if me is None or user.pw_name!=me.pw_name]
+    label="%s \u2014 home %s (the account you signed in with; recommended)"
+    options={}
+    if old:
+        options["Keep the present approval"]=lambda:None
+    if me is not None and not (old and me.pw_name in old["accounts"]):
+        options[label%(me.pw_name,me.pw_dir)]=lambda:_home_settings(me)
+    elif me is not None:
+        options["Approve %s again, home %s only"%(me.pw_name,me.pw_dir)]=lambda:_home_settings(me)
+    if others:
+        names={"%s \u2014 home %s"%(user.pw_name,user.pw_dir):user for user in others}
+        options["Another existing user"]=lambda:_home_settings(names[_ask_choice(io,"Existing OS account",list(names))])
+    options["Advanced (several accounts, an administrator such as root, other directories)"]=(
+        lambda:_execution_settings_advanced(io,old))
+    if old:
+        options["Withdraw the approval"]=lambda:"withdraw"
+    else:
+        options["Set up later"]=lambda:None
+    choice=_ask_choice(io,"Which OS account may AI commands use on this host?",list(options))
+    return options[choice]()
+
+
+def _reviewed_execution_settings(io, chosen, old):
+    """The approval that Apply stores, or None after Cancel. Every value can be changed before."""
+    from drlink_mcp_full_control import approve_execution_profile,FullControlDenied
+    while True:
+        selected,settings=chosen
+        try:review=approve_execution_profile(selected,settings)
+        except FullControlDenied as exc:raise ControlPlaneError(str(exc)) from exc
+        session=WizardSession("execution",selected,"create")
+        lines=[]
+        for name,spec in review["accounts"].items():
+            lines+=["Account          : %s%s (UID %s; %s)"%(name," \u2014 default" if name==selected else "",
+                        spec["identity"]["uid"],"ADMINISTRATOR, approved explicitly" if spec["administrative"] else "ordinary account"),
+                    "  Start directory: "+spec["cwd"],"  File access    : "+", ".join(spec["roots"])+" and below"]
+        lines+=["","Effect:","  AI operations that an AI Access Rule allows may run here as %s."%" or ".join(review["accounts"]),
+                "  Commands have all rights of that account. The directories limit file access, not what a command can do.",
+                "  The approval stays through restarts and updates. A change of the account itself ends it."]
+        action=_review_menu(io,session,lines)
+        if action=="cancel":
+            return None
+        if action=="apply":
+            return selected,settings,review
+        chosen=_execution_settings_advanced(io,{"default":selected,"accounts":settings})
+
+
+def _local_execution_review(plane,io,action):
+    """Shared reviewed local workflow. The public caller owns the TTY/root gate."""
+    from drlink_mcp_full_control import approved_accounts,FullControlDenied
+    role,current=_local_execution_record(plane)
+    _load,persist,store_error=_local_execution_store(role)
+    generation=current["generation"] if current else None
+    old=current["profile"] if current else None
+    refused=approved_accounts(old)[1] if old else {}
+    if action=="install" and old and not refused:
+        return 0
+    _emit(io,"Local execution identity \u2014 "+v24.role_label(role))
+    _emit(io,"This approval is for this host only. " + ("Every Managed Host has its own: sudo drlink system execution there."
+        if role=="server" else "The Server has one of its own for commands on the Server itself."))
+    if action in ("status","configure"):
+        _emit_execution_account_roles(io)
+    _show_execution_approval(io,current,old,refused)
     if action=="status":
         _emit(io,"Stored approval only; live OS execution: NOT TESTED")
         return 0
-    if action=="withdraw":
+    chosen="withdraw" if action=="withdraw" else _choose_execution_settings(io,old,installing=action=="install")
+    if chosen is None:
+        _emit(io,"The present approval stays. No changes were applied." if old else
+              "Nothing was approved. AI commands are refused on this host until you run: sudo drlink system execution")
+        return 0
+    if chosen=="withdraw":
         if not _ask_yes_no(io,"Withdraw local execution approval? Running jobs will be revoked",default=False):
             raise WizardCancelled()
-        selected=None;settings=None
+        selected=settings=review=None
     else:
-        _emit(io,"Choose existing OS accounts explicitly. No AI Access Rule or OS permission is created.")
-        _emit(io,"Command execution is not a filesystem sandbox.")
-        import pwd
-        def valid_names(raw):
-            names=raw.split(",")
-            if not names or any(not name or name!=name.strip() for name in names) or len(set(names))!=len(names):
-                return "Enter unique existing OS account names separated by commas."
-            try:
-                for name in names:pwd.getpwnam(name)
-            except KeyError:return "Account does not exist."
-            return None
-        before=old["accounts"] if old else {}
-        names=_ask_text(io,"Approved existing OS accounts (comma separated)",validate=valid_names,
-            default=",".join(before) or None).split(",")
-        selected=_ask_choice(io,"Default execution account",names)
-        settings={}
-        for name in names:
-            user=pwd.getpwnam(name)
-            admin=_ask_yes_no(io,"Explicitly approve administrative execution as "+name+"?",default=False)
-            if user.pw_uid==0 and not admin:
-                raise ControlPlaneError("UID 0 requires explicit administrative approval. No changes were applied.")
-            def valid_roots(raw):
-                return None if raw and all(Path(path).is_absolute() and Path(path).is_dir() for path in raw.split(":")) else "Enter existing absolute directories."
-            spec=before.get(name)
-            roots=_ask_text(io,"Approved roots for "+name+" (colon separated)",validate=valid_roots,
-                default=":".join(spec["roots"]) if spec else None).split(":")
-            cwd=_ask_text(io,"Default initial directory for "+name,default=spec["cwd"] if spec else None,
-                validate=lambda raw:None if raw and Path(raw).is_absolute() and Path(raw).is_dir() else "Enter an existing absolute directory.")
-            settings[name]={"administrative":admin,"roots":roots,"cwd":cwd}
-        try:review=approve_execution_profile(selected,settings)
-        except FullControlDenied as exc:raise ControlPlaneError(str(exc)) from exc
-        _emit(io,"Review approved default: "+selected)
-        for name,spec in review["accounts"].items():
-            _emit(io,"%s (UID %s; administrative=%s) roots=%s cwd=%s"%(name,spec["identity"]["uid"],
-                spec["administrative"],", ".join(spec["roots"]),spec["cwd"]))
-        if not _ask_yes_no(io,"Apply this local execution approval?",default=False):
+        reviewed=_reviewed_execution_settings(io,chosen,old)
+        if reviewed is None:
             raise WizardCancelled()
+        selected,settings,review=reviewed
+    settle(io)
     try:
         persist(plane.root,expected_generation=generation,default=selected,accounts=settings,
-            reviewed_profile=None if settings is None else review)
+            reviewed_profile=review)
     except (store_error,FullControlDenied,OSError,ValueError) as exc:
         raise ControlPlaneError(str(exc)) from exc
-    _emit(io,"Local execution approval "+("withdrawn" if action=="withdraw" else "saved")+".")
+    _emit(io,"Local execution approval "+("withdrawn" if settings is None else "saved")+".")
+    if settings is None:
+        _emit(io,"AI commands and file operations are refused on this host now. Approve again: sudo drlink system execution")
+        return 0
     _emit(io,"AI Access remains separate. Live OS execution: NOT TESTED.")
+    _emit(io,"Next%s: sudo drlink set ai-access" % ("" if role=="server" else ", on the DRLink Server"))
     return 0
 
 
-def run_local_execution_setup(plane,action="configure",io=None):
-    if action not in ("status","configure","withdraw"):
+def run_local_execution_setup(plane,action=None,io=None):
+    """``system execution``: ``None`` is the Wizard at a terminal and the status everywhere else."""
+    if action not in (None,"status","configure","withdraw","install"):
         raise ControlPlaneError("Usage: system execution [status|configure|withdraw]")
+    if action is None and os.environ.get("DRLINK_EXECUTION_STEP")=="install":
+        action="install"     # the last step of an installation
+    asked=action or "wizard"
+    if action is None and io is None and not wizard_available():
+        asked="status"
     # The status asks nothing: a script or a remote shell without a terminal may read it.
-    io=io or (_WIZARD_IO or TtyIO() if action=="status" else _io())
-    if action!="status" and (plane.root not in (None,"","/") or os.geteuid()!=0
-            or not isinstance(io,TtyIO) or not sys.stdin.isatty()):
+    io=io or (_WIZARD_IO or TtyIO() if asked=="status" else _io())
+    if asked!="status" and sys.platform=="darwin":
+        _emit(io,"AI commands do not run on macOS hosts in this version, so there is no account to approve. Its other services are not concerned.")
+        return 0
+    if asked!="status" and (plane.root not in (None,"","/") or os.geteuid()!=0
+            or not is_terminal(io) or not sys.stdin.isatty()):
         raise ControlPlaneError("Local execution changes require an interactive administrator on the installed host. No changes were applied.")
     try:
-        return _local_execution_review(plane,io,action)
+        return rewindable(io,lambda io:_local_execution_review(plane,io,asked))
     except WizardCancelled:
-        _emit(io,_cancel_message());return 1
+        _emit(io,_cancel_message())
+        if action=="install":
+            _emit(io,"AI commands are refused on this host until you run: sudo drlink system execution")
+            return 0
+        return 1
 
 
 def _approve_execution_exception(plane, name, io):
@@ -2058,7 +2020,7 @@ def run_execution_exception(plane, words, io=None):
     if len(words) != 2 or words[0] not in ("approve", "withdraw"):
         raise ControlPlaneError("Usage: system execution exception [status | approve HOST | withdraw HOST]")
     io = io or _io()
-    if plane.root not in (None, "", "/") or os.geteuid() != 0 or not isinstance(io, TtyIO) or not sys.stdin.isatty():
+    if plane.root not in (None, "", "/") or os.geteuid() != 0 or not is_terminal(io) or not sys.stdin.isatty():
         raise ControlPlaneError("An exception needs an interactive administrator on this Server. No changes were applied.")
     try:
         if words[0] == "approve":
@@ -2084,6 +2046,7 @@ def _guided_mcp_configuration(plane, io):
     from drlink_control_cli import _guide_mcp_server
     import drlink_mcp_tls as tls
     rc = _guide_mcp_server(plane, io=io)
+    settle(io)
     if rc:
         return rc
     view = tls.status_view(plane, plane.root)
@@ -2120,18 +2083,20 @@ def run_mcp_server_setup(plane: ControlPlane) -> int:
     from drlink_control_cli import dispatch
     if not wizard_available():
         raise ControlPlaneError("MCP Server Settings requires a TTY session. No changes were applied.")
-    io = _io()
-    try:
+
+    def guided(io):
         choice = _ask_choice(io, "MCP Server Settings", ["Configure endpoint, TLS and Server execution", "Diagnostics"])
         if choice == "Diagnostics":
             return dispatch(["system", "diagnostics", "mcp"], root=plane.root, plane=plane)
         return _guided_mcp_configuration(plane, io)
+    try:
+        return rewindable(_io(), guided)
     except (WizardCancelled, KeyboardInterrupt, EOFError):
         sys.stdout.write(_cancel_message())
         return 0
 
 
-def run_ai_identity_wizard(plane: ControlPlane, name: str, *, io=None) -> int:
+def run_ai_identity_wizard(plane: ControlPlane, name: str, *, io=None, offer_rule: bool = True) -> int:
     """Manage the existing AI Identity authentication lifecycle."""
     from drlink_control_cli import _ai_identity_action
     from drlink_v24_ai_identity import verify_client_credentials
@@ -2164,7 +2129,7 @@ def run_ai_identity_wizard(plane: ControlPlane, name: str, *, io=None) -> int:
             result = verify_client_credentials(plane, name, io=io)
             _emit(io, "AI Identity verified: %s (%s)" % (name, result.get("grant") or "oauth"))
             return 0
-        return _external_ai_connection(plane, name, io, provider)
+        return _external_ai_connection(plane, name, io, provider, offer_rule=offer_rule)
     except WizardCancelled:
         if tls.load_state(plane) != initial_tls:
             _emit(io, "AI connection cancelled. Previously applied MCP Server settings remain; no new Identity approval was applied.")
@@ -2247,6 +2212,40 @@ def _web_object_application(plane, service, *, agent):
     return (obj["application"] or "tcp") if obj and obj["type"] == "tcp" else None
 
 
+def _destination_choice(plane, io, present=None):
+    """The host itself or one of the machines that are known by name; nothing to type."""
+    present = present or "this-host"
+    places = ["this-host"] + [name for name in _remote_service_destination_names(plane) if name != "this-host"]
+    return _ask_choice(io, "Destination: where the application runs", places + ([] if present in places else [present]), default=present)
+
+
+def _choose_origin(plane, io, name, values):
+    """On the Server the stored CAs are known: choose instead of typing a reference."""
+    from drlink_server_setup import origin_step
+    from frp_hostname import WEB_ORIGIN_FIELDS
+    service = {"name": name, "application": values["application"], "public_scheme": values["public_scheme"],
+               "tls_mode": values["tls_mode"], **{k: values[k] for k in WEB_ORIGIN_FIELDS if values.get(k)}}
+    origin_step(plane, io, service)
+    values["tls_mode"] = service["tls_mode"]
+    for key in WEB_ORIGIN_FIELDS:
+        values.pop(key, None)
+        if service.get(key):
+            values[key] = service[key]
+
+
+def _web_readiness_lines(plane, name, values, hostname, managed):
+    """What still keeps the name from answering, beside DNS."""
+    lines = []
+    if managed and hostname != "auto" and values["public_scheme"] == "https" and values["tls_mode"] == "server":
+        from drlink_server_setup import _covering_certificate
+        missing = _covering_certificate(plane, hostname)
+        lines.append("Certificate : %s" % ("ready" if not missing else "NOT READY: %s. To do: sudo drlink system certificate" % missing))
+    if values["application"] == "https" and values["tls_mode"] != "passthrough" and not values.get("origin_trust_ref"):
+        lines.append("Application : NOT READY: its own certificate cannot be checked. Edit: %s" % (
+            "Origin Trust" if managed else "TLS Mode passthrough, or Origin Trust with a CA stored on the Server"))
+    return lines
+
+
 def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
     """One shared FQDN review/edit flow. No runtime write before Apply."""
     from frp_hostname import normalize_requested_hostname, WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS, normalize_web_origin_fields
@@ -2288,6 +2287,8 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
                       hostname_intent="explicit" if initial.get("public_hostname") else "auto")
     original = dict(values)
     session = WizardSession("remote-service",name,"edit" if current else "create")
+    if managed and not current and values["application"] == "https":
+        _choose_origin(plane, io, name, values)
 
     def look(hostname):
         """The name this would become, from the Server; it is taken only when the plan is applied."""
@@ -2327,6 +2328,7 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
             "TLS Mode    : %s" % (values["tls_mode"] or "-"),
             "Enabled     : %s" % ("YES" if values["desired_enabled"] else "NO"),
             *["%s: %s" % (WEB_ORIGIN_CLI_FIELDS[k],values[k]) for k in WEB_ORIGIN_FIELDS if values.get(k)],
+            *_web_readiness_lines(plane, name, values, expected.get("hostname") or values["public_hostname"], managed),
         ])
         if action == "cancel":
             sys.stdout.write(_cancel_message())
@@ -2338,7 +2340,7 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
             if field == "Enabled":
                 values["desired_enabled"] = _ask_yes_no(io,"Enabled",default=values["desired_enabled"])
             elif field == "Destination":
-                values["destination"] = _ask_text(io,"Destination",default=values["destination"])
+                values["destination"] = _destination_choice(plane,io,values["destination"])
             elif field == "Service Object":
                 values["service"] = _ask_choice(io,"Service Object",_supported_service_object_names(plane))
             elif field == "Hostname":
@@ -2360,6 +2362,8 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
                 if scheme != values["public_scheme"]:
                     values["public_scheme"] = scheme
                     values["tls_mode"] = "server" if scheme=="https" else None
+            elif field == "Origin Trust" and managed and values["application"] == "https":
+                _choose_origin(plane, io, name, values)
             elif field in ("Origin Host","Origin TLS Name","Origin Trust"):
                 key=dict(zip(("Origin Host","Origin TLS Name","Origin Trust"),WEB_ORIGIN_FIELDS))[field]
                 values[key]=_ask_text(io,field+" (none clears)",default=values.get(key) or "none")
@@ -2380,7 +2384,7 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
             continue
         fields = {"publication":"fqdn"}
         for key in WEB_ORIGIN_FIELDS:
-            if values.get(key)!=original.get(key):
+            if values.get(key)!=(original.get(key) if current else None):
                 fields[WEB_ORIGIN_CLI_FIELDS[key]]=values.get(key) or "none"
         for key,field in (("destination","destination"),("service","service"),
                           ("application","application"),("public_scheme","public-scheme"),
@@ -2392,15 +2396,23 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
             fields["public-scheme"] = values["public_scheme"]
         if current is None or any(values[k]!=original[k] for k in ("public_hostname","hostname_intent")):
             fields["hostname"] = values["public_hostname"]
-        selector = mgmt.pending_web_selector_review(catalog,values["destination"],values["service"])
-        if managed:
-            result = v24.change_pending_web_managed(plane,client["id"],name,fields,reviewed=reviewed,selector_review=selector)
-        else:
-            result = v24.change_pending_web_agent(plane,name,fields,reviewed=reviewed,selector_review=selector)
+        try:
+            selector = mgmt.pending_web_selector_review(catalog,values["destination"],values["service"])
+            if managed:
+                result = v24.change_pending_web_managed(plane,client["id"],name,fields,reviewed=reviewed,selector_review=selector)
+            else:
+                result = v24.change_pending_web_agent(plane,name,fields,reviewed=reviewed,selector_review=selector)
+        except ControlPlaneError as exc:
+            if not is_terminal(io):
+                raise
+            # Nothing was stored, and nothing that was entered is lost.
+            _emit(io,"ERROR: %s\nNothing was stored. Edit what the error names, or Cancel." % exc)
+            seen = None
+            continue
         try:
             _sync_web(plane) if managed else _connect_pending_web(plane,result)
             _print_pending_web(result,observed={} if managed else _agent_web_running(plane),
-                               **({"edit":"set managed-host %s remote-service" % client["id"]} if managed else {}))
+                               **({"edit":"set managed-host %s remote-service" % (client["label"] or client["id"])} if managed else {}))
         except KeyboardInterrupt:
             return _stopped(plane,plane.current_revision(),stored=True)
         return 0
@@ -2600,10 +2612,13 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
     """Server-side reviewed Remote Service request using existing wizard controls."""
     if not wizard_available():
         raise ControlPlaneError("Interactive Remote Service wizard requires a TTY session.")
+    return rewindable(_io(), lambda io: _managed_remote_service(plane, host, name, io))
+
+
+def _managed_remote_service(plane: ControlPlane, host: str, name: str, io: WizardIO) -> int:
     client = plane.require_client(host)
     name = v24.validate_public_name(name, "Remote Service name")
     existing = v24._managed_remote_service_definition(plane, client["id"], name)
-    io = _io()
     if v24.pending_web_managed_record(plane,client["id"],name):
         try:
             return _reviewed_web_wizard(plane,io,name,client=client)
@@ -2617,9 +2632,7 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
     try:
         while True:
             session.inline.clear()
-            destination = _ask_text(io, "Destination (this-host or Network Object)",
-                                    default=session.draft.get("destination") or
-                                    (existing or {}).get("destination") or "this-host")
+            destination = _destination_choice(plane, io, session.draft.get("destination") or (existing or {}).get("destination"))
             services = [r["name"] for r in plane.conn.execute(
                 "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]
             service = _ask_choice(
@@ -2743,6 +2756,54 @@ WIZARDS = {
 }
 
 
+def _stored_names(plane, resource: str) -> list:
+    """Names of this kind, without the ones that the product keeps itself."""
+    _label, table, scope = v24.NAME_TABLES[resource]
+    if resource == "network-object":
+        return [row["name"] for row in v24.list_network_objects(plane)]
+    sql = "SELECT name FROM %s WHERE 1=1%s" % (table, scope)
+    if resource == "remote-service":
+        sql = ("SELECT name FROM agent_remote_services WHERE delete_pending = 0 UNION "
+               "SELECT name FROM agent_object_catalog WHERE kind='pending-web-publication'")
+    return [str(row[0]) for row in plane.conn.execute(sql + " ORDER BY name COLLATE NOCASE") if row[0] != "__oauth_unbound__"]
+
+
+def _name_step(plane, io: WizardIO, resource: str) -> str:
+    """Change something that exists, or name something new."""
+    label = v24.NAME_TABLES[resource][0]
+    names = _stored_names(plane, resource)
+    if names:
+        choice = _ask_choice(io, "Which %s?" % label, names, allow_create=[("new", "+ Create a new one")])
+        if choice != "+create:new":
+            return choice
+
+    def validate_name(value):
+        try:
+            v24.validate_public_name(value)
+        except ControlPlaneError as exc:
+            return str(exc)
+        if resource in ("remote-access", "internet-access") and value.casefold() in ("enabled", "disabled", "policy"):
+            return "This word stands for the policy itself. Enter another name."
+        if value.casefold() in {name.casefold() for name in names}:
+            return "%s exists already. Enter another name, or 0 to go back and choose it." % value
+        return None
+    return _ask_text(io, "%s name" % label, validate=validate_name)
+
+
+def choose_existing(plane, resource: str) -> Optional[str]:
+    """The name that a deletion without one is about; None when there is nothing or the person stops."""
+    label = v24.NAME_TABLES[resource][0]
+    names = _stored_names(plane, resource)
+    if not names:
+        sys.stdout.write("There is no %s to delete.\n" % label)
+        return None
+    try:
+        return _ask_choice(_io(), "Delete which %s?" % label, names)
+    except (WizardCancelled, KeyboardInterrupt, EOFError):
+        sys.stdout.write(_cancel_message())
+        return None
+
+
 def run_wizard(plane: ControlPlane, resource: str, name: Optional[str]) -> int:
     fn = WIZARDS.get(resource)
     if not fn:
@@ -2753,25 +2814,17 @@ def run_wizard(plane: ControlPlane, resource: str, name: Optional[str]) -> int:
             % resource.replace("-", " ").title().replace("Ai ", "AI ")
         )
     revision = plane.current_revision()
-    try:
-        if resource in ("ai-identity", "ai-access"):
-            io = _io()
-            if name is None:
-                if resource == "ai-access":
-                    _emit(io, "Create or edit a named AI Access Rule. Use set ai-access enabled/disabled to control the entire AI Access policy, not an individual Rule.")
-                else:
-                    _emit(io, "AI Identity is authentication only; create a separate AI Access Rule to grant access.")
-                def validate_name(value):
-                    try:
-                        v24.validate_public_name(value)
-                    except ControlPlaneError as exc:
-                        return str(exc)
-                    return None
-                name = _ask_text(io, "AI Identity name" if resource == "ai-identity" else "AI Access Rule name",
-                                 validate=validate_name)
+
+    def guided(io):
+        if resource == "ai-access":
             return fn(plane, name, io=io)
-        if name is None:
-            raise ControlPlaneError("Name is required.")
-        return fn(plane, name)
+        if resource == "ai-identity":
+            if name is None:
+                _emit(io, "AI Identity is authentication only; create a separate AI Access Rule to grant access.")
+            return fn(plane, name or _name_step(plane, io, resource), io=io)
+        return fn(plane, name or _name_step(plane, io, resource))
+
+    try:
+        return rewindable(_io(), guided)
     except (WizardCancelled, KeyboardInterrupt, EOFError):
         return _stopped(plane, revision)

@@ -909,7 +909,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         widths = [max(len(str(value[i])) for value in [columns] + table) for i in range(len(columns))]
         for line in [columns] + table:
             sys.stdout.write("  ".join(str(value).ljust(widths[i]) for i, value in enumerate(line)).rstrip() + "\n")
-        sys.stdout.write("\nTotal: %d Managed Services\n" % len(table))
+        sys.stdout.write("\nTotal: %d Managed Services\nChange one: sudo drlink set managed-host\n" % len(table))
         sys.stdout.write(_CONNECTION_DISPLAY_NOTE)
         _show_web_readiness(plane, states, rows)
         return 0
@@ -1100,6 +1100,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 client["id"],
             )
         )
+        from drlink_ai_access_setup import show_host_access
+        sys.stdout.write(show_host_access(plane, client))
         return 0
     if res == "enrollment":
         _require_server(plane, "Enrollments")
@@ -1520,7 +1522,8 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
     if pol.get("mode"):
         lines.append("Mode        : %s" % str(pol["mode"]).upper())
         lines.append("Enforcement : %s" % str(pol.get("enforcement") or "-").upper())
-    sys.stdout.write("\n".join(lines) + "\n")
+    from drlink_ai_access_setup import show_rule_readiness
+    sys.stdout.write("\n".join(lines) + "\n" + show_rule_readiness(plane, row))
     return 0
 
 
@@ -1594,6 +1597,8 @@ def _show_identity_access(plane, principal) -> None:
             sys.stdout.write("    Server-self rule: %s (separate runtime controls apply)\n" % ("enabled by policy" if active else "not enabled by policy"))
         if not active:
             sys.stdout.write("    Effective policy: DENY (inactive Identity, Rule, permission or enforcement, or an expired Rule)\n")
+        from drlink_ai_access_setup import show_rule_readiness
+        sys.stdout.write("".join("    %s\n" % line if line else "" for line in show_rule_readiness(plane, row).strip("\n").split("\n")))
     sys.stdout.write("Policy-matched current trusted Managed Hosts: %d\n" % len(authorized))
     sys.stdout.write("Unmatched access: DENY. File operations require matching canonical paths; OS permissions and host connectivity still apply.\n")
     if not rows:
@@ -1659,6 +1664,19 @@ def _confirmed(question: str) -> bool:
         return True
     sys.stdout.write("Cancelled.\nNo changes were applied.\n")
     return False
+
+
+def _require_owner(plane, res) -> None:
+    if res == "remote-service":
+        _require_agent(plane)
+    else:
+        _require_server(plane, v24.NAME_TABLES[res][0] + "s")
+
+
+def _require_wizard(command: str, usage: str = "") -> None:
+    if not _guided_create_available():
+        raise ControlPlaneError("ERROR:\n%s is guided and needs an interactive terminal.%s\n\nNo changes were applied." % (
+            command, "\nWithout one: %s" % usage if usage else ""))
 
 
 def _sync_web(plane):
@@ -1749,9 +1767,27 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         return None
     if len(rest) > 1:
         v24.refuse_name_in_other_case(plane, res, rest[1])
+    if len(rest) == 1 and res in v24.NAME_TABLES and _guided_create_available():
+        _require_owner(plane, res)
+        from drlink_v24_wizard import run_wizard
+        return run_wizard(plane, res, None)
+    if res == "enrollment" and rest[1:] == ["zero-touch"]:
+        _require_server(plane, "Enrollments")
+        from drlink_server_setup import run_enrollment_wizard
+        return run_enrollment_wizard(plane)
+    if res == "server" and len(rest) == 1:
+        _require_server(plane, "Server settings")
+        _require_wizard("set server", "set server public-hostname <FQDN> | bootstrap-hostname <FQDN> | publication-domain <DOMAIN> | "
+                        "web-publishing <enabled|disabled>")
+        from drlink_server_setup import run_server_settings_wizard
+        return run_server_settings_wizard(plane)
     if res == "managed-host":
         _require_server(plane, "Managed Hosts")
-        if len(rest) < 3 or rest[2] != "remote-service":
+        if len(rest) < 3:
+            _require_wizard("set managed-host", "set managed-host <HOST> group <GROUP> | remote-service <NAME>")
+            from drlink_server_setup import run_managed_host_wizard
+            return run_managed_host_wizard(plane, rest[1] if len(rest) == 2 else None)
+        if rest[2] != "remote-service":
             raise ControlPlaneError("Usage: set managed-host <HOST> group <GROUP> | remote-service <NAME>")
         if len(rest) < 4:
             raise ControlPlaneError("Usage: set managed-host <HOST> remote-service <NAME>")
@@ -2236,6 +2272,13 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     res = rest[0]
     if _legacy_backend_resource(res):
         return None
+    if len(rest) == 1 and res in v24.NAME_TABLES and _guided_create_available():
+        _require_owner(plane, res)
+        from drlink_v24_wizard import choose_existing
+        chosen = choose_existing(plane, res)
+        if chosen is None:
+            return 0
+        rest = [res, chosen]
     if res in ("remote-access", "internet-access", "ai-access") and len(rest) >= 2 and rest[1] == "policy":
         _require_server(plane, _policy_resource_label(res))
         from drlink_control_cli import _run
@@ -2563,6 +2606,10 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if native:
             rendered = rendered.replace("Readiness   :", "Policy readiness:").replace("Effective Result:", "Policy Result:")
         sys.stdout.write(rendered + v24.macos_link_note(plane, kv["destination"], [kv.get("path") or ""]))
+        from drlink_ai_access_setup import explain_denial
+        missing = explain_denial(plane, kv["source"], kv["destination"])
+        if missing:
+            sys.stdout.write("Readiness of the execution on %s:\n  %s\n" % (kv["destination"], missing.replace("\n", "\n  ")))
         if native:
             sys.stdout.write("Configured execution grants (policy + local account + path):\n")
             for grant in plane.native_mcp_grant_test(kv["source"],kv["permission"],kv.get("path")):

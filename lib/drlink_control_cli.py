@@ -541,10 +541,20 @@ _MCP_WIZARD_STEP2 = (
 
 def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
     """Review and configure shared MCP server settings; never change mode silently."""
-    ask = io.ask if io is not None else input
-    emit = io.write if io is not None else sys.stdout.write
-    def confirm(message):
-        return io.ask(message + " ").strip().lower() in ("y", "yes") if io is not None else _confirm_from_stdin(message)
+    from drlink_v24_wizard import TtyIO, WizardSession, _ask_choice, _ask_text, _io, _review_menu, settle, wizard_available
+    io = io or (_io() if wizard_available() else TtyIO())
+    emit = io.write
+
+    def existing_file(value):
+        return None if value and Path(value).is_file() else "This file does not exist or is not a file."
+
+    def hostname(value):
+        try:
+            mcp_tls.canonicalize_hostname(value)
+        except McpTlsError as exc:
+            return str(exc)
+        return None
+
     try:
         mcp_tls.require_public_frontend(plane.root)
         view = mcp_tls.status_view(plane, plane.root)
@@ -556,40 +566,46 @@ def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
             emit("Existing certificate retained. Check actual connectivity with system diagnostics mcp.\n")
             emit(_MCP_WIZARD_STEP2)
             return 0
-        host = ask("MCP public hostname [%s]: " % (state.get("hostname") or "required")).strip()
-        host = host or state.get("hostname") or ""
-        if not host:
-            raise SystemExit("MCP public hostname is required.")
-        host = mcp_tls.canonicalize_hostname(host)
-        selection = ask("Certificate: 1) Automatic public certificate  2) Existing certificate [1]: ").strip() or "1"
-        if selection not in ("1", "2"):
-            raise SystemExit("Invalid certificate choice. No changes were applied.")
-        mode = "auto-acme" if selection == "1" else "user-certificate"
-        email = ask("ACME contact email (optional): ").strip() if selection == "1" else None
-        cert = key = chain = None
-        if selection == "2":
-            cert = ask("Certificate file: ").strip()
-            key = ask("Private key file: ").strip()
-            chain = ask("Chain file (optional): ").strip() or None
-            if not cert or not key:
-                raise SystemExit("Certificate and key files are required. No changes were applied.")
-        emit("Review MCP Server: hostname=%s, certificate=%s\n" % (host, mode))
-        emit("Activating a different certificate may interrupt MCP/OAuth connections.\n")
-        if not confirm("Apply and activate? [y/N]:"):
-            emit("Cancelled. No changes were applied.\n")
-            return 0
-        preflight = mcp_tls.preflight_hostname(host, require_public_dns=selection == "1")
+        automatic, own = "Automatic public certificate", "Existing certificate"
+        values = {"host": state.get("hostname") or None, "mode": automatic, "email": state.get("contact_email") or "",
+                  "cert": None, "key": None, "chain": ""}
+        while True:
+            values["host"] = mcp_tls.canonicalize_hostname(_ask_text(
+                io, "MCP public hostname", default=values["host"], validate=hostname,
+                help_text="The public DNS name AI clients connect to. It has to lead to this Server."))
+            values["mode"] = _ask_choice(io, "Certificate", [automatic, own], default=values["mode"])
+            if values["mode"] == automatic:
+                values["email"] = _ask_text(io, "ACME contact email (optional)", default=values["email"],
+                                            help_text="The certificate authority may use it. Enter alone leaves it out.")
+            else:
+                values["cert"] = _ask_text(io, "Certificate file", default=values["cert"], validate=existing_file)
+                values["key"] = _ask_text(io, "Private key file", default=values["key"], validate=existing_file)
+                values["chain"] = _ask_text(io, "Chain file (optional)", default=values["chain"],
+                                            validate=lambda value: existing_file(value) if value else None)
+            mode = "auto-acme" if values["mode"] == automatic else "user-certificate"
+            action = _review_menu(io, WizardSession("mcp-server", values["host"], "create"), [
+                "Review MCP Server: hostname=%s, certificate=%s" % (values["host"], mode),
+                "AI clients will use: https://%s/mcp" % values["host"],
+                "Activating a different certificate may interrupt MCP/OAuth connections."])
+            if action == "cancel":
+                emit("Cancelled. No changes were applied.\n")
+                return 0
+            if action == "apply":
+                break
+        settle(io)
+        preflight = mcp_tls.preflight_hostname(values["host"], require_public_dns=mode == "auto-acme")
         if not preflight.get("ok"):
             emit(json.dumps(preflight, indent=2) + "\nNo changes were applied.\n")
             return 1
-        mcp_tls.configure_intent(plane, hostname=host, mode=mode, contact_email=email,
-                                 acme_environment="production" if selection == "1" else None)
+        mcp_tls.configure_intent(plane, hostname=values["host"], mode=mode,
+                                 contact_email=values["email"] if mode == "auto-acme" else None,
+                                 acme_environment="production" if mode == "auto-acme" else None)
         try:
-            if selection == "1":
+            if mode == "auto-acme":
                 mcp_tls.issue_and_activate(plane, plane.root)
             else:
-                mcp_tls.import_user_certificate(plane, plane.root, cert_path=cert,
-                                                key_path=key, chain_path=chain)
+                mcp_tls.import_user_certificate(plane, plane.root, cert_path=values["cert"],
+                                                key_path=values["key"], chain_path=values["chain"] or None)
         except McpTlsError as exc:
             sys.stderr.write("MCP intent saved, activation failed: %s\n" % exc)
             return 1
@@ -882,7 +898,7 @@ def _system(plane: ControlPlane, rest):
             return run_execution_exception(plane,rest[2:])
         if len(rest)>2:
             raise ControlPlaneError("Usage: system execution [status|configure|withdraw|exception]")
-        return run_local_execution_setup(plane,rest[1] if len(rest)==2 else "configure")
+        return run_local_execution_setup(plane,rest[1] if len(rest)==2 else None)
     if rest[0] == "synchronize":
         import drlink_v24 as v24
 
@@ -1037,6 +1053,16 @@ def _certificates_in_use(plane, records):
     return [dict(record, activation="ACTIVE") if record["scope_id"] in in_use else record for record in records]
 
 
+def _print_record(view):
+    """What was stored: a line for a person, the record for a program."""
+    if not sys.stdout.isatty():
+        sys.stdout.write(json.dumps(view, indent=2) + "\n")
+        return
+    names = ", ".join(view.get("sans") or [view.get("hostname") or view.get("reference") or view.get("scope_id") or "-"])
+    sys.stdout.write("%s: %s%s\n" % (names, str(view.get("state") or "stored").lower(),
+                                     ", valid until %s" % view["not_after"] if view.get("not_after") else ""))
+
+
 def _serve_certificates(plane):
     from drlink_v24_cli import _sync_web
     sys.stdout.write("Stored. Published names use it from now on; existing connections stay.\n")
@@ -1174,7 +1200,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
                 return 1
             view=mcp_tls.issue_reviewed_remote_service_acme(plane,review)
             _serve_certificates(plane)
-            sys.stdout.write(json.dumps(view,indent=2)+"\n")
+            _print_record(view)
             return 0
         if len(rest) == 3 and rest[0] in ("rollback", "revoke"):
             operation, scope, revision = rest
@@ -1190,14 +1216,14 @@ def _remote_service_certificate(plane: ControlPlane, rest):
                            hostname=view["scope_id"], extra={"revision": view["revision"],
                            "fingerprint": view["fingerprint_sha256"]}, purpose="remote-service")
             _serve_certificates(plane)
-            sys.stdout.write(json.dumps(view, indent=2) + "\n")
+            _print_record(view)
             return 0
         if len(rest) == 3 and rest[0] == "import-origin-trust" and not any(arg.startswith("-") for arg in rest[1:]):
             view=mcp_tls.stage_remote_service_origin_trust(plane.root,reference=rest[1],ca_path=rest[2])
             mcp_tls._audit(plane,"remote_service_origin_trust_staged",hostname=view["reference"],
                            extra={"sha256":view["sha256"]},purpose="remote-service")
             _serve_certificates(plane)
-            sys.stdout.write(json.dumps(view,indent=2)+"\n")
+            _print_record(view)
             return 0
         if len(rest) in (3, 4) and rest[0] == "import" and not any(arg.startswith("-") for arg in rest[1:]):
             files = {"cert_path": rest[1], "key_path": rest[2], "chain_path": rest[3] if len(rest) == 4 else None}
@@ -1215,7 +1241,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
                            extra={"fingerprint": view["fingerprint_sha256"]},
                            purpose="remote-service")
             _serve_certificates(plane)
-            sys.stdout.write(json.dumps(view, indent=2) + "\n")
+            _print_record(view)
             return 0
         raise SystemExit("Usage: system certificate remote-service status | issue <FQDN> [auto-renew] | renew <FQDN> <REVISION> [auto-renew] | import <CERT> <KEY> [CHAIN] | rollback <SCOPE> <REVISION> | revoke <SCOPE> <REVISION> | import-origin-trust <NAME> <CA> | wildcard set cloudflare [staging] | wildcard status|check|renew|remove")
     except McpTlsError as exc:
@@ -1223,6 +1249,10 @@ def _remote_service_certificate(plane: ControlPlane, rest):
 
 
 def _system_certificate(plane: ControlPlane, rest):
+    from drlink_v24_wizard import wizard_available
+    if not rest and wizard_available():
+        from drlink_server_setup import run_certificate_wizard
+        return run_certificate_wizard(plane)
     if not rest:
         raise SystemExit(
             "Missing certificate operation.\n\n"

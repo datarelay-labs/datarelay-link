@@ -534,12 +534,8 @@ class RemainingP2UxClosureTests(unittest.TestCase):
     def test_remote_service_menu_enters_guided_workflow(self):
         row = cli_catalog.navigation_resolve("client.remote_services", "2")
         self.assertIsNotNone(row)
-        self.assertEqual(row[0], "client_rs_create")
-        self.assertEqual(row[3], "workflow")
-        self.assertEqual(row[4], "create_remote_service")
-        shell = (ROOT / "tools" / "frpctl").read_text(encoding="utf-8")
-        self.assertIn('create_remote_service)', shell)
-        self.assertIn('frpctl_dispatch set remote-service "$id"', shell)
+        # The command without a name lists the services and asks for a new name itself.
+        self.assertEqual((row[0], row[3], row[4]), ("client_rs_create", "command", "set remote-service"))
 
     def test_remote_service_name_only_dispatch_enters_wizard(self):
         tmp = Path(tempfile.mkdtemp(prefix="drlink-rs-wizard-"))

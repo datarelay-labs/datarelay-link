@@ -69,6 +69,7 @@ TRUSTED_MANAGED_HOSTS_TARGET = "managed-hosts:trusted"
 TRUSTED_MANAGED_HOSTS_KIND = "managed-hosts"
 TRUSTED_MANAGED_HOSTS_REF_ID = "trusted"
 MANAGED_HOST_GROUP_KIND = "managed-host-group"
+EXECUTION_ENDED_KEY = "ai_execution_ended:"  # + client id: this host reported an approval before and has none now
 MANAGED_HOST_GROUP_PREFIX = MANAGED_HOST_GROUP_KIND + ":"
 
 CAP_TO_PERMISSION = {}

@@ -2935,12 +2935,6 @@ Data Relay Link — DRLink Server
 │   ├── Status
 │   ├── Local execution approval
 │   ├── Server Settings
-│   │   ├── Show current Server settings
-│   │   ├── Remote Service public hostname
-│   │   ├── Bootstrap hostname
-│   │   ├── Publication domain
-│   │   ├── Enable web publishing
-│   │   └── Disable web publishing
 │   ├── Backup & Restore
 │   │   ├── Create backup
 │   │   └── Restore backup
@@ -2967,23 +2961,6 @@ Data Relay Link — DRLink Server
 │   │   ├── Compare Revisions
 │   │   └── Rollback to Revision
 │   └── Certificates
-│       ├── Certificate Status
-│       ├── Check Prerequisites
-│       ├── Issue Certificate
-│       ├── Import Certificate
-│       ├── Renew Certificate
-│       ├── Remote Service Certificate Status
-│       ├── Automatic Wildcard Certificate Status
-│       ├── Set Up Automatic Wildcard Certificate
-│       ├── Check DNS Provider Access
-│       ├── Renew Wildcard Certificate Now
-│       ├── Remove DNS Provider
-│       ├── Issue Remote Service Certificate
-│       ├── Renew Remote Service Certificate
-│       ├── Import Remote Service Certificate
-│       ├── Rollback Remote Service Certificate
-│       ├── Withdraw Remote Service Certificate
-│       └── Import Remote Service Origin Trust
 │
 ├── 8. Help
 └── 9. Exit
@@ -2997,8 +2974,8 @@ Data Relay Link — DRLink Server
 Data Relay Link — Agent Host
 ├── 1. Remote Services
 │   ├── List Remote Services
-│   ├── Create Remote Service
-│   └── Manage Remote Service
+│   ├── Create or change Remote Service
+│   └── Delete Remote Service
 │
 ├── 2. Agent
 │   ├── Show Agent
