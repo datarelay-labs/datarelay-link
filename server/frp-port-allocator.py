@@ -5,6 +5,7 @@ if sys.version_info < (3, 7):
     raise SystemExit(1)
 import argparse
 import copy
+import ctypes
 import fcntl
 import hashlib
 import hmac
@@ -5230,7 +5231,22 @@ def allocator_ssl_context(cfg):
     return context
 
 
+def share_freed_memory():
+    """Let all workers use the same few memory areas of the C library.
+
+    glibc gives every thread an area of its own, and each one keeps the most that it ever needed. A worker
+    that writes the nonce store as a whole needs megabytes for a moment, so the service grew with every worker
+    that had done so once. Python runs one of them at a time; more areas bring no speed. Areas that exist
+    already stay, so this comes before the workers. Another C library has no such call and needs none.
+    """
+    try:
+        ctypes.CDLL(None).mallopt(-8, 2)  # M_ARENA_MAX
+    except (AttributeError, OSError) as exc:
+        _note_best_effort_failure('memory areas of the C library', exc)
+
+
 def make_allocator_server(allocator, host, port, context):
+    share_freed_memory()
     handler = make_handler(allocator)
     if BOUNDED is None:
         raise SystemExit(BOUNDED_LOAD_ERROR)

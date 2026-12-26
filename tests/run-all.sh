@@ -548,6 +548,7 @@ python3 tests/test-file-size-limit-transport.py
 python3 tests/test-remote-access-identity.py
 python3 tests/test-ai-permission-names.py
 python3 tests/test-slow-connections.py
+python3 tests/test-allocator-memory-retention.py
 python3 tests/test-recovery-details.py
 python3 tests/test-agent-service-state.py
 python3 tests/test-agent-lifecycle-worker.py
