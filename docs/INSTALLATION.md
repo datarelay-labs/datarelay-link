@@ -198,6 +198,16 @@ On the DRLink Server:
 set enrollment zero-touch
 ```
 
+`set enrollment zero-touch` asks for the platform, the host name, a description, a customer proxy and how long the command is
+valid, and then for the Remote Services: SSH, HTTP, HTTPS, RDP (Windows) or any TCP port, one or several at once. SSH,
+RDP and TCP services get a Port of the Server. HTTP and HTTPS services get a hostname below the publication domain,
+`<host>-<service>.<publication domain>`, or a name of your choice under Edit; a Port is an explicit choice for them.
+When web publishing is off or no publication domain is set, the Wizard says so and offers to set it up, to use a Port,
+or to keep the hostnames for later. The Review shows the address of each service, whether its name resolves to this
+Server, whether a certificate covers it and what is still to do. The names are given when the host enrolls. A name that
+is not served yet stays reserved, and `show managed-services` says why and what to run. A command issued by an earlier
+version keeps working.
+
 The guided workflow issues a one-time enrollment/install credential.
 
 Ticket limits:
@@ -218,7 +228,7 @@ For manual enrollment, an Enrollment Code is also a one-time authorization for a
 
 **Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust. One exception: a Mac without a compatible Python fetches the pinned Python runtime directly from its publisher (see [macOS Agent](MACOS_CLIENT.md)).
 
-`sudo drlink set enrollment zero-touch` asks for the operating system and an optional customer proxy (default none). For a proxy the command gets only the `-x` option of the first download; the user name and password are asked for on the Agent Host and are never part of the command. Manual enrollment uses the same installer. Use the command exactly as the Server prints it.
+`sudo drlink set enrollment zero-touch` asks for an optional customer proxy (default none). For a proxy the command gets only the `-x` option of the first download; the user name and password are asked for on the Agent Host and are never part of the command. Manual enrollment uses the same installer. Use the command exactly as the Server prints it.
 
 Flow: Bootstrap via DRLink (customer proxy if selected) -> existing Installer checks OS prerequisites -> authenticated temporary install grant only if external dependencies are missing (Bootstrap/Enrollment before Python or Agent identity is required) -> existing apt/dnf/yum or native downloader uses scoped relay to existing Egress engine -> existing Server-local Agent/FRP artifacts -> enrollment -> save local Agent proxy -> start existing FRP -> close install grant. Native package manager resolves dependencies. No separate package catalog, mirror, cache, new proxy engine, or OS-wide settings. Customer only permits configured DRLink endpoints (Direct default management 6099/control 443; single-443 443); no new public port. Existing proxy and package settings outside installer processes remain unchanged. Reuse existing `show status`, `show managed-hosts`, `set remote-service` and `system update product`. `show proxy`, `set proxy` and `unset proxy` on the Agent change it later. If dependencies are already present, no installation grant is needed. A grant failure or missing qualified artifact stops installation with a clear error; no direct repository fallback, even on Internet-connected hosts. Use native package manager options scoped to the command, honor signature verification, prevent no_proxy and repository-specific settings from bypassing the relay; never rewrite global settings. macOS prerequisites must already be installed per supported platform policy.
 
@@ -301,4 +311,4 @@ Use `RELEASE_VALIDATION.md` and the exact release checklist for candidate qualif
 
 ## Command execution on a host
 
-Enrollment and connectivity do not depend on it. Commands of an AI Identity run on a host only after its owner has approved the accounts there with `sudo drlink system execution configure`; administrator accounts are asked for one by one. Without an approval only AI execution is refused. `sudo drlink system execution status` shows what is approved, and `sudo drlink system execution withdraw` takes it back.
+Enrollment and connectivity do not depend on it. Commands of an AI Identity run on a host only after its owner has approved an account there. An installation on a terminal asks for it as its last step and recommends the ordinary account that ran the installation, with its home directory; `Set up later` leaves it out. Without a terminal nothing is asked and nothing is approved. `sudo drlink system execution` asks the same at any time; an administrator account, several accounts and other directories are under Advanced. On Windows the command is `drlink system execution configure`. An approval stays through updates and restarts. Without an approval only AI execution is refused. `sudo drlink system execution status` shows what is approved, and `sudo drlink system execution withdraw` takes it back.

@@ -209,8 +209,9 @@ class ApprovalVerificationTests(unittest.TestCase):
         self.assertIn("Current approval: approved, but refused now", text)
         self.assertIn("REFUSED %s: %s" % (self.name, reason), text)
         self.assertIn("roots %s; initial directory %s" % (self.root, self.root), text)
-        administrative = "y" if os.geteuid() == 0 else "n"
-        result, text, saved = self.screen("configure", profile, ["", "1", administrative, "", "", "y"])
+        # Approve again as it was, Apply
+        result, text, saved = self.screen("configure", profile, ["1", "1"])
+        self.assertIn("1) Approve again as it was: %s\n" % self.name, text)
         self.assertEqual(result, 0, text)
         self.assertEqual(saved[0]["accounts"][self.name]["roots"], [str(self.root)])
         self.assertEqual(saved[0]["accounts"][self.name]["cwd"], str(self.root))

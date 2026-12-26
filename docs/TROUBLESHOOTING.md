@@ -143,6 +143,8 @@ the listener by editing internal JSON or weakening policy.
 
 ## 7. AI Access failure
 
+Start with `sudo drlink show ai-access` on the Server. It names each host of a Rule with its state and the one command to run next, and where to run it. `NO_COMPLETE_EXECUTION_GRANT` and the other codes in an answer to an AI client stay the same; `test ai-access` explains them.
+
 Check separately:
 
 ```text

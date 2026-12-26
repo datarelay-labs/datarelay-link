@@ -107,6 +107,26 @@ show ai-access-log permission <PERMISSION>
 
 ## 3. Server set commands
 
+### Wizards
+
+A command without its values opens a Wizard on a terminal; the complete one-line forms stay as they are. In every
+Wizard `?` explains the question, `0` goes one step back (and leaves at the first one), and `cancel` ends it. A wrong
+value is asked again and keeps the other answers. Nothing is stored before **Apply** in the Review, and **Edit** there
+changes one value. What exists is chosen from a list; no internal ID is typed. Two parts take effect where they are
+confirmed, because the rest needs them, and say so: preparing web publishing, and storing the CA of an application.
+
+| Command | Wizard |
+|---|---|
+| `set enrollment zero-touch` | Platform, host name, description, customer proxy, validity, Remote Services, Review |
+| `set managed-host`, `set managed-host <HOST>` | Add, change and delete services; Port to hostname and back; groups; details; retirement |
+| `system certificate` | Certificates of the MCP Server, of all names (wildcard) and of single names; Origin Trust; checks |
+| `set server` | Public hostname, bootstrap hostname, publication domain, web publishing |
+| `system execution` | The account of this host that AI commands may use |
+| `set ai-access`, `set ai-access <RULE>` | AI Identity, Access Target, Permissions, Run As, Review |
+| `set <resource>`, `unset <resource>` | Choose an existing one from the list, or name a new one |
+
+### Commands
+
 `set enrollment bulk` opens a reviewed count/CSV wizard, with at most 10 codes
 per batch and 10 active unused codes. UTF-8 CSV uses the header
 `label,note`; for example `agent-a,lab`. Label and note may be
@@ -118,10 +138,13 @@ set enrollment zero-touch
 set enrollment manual
 set enrollment bulk
 
+set server
 set server public-hostname <FQDN>
 set server bootstrap-hostname <FQDN>
 
 set managed-host-group <GROUP>
+set managed-host
+set managed-host <HOST>
 set managed-host <HOST> group <GROUP>
 set managed-host <HOST> remote-service <NAME>
 set managed-host <HOST> remote-service <NAME> destination this-host service https enabled
@@ -167,6 +190,16 @@ set mcp-server contact-email <EMAIL>
 set mcp-server acme-environment <production|staging>
 set mcp-server acme-directory <URL>
 ```
+
+`set enrollment zero-touch` asks for the platform, the host name, a description, a customer proxy and how long the command is
+valid, and then for the Remote Services: SSH, HTTP, HTTPS, RDP (Windows) or any TCP port, one or several at once. SSH,
+RDP and TCP services get a Port of the Server. HTTP and HTTPS services get a hostname below the publication domain,
+`<host>-<service>.<publication domain>`, or a name of your choice under Edit; a Port is an explicit choice for them.
+When web publishing is off or no publication domain is set, the Wizard says so and offers to set it up, to use a Port,
+or to keep the hostnames for later. The Review shows the address of each service, whether its name resolves to this
+Server, whether a certificate covers it and what is still to do. The names are given when the host enrolls. A name that
+is not served yet stays reserved, and `show managed-services` says why and what to run. A command issued by an earlier
+version keeps working.
 
 **ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, or installer body in the customer command. It carries the SHA-256 of the script that it runs and, with a certificate of the private CA, the public key pin of the Server (revised 2026-12-24). All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
 
@@ -255,7 +288,44 @@ set internet-access github-https mode whitelist source ubuntu-prod destination g
 
 AI Access:
 
-Authentication and authorization are separate. After verified OAuth, offer the reviewed Access Rule wizard; no policy is created if skipped. The optional first Owner profile is explicitly selected and reviewed, including future-host scope, permissions and paths. Other identities remain DENY until separately granted.
+Authentication and authorization are separate: a connected AI Identity may do nothing until a Rule gives it access, and each identity needs its own. `set ai-access` asks in this order:
+
+1. **AI Identity.** Only a connected and verified one can get access. Without one the Wizard connects it first and then
+   goes on; a sign-in that is cancelled or fails creates no Rule.
+2. **Access Target.** This DRLink Server (MCP Server); All Trusted Managed Hosts, present and future, without this
+   Server; an Individual Managed Host; or a Managed Host Group, which can be made here with its hosts. A Rule of a group
+   covers its members at the time of each call: membership changes access, and the Rule stays as it is.
+3. **Permissions.** Read Only (host information, processes, files); Run Commands (also run commands); Run Commands &
+   Manage Files (also write, upload, download and delete); or Custom, with single permissions or a stored Permission
+   Object or Group.
+4. **Run As.** For a group or all hosts it is the default account that each host approved. For one host it is that
+   default or one approved account; for this Server one of its own approved accounts. It is asked only where there is a
+   choice. An administrator account is used only when a Rule for that one host names it.
+5. **Review** with a suggested Rule name, then Apply. Paths, further accounts, the job limit and an expiry are under Edit.
+
+File access is limited to the directories that each host approved for the account that runs. The Rule stores `/**` for
+that, and at each operation the Server and the host compare the path with the approval of that account on that host: two
+hosts of one Rule open different directories, a changed approval takes effect without a change of the Rule, and a host
+without an approval opens nothing. Paths written in the Rule can only narrow this. They do not confine a command, which
+has all rights of its account.
+
+`show ai-access`, `show ai-access <RULE>`, `show ai-identity <NAME>`, `show managed-host <HOST>` and
+`system diagnostics mcp` show for each host of a Rule the account that would run, one state, and the place and command
+of the next step. `Not in effect` above the table means that the Rule itself opens nothing: the AI Identity is not
+authenticated, the Rule is disabled or has expired, or AI Access enforcement is off.
+
+| State | Meaning |
+|---|---|
+| `READY` | Everything reported is in place. Only a real operation proves that one works; the last one is shown below the table. |
+| `LOCAL APPROVAL REQUIRED`, `LOCAL APPROVAL WITHDRAWN` | No account is approved on the host. |
+| `ACCOUNT CHANGED` | The approved account is no longer the one that was approved; the reason is named. |
+| `ACCOUNT NOT APPROVED THERE`, `RULE NAMES NO ACCOUNT` | The Rule and the approval have no account in common. |
+| `DEFAULT ACCOUNT IS AN ADMINISTRATOR` | A Rule for several hosts, or for reading, does not use an administrator. |
+| `NO COMMON DIRECTORY`, `START DIRECTORY NOT ALLOWED` | The paths of the Rule do not fit the approved directories. |
+| `HOST OFFLINE`, `WAITING FOR THE AGENT`, `AGENT UPDATE REQUIRED` | The host or its Agent cannot run it now. |
+| `WINDOWS NEEDS ITS OWN RULE`, `NOT SUPPORTED ON MACOS` | Windows runs operations as the Agent's own account; macOS runs none. |
+
+One-line forms:
 
 ```text
 set ai-access claude-prod source claude destination production-servers permission read-only enabled

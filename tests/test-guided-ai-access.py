@@ -252,6 +252,43 @@ class Readiness(Setup):
             self.plane.conn.execute(sql)
             self.assertIn(words, shown())
 
+    def test_a_changed_account_is_told_from_a_missing_approval(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.guided(["1", "3", "1", "2", "1"])
+        row = self.rule("codex-test01-run")
+        reason = "the account changed after its approval (UID)"
+        self.plane.record_agent_execution(A, {"state": "approved", "refused": {"dev": reason}})
+        text = access.show_rule_readiness(self.plane, row)
+        self.assertRegex(text, r"test01\s+Allowed\s+dev\s+ACCOUNT CHANGED")
+        self.assertIn("Next on test01: sudo drlink system execution\ndev: %s." % reason, text)
+        self.approve(A, None)
+        self.assertIn("ACCOUNT CHANGED", access.show_rule_readiness(self.plane, row))
+        self.plane.record_agent_execution(A, {"state": "withdrawn", "refused": {}})
+        self.assertIn("LOCAL APPROVAL WITHDRAWN", access.show_rule_readiness(self.plane, row))
+        self.approve(A, profile(account("dev", 1000)))
+        self.plane.record_agent_execution(A, {"state": "approved", "refused": {}})
+        self.assertRegex(access.show_rule_readiness(self.plane, row), r"test01\s+Allowed\s+dev\s+READY")
+
+    def test_the_report_of_an_agent_is_bounded_text(self):
+        self.host(A, "test01")
+        self.plane.record_agent_execution(A, {"state": "approved", "refused": {"a\x1b[31m" * 40: "x\x07" * 900}})
+        stored = self.plane.conn.execute("SELECT value FROM system_meta WHERE key=?", ("agent_execution:" + A,)).fetchone()[0]
+        self.assertLess(len(stored), 700)
+        self.assertNotIn("\\u0007", stored)
+        for wrong in (None, [], {"state": "root"}, "approved"):
+            self.plane.record_agent_execution(B, wrong)
+        self.assertIsNone(self.plane.conn.execute("SELECT 1 FROM system_meta WHERE key=?", ("agent_execution:" + B,)).fetchone())
+
+    def test_ready_is_told_from_an_operation_that_really_ran(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.guided(["1", "3", "1", "2", "1"])
+        row = self.rule("codex-test01-run")
+        self.assertRegex(access.show_rule_readiness(self.plane, row), r"Last real operation .*\n  test01: none yet")
+        self.plane.record_ai_activity(principal="codex", endpoint="test01", capability="exec", result="DISPATCHING")
+        self.plane.record_ai_activity(principal="codex", endpoint="test01", capability="exec", result="ALLOW")
+        self.assertRegex(access.show_rule_readiness(self.plane, row), r"  test01: \S+ exec succeeded")
+        self.assertIn("codex-test01-run", self.plane.diagnostics_mcp())
+
     def test_shown_by_the_commands_people_use(self):
         self.host(A, "test01", profile(account("dev", 1000)))
         self.guided(["1", "3", "1", "2", "1"])

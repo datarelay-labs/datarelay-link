@@ -218,6 +218,28 @@ def rewindable(io: WizardIO, run: Callable[[WizardIO], Any], *, separate: bool =
         set_wizard_io(before)
 
 
+def replaying(io: WizardIO) -> bool:
+    return isinstance(io, RewindIO) and bool(io.replay)
+
+
+def aside(io: WizardIO, run: Callable[[WizardIO], Any], *, answer: Optional[Callable[[Any], str]] = None) -> Any:
+    """A part that takes effect at once, in the middle of a Wizard that has stored nothing yet.
+
+    It has steps of its own. Cancelled, it leads back to the step before it. Afterwards `0`
+    still leads back through the steps before it: ``answer`` turns the choice that led here
+    into the one that names the result, so that going back does not do it a second time.
+    """
+    try:
+        result = rewindable(io, run, separate=True)
+    except WizardCancelled:
+        if _can_go_back(io):
+            raise WizardRewind()
+        raise
+    if answer is not None:
+        _settled(io, answer(result))
+    return result
+
+
 def _io() -> WizardIO:
     if _WIZARD_IO is not None:
         return _WIZARD_IO
@@ -1864,14 +1886,18 @@ def _home_settings(user):
     return user.pw_name,{user.pw_name:{"administrative":False,"roots":[user.pw_dir],"cwd":user.pw_dir}}
 
 
-def _choose_execution_settings(io, old, *, installing=False):
+def _choose_execution_settings(io, old, *, installing=False, refused=()):
     """(default, accounts), "withdraw", or None to leave everything as it is."""
     me=_calling_account()
     others=[user for user in _login_accounts() if me is None or user.pw_name!=me.pw_name]
     label="%s \u2014 home %s (the account you signed in with; recommended)"
     options={}
+    if old and refused:
+        # The account changed after it was approved: the same scope again, with one review.
+        options["Approve again as it was: "+", ".join(old["accounts"])]=lambda:(old["default"],{
+            name:{key:spec[key] for key in ("administrative","roots","cwd")} for name,spec in old["accounts"].items()})
     if old:
-        options["Keep the present approval"]=lambda:None
+        options["Leave it as it is; AI commands stay refused" if refused else "Keep the present approval"]=lambda:None
     if me is not None and not (old and me.pw_name in old["accounts"]):
         options[label%(me.pw_name,me.pw_dir)]=lambda:_home_settings(me)
     elif me is not None:
@@ -1932,7 +1958,7 @@ def _local_execution_review(plane,io,action):
     if action=="status":
         _emit(io,"Stored approval only; live OS execution: NOT TESTED")
         return 0
-    chosen="withdraw" if action=="withdraw" else _choose_execution_settings(io,old,installing=action=="install")
+    chosen="withdraw" if action=="withdraw" else _choose_execution_settings(io,old,installing=action=="install",refused=refused)
     if chosen is None:
         _emit(io,"The present approval stays. No changes were applied." if old else
               "Nothing was approved. AI commands are refused on this host until you run: sudo drlink system execution")

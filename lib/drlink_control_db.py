@@ -1056,6 +1056,8 @@ def retain_uei_security_floor(conn: sqlite3.Connection) -> None:
 
 
 AGENT_PLATFORM_KEY = "agent_platform:"
+# system_meta key + client id: whether that host has an approval for AI operations and why it refuses one.
+AGENT_EXECUTION_KEY = "agent_execution:"
 EXECUTION_EXCEPTION_MAX_DAYS = 14
 EXECUTION_EXCEPTIONS_SQL = """
 CREATE TABLE IF NOT EXISTS ai_execution_exceptions (

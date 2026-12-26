@@ -15,7 +15,7 @@ import sys
 
 import drlink_v24 as v24
 import drlink_v24_wizard as wizard
-from drlink_control_db import AGENT_PLATFORM_KEY, ControlPlaneError
+from drlink_control_db import AGENT_EXECUTION_KEY, AGENT_PLATFORM_KEY, ControlPlaneError
 from drlink_v24_wizard import (
     DraftObject, WizardCancelled, WizardSession, _ask_choice, _ask_expires, _ask_several, _ask_text,
     _ask_yes_no, _emit, settle)
@@ -77,6 +77,12 @@ def reported_profile(client):
     return v24.normalize_approved_execution_profile(json.loads(client["ai_execution_profile_json"]))
 
 
+def _refused_accounts(plane, client) -> dict:
+    """Approved accounts that the host refuses now, with its reason; empty from an Agent that does not report it."""
+    row = plane.conn.execute("SELECT value FROM system_meta WHERE key=?", (AGENT_EXECUTION_KEY + client["id"],)).fetchone()
+    return json.loads(row[0])["refused"] if row else {}
+
+
 # -- readiness --------------------------------------------------------------
 READY = "READY"
 APPROVE_THERE = "sudo drlink system execution"
@@ -120,7 +126,11 @@ def host_readiness(plane, host, client, *, execution, capabilities, patterns, ru
     if execution is None:
         return _entry(host, "Denied", None, "RULE NAMES NO ACCOUNT", "this Server", edit, "Open the Rule and apply it once more.")
     profile = reported_profile(client)
+    refused = _refused_accounts(plane, client)
     if profile is None:
+        if refused:
+            account = sorted(refused)[0]
+            return _entry(host, "Allowed", account, "ACCOUNT CHANGED", host, APPROVE_THERE, "%s: %s." % (account, refused[account]))
         ended = plane.conn.execute("SELECT 1 FROM system_meta WHERE key=?",
                                    (v24.EXECUTION_ENDED_KEY + client["id"],)).fetchone() is not None
         return _entry(host, "Allowed", None, "LOCAL APPROVAL WITHDRAWN" if ended else "LOCAL APPROVAL REQUIRED", host, APPROVE_THERE)
@@ -128,6 +138,8 @@ def host_readiness(plane, host, client, *, execution, capabilities, patterns, ru
     spec = profile["accounts"].get(account)
     if spec is None:
         return _entry(host, "Allowed", account, "ACCOUNT NOT APPROVED THERE", host, APPROVE_THERE)
+    if account in refused:
+        return _entry(host, "Allowed", account, "ACCOUNT CHANGED", host, APPROVE_THERE, "%s: %s." % (account, refused[account]))
     if spec["administrative"] and (execution == HOST_DEFAULT or set(capabilities) <= READ_ONLY):
         return _entry(host, "Denied", account, "DEFAULT ACCOUNT IS AN ADMINISTRATOR", "this Server", edit,
                       "An administrator is used only when a Rule for this one host names it.")
@@ -161,6 +173,11 @@ def server_readiness(plane, *, execution, capabilities, rule="") -> dict:
     if not set(capabilities) - {"host-info"}:
         return _entry(name, "Allowed", None, READY)
     accounts = plane.native_mcp_local_accounts()
+    refused = (plane._native_mcp_approved_snapshot()[0] or {}).get("refused") or {}
+    chosen = None if execution in (None, HOST_DEFAULT) else execution["default"]
+    if chosen in refused or refused and not accounts:
+        account = chosen if chosen in refused else sorted(refused)[0]
+        return _entry(name, "Allowed", account, "ACCOUNT CHANGED", name, APPROVE_THERE, "%s: %s." % (account, refused[account]))
     if not accounts:
         return _entry(name, "Allowed", None, "LOCAL APPROVAL REQUIRED", name, APPROVE_THERE)
     if execution is None:
@@ -227,7 +244,20 @@ def readiness_text(entries, *, none="No current Managed Host is covered. A host 
 def show_rule_readiness(plane, row) -> str:
     obstacle = rule_obstacle(plane, row)
     text = "\nReadiness (stored approvals and the last Agent reports; no command was run):\n"
-    return text + ("Not in effect: %s\n" % obstacle if obstacle else "") + readiness_text(rule_readiness(plane, row))
+    entries = rule_readiness(plane, row)
+    owner = plane.conn.execute("SELECT name FROM ai_principals WHERE id=?", (row["source_identity_id"],)).fetchone()
+    runs = "".join("  %s: %s\n" % (e["host"], _last_run(plane, owner["name"] if owner else "", e["host"])) for e in entries)
+    return text + ("Not in effect: %s\n" % obstacle if obstacle else "") + readiness_text(entries) + (
+        "\nLast real operation of this AI Identity (AI Access Log):\n" + runs if runs else "")
+
+
+def _last_run(plane, identity, host) -> str:
+    """The latest operation that was really asked for, as the AI Access Log has it. READY alone proves none."""
+    row = plane.conn.execute(
+        "SELECT timestamp, capability, result FROM ai_activity WHERE principal_name=? COLLATE NOCASE AND endpoint_name=? "
+        "COLLATE NOCASE AND result!='DISPATCHING' AND capability NOT IN ('list_hosts','get_host','get_server','get_system_info') "
+        "ORDER BY id DESC LIMIT 1", (identity, v24.SERVER_SELF_TARGET if host == "this Server" else host)).fetchone()
+    return "%s %s %s" % (row["timestamp"], row["capability"], "succeeded" if row["result"] == "ALLOW" else row["result"]) if row else "none yet"
 
 
 def show_host_access(plane, client) -> str:
@@ -296,9 +326,11 @@ def _identity_step(plane, io, given):
                          aliases={name.casefold(): "%s \u2014 verified" % name for name in known})
     if choice != new:
         return choice.rsplit(" \u2014 ", 1)[0]
-    name = wizard._name_step(plane, io, "ai-identity")
-    wizard.run_ai_identity_wizard(plane, name, io=io, offer_rule=False)
-    settle(io)
+    def connect(io):
+        name = wizard._name_step(plane, io, "ai-identity")
+        wizard.run_ai_identity_wizard(plane, name, io=io, offer_rule=False)
+        return name
+    name = wizard.aside(io, connect, answer=lambda name: "%s \u2014 verified" % name)
     if not is_verified(plane, name):
         _emit(io, "")
         _emit(io, "AI Identity %s is not authenticated, so no AI Access Rule was created." % name)
@@ -494,11 +526,12 @@ def _server_account(plane, io, capabilities, ask):
         return accounts if management else [reader] if reader else []
     eligible = usable()
     if not eligible:
-        _emit(io, "No OS account of this Server is approved for AI operations%s." % ("" if management else " without administrator rights"))
-        if not _ask_yes_no(io, "Approve one now? It is a local approval of this Server only", default=True):
-            raise WizardCancelled()
-        wizard.run_local_execution_setup(plane, None, io)
-        settle(io)
+        def approve(io):
+            _emit(io, "No OS account of this Server is approved for AI operations%s." % ("" if management else " without administrator rights"))
+            if not _ask_yes_no(io, "Approve one now? It is a local approval of this Server only", default=True):
+                raise WizardCancelled()
+            wizard.run_local_execution_setup(plane, None, io)
+        wizard.aside(io, approve)
         eligible = usable()
         if not eligible:
             raise ControlPlaneError("This Server has no approved execution account. No Rule was applied.")

@@ -35,6 +35,7 @@ from typing import Any, Callable, Iterable, Optional
 from drlink_references import assert_unreferenced
 
 from drlink_control_db import (
+    AGENT_EXECUTION_KEY,
     AGENT_PLATFORM_KEY,
     SCHEMA_VERSION,
     ControlPlaneError,
@@ -2946,7 +2947,8 @@ class ControlPlane:
         """Release reservations and delete Agent-owned published services for a client."""
         from drlink_web_publication import assert_not_moving
         assert_not_moving(self,owner_id=client_id)
-        self.conn.execute("DELETE FROM system_meta WHERE key=?", (AGENT_PLATFORM_KEY + client_id,))
+        self.conn.execute("DELETE FROM system_meta WHERE key IN (?,?)", (
+            AGENT_PLATFORM_KEY + client_id, AGENT_EXECUTION_KEY + client_id))
         cleaned: list[str] = []
         pubs = list(
             self.conn.execute(
@@ -6656,6 +6658,21 @@ class ControlPlane:
             self.conn.execute("UPDATE clients SET ai_executor_platform='windows' WHERE id=?", (client_id,))
         self.commit_if_autonomous()
 
+    def record_agent_execution(self, client_id: str, report) -> None:
+        """Why a host runs no AI operation, in its own words. It words hints and grants nothing."""
+        if not isinstance(report, dict) or report.get("state") not in ("approved", "withdrawn", "none"):
+            return  # an Agent from before this report
+        refused = report.get("refused")
+        value = json.dumps({"state": report["state"], "refused": {
+            str(name)[:64]: "".join(c for c in str(reason)[:200] if c.isprintable())
+            for name, reason in sorted((refused if isinstance(refused, dict) else {}).items(), key=str)[:16]}},
+            sort_keys=True)
+        key = AGENT_EXECUTION_KEY + client_id
+        known = self.conn.execute("SELECT value FROM system_meta WHERE key=?", (key,)).fetchone()
+        if known is None or known[0] != value:
+            self.conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES (?,?)", (key, value))
+            self.commit_if_autonomous()
+
     def refresh_managed_host_liveness(self, client_id: str) -> bool:
         """Record signed management activity on the AI-executor clock only.
 
@@ -8746,6 +8763,21 @@ class ControlPlane:
             lines.append("Next query (read-only)    : test ai-access source <AI-IDENTITY> destination <TARGET> permission <PERMISSION>")
         return lines
 
+    def _ai_access_diagnostics(self) -> list[str]:
+        """Each Rule and host that is not ready, with the next command."""
+        from drlink_ai_access_setup import show_rule_readiness
+        lines = ["", "AI Access by Rule and host", "--------------------------"]
+        try:
+            rules = self.conn.execute("SELECT * FROM ai_policy_rules ORDER BY name COLLATE NOCASE").fetchall()
+            for rule in rules:
+                lines.append("Rule %s" % rule["name"])
+                lines.extend("  " + line if line else "" for line in show_rule_readiness(self, rule).strip("\n").split("\n"))
+            if not rules:
+                lines.append("No Rule: every AI operation is refused. Next on this Server: sudo drlink set ai-access")
+        except (ControlPlaneError, OSError, ValueError, sqlite3.Error) as exc:
+            lines.append("not available (%s)" % type(exc).__name__)
+        return lines
+
     def diagnostics_mcp(self) -> str:
         mcp = self.mcp_endpoint_status()
         lines = ["MCP diagnostics", "===============", ""]
@@ -8795,6 +8827,7 @@ class ControlPlane:
             lines.append("TLS details unavailable; inspect MCP TLS diagnostics.")
         lines.extend(self._native_mcp_diagnostics())
         lines.extend(self._mcp_verification_layers(mcp, self.native_mcp_runtime_status()))
+        lines.extend(self._ai_access_diagnostics())
         if mcp["backend"] == "Healthy" and not mcp["remote_ready"]:
             lines.append("")
             lines.append("Backend Healthy alone does not imply MCP Remote Access = Healthy.")

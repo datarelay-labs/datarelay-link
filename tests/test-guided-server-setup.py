@@ -158,6 +158,37 @@ class Enrollment(Guided):
         self.assertIn("https and app lead to the same port", text)
         self.assertEqual(self.files["--services-file"][0]["local_port"], 444)
 
+    def test_what_was_set_up_on_the_way_keeps_the_steps_before_it(self):
+        self.configure()
+        ca = self.tmp / "ca.pem"
+        ca.write_text("x")
+
+        def store(*_a, reference, **_k):
+            (self.tmp / "stored").write_text(reference)
+            return {"reference": reference, "sha256": "0" * 64}
+        with mock.patch("drlink_mcp_tls.stage_remote_service_origin_trust", side_effect=store) as stage, \
+                mock.patch("drlink_v24_cli._sync_web"), \
+                mock.patch.object(setup, "_trusts", lambda _p: ["app-ca"] if (self.tmp / "stored").exists() else []):
+            # HTTPS on 443; domain and switch now; import the CA; at its name 0 goes back to the
+            # certificate, then to the port, which leads on without the setup being done again.
+            answers = self.START + ["3", "", "1", DOMAIN, "", "1", str(ca), "", "0", "0", "8443", "1", "app.internal", "1"]
+            code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), answers)
+        self.assertEqual(code, 0, text)
+        stage.assert_called_once()
+        self.assertEqual(sum(c[0] == "frp-server-set" for c in self.calls), 2)
+        web, = self.files["--web-services-file"]
+        self.assertEqual((web["local_port"], web["origin_trust_ref"], web["origin_tls_name"]), (8443, "app-ca", "app.internal"))
+        self.assertIn("test01", self.issue())
+
+    def test_a_port_that_was_chosen_stays_chosen_when_a_later_step_goes_back(self):
+        self.configure()
+        # HTTPS -> Port; Edit, name, 0: the draft is still there and nothing is asked again
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["3", "", "2", "2", "1", "0", "2", "note", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertEqual(text.count("No publication domain is set"), 1)
+        self.assertEqual(self.files["--services-file"][0]["preset"], "https")
+        self.assertIn("note", self.issue())
+
     def test_cancel_and_a_refused_preflight_issue_nothing(self):
         code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["1", "", "4"])
         self.assertEqual(code, 0)
@@ -233,16 +264,25 @@ class ManagedHost(Guided):
     def test_web_service_gets_a_hostname_and_cancel_leaves_nothing_behind(self):
         self.host()
         before = [r[0] for r in self.plane.conn.execute("SELECT name FROM service_objects")]
-        code, text = self.run_host(["1", "3", "8443", "", "", "2", "4", "8"])
+        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "4", "8"])
         self.assertIn("test01-https." + DOMAIN, text)
         self.assertEqual([r[0] for r in self.plane.conn.execute("SELECT name FROM service_objects")], before)
-        code, text = self.run_host(["1", "3", "8443", "", "", "2", "1", "8"])
+        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "1", "8"])
         record = v24.pending_web_managed_record(self.plane, MACHINE, "https")
         self.assertIsNotNone(record, text)
         self.assertEqual(record["public_hostname"], "test01-https." + DOMAIN)
         # Delete it again; the menu shows it and asks
         code, text = self.run_host(["4", "1", "y", "8"])
         self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"), text)
+
+    def test_a_web_service_on_a_port_is_an_explicit_choice(self):
+        self.host()
+        # Add, HTTP on 8080, name, on the host itself; on a Port; Apply; Done
+        code, text = self.run_host(["1", "2", "8080", "", "", "2", "1", "8"])
+        self.assertEqual(code, 0, text)
+        request = self.plane.conn.execute("SELECT name,desired_json FROM managed_remote_service_requests").fetchone()
+        self.assertEqual((request["name"], json.loads(request["desired_json"])["service"]), ("http", "http-8080"))
+        self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "http"))
 
     def test_choose_the_host_from_a_list_and_leave(self):
         self.host()

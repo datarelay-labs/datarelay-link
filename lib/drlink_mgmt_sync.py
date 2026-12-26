@@ -1330,6 +1330,11 @@ def report_agent_lifecycle_on_server(
         raise MgmtSyncError("Agent lifecycle state must be connected or disconnected")
     body = {"state": lifecycle, "remote_service_capabilities": list(v24.MANAGED_REQUEST_CAPABILITIES),
             "platform": "macos" if sys.platform == "darwin" else "linux"}
+    if sys.platform.startswith("linux"):
+        from drlink_v24_runtime import agent_execution_report
+        execution = agent_execution_report(root)
+        if execution is not None:
+            body["execution"] = execution
     if remote_service_results is not None:
         body["remote_service_results"] = remote_service_results
     response = _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
@@ -3203,6 +3208,7 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     if not plane.refresh_agent_lifecycle(machine_id, state):
         raise MgmtAuthError("unknown Managed Host")
     plane.record_agent_platform(machine_id, (body or {}).get("platform"))
+    plane.record_agent_execution(machine_id, (body or {}).get("execution"))
     client = plane.conn.execute(
         "SELECT agent_heartbeat_at, agent_lifecycle_state FROM clients WHERE id = ?",
         (machine_id,),

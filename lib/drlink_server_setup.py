@@ -130,19 +130,19 @@ def _outside_lines(plane, state) -> list:
     return lines
 
 
-def _set_server(plane, io, key, value) -> None:
+def _set_server(plane, io, key, value, *, quiet=False) -> None:
     settle(io)
-    if _tool(plane, "frp-server-set", key, value):
+    if _tool(plane, "frp-server-set", key, value, capture=quiet):
         raise ControlPlaneError("The setting was not changed.")
 
 
-def _domain_step(plane, io):
+def _domain_step(plane, io, *, quiet=False):
     present = publishing_state(plane)["domain"]
     value = _ask_text(io, "Publication domain%s" % (" (none removes it)" if present else ""), default=present or None,
                       validate=lambda text: _dns_name(text, clear=bool(present)),
                       help_text="Automatic names go below it: test01-https.<domain>. One DNS record *.<domain> covers all of them.")
     if value != present:
-        _set_server(plane, io, "publication-domain", "--unset" if value.casefold() == "none" else value)
+        _set_server(plane, io, "publication-domain", "--unset" if value.casefold() == "none" else value, quiet=quiet)
 
 
 def _publishing_switch_step(plane, io):
@@ -173,13 +173,11 @@ _bootstrap_name = _hostname_step("bootstrap-hostname", "Bootstrap hostname", "bo
 
 
 def prepare_publishing(plane, io) -> None:
-    """Domain and switch in one go, for a Wizard that needs hostnames now."""
+    """Domain and switch in one go, for a Wizard that needs hostnames now. The switch itself says what DNS and certificates need."""
     if not publishing_state(plane)["domain"]:
-        _domain_step(plane, io)
+        _domain_step(plane, io, quiet=not publishing_state(plane)["enabled"])
     if not publishing_state(plane)["enabled"]:
         _publishing_switch_step(plane, io)
-    for line in _outside_lines(plane, publishing_state(plane)):
-        _emit(io, line)
 
 
 def run_server_settings_wizard(plane, io=None) -> int:
@@ -417,7 +415,8 @@ def origin_step(plane, io, service, *, ask=False) -> None:
     if choice == later:
         service.pop("origin_trust_ref", None)
         return
-    service["origin_trust_ref"] = stored[choice] if choice in stored else _import_trust(plane, io)
+    service["origin_trust_ref"] = stored[choice] if choice in stored else wizard.aside(
+        io, lambda io: _import_trust(plane, io), answer=lambda name: "Check it with the stored CA %s" % name)
     _certificate_name_step(io, service)
 
 
@@ -482,7 +481,7 @@ class _Enrollment:
     """The draft of one enrollment. Slow checks are kept beside it, so that going back does not repeat them."""
 
     def __init__(self, plane):
-        self.plane, self.checked, self.names = plane, set(), {}
+        self.plane, self.checked, self.names, self.chosen = plane, set(), {}, {}
 
     def preflight(self, platform):
         if platform not in self.checked and os.environ.get("FRP_CTL_DRY_RUN") != "1":
@@ -560,14 +559,26 @@ def _new_service(io, label, taken):
     return service
 
 
-def _web_readiness_step(plane, io, services) -> None:
-    """Hostnames are the way for web services; without them the operator says what else to do."""
+def _web_readiness_step(plane, io, services, chosen) -> None:
+    """Hostnames are the way for web services; without them the operator says what else to do.
+
+    ``chosen`` outlives the steps: going back over this question does not ask it again.
+    """
     web = [s for s in services if s["publication"] == "fqdn"]
-    state = publishing_state(plane) if web else None
-    if not web or state["ready"]:
+    if not web or publishing_state(plane)["ready"]:
         return
+    key = tuple(s["name"] for s in web)
+    if not (wizard.replaying(io) and key in chosen):
+        chosen[key] = wizard.aside(io, lambda io: _web_readiness(plane, io, web))
+    if chosen[key] == "port":
+        for service in web:
+            service["publication"] = "port"
+
+
+def _web_readiness(plane, io, web) -> str:
+    state = publishing_state(plane)
     _emit(io, "")
-    _emit(io, "%s get a hostname of their own, such as https://<host>-https.<domain>. This Server is not ready for that:" %
+    _emit(io, "%s services get a hostname of their own, such as https://<host>-https.<domain>. This Server is not ready for that:" %
           " and ".join(sorted({s["application"].upper() for s in web})))
     if not state["domain"]:
         _emit(io, "  No publication domain is set, so there is nothing to put the names below.")
@@ -576,18 +587,23 @@ def _web_readiness_step(plane, io, services) -> None:
     prepare, port = "Set it up now", "Use a Port instead for these services"
     anyway = "Keep the hostnames and set it up later; they do not answer until then"
     choice = _ask_choice(io, "Web services", [prepare, port] + ([anyway] if state["domain"] else []))
-    if choice == port:
-        for service in web:
-            service["publication"] = "port"
-    elif choice == prepare:
-        prepare_publishing(plane, io)
-        if not publishing_state(plane)["domain"]:
-            for service in web:
-                service["publication"] = "port"
-            _emit(io, "No publication domain was set. The Review shows a Port for these services.")
+    if choice != prepare:
+        return "port" if choice == port else "fqdn"
+    prepare_publishing(plane, io)
+    if publishing_state(plane)["domain"]:
+        return "fqdn"
+    _emit(io, "No publication domain was set. The Review shows a Port for these services.")
+    return "port"
 
 
-def _service_change_step(plane, io, draft, service) -> None:
+def _publication_step(plane, io, service, chosen) -> None:
+    name, port = "By hostname (recommended for web services)", "On a Port of this Server"
+    service["publication"] = "fqdn" if _ask_choice(io, "Publish %s" % service["name"], [name, port],
+        default=name if service["publication"] == "fqdn" else port) == name else "port"
+    _web_readiness_step(plane, io, [service], chosen)
+
+
+def _service_change_step(plane, io, draft, service, chosen) -> None:
     other = {s["name"] for s in draft["services"] if s is not service}
     web = "application" in service
     fields = ["Name", "Port on the host", "Where it runs"] + (["Hostname or Port", "Hostname", "Public address starts with",
@@ -605,10 +621,7 @@ def _service_change_step(plane, io, draft, service) -> None:
         else:
             service["local_ip"] = _target_address_step(io)
     elif field == "Hostname or Port":
-        name = "By hostname (recommended for web services)"
-        service["publication"] = "fqdn" if _ask_choice(io, "Publish %s" % service["name"], [name, "On a Port of this Server"],
-            default=name if service["publication"] == "fqdn" else "On a Port of this Server") == name else "port"
-        _web_readiness_step(plane, io, [service])
+        _publication_step(plane, io, service, chosen)
     elif field == "Hostname":
         service["asked_hostname"], service["publication"] = _hostname_value_step(plane, io, service), "fqdn"
     elif field == "Public address starts with":
@@ -621,7 +634,7 @@ def _service_change_step(plane, io, draft, service) -> None:
         origin_step(plane, io, service, ask=True)
 
 
-def _enrollment_edit_step(plane, io, draft) -> None:
+def _enrollment_edit_step(plane, io, draft, chosen) -> None:
     services = {"Service %s (%s, port %s)" % (s["name"], s["kind"].upper(), s["local_port"]): s for s in draft["services"]}
     fields = ["Managed Host name", "Description", "Customer proxy", "How long the command is valid", "Add a service"] + list(services)
     field = _ask_choice(io, "Change which value?", fields)
@@ -635,14 +648,14 @@ def _enrollment_edit_step(plane, io, draft) -> None:
         draft["ttl"] = _lifetime_step(io, draft["ttl"])
     elif field == "Add a service":
         service = _new_service(io, _ask_choice(io, "Kind of service", _kinds(draft)), {s["name"] for s in draft["services"]})
-        _web_readiness_step(plane, io, [service])
+        _web_readiness_step(plane, io, [service], chosen)
         if service["publication"] == "fqdn":
             origin_step(plane, io, service)
         draft["services"].append(service)
     else:
         service, change = services[field], "Change it"
         if _ask_choice(io, field, [change, "Remove it"], default=change) == change:
-            _service_change_step(plane, io, draft, service)
+            _service_change_step(plane, io, draft, service, chosen)
         elif len(draft["services"]) == 1:
             _emit(io, "ERROR: An enrollment has at least one service. Add another one first, or change this one.")
         else:
@@ -787,7 +800,7 @@ def run_enrollment_wizard(plane, io=None) -> int:
         for label in _ask_several(io, "Remote Services of %s" % draft["name"], kinds,
                                   chosen=["RDP" if platform == "windows" else "SSH"]):
             draft["services"].append(_new_service(io, label, {s["name"] for s in draft["services"]}))
-        _web_readiness_step(plane, io, draft["services"])
+        _web_readiness_step(plane, io, draft["services"], enrollment.chosen)
         for service in draft["services"]:
             if service["publication"] == "fqdn":
                 origin_step(plane, io, service)
@@ -811,7 +824,7 @@ def run_enrollment_wizard(plane, io=None) -> int:
                         return draft, code
                     _emit(io, "Nothing was issued. Edit what the error names, or Cancel.")
                 continue
-            _enrollment_edit_step(plane, io, draft)
+            _enrollment_edit_step(plane, io, draft, enrollment.chosen)
 
     try:
         # Prepared answers on standard input work as well; the end of them cancels.
@@ -931,13 +944,14 @@ def _objects_for(plane, destination, service):
                 remove(plane, item, confirm=True)
 
 
-def _add_service(plane, io, client) -> None:
+def _add_service(plane, io, client, chosen) -> None:
     services = _services(plane, client)
     taken = {item["name"].casefold() for item in services}
     service = _new_service(io, _ask_choice(io, "Kind of service", list(KINDS)), taken)
     service["name"] = _service_name_step(io, "Service name", service["name"], taken)
     destination = _destination_step(plane, io)
-    _web_readiness_step(plane, io, [service])
+    if service["publication"] == "fqdn":
+        _publication_step(plane, io, service, chosen)
     with _objects_for(plane, destination, service) as (target, name, stored):
         if service["publication"] == "fqdn":
             wizard._reviewed_web_wizard(plane, io, service["name"], client=client, initial={
@@ -1013,7 +1027,7 @@ def _move_service(plane, io, client) -> None:
             _sync_web(plane)
         return
     if not publishing_state(plane)["ready"]:
-        prepare_publishing(plane, io)
+        wizard.aside(io, lambda io: prepare_publishing(plane, io))
         if not publishing_state(plane)["ready"]:
             raise WizardCancelled()
     application = item["row"]["object_application"]
@@ -1053,7 +1067,8 @@ def _trusted_origin(plane, io, service) -> None:
     load = "Import the CA that signed it (a PEM file on this Server)"
     _emit(io, "%s is an HTTPS application. This Server checks its certificate before it passes a visitor on." % service["name"])
     choice = _ask_choice(io, "Certificate of the application", list(stored) + [load])
-    service["origin_trust_ref"] = stored[choice] if choice in stored else _import_trust(plane, io)
+    service["origin_trust_ref"] = stored[choice] if choice in stored else wizard.aside(
+        io, lambda io: _import_trust(plane, io), answer=lambda name: "Check it with the stored CA %s" % name)
     _certificate_name_step(io, service)
 
 
@@ -1126,6 +1141,8 @@ def run_managed_host_wizard(plane, host=None, io=None) -> int:
     """``set managed-host <HOST>``: everything about one host that is managed on the Server."""
     from drlink_ai_access_setup import managed_hosts, show_host_access
 
+    chosen = {}
+
     def run(io):
         name = host
         if name is None:
@@ -1155,7 +1172,7 @@ def run_managed_host_wizard(plane, host=None, io=None) -> int:
             if handle_unset(plane, ["managed-host", client["id"]]) == 0:
                 raise _Retired()
         return _menu(plane, io, "Manage %s" % (client["label"] or client["id"]), [
-            ("Add a Remote Service", lambda io: _add_service(plane, io, client)),
+            ("Add a Remote Service", lambda io: _add_service(plane, io, client, chosen)),
             ("Change a Remote Service", lambda io: _change_service(plane, io, client)),
             ("Move a web service from its Port to a hostname, or finish or cancel a move", lambda io: _move_service(plane, io, client)),
             ("Delete a Remote Service", lambda io: _delete_service(plane, io, client)),

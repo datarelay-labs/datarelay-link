@@ -8,6 +8,14 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 
 ### Changed for operators upgrading to this version
 
+- Setting something up starts with a short command and a Wizard: `set enrollment zero-touch` with the Remote Services of the
+  new host (SSH, HTTP, HTTPS, RDP, any TCP port), `set managed-host`, `system certificate`, `set server`, `system execution`
+  and `set ai-access`. Each has `?`, `0` for one step back, a Review with Edit, and changes nothing before Apply. The
+  one-line forms stay.
+- HTTP and HTTPS services chosen in an enrollment get a hostname, and a Port is an explicit choice. Earlier enrollments stay valid.
+- Installing an Agent on a terminal ends with the question which account AI commands may use. Nothing is approved without an answer.
+- `show ai-access`, `show ai-identity`, `show managed-host` and `system diagnostics mcp` name for each host what is
+  missing for AI operations and the next command. An Agent reports when an approved account changed.
 - AI commands on a Managed Host need an execution approval typed on that host
   (`drlink system execution configure`). A host without one keeps its connection and its Remote
   Services, and its AI commands are refused with the missing step. `system execution exception`

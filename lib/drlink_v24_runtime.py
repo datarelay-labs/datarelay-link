@@ -218,6 +218,20 @@ def load_agent_execution_record(root=None):
     return _approved_agent_record(state,machine)
 
 
+def agent_execution_report(root=None):
+    """What the Server tells its operator about the approval here; None when it cannot be read."""
+    from drlink_mcp_full_control import approved_accounts
+    try:
+        record=load_agent_execution_record(root)
+        if record is None:
+            return {"state":"none","refused":{}}
+        if not record["profile"]:
+            return {"state":"withdrawn","refused":{}}
+        return {"state":"approved","refused":approved_accounts(record["profile"])[1]}
+    except (ControlPlaneError,OSError,ValueError,KeyError):
+        return None
+
+
 def _approved_profile_from_state(state,machine):
     record=_approved_agent_record(state,machine)
     return record["profile"] if record else None

@@ -24,7 +24,44 @@ This is the candidate UX contract, not a claim of installed release qualificatio
 
 First connection: MCP Server Settings (endpoint, TLS and optional native execution) → AI Identity: connect an interactive client through the common OAuth flow → complete verified OAuth/PKCE or supported credential workflow → open the named Access Rule with Source preselected → choose Destination, Permission and the approved target default or optional allowed account, review effective paths and OS authority → apply once and verify. Skipping the rule leaves DENY. The optional first-owner shortcut is only an explicitly reviewed rule, not a special trust mechanism. Existing hosts are the default; future trusted group members require explicit dynamic scope. Under UEI, configure each host’s approved existing default account once; ordinary requests require no account input. Removing trust/group membership withdraws applicable grants. Subsequent AI connections reuse infrastructure, not other identities' grants.
 
-The guided Rule destination picker lists enrolled Managed Hosts (including offline), Network Groups containing Managed Hosts, explicit Managed Host Groups, reviewed all-trusted scope and This Server. Routed LAN Network Objects (including `enrolled-target-*`) are not AI executors; preserve their Remote Service references. Server-local execution setup reviews eligible OS accounts and optional nonprivileged workspace but does not grant AI access. A rule chooses the authorized host default or an explicitly permitted subset. Under UEI, Managed Host rules may reference the approved host default or explicitly restrict eligible accounts; host-local approval is independent of the central rule. When This Server management is selected without a configured execution profile, offer the same local setup inline; declining or failed verification cancels Rule creation. Local configuration is independently reviewed and survives cancellation of the subsequent Rule. Native read-only file/process grants require an available nonprivileged reader. Switching an existing management Rule to read-only proposes the configured nonprivileged reader as its sole reviewed binding, not the former administrative accounts. CLI and Bundle account edits are reviewed; account-only Bundle changes require confirmation. Invalid per-account roots or default directories make the profile not ready. Legacy singleton read-only access cannot inherit administrative UID 0 authority. No automatic privilege expansion.
+The Wizard of a Rule (`set ai-access`) asks in this order:
+
+1. **AI Identity.** Only a connected and verified one can get access. Without one the Wizard connects it first and then
+   goes on; a sign-in that is cancelled or fails creates no Rule.
+2. **Access Target.** This DRLink Server (MCP Server); All Trusted Managed Hosts, present and future, without this
+   Server; an Individual Managed Host; or a Managed Host Group, which can be made here with its hosts. A Rule of a group
+   covers its members at the time of each call: membership changes access, and the Rule stays as it is.
+3. **Permissions.** Read Only (host information, processes, files); Run Commands (also run commands); Run Commands &
+   Manage Files (also write, upload, download and delete); or Custom, with single permissions or a stored Permission
+   Object or Group.
+4. **Run As.** For a group or all hosts it is the default account that each host approved. For one host it is that
+   default or one approved account; for this Server one of its own approved accounts. It is asked only where there is a
+   choice. An administrator account is used only when a Rule for that one host names it.
+5. **Review** with a suggested Rule name, then Apply. Paths, further accounts, the job limit and an expiry are under Edit.
+
+File access is limited to the directories that each host approved for the account that runs. The Rule stores `/**` for
+that, and at each operation the Server and the host compare the path with the approval of that account on that host: two
+hosts of one Rule open different directories, a changed approval takes effect without a change of the Rule, and a host
+without an approval opens nothing. Paths written in the Rule can only narrow this. They do not confine a command, which
+has all rights of its account.
+
+Individual hosts are listed also when they are offline; Network Groups that contain Managed Hosts are offered too. Routed LAN Network Objects (including `enrolled-target-*`) are not AI executors; preserve their Remote Service references. Server-local execution setup reviews eligible OS accounts and optional nonprivileged workspace but does not grant AI access. A rule chooses the authorized host default or an explicitly permitted subset. Under UEI, Managed Host rules may reference the approved host default or explicitly restrict eligible accounts; host-local approval is independent of the central rule. When This Server management is selected without a configured execution profile, offer the same local setup inline; declining or failed verification cancels Rule creation. Local configuration is independently reviewed and survives cancellation of the subsequent Rule. Native read-only file/process grants require an available nonprivileged reader. Switching an existing management Rule to read-only proposes the configured nonprivileged reader as its sole reviewed binding, not the former administrative accounts. CLI and Bundle account edits are reviewed; account-only Bundle changes require confirmation. Invalid per-account roots or default directories make the profile not ready. Legacy singleton read-only access cannot inherit administrative UID 0 authority. No automatic privilege expansion.
+
+`show ai-access`, `show ai-access <RULE>`, `show ai-identity <NAME>`, `show managed-host <HOST>` and
+`system diagnostics mcp` show for each host of a Rule the account that would run, one state, and the place and command
+of the next step. `Not in effect` above the table means that the Rule itself opens nothing: the AI Identity is not
+authenticated, the Rule is disabled or has expired, or AI Access enforcement is off.
+
+| State | Meaning |
+|---|---|
+| `READY` | Everything reported is in place. Only a real operation proves that one works; the last one is shown below the table. |
+| `LOCAL APPROVAL REQUIRED`, `LOCAL APPROVAL WITHDRAWN` | No account is approved on the host. |
+| `ACCOUNT CHANGED` | The approved account is no longer the one that was approved; the reason is named. |
+| `ACCOUNT NOT APPROVED THERE`, `RULE NAMES NO ACCOUNT` | The Rule and the approval have no account in common. |
+| `DEFAULT ACCOUNT IS AN ADMINISTRATOR` | A Rule for several hosts, or for reading, does not use an administrator. |
+| `NO COMMON DIRECTORY`, `START DIRECTORY NOT ALLOWED` | The paths of the Rule do not fit the approved directories. |
+| `HOST OFFLINE`, `WAITING FOR THE AGENT`, `AGENT UPDATE REQUIRED` | The host or its Agent cannot run it now. |
+| `WINDOWS NEEDS ITS OWN RULE`, `NOT SUPPORTED ON MACOS` | Windows runs operations as the Agent's own account; macOS runs none. |
 
 Normal commands:
 ```text
@@ -41,7 +78,7 @@ unset ai-access <RULE>
 test ai-access source <AI_IDENTITY> destination <DESTINATION> permission <PERMISSION> [path <PATH>]
 show ai-access-log
 ```
-`set mcp-server` opens MCP Server Settings; `set ai-identity` opens the single connection/authentication wizard; `set ai-access` opens named Rule creation/editing. Named Identity opens onboarding or management; named Rule opens create/edit. Reusing a Rule name replaces selected Source/Destination rather than adding a second Rule. File permissions require absolute path scopes such as `/**`, `/home/**` or `/home/**,/opt/**`; command execution is not a filesystem sandbox. `show ai-identity <NAME>` lists its configured rules; `unset ai-access <RULE>` deletes only that rule, while `unset ai-access policy` resets all rules after confirmation. Cancellation preserves policy. AI Identity management contains pending requests, approve/deny, reconnect, authentication method, rotation and revocation; security-sensitive effects require the existing explicit review/authorization, never a duplicate or bypass. Explicit TLS intent uses `set mcp-server <SETTING> <VALUE>`; MCP Server owns `unset mcp-server` (remove route, retain certificate/account material), `unset mcp-server purge` (interactive destructive confirmation), certificate lifecycle and `system diagnostics mcp`. The approved one-shot grammar is documented in CLI Reference. Preserve real user OAuth, positive and negative authorization, safe certificate activation/rollback, upgrade state continuity and exact-head E2E release gates.
+`set mcp-server` opens MCP Server Settings; `set ai-identity` opens the single connection/authentication wizard; `set ai-access` opens the Wizard of a Rule, `set ai-access <RULE>` the same for a stored one. Named Identity opens onboarding or management; named Rule opens create/edit. Reusing a Rule name replaces selected Source/Destination rather than adding a second Rule. File permissions require absolute path scopes such as `/**`, `/home/**` or `/home/**,/opt/**`; command execution is not a filesystem sandbox. `show ai-identity <NAME>` lists its configured rules; `unset ai-access <RULE>` deletes only that rule, while `unset ai-access policy` resets all rules after confirmation. Cancellation preserves policy. AI Identity management contains pending requests, approve/deny, reconnect, authentication method, rotation and revocation; security-sensitive effects require the existing explicit review/authorization, never a duplicate or bypass. Explicit TLS intent uses `set mcp-server <SETTING> <VALUE>`; MCP Server owns `unset mcp-server` (remove route, retain certificate/account material), `unset mcp-server purge` (interactive destructive confirmation), certificate lifecycle and `system diagnostics mcp`. The approved one-shot grammar is documented in CLI Reference. Preserve real user OAuth, positive and negative authorization, safe certificate activation/rollback, upgrade state continuity and exact-head E2E release gates.
 
 
 Async Managed Host jobs default to a 3,600-second deadline and have an absolute 86,400-second maximum. `job_start.execution_timeout` above the effective Server, Agent, or matching AI Rule cap is denied and audited with the requested value, effective cap, and limiting source. Configure the Server cap with `frp-server-set managed-job-timeout-cap <1..86400>`; unset inherits the 86,400-second maximum. Configure an Agent-local cap in its service environment with `DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS` (default 86400). An AI Rule may set `job-timeout <seconds>` or `job-timeout inherit`; this setting applies only to asynchronous jobs. Synchronous `exec_timeout` remains 30 seconds and is unchanged.
@@ -190,7 +227,7 @@ A true read-only role does not grant command execution.
 
 ## 4. AI Access Rule
 
-`set ai-access` / `set ai-access <RULE>` opens the canonical reviewed rule wizard. Select Source, Destination, Permission, direct-file paths and execution accounts/default for eligible targets as specified below. A named rule replaces its prior destination; separate rules add destinations. Account-bound rules cannot be retargeted implicitly; a changed destination requires a fresh complete review. Existing trusted Managed Host/group selectors, immutable group IDs, explicit dynamic trusted membership and separate `server:self` remain unchanged. `show ai-access`, `show ai-identity <NAME>` and `test ai-access` must show configured versus effective permissions and account readiness; deletion/reset remain fail-closed.
+`set ai-access` / `set ai-access <RULE>` opens the canonical reviewed rule wizard. It asks for the AI Identity, the Access Target, the Permissions and, where there is a choice, the account, as described in section 1; paths and further accounts are under Edit in the Review. A named rule replaces its prior destination; separate rules add destinations. Account-bound rules cannot be retargeted implicitly; a changed destination requires a fresh complete review. Existing trusted Managed Host/group selectors, immutable group IDs, explicit dynamic trusted membership and separate `server:self` remain unchanged. `show ai-access`, `show ai-identity <NAME>` and `test ai-access` must show configured versus effective permissions and account readiness; deletion/reset remain fail-closed.
 
 Canonical fields:
 

@@ -448,7 +448,7 @@ def outside(root, config, *, lookup=None) -> list:
     level = {"ACTIVE": "ok", "IMPORTED": "ok", "PENDING": "hint", "STAGING": "hint", "NOT_SET": "hint"}.get(view["state"], "problem")
     todo = ""
     if view["state"] == "NOT_SET":
-        todo = "one certificate for all names, renewed automatically: system certificate remote-service wildcard set cloudflare"
+        todo = "one certificate for all names, renewed automatically: sudo drlink system certificate remote-service wildcard set cloudflare"
         if (view.get("certificate") or {}).get("state") == "STAGED":
             level = "ok"
     elif level == "problem":
