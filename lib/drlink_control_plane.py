@@ -434,10 +434,32 @@ CONTEXT_MATRIX = {
 }
 
 
+class Review:
+    """What a person said y to: the effect that was shown, and the state it was shown for."""
+
+    def __init__(self, revision: int, impact: dict, expected: Optional[dict]):
+        self.revision, self.impact, self.rows = revision, dict(impact), self._rows(expected)
+
+    @staticmethod
+    def _rows(expected) -> list:
+        return [tuple(row) for row in (expected or {}).get("rows") or ()]
+
+    def holds(self, revision: int, impact: Optional[dict], expected: Optional[dict]) -> bool:
+        """Nothing changed, or something else did: the same row in the same version, with the same effect."""
+        rows = self._rows(expected)
+        return revision == self.revision or (bool(rows) and rows == self.rows and dict(impact or {}) == self.impact)
+
+
+CHANGED_SINCE_REVIEW = ("Somebody else changed this since you reviewed it.\n"
+                        "No changes were applied.\n"
+                        "Review the current state and try again.")
+
+
 class ConfirmationRequired(ControlPlaneError):
-    def __init__(self, message: str, impact: dict):
+    def __init__(self, message: str, impact: dict, review: Optional[Review] = None):
         super().__init__(message)
         self.impact = impact
+        self.review = review  # pass it back as confirm=, so that y is an answer to this question only
 
 
 class ConcurrencyError(ControlPlaneError):
@@ -550,7 +572,7 @@ def _actor() -> str:
 
 
 def _confirm_requested(confirm: Optional[bool]) -> bool:
-    if confirm is True:
+    if confirm is True or isinstance(confirm, Review):
         return True
     env = str(os.environ.get("DRLINK_CONFIRM") or "").strip().lower()
     return env in ("yes", "y", "1", "true")
@@ -1837,7 +1859,8 @@ class ControlPlane:
                 or impact.get("requires_confirmation")
             )
             if needs_confirm and not self._batch_mode:
-                raise ConfirmationRequired(self._format_impact(impact), impact)
+                raise ConfirmationRequired(self._format_impact(impact), impact,
+                                           Review(self.current_revision(), impact, expected))
             if needs_confirm and self._reviewed_impacts is not None:
                 self._reviewed_impacts.append(impact)
         if self._batch_mode:
@@ -1889,6 +1912,8 @@ class ControlPlane:
                 current = self.current_revision()
                 if current != public_expected_revision:
                     raise ConcurrencyError(REVISION_CONFLICT % (public_expected_revision, current))
+            if isinstance(confirm, Review) and not confirm.holds(self.current_revision(), impact, expected):
+                raise ConcurrencyError(CHANGED_SINCE_REVIEW)
             # The configuration before this change: system revision and system diff show all of it.
             before = "revision %d" % self.current_revision()
             if expected:
@@ -2687,6 +2712,7 @@ class ControlPlane:
             "unset object-group %s" % name,
             "delete object group",
             write,
+            expected={"rows": [("object_groups", grp["id"], int(grp["row_version"]))]},
             impact={
                 "kind": "destructive-delete",
                 "resource": public_label,
@@ -3789,6 +3815,7 @@ class ControlPlane:
             "unset %s-access %s" % (plane, name),
             "delete rule",
             write,
+            expected={"rows": [("policy_rules", rule["id"], int(rule["row_version"]))]},
             impact=impact,
             confirm=confirm,
         )
@@ -4747,6 +4774,7 @@ class ControlPlane:
             "unset ai-principal %s" % name,
             "delete AI principal",
             write,
+            expected={"rows": [("ai_principals", existing["id"], int(existing["row_version"]))]},
             impact={
                 "kind": "destructive-delete",
                 "resource": public_label,

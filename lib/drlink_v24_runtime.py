@@ -467,6 +467,14 @@ def validate_frpc_toml_text(text: str) -> None:
         raise ControlPlaneError("Generated frpc configuration has proxies without remotePort")
 
 
+def dependency_problem(plane_db, row, *, root: Optional[str] = None) -> Optional[str]:
+    """Why this Remote Service leads nowhere, or to another device than the one that is meant; None when it does not."""
+    import drlink_v24 as v24
+
+    return v24._service_dependency_status(plane_db, row["service_object"]) or v24._destination_dependency_status(
+        plane_db, row["destination"], root=root, destination_client_id=row["destination_client_id"])
+
+
 def build_desired_runtime_services(
     plane_db,
     state: dict,
@@ -518,25 +526,14 @@ def build_desired_runtime_services(
         proxy_id = remote_service_proxy_id(name)
         enabled = bool(row["enabled"]) and str(row["status"] or "") != "DISABLED"
         endpoint_port = row["endpoint_port"]
-        reason = str(row["reason"] or "")
-        # Dependency / offline pending → do not emit a live proxy. Runtime
-        # verification reasons are not dependency failures: synchronize
-        # deliberately clears runtime_verified before applying the next
-        # generation, and the Server may answer "Runtime verification is
-        # missing." during that bounded window. Treating any generic
-        # "missing" text as a dependency removes valid enrolled proxies from
-        # the desired generation and makes synchronization fail itself.
+        # Dependency / offline pending → do not emit a live proxy. The dependency
+        # itself decides, never the stored reason: that is text for people, and it
+        # also holds runtime verification results, which are no dependency failure.
         if not enabled:
             continue
         if endpoint_port is None or int(row["pending_allocation"] or 0):
             continue
-        reason_l = reason.lower()
-        dependency_reason = reason_l.startswith(
-            ("required ", "bound managed host ", "remote service destination ")
-        )
-        if dependency_reason and (
-            "missing" in reason_l or "invalid" in reason_l or "udp" in reason_l
-        ):
+        if dependency_problem(plane_db, row, root=root):
             continue
         # Resolve local target from desired row fields stored at set time via catalog.
         target_host = "127.0.0.1"
@@ -1741,11 +1738,12 @@ def desired_runtime_drift(
     desired runtime of an already-published Remote Service while the Agent stays
     connected. The status-only verification path must not keep re-verifying the old
     installed target in that case: only the full reconciliation can apply the edit.
-    A missing record or desired entry is not drift (that is a missing proxy, which
-    keeps its own status-only handling), and neither is a disabled/deleted service.
+    A missing record is not drift (that is a missing proxy, which keeps its own
+    status-only handling), and neither is a disabled/deleted service. A proxy that
+    is still installed although its destination or Service Object went away is.
     """
     row = plane_db.conn.execute(
-        "SELECT enabled, delete_pending FROM agent_remote_services "
+        "SELECT * FROM agent_remote_services "
         "WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()
     if row is None or not row['enabled'] or row['delete_pending']:
@@ -1761,7 +1759,9 @@ def desired_runtime_drift(
     desired = build_desired_runtime_services(
         plane_db, state, root=actual_root, only_name=name
     ).get(proxy_id)
-    return bool(desired) and record != desired
+    if desired is None:
+        return bool(dependency_problem(plane_db, row, root=actual_root))
+    return record != desired
 
 
 TARGET_PROBE_SECONDS = 300.0

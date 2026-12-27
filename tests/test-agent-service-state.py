@@ -120,6 +120,44 @@ class OtherHostBehindTheSameRouter(unittest.TestCase):
         self.assertIn("Use a Network Object", reason)
         self.assertEqual(self.target("198.51.100.8", "198.51.100.7"), ("198.51.100.8", None))
 
+    def test_no_connection_is_made_to_a_destination_that_is_not_the_host_that_is_meant(self):
+        import drlink_v24_runtime as runtime
+        from drlink_control_plane import ControlPlane
+
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root, "etc/frp/client-state.json")
+            state.parent.mkdir(parents=True)
+            state.write_text(json.dumps({"machine_id": "a", "hostname": "me", "label": "me", "services": {}}))
+            plane = ControlPlane(root)
+            self.addCleanup(plane.close)
+            v24.ensure_v2_schema(plane.conn)
+
+            def catalog(kind, name, payload):
+                plane.conn.execute("INSERT OR REPLACE INTO agent_object_catalog VALUES(?,?,?,'2026-01-01T00:00:00Z')",
+                                   (kind, name, json.dumps(payload)))
+            catalog("service-object", "ssh", {"name": "ssh", "type": "tcp", "port": 22})
+            catalog("managed-host", "me", {"id": "a", "name": "me", "addresses": ["198.51.100.7"], "values": ["198.51.100.7"]})
+            plane.conn.execute("INSERT INTO agent_remote_services(name,destination,destination_client_id,service_object,enabled,status,"
+                               "endpoint_port,pending_allocation,reason,updated_at) "
+                               "VALUES('svc','hostb','b','ssh',1,'DEGRADED',6001,0,'any text','2026-01-01T00:00:00Z')")
+
+            def targets(**host):
+                address = host.pop("address", "203.0.113.9")
+                values = [address] if address else []
+                catalog("managed-host", "hostb", {"id": "b", "name": "hostb", "hostname": "", "addresses": values, "values": values, **host})
+                catalog("network-object", "hostb", {"type": "managed_endpoint", "values": values})
+                found = runtime.build_desired_runtime_services(plane, runtime.load_client_state(root), root=root)
+                return [s["local_ip"] for s in found.values()]
+            self.assertEqual(targets(), ["203.0.113.9"])
+            for case in ({"address": "198.51.100.7"}, {"trust_status": "revoked"}, {"status": "retired"}, {"address": None}):
+                with self.subTest(case=case):
+                    self.assertEqual(targets(**case), [])
+            plane.conn.execute("UPDATE agent_remote_services SET destination='lan', destination_client_id=NULL")
+            catalog("network-object", "lan", {"type": "network", "values": ["10.0.0.0/24"]})
+            self.assertEqual(targets(), [])
+            catalog("network-object", "lan", {"type": "host", "values": ["10.0.0.5"]})
+            self.assertEqual(targets(), ["10.0.0.5"])
+
     def test_the_address_in_use_is_named(self):
         hosts = {"b": {"id": "b", "name": "HOST-B", "addresses": ["198.51.100.8"]},
                  "a": {"id": "a", "name": "HOST-A", "addresses": ["198.51.100.7"]}}

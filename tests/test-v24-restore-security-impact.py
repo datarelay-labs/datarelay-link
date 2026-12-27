@@ -526,19 +526,73 @@ class RestoreSecurityImpactTests(unittest.TestCase):
         now = "2026-01-01T00:00:00Z"
         self.plane.upsert_client("a" * 32, label="one", hostname="one")
         self.plane.upsert_client("b" * 32, label="two", hostname="two")
-        self.plane.set_client_group("team")
-        self.plane.set_client_group_member("team", "a" * 32)
-        group = conn.execute("SELECT id FROM client_groups WHERE name='team'").fetchone()[0]
+        upgrade_reconcile.project_client_inventory_from_control_plane(self.plane, root=str(self.tree))
+        group = "grp_0123abcd"
+        self._group(group, "a" * 32)
         conn.execute("UPDATE ai_policy_rules SET destination_ref_kind='managed-host-group', destination_ref_id=? WHERE id=?",
                      (group, rule))
         seen = [v24._enabled_rule_fingerprints(conn, "ai")]
-        for change in (lambda: self.plane.set_client_group_member("team", "b" * 32),
+        for change in (lambda: self._group(group, "a" * 32, "b" * 32),
                        lambda: conn.execute("UPDATE ai_policy_rules SET job_timeout_seconds=60 WHERE id=?", (rule,)),
                        lambda: conn.execute("UPDATE ai_policy_rules SET expires_at='2099-01-01T00:00:00Z' WHERE id=?", (rule,)),
                        lambda: conn.execute("UPDATE ai_policy_rules SET expires_at=? WHERE id=?", (now, rule))):
             change()
             seen.append(v24._enabled_rule_fingerprints(conn, "ai"))
         self.assertEqual(len({tuple(state) for state in seen}), len(seen), seen)
+
+    def _group(self, group, *members):
+        """The registry owns Managed Host Groups; the decision reads them there."""
+        path = self.tree / "var/lib/drlink/runtime/client-inventory.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state.setdefault("groups", {})[group] = {"name": "team"}
+        for cid, record in state["clients"].items():
+            record["group_ids"] = [group] if cid in members else []
+        path.write_text(json.dumps(state), encoding="utf-8")
+
+    def test_a_host_that_left_the_group_of_an_ai_rule_does_not_return_unasked(self):
+        self._seed_ai_whitelist()
+        for cid, label in (("a" * 32, "one"), ("b" * 32, "two")):
+            self.plane.upsert_client(cid, label=label, hostname=label)
+        upgrade_reconcile.project_client_inventory_from_control_plane(self.plane, root=str(self.tree))
+        self._group("grp_0123abcd", "a" * 32, "b" * 32)
+        self.plane.conn.execute("UPDATE ai_policy_rules SET destination_ref_kind='managed-host-group', destination_ref_id='grp_0123abcd'")
+        self.plane.conn.commit()
+        archive = self._backup("group")
+        self._group("grp_0123abcd", "a" * 32)
+        proc = run_tool(RESTORE, str(archive))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("This restore broadens AI Access", proc.stdout + proc.stderr)
+
+    def test_hosts_and_enrollment_codes_given_up_since_the_backup_are_named(self):
+        import time
+
+        enrollments = self.tree / "var/lib/drlink/enrollments"
+        enrollments.mkdir(parents=True, exist_ok=True)
+
+        def enrollment(name, **fields):
+            (enrollments / (name + ".json")).write_text(json.dumps(
+                {"id": name, "label": name, "expires_at": int(time.time()) + 3600, **fields}), encoding="utf-8")
+        for name in ("used", "revoked", "deleted", "still-valid"):
+            enrollment(name)
+        enrollment("expired", expires_at=5)
+        self.plane.upsert_client("a" * 32, label="lost-laptop", hostname="lost-laptop")
+        self.plane.upsert_client("b" * 32, label="kept", hostname="kept")
+        self.plane.compile_runtime()
+        upgrade_reconcile.project_client_inventory_from_control_plane(self.plane, root=str(self.tree))
+        archive = self._backup("hosts")
+        enrollment("used", used_at="2026-01-01T00:00:00Z")
+        enrollment("revoked", revoked_at="2026-01-01T00:00:00Z")
+        (enrollments / "deleted.json").unlink()
+        self.plane.conn.execute("UPDATE clients SET trust_status='revoked' WHERE label='lost-laptop'")
+        self.plane.conn.commit()
+        proc = run_tool(RESTORE, str(archive))
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("trusts 1 Managed Host(s) again that were removed or revoked since the backup: lost-laptop.", out)
+        self.assertIn("makes 3 enrollment code(s) valid again", out)
+        self.assertIn("deleted, revoked, used", out)
+        self.assertNotIn("still-valid", out)
+        self.assertIn("Access broadened: YES", out)
 
     def test_ai_same_permission_object_semantics_change_requires_confirm(self):
         self._seed_ai_whitelist()

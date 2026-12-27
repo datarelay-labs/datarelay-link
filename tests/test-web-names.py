@@ -42,6 +42,39 @@ class Zone:
         return {"exists": found is not None, "aliases": [], "addresses": list(found or [])}
 
 
+class Reviewed(Publications, unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.populate()
+        self.settings = {"control_plane_root": str(self.root), "public_ip": HERE, "publication_domain": DOMAIN, "web_publishing": True,
+                         "bootstrap_dir": str(self.root / "bootstrap")}
+        self.config.write_text(json.dumps(self.settings))
+
+    def test_the_automatic_name_of_the_review_is_not_exchanged_silently(self):
+        shown, _intent = web_names.choose(self.plane, "agent1", "wiki", config=self.settings)
+        review = web_names.Review(checked=False)
+        review.expected = shown
+        self.assertEqual(web_names.choose(self.plane, "agent1", "wiki", config=self.settings, reviewed=review)[0], shown)
+        with self.change():
+            self.publish("s3", "agent2", shown)
+        with self.assertRaisesRegex(web_names.WebNameTaken, "was taken meanwhile") as taken:
+            web_names.choose(self.plane, "agent1", "wiki", config=self.settings, reviewed=review)
+        self.assertNotEqual(taken.exception.hostname, shown)
+
+    def test_two_enrollments_are_not_promised_one_name(self):
+        import drlink_web_enrollment as enrollment
+
+        services = [{"name": "wiki", "hostname": "host9-wiki." + DOMAIN}]
+        enrollment.refuse_taken_names(self.root, self.settings, services, "host9")
+        (self.root / "bootstrap").mkdir()
+        (self.root / "bootstrap/one.json").write_text(json.dumps(
+            {"expires_at": int(time.time()) + 600, "enrollment_id": "e1", "web_services": services}))
+        with self.assertRaisesRegex(web_names.WebNameError, "already used by this Server"):
+            enrollment.refuse_taken_names(self.root, self.settings, services, "host9")
+
+
 class Names(unittest.TestCase):
     def test_format(self):
         name = web_names.automatic_name

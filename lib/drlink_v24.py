@@ -28,6 +28,8 @@ NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
 _LOG = logging.getLogger(__name__)
 _UNSET_JOB_TIMEOUT = object()
 RESERVED_TOKENS = frozenset({"enabled", "disabled", "policy"})
+# As the destination of a Remote Service these mean the host itself, never a Network Object.
+THIS_HOST_NAMES = frozenset({"this-host", "this_host", "self"})
 
 NETWORK_PUBLIC_TYPES = ("ip", "cidr", "fqdn")
 NETWORK_STORE = {"ip": "host", "cidr": "network", "fqdn": "fqdn"}
@@ -337,6 +339,10 @@ def _ambiguous_public_name_error(name: str, object_kind: str, group_kind: str) -
 
 def assert_network_public_name_available(plane_db, name: str, *, creating: str) -> None:
     """Reject create when the paired Network Object/Group namespace already owns ``name``."""
+    if name.lower() in THIS_HOST_NAMES:
+        raise ControlPlaneError(
+            "ERROR:\nThe name '%s' is reserved: as the destination of a Remote Service it means the Managed Host itself.\n\n"
+            "Choose another name.\n\nNo changes were applied." % name)
     if creating == "object":
         if plane_db.get_object_group(name):
             raise ControlPlaneError(
@@ -1339,20 +1345,12 @@ def set_policy_enforcement(plane_db, family: str, enabled: bool, *, confirm: Opt
 
 
 def _count_blocking_rules(plane_db, plane: str) -> int:
+    """Rules that decide about access now: enabled and not expired."""
     if plane == "ai":
-        return int(
-            plane_db.conn.execute(
-                "SELECT COUNT(*) FROM ai_policy_rules WHERE enabled = 1"
-            ).fetchone()[0]
-            or 0
-        )
-    return int(
-        plane_db.conn.execute(
-            "SELECT COUNT(*) FROM policy_rules WHERE plane = ? AND enabled = 1",
-            (plane,),
-        ).fetchone()[0]
-        or 0
-    )
+        rows = plane_db.conn.execute("SELECT * FROM ai_policy_rules WHERE enabled = 1")
+    else:
+        rows = plane_db.conn.execute("SELECT * FROM policy_rules WHERE plane = ? AND enabled = 1", (plane,))
+    return sum(map(_rule_expiry_in_effect, rows))
 
 
 def _access_family_title(plane: str) -> str:
@@ -1366,12 +1364,12 @@ def _access_family_title(plane: str) -> str:
 def _rule_is_enabled(plane_db, plane: str, name: str) -> bool:
     if plane == "ai":
         row = plane_db.conn.execute(
-            "SELECT enabled FROM ai_policy_rules WHERE name = ? COLLATE NOCASE",
+            "SELECT * FROM ai_policy_rules WHERE name = ? COLLATE NOCASE",
             (name,),
         ).fetchone()
     else:
         row = plane_db._get_rule(plane, name)
-    return bool(row and row["enabled"])
+    return bool(row and row["enabled"] and _rule_expiry_in_effect(row))
 
 
 def blacklist_rule_impact(
@@ -1509,6 +1507,29 @@ def _paths_changed(current: list[str], desired: Optional[list[str]]) -> bool:
     return {str(p).strip() for p in (current or [])} != {str(p).strip() for p in desired}
 
 
+def _combined_impact(impacts) -> Optional[dict]:
+    """One question that shows every effect of one command."""
+    found = [impact for impact in impacts if impact]
+    if len(found) < 2:
+        return found[0] if found else None
+
+    def any_of(key):
+        values = [impact.get(key, False) for impact in found]
+        return True if any(values) else None if None in values else False
+
+    def together(key, between):
+        return between.join(dict.fromkeys(str(impact[key]) for impact in found if impact.get(key)))
+    return {
+        "access_broadened": any_of("access_broadened"),
+        "access_narrowed": any_of("access_narrowed"),
+        "requires_confirmation": True,
+        "warning": together("warning", "\n"),
+        "affected_rules": list(dict.fromkeys(name for impact in found for name in impact.get("affected_rules") or ())),
+        "before": together("before", "\n  "),
+        "after": together("after", "\n  "),
+    }
+
+
 def _expiry_extension_impact(existing, expires: Optional[str], title: str, enabled: Optional[bool]) -> Optional[dict]:
     """A Rule that ended or will end allows for longer: the same decision as a new one."""
     import drlink_rule_expiry
@@ -1584,8 +1605,9 @@ def access_rule_update_security_impact(
     )
     effectively_enabled = was_enabled if enabled is None else bool(enabled)
 
+    effects = []
     if mode == "whitelist" and will_enable:
-        return {
+        effects.append({
             "access_broadened": True,
             "access_narrowed": False,
             "requires_confirmation": True,
@@ -1596,11 +1618,9 @@ def access_rule_update_security_impact(
             "affected_rules": [rule_name],
             "before": "WHITELIST / Rule disabled / matching flows DENY",
             "after": "WHITELIST / Rule enabled / matching flows ALLOW",
-        }
-
-    extension = _expiry_extension_impact(existing, expires, title, enabled)
-    if extension is not None and mode == "whitelist":
-        return extension
+        })
+    if mode == "whitelist":
+        effects.append(_expiry_extension_impact(existing, expires, title, enabled))
 
     if mode == "blacklist" and effectively_enabled and selector_changed:
         return {
@@ -1645,8 +1665,8 @@ def access_rule_update_security_impact(
         except ControlPlaneError:
             non_broadening = non_narrowing = False
         if non_broadening:
-            return None
-        return {
+            return _combined_impact(effects)
+        effects.append({
             "access_broadened": None,
             "access_narrowed": False if non_narrowing else None,
             "traffic_direction_unknown": True,
@@ -1666,9 +1686,9 @@ def access_rule_update_security_impact(
             % (source if source is not None else cur_src,
                destination if destination is not None else cur_dst,
                service if service is not None else cur_svc),
-        }
+        })
 
-    return None
+    return _combined_impact(effects)
 
 
 def ai_access_rule_update_security_impact(
@@ -1752,8 +1772,9 @@ def ai_access_rule_update_security_impact(
     )
     effectively_enabled = was_enabled if enabled is None else bool(enabled)
 
+    effects = []
     if mode == "whitelist" and will_enable:
-        return {
+        effects.append({
             "access_broadened": True,
             "access_narrowed": False,
             "requires_confirmation": True,
@@ -1764,11 +1785,9 @@ def ai_access_rule_update_security_impact(
             "affected_rules": [rule_name],
             "before": "WHITELIST / Rule disabled / matching operations DENY",
             "after": "WHITELIST / Rule enabled / matching operations ALLOW",
-        }
-
-    extension = _expiry_extension_impact(existing, expires, title, enabled)
-    if extension is not None and mode == "whitelist":
-        return extension
+        })
+    if mode == "whitelist":
+        effects.append(_expiry_extension_impact(existing, expires, title, enabled))
 
     if mode == "blacklist" and effectively_enabled and selector_changed:
         return {
@@ -1787,7 +1806,13 @@ def ai_access_rule_update_security_impact(
         }
 
     if mode == "whitelist" and effectively_enabled and selector_changed:
-        return {
+        changes = [(label, now, new) for label, now, new, changed in (
+            ("source", cur_src, source, _selector_token_changed(cur_src, source)),
+            ("destination", cur_dst, destination, _selector_token_changed(cur_dst, destination)),
+            ("permission", cur_perm, permission, _selector_token_changed(cur_perm, permission)),
+            ("paths", ",".join(cur_paths) or "none", ",".join(paths or ()) or "none", _paths_changed(cur_paths, paths)),
+        ) if changed]
+        effects.append({
             "access_broadened": True,
             "access_narrowed": False,
             "requires_confirmation": True,
@@ -1796,10 +1821,12 @@ def ai_access_rule_update_security_impact(
                 "WHITELIST Rule '%s'." % (title, rule_name)
             ),
             "affected_rules": [rule_name],
-            "before": "WHITELIST / enabled Rule match set",
-            "after": "WHITELIST / changed selectors / additional operations may ALLOW",
-        }
-    return None
+            "before": "WHITELIST / enabled Rule match set: "
+                      + "; ".join("%s=%s" % (label, now) for label, now, _new in changes),
+            "after": "WHITELIST / changed selectors / additional operations may ALLOW: "
+                     + "; ".join("%s=%s" % (label, new) for label, _now, new in changes),
+        })
+    return _combined_impact(effects)
 
 
 def _policy_restrictiveness_rank(
@@ -1926,13 +1953,50 @@ def _expand_network_group_semantics(
     return sorted(set(out), key=lambda s: s.lower())
 
 
-def _semantic_network_ref(conn: sqlite3.Connection, kind: str, ref_id: str) -> str:
+def _state_root(conn: sqlite3.Connection) -> Optional[Path]:
+    """The root directory that this control database belongs to; None for one that is elsewhere."""
+    from drlink_control_db import DEFAULT_DB_REL
+
+    path = next((row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main"), "") or ""
+    return Path(path[:-len(DEFAULT_DB_REL)] or "/") if path.endswith("/" + DEFAULT_DB_REL) else None
+
+
+def _registry_state(root) -> dict:
+    """The registry of a Server or of an extracted backup; {} when there is none that can be read."""
+    from drlink_upgrade_reconcile import MgmtIdentityError, load_forensic_client_inventory
+    from frp_client_registry import load_server_registry
+
+    try:
+        return load_server_registry(root)[2]
+    except (OSError, ValueError, TypeError, KeyError):
+        try:    # the configuration in a backup may name a path of the Server that it was made on
+            return load_forensic_client_inventory(Path(root)) or {}
+        except MgmtIdentityError:
+            return {}
+
+
+def _trusted_hosts(conn: sqlite3.Connection) -> dict:
+    """Host ID -> name of every Managed Host that rules can mean and that may connect."""
+    return {row["id"]: row["name"] or row["id"] for row in conn.execute(
+        "SELECT id, COALESCE(NULLIF(label,''), hostname) AS name FROM clients "
+        "WHERE COALESCE(trust_status,'trusted')='trusted' AND lower(COALESCE(status,'')) NOT IN ('retired','removed','deleted')")}
+
+
+def _semantic_network_ref(conn: sqlite3.Connection, kind: str, ref_id: str, root=None) -> str:
     kind_l = str(kind or "").lower()
     if kind_l == TRUSTED_MANAGED_HOSTS_KIND:
-        return TRUSTED_MANAGED_HOSTS_TARGET if ref_id == TRUSTED_MANAGED_HOSTS_REF_ID else _unresolvable_semantic(kind_l, ref_id)
+        if ref_id != TRUSTED_MANAGED_HOSTS_REF_ID:
+            return _unresolvable_semantic(kind_l, ref_id)
+        return "%s{%s}" % (TRUSTED_MANAGED_HOSTS_TARGET, ",".join(sorted(_trusted_hosts(conn))))
     if kind_l == MANAGED_HOST_GROUP_KIND:
-        members = conn.execute("SELECT client_id FROM client_group_members WHERE group_id = ? ORDER BY client_id", (ref_id,))
-        return "%s%s{%s}" % (MANAGED_HOST_GROUP_PREFIX, ref_id, ",".join(str(row["client_id"]) for row in members))
+        # The registry owns the members, as for the decision itself (_managed_host_group_matches).
+        root = root if root is not None else _state_root(conn)
+        inventory = _valid_group_inventory(_registry_state(root)) if root is not None else {}
+        if not inventory:
+            return _unresolvable_semantic(kind_l, ref_id, "no-registry")
+        members = [cid for cid in _trusted_hosts(conn)
+                   if ref_id in (inventory.get("groups") or {}) and ref_id in (inventory["clients"].get(cid, {}).get("group_ids") or [])]
+        return "%s%s{%s}" % (MANAGED_HOST_GROUP_PREFIX, ref_id, ",".join(sorted(members)))
     if kind_l == "server":
         return SERVER_SELF_TARGET if ref_id == SERVER_SELF_REF_ID else _unresolvable_semantic(kind_l, ref_id)
     if kind_l == "object":
@@ -2023,15 +2087,18 @@ def _semantic_permission_ref(conn: sqlite3.Connection, kind: str, ref_id: str) -
     return _unresolvable_semantic(kind_l, ref_id, "unknown-kind")
 
 
+_EXPIRED_MARK = " (over)"
+
+
 def _rule_time_semantics(row) -> str:
     """How long a rule stands: a restored rule without its later expiry opens what has ended."""
     expires = row["expires_at"] if "expires_at" in row.keys() else None
     if not expires:
         return ""
-    return "|expires=%s%s" % (expires, "" if _rule_expiry_in_effect(row) else " (over)")
+    return "|expires=%s%s" % (expires, "" if _rule_expiry_in_effect(row) else _EXPIRED_MARK)
 
 
-def _enabled_rule_fingerprints(conn: sqlite3.Connection, plane: str) -> set[str]:
+def _enabled_rule_fingerprints(conn: sqlite3.Connection, plane: str, root=None) -> set[str]:
     """Effective-semantics fingerprints of enabled Rules for restore comparison.
 
     Public reference names alone are insufficient: same-name Object/Group/Service
@@ -2054,7 +2121,7 @@ def _enabled_rule_fingerprints(conn: sqlite3.Connection, plane: str) -> set[str]
             dst = "-"
             if row["destination_ref_kind"] and row["destination_ref_id"]:
                 dst = _semantic_network_ref(
-                    conn, row["destination_ref_kind"], row["destination_ref_id"]
+                    conn, row["destination_ref_kind"], row["destination_ref_id"], root
                 )
             perm = "-"
             if row["permission_ref_kind"] and row["permission_ref_id"]:
@@ -2131,7 +2198,7 @@ def _enabled_rule_fingerprints(conn: sqlite3.Connection, plane: str) -> set[str]
     return out
 
 
-def _access_policy_snapshot(conn: sqlite3.Connection, plane: str) -> dict:
+def _access_policy_snapshot(conn: sqlite3.Connection, plane: str, root=None) -> dict:
     row = conn.execute(
         "SELECT mode, enforcement FROM access_policies WHERE plane = ?", (plane,)
     ).fetchone()
@@ -2140,26 +2207,61 @@ def _access_policy_snapshot(conn: sqlite3.Connection, plane: str) -> dict:
     if row is not None:
         mode = row["mode"]
         enforcement = row["enforcement"] or "enabled"
-    rules = _enabled_rule_fingerprints(conn, plane)
+    rules = _enabled_rule_fingerprints(conn, plane, root)
+    in_effect = sum(not rule.endswith(_EXPIRED_MARK) for rule in rules)
     return {
         "plane": plane,
         "mode": mode,
         "enforcement": enforcement,
         "rank": _policy_restrictiveness_rank(
-            mode, enforcement, plane=plane, enabled_rules=len(rules)
+            mode, enforcement, plane=plane, enabled_rules=in_effect
         ),
         "rules": rules,
+        "in_effect": in_effect,
         "label": _policy_effective_label(
-            mode, enforcement, len(rules), plane=plane
+            mode, enforcement, in_effect, plane=plane
         ),
     }
+
+
+def _returning_hosts(live_conn: sqlite3.Connection, candidate_conn: sqlite3.Connection) -> list[str]:
+    """Hosts that the backup trusts and that are gone, revoked, retired or removed now."""
+    try:
+        live = _trusted_hosts(live_conn)
+    except sqlite3.OperationalError:
+        live = {}       # the present state cannot be read: nothing says that a host may come back
+    return sorted((name for cid, name in _trusted_hosts(candidate_conn).items() if cid not in live), key=str.casefold)
+
+
+def _usable_enrollments(root) -> dict:
+    """Enrollment codes, plain and Zero-Touch, that a host can still enroll with."""
+    import time
+
+    found = {}
+    if root is None:
+        return found
+    for path in sorted((Path(root) / "var/lib/drlink/enrollments").glob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if not record.get("revoked_at") and not record.get("used_at") and int(record.get("expires_at") or 0) > time.time():
+                found[path.stem] = {"id": path.stem, "label": str(record.get("label") or record.get("note") or ""),
+                                    "expires_at": int(record["expires_at"])}
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue    # nobody can enroll with it either
+    return found
 
 
 def restore_access_security_impact(
     live_conn: sqlite3.Connection,
     candidate_conn: sqlite3.Connection,
+    *,
+    live_root=None,
+    candidate_root=None,
 ) -> Optional[dict]:
     """Security impact for Server DR restore across Remote / Internet / AI Access.
+
+    Also the hosts and enrollment codes that were given up since the backup and that it would
+    make valid again. Each side's files are found beside its database, or below its ``root``.
 
     Requires confirmation when restore broadens access (including restrictive
     policy → No Policy / enforcement disabled) or when it causes DENY ALL
@@ -2172,8 +2274,8 @@ def restore_access_security_impact(
 
     for plane in POLICY_PLANES:
         title = _access_family_title(plane)
-        live = _access_policy_snapshot(live_conn, plane)
-        cand = _access_policy_snapshot(candidate_conn, plane)
+        live = _access_policy_snapshot(live_conn, plane, live_root)
+        cand = _access_policy_snapshot(candidate_conn, plane, candidate_root)
         before_lines.append("%s: %s" % (title, live["label"]))
         after_lines.append("%s: %s" % (title, cand["label"]))
 
@@ -2210,10 +2312,10 @@ def restore_access_security_impact(
         if (
             cand["mode"] == "whitelist"
             and str(cand["enforcement"]).lower() == "enabled"
-            and not cand_rules
+            and not cand["in_effect"]
             and (
                 live["mode"] != "whitelist"
-                or live_rules
+                or live["in_effect"]
                 or str(live["enforcement"]).lower() != "enabled"
             )
         ):
@@ -2224,10 +2326,25 @@ def restore_access_security_impact(
         if family_narrow:
             narrowed_families.append(title)
 
-    if not broadened_families and not narrowed_families:
+    hosts = _returning_hosts(live_conn, candidate_conn)
+    usable_now = _usable_enrollments(live_root if live_root is not None else _state_root(live_conn))
+    enrollments = [item for key, item in _usable_enrollments(
+        candidate_root if candidate_root is not None else _state_root(candidate_conn)).items() if key not in usable_now]
+    if not broadened_families and not narrowed_families and not hosts and not enrollments:
         return None
 
     warning_bits = []
+    if hosts:
+        warning_bits.append("This restore trusts %d Managed Host(s) again that were removed or revoked since the backup: %s%s."
+                            % (len(hosts), ", ".join(hosts[:10]), ", ..." if len(hosts) > 10 else ""))
+        before_lines.append("Managed Hosts: %d of the backup removed or revoked" % len(hosts))
+        after_lines.append("Managed Hosts: trusted again, with their Remote Services")
+    if enrollments:
+        warning_bits.append("This restore makes %d enrollment code(s) valid again that were used, revoked or deleted since the backup%s."
+                            % (len(enrollments), "".join(": " + ", ".join(sorted({e["label"] for e in enrollments if e["label"]})[:10])
+                                                         if any(e["label"] for e in enrollments) else "")))
+        before_lines.append("Enrollment codes: %d of the backup used, revoked or deleted" % len(enrollments))
+        after_lines.append("Enrollment codes: a host can enroll with them until they expire")
     if broadened_families:
         warning_bits.append(
             "This restore broadens %s." % (", ".join(broadened_families))
@@ -2239,12 +2356,14 @@ def restore_access_security_impact(
         )
 
     return {
-        "access_broadened": bool(broadened_families),
+        "access_broadened": bool(broadened_families or hosts or enrollments),
         "access_narrowed": bool(narrowed_families),
         "requires_confirmation": True,
         "warning": " ".join(warning_bits),
         "families_broadened": broadened_families,
         "families_narrowed": narrowed_families,
+        "returning_hosts": hosts,
+        "returning_enrollments": enrollments,
         "before": "\n  ".join(before_lines),
         "after": "\n  ".join(after_lines),
         "kind": "restore-access",
@@ -2894,6 +3013,107 @@ def _refuse_concurrent_creation(now, reviewed) -> None:
                                "Review current state and retry.")
 
 
+def _refuse_existing(plane_db, kind: str, name: str) -> None:
+    """``create_only``: a new definition never replaces the one that somebody else stored meanwhile."""
+    label, table, scope = NAME_TABLES[kind]
+    row = plane_db.conn.execute("SELECT name FROM %s WHERE name = ? COLLATE NOCASE%s" % (table, scope), (name,)).fetchone()
+    if row is not None:
+        from drlink_control_plane import ConcurrencyError
+        raise ConcurrencyError("%s '%s' exists meanwhile; somebody else created it.\nNo changes were applied.\n"
+                               "Use the existing one, or choose another name." % (label, row["name"]))
+
+
+def _refuse_empty_list(plane_db, kind: str, name: str, field: str, values) -> None:
+    """An empty value comes from a variable that is not set. A Bundle or Wizard shows an empty list in its review."""
+    if not values and not getattr(plane_db, "_batch_mode", False):
+        raise ControlPlaneError("ERROR:\nThe value of %s is empty.\n\nGive at least one, or delete it with: unset %s %s\n\n"
+                                "No changes were applied." % (field, kind, name))
+
+
+_NEW_OBJECT_FIELDS = {
+    "network-object": ("type", "value"), "network-group": ("members",),
+    "service-object": ("type", "port", "application"), "service-group": ("members",),
+    "permission-object": ("permissions",), "permission-group": ("members",),
+}
+
+
+def create_new_objects(plane_db, objects) -> None:
+    """Store the new definitions that a primary change depends on, inside its transaction.
+
+    Each is ``{"kind", "name", **fields}``, in creation order. ``"reuse": True`` accepts an existing
+    object with the same definition; every other existing name is refused.
+    """
+    setters = {"network-object": set_network_object, "network-group": set_network_group,
+               "service-object": set_service_object, "service-group": set_service_group,
+               "permission-object": set_permission_object, "permission-group": set_permission_group}
+    if objects and not plane_db.conn.in_transaction:
+        raise ControlPlaneError("New objects are stored only together with the change that needs them.")
+    with plane_db.batch():
+        for item in objects or ():
+            kind, name = item["kind"], item["name"]
+            fields = {key: item[key] for key in _NEW_OBJECT_FIELDS[kind] if item.get(key) is not None}
+            if item.get("reuse") and _same_stored_object(plane_db, kind, name, fields):
+                continue
+            setters[kind](plane_db, name, oneshot=True, create_only=True, **fields)
+
+
+def _same_stored_object(plane_db, kind: str, name: str, fields: dict) -> bool:
+    if kind == "service-object":
+        row = get_service_object(plane_db, name)
+        return row is not None and row["type"] == fields["type"] and int(row["port"]) == int(fields["port"]) and (
+            fields.get("application") in (None, row["application"]))
+    if kind == "network-object":
+        from drlink_control_plane import normalize_object_value
+
+        row = plane_db.get_object(name)
+        store = NETWORK_STORE[str(fields["type"]).lower()]
+        return row is not None and row["type"] == store and [
+            r["normalized"] for r in plane_db.conn.execute("SELECT normalized FROM object_values WHERE object_id = ?", (row["id"],))
+        ] == [normalize_object_value(store, fields["value"])]
+    return False
+
+
+def _definition_versions(plane_db, kind: str, name: str):
+    """What a selector means now: its own identity and version, and those of every member."""
+    if kind == "network":
+        if name in (SERVER_SELF_TARGET, TRUSTED_MANAGED_HOSTS_TARGET):
+            return name
+        if name.startswith(MANAGED_HOST_GROUP_PREFIX):
+            return _semantic_network_ref(plane_db.conn, MANAGED_HOST_GROUP_KIND, name[len(MANAGED_HOST_GROUP_PREFIX):])
+        top = [("object", plane_db.get_object(name)), ("group", plane_db.get_object_group(name))]
+        members = lambda row: plane_db._expand_group_members(row["id"], set())
+    else:
+        objects, groups, table, column = {
+            "service": ("service_objects", "service_groups", "service_group_members", "service_object_id"),
+            "permission": ("permission_objects", "permission_groups", "permission_group_members", "permission_object_id"),
+        }[kind]
+        top = [(what, plane_db.conn.execute("SELECT * FROM %s WHERE name = ? COLLATE NOCASE" % where, (name,)).fetchone())
+               for what, where in (("object", objects), ("group", groups))]
+        members = lambda row: plane_db.conn.execute(
+            "SELECT o.* FROM %s m JOIN %s o ON o.id = m.%s WHERE m.group_id = ?" % (table, objects, column), (row["id"],)).fetchall()
+
+    def version(row):
+        # An address that a Managed Host reports about itself is no change of the definition.
+        return row["id"], 0 if kind == "network" and "type" in row.keys() and row["type"] == "managed_endpoint" else int(row["row_version"])
+    return [(what, version(row), sorted(map(version, members(row))) if what == "group" else [])
+            for what, row in top if row is not None] or None
+
+
+def review_definitions(plane_db, refs) -> dict:
+    """Remember what the selectors shown in a Review mean: ``refs`` are ("network"|"service"|"permission", NAME)."""
+    return {(kind, str(name).casefold()): _definition_versions(plane_db, kind, str(name)) for kind, name in refs if name}
+
+
+def refuse_changed_definitions(plane_db, reviewed: dict) -> None:
+    """First in the write transaction: what was reviewed is what is saved."""
+    from drlink_control_plane import ConcurrencyError
+
+    for (kind, name), before in (reviewed or {}).items():
+        if _definition_versions(plane_db, kind, name) != before:
+            raise ConcurrencyError("'%s' was changed by somebody else since you reviewed it.\nNo changes were applied.\n"
+                                   "Review the current state and try again." % name)
+
+
 def _refuse_group_that_a_rule_cannot_use(plane_db, group_id: str, name: str) -> None:
     """A Rule accepted this group with its earlier members; the new ones have to fit the same places."""
     for field, table in (("source", "rule_sources"), ("destination", "rule_destinations")):
@@ -2916,10 +3136,13 @@ def set_network_object(
     value: Optional[str] = None,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
+    create_only: bool = False,
 ) -> dict:
     from drlink_control_plane import normalize_object_value
 
     name = validate_public_name(name, "Network Object name")
+    if create_only:
+        _refuse_existing(plane_db, "network-object", name)
     existing = plane_db.get_object(name)
     if existing and existing["origin"] == "managed":
         raise ControlPlaneError(
@@ -2996,6 +3219,8 @@ def set_network_object(
         assert_network_public_name_available(plane_db, name, creating="object")
 
         def write_create():
+            assert_network_public_name_available(plane_db, name, creating="object")
+            _refuse_concurrent_creation(plane_db.get_object(name), None)
             oid = _new_id("obj")
             now = utc_now_iso()
             plane_db.conn.execute(
@@ -3022,7 +3247,7 @@ def set_network_object(
         return out
     if type and value is not None:
         return set_network_object(
-            plane_db, name, type=type, value=value, oneshot=True, confirm=confirm
+            plane_db, name, type=type, value=value, oneshot=True, confirm=confirm, create_only=create_only
         )
     raise ControlPlaneError("Interactive Network Object wizard requires a TTY session")
 
@@ -3075,14 +3300,18 @@ def set_network_group(
     members: Optional[list[str]] = None,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
+    create_only: bool = False,
 ) -> dict:
     name = validate_public_name(name, "Network Group name")
+    if create_only:
+        _refuse_existing(plane_db, "network-group", name)
     if oneshot or members is not None:
         if members is None:
             raise ControlPlaneError(
                 cli_error("Network Group is incomplete.", expected="  members")
             )
         member_list = list(members)
+        _refuse_empty_list(plane_db, "network-group", name, "members", member_list)
         existing_pre = plane_db.get_object_group(name)
         impact = referenced_selector_mutation_security_impact(
             plane_db, kind="network-group", name=name, members=member_list
@@ -3228,8 +3457,11 @@ def set_service_object(
     clear_application: bool = False,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
+    create_only: bool = False,
 ) -> dict:
     name = validate_public_name(name, "Service Object name")
+    if create_only:
+        _refuse_existing(plane_db, "service-object", name)
     existing = get_service_object(plane_db, name)
     # Only explicit new application intent supplies defaults. Never infer web
     # semantics from a name or port, or change an existing object's port.
@@ -3345,6 +3577,8 @@ def set_service_object(
         assert_service_public_name_available(plane_db, name, creating="object")
 
         def write_create():
+            assert_service_public_name_available(plane_db, name, creating="object")
+            _refuse_concurrent_creation(get_service_object(plane_db, name), None)
             oid = _new_id("sobj")
             now = utc_now_iso()
             plane_db.conn.execute(
@@ -3749,6 +3983,7 @@ def unset_service_object(plane_db, name: str, *, confirm: Optional[bool] = None)
         "unset service-object %s" % name,
         "delete service object",
         write,
+        expected=_reviewed_row("service_objects", obj),
         impact={
             "kind": "destructive-delete",
             "resource": "Service Object",
@@ -3767,12 +4002,16 @@ def set_service_group(
     members: Optional[list[str]] = None,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
+    create_only: bool = False,
 ) -> dict:
     name = validate_public_name(name, "Service Group name")
+    if create_only:
+        _refuse_existing(plane_db, "service-group", name)
     if not (oneshot or members is not None):
         raise ControlPlaneError("Interactive Service Group wizard requires a TTY session")
     if members is None:
         raise ControlPlaneError(cli_error("Service Group is incomplete.", expected="  members"))
+    _refuse_empty_list(plane_db, "service-group", name, "members", members)
 
     existing_pre = get_service_group(plane_db, name)
     impact = referenced_selector_mutation_security_impact(
@@ -3869,6 +4108,7 @@ def unset_service_group(plane_db, name: str, *, confirm: Optional[bool] = None) 
         "unset service-group %s" % name,
         "delete service group",
         write,
+        expected=_reviewed_row("service_groups", grp),
         impact={
             "kind": "destructive-delete",
             "resource": "Service Group",
@@ -4053,6 +4293,7 @@ def unset_permission_object(plane_db, name: str, *, confirm: Optional[bool] = No
         "unset permission-object %s" % name,
         "delete permission object",
         write,
+        expected=_reviewed_row("permission_objects", obj),
         impact={
             "kind": "destructive-delete",
             "resource": "Permission Object",
@@ -4088,6 +4329,7 @@ def unset_permission_group(plane_db, name: str, *, confirm: Optional[bool] = Non
         "unset permission-group %s" % name,
         "delete permission group",
         write,
+        expected=_reviewed_row("permission_groups", grp),
         impact={
             "kind": "destructive-delete",
             "resource": "Permission Group",
@@ -4106,12 +4348,16 @@ def set_permission_object(
     permissions: Optional[list[str]] = None,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
+    create_only: bool = False,
 ) -> dict:
     name = validate_public_name(name, "Permission Object name")
+    if create_only:
+        _refuse_existing(plane_db, "permission-object", name)
     if not (oneshot or permissions is not None):
         raise ControlPlaneError("Interactive Permission Object wizard requires a TTY session")
     if permissions is None:
         raise ControlPlaneError(cli_error("Permission Object is incomplete.", expected="  permissions"))
+    _refuse_empty_list(plane_db, "permission-object", name, "permissions", permissions)
     cleaned = []
     for p in permissions:
         perm = str(p).strip().lower()
@@ -4183,10 +4429,14 @@ def set_permission_group(
     members: Optional[list[str]] = None,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
+    create_only: bool = False,
 ) -> dict:
     name = validate_public_name(name, "Permission Group name")
+    if create_only:
+        _refuse_existing(plane_db, "permission-group", name)
     if members is None:
         raise ControlPlaneError(cli_error("Permission Group is incomplete.", expected="  members"))
+    _refuse_empty_list(plane_db, "permission-group", name, "members", members)
     _refuse_misleading_permission_name(name, "Permission Group", set())
 
     existing_pre = get_permission_group(plane_db, name)
@@ -4290,6 +4540,12 @@ def _refuse_misleading_permission_name(name: str, kind: str, permissions: set[st
         raise ControlPlaneError(cli_error(
             "'%s' is the name of a permission. A %s of that name would have to hold exactly that permission." % (name, kind),
             next_step="Choose another name"))
+
+
+def shadowed_network_names(plane_db) -> list[str]:
+    """Network Objects and Groups of an earlier release that no Remote Service can use as its destination."""
+    return [row[0] for table in ("objects", "object_groups") for row in plane_db.conn.execute(
+        "SELECT name FROM %s ORDER BY name" % table) if str(row[0]).lower() in THIS_HOST_NAMES]
 
 
 def misleading_permission_names(plane_db) -> list[str]:
@@ -4409,26 +4665,20 @@ def set_access_rule(
     enabled: Optional[bool] = None,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
-    expected_row_version: Optional[int] = None,
     expires: Optional[str] = None,
     expires_restore: bool = False,
+    create_only: bool = False,
 ) -> dict:
     plane = _plane_key(family)
     name = validate_public_name(name, "Rule name")
+    if create_only:
+        _refuse_existing(plane_db, "%s-access" % plane, name)
     existing = plane_db._get_rule(plane, name)
     if expires is not None:
         _validate_rule_expiry_request(
             plane_db, plane, expires, mode=mode,
             action=(existing["action"] if existing is not None else None),
             allow_past=expires_restore,
-        )
-    # F-011: bind the commit to the rule version the operator reviewed.
-    bound_row_version = None
-    if existing is not None:
-        bound_row_version = (
-            int(expected_row_version)
-            if expected_row_version is not None
-            else int(existing["row_version"])
         )
     if oneshot and existing is None:
         missing = []
@@ -4627,17 +4877,11 @@ def set_access_rule(
             expires=None if expires_restore else expires,
         )
 
-    if impact is not None and bound_row_version is not None:
-        impact = dict(impact)
-        impact["expected_row_version"] = bound_row_version
-    expected = None
-    if existing is not None:
-        expected = {"rows": [("policy_rules", existing["id"], bound_row_version)]}
     return plane_db._mutate(
         "set %s-access %s" % (plane, name),
         "set access rule",
         write,
-        expected=expected,
+        expected=_reviewed_row("policy_rules", existing),
         impact=impact,
         confirm=confirm,
     )
@@ -5061,15 +5305,22 @@ def evaluate_selector_policy(
 def _managed_host_group_inventory(plane_db) -> dict:
     # Public Managed Host Group commands own this inventory, not the legacy
     # SQLite client_groups table. Read and validate its current atomic snapshot.
-    from frp_client_registry import load_server_registry, validate_group_invariants
+    from frp_client_registry import load_server_registry
     try:
-        _, _, state = load_server_registry(plane_db.root or "")
+        return _valid_group_inventory(load_server_registry(plane_db.root or "")[2])
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
+
+
+def _valid_group_inventory(state) -> dict:
+    from frp_client_registry import validate_group_invariants
+    try:
         if (not isinstance(state, dict) or state.get("schema_version") != 2
                 or not isinstance(state.get("clients"), dict)
                 or any(not isinstance(c, dict) for c in state["clients"].values())):
             return {}
         return validate_group_invariants(state)
-    except (OSError, ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError):
         return {}
 
 
@@ -5422,8 +5673,11 @@ def set_ai_access_rule(
     confirm: Optional[bool] = None,
     expires: Optional[str] = None,
     expires_restore: bool = False,
+    create_only: bool = False,
 ) -> dict:
     name = validate_public_name(name, "Rule name")
+    if create_only:
+        _refuse_existing(plane_db, "ai-access", name)
     existing = plane_db.conn.execute(
         "SELECT * FROM ai_policy_rules WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()
@@ -5642,15 +5896,18 @@ def set_ai_access_rule(
     # existing selectors remain unchanged. Require the usual reviewed apply.
     if execution is not None and (existing is None or ai_rule_execution(existing) != execution):
         if enabled is not False and (existing is None or enabled is True or bool(existing["enabled"])):
-            impact = {
+            def accounts(binding):
+                return ("No execution accounts" if binding is None else
+                        "Approved nonadministrative host default" if binding=={"mode":"host-default"}
+                        else "Explicit accounts: " + ", ".join(binding["accounts"]))
+            impact = _combined_impact([impact, {
                 "access_broadened": True, "access_narrowed": False,
                 "requires_confirmation": True,
                 "warning": "Review AI Access execution accounts and actual OS authority.",
                 "affected_rules": [name],
-                "before": "Previous execution binding",
-                "after": ("Approved nonadministrative host default" if execution=={"mode":"host-default"}
-                          else "Explicit accounts: " + ", ".join(execution["accounts"])),
-            }
+                "before": accounts(ai_rule_execution(existing) if existing is not None else None),
+                "after": accounts(execution),
+            }])
     return plane_db._mutate(
         "set ai-access %s" % name,
         "set ai access rule",
@@ -5685,6 +5942,7 @@ def unset_ai_access_rule(
         "unset ai-access %s" % name,
         "delete ai access rule",
         write,
+        expected=_reviewed_row("ai_policy_rules", row),
         impact=impact,
         confirm=confirm,
     )
@@ -7178,8 +7436,8 @@ def _service_dependency_status(plane_db, svc_name: str) -> Optional[str]:
 _SERVICE_DEPENDENCY_REASON_PREFIX = "Required Service Object "
 
 
-def _is_recorded_service_dependency_orphan(row, service_reason) -> bool:
-    """True when the row already carries the fail-closed state for its dependency.
+def _is_recorded_dependency_orphan(row, dependency_reason) -> bool:
+    """True when the row already carries the fail-closed state for its Service Object or destination.
 
     S-025-F1: after `system restore` an Agent-owned Remote Service can outlive its
     Service Object (an orphan). The Agent keeps the row DEGRADED/unverified with
@@ -7189,11 +7447,11 @@ def _is_recorded_service_dependency_orphan(row, service_reason) -> bool:
     every heartbeat.
     """
     return bool(
-        service_reason
+        dependency_reason
         and not row["pending_allocation"]
         and str(row["status"] or "").upper() == "DEGRADED"
         and not int(_row_get(row, "runtime_verified") or 0)
-        and str(row["reason"] or "") == service_reason
+        and str(row["reason"] or "") == dependency_reason
     )
 
 
@@ -7750,11 +8008,12 @@ def invalidate_runtime_verification_for_restart(*, root: Optional[str] = None) -
 
 
 def _managed_remote_service_definition(plane, client_id: str, name: str) -> Optional[dict]:
+    """The Port service of this name as its Agent has it; one that is published by hostname is none."""
     row = plane.conn.execute(
         "SELECT s.name,s.enabled,s.public_port,s.public_hostname,m.destination_name,o.name AS service "
         "FROM published_services s LEFT JOIN remote_service_meta m ON m.service_id=s.id "
         "LEFT JOIN service_objects o ON o.id=m.service_object_id "
-        "WHERE s.client_id=? AND s.name=? COLLATE NOCASE AND s.released=0",
+        "WHERE s.client_id=? AND s.name=? COLLATE NOCASE AND s.released=0 AND s.publication_mode='port'",
         (client_id, name),
     ).fetchone()
     if row is None:
@@ -7871,7 +8130,8 @@ def managed_remote_service_failure_explanation(plane, client_id: str, request: d
     return ("The Agent rejected this request. On the Agent, run: show remote-service %s" % name)
 
 
-MANAGED_REQUEST_CAPABILITIES = ("ack_v1", "cancel_v1", "epoch_v1", "hostname_v1")
+# move_v1: gives a Port back that does not come up, so that a hostname service is alone on its name again.
+MANAGED_REQUEST_CAPABILITIES = ("ack_v1", "cancel_v1", "epoch_v1", "hostname_v1", "move_v1")
 
 
 def managed_request_capabilities(plane, client_id: str) -> list[str]:
@@ -7951,9 +8211,11 @@ def managed_remote_service_requests(plane, client_id: str, *, pending_only: bool
             "OR rowid IN (SELECT rowid FROM managed_remote_service_requests WHERE client_id=? "
             "AND status!='PENDING' ORDER BY rowid DESC LIMIT 100)) ORDER BY rowid DESC",
             (client_id, client_id))
+    from drlink_web_publication import opening
+    moves = {record["request"] for record in opening(plane).values()}
     return [{"id": r["id"], "client_id": r["client_id"], "name": r["name"],
              "operation": r["operation"], "desired": json.loads(r["desired_json"]),
-             "expected": json.loads(r["expected_json"]),
+             "expected": json.loads(r["expected_json"]), "move": r["id"] in moves,
              "status": "FAILED" if _managed_request_expired(r) else r["status"],
              "reason": "EXPIRED" if _managed_request_expired(r) else r["reason"], "created_at": r["created_at"],
              "completed_at": r["completed_at"], "delivered": bool(r["delivered_at"]),
@@ -8167,8 +8429,26 @@ def agent_new_web_fqdn_first(plane, name, service, *, catalog=None, fields=()) -
     return catalog_new_web_fqdn_first(catalog, service, fields)
 
 
-def change_pending_web_managed(plane, host, name, fields, *, cancel=False, observed=None, reviewed=None, selector_review=None):
-    """Server-owned reservation, not an Agent application or port request."""
+class WebNameChanged(ControlPlaneError):
+    """The automatic hostname that was reviewed is taken; ``hostname`` is the one that is free now."""
+
+    def __init__(self, message, hostname):
+        super().__init__("%s.\nNo changes were applied." % message.rstrip("."))
+        self.hostname = hostname
+
+
+MOVE_TO_PORT_ON_SERVER = ("Remote Service %s is published by hostname. To use a Port instead, run on the Server:\n"
+                          "  set managed-host <HOST> remote-service %s move start publication port\n\n"
+                          "The hostname keeps working until the Port is verified.\n\nNo changes were applied.")
+
+
+def change_pending_web_managed(plane, host, name, fields, *, cancel=False, observed=None, reviewed=None, selector_review=None,
+                               expected_hostname=None, new_objects=()):
+    """Server-owned reservation, not an Agent application or port request.
+
+    ``expected_hostname`` is the automatic name of the Review: another one raises ``WebNameChanged``.
+    ``new_objects`` (see ``create_new_objects``) are stored together with the publication, or not at all.
+    """
     from frp_control_locks import ExclusiveFileLock, LockTimeout, registry_lock_path
     from frp_server_config import load_config
     from drlink_mgmt_sync import _require_managed_host
@@ -8189,6 +8469,10 @@ def change_pending_web_managed(plane, host, name, fields, *, cancel=False, obser
         raise ControlPlaneError("Authoritative registry configuration unavailable") from exc
     # DNS is asked before the lock: a slow answer must not hold up any Agent.
     name_review = None if cancel else plane.review_web_name(client_id, name, fields.get("hostname"))
+    if name_review is not None:
+        name_review.expected = expected_hostname
+    from drlink_web_names import WebNameTaken
+    from drlink_web_publication import assert_not_moving
     try:
         with ExclusiveFileLock(registry_lock_path(root,registry)):
             try:
@@ -8205,6 +8489,7 @@ def change_pending_web_managed(plane, host, name, fields, *, cancel=False, obser
                    for sid,rec in services.items()):
                 raise ControlPlaneError("Pending FQDN conflicts with existing registry service")
             _require_managed_host(plane,client_id)
+            assert_not_moving(plane, owner_id=client_id, name=name)
             current = pending_web_managed_record(plane,client_id,name)
             epoch = current_server_epoch(plane)
             if reviewed is not None:
@@ -8220,7 +8505,7 @@ def change_pending_web_managed(plane, host, name, fields, *, cancel=False, obser
                     expected_epoch=observed["server_epoch"],
                     origin_contract=any(k in observed for k in WEB_ORIGIN_FIELDS))
             if fields.get("publication","fqdn") != "fqdn":
-                raise ControlPlaneError("FQDN to port migration is not implemented")
+                raise ControlPlaneError((MOVE_TO_PORT_ON_SERVER % (name, name)).replace("<HOST>", str(host)))
             if not current and any(key not in fields for key in ("service","enabled")):
                 raise ControlPlaneError("New FQDN requires service and enabled|disabled; destination defaults to this-host")
             if not current and _managed_remote_service_definition(plane,client_id,name):
@@ -8229,23 +8514,42 @@ def change_pending_web_managed(plane, host, name, fields, *, cancel=False, obser
             expected = {"id":prior.get("id"),"generation":prior.get("generation")}
             destination = fields.get("destination",prior.get("destination","this-host"))
             service = fields.get("service",prior.get("service"))
-            if selector_review is None:
-                from drlink_upgrade_reconcile import resolve_authoritative_remote_target
-                from drlink_mgmt_sync import pending_web_service_review, pending_web_destination_review
-                target = resolve_authoritative_remote_target(plane,destination=destination,
-                    owner_client_id=client_id,service_name=service)
-                selector_review = {"service":pending_web_service_review(target["service_object"]),
-                    "destination":pending_web_destination_review(plane,client_id,destination,resolved=target)}
             origin={k:fields[v] for k,v in WEB_ORIGIN_CLI_FIELDS.items() if v in fields}
-            return plane.reserve_pending_web_publication(client_id,name,
-                destination=destination, service=service, expected_selector=selector_review,
-                origin_fields=origin or None,origin_contract=bool(origin) or any(k in prior for k in WEB_ORIGIN_FIELDS),
-                enabled=fields["enabled"]=="yes" if "enabled" in fields else prior["desired_enabled"],
-                expected_version=expected,expected_epoch=epoch,name_review=name_review,
-                **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),
-                    ("public-scheme","public_scheme"),("tls","tls_mode")) if key in fields})
+
+            def reserve():
+                selector = selector_review
+                if selector is None:
+                    from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+                    from drlink_mgmt_sync import pending_web_service_review, pending_web_destination_review
+                    target = resolve_authoritative_remote_target(plane,destination=destination,
+                        owner_client_id=client_id,service_name=service)
+                    selector = {"service":pending_web_service_review(target["service_object"]),
+                        "destination":pending_web_destination_review(plane,client_id,destination,resolved=target)}
+                return plane.reserve_pending_web_publication(client_id,name,
+                    destination=destination, service=service, expected_selector=selector,
+                    origin_fields=origin or None,origin_contract=bool(origin) or any(k in prior for k in WEB_ORIGIN_FIELDS),
+                    enabled=fields["enabled"]=="yes" if "enabled" in fields else prior["desired_enabled"],
+                    expected_version=expected,expected_epoch=epoch,name_review=name_review,
+                    **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),
+                        ("public-scheme","public_scheme"),("tls","tls_mode")) if key in fields})
+            if not new_objects:
+                return reserve()
+            receipt = {}
+
+            def both():
+                with plane.batch():
+                    create_new_objects(plane, new_objects)
+                    receipt.update(reserve())
+                return {"entity": {"type": "published-service", "id": receipt["id"], "name": receipt["name"]},
+                        "operation": "reserve-fqdn", "after": "Hostname %s; no public port" % receipt["public_hostname"]}
+            plane._mutate("reserve pending web publication %s" % name, "new objects and web publication", both)
+            return receipt
     except LockTimeout as exc:
         raise ControlPlaneError("Authoritative registry busy; retry after the current operation") from exc
+    except ControlPlaneError as exc:
+        if isinstance(exc.__cause__, WebNameTaken):
+            raise WebNameChanged(str(exc.__cause__), exc.__cause__.hostname) from exc
+        raise
 
 
 def _remote_rules_for(plane, client_id: str, destination: str, service: str) -> list[str]:
@@ -8330,10 +8634,23 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
                                  enabled: Optional[bool] = None,
                                  public_hostname=_UNREVIEWED_REMOTE_SERVICE,
                                  delete: bool = False,
-                                 expected_definition=_UNREVIEWED_REMOTE_SERVICE) -> dict:
-    """Queue an explicit Server operator request, without claiming Agent activation."""
+                                 expected_definition=_UNREVIEWED_REMOTE_SERVICE,
+                                 new_objects=(), _to_port: bool = False) -> dict:
+    """Queue an explicit Server operator request, without claiming Agent activation.
+
+    ``new_objects`` (see ``create_new_objects``) are stored together with the request, or not at all.
+    """
     from drlink_mgmt_sync import _require_managed_host
     from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+
+    if new_objects:
+        def both():
+            with plane.batch():
+                create_new_objects(plane, new_objects)
+                return queue_managed_remote_service(
+                    plane, host, name, destination=destination, service=service, enabled=enabled,
+                    public_hostname=public_hostname, delete=delete, expected_definition=expected_definition)
+        return plane._mutate("set managed-host remote-service %s" % name, "new objects and Remote Service request", both)
 
     if detect_cli_role(plane.root) == "agent":
         raise ControlPlaneError(role_error_server_resource("Managed Host Remote Services"))
@@ -8342,10 +8659,15 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
     client_id = client["id"]
 
     def write():
+        nonlocal name
         _require_managed_host(plane, client_id)
         _expire_managed_requests(plane, client_id)
-        if plane.conn.execute("SELECT 1 FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE "
-                "AND publication_mode='fqdn' AND released=0", (client_id,name)).fetchone():
+        stored = plane.conn.execute("SELECT name,publication_mode FROM published_services WHERE client_id=? "
+                                    "AND name=? COLLATE NOCASE AND released=0 ORDER BY created_at, rowid",
+                                    (client_id, name)).fetchone()
+        if stored is not None:
+            name = stored["name"]   # another letter case is the same name
+        if stored is not None and stored["publication_mode"] == "fqdn" and not _to_port:
             raise ControlPlaneError("Pending FQDN publication requires explicit web lifecycle handling")
         if plane.conn.execute(
             "SELECT 1 FROM managed_remote_service_requests "
@@ -8506,7 +8828,8 @@ def _managed_request_publication_valid(plane, client_id: str, row) -> bool:
             valid = (publication is not None and
                      all(publication[k] == want[k] for k in ("target_mode", "target_host", "target_port")) and
                      current["endpoint_port"] is not None and
-                     (expected is None or current["endpoint_port"] == expected["endpoint_port"]) and
+                     # A Port that was still to be allocated is new, not another one.
+                     ((expected or {}).get("endpoint_port") in (None, current["endpoint_port"])) and
                      current["enabled"] == desired["enabled"] and
                      ("public_hostname" not in desired or
                       current.get("public_hostname") == desired.get("public_hostname")) and
@@ -8918,6 +9241,11 @@ def apply_managed_remote_service_requests(plane, requests: list, *, root: Option
                             enabled=desired["enabled"], public_hostname=hostname_arg,
                             oneshot=True, root=actual_root, server_reachable=True, **context)
                         activation_pending = bool(applied.get("activation_failed"))
+                        if activation_pending and request.get("move") is True:
+                            # The hostname serves this name. A Port that does not come up is given back; the operator asks again.
+                            why = str((applied.get("view") or {}).get("reason") or "it did not start")
+                            unset_remote_service_agent(plane, name, root=actual_root, server_reachable=True)
+                            raise ControlPlaneError("The Port was opened and closed again: %s" % why)
                     saved = plane.conn.execute(
                         "SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)
                     ).fetchone()
@@ -9054,38 +9382,37 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
                     service_reason = _service_dependency_status(
                         plane_db, row["service_object"]
                     )
-                    recorded_orphan = _is_recorded_service_dependency_orphan(
-                        row, service_reason)
+                    destination_reason = _destination_dependency_status(
+                        plane_db, row["destination"], root=root,
+                        destination_client_id=_row_get(row, "destination_client_id")
+                    )
+                    # In the order of the full reconciliation, which records it.
+                    dependency_reason = destination_reason or service_reason
+                    recorded_orphan = (
+                        _is_recorded_dependency_orphan(row, dependency_reason)
+                        and not runtime.desired_runtime_drift(plane_db, row["name"], root=root))
                     if (row["pending_allocation"]
                         or (enabled and row["endpoint_port"] is None)
                         or (not enabled and status != "DISABLED"
                             and not recorded_orphan)):
                         stable = False
                         break
-                    destination_reason = _destination_dependency_status(
-                        plane_db, row["destination"], root=root,
-                        destination_client_id=_row_get(row, "destination_client_id")
-                    )
-                    # A missing/invalid Service Object changes desired runtime
-                    # structure and must still fall through to full fail-closed
-                    # reconciliation. A known unreachable destination is
-                    # different: the publication/endpoint is already valid and
-                    # replaying every Remote Service cannot make the target
-                    # listener reachable. Keep that stable DEGRADED projection
-                    # on the signed status-only path so the lifecycle worker
-                    # does not contend with an operator mutation.
+                    # A dependency that went away changes the desired runtime
+                    # structure and must fall through to the full fail-closed
+                    # reconciliation once.
                     if recorded_orphan:
                         # S-025-F1: an orphan already recorded fail-closed is a
                         # stable DEGRADED state. Never delete or retarget it,
-                        # never claim it to the Server (it has no Service
-                        # Object there), and never replay siblings for it.
+                        # never claim it to the Server, and never replay siblings
+                        # for it: that cannot bring its dependency back, but it
+                        # contends with an operator mutation on every round.
                         orphan_keys.add(str(row["name"]).lower())
                         degraded.append({
                             "name": row["name"],
-                            "reason": service_reason,
+                            "reason": dependency_reason,
                         })
                         continue
-                    if service_reason:
+                    if dependency_reason:
                         stable = False
                         break
                     if _is_stale_service_dependency_orphan(row, service_reason):
@@ -9101,28 +9428,6 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
                             plane_db, row["name"], root=root):
                         stable = False
                         break
-                    stable_unreachable = (
-                        destination_reason == DESTINATION_UNREACHABLE_REASON
-                        and enabled
-                        and status == "DEGRADED"
-                        and not bool(row["runtime_verified"])
-                    )
-                    if destination_reason and not stable_unreachable:
-                        stable = False
-                        break
-                    if stable_unreachable:
-                        degraded.append({
-                            "name": row["name"],
-                            "reason": destination_reason,
-                        })
-                        claims.append({
-                            "name": row["name"],
-                            "status": "DEGRADED",
-                            "reason": destination_reason,
-                            "runtime_verified": False,
-                            "endpoint_port": row["endpoint_port"],
-                        })
-                        continue
                     claim_status = status
                     claim_reason = str(row['reason'] or '')
                     if enabled:
@@ -9662,7 +9967,7 @@ def resolve_agent_pending_web_for_edit(plane_db,name):
 
 
 def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=None, reviewed=None, selector_review=None,
-                             prior_selector_review=None, _bundle_effect=False):
+                             prior_selector_review=None, _bundle_effect=False, expected_hostname=None):
     """Online-only reservation changes, isolated from legacy Agent runtime."""
     import drlink_mgmt_sync as mgmt
     import drlink_v24_runtime as runtime
@@ -9680,7 +9985,8 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
                 try:
                     return change_pending_web_agent(plane_db, name, fields,
                         cancel=cancel, observed=observed, reviewed=reviewed, selector_review=selector_review,
-                        prior_selector_review=prior_selector_review, _bundle_effect=_bundle_effect)
+                        prior_selector_review=prior_selector_review, _bundle_effect=_bundle_effect,
+                        expected_hostname=expected_hostname)
                 finally:
                     _agent_synchronize_lock_restore(previous_depth)
         except LockTimeout as exc:
@@ -9728,7 +10034,7 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
             if not current and any(key not in fields for key in ("service","enabled")):
                 raise ControlPlaneError("New FQDN requires service and enabled|disabled; destination defaults to this-host")
             if fields.get("publication","fqdn") != "fqdn":
-                raise ControlPlaneError("FQDN to port migration is not implemented; no changes applied")
+                raise ControlPlaneError(MOVE_TO_PORT_ON_SERVER % (name, name))
             destination = fields.get("destination",prior.get("destination","this-host"))
             service = fields.get("service",prior.get("service"))
             actual_selector = mgmt.pending_web_selector_review(catalog,destination,service)
@@ -9741,11 +10047,18 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
                 origin_contract=bool(origin) or any(k in prior for k in WEB_ORIGIN_FIELDS),
                 enabled=(fields["enabled"]=="yes") if "enabled" in fields else prior["desired_enabled"],
                 expected_publication_version=expected,expected_server_epoch=epoch,
+                # An older Server cannot hold on to the name of the Review.
+                **({"expected_hostname":expected_hostname} if expected_hostname and catalog.get("pendingWebExpectedName") == 1 else {}),
                 **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),
                    ("public-scheme","public_scheme"),("tls","tls_mode"),("assigned-hostname","assigned_hostname")) if key in fields})
     except mgmt.MgmtAmbiguousWriteError:
         if _bundle_effect:
             _record_agent_mgmt_effect(plane_db, {"op":"ambiguous-web","name":name,"root":root})
+        raise
+    except ControlPlaneError as exc:
+        taken = re.search(r"The hostname \S+ was taken meanwhile\. This service would get (\S+) now\. Review it again", str(exc))
+        if taken:
+            raise WebNameChanged(taken.group(0), taken.group(1)) from exc
         raise
     if _bundle_effect:
         acknowledged = _record_pending_web_ack(plane_db, name, epoch, current, result, cancel=cancel, prior_selector=prior_selector)
@@ -9779,7 +10092,11 @@ def set_remote_service_agent(
     _local_validation: bool = False,
     managed_request: Optional[dict] = None,
     allow_legacy_hostname_restore: bool = False,
+    expected_definition=_UNREVIEWED_REMOTE_SERVICE,
+    new_objects=(),
 ) -> dict:
+    """``expected_definition`` is what ``agent_service_definition`` gave for a Review. ``new_objects`` (see
+    ``create_new_objects``) are stored in the transaction of the service: when it is refused, none is left."""
     name = validate_public_name(name, "Remote Service name")
     # Bundle previews execute local CRUD in a rollback-only savepoint. They
     # must not wait on or create the live management lock. This exemption
@@ -9812,6 +10129,8 @@ def set_remote_service_agent(
                         reconcile_existing=False,
                         managed_request=managed_request,
                         allow_legacy_hostname_restore=allow_legacy_hostname_restore,
+                        expected_definition=expected_definition,
+                        new_objects=new_objects,
                     )
                 finally:
                     _agent_synchronize_lock_restore(previous_lock_depth)
@@ -9821,13 +10140,20 @@ def set_remote_service_agent(
                 "Retry after it finishes.\n\nNo changes were applied."
             ) from exc
 
-    if pending_web_agent_record(plane_db,name):
+    _refuse_other_definition(plane_db, name, expected_definition)
+    # The Server that asks for a Port of a service with a hostname has taken it from the list; the copy here may be older.
+    if managed_request is None and pending_web_agent_record(plane_db,name):
         raise ControlPlaneError("Pending FQDN must use the online web publication workflow")
     identity = load_agent_identity(root)
     host_name = identity.get("hostname") or identity.get("label") or "this-host"
     existing = plane_db.conn.execute(
-        "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
+        "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE ORDER BY rowid", (name,)
     ).fetchone()
+    if existing is not None:
+        name = existing["name"]     # another letter case is the same name
+    for item in new_objects or ():
+        if not item.get("reuse"):
+            _refuse_existing(plane_db, item["kind"], item["name"])
     from frp_hostname import normalize_public_hostname_change, preserve_stored_public_hostname
     try:
         desired_hostname = normalize_public_hostname_change(
@@ -10106,6 +10432,9 @@ def set_remote_service_agent(
     if not sobj:
         sobj = get_service_object(plane_db, svc_name)
     if not sobj:
+        sobj = next((dict(item) for item in new_objects or () if item["kind"] == "service-object"
+                     and item["name"].casefold() == str(svc_name).casefold()), None)
+    if not sobj:
         raise ControlPlaneError(
             "ERROR:\nService Object '%s' is not available in the local synchronized catalog.\n\n"
             "No changes were applied.\n\n"
@@ -10374,6 +10703,9 @@ def set_remote_service_agent(
         # Nested helpers (set_published_service) also call _mutate; run them as batch
         # participants of this outer transaction.
         with plane_db.batch():
+            create_new_objects(plane_db, new_objects)
+            # An earlier release stored a second row for the same name in another letter case.
+            plane_db.conn.execute("DELETE FROM agent_remote_services WHERE name = ? COLLATE NOCASE AND name <> ?", (name, name))
             if (
                 server_reachable
                 and not live_mgmt
@@ -10824,7 +11156,22 @@ def _probe_tcp(host: str, port: int, timeout: float = 0.2) -> bool:
         return False
 
 
-def unset_remote_service_agent(plane_db, name: str, *, root: Optional[str] = None, server_reachable: bool = True, managed_request: Optional[dict] = None) -> dict:
+def agent_service_definition(plane_db, name: str) -> Optional[dict]:
+    """What a Review or question shows of a Remote Service of this Agent; None when there is none."""
+    row = plane_db.conn.execute(
+        "SELECT destination, destination_client_id, service_object, enabled, public_hostname, delete_pending "
+        "FROM agent_remote_services WHERE name = ? COLLATE NOCASE ORDER BY rowid", (name,)).fetchone()
+    return None if row is None else dict(row)
+
+
+def _refuse_other_definition(plane_db, name: str, expected) -> None:
+    if expected is not _UNREVIEWED_REMOTE_SERVICE and agent_service_definition(plane_db, name) != expected:
+        from drlink_control_plane import CHANGED_SINCE_REVIEW, ConcurrencyError
+        raise ConcurrencyError(CHANGED_SINCE_REVIEW)
+
+
+def unset_remote_service_agent(plane_db, name: str, *, root: Optional[str] = None, server_reachable: bool = True,
+                               managed_request: Optional[dict] = None, expected_definition=_UNREVIEWED_REMOTE_SERVICE) -> dict:
     name = validate_public_name(name, "Remote Service name")
     if not getattr(plane_db, "_batch_mode", False) and not _agent_synchronize_lock_held():
         import drlink_v24_runtime as runtime
@@ -10835,11 +11182,13 @@ def unset_remote_service_agent(plane_db, name: str, *, root: Optional[str] = Non
                                    timeout=float(os.environ.get("DRLINK_SYNCHRONIZE_LOCK_TIMEOUT") or 180)):
                 depth = _agent_synchronize_lock_enter()
                 try:
-                    return unset_remote_service_agent(plane_db, name, root=root, server_reachable=server_reachable, managed_request=managed_request)
+                    return unset_remote_service_agent(plane_db, name, root=root, server_reachable=server_reachable, managed_request=managed_request,
+                                                      expected_definition=expected_definition)
                 finally:
                     _agent_synchronize_lock_restore(depth)
         except LockTimeout as exc:
             raise ControlPlaneError("Another Agent synchronization is in progress. Retry after it finishes.") from exc
+    _refuse_other_definition(plane_db, name, expected_definition)
     if pending_web_agent_record(plane_db,name):
         raise ControlPlaneError("Pending FQDN must use the online web publication workflow")
     existing = plane_db.conn.execute(

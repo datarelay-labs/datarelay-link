@@ -2,6 +2,7 @@
 """Regression for public admin object concurrency and stale Bundle review UX."""
 from __future__ import annotations
 
+import contextlib
 import tempfile
 import threading
 import unittest
@@ -96,6 +97,114 @@ class AdminConcurrencyUxTests(unittest.TestCase):
         self.assertIn("Base revision: %d" % prior, stale)
         self.assertIn("Current revision: %d" % current, stale)
         self.assertIn("No changes were applied", stale)
+
+    def test_a_new_definition_never_replaces_one_that_exists(self):
+        plane = self.plane
+        v24.set_service_object(plane, "web", type="tcp", port=80, oneshot=True)
+        v24.set_permission_object(plane, "ro", permissions=["file-read"], oneshot=True)
+        cases = (
+            (v24.set_network_object, "e2e-race", {"type": "ip", "value": "192.0.2.99"}),
+            (v24.set_network_group, "ng", {"members": ["e2e-race"]}),
+            (v24.set_service_object, "web", {"type": "tcp", "port": 8080}),
+            (v24.set_service_group, "sg", {"members": ["web"]}),
+            (v24.set_permission_object, "ro", {"permissions": ["command-exec"]}),
+            (v24.set_permission_group, "pg", {"members": ["ro"]}),
+        )
+        for setter, name, fields in cases:
+            with self.subTest(name=name):
+                if name.endswith("g"):
+                    setter(plane, name, oneshot=True, create_only=True, **fields)
+                before = plane.current_revision()
+                for scope in (plane.batch, contextlib.nullcontext):
+                    with self.assertRaisesRegex(ConcurrencyError, "somebody else created it"), scope():
+                        setter(plane, name.upper(), oneshot=True, create_only=True, **fields)
+                self.assertEqual(plane.current_revision(), before)
+
+    def test_new_objects_and_the_change_that_needs_them_are_one_transaction(self):
+        plane, before = self.plane, self.plane.current_revision()
+        drafts = [{"kind": "network-object", "name": "lan", "type": "ip", "value": "192.0.2.50"},
+                  {"kind": "network-group", "name": "lans", "members": ["lan", "e2e-race"]},
+                  {"kind": "network-object", "name": "e2e-race", "type": "ip", "value": "192.0.2.10", "reuse": True}]
+
+        def together(objects, fail=False):
+            with plane.batch():
+                v24.create_new_objects(plane, objects)
+                if fail:
+                    raise RuntimeError("the primary change was refused")
+            return {"operation": "create"}
+        with self.assertRaisesRegex(Exception, "the primary change was refused"):
+            plane._mutate("test", "test", lambda: together(drafts, fail=True))
+        with self.assertRaises(ConcurrencyError):
+            plane._mutate("test", "test", lambda: together([dict(drafts[2], value="192.0.2.11")]))
+        self.assertEqual((plane.current_revision(), plane.get_object("lan"), plane.get_object_group("lans")), (before, None, None))
+        plane._mutate("test", "test", lambda: together(drafts))
+        self.assertEqual(plane.current_revision(), before + 1)
+        self.assertIsNotNone(plane.get_object_group("lans"))
+        with self.assertRaisesRegex(Exception, "only together"):
+            v24.create_new_objects(plane, drafts)
+
+    def test_what_a_review_showed_is_what_its_selectors_still_mean(self):
+        plane = self.plane
+        v24.set_network_group(plane, "ng", members=["e2e-race"], oneshot=True)
+        v24.set_service_object(plane, "web", type="tcp", port=80, oneshot=True)
+        v24.set_permission_object(plane, "ro", permissions=["file-read"], oneshot=True)
+        v24.set_permission_group(plane, "team", members=["ro"], oneshot=True)
+        reviewed = v24.review_definitions(plane, [("network", "ng"), ("service", "web"), ("permission", "team"),
+                                                  ("network", "a-draft"), ("network", v24.SERVER_SELF_TARGET), ("service", None)])
+        v24.refuse_changed_definitions(plane, reviewed)
+        for change in (lambda: v24.set_network_object(plane, "e2e-race", value="192.0.2.99", oneshot=True),
+                       lambda: v24.set_service_object(plane, "web", port=8080, oneshot=True),
+                       lambda: v24.set_permission_object(plane, "ro", permissions=["file-read", "file-write"], oneshot=True),
+                       lambda: v24.set_network_object(plane, "a-draft", type="ip", value="192.0.2.7", oneshot=True)):
+            fresh = v24.review_definitions(plane, reviewed)
+            change()
+            with self.assertRaisesRegex(ConcurrencyError, "since you reviewed it"):
+                v24.refuse_changed_definitions(plane, fresh)
+
+    def test_an_object_and_a_group_of_one_name_cannot_be_created_at_once(self):
+        """The other one is stored after the first look and before the write."""
+        original = ControlPlane._mutate
+
+        def late(plane, command, *args, **kwargs):
+            other = ControlPlane(self.tmp.name)
+            with mock.patch.object(ControlPlane, "_mutate", original):
+                if command.startswith("set network-object dup"):
+                    v24.set_network_group(other, "dup", members=["e2e-race"], oneshot=True)
+                else:
+                    v24.set_service_group(other, "dup", members=["web"], oneshot=True)
+            other.close()
+            return original(plane, command, *args, **kwargs)
+        v24.set_service_object(self.plane, "web", type="tcp", port=80, oneshot=True)
+        with mock.patch.object(ControlPlane, "_mutate", late):
+            with self.assertRaisesRegex(Exception, "already used by a Network Group"):
+                v24.set_network_object(self.plane, "dup", type="ip", value="192.0.2.5", oneshot=True)
+            with self.assertRaisesRegex(Exception, "already used by a Service Group"):
+                v24.set_service_object(self.plane, "dup", type="tcp", port=81, oneshot=True)
+        self.assertIsNone(self.plane.get_object("dup"))
+
+    def test_an_empty_list_empties_nothing(self):
+        plane = self.plane
+        v24.set_service_object(plane, "web", type="tcp", port=80, oneshot=True)
+        v24.set_permission_object(plane, "ro", permissions=["file-read"], oneshot=True)
+        for setter, name, field, members in ((v24.set_network_group, "ng", "members", ["e2e-race"]), (v24.set_service_group, "sg", "members", ["web"]),
+                                             (v24.set_permission_group, "pg", "members", ["ro"]), (v24.set_permission_object, "ro", "permissions", ["file-read"])):
+            setter(plane, name, oneshot=True, **{field: members})
+            before = plane.current_revision()
+            with self.assertRaisesRegex(Exception, "The value of %s is empty" % field):
+                setter(plane, name, oneshot=True, **{field: []})
+            self.assertEqual(plane.current_revision(), before)
+
+    def test_a_name_that_means_the_host_itself_is_no_network_object(self):
+        for name in ("this-host", "Self", "this_host"):
+            with self.assertRaisesRegex(Exception, "means the Managed Host itself"):
+                v24.set_network_object(self.plane, name, type="ip", value="203.0.113.50", oneshot=True)
+            with self.assertRaisesRegex(Exception, "means the Managed Host itself"):
+                v24.set_network_group(self.plane, name, members=["e2e-race"], oneshot=True)
+        self.assertEqual(v24.shadowed_network_names(self.plane), [])
+        self.plane.conn.execute("UPDATE objects SET name='self' WHERE name='e2e-race'")
+        self.plane.conn.commit()
+        self.assertEqual(v24.shadowed_network_names(self.plane), ["self"])
+        v24.unset_network_object(self.plane, "self", confirm=True)     # one of an earlier release can go
 
 
 if __name__ == "__main__":

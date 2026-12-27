@@ -383,7 +383,9 @@ def live_status(config, invocation):
         for p in (path,path.parent):
             st=p.lstat()
             if p.is_symlink() or st.st_uid!=os.geteuid() or st.st_mode&0o077:return None
-        s=json.loads(path.read_text());updated=max(s['updated'],path.stat().st_mtime)
+        # The age of the file alone counts: it is renewed every second, while the time inside is the one of the
+        # last change and lies in the future for as long as the clock was set back.
+        s=json.loads(path.read_text());updated=path.stat().st_mtime
         if s['invocation']!=invocation or not invocation or not 0<=time.time()-updated<3:return None
         if not s['start'] or process_start(s['pid'])!=s['start']:return None
         if s['config_hash']!=digest(config.read_text()):return None

@@ -1714,18 +1714,28 @@ A name whose DNS is wrong affects no other name, Agent or Port.
 the new one is verified from outside. Then the old one is withdrawn. Setting the old name again takes the change back.
 Until then the old name stays reserved. Nothing else is restarted.
 
-### Move a Port service to a hostname
+### Move a service between a Port and a hostname
 
 ```text
 set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]
+set managed-host <HOST> remote-service <NAME> move start publication port
 show managed-host <HOST> remote-services moves
 set managed-host <HOST> remote-service <NAME> move finish
 set managed-host <HOST> remote-service <NAME> move cancel
 ```
 
-After `start` both the Port and the hostname work. `finish` is refused until the hostname is verified from outside; it
-then releases the Port once the Agent has removed it, and the hostname keeps its connections. `cancel` withdraws the
-hostname and leaves the Port as it was, also after a `finish` that the Agent has not received yet.
+The old address works until the new one is verified, in both directions. The service keeps its identity, its destination
+and the Remote Access Rules that apply to it.
+
+To a hostname: after `start` both the Port and the hostname work. `finish` is refused until the hostname is verified
+from outside; it then releases the Port once the Agent has removed it, and the hostname keeps its connections. `cancel`
+withdraws the hostname and leaves the Port as it was, also after a `finish` that the Agent has not received yet.
+
+To a Port: after `start` the Agent opens a Port of the pool; until it has done so only the hostname works. When the Agent
+cannot do it, `moves` shows why and `start` asks again. `finish` is refused until the Port is verified: the Agent confirms
+it, and this Server gets an answer of the service through it, or the policy has just let a visitor in where it does not
+let this Server in. It then withdraws the hostname. `cancel` keeps the hostname, and the Agent removes the Port. An Agent
+of an earlier 2.4 build has to be updated first.
 
 ### Certificates
 
@@ -4100,6 +4110,10 @@ A rollback or restore that broadens access must not bypass security-impact confi
 ---
 
 # 73. Security-impact confirmation
+
+An answer belongs to the state that its question showed. When somebody else changes the same definition, or anything that
+the question was about, before `y` is entered, nothing is changed and the command says so. One question shows every effect
+of one command.
 
 Changes that broaden access should be called out clearly.
 

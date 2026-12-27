@@ -285,25 +285,17 @@ def _server_dr_restore(path: str) -> int:
 
 
 def _run(fn, *args, **kwargs):
+    plane = getattr(fn, "__self__", None) or args[0]
+    read_from = plane.current_revision()
     try:
         return fn(*args, **kwargs)
     except ConfirmationRequired as exc:
         if _confirm_from_stdin(str(exc)):
-            kwargs = dict(kwargs)
-            kwargs["confirm"] = True
-            # F-011: carry the reviewed row version into the confirmed retry so
-            # an edit committed during the prompt is rejected, not overwritten.
-            reviewed = (getattr(exc, "impact", None) or {}).get("expected_row_version")
-            if reviewed is not None and "expected_row_version" not in kwargs:
-                import inspect
-
-                try:
-                    accepts = "expected_row_version" in inspect.signature(fn).parameters
-                except (TypeError, ValueError):
-                    accepts = False
-                if accepts:
-                    kwargs["expected_row_version"] = int(reviewed)
-            return fn(*args, **kwargs)
+            # y answers this question only: what somebody else changed meanwhile is refused, not overwritten.
+            # A Bundle plan has a review of its own (its source revision).
+            if exc.review is not None:
+                exc.review.revision = read_from
+            return fn(*args, **dict(kwargs, confirm=exc.review or True))
         sys.stdout.write("Cancelled.\nNo changes were applied.\n")
         return {"cancelled": True}
     except (ConcurrencyError, ControlPlaneError):
