@@ -226,7 +226,12 @@ python3 "$REVOKE" "$REV_P" >/dev/null
 pass "PENDING_REVOKE"
 
 seed_manual cccccccccccccccc bound ''
-python3 "$REVOKE" cccccccccccccccc >/dev/null 2>"$WORK/rev-bound.err" || true
+python3 "$REVOKE" cccccccccccccccc >/dev/null || fail "BOUND_REVOKE refused"
+python3 - "$TREE/var/lib/drlink/enrollments/cccccccccccccccc.json" <<'PY' || fail "BOUND_REVOKE not recorded"
+import json, sys
+record = json.load(open(sys.argv[1]))
+assert record["bound_machine_id"] and record["revoked_at"], record
+PY
 pass "BOUND_REVOKE"
 
 seed_manual dddddddddddddddd expired '2026-07-01T00:00:00Z'
@@ -422,9 +427,6 @@ python3 - "$TREE" <<'PY'
 import json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-audit = root / 'var/log/drlink/audit.log'
-# Ensure audit path exists for try_emit
-audit.parent.mkdir(parents=True, exist_ok=True)
 # Seed a completed terminal with a lookalike secret and purge it
 eid = '1515151515151515'
 rec = {
@@ -439,21 +441,15 @@ rec = {
 (root / 'var/lib/drlink/enrollments' / (eid + '.json')).write_text(json.dumps(rec) + '\n')
 PY
 python3 "$PURGE" enrollment 1515151515151515 >/dev/null
-python3 - "$TREE" <<'PY'
-import sys
+python3 - "$TREE" <<'PY' || fail "AUDIT"
+import json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-text = ''
-for path in root.glob('var/log/**/*'):
-    if path.is_file():
-        text += path.read_text(encoding='utf-8', errors='replace')
-# Also check common audit locations under test root
-for rel in ('var/log/drlink/audit.log', 'var/lib/drlink/audit.log'):
-    p = root / rel
-    if p.is_file():
-        text += p.read_text(encoding='utf-8', errors='replace')
-forbidden = ['deadbeef' * 8, 'bt1.', 'zt1.']
-for item in forbidden:
+text = (root / 'var/log/drlink/audit.jsonl').read_text(encoding='utf-8')
+purged = [event for event in map(json.loads, text.splitlines())
+          if event['event'] == 'enrollment.purged' and event['details'].get('enrollment_id') == '1515151515151515']
+assert len(purged) == 1, 'FAIL AUDIT: the purge is not in the audit log'
+for item in ('deadbeef' * 8, 'bt1.', 'zt1.'):
     if item in text:
         raise SystemExit('FAIL AUDIT_SECRET_REDACTION found %r' % item)
 print('PASS AUDIT_SECRET_REDACTION')

@@ -145,7 +145,7 @@ assert d['hostname']=='dp-example'
 assert 'ssh' in d['services']
 assert d['services']['ssh']['remote_port']==18200
 assert d['services']['ssh']['enabled'] is True
-assert 'token' not in json.dumps(d).lower() or 'frp_server' in d
+assert 'token' not in json.dumps(d).lower()
 for bad in ('token_ciphertext','enrollment_code','enrollment_secret','server_token','auth.token'):
     assert bad not in json.dumps(d)
 PY
@@ -526,9 +526,8 @@ assert d['services']['ssh']['enabled'] is False
 assert d['services']['grafana']['enabled'] is False
 assert d['services']['ssh']['remote_port']
 assert d['services']['grafana']['remote_port']
-# No enabled proxy stanzas for those services
-assert 'name = "ssh"' not in toml
-assert 'name = "grafana"' not in toml
+assert 'serverAddr' in toml, toml
+assert '[[proxies]]' not in toml, toml
 PY
 # Re-enable one service from management-only
 CAND="$WORKDIR/cand-from-mgmt.json"
@@ -541,7 +540,8 @@ Path(sys.argv[2]).write_text(json.dumps(d, indent=2, sort_keys=True)+'\n')
 PY
 export FRP_CLIENT_CANDIDATE="$CAND"
 "$ROOT/tools/frp-client" apply >"$WORKDIR/from-mgmt.out" 2>"$WORKDIR/from-mgmt.err" || fail "0->1 apply failed"
-grep -q 'ssh' "$TREE/etc/frp/frpc.toml" || fail "ssh proxy missing after re-enable from management-only"
+[[ "$(grep '^name = ' "$TREE/etc/frp/frpc.toml")" == 'name = "dp-example-aabbccdd-ssh"' ]] \
+  || fail "re-enable from management-only must bring back the ssh proxy only"
 pass "management-only 1->0 and 0->1 service transitions"
 
 # Invalid signed/auth path: bad enrollment on a legacy client

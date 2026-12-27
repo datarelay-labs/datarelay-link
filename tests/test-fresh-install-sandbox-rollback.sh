@@ -188,7 +188,8 @@ case "$cmd" in
     if [[ ! -f "${STATE}/${unit}.load" ]]; then
       exit 1
     fi
-    echo inactive >"${STATE}/${unit}.active"
+    # Like systemd: a failed unit becomes inactive, a running one goes on.
+    ! grep -qx failed "${STATE}/${unit}.active" || echo inactive >"${STATE}/${unit}.active"
     exit 0
     ;;
   stop)
@@ -322,26 +323,39 @@ if grep -q 'RECOVERY_REQUIRED=YES' "$WORKDIR/start-fail.out" "$WORKDIR/start-fai
 fi
 [[ ! -f "$FAIL/var/lib/drlink/server-update-pending.json" ]] \
   || fail "successful rollback left pending marker"
-[[ ! -f "$FAIL/etc/systemd/system/drlink-server.service" ]] || fail "frps unit remained"
+[[ ! -f "$FAIL/etc/systemd/system/drlink-server.service" ]] || fail "drlink-server unit remained"
 [[ ! -f "$FAIL/etc/systemd/system/drlink-allocator.service" ]] || fail "allocator unit remained"
 [[ ! -f "$FAIL/etc/systemd/system/drlink-frontend.service" ]] || fail "frontend unit remained"
-if grep -E '^stop (frps|drlink-allocator|drlink-frontend)(\.service)?$' "$WORKDIR/sys-absent.log"; then
+if grep -E '^stop (drlink-server|drlink-allocator|drlink-frontend)(\.service)?$' "$WORKDIR/sys-absent.log"; then
   fail "rollback stopped a previously absent unit: $(cat "$WORKDIR/sys-absent.log")"
 fi
-python3 - "$STATE" <<'PY' || fail "product unit left active after rollback"
-from pathlib import Path
-import sys
-state = Path(sys.argv[1])
-for unit in ("drlink-server.service", "drlink-allocator.service", "drlink-frontend.service"):
-    active = (state / (unit + ".active")).read_text(encoding="utf-8").strip()
-    if active == "active":
-        raise SystemExit(unit)
-PY
-# Test-mode install does not bind host ports; absence of active units is the
-# listener/process restoration check for this fixture.
 pass "ALLOCATOR_START_FAILURE_FRESH_INSTALL"
 pass "ABSENT_UNIT_ROLLBACK"
 pass "PENDING_CLEARED_AFTER_SUCCESSFUL_ROLLBACK"
+
+# The Server starts, then the Allocator does not: the rollback stops the Server again.
+STARTED="$WORKDIR/started-then-fail"
+mkdir -p "$STARTED"
+STATE="$WORKDIR/state-started"
+seed_absent_units "$STATE"
+export FRP_SERVER_TEST_ROOT="$STARTED" FRP_MOCK_SYSTEMCTL_STATE="$STATE" FRP_MOCK_SYSTEMCTL_LOG="$WORKDIR/sys-started.log"
+if (
+  frp_server_restart_unit() {
+    "$FRP_INSTALL_TXN_HOOK_SYSTEMCTL" restart "$1.service"
+    [[ "$1" != drlink-allocator ]]
+  }
+  frp_server_main
+) >"$WORKDIR/started.out" 2>"$WORKDIR/started.err"; then
+  fail "an Allocator that does not start should fail the installation"
+fi
+grep -q '^restart drlink-server.service$' "$WORKDIR/sys-started.log" || fail "drlink-server was never started"
+if grep -q 'UPGRADE_ROLLBACK=FAIL' "$WORKDIR/started.out" "$WORKDIR/started.err"; then
+  cat "$WORKDIR/started.err" >&2
+  fail "rollback of started services reported FAIL"
+fi
+for unit in drlink-server drlink-allocator; do
+  [[ "$(cat "$STATE/$unit.service.active")" == inactive ]] || fail "$unit still runs after the rollback"
+done
 pass "NO_PRODUCT_UNIT_ACTIVE_AFTER_ROLLBACK"
 
 # 10. Genuine rollback failure retains the pending marker.

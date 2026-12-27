@@ -66,33 +66,24 @@ aspec = importlib.util.spec_from_file_location(
 alloc_mod = importlib.util.module_from_spec(aspec)
 aspec.loader.exec_module(alloc_mod)
 
-class FakeAlloc:
-    cfg = dict(cfg)
-    # Force every non-infra port "unavailable" except 6001, but protect 6102.
-    def protected_ports(self):
-        return alloc_mod.infrastructure_protected_ports(self.cfg)
-
-# Simulate allocate_port skipping protected even when unbound.
-used = set()
-a = FakeAlloc()
-# Patch port_is_available to always True so only protected/used matter.
-orig = alloc_mod.port_is_available
+allocator = object.__new__(alloc_mod.Allocator)
+allocator.cfg = dict(cfg, egress_listen_port=6080)
+# The host's own ports play no part here: only used and protected ports refuse one.
 alloc_mod.port_is_available = lambda port: True
+assert allocator.allocate_port(set(), start=6080, end=6081) == 6081
 try:
-    # Exhaust range except leave 6080 free — but if egress were 6080 it must skip.
-    a.cfg["egress_listen_port"] = 6080
-    protected = a.protected_ports()
-    assert 6080 in protected
-    port = None
-    start, end = 6000, 6098
-    for candidate in range(start, end + 1):
-        if candidate in used or candidate in protected:
-            continue
-        port = candidate
-        break
-    assert port is not None and port != 6080
-finally:
-    alloc_mod.port_is_available = orig
+    port = allocator.allocate_port({6081}, start=6080, end=6081)
+except alloc_mod.PortRangeExhausted:
+    pass
+else:
+    raise SystemExit("the Internet Access port %s was given to a Remote Service" % port)
+allocator.cfg = dict(cfg)
+for infrastructure in (6099, 6101, 6102):
+    try:
+        port = allocator.allocate_port(set(), start=infrastructure, end=infrastructure)
+    except alloc_mod.PortRangeExhausted:
+        continue
+    raise SystemExit("infrastructure port %s was given to a Remote Service" % port)
 
 print("EGRESS_PORT_NOT_IN_SERVICE_POOL=PASS")
 print("INFRASTRUCTURE_PORTS_RESERVED=PASS")

@@ -115,20 +115,22 @@ pass MENU_DOMAIN_ORIENTED
 FLAG_HITS="$(python3 - <<'PY'
 import sys
 sys.path.insert(0,"lib")
+import frp_cli_catalog as c
 import frp_ctl_grammar as g
-lines = [
-    "create enrollment ",
-    "create enrollment --",
-    "show managed-hosts ",
-    "update product ",
-    "doctor ",
-]
-bad=[]
-for line in lines:
-    for c in g.completion_candidates(line, "server", ["24cd7856"], {}, [], trailing=True):
-        if str(c).startswith("-"):
-            bad.append((line, c))
-print("\n".join("%s -> %s" % item for item in bad))
+bad = []
+seen = 0
+for role in ("server", "client"):
+    for command in c.COMMANDS:
+        if command.get("hidden") or not c.role_allows(command["roles"], role):
+            continue
+        path = " ".join(command["path"])
+        for line, trailing in ((path, False), (path + " ", True), (path + " -", False), (path + " --", False)):
+            found = g.completion_candidates(line, role, ["24cd7856"], {}, [], trailing=trailing)
+            seen += len(found)
+            bad += [(role, line, name) for name in found if str(name).startswith("-")]
+if seen < 100:
+    bad.append(("completion returned only %d candidates" % seen,))
+print("\n".join(" -> ".join(item) for item in bad))
 PY
 )"
 [[ -z "$FLAG_HITS" ]] || fail "public flag completion: $FLAG_HITS"

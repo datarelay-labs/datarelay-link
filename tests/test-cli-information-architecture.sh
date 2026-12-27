@@ -165,15 +165,16 @@ print("ok")
 PY
 pass NAVIGATION_LEAVES_USE_CANONICAL_DRLINK
 
-if grep -nE 'frpctl_nav_workflow|frpctl_nav_dispatch' tools/frpctl >/dev/null; then
-  ! grep -E 'frpctl_run frp-(clients|enrollments|egress|groups|access|backup)( |$)' tools/frpctl \
-    | grep -v '^[[:space:]]*#' \
-    | grep -E 'frpctl_nav_|server_menu|client_menu' >/dev/null \
-    || true
-fi
-# Menu walker must not shell out to backend names as leaf targets.
-! grep -n "frpctl_run frp-" tools/frpctl | grep -E 'nav_workflow|nav_dispatch' \
-  || fail "MENU_BACKEND_BYPASS"
+# The menu walker reaches a tool only through frpctl_dispatch, which checks the role and asks for confirmation.
+python3 - <<'PY' || fail "MENU_BACKEND_BYPASS"
+import re
+bodies = dict(re.findall(r"(?ms)^(frpctl_nav_\w+)\(\) \{\n(.*?)^\}$", open("tools/frpctl", encoding="utf-8").read()))
+for name in ("frpctl_nav_workflow", "frpctl_nav_dispatch_command", "frpctl_nav_loop"):
+    assert "frpctl_dispatch" in bodies[name] or "frpctl_nav_workflow" in bodies[name], "%s was not read" % name
+direct = ["%s: %s" % (name, line.strip()) for name, body in sorted(bodies.items()) for line in body.splitlines()
+          if not line.lstrip().startswith("#") and re.search(r"\bfrpctl_run\b|(?<![\w-])frp-[a-z]", line)]
+assert not direct, direct
+PY
 pass MENU_BACKEND_BYPASS_NO
 
 # --- Public command discovery parity ---

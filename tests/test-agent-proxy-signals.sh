@@ -158,7 +158,7 @@ bash -c '
   frp_client_proxy_abort py "$WORK" state token
   [[ -f "$mark" ]] || exit 41
   [[ -f "$log" ]] || exit 42
-  ! grep -q finish "$log"
+  ! grep -q finish "$log" || exit 43
 ' bash "$PROXY_SIGNAL_SOURCE" "$RECOVERY_FAIL_MARK" "$RECOVERY_FAIL_LOG"
 [[ -f "$RECOVERY_FAIL_MARK" ]] || { echo "FAIL failed recover removed .previous" >&2; exit 1; }
 [[ -f "$RECOVERY_FAIL_LOG" ]] || { echo "FAIL failed recover log is missing" >&2; exit 1; }

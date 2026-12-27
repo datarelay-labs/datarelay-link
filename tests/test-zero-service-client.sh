@@ -147,7 +147,7 @@ mkdir -p "$FRP_CLIENT_TEST_ROOT/etc/frp"
 . "$ROOT/lib/frp-client-common.sh"
 render_frpc_toml "$WORK/frpc.toml" example.test 7000 token host-zero "$WORK/empty.json" tcp
 grep -q 'serverAddr = "example.test"' "$WORK/frpc.toml"
-! grep -q '^\[\[proxies\]\]' "$WORK/frpc.toml"
+! grep -q '^\[\[proxies\]\]' "$WORK/frpc.toml" || { echo "FAIL a proxy without a service" >&2; exit 1; }
 frp_write_client_state "$WORK/state.json" https://example.test/enroll example.test 7000 \
   zero-host machine-zero host-zero "$WORK/empty.json" tcp
 python3 - "$WORK/state.json" <<'PY'

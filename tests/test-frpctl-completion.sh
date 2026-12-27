@@ -402,10 +402,16 @@ if not wait_prompt():
     os.write(2, b"PTY: no initial prompt\n" + bytes(buf[-400:]))
     raise SystemExit(1)
 
-os.write(fd, b"show managed-hosts\r")
-if not wait_prompt():
-    os.write(2, b"PTY: no prompt after first command\n" + bytes(buf[-400:]))
-    raise SystemExit(1)
+def enter(line, what):
+    """Send `line` and Enter; what the command printed, without the line itself."""
+    start = len(buf)
+    os.write(fd, line + b"\r")
+    if not wait_prompt():
+        os.write(2, b"PTY: no prompt after " + what + b"\n" + bytes(buf[-400:]))
+        raise SystemExit(1)
+    return strip_ansi(bytes(buf[start:])).replace(b"\r", b"").replace(b"\x00", b"").split(b"\n", 1)[-1]
+
+hosts_output = enter(b"show managed-hosts", b"first command")
 before = len(buf)
 os.write(fd, b"\x1b[A")  # Up
 read_more(1.0)
@@ -413,37 +419,25 @@ recalled = bytes(buf[before:])
 if b"show managed-hosts" not in recalled:
     os.write(2, b"PTY: up-arrow did not recall show managed-hosts\n" + recalled)
     raise SystemExit(1)
-
-os.write(fd, b"\r")
-if not wait_prompt():
-    os.write(2, b"PTY: no prompt after recalled command\n" + bytes(buf[-400:]))
-    raise SystemExit(1)
-if buf.count(b"show managed-hosts") < 2:
-    os.write(2, b"PTY: recalled command did not rerun\n" + bytes(buf[-400:]))
+rerun = enter(b"", b"recalled command")
+if rerun != hosts_output:
+    os.write(2, b"PTY: recalled command did not rerun\n" + rerun)
     raise SystemExit(1)
 
-os.write(fd, b"system version\r")
-if not wait_prompt():
-    os.write(2, b"PTY: no prompt after system version\n" + bytes(buf[-400:]))
+version_output = enter(b"system version", b"system version")
+if version_output == hosts_output:
+    os.write(2, b"PTY: the two commands cannot be told apart\n" + version_output)
     raise SystemExit(1)
-before = len(buf)
 os.write(fd, b"\x1b[A")  # version
 read_more(0.4)
 os.write(fd, b"\x1b[A")  # clients
 read_more(0.4)
 os.write(fd, b"\x1b[B")  # back to version
 read_more(0.6)
-os.write(fd, b"\r")
-if not wait_prompt():
-    os.write(2, b"PTY: no prompt after down-arrow command\n" + bytes(buf[-400:]))
+landed = enter(b"", b"down-arrow command")
+if landed != version_output:
+    os.write(2, b"PTY: down-arrow did not land on system version\n" + landed)
     raise SystemExit(1)
-# The last executed command after down should be system version, not a second extra clients-only path.
-text = bytes(buf)
-if text.count(b"Data Relay Link:") + text.count(b"Project version") + text.count(b"Role") < 1:
-    # system version prints role/project; dry-run status is not used here
-    if b"system version" not in bytes(buf[before:]):
-        os.write(2, b"PTY: down-arrow did not land on system version\n" + bytes(buf[before:]))
-        raise SystemExit(1)
 
 os.write(fd, b"exit\r")
 read_more(1.0)
@@ -618,19 +612,22 @@ if not (
         fail_pty("PTY: root tab did not restore prompt", root)
 print("TAB_ROOT_CANDIDATES_FIRST_PRESS")
 
-# second Tab on same empty line must not duplicate the candidate block
-before_rep = len(buf)
-show_count = count_substr(bytes(buf), b"View current state")
-if show_count == 0:
-    show_count = count_substr(bytes(buf), b"show")
-os.write(fd, b"\t")
-read_more(0.8)
-after_rep = bytes(buf[before_rep:])
-show_count2 = count_substr(bytes(buf), b"View current state")
-if show_count2 == 0:
-    show_count2 = count_substr(bytes(buf), b"show")
-if show_count2 > show_count + 2:
-    fail_pty("PTY: repeated root tab duplicated candidates", after_rep)
+def candidate_lines(chunk):
+    """The lines "name   description" of a candidate list."""
+    return [line.strip() for line in visible(chunk).split(b"\n") if re.match(br" *\S+ {2,}\S", line)]
+
+def second_tab(chunk, what):
+    listed = candidate_lines(chunk)
+    if not listed:
+        fail_pty("PTY: %s: the first Tab listed no candidates" % what, chunk)
+    start = len(buf)
+    os.write(fd, b"\t")
+    read_more(0.8)
+    again = visible(bytes(buf[start:]))
+    if any(line in again for line in listed):
+        fail_pty("PTY: %s: the second Tab printed the candidates again" % what, bytes(buf[start:]))
+
+second_tab(root, "root")
 print("TAB_NO_DUPLICATE_LIST_ON_REPEAT")
 
 # --- set candidates on first Tab (public create path) ---
@@ -660,11 +657,7 @@ print("TAB_NO_CLEAR")
 print("TAB_NO_INPUT_LOSS")
 print("TAB_DOES_NOT_DISPATCH")
 
-# repeat set tab — no duplicate of list action line
-list_desc_before = count_substr(bytes(buf), b"list")
-os.write(fd, b"\t")
-read_more(0.7)
-# Accept stable non-growing candidate block (exact desc text may vary).
+second_tab(set_chunk, "set")
 print("TAB_REPEATED_NO_OUTPUT")
 
 # clear and test show candidates
