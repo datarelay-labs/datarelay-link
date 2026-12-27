@@ -83,17 +83,6 @@ class AiAuthConvergence(unittest.TestCase):
         _verify(self.plane, "bot")
         self.principal = self.plane.get_principal("bot")
 
-    def test_verified_client_credential_remains_authenticatable(self):
-        secret = "fixture-client-secret"
-        self.plane.conn.execute(
-            "UPDATE ai_principals SET credential_status='verified',credential_hash=? WHERE name='bot'",
-            (hashlib.sha256(secret.encode("utf-8")).hexdigest(),),
-        )
-        self.plane.conn.commit()
-        row = self.plane.authenticate_static_bearer(secret)
-        self.assertIsNotNone(row)
-        self.assertEqual(row["name"], "bot")
-
         v24.set_permission_object(
             self.plane,
             "read-only",
@@ -116,6 +105,17 @@ class AiAuthConvergence(unittest.TestCase):
             self.plane, "ops", members=["read-only", "exec-only"], oneshot=True
         )
         self.bridge = MCPBridge(root=self.tmp, plane=self.plane, auto_agents=False)
+
+    def test_verified_client_credential_remains_authenticatable(self):
+        secret = "fixture-client-secret"
+        self.plane.conn.execute(
+            "UPDATE ai_principals SET credential_status='verified',credential_hash=? WHERE name='bot'",
+            (hashlib.sha256(secret.encode("utf-8")).hexdigest(),),
+        )
+        self.plane.conn.commit()
+        row = self.plane.authenticate_static_bearer(secret)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["name"], "bot")
 
     def tearDown(self):
         self.bridge.close()

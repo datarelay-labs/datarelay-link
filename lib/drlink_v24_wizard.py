@@ -2873,8 +2873,10 @@ def _name_step(plane, io: WizardIO, resource: str) -> str:
 
 def choose_existing(plane, resource: str) -> Optional[str]:
     """The name that a deletion without one is about; None when there is nothing or the person stops."""
-    label = v24.NAME_TABLES[resource][0]
-    names = _stored_names(plane, resource)
+    return choose_to_delete(v24.NAME_TABLES[resource][0], _stored_names(plane, resource))
+
+
+def choose_to_delete(label: str, names: list) -> Optional[str]:
     if not names:
         sys.stdout.write("There is no %s to delete.\n" % label)
         return None

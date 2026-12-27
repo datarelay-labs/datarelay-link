@@ -2298,8 +2298,7 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     res = rest[0]
     if _legacy_backend_resource(res):
         return None
-    chooser_resources = set(v24.NAME_TABLES) | {"managed-host", "managed-host-group", "enrollment"}
-    if len(rest) == 1 and res in chooser_resources and _guided_create_available():
+    if len(rest) == 1 and res in v24.NAME_TABLES and _guided_create_available():
         _require_owner(plane, res)
         from drlink_v24_wizard import choose_existing
         chosen = choose_existing(plane, res)

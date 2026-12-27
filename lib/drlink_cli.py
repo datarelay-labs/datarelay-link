@@ -175,6 +175,15 @@ def match(tokens, role, root):
                          clients=known.get("clients") or [])
 
 
+def _install_state_unreadable():
+    """State directories this user cannot read: frpctl then says to retry with sudo."""
+    for path in ("/etc/drlink", "/var/lib/drlink", "/etc/frp"):
+        directory = os.path.join(test_root() or "/", path.lstrip("/"))
+        if os.path.isdir(directory) and not os.access(directory, os.R_OK | os.X_OK):
+            return True
+    return False
+
+
 def answer(role, result):
     """The exit code of a command that is finished here; None for one that frpctl runs."""
     status, message = result.get("status"), str(result.get("message") or "")
@@ -190,9 +199,14 @@ def answer(role, result):
         return 0
     if role not in INSTALLED:
         tokens = [str(token).lower() for token in result.get("tokens") or []]
-        if tokens in (["show", "status"], ["system", "version"], ["menu"]):
-            sys.stdout.write("This host has no completed DRLink installation. Run the installer or use system diagnostics to inspect setup.\n")
-            return 0
+        if role == "uninstalled" and tokens in (["show", "status"], ["system", "version"], ["menu"]) \
+                and not _install_state_unreadable():
+            # A status or menu needs an installation; the version question is answered as it is.
+            out, code = (sys.stdout, 0) if tokens == ["system", "version"] else (sys.stderr, 1)
+            out.write(("" if code == 0 else "ERROR: ")
+                      + "This host has no completed DRLink installation. "
+                        "Run the installer, or use 'system diagnostics' to inspect the setup.\n")
+            return code
         return None
     if status == "role":
         sys.stderr.write((message or "ERROR: that command is not available on this host role.") + "\n")
@@ -209,6 +223,32 @@ def answer(role, result):
             sys.stderr.write("ERROR: %s\n" % exc)
             return 1
     return None
+
+
+CHOSEN_KINDS = {"managed-host": "Managed Host", "managed-host-group": "Managed Host Group", "enrollment": "enrollment"}
+
+
+def _choose_to_unset(kind, frpctl, role, root):
+    """What ``unset KIND`` without a selector is about; None when there is nothing or the person stops."""
+    from drlink_v24_wizard import choose_to_delete
+
+    if kind == "enrollment":
+        from importlib.machinery import SourceFileLoader
+
+        tool = SourceFileLoader("frp_enrollments", os.path.join(os.path.dirname(frpctl), "frp-enrollments"))
+        rows = {}
+        for row in tool.load_module().stored_rows():
+            rows["%s  %s  %s  %s" % (row["id"], row["state"], row["type"], row["label"])] = row["id"]
+    else:
+        known = read_inventory(role, root)
+        if kind == "managed-host":
+            rows = {"%s (%s)" % (host["label"] or host["hostname"] or "-", host["id"]): host.get("full_id") or host["id"]
+                    for host in known.get("clients") or []}
+        else:
+            from frp_client_registry import load_server_registry, sorted_groups
+
+            rows = {"%s (%s)" % (group["name"], gid): gid for gid, group in sorted_groups(load_server_registry(root)[2])}
+    return rows.get(choose_to_delete(CHOSEN_KINDS[kind], list(rows)))
 
 
 def in_json(tokens, role, root):
@@ -259,6 +299,18 @@ def main(argv):
     tokens = _command_words(tokens)
     if tokens[-1:] == ["--json"] and tokens[:2] != ["system", "diagnostics"]:
         return in_json(tokens[:-1], role, root)
+    if len(tokens) == 2 and tokens[0] == "unset" and tokens[1] in CHOSEN_KINDS and role in ("server", "partial_server"):
+        from drlink_v24_wizard import wizard_available
+
+        if wizard_available():
+            try:
+                chosen = _choose_to_unset(tokens[1], frpctl, role, root)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                sys.stderr.write("ERROR: the %s list could not be read: %s\nNo changes were applied.\n" % (CHOSEN_KINDS[tokens[1]], exc))
+                return 1
+            if chosen is None:
+                return 0
+            tokens.append(chosen)
     approved = tokens[-1:] == ["--yes"]
     result = match(tokens[:-1] if approved else tokens, role, root)
     result["tokens"] = tokens[:-1] if approved else tokens

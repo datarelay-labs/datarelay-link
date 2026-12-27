@@ -2326,7 +2326,7 @@ def _match_show(tokens, role, names=None):
         return {"status": "ok", "action": "show_enrollments"}
     if resource == "enrollment":
         if len(tokens) < 3:
-            return incomplete("Missing enrollment id.", ["show enrollment <ENROLLMENT>"])
+            return incomplete("Missing enrollment id.", ["show enrollment <ENROLLMENT>"], tip="show enrollments")
         if len(tokens) > 3:
             return incomplete("Unexpected arguments.", ["show enrollment <ENROLLMENT>"])
         return {"status": "ok", "action": "show_enrollment", "id": tokens[2]}
@@ -2490,6 +2490,7 @@ def _match_unset(tokens, role, names=None):
             return incomplete(
                 "Missing enrollment id.",
                 ["unset enrollment <ENROLLMENT>"],
+                tip="show enrollments",
             )
         if len(tokens) > 3:
             return {
@@ -2628,7 +2629,7 @@ def _match_remove(tokens, role, names=None):
 def _match_delete(tokens, role, names=None):
     """Internal form of ``unset managed-host-group <GROUP>``."""
     if len(tokens) < 3:
-        return incomplete("Missing group selector.", ["unset managed-host-group <GROUP>"], ["group"])
+        return incomplete("Missing group selector.", ["unset managed-host-group <GROUP>"], ["group"], tip="show managed-host-groups")
     if len(tokens) > 3:
         return incomplete("Unexpected arguments.", ["unset managed-host-group <GROUP>"])
     return {"status": "ok", "action": "delete_group", "group": tokens[2], "passthrough": []}

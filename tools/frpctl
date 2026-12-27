@@ -3041,6 +3041,15 @@ frpctl_dispatch() {
   _FRP_CTL_RC=0
   _FRP_CTL_CANON=""
   if [[ -n "$cmd" ]]; then
+    # Without a selector these are chosen from a list; the one-shot command shows it.
+    if [[ "$cmd" == "unset" && $# -eq 2 && ${#_FRPCTL_MATCHED[@]} -ne 3 && -t 0 && -t 1 ]]; then
+      case "$2" in
+        managed-host|managed-host-group|enrollment)
+          "${BASH_SOURCE[0]}" unset "$2"
+          return $?
+          ;;
+      esac
+    fi
     # A menu runs further commands inside this one: what was found out belongs to one of them.
     local -a matched=()
     if [[ ${#_FRPCTL_MATCHED[@]} -eq 3 ]]; then

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -739,11 +740,17 @@ class PublicCliDispatch(unittest.TestCase):
             result = drlink_cli.answer(None, {"status": "ok", "action": "context_help", "message": "Commands"})
         self.assertEqual(result, 0)
         self.assertIn("Commands", output.getvalue())
-        for tokens in (["show", "status"], ["system", "version"], ["menu"]):
-            with redirect_stdout(io.StringIO()) as output:
-                result = drlink_cli.answer(None, {"status": "role", "tokens": tokens})
-            self.assertEqual(result, 0)
-            self.assertIn("no completed DRLink installation", output.getvalue())
+        with tempfile.TemporaryDirectory(prefix="drlink-uninstalled-") as root:
+            env = dict(os.environ, FRP_DEPLOY_TEST_ROOT=root)
+            env.pop("DRLINK_TEST_ROOT", None)
+            for words, code in ((["system", "version"], 0), (["show", "status"], 1), (["menu"], 1)):
+                proc = subprocess.run([str(ROOT / "tools/frpctl"), *words], env=env, stdin=subprocess.DEVNULL,
+                                      text=True, capture_output=True, timeout=60)
+                said = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, code, said)
+                self.assertIn("no completed DRLink installation", said)
+                self.assertIn("system diagnostics", said)
+                self.assertNotIn("Run this command on the DRLink Server", said)
 
     def test_certificate_revoke_resolves_hostname_before_change(self):
         scope = "a" * 64

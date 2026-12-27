@@ -2,11 +2,14 @@
 """drlink for programs: one process, --json for what only reads, --yes for what asks."""
 import json
 import os
+import pty
+import select
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -80,6 +83,62 @@ class Server(Publications, unittest.TestCase):
                 reply = self.in_json(*words.split(), *([VALUES[words]] if words in VALUES else []))
                 self.assertTrue(reply["ok"], reply)
                 self.assertNotIn("must-not-appear", json.dumps(reply))
+
+    def in_terminal(self, words, answers):
+        """The command in a real terminal: each answer goes in once its prompt shows."""
+        env = {**os.environ, "FRP_CTL_TEST_ROOT": str(self.root), "FRP_DEPLOY_TEST_ROOT": str(self.root), "TERM": "dumb",
+               "FRP_SKIP_SYSTEMD": "1", "FRP_CTL_BIN_DIR": str(ROOT / "tools")}
+        master, slave = pty.openpty()
+        proc = subprocess.Popen([str(ROOT / "tools/drlink"), *words], env=env, stdin=slave, stdout=slave, stderr=slave,
+                                start_new_session=True)
+        os.close(slave)
+        said, seen, waiting, stop = "", 0, list(answers), time.time() + 25
+        try:
+            while time.time() < stop:
+                if select.select([master], [], [], 0.2)[0]:
+                    try:
+                        data = os.read(master, 65536)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    said += data.decode("utf-8", "replace")
+                if waiting and waiting[0][0] in said[seen:]:
+                    seen = len(said)
+                    os.write(master, (waiting.pop(0)[1] + "\n").encode())
+        finally:
+            if proc.poll() is None and time.time() >= stop:
+                proc.kill()
+            code = proc.wait(timeout=30)
+            os.close(master)
+        self.assertEqual(waiting, [], said)
+        return code, said
+
+    def test_unset_without_a_selector_chooses_from_the_list(self):
+        enrollment = self.root / "var/lib/drlink/enrollments" / ("b" * 16 + ".json")
+        for kind, row in (("enrollment", "b" * 16), ("managed-host-group", "edge ("), ("managed-host", "agent1 (")):
+            with self.subTest(kind=kind):
+                code, said = self.in_terminal(["unset", kind], [("Select: ", "0")])
+                self.assertIn(row, said)
+                self.assertNotIn("must-not-appear", said)
+                self.assertNotIn("Traceback", said)
+                self.assertEqual(code, 0, said)
+                # Remote Access still names the host: what was chosen is named, and nothing is asked.
+                question = [] if kind == "managed-host" else [("[y/N]", "n")]
+                code, said = self.in_terminal(["unset", kind], [("Select: ", "1"), *question])
+                self.assertTrue(question or "Managed Host 'agent1' is still referenced." in said, said)
+                self.assertNotIn("Traceback", said)
+                self.assertNotIn("Usage:", said)
+                self.assertNotEqual(code, 0, said)
+                self.assertIn("No changes were applied", said)
+                self.assertTrue(enrollment.exists())
+        code, said = self.in_terminal([], [("drlink> ", "unset enrollment"), ("Select: ", "1"), ("[y/N]", "y"), ("drlink> ", "exit")])
+        self.assertFalse(enrollment.exists(), said)
+        code, said = self.in_terminal(["unset", "enrollment"], [])
+        self.assertIn("There is no enrollment to delete.", said)
+        done = self.run_cli("unset", "enrollment")
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("show enrollments", done.stdout + done.stderr)
 
     def test_what_the_objects_say(self):
         data = {name: self.in_json("show", *name.split())["data"] for name in (

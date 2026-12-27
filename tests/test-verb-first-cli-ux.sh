@@ -138,7 +138,7 @@ PY
 pass NO_PUBLIC_LONG_OPTIONS
 
 # --- NO_BACKEND_COMMAND_LEAK / argparse ---
-ERR="$(grammar 'create enrollment --')"
+ERR="$(grammar 'set enrollment --')"
 assert_json_field "$ERR" status error
 echo "$ERR" | grep -qi 'do not use --options' || fail "missing no-options guidance"
 ! echo "$ERR" | grep -qi 'frp-create-client' || fail "backend command leak in rejection"
