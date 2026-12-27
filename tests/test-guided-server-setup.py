@@ -146,12 +146,14 @@ class Guided(unittest.TestCase):
         client = self.host()
         io = wizard.ScriptedIO(["5", "app", "2222", "app", "2", "1", "192.0.2.50", "1"], out=[])
         io.out = _Joined(StringIO())
-        with mock.patch.object(v24, "queue_managed_remote_service", side_effect=ControlPlaneError("injected request failure")) as queue:
+        revision = self.plane.current_revision()
+        with mock.patch.object(v24, "_managed_remote_service_duplicate", side_effect=ControlPlaneError("injected request failure")) as last:
             with self.assertRaisesRegex(ControlPlaneError, "injected request failure"):
                 setup._add_service(self.plane, io, client, {})
         self.assertIsNone(v24.get_service_object(self.plane, "app"))
         self.assertIsNone(self.plane.get_object("enrolled-target-" + __import__("hashlib").sha256(b"192.0.2.50").hexdigest()[:24]))
-        self.assertEqual([d["kind"] for d in queue.call_args.kwargs["new_objects"]], ["network-object", "service-object"])
+        last.assert_called_once()     # it failed after both objects were written
+        self.assertEqual(self.plane.current_revision(), revision)
 
 
 class _Joined:

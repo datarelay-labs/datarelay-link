@@ -88,40 +88,22 @@ class LineEditor:
             "service_profiles": self.service_profiles,
         }
 
-    @staticmethod
-    def _open_quote(line):
-        """Where the quote begins that the line has not closed yet, or -1."""
-        start = -1
-        escaped = False
-        for index, char in enumerate(line):
-            if escaped:
-                escaped = False
-            elif char == "\\" and start >= 0:
-                escaped = True
-            elif char == '"':
-                start = -1 if start >= 0 else index
-        return start
-
-    def _typed(self, candidate, line, text, quote, *, whole=True):
+    def _typed(self, candidate, line, text, *, whole=True):
         """What replaces ``text``, the part of ``line`` after its last space.
 
-        A name with a space needs quotes. Readline knows only the word after the space,
-        so of a quoted name it gets what follows the words that are there already.
+        Readline knows only the word after the space, so of a quoted or escaped name with a space
+        it gets what follows the words that are there already.
         """
-        if quote < 0:
-            quoted = self.grammar.quote_token(candidate)
-            return quoted + " " if whole else candidate if quoted == candidate else quoted[:-1]
-        begun = len(line) - len(text or "") - quote - 1
-        end = '" ' if whole else ""
-        return candidate[begun:] + end if begun >= 0 else '"' + candidate + end
+        typed = self.grammar.completed_token(line, len(line) - len(text or ""), candidate, whole=whole)
+        return text or "" if typed is None else typed
 
     def completer(self, text, state):
         if state == 0:
             line = readline.get_line_buffer() if readline else (text or "")
-            quote = self._open_quote(line)
-            trailing = bool(line) and line[-1:] in " \t" and quote < 0
+            quote = self.grammar.scan_last_token(line)[1]
+            trailing = self.grammar.starts_new_token(line)
             cands = self.grammar.completion_candidates(
-                line + '"' if quote >= 0 else line,
+                line + (quote or ""),
                 self.role,
                 self.names,
                 self.services,
@@ -152,21 +134,22 @@ class LineEditor:
                         sys.stdout.write("\n%s\n\n%s%s" % (body, self.prompt, line))
                         sys.stdout.flush()
             elif len(cands) == 1:
-                self._matches = [self._typed(cands[0], line, text, quote)]
+                self._matches = [self._typed(cands[0], line, text)]
                 self._last_display_key = None
             else:
                 shared = cands[0]
                 for item in cands[1:]:
                     while shared and not item.startswith(shared):
                         shared = shared[:-1]
-                prefix = (text or "") if quote < 0 else line[quote + 1:]
+                typed = self.grammar.tokenize_typed(line)
+                prefix = typed[-1] if typed and not trailing else ""
                 if shared and shared != prefix and len(shared) > len(prefix):
-                    self._matches = [self._typed(shared, line, text, quote, whole=False)]
+                    self._matches = [self._typed(shared, line, text, whole=False)]
                     self._last_display_key = None
                 else:
                     self._listed = list(cands)
-                    self._matches = list(cands) if quote < 0 else [
-                        self._typed(item, line, text, quote, whole=False) for item in cands]
+                    inside = self.grammar.scan_last_token(line)[0] < len(line) - len(text or "")
+                    self._matches = [self._typed(item, line, text, whole=False) for item in cands] if inside else list(cands)
                     if self._direct_listing:
                         self._print_candidates_directly(line, cands)
                         self._matches = []

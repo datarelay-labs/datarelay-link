@@ -215,6 +215,14 @@ class ReplFailureLine(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
         self.assertFalse(self.repl._failure_note_reported(path))
 
+    def test_no_command_says_cancelled_without_telling_the_repl(self):
+        """One helper says that a question was answered with no: a second spelling would bring the generic failure back."""
+        for name in ("drlink_control_cli.py", "drlink_v24_cli.py"):
+            lines = (ROOT / "lib" / name).read_text(encoding="utf-8").splitlines()
+            for number, line in enumerate(lines):
+                if '"Cancelled.' in line and "return 1" in " ".join(lines[number + 1:number + 3]):
+                    self.fail("%s:%d writes its own cancellation: %s" % (name, number + 1, line.strip()))
+
     def test_cancelled_confirmation_marks_its_explanation_for_the_repl(self):
         path = Path(tempfile.mktemp(prefix="drlink-cancel-note-"))
         plane = mock.Mock()

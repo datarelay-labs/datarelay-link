@@ -709,31 +709,67 @@ def tokenize(line):
     return tokens
 
 
-def _tokenize_for_completion(line):
-    """Accept an open final quote as a completion prefix without relaxing command parsing."""
-    try:
-        return tokenize(line)
-    except ParseError as exc:
-        if str(exc) != "unclosed quote":
-            return None
-    quote = None
-    escaped = False
-    for ch in line or "":
+def scan_last_token(line):
+    """``(start, quote, escaped)`` of the raw last token of a line that is still being typed.
+
+    ``start`` is where its first character, quote or backslash stands (the end of the line after a
+    separating space), ``quote`` is a quote still open, ``escaped`` a backslash that ends the line.
+    """
+    start, quote, escaped = None, None, False
+    for index, ch in enumerate(line or ""):
         if escaped:
             escaped = False
         elif ch == "\\" and quote != "'":
             escaped = True
+            start = index if start is None else start
         elif quote:
             if ch == quote:
                 quote = None
-        elif ch in "'\"":
-            quote = ch
-    if quote and not escaped:
-        try:
-            return tokenize((line or "") + quote)
-        except ParseError:
+        elif ch in " \t":
+            start = None
+        else:
+            quote = ch if ch in "'\"" else None
+            start = index if start is None else start
+    return len(line or "") if start is None else start, quote, escaped
+
+
+def starts_new_token(line):
+    """The next character begins a token: the line ends with a space that no quote or backslash holds."""
+    return bool(line) and scan_last_token(line)[0] == len(line)
+
+
+def tokenize_typed(line):
+    """The tokens of a line that is still being typed (its last quote may be open), or None."""
+    _start, quote, escaped = scan_last_token(line)
+    try:
+        return tokenize((line or "") + (quote if quote and not escaped else ""))
+    except ParseError:
+        return None
+
+
+def completed_token(line, cut, candidate, *, whole=True):
+    """What has to follow ``line[:cut]`` so that the last token of the line becomes ``candidate``.
+
+    ``cut`` may stand inside that token: readline replaces only the word after the last space.
+    ``whole=False`` is a shared prefix that is typed on, so its quote stays open. None when the part
+    before ``cut`` does not begin the candidate.
+    """
+    before = line[scan_last_token(line)[0]:cut]
+    quote = scan_last_token(before)[1] if before else None
+    if before:
+        typed = "".join(tokenize_typed(before) or [])
+        if candidate[:len(typed)].casefold() != typed.casefold():
             return None
-    return None
+        candidate = candidate[len(typed):]
+    if quote == "'" and "'" in candidate:
+        before, quote = "'", None
+    else:
+        before = ""
+    if quote:
+        body = candidate if quote == "'" else candidate.replace("\\", "\\\\").replace('"', '\\"')
+        return body + (quote + " " if whole else "")
+    quoted = quote_token(candidate) if candidate or not line[:cut].strip() else ""
+    return before + (quoted + " " if whole else candidate if quoted == candidate else quoted[:-1])
 
 
 def looks_secret(line):
@@ -2701,7 +2737,7 @@ def completion_candidates(
     service_profiles=None,
     inventory=None,
 ):
-    tokens = _tokenize_for_completion(line)
+    tokens = tokenize_typed(line)
     if tokens is None:
         return []
     if reject_obsolete_surface(tokens, role) is not None:
@@ -2709,25 +2745,14 @@ def completion_candidates(
     if _public_input_option_error(tokens) is not None:
         return []
     if trailing is None:
-        trailing = bool(line) and line[-1] in " \t"
+        trailing = starts_new_token(line)
     if not tokens:
         return canonical_verbs(role)
     if tokens[0].startswith("!"):
         return []
-    if tokens[:3] == ["system", "execution", "exception"]:
-        actions = ["status", "approve", "withdraw"]
-        if len(tokens) == 3:
-            return _filter(actions, _current_prefix(tokens, trailing))
-        if len(tokens) == 4 and not trailing:
-            return _filter(actions, tokens[3])
-        if len(tokens) == 4 and trailing and tokens[3] in ("approve", "withdraw"):
-            return _filter(list((inventory or {}).get(CATALOG.C_CLIENT, names or [])), "")
-        if len(tokens) == 5 and tokens[3] in ("approve", "withdraw"):
-            return _filter(list((inventory or {}).get(CATALOG.C_CLIENT, names or [])), tokens[4])
-        return []
     if tokens[:2] in (["test", "remote-access"], ["test", "internet-access"], ["test", "ai-access"]):
         cmd = CATALOG.find(tokens[:2])
-        if cmd is not None:
+        if cmd is not None and CATALOG.role_allows(cmd["roles"], role):
             return _complete_access_test(tokens, cmd, inventory or {}, trailing, _current_prefix(tokens, trailing))
     if not trailing and len(tokens) == 1:
         prefix = tokens[0]
@@ -2814,10 +2839,10 @@ def _tab_desc_map(line, role, names=None, clients=None):
     """Token -> short description for Tab candidate display (never secrets)."""
     names = names or []
     clients = clients or []
-    tokens = _tokenize_for_completion(line)
+    tokens = tokenize_typed(line)
     if tokens is None:
         return {}, "plain"
-    trailing = bool(line) and line[-1:] in " \t"
+    trailing = starts_new_token(line)
     filled = tokens if trailing else tokens[:-1]
     client, server = _role_parts(role)
     catalog_rows = _catalog_desc_map(filled, role)
@@ -3264,6 +3289,8 @@ def _catalog_candidates(
         if probe[2] in revisions:
             return [item for item in revisions if item != probe[2] and item.casefold().startswith(prefix.casefold())]
     if probe[:3] == ["system", "execution", "exception"]:
+        if not _role_parts(role)[1]:
+            return []
         if len(probe) == 3:
             return _filter(["status", "approve", "withdraw"], prefix)
         if len(probe) == 4 and probe[3] in ("approve", "withdraw"):
@@ -3535,7 +3562,7 @@ def complete_line(
     service_profiles=None,
     inventory=None,
 ):
-    trailing = bool(line) and line[-1:] in " \t"
+    trailing = starts_new_token(line)
     cands = completion_candidates(
         line,
         role,
@@ -3558,7 +3585,7 @@ def complete_line(
         while shared and not item.startswith(shared):
             shared = shared[:-1]
     prefix = ""
-    tokens = _tokenize_for_completion(line)
+    tokens = tokenize_typed(line)
     if tokens and not trailing:
         prefix = tokens[-1]
     if shared and shared != prefix:
@@ -3567,46 +3594,10 @@ def complete_line(
 
 
 def _replace_last(line, token, add_space):
-    stripped = line.rstrip()
-    if not stripped:
-        new = token
-    elif line[-1:] in " \t":
-        new = stripped + " " + token
-    else:
-        idx = _last_raw_token_start(stripped)
-        new = stripped[:idx] + token
+    new = line[:scan_last_token(line)[0]] + token
     if add_space:
         new += " "
     return new
-
-
-def _last_raw_token_start(line):
-    """Find the raw start of the final token, including its quotes and escapes."""
-    quote = None
-    escaped = False
-    start = None
-    for index, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and quote != "'":
-            if start is None:
-                start = index
-            escaped = True
-            continue
-        if quote:
-            if ch == quote:
-                quote = None
-            continue
-        if ch in "'\"":
-            if start is None:
-                start = index
-            quote = ch
-        elif ch in " \t":
-            start = None
-        elif start is None:
-            start = index
-    return len(line) if start is None else start
 
 
 def _command_edit_distance(a, b):

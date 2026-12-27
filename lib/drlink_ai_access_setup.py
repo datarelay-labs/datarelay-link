@@ -16,7 +16,7 @@ import drlink_v24 as v24
 import drlink_v24_wizard as wizard
 from drlink_ai_readiness import (
     APPROVE_THERE, HOST_DEFAULT, READ_ONLY, _platform, host_readiness, is_verified, managed_hosts,
-    readiness_text, reported_profile, rule_hosts, server_readiness, show_rule_readiness,
+    readiness_text, reported_profile, rule_hosts, rule_obstacle, server_readiness, show_rule_readiness,
     verified_identities)
 from drlink_control_db import ControlPlaneError
 from drlink_v24_wizard import (
@@ -115,10 +115,25 @@ def _stored_target(plane, name) -> dict:
     return _target(TARGET_HOST if kind == "object" else TARGET_NETWORK, label, label, (kind, ref))
 
 
+_PLATFORM_NAMES = {"linux": "Linux", "windows": "Windows", "macos": "macOS"}
+PLATFORM_LIMITS = (
+    ("windows", "Windows runs AI commands and file operations only through a Rule of that Individual Managed Host, "
+                "not through a group or All Managed Hosts."),
+    ("macos", "macOS does not run AI commands or file operations in this version, whatever the Rule says."),
+)
+
+
+def _platform_counts(plane, hosts) -> str:
+    counts = [(_PLATFORM_NAMES[p], sum(1 for _name, client in hosts if _platform(plane, client) == p)) for p in ("windows", "macos")]
+    return "".join(", %d %s" % (count, name) for name, count in counts if count)
+
+
 def _host_choice(plane, name, client):
     profile = reported_profile(client)
-    return "%s \u2014 %s, %s" % (name, plane.managed_host_connectivity(client),
-                              "runs as %s" % profile["default"] if profile else "no execution account approved yet")
+    platform = _platform(plane, client)
+    return "%s \u2014 %s, %s, %s" % (name, _PLATFORM_NAMES.get(platform, platform), plane.managed_host_connectivity(client), {
+        "windows": "AI operations only through a Rule of this one host", "macos": "no AI commands or file operations"}.get(
+            platform, "runs as %s" % profile["default"] if profile else "no execution account approved yet"))
 
 
 def _new_group(plane, io, taken) -> dict:
@@ -141,9 +156,10 @@ def _new_group(plane, io, taken) -> dict:
 
 def _target_step(plane, io, present=None) -> dict:
     hosts = managed_hosts(plane)
-    platforms = sorted({_platform(plane, client) for _name, client in hosts})
-    if platforms:
-        _emit(io, "Host limits: Linux command and file operations need local execution approval; Windows needs an Individual Managed Host Rule for execution; macOS cannot run AI commands or file operations.")
+    present_platforms = {_platform(plane, client) for _name, client in hosts}
+    for platform, limit in PLATFORM_LIMITS:
+        if platform in present_platforms:
+            _emit(io, "%s: %s" % (", ".join(name for name, client in hosts if _platform(plane, client) == platform), limit))
     networks = []
     for group in plane.conn.execute("SELECT id, name FROM object_groups ORDER BY name").fetchall():
         try:
@@ -175,8 +191,9 @@ def _target_step(plane, io, present=None) -> dict:
             name = _ask_choice(io, "Network Group", [name for name, _gid in networks])
             return _target(kind, "Network Group %s" % name, name, ("group", dict(networks)[name]))
         groups = v24.list_ai_managed_host_groups(plane)
-        counts = {gid: sum(1 for name, _c in hosts if v24._ref_name_match(plane, v24.MANAGED_HOST_GROUP_KIND, gid, name)) for gid in groups}
-        labels = {"%s \u2014 %d host(s) now" % (label, counts[gid]): gid for gid, label in groups.items()}
+        members = {gid: rule_hosts(plane, v24.MANAGED_HOST_GROUP_KIND, gid) for gid in groups}
+        labels = {"%s \u2014 %d host(s) now%s" % (label, len(members[gid]), _platform_counts(plane, members[gid])): gid
+                  for gid, label in groups.items()}
         choice = _ask_choice(io, "Managed Host Group", list(labels), allow_create=[("group", "+ Create a new group and choose its hosts")],
                              aliases={groups[gid].casefold(): label for label, gid in labels.items()})
         if choice == "+create:group":
@@ -262,7 +279,7 @@ def _account_bound(plane, target) -> bool:
     return client is None or client["ai_execution_version"] == 1 and _platform(plane, client) != "windows"
 
 
-def _server_account(plane, io, capabilities, ask):
+def _server_account(plane, io, capabilities):
     """An account approved on this Server itself. The approval on a Managed Host never counts here."""
     management = bool(set(capabilities) - READ_ONLY)
     def usable():
@@ -282,18 +299,18 @@ def _server_account(plane, io, capabilities, ask):
             raise ControlPlaneError("This Server has no approved execution account. No Rule was applied.")
     default = plane.native_mcp_reader_account()
     default = default if default in eligible else eligible[0]
-    account = _ask_choice(io, "Run As on this Server", eligible, default=default) if ask and len(eligible) > 1 else default
-    extra = [name for name in eligible if ask and management and name != account
+    account = _ask_choice(io, "Run As on this Server", eligible, default=default) if len(eligible) > 1 else default
+    extra = [name for name in eligible if management and name != account
              and _ask_yes_no(io, "Also allow %s when the AI client asks for it?" % name, default=False)]
     return {"default": account, "accounts": sorted({account, *extra})}
 
 
 def _run_as_step(plane, io, target, capabilities, *, ask=False, present=None):
-    """The execution binding of the Rule. Without ``ask`` the recommended one, with no question when it is clear."""
+    """The execution binding of the Rule. Without ``ask`` there is a question only when more than one account is approved."""
     if not set(capabilities) - {"host-info"}:
         return None
     if target["kind"] == TARGET_SERVER:
-        return v24.normalize_ai_execution_binding(_server_account(plane, io, capabilities, ask))
+        return v24.normalize_ai_execution_binding(_server_account(plane, io, capabilities))
     if not _account_bound(plane, target):
         if ask:
             _emit(io, "The account of this host is decided there: an Agent from before approvals and Windows know no account choice.")
@@ -310,9 +327,7 @@ def _run_as_step(plane, io, target, capabilities, *, ask=False, present=None):
         raise ControlPlaneError("%s has approved administrators only. Read Only needs an ordinary account there: %s" % (
             target["label"], APPROVE_THERE))
     ordinary = not profile["accounts"][profile["default"]]["administrative"]
-    if ordinary and len(names) == 1:
-        return dict(HOST_DEFAULT)
-    if ordinary and not ask:
+    if ordinary and not ask and len(names) == 1:
         return dict(HOST_DEFAULT)
     standard = "The default approved on the host (now %s; recommended)" % profile["default"]
     labels = {"%s%s" % (name, " \u2014 ADMINISTRATOR" if profile["accounts"][name]["administrative"] else ""): name for name in names}
@@ -429,14 +444,31 @@ def _summary(values) -> dict:
             "Enabled": "YES" if values["enabled"] else "NO"}
 
 
+def _entries(plane, values) -> list:
+    target, capabilities = values["target"], values["permission"]["capabilities"]
+    if target["kind"] == TARGET_SERVER:
+        return [server_readiness(plane, execution=values["execution"], capabilities=capabilities)]
+    return [host_readiness(plane, name, client, execution=values["execution"], capabilities=capabilities, patterns=values["paths"])
+            for name, client in _target_hosts(plane, target)]
+
+
+def _all_denied(entries) -> bool:
+    return bool(entries) and all(entry["access"] == "Denied" for entry in entries)
+
+
+def _obstacle(plane, values, existing) -> str:
+    """``rule_obstacle`` of the Rule as the Review would store it."""
+    owner = plane.conn.execute("SELECT id FROM ai_principals WHERE name=? COLLATE NOCASE", (values["identity"],)).fetchone()
+    expires = None if values["expires"] or existing is None else existing["expires_at"]     # a new expiry lies ahead
+    return rule_obstacle(plane, {"name": values["name"], "enabled": values["enabled"], "source_identity_id": owner["id"] if owner else "",
+                                 "expires_at": expires})
+
+
 def _review_lines(plane, values, existing) -> list:
     import drlink_rule_expiry as expiry
     target, capabilities = values["target"], values["permission"]["capabilities"]
     lines = ["Operation       : %s" % ("Change Rule" if existing is not None else "New Rule"), "Rule name       : %s" % values["name"]]
     lines += ["%-16s: %s" % item for item in _summary(values).items()]
-    policy = v24.get_access_policy(plane, "ai")
-    if v24.effective_policy_result(policy["mode"], policy["enforcement"], True, plane="ai") != "ALLOW":
-        lines += ["", "Not in effect: AI Access enforcement is off. Next on this Server: sudo drlink set ai-access enabled"]
     if values["expires"]:
         lines.append("Expires         : %s" % values["expires"])
     elif existing is not None and existing["expires_at"]:
@@ -449,14 +481,14 @@ def _review_lines(plane, values, existing) -> list:
                   TARGET_HOST: "  This one host only.",
                   TARGET_NETWORK: "  The Managed Hosts in this Network Group, now and later.",
                   TARGET_GROUP: "  Every current member and each host added later. A host that leaves loses it at once."}[target["kind"]])
-    if target["kind"] == TARGET_SERVER:
-        entries = [server_readiness(plane, execution=values["execution"], capabilities=capabilities)]
-    else:
-        entries = [host_readiness(plane, name, client, execution=values["execution"], capabilities=capabilities, patterns=values["paths"])
-                   for name, client in _target_hosts(plane, target)]
-    if entries and all(entry["access"] == "Denied" for entry in entries):
+    entries = _entries(plane, values)
+    if _all_denied(entries):
         lines += ["", "No target can run this Rule with its current platform and local approvals.",
-                  "Apply requires a separate confirmation; the Rule will remain denied until a target becomes supported."]
+                  "Apply asks once more before such a Rule is stored.", ""]
+    obstacle = _obstacle(plane, values, existing)
+    if obstacle:
+        lines.append("  Not in effect: " + obstacle)
+        entries = [dict(entry, access="Denied") for entry in entries]
     lines += ["  " + line if line else "" for line in readiness_text(entries).rstrip("\n").split("\n")]
     if "command-exec" in capabilities:
         lines += ["", "Commands have all rights of the OS account. The directories limit file access, not what a command can do."]
@@ -554,12 +586,7 @@ def _stored_values(plane, existing) -> dict:
 
 
 def _apply(plane, io, values, existing, reviewed, reviewed_definitions=None) -> None:
-    entries = [] if values["target"]["kind"] == TARGET_SERVER else [
-        host_readiness(plane, name, client, execution=values["execution"],
-                       capabilities=values["permission"]["capabilities"], patterns=values["paths"])
-        for name, client in _target_hosts(plane, values["target"])]
-    if entries and all(entry["access"] == "Denied" for entry in entries):
-        _emit(io, "Every current target is denied by its platform or local execution limits.")
+    if _all_denied(_entries(plane, values)):
         if not _ask_yes_no(io, "Store this Rule while every target is denied?", default=False):
             raise WizardCancelled()
     session = WizardSession("ai-access", values["name"], "edit" if existing is not None else "create")
@@ -614,7 +641,7 @@ def run_ai_access_wizard(plane, name=None, *, source_identity=None, io=None) -> 
             permission = _permission_step(plane, io)
             values = {"identity": identity, "target": target, "permission": permission, "expires": "", "job_timeout": None,
                       "enabled": True, "name": name, "named": name is not None}
-            values["execution"] = _run_as_step(plane, io, target, permission["capabilities"], ask=True)
+            values["execution"] = _run_as_step(plane, io, target, permission["capabilities"])
             values["paths"] = _paths_step(plane, io, target, permission["capabilities"])
             values["name"] = name or _rule_name(plane, values)
             reviewed, before = wizard._reviewed(plane, "ai_policy_rules", values["name"]), values

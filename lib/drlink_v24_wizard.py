@@ -2065,7 +2065,6 @@ def run_local_execution_setup(plane,action=None,io=None):
         _emit(io,_cancel_message())
         if action=="install":
             _emit(io,"AI commands are refused on this host until you run: sudo drlink system execution")
-            return 0
         return 0
 
 

@@ -308,10 +308,11 @@ Authentication and authorization are separate: a connected AI Identity may do no
 1. **AI Identity.** Only a connected and verified one can get access. Without one the Wizard connects it first and then
    goes on; a sign-in that is cancelled or fails creates no Rule.
 2. **Access Target.** This DRLink Server (MCP Server); All Trusted Managed Hosts, present and future, without this
-   Server; an Individual Managed Host; or a Managed Host Group, which can be made here with its hosts. The selector
-   explains that Linux command and file operations need local execution approval, Windows needs an Individual Managed Host
-   Rule for execution, and macOS cannot run AI commands or file operations. Review shows the current platform and readiness of each target; if every current
-   target is denied, Apply asks for a separate confirmation. A Rule of a group covers its members at the time of each
+   Server; an Individual Managed Host; or a Managed Host Group, which can be made here with its hosts. The lists
+   name the platform of each host. When a Windows or macOS host is enrolled, the step says which hosts these are and that Windows
+   runs AI commands and file operations only through a Rule of that Individual Managed Host, and macOS not at all. Review shows
+   the readiness of each target, and why the Rule is not in effect when it is disabled, has expired or enforcement is off. If
+   every current target is denied, Apply asks once more. A Rule of a group covers its members at the time of each
    call: membership changes access, and the Rule stays as it is.
 3. **Permissions.** Read Only (host information, processes, files); Run Commands (also run commands); Run Commands &
    Manage Files (also write, upload, download and delete); or Custom, with single permissions or a stored Permission

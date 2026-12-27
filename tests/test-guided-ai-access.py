@@ -107,9 +107,42 @@ class Flow(Setup):
         target = access._target(access.TARGET_HOST, "test01", "test01",
                                 ("object", self.plane.get_object("test01")["id"]))
         io = wizard.ScriptedIO([])
-        binding = access._run_as_step(self.plane, io, target, {"command-exec"}, ask=True)
+        binding = access._run_as_step(self.plane, io, target, {"command-exec"})
         self.assertEqual(binding, dict(access.HOST_DEFAULT))
         self.assertEqual(io.out, [])
+
+    def test_the_target_lists_name_the_platform_and_what_it_cannot_do(self):
+        self.host(A, "lin01", profile(account("dev", 1000)))
+        code, text = self.guided(["1", "3", "1", "1", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("lin01 \u2014 Linux, connected, runs as dev", text)
+        self.assertNotIn("macOS", text)
+        self.assertNotIn("Windows runs", text)
+        self.host(B, "mac01", platform="macos")
+        self.host(C, "win01", platform="windows")
+        shown = wizard.ScriptedIO(["3", "1"])
+        access._target_step(self.plane, shown)
+        text = "".join(shown.out)
+        self.assertIn("mac01: macOS does not run AI commands or file operations", text)
+        self.assertIn("win01: Windows runs AI commands and file operations only through a Rule of that Individual Managed Host", text)
+        self.assertIn("mac01 \u2014 macOS, connected, no AI commands or file operations", text)
+        self.assertIn("win01 \u2014 Windows, connected, AI operations only through a Rule of this one host", text)
+        code, text = self.guided(["1", "1", "4", "1", "desktops", "1,3", "1", "1"])
+        self.assertEqual(code, 0, text)
+        shown = wizard.ScriptedIO(["4", "1"])
+        self.assertEqual(access._target_step(self.plane, shown)["label"], "Managed Host Group desktops")
+        self.assertIn("desktops \u2014 2 host(s) now, 1 Windows", "".join(shown.out))
+
+    def test_review_of_a_disabled_rule_says_that_it_is_not_in_effect(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.guided(["1", "3", "1", "2", "1"])
+        existing = self.rule(self.rules()[0])
+        values = access._stored_values(self.plane, existing)
+        self.assertNotIn("Not in effect", "\n".join(access._review_lines(self.plane, values, existing)))
+        text = "\n".join(access._review_lines(self.plane, dict(values, enabled=False), existing))
+        self.assertIn("Not in effect: The Rule is disabled. Next on this Server: sudo drlink set ai-access %s enabled" % existing["name"], text)
+        self.assertRegex(text, r"test01 +Denied")
+        self.assertNotIn("Allowed", text)
 
     def test_review_warns_when_enforcement_is_off(self):
         self.host(A, "test01", profile(account("dev", 1000)))
@@ -129,7 +162,6 @@ class Flow(Setup):
                   "permission": {"label": "Run Commands", "capabilities": readiness.READ_ONLY | {"command-exec"}},
                   "execution": dict(access.HOST_DEFAULT), "paths": ["/**"], "job_timeout": None, "enabled": True, "expires": ""}
         text = "\n".join(access._review_lines(self.plane, values, None))
-        self.assertIn("macOS does not run AI commands", "Host limits: Linux runs only with approved local execution; Windows needs an Individual Managed Host Rule; macOS does not run AI commands.")
         self.assertIn("No target can run this Rule", text)
         io = wizard.ScriptedIO(["n"])
         with self.assertRaises(wizard.WizardCancelled):
@@ -229,15 +261,12 @@ class Flow(Setup):
 
     def test_an_administrator_is_never_chosen_without_being_named(self):
         self.host(A, "test01", profile(account("root", 0, "/root", admin=True), account("dev", 1000)))
-        code, text = self.guided(["1", "2", "2", "1"])     # all hosts, Run Commands
+        code, text = self.guided(["1", "2", "2", "1", "y"])     # all hosts, Run Commands, stored although every host refuses it
         self.assertIn("DEFAULT ACCOUNT IS AN ADMINISTRATOR", text)
         self.assertEqual(self.decide("codex", "test01", "exec", "/root")["action"], "DENY")
-        with mock.patch.object(access, "_server_account", return_value={"default": "root", "accounts": ["root"]}):
-            code, text = self.guided(["1", "1", "3", "1"])
+        code, text = self.guided(["1", "1", "3", "1", "2", "root", "n", "1"])
         self.assertIn("ADMINISTRATOR: this Rule names an account with full rights", text)
-        self.assertTrue(any(v24.ai_rule_execution(self.rule(name)) ==
-                            {"default": "root", "accounts": ["root"]} for name in self.rules()))
-        self.assertEqual(self.decide("codex", "test01", "exec", "/root", run_as="root")["action"], "DENY")
+        self.assertEqual(self.decide("codex", "test01", "exec", "/root", run_as="root")["action"], "ALLOW")
 
     def test_change_an_existing_rule_shows_before_and_after_and_keeps_its_own_permission_object(self):
         self.host(A, "test01", profile(account("dev", 1000)))

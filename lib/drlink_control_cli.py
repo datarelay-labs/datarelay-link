@@ -143,7 +143,7 @@ def _approve_configuration_mutation(operation: str = "system apply configuration
     if _stdin_is_interactive():
         if _confirm_from_stdin("Apply these changes? [y/N]"):
             return "apply"
-        sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+        _cancelled()
         return "cancel"
     sys.stderr.write(
         f"ERROR: {operation} requires confirmation.\n"
@@ -302,8 +302,7 @@ def _run(fn, *args, **kwargs):
             if exc.review is not None:
                 exc.review.revision = read_from
             return fn(*args, **dict(kwargs, confirm=exc.review or True))
-        sys.stdout.write("Cancelled.\nNo changes were applied.\n")
-        _note_reported_outcome()
+        _cancelled()
         return {"cancelled": True}
     except (ConcurrencyError, ControlPlaneError):
         # Let dispatch() map these to stderr + rc=1. Converting to SystemExit
@@ -397,6 +396,12 @@ def _note_reported_failure(exc) -> bool:
     if not getattr(exc, "failure_reported", False):
         return False
     return _note_reported_outcome()
+
+
+def _cancelled() -> None:
+    """The operator answered no: that is the whole explanation of the nonzero result."""
+    sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+    _note_reported_outcome()
 
 
 def _note_reported_outcome() -> bool:
@@ -719,7 +724,7 @@ def _unset(plane: ControlPlane, rest, client_sel):
                 "MCP TLS intent will also be cleared.\n\n"
             )
             if not _confirm_from_stdin("Continue? [y/N]:"):
-                sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+                _cancelled()
                 return 1
         mcp_tls.clear_tls(plane, plane.root, purge_secrets=purge)
         sys.stdout.write("MCP TLS configuration cleared.\n")
@@ -1118,7 +1123,7 @@ def _wildcard_certificate(plane, rest):
             return 0
         if not _confirm_from_stdin("Remove the DNS provider and its API token from this Server? The present certificate stays in use, "
                                    "but it is not renewed any more. [y/N]"):
-            sys.stdout.write("Cancelled. No changes applied.\n")
+            _cancelled()
             return 1
         done = mcp_tls.stop_wildcard_renewal(plane.root)
         mcp_tls._audit(plane, "remote_service_dns_provider_removed", hostname="", purpose="remote-service")
@@ -1216,7 +1221,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             review=mcp_tls.review_remote_service_acme(plane,rest[1],expected_revision=revision,auto_renew=auto_renew)
             if not _confirm_from_stdin("Request ACME certificate for %s (%s)? The certificate authority connects to this Server on TCP/80. [y/N]" %
                     (review["hostname"],"automatic renewal enabled" if auto_renew else "manual renewal only")):
-                sys.stdout.write("Cancelled. No changes applied.\n")
+                _cancelled()
                 return 1
             view=mcp_tls.issue_reviewed_remote_service_acme(plane,review)
             _serve_certificates(plane)
@@ -1238,7 +1243,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
                     "Confirm certificate %s for scope %s revision %s? %s No MCP change. [y/N]"
                     % (operation, scope, revision, "The previous certificate is served again; connections stay." if operation=="rollback"
                        else "Its names stop being served by HTTPS and its keys are removed here. This is not CA revocation.")):
-                sys.stdout.write("Cancelled. No changes applied.\n")
+                _cancelled()
                 return 1
             view = mcp_tls.change_remote_service_certificate(
                 plane.root, scope=scope, revision=revision, operation=operation)
@@ -1263,7 +1268,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
                 lost = ("\nNo certificate afterwards: %s" % ", ".join(exc.lost)) if exc.lost else ""
                 if not _confirm_from_stdin("A stored certificate already covers: %s\nThe new certificate replaces it.%s\n\n"
                                            "Continue? [y/N]:" % (", ".join(exc.names), lost)):
-                    sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+                    _cancelled()
                     return 1
                 view = mcp_tls.stage_remote_service_certificate(plane.root, replace=True, **files)
             mcp_tls._audit(plane, "remote_service_certificate_staged",

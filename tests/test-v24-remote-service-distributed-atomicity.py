@@ -889,6 +889,31 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         pub = self._server_pub("svc-create")
         self.assertTrue(pub is None or int(pub["released"] or 0) == 1)
 
+    def test_ctrl_c_after_the_server_wrote_takes_the_server_change_back(self):
+        created = self._create("svc")
+        real = mgmt.upsert_remote_service_on_server
+
+        def interrupted_once():
+            calls = []
+
+            def upsert(*args, **kwargs):
+                calls.append(1)
+                answer = real(*args, **kwargs)
+                if len(calls) == 1:
+                    raise KeyboardInterrupt()
+                return answer
+            return upsert
+
+        for name, service in (("svc-new", "https"), ("svc", "https")):
+            with self.subTest(name=name), mock.patch.object(mgmt, "upsert_remote_service_on_server", side_effect=interrupted_once()):
+                with self.assertRaisesRegex(ControlPlaneError, r"(?s)Previous configuration was restored.*interrupted from the keyboard"):
+                    v24.set_remote_service_agent(self.agent, name, destination="this-host", service=service, enabled=True,
+                                                 oneshot=True, root=self.agent_tmp, server_reachable=True)
+        pub = self._server_pub("svc-new")
+        self.assertTrue(pub is None or int(pub["released"] or 0) == 1)
+        self.assertEqual(int(self._server_pub("svc")["target_port"]), 22)
+        self.assertEqual(int(self._server_pub("svc")["public_port"]), int(created["view"]["endpoint_port"]))
+
     def test_direct_update_activation_failure_restores_prior_server(self):
         created = self._create("svc")
         prior_port = int(created["view"]["endpoint_port"])
