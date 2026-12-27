@@ -15,11 +15,7 @@ function Initialize-FrpDirectories {
         (Get-FrpLibDir),
         (Get-FrpBackupDir)
     )
-    foreach ($d in $dirs) {
-        if (-not (Test-Path -LiteralPath $d)) {
-            New-Item -ItemType Directory -Path $d -Force | Out-Null
-        }
-    }
+    foreach ($d in $dirs) { Confirm-FrpDirectoryOwner -Path $d }
     # Backups hold copies of frpc.toml, which carries the plaintext FRP token,
     # so they are restricted exactly like config/state/certs.
     foreach ($sensitive in @((Get-FrpStateDir), (Get-FrpConfigDir), (Get-FrpCertsDir), (Get-FrpBackupDir))) {
@@ -32,6 +28,44 @@ function Get-FrpTrustedAccounts {
     foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) { New-Object System.Security.Principal.SecurityIdentifier($sid) }
 }
 
+function Get-FrpDirectoryOwnerSid {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-FrpIsWindowsHost)) { return 'S-1-5-18' }
+    return (Get-Acl -LiteralPath $Path -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+}
+
+function Test-FrpDirectoryOwnerTrusted {
+    <# SYSTEM, Administrators, TrustedInstaller, or an administrator of this PC. #>
+    param([Parameter(Mandatory = $true)][string]$Sid)
+    if (Test-FrpTrustedWindowsRootOwnerSid -Sid $Sid) { return $true }
+    if (-not (Test-FrpIsWindowsHost)) { return $false }
+    if ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq $Sid) { return $true }
+    try {
+        return (@(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value }) -contains $Sid)
+    } catch { return $false }
+}
+
+function Confirm-FrpDirectoryOwner {
+    <#
+    .SYNOPSIS
+      Create a product folder, or accept an existing one only from an administrator. Any user of
+      this PC may create folders in ProgramData, and the owner of a folder can always change its
+      permissions again. An empty folder of someone else is made anew; one with content is refused.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    foreach ($attempt in 1..2) {
+        if (-not (Test-Path -LiteralPath $Path)) {
+            New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop | Out-Null
+        }
+        if (Test-FrpDirectoryOwnerTrusted -Sid (Get-FrpDirectoryOwnerSid -Path $Path)) { return }
+        if ($attempt -eq 2) { break }
+        # Not recursive: this fails for a folder with content. A link is refused with its target untouched.
+        if ((Get-Item -LiteralPath $Path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { break }
+        try { [System.IO.Directory]::Delete($Path, $false) } catch { break }
+    }
+    throw ("ERROR: another account of this PC made the product folder {0}. Nothing in it is used. Check what it holds, move or delete it, then run the same command again." -f $Path)
+}
+
 function Restrict-FrpDirectoryAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -41,6 +75,10 @@ function Restrict-FrpDirectoryAcl {
     if (Test-FrpIsWindowsHost) {
         try {
             $acl = Get-Acl -LiteralPath $Path
+            if (-not (Test-FrpTrustedWindowsRootOwnerSid -Sid $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value)) {
+                # One administrator's own folder: the owner could still change its permissions.
+                $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+            }
             $acl.SetAccessRuleProtection($true, $false)
             foreach ($rule in @($acl.Access)) {
                 try { [void]$acl.RemoveAccessRule($rule) } catch { }
@@ -93,9 +131,7 @@ function New-FrpProtectedDirectory {
       (SYSTEM / Administrators only on Windows, 0700 on a test host).
     #>
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) {
-        New-Item -ItemType Directory -Path $Path -Force | Out-Null
-    }
+    Confirm-FrpDirectoryOwner -Path $Path
     Restrict-FrpDirectoryAcl -Path $Path
     return $Path
 }
@@ -264,6 +300,9 @@ function Get-FrpDurableClientIdPath {
 
 function Read-FrpDurableClientId {
     $path = Get-FrpDurableClientIdPath
+    # This folder outlives an uninstall and stands outside the product root.
+    $dir = Split-Path -Parent $path
+    if (Test-Path -LiteralPath $dir) { Confirm-FrpDirectoryOwner -Path $dir }
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     try { $value = ([System.IO.File]::ReadAllText($path)).Trim() } catch {
         throw 'ERROR: persistent Windows machine identity could not be read. Refusing to generate a new identity.'
@@ -284,11 +323,7 @@ function Assert-FrpDurableClientId {
         }
         return
     }
-    $dir = Split-Path -Parent $path
-    if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
-    }
-    Restrict-FrpDirectoryAcl -Path $dir
+    $null = New-FrpProtectedDirectory -Path (Split-Path -Parent $path)
     $tmp = "$path.$PID.tmp"
     try {
         [System.IO.File]::WriteAllText($tmp, $ClientId + "`n")
