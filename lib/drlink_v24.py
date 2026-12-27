@@ -10607,7 +10607,7 @@ def set_remote_service_agent(
                         item for item in effects if item is not recorded_mgmt_effect
                     ]
                 raise
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
                 # Treat an unexpected exception at the write boundary as
                 # ambiguous too: test doubles and lower transports can fail
                 # after the Server mutation but before the return reaches us.

@@ -248,6 +248,62 @@ class WizardDraftFidelity(unittest.TestCase):
         self.assertEqual(text.count("Enabled     : NO"), 2, text)
         self.assertNotIn("Enabled     : YES", text)
 
+    def test_internet_destination_rejects_groups_that_include_a_managed_host(self):
+        self.plane.upsert_client("d" * 32, label="managed-lab", hostname="managed-lab")
+        v24.set_network_group(self.plane, "mixed-targets", members=["managed-lab", "lab"], oneshot=True)
+        session = wizard.WizardSession("internet-access", "internet-test", "create")
+        scripted = LabelIO(["mixed-targets", "lab"])
+        result = wizard._select_network_selector(scripted, self.plane, session, "Destination", internet_dest=True)
+        self.assertEqual(result, "lab")
+        self.assertIn("directly or through a Network Group", "".join(scripted.out))
+
+    def test_web_apply_binds_the_automatic_hostname_shown_in_review_and_reviews_again(self):
+        self.plane.upsert_client("e" * 32, label="web-host", hostname="web-host")
+        names = [{"hostname": "web-host-site.web.example.test", "hostname_intent": "auto"},
+                 {"hostname": "web-host-site-2.web.example.test", "hostname_intent": "auto"}]
+        changed = [v24.WebNameChanged("Name was reserved by another publication", "web-host-site-2.web.example.test"), {}]
+        catalog = {"serviceObjects": [{"id": "svc", "name": "ssh", "type": "tcp", "port": 22,
+                                      "application": "http", "generation": 1}]}
+        with mock.patch.object(mgmt, "build_catalog_payload", return_value=catalog), \
+             mock.patch("frp_server_config.load_config", return_value={}), \
+             mock.patch("drlink_web_names.preview", side_effect=names), \
+             mock.patch.object(mgmt, "pending_web_selector_review", return_value={}), \
+             mock.patch.object(v24, "change_pending_web_managed", side_effect=changed) as apply, \
+             mock.patch.object(wizard, "is_terminal", return_value=True), \
+             mock.patch.object(drlink_v24_cli, "_sync_web"), \
+             mock.patch.object(drlink_v24_cli, "_print_pending_web"), \
+             redirect_stdout(io.StringIO()):
+            rc = wizard._reviewed_web_wizard(self.plane, LabelIO(["1", "1"]), "site",
+                client=self.plane.require_client("web-host"), initial={"destination": "this-host", "service": "ssh", "enabled": True})
+        self.assertEqual(rc, 0)
+        self.assertEqual([call.kwargs["expected_hostname"] for call in apply.call_args_list],
+                         ["web-host-site.web.example.test", "web-host-site-2.web.example.test"])
+
+    def test_system_execution_cancel_returns_success_without_mutation(self):
+        out = io.StringIO()
+        scripted = ScriptedIO([])
+        with mock.patch.object(self.plane, "root", "/"), mock.patch.object(wizard.os, "geteuid", return_value=0), \
+             mock.patch.object(wizard.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(wizard, "is_terminal", return_value=True), \
+             mock.patch.object(wizard, "_local_execution_review", side_effect=wizard.WizardCancelled), \
+             redirect_stdout(out):
+            rc = wizard.run_local_execution_setup(self.plane, "configure", scripted)
+        self.assertEqual(rc, 0)
+        self.assertIn("No changes were applied", "".join(scripted.out))
+
+    def test_unchanged_managed_service_review_does_not_show_blank_hostname_as_a_change(self):
+        self.plane.upsert_client("f" * 32, label="remote-host", hostname="remote-host")
+        existing = {"destination": "this-host", "service": "ssh", "enabled": True}
+        answers = LabelIO(["", "ssh", "", "", "Apply"])
+        out = io.StringIO()
+        with mock.patch.object(v24, "_managed_remote_service_definition", return_value=existing), \
+             mock.patch.object(v24, "queue_managed_remote_service", return_value={"id": "req"}), \
+             redirect_stdout(out):
+            rc = wizard._managed_remote_service(self.plane, "remote-host", "ssh", answers)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertNotIn("public_hostname :", out.getvalue())
+        self.assertNotIn("Hostname :", out.getvalue().split("After\n-----", 1)[-1])
+
 
 if __name__ == "__main__":
     unittest.main()
