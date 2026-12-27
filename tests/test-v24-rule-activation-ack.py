@@ -12,6 +12,14 @@ import drlink_v24_cli as cli
 
 
 class ActivationAcknowledgementTests(unittest.TestCase):
+    def test_referenced_selector_edit_checks_each_policy_runtime(self):
+        plane = mock.MagicMock()
+        refs = [{"kind": "policy", "plane": "remote"}, {"kind": "policy", "plane": "internet"}]
+        with mock.patch.object(cli, "policy_change_result", return_value=1) as verify:
+            result = cli._verify_referenced_selector_runtime(plane, refs, "selector changed")
+        self.assertEqual(result, 1)
+        verify.assert_called_once_with(plane, ["internet-access", "remote-access"], "selector changed")
+
     def test_server_remote_plugin_frozen_is_saved_but_not_activated(self):
         with mock.patch('drlink_v24_cli._verify_access_rule_runtime', return_value='access plugin /healthz failed'):
             result = cli._access_rule_activation_result(None, 'remote-access', 'test-remote')
