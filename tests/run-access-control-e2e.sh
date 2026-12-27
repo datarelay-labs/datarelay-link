@@ -44,12 +44,14 @@ restore(){
     echo "RESTORE_FAILED: pre-run ConfigurationBundle remains at $PRE" >&2
     return 1
   fi
-  if ! sshx "$SERVER" "sudo drlink show remote-access" >"$OUT_DIR/policy-after.txt" 2>&1 \
-      || ! access_control_policy_lists_match "$OUT_DIR/policy-before.txt" "$OUT_DIR/policy-after.txt"; then
+  local POST="/tmp/drlink-remote-access-post-$RUN_ID.yaml"
+  if ! sshx "$SERVER" "sudo drlink system export configuration '$POST'" >>"$OUT_DIR/restore-pre-run.log" 2>&1 \
+      || ! sshx "$SERVER" "sudo cat '$POST'" >"$OUT_DIR/policy-after.yaml" 2>>"$OUT_DIR/restore-pre-run.log" \
+      || ! access_control_policy_lists_match "$OUT_DIR/policy-before.yaml" "$OUT_DIR/policy-after.yaml"; then
     echo "RESTORE_COMPARISON_FAILED: Remote Access policy/rule list differs from pre-run state" >&2
     return 1
   fi
-  if ! sshx "$SERVER" "sudo rm -f '$PRE'" >>"$OUT_DIR/restore-pre-run.log" 2>&1; then
+  if ! sshx "$SERVER" "sudo rm -f '$PRE' '$POST'" >>"$OUT_DIR/restore-pre-run.log" 2>&1; then
     echo "RESTORE_CLEANUP_FAILED: restored configuration but could not remove $PRE" >&2
     return 1
   fi
@@ -105,7 +107,7 @@ PY"
 }
 
 sshx "$SERVER" "sudo drlink system export configuration '$PRE'" >/dev/null || blocker "cannot export pre-run configuration"
-sshx "$SERVER" 'sudo drlink show remote-access' >"$OUT_DIR/policy-before.txt" \
+sshx "$SERVER" "sudo cat '$PRE'" >"$OUT_DIR/policy-before.yaml" \
   || blocker "cannot capture pre-run Remote Access policy/rule list"
 RESTORE_ARMED=1
 
