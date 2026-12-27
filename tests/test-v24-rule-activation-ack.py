@@ -2,6 +2,7 @@
 """BUG-02: a policy commit must not masquerade as live activation."""
 import io
 import sys
+import types
 import unittest
 import subprocess
 from contextlib import redirect_stdout, redirect_stderr
@@ -19,6 +20,14 @@ class ActivationAcknowledgementTests(unittest.TestCase):
             result = cli._verify_referenced_selector_runtime(plane, refs, "selector changed")
         self.assertEqual(result, 1)
         verify.assert_called_once_with(plane, ["internet-access", "remote-access"], "selector changed")
+
+    def test_web_sync_returns_failure_when_publication_is_unconfirmed(self):
+        plane = type("Live", (), {"root": "/"})()
+        manager = types.SimpleNamespace(WebManagerError=RuntimeError,
+                                        sync=lambda: (_ for _ in ()).throw(RuntimeError("stopped")))
+        with mock.patch.dict(sys.modules, {"drlink_web_manager": manager}), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertTrue(cli._sync_web(plane))
 
     def test_server_remote_plugin_frozen_is_saved_but_not_activated(self):
         with mock.patch('drlink_v24_cli._verify_access_rule_runtime', return_value='access plugin /healthz failed'):
