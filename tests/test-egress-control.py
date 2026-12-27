@@ -165,6 +165,29 @@ class EgressPolicyTests(unittest.TestCase):
                 )
                 self.assertNotIn("secret", stderr.getvalue().lower())
 
+    def test_effective_snapshot_is_written_to_private_temp_then_replaced(self):
+        gateway = SimpleNamespace(
+            cache=SimpleNamespace(engine=SimpleNamespace(snapshot=lambda: SimpleNamespace(healthy=True), generation=7),
+                                  path=self.state_path),
+            max_concurrent=4, per_source_limit=2, dns_pending_limit=3, dns_worker_limit=2,
+            dns=SimpleNamespace(workers_busy=0, pending_count=0), native_broker=None,
+        )
+        snapshot = self.root / "run/drlink/egress/effective.json"
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        snapshot.write_text('{"old": true}\n')
+        real_replace = os.replace
+        observations = []
+
+        def checked_replace(source, destination):
+            observations.append((Path(source).stat().st_mode & 0o777, Path(destination)))
+            return real_replace(source, destination)
+
+        with mock.patch.object(EG_SERVER.os, "replace", side_effect=checked_replace):
+            EG_SERVER._write_effective_config("127.0.0.1", 12345, gateway)
+        self.assertEqual(observations, [(0o600, snapshot)])
+        self.assertNotIn("old", snapshot.read_text())
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+
     def test_simple_error_response_ignores_disconnected_client_socket(self):
         class DisconnectedSocket:
             def sendall(self, _payload):

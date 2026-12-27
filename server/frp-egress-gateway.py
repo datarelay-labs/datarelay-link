@@ -2122,17 +2122,29 @@ def _write_effective_config(host: str, port: int, gw: GatewayState) -> None:
             "policy_healthy": bool(snap and snap.healthy),
             "written_at": EG.utc_now_iso(),
         }
-        path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        fd, temporary = tempfile.mkstemp(prefix=".effective-", dir=str(path.parent))
         try:
-            os.chmod(path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.chmod(temporary, 0o600)
+            except OSError as exc:
+                # mkstemp already creates a private file; keep this visible if
+                # the explicit mode check cannot be applied.
+                sys.stderr.write(
+                    "[drlink-egress] effective snapshot permission update failed error=%s\n"
+                    % type(exc).__name__
+                )
+            os.replace(temporary, path)
         except OSError as exc:
-            # This status snapshot contains no credentials, so a chmod failure
-            # must not stop traffic. Keep the least-privilege failure visible
-            # instead of silently claiming the intended mode was applied.
-            sys.stderr.write(
-                "[drlink-egress] effective snapshot permission update failed error=%s\n"
-                % type(exc).__name__
-            )
+            raise exc
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
     except Exception as exc:
         sys.stderr.write(
             "[drlink-egress] effective snapshot write failed path=%s error=%s\n"
