@@ -2568,6 +2568,10 @@ system clear
 system uninstall
 ```
 
+On the Windows Agent, `help show`, `help set`, `help unset`, and `help test`
+print their command-specific guidance. Missing required operands return exit
+code 2 with usage guidance.
+
 `system history` shows the current interactive CLI session's non-secret command history.
 `system clear` clears the interactive terminal display. Neither changes product
 configuration.

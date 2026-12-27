@@ -1,4 +1,4 @@
-# test-canonical-cli.ps1 — Windows resource-first drlink grammar + update modes.
+﻿# test-canonical-cli.ps1 — Windows resource-first drlink grammar + update modes.
 . (Join-Path $PSScriptRoot 'common.ps1')
 
 $clientPath = Join-Path $script:RepoRoot 'windows/tools/FrpClient.ps1'
@@ -42,6 +42,16 @@ try {
     Assert-FrpTrue ($help -match 'system restart') 'help advertises system restart'
     Assert-FrpTrue ($help -match 'system autostart') 'help advertises system autostart'
     Assert-FrpTrue ($help -match 'system update product') 'help advertises system update product'
+    foreach ($topic in @('show','set','unset','test')) {
+        $topicHelp = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $clientPath help $topic 2>&1 | Out-String
+        Assert-FrpEqual 0 $LASTEXITCODE ("help $topic is recognized")
+        Assert-FrpTrue ($topicHelp -notmatch 'unknown help topic') ("help $topic has context help")
+    }
+    foreach ($missing in @(@('show'),@('set'),@('unset'),@('test'),@('set','remote-service'),@('unset','remote-service'))) {
+        $missingOut = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $clientPath @missing 2>&1 | Out-String
+        Assert-FrpEqual 2 $LASTEXITCODE ('missing operands are rejected: ' + ($missing -join ' '))
+        Assert-FrpTrue ($missingOut -match 'ERROR:|Usage:') ('missing operands show usage: ' + ($missing -join ' '))
+    }
     Assert-FrpTrue ($help -match 'system update engine') 'help advertises system update engine'
     Assert-FrpTrue ($help -notmatch '(?m)^  system update check-engine\s*$') 'Agent help hides Server-only upstream check'
     $upstream = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $clientPath system update check-engine 2>&1 | Out-String

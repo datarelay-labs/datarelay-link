@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 
 <#
 .SYNOPSIS
@@ -189,6 +189,10 @@ switch -Regex ($cmdLower) {
             'remote-service' { $Command = 'help-remote-service' }
             'remote-services' { $Command = 'help-remote-service' }
             'system' { $Command = 'help-system' }
+            'show' { $Command = 'help-show' }
+            'set' { $Command = 'help-set' }
+            'unset' { $Command = 'help-unset' }
+            'test' { $Command = 'help-test' }
             default { Write-Host ("ERROR: unknown help topic: {0}" -f $SubCommand); exit 2 }
         }
         $normalized = $true
@@ -197,13 +201,14 @@ switch -Regex ($cmdLower) {
     '^exit$' { Assert-FrpNoTrailingAfterRoot; $Command = 'exit'; $normalized = $true }
     '^show$' {
         switch ($subLower) {
-            { $_ -in @('', '?') } { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-show' }
+            '' { Write-Host 'ERROR: use show status|agent|remote-services|remote-service <NAME>|proxy'; exit 2 }
+            '?' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-show' }
             'status' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'status' }
             'agent' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'show-agent' }
             'remote-services' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'v24-list' }
             'proxy' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'proxy-show' }
             'remote-service' {
-                if (-not $Id) { $Command = 'help-remote-service' }
+                if (-not $Id) { Write-Host 'ERROR: use show remote-service <NAME>'; exit 2 }
                 elseif ($Id -eq '?') { Assert-FrpNoTrailingAfterId; $Command = 'help-remote-service' }
                 else { Assert-FrpNoTrailingAfterId; $Command = 'v24-show' }
             }
@@ -221,7 +226,8 @@ switch -Regex ($cmdLower) {
         $normalized = $true
     }
     '^set$' {
-        if ($subLower -in @('', '?')) { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-set'; $normalized = $true; break }
+        if ($subLower -eq '') { Write-Host 'ERROR: use set remote-service <NAME> ... or set proxy <URL>'; exit 2 }
+        if ($subLower -eq '?') { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-set'; $normalized = $true; break }
         if ($subLower -eq 'proxy') {
             Assert-FrpNoTrailingAfterId
             if (-not $Id -or $Id -eq '?') { Write-Host 'Usage: set proxy <http://host:port>'; exit $(if ($Id) { 0 } else { 2 }) }
@@ -234,14 +240,15 @@ switch -Regex ($cmdLower) {
             Write-Host 'Use: set proxy <http://host:port>'
             exit 2
         }
-        if (-not $Id) { $Command = 'help-remote-service'; $normalized = $true; break }
+        if (-not $Id) { Write-Host 'ERROR: use set remote-service <NAME> ...'; exit 2 }
         if ($Id -eq '?') { Assert-FrpNoTrailingAfterId; $Command = 'help-remote-service'; $normalized = $true; break }
         Set-FrpV24RemoteTokens
         $Command = 'v24-set'
         $normalized = $true
     }
     '^unset$' {
-        if ($subLower -in @('', '?')) { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-unset'; $normalized = $true; break }
+        if ($subLower -eq '') { Write-Host 'ERROR: use unset remote-service <NAME> or unset proxy'; exit 2 }
+        if ($subLower -eq '?') { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-unset'; $normalized = $true; break }
         if ($subLower -eq 'proxy') { Assert-FrpNoTrailingAfterSubcommand; $Command = 'proxy-unset'; $normalized = $true; break }
         if ($subLower -ne 'remote-service') {
             Exit-FrpServerOwnedAccessPolicy -Resource $subLower
@@ -250,14 +257,15 @@ switch -Regex ($cmdLower) {
             Write-Host 'Use: unset proxy'
             exit 2
         }
-        if (-not $Id) { $Command = 'help-remote-service'; $normalized = $true; break }
+        if (-not $Id) { Write-Host 'ERROR: use unset remote-service <NAME>'; exit 2 }
         if ($Id -eq '?') { Assert-FrpNoTrailingAfterId; $Command = 'help-remote-service'; $normalized = $true; break }
         Assert-FrpNoTrailingAfterId
         $Command = 'v24-unset'
         $normalized = $true
     }
     '^test$' {
-        if ($subLower -in @('', '?')) { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-test'; $normalized = $true; break }
+        if ($subLower -eq '') { Write-Host 'ERROR: use test configuration <file|->'; exit 2 }
+        if ($subLower -eq '?') { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-test'; $normalized = $true; break }
         if ($subLower -ne 'configuration' -or -not $Id) {
             Write-Host 'ERROR: use test configuration <file|->'
             exit 2
@@ -626,6 +634,19 @@ function Assert-FrpProjectUpdateStateCompatible {
     }
 }
 
+function Install-FrpProjectLauncherDeferred {
+    param([Parameter(Mandatory = $true)][string]$Source, [Parameter(Mandatory = $true)][string]$Destination)
+    $staged = $Destination + '.pending-' + [guid]::NewGuid().ToString('N')
+    Copy-Item -LiteralPath $Source -Destination $staged -Force
+    try {
+        $cmd = 'ping -n 4 127.0.0.1 >nul & move /y "{0}" "{1}" >nul' -f $staged, $Destination
+        Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -ArgumentList @('/d', '/s', '/c', ('"{0}"' -f $cmd)) | Out-Null
+    } catch {
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        throw 'ERROR: could not schedule the Windows launcher replacement after the current command exits.'
+    }
+}
+
 function Install-FrpProjectManagementFiles {
     param([Parameter(Mandatory = $true)][string]$SrcRoot)
     Initialize-FrpDirectories
@@ -646,7 +667,12 @@ function Install-FrpProjectManagementFiles {
         Copy-Item -LiteralPath $srcCmd -Destination (Join-Path (Get-FrpToolsDir) 'frp-client.cmd') -Force
     }
     if (Test-Path -LiteralPath $srcDrlink) {
-        Copy-Item -LiteralPath $srcDrlink -Destination (Join-Path (Get-FrpToolsDir) 'drlink.cmd') -Force
+        $destDrlink = Join-Path (Get-FrpToolsDir) 'drlink.cmd'
+        if (Test-FrpIsWindowsHost) {
+            Install-FrpProjectLauncherDeferred -Source $srcDrlink -Destination $destDrlink
+        } else {
+            Copy-Item -LiteralPath $srcDrlink -Destination $destDrlink -Force
+        }
     }
     if (Test-Path -LiteralPath $srcAuto) {
         Copy-Item -LiteralPath $srcAuto -Destination (Join-Path (Get-FrpToolsDir) 'frp-autostart.cmd') -Force
@@ -1193,7 +1219,35 @@ function Invoke-FrpClientUninstallLocked {
     # launcher until its batch exits (deferred cleanup) so a successful uninstall
     # does not end with a cmd.exe "path not found" error and exit code 1.
     $deferLaunchers = ((Test-FrpIsWindowsHost) -and -not $env:FRP_WINDOWS_ROOT)
+    $keptLaunchers = @()
+    if ($deferLaunchers) { $keptLaunchers = @(Get-FrpLauncherFiles -Root $root) }
     Remove-FrpProductRoot -Root $root -DeferLaunchers:$deferLaunchers | Out-Null
+    $unexpected = @()
+    if (Test-Path -LiteralPath $root) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue)) {
+            $toolsPath = Join-Path $root 'tools'
+            if ($deferLaunchers -and [string]::Equals($item.FullName, $toolsPath, [StringComparison]::OrdinalIgnoreCase)) {
+                foreach ($child in @(Get-ChildItem -LiteralPath $toolsPath -Force -ErrorAction SilentlyContinue)) {
+                    if ($keptLaunchers -notcontains $child.FullName) { $unexpected += $child.FullName }
+                }
+            } elseif (-not ($deferLaunchers -and $keptLaunchers -contains $item.FullName)) {
+                $unexpected += $item.FullName
+            }
+        }
+    }
+    if ($unexpected.Count -gt 0 -and -not $deferLaunchers) {
+        Start-Sleep -Milliseconds 200
+        Remove-FrpProductRoot -Root $root | Out-Null
+        $unexpected = @()
+        if (Test-Path -LiteralPath $root) {
+            $unexpected = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+        }
+    }
+    if ($unexpected.Count -gt 0) {
+        Write-Host ('ERROR: failed to remove all product files; remaining: {0}' -f ($unexpected -join ', '))
+        Write-Host 'ERROR: uninstall did not complete.'
+        return 1
+    }
     Write-Host ("Removed: {0}" -f $root)
     return 0
 }
@@ -1422,7 +1476,7 @@ function Invoke-FrpClientSupportBundle {
         $statePath = Get-FrpStatePath
         if (Test-Path -LiteralPath $statePath) {
             try {
-                $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+                $state = Read-FrpUtf8File -Path $statePath | ConvertFrom-Json
                 $machineId = $(if ($state.machine_id) { [string]$state.machine_id } else { [string]$state.client_id })
                 $svcOut = [ordered]@{}
                 if ($null -ne $state.services) {
@@ -1557,6 +1611,7 @@ function Invoke-FrpClientAutostart {
     if ($Disable) {
         try {
             Uninstall-FrpAutostartTask -TaskName $taskName | Out-Null
+            Set-FrpAutostartIntent -Intent disabled
         } catch {
             Write-Host $_.Exception.Message
             return 1
@@ -1568,6 +1623,7 @@ function Invoke-FrpClientAutostart {
     if ($Enable) {
         try {
             Install-FrpAutostartTask -TaskName $taskName | Out-Null
+            Set-FrpAutostartIntent -Intent enabled
         } catch {
             Write-Host $_.Exception.Message
             return 1
@@ -1576,7 +1632,7 @@ function Invoke-FrpClientAutostart {
         Write-Host 'Runs as SYSTEM; no interactive login is required.'
         return 0
     }
-    if (Test-FrpAutostartTaskExists -TaskName $taskName) {
+    if ((Get-FrpClientStatus).AutostartEnabled) {
         Write-Host 'Autostart : enabled'
         Write-Host 'Supervisor: Scheduled Task'
     } else {
@@ -1709,6 +1765,7 @@ switch ($Command) {
             # re-registering a healthy task would terminate the resume itself before frpc starts.
             $autoHealthy = $autoOn -and (Test-FrpAutostartHealthy)
             if ($st.Running -and $autoOn -and $lifecycleOn) {
+                Set-FrpAutostartIntent -Intent enabled
                 Set-FrpClientRuntimeIntent -Intent active
                 try {
                     if (-not $autoHealthy) { Install-FrpAutostartTask | Out-Null }
@@ -1721,6 +1778,7 @@ switch ($Command) {
                 exit 0
             }
             try {
+                Set-FrpAutostartIntent -Intent enabled
                 if (-not $autoHealthy) { Install-FrpAutostartTask | Out-Null }
                 Repair-FrpLifecycleTask
             } catch {

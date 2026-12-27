@@ -1,4 +1,4 @@
-# FrpPaths.ps1 — filesystem layout for the Windows FRP client.
+﻿# FrpPaths.ps1 — filesystem layout for the Windows FRP client.
 # Dot-source only. Respects FRP_WINDOWS_ROOT for non-Windows / test hosts.
 
 if ((Test-Path variable:script:FrpPathsLoaded) -and $script:FrpPathsLoaded) { return }
@@ -132,7 +132,25 @@ function Get-FrpWindowsRoot {
         $plainKey = Join-Path $candidate 'state/client-identity.key'
         if (-not ((Test-Path -LiteralPath $dpapiKey -PathType Leaf) -or
                   (Test-Path -LiteralPath $plainKey -PathType Leaf))) { $complete = $false }
-        if ($complete) { $enrolled += $candidate }
+        if ($complete) {
+            try {
+                $owner = (Get-Acl -LiteralPath $candidate -ErrorAction Stop).GetOwner(
+                    [System.Security.Principal.SecurityIdentifier]).Value
+            } catch {
+                if ([string]::Equals($candidate, $canonical, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw 'ERROR: cannot verify ownership of the canonical Windows product root.'
+                }
+                continue
+            }
+            if (-not (Test-FrpTrustedWindowsRootOwnerSid -Sid $owner)) {
+                if ([string]::Equals($candidate, $canonical, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw 'ERROR: canonical Windows product root is not owned by a trusted account.'
+                }
+                Write-Warning 'Ignoring an enrolled legacy Windows root with an untrusted owner.'
+                continue
+            }
+            $enrolled += $candidate
+        }
     }
     if ($enrolled.Count -gt 1) {
         throw 'ERROR: multiple enrolled Windows product roots found; refusing to select or replace an identity.'
@@ -142,6 +160,15 @@ function Get-FrpWindowsRoot {
     # never fabricate a new install by redirecting FRP_WINDOWS_ROOT.
     if ($enrolled.Count -eq 1) { return $enrolled[0] }
     return $canonical
+}
+
+function Test-FrpTrustedWindowsRootOwnerSid {
+    param([Parameter(Mandatory = $true)][string]$Sid)
+    return ($Sid -cin @(
+        'S-1-5-18',
+        'S-1-5-32-544',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    ))
 }
 
 function Get-FrpBinDir { Join-Path (Get-FrpWindowsRoot) 'bin' }

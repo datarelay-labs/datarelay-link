@@ -697,6 +697,10 @@ system version
 system uninstall
 ```
 
+The Windows Agent recognizes the same context help topics (`help show`,
+`help set`, `help unset`, and `help test`). Missing required operands return
+exit code 2 with usage guidance; they do not report success after printing help.
+
 `system export configuration <FILE>` creates a new file and refuses to replace an existing file or symlink.
 
 Agent one-shot example:

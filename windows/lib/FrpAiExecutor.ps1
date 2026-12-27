@@ -687,8 +687,14 @@ try {
     $line=[Text.Encoding]::ASCII.GetString($bytes,$offset,$bytes.Length-$offset)
     if ($line -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Invalid native input envelope' }
     $command=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))
+    # The wrapper uses Stop for its own protocol errors. Do not inherit that
+    # policy in user commands: Windows PowerShell 5.1 turns redirected native
+    # stderr lines into ErrorRecords, which would otherwise abort the command.
+    $ErrorActionPreference='Continue'
+    $LASTEXITCODE=$null
     & ([scriptblock]::Create($command))
     if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
+    if (-not $?) { exit 1 }
     exit 0
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 '@
@@ -788,12 +794,18 @@ function Invoke-FrpNativeAiWorkerStep {
     $profile = Get-FrpAiExecutorProfile
     if (-not $profile -or -not (Test-FrpIsEnrolled)) { return $false }
     # Existing signed management request verifies the response HMAC before use.
+    $claimStarted = [System.Diagnostics.Stopwatch]::StartNew()
     $reply = Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/ai-jobs/claim' -Body @{platform='windows';limit=1;wait_ms=5000} -TimeoutSec 15
+    $claimElapsedMs = $claimStarted.ElapsedMilliseconds
     foreach ($job in @($reply.jobs)) {
         if ($null -eq $job) { continue }
         if ([string]$job.id -notmatch '^job_[0-9a-f]+$' -or
             [string]$job.claim_token -notmatch '^atk_[A-Za-z0-9_-]+$' -or
             [string]$job.attempt_id -notmatch '^att_[0-9a-f]+$') { throw 'Malformed signed AI job' }
+        $timeoutSeconds = 30
+        if ($null -ne $job.timeout) { $timeoutSeconds = [Math]::Min(30, [Math]::Max(1, [int]$job.timeout)) }
+        $remainingMs = [Math]::Max(0, ($timeoutSeconds * 1000) - $claimElapsedMs)
+        $job.deadline_at = [DateTimeOffset]::UtcNow.AddMilliseconds($remainingMs).ToString('o')
         $current = Get-FrpAiExecutorProfile
         if ($null -ne $script:FrpAiTurn) {
             $shared = $script:FrpAiTurn

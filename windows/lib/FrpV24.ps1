@@ -1,4 +1,4 @@
-# FrpV24.ps1 — canonical v2.4 Windows Agent public surface.
+﻿# FrpV24.ps1 — canonical v2.4 Windows Agent public surface.
 # Windows keeps its native process implementation, while public state and
 # management operations follow the shared Remote Service / Bundle contract.
 if ((Test-Path variable:script:FrpV24Loaded) -and $script:FrpV24Loaded) { return }
@@ -1134,7 +1134,7 @@ function Update-FrpV24Runtime {
     $running = (Get-FrpClientStatus).Running
     if ($runtimeEnabledAny) {
         Set-FrpInstallStatus -Status 'installed'
-        if ($env:FRP_WINDOWS_SKIP_AUTOSTART -ne '1') {
+        if ($env:FRP_WINDOWS_SKIP_AUTOSTART -ne '1' -and (Get-FrpAutostartIntent) -ne 'disabled') {
             Install-FrpAutostartTask | Out-Null
         }
         # Changed bindings already stopped the stale runtime before commit.
@@ -2556,6 +2556,33 @@ function ConvertFrom-FrpV24YamlScalar {
     return $v
 }
 
+function Remove-FrpV24YamlInlineComment {
+    param([AllowEmptyString()][string]$Line)
+    $quote = [char]0
+    $escaped = $false
+    for ($i = 0; $i -lt $Line.Length; $i++) {
+        $ch = $Line[$i]
+        if ($quote -eq '"') {
+            if ($escaped) { $escaped = $false; continue }
+            if ($ch -eq '\') { $escaped = $true; continue }
+            if ($ch -eq '"') { $quote = [char]0 }
+            continue
+        }
+        if ($quote -eq "'") {
+            if ($ch -eq "'") {
+                if ($i + 1 -lt $Line.Length -and $Line[$i + 1] -eq "'") { $i++; continue }
+                $quote = [char]0
+            }
+            continue
+        }
+        if ($ch -eq '"' -or $ch -eq "'") { $quote = $ch; continue }
+        if ($ch -eq '#' -and ($i -eq 0 -or [char]::IsWhiteSpace($Line[$i - 1]))) {
+            return $Line.Substring(0, $i).TrimEnd()
+        }
+    }
+    return $Line
+}
+
 function ConvertFrom-FrpV24BundleHostnameScalar {
     param([AllowEmptyString()][string]$Text)
     $v = $Text.Trim()
@@ -2746,7 +2773,7 @@ function Read-FrpV24AgentBundle {
     $inRemote = $false
     $sequenceIndent = $null
     foreach ($rawLine in ($text -split "[$([char]13)$([char]10)]+")) {
-        $line = $rawLine
+        $line = Remove-FrpV24YamlInlineComment -Line $rawLine
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         if ($line.TrimStart().StartsWith('#')) { continue }
         if ($line -match '^configurationBundle:[ ]*$') {
@@ -3481,7 +3508,7 @@ function Show-FrpV24Agent {
     Write-Host ('  Hostname   : {0}' -f [string]$state.hostname)
     Write-Host ('  Server     : {0}' -f [string]$state.frp_server)
     Write-Host ('  Runtime    : {0}' -f $(if ($status.Running) { 'active' } else { 'stopped' }))
-    Write-Host ('  Autostart  : {0}' -f $(if (Test-FrpAutostartTaskExists) { 'enabled' } else { 'disabled' }))
+    Write-Host ('  Autostart  : {0}' -f $(if ($status.AutostartEnabled) { 'enabled' } else { 'disabled' }))
     return 0
 }
 function Test-FrpV24OfflineEligibleError {

@@ -75,7 +75,7 @@ function Get-FrpInteractiveCompletions {
             try {
                 $cache = Get-FrpV24CatalogCachePath
                 if (Test-Path -LiteralPath $cache) {
-                    $results += @((Get-Content -LiteralPath $cache -Raw | ConvertFrom-Json).serviceObjects | ForEach-Object { $_.name })
+                    $results += @((Read-FrpUtf8File -Path $cache | ConvertFrom-Json).serviceObjects | ForEach-Object { $_.name })
                 }
             } catch { }
         } elseif ($next -notmatch '^<.*>$') {

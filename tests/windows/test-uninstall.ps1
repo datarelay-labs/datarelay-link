@@ -77,6 +77,7 @@ try {
     Assert-FrpTrue ($okOut -match 'Offline uninstall still completes') 'offline uninstall fallback is reported'
 
     $client = Get-Content -LiteralPath $clientPath -Raw
+    Assert-FrpTrue ($client -match 'failed to remove all product files') 'uninstall verifies file removal before reporting success'
     Assert-FrpTrue ($client -match 'SERVER-SIDE RESERVATIONS PRESERVED') 'uninstall message in tool'
     Assert-FrpTrue ($client -match 'leaving product files in place') 'fail-closed uninstall message in tool'
     Assert-FrpTrue ($client -match 'unset managed-host <HOST>') 'managed-host release guidance'

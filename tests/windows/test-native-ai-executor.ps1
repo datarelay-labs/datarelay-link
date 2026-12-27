@@ -13,6 +13,10 @@ try {
     Assert-FrpTrue (-not (Test-FrpAiWindowsPathScope 'C:/Data/a.txt' @('/Data/**'))) 'no POSIX scope reinterpretation'
     # Compile Win32 helper declarations on every PS engine; only execute on Windows.
     $source=Get-Content -LiteralPath (Join-Path $script:WindowsLib 'FrpAiExecutor.ps1') -Raw
+    Assert-FrpTrue ($source -match '(?s)\$claimStarted = \[System\.Diagnostics\.Stopwatch\]::StartNew\(\).*?/v1/ai-jobs/claim.*?\$claimElapsedMs = \$claimStarted\.ElapsedMilliseconds') 'AI claim deadline uses monotonic request elapsed time'
+    Assert-FrpTrue ($source -match '\$job\.deadline_at = \[DateTimeOffset\]::UtcNow\.AddMilliseconds\(\$remainingMs\)') 'AI job deadline is bounded from claim request start'
+    $continuePreference = '$' + 'ErrorActionPreference=' + "'Continue'"
+    Assert-FrpTrue ($source.Contains($continuePreference)) 'user command resets wrapper error preference before invocation'
     foreach($match in [regex]::Matches($source,"(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@ -ErrorAction Stop")) {
         Add-Type -TypeDefinition $match.Groups[1].Value -ErrorAction Stop
     }
@@ -66,6 +70,10 @@ try {
                 Assert-FrpEqual 0 $result.exit_status ("native bounded shell exit ("+$encoding.WebName+"): "+$result.stderr)
                 Assert-FrpTrue ($result.stdout -match 'fixture') 'native shell output'
             }
+            $stderrCommand = 'cmd.exe /d /c "echo first 1>&2 & echo second 1>&2" 2>&1; Write-Output after'
+            $result=Invoke-FrpNativeAiJob (Job 'exec' @{command=$stderrCommand}) $profile
+            Assert-FrpEqual 0 $result.exit_status ('redirected native stderr exit: '+$result.stderr)
+            Assert-FrpTrue ($result.stdout -match 'first[\s\S]*second[\s\S]*after') 'redirected native stderr does not stop later commands'
         } finally { [Console]::InputEncoding=$savedEncoding }
         $expired=Job 'write_file' @{path=$path;content='late'}
         $expired.deadline_at=[DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o')
