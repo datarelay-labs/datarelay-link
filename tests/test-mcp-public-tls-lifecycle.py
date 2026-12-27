@@ -991,6 +991,20 @@ class McpTlsLifecycleTests(unittest.TestCase):
             self.assertEqual(entrypoint.main(), 1)
         plane.close.assert_called_once_with()
 
+    def test_renewal_failure_reports_still_valid_current_certificate(self):
+        import drlink_control_cli
+        state = {"certificate": mcp_tls.STATUS_RENEWAL_FAILED}
+        failed = {"renewed": False, "reason": "failed", "failure_class": "ACME_UNAVAILABLE",
+                  "detail": "directory unavailable"}
+        out = io.StringIO()
+        with mock.patch.object(mcp_tls, "renew_if_due", return_value=failed), \
+             mock.patch.object(mcp_tls, "status_view", return_value=state), \
+             mock.patch.object(mcp_tls, "format_status", return_value="status\n"), \
+             contextlib.redirect_stdout(out):
+            drlink_control_cli._system_certificate(self.plane, ["renew"])
+        self.assertIn("The present certificate stays in use.", out.getvalue())
+        self.assertNotIn("There is no valid certificate now.", out.getvalue())
+
     def test_user_certificate_activation_disables_automatic_renewal(self):
         host = "mcp.example.test"
         mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)

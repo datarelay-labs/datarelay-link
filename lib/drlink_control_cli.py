@@ -1378,7 +1378,10 @@ def _system_certificate(plane: ControlPlane, rest):
                         sys.stdout.write("Reason: %s\n" % result["detail"])
                     sys.stdout.write(
                         "The present certificate stays in use.\n"
-                        if mcp_tls.status_view(plane, root).get("certificate") in (mcp_tls.STATUS_VALID, mcp_tls.STATUS_RENEWAL_DUE)
+                        if mcp_tls.status_view(plane, root).get("certificate") in (
+                            mcp_tls.STATUS_VALID, mcp_tls.STATUS_RENEWAL_DUE,
+                            mcp_tls.STATUS_RENEWAL_FAILED,
+                        )
                         else "There is no valid certificate now.\n")
             sys.stdout.write(mcp_tls.format_status(mcp_tls.status_view(plane, root)))
             return 0 if result.get("renewed") or result.get("reason") in ("not_due", "backoff", "renewal_not_applicable", "renewal_disabled") else 1
