@@ -45,6 +45,32 @@ assert module._with_check_runs("PASS", doc) == "FAIL", "101st failed check was o
 print("PASS COORDINATOR_ALL_CHECK_RUNS_EXACT_ORIGIN")
 PY
 
+python3 - "$ROOT" <<'PY' || fail "unreserved intent cannot block the next effect"
+import importlib.util, json, pathlib, sys, tempfile
+from unittest import mock
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "tools"))
+spec = importlib.util.spec_from_file_location("coordinator_watch_host_test", root / "tools/coordinator_watch_host.py")
+host = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+with tempfile.TemporaryDirectory() as tmp:
+    journal = pathlib.Path(tmp) / "journal.json"
+    journal.write_text(json.dumps({"schema_version": 1, "phase": "INTENT",
+        "effect_sha256": "a" * 64, "dispatch_id": "dispatch-a", "receipt": "",
+        "kind": "NOTIFY_OWNER", "attempt_id": "attempt-a"}))
+    request = {"journal_path": journal}
+    watch = {"result": "NOTIFY_OWNER", "next_eligible_check_at": None}
+    with mock.patch.object(host, "_dispatch_id", return_value="dispatch-a"), \
+         mock.patch.object(host, "owner_notification_configured", return_value=True), \
+         mock.patch.object(host, "reserve_dispatch", return_value="reserved"), \
+         mock.patch.object(host, "send_effect", return_value={"outcome": "SUCCEEDED", "receipt": "notice-1", "level": "INFO"}), \
+         mock.patch.object(host, "finalize_dispatch", return_value="ok"), \
+         mock.patch.object(host, "_record_applied", return_value={"result": "DELIVERED"}):
+        result = host._execute_authorized(request, watch, [], {"summary": "new effect"})
+    assert result["result"] == "DELIVERED", result
+print("PASS COORDINATOR_UNRESERVED_INTENT_REPLACED")
+PY
+
 # Sticky semantics: a later PASS cannot erase a recorded FAIL, and the gate
 # file still holds exactly one line per gate.
 pq_gate DEMO FAIL
