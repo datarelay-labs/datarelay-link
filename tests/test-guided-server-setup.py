@@ -209,13 +209,25 @@ class Enrollment(Guided):
         self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["3", "", "2", "1"])
         self.assertEqual(self.files["--web-services-file"][0]["hostname"], "test01-https." + DOMAIN)
 
-    def test_windows_offers_rdp_and_the_last_service_stays(self):
+    def test_windows_offers_rdp_and_management_only_is_supported(self):
         code, _text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), ["2", "win", "", "", "", "", "", "1"])
         self.assertEqual((code, self.files["--services-file"][0]["local_port"]), (0, 3389))
         self.assertIn("windows", self.issue())
-        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["", "", "2", "6", "2", "1"])
-        self.assertIn("at least one service", text)
-        self.assertEqual(len(self.files["--services-file"]), 1)
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["n", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("No Remote Service (management and AI only)", text)
+        self.assertEqual(self.files["--services-file"], [])
+
+    def test_cancel_reports_server_publication_settings_already_changed(self):
+        self.configure()
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io),
+                             self.START + ["3", "", "1", DOMAIN, "", "3"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("No enrollment was issued", text)
+        self.assertIn("Server settings already changed", text)
+        self.assertIn("publication domain: " + DOMAIN, text)
+        self.assertIn("web publishing: True", text)
+        self.assertFalse([c for c in self.calls if c[0] == "frp-create-client" and "--one-line" in c])
 
 
 class PublishOnEnrollment(Guided):
