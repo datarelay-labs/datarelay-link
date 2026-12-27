@@ -287,12 +287,8 @@ ops = ["Login", "NewProxy", "NewUserConn"]
             except OSError:
                 return False
 
-    def frontend(self, cfg, enabled, scopes, refused=()):
-        """Tell the ordinary frontend renderer what web publishing needs from it."""
-        import drlink_mcp_tls as tls
-        import frp_frontend as frontend
-        from drlink_web_publication import frontend_marker
-
+    def _frontend_settings(self, cfg, enabled, scopes, refused):
+        """What the ordinary frontend renderer has to serve for web publishing. Returns the current configuration."""
         path, conf = self.base / "frontend.json", self.root / "etc/drlink/frontend.conf"
         current = conf.read_text(encoding="utf-8") if conf.is_file() else ""
         if enabled:
@@ -311,6 +307,38 @@ ops = ["Login", "NewProxy", "NewUserConn"]
             write_file(path, json.dumps(wanted, sort_keys=True))
         else:
             path.unlink(missing_ok=True)
+        return current
+
+    def _served_names(self, entries):
+        return {e["hostname"]: e["key"] for e in entries if e["tls_mode"] == "server"}
+
+    def prepare_frontend(self):
+        """Certificate files and settings for a frontend that starts from restored state. Nothing is restarted."""
+        from drlink_control_plane import ControlPlane
+        from drlink_web_publication import publications, servable
+        from frp_control_locks import ExclusiveFileLock
+
+        cfg = self.config()
+        if cfg.get("web_publishing") is not True:
+            return
+        self.base.mkdir(parents=True, exist_ok=True)
+        with ExclusiveFileLock(self.base / ".manager.lock", timeout=60):
+            self.problems = {}
+            self.directories()
+            plane = ControlPlane(str(self.root), read_only=True)
+            try:
+                entries = [e for e in publications(plane) if e["owner_active"] and servable(e)]
+            finally:
+                plane.close()
+            self._frontend_settings(cfg, True, *self.certificates(self._served_names(entries), True))
+
+    def frontend(self, cfg, enabled, scopes, refused=()):
+        """Bring the running frontend up to date with what web publishing needs from it."""
+        import drlink_mcp_tls as tls
+        import frp_frontend as frontend
+        from drlink_web_publication import frontend_marker
+
+        conf, current = self.root / "etc/drlink/frontend.conf", self._frontend_settings(cfg, enabled, scopes, refused)
         marker = frontend_marker(self.root, cfg)
         if conf.is_file() and marker != next(
                 (line for line in current.splitlines() if line.startswith("# DRLINK_WEB_PUBLISHING=")), ""):
@@ -357,8 +385,7 @@ ops = ["Login", "NewProxy", "NewUserConn"]
             ended = self.apply(bool(gone)).get("ended", 0)
             self.remove_lanes(gone)
             self.trust(entries)
-            scopes, refused = self.certificates(
-                {e["hostname"]: e["key"] for e in entries if e["tls_mode"] == "server"}, enabled)
+            scopes, refused = self.certificates(self._served_names(entries), enabled)
             for owner, ids in owners.items():
                 self.ensure_lane(owner, ids, epoch, lanes)
             if lanes:
@@ -626,8 +653,8 @@ def serve(manager, listener, stop, db_watcher=None):
             try:
                 generation = db_watcher.generation if db_watcher is not None else now
                 if now >= next_full or generation != seen:
+                    seen = generation  # also when it fails: the same state is tried again after the pause below
                     manager.tick(force=now >= next_full)
-                    seen = generation
                     if now >= next_full:
                         next_full = now + FULL_SECONDS
                 last = None

@@ -92,8 +92,58 @@ class Diagnostics(unittest.TestCase):
         self.assertEqual(self.check({"drlink-web-client": {"active": "inactive", "enabled": "disabled"}}), {})
 
     def test_the_support_bundle_collects_every_installed_service(self):
-        shipped = {p.stem for d in ("client", "server") for p in (ROOT / d).glob("*.service") if "@" not in p.name}
-        self.assertEqual(shipped - set(frp_support_bundle.PRODUCT_UNITS), set())
+        shipped = {p.stem for d in ("client", "server") for p in (ROOT / d).glob("*.service")}
+        self.assertEqual(shipped - set(frp_support_bundle.PRODUCT_UNITS) - set(frp_support_bundle.TEMPLATE_UNITS), set())
+        labels = {p.stem for p in (ROOT / "client").glob("com.datarelay.drlink.*.plist")}
+        self.assertTrue(labels)
+        self.assertEqual(labels - set(frp_support_bundle.MACOS_LABELS), set())
+
+    def bundle(self, root):
+        builder = frp_support_bundle.BundleBuilder.__new__(frp_support_bundle.BundleBuilder)
+        builder.skipped, builder.sections, builder.redactions, written = [], [], [], {}
+        builder.path = lambda p: Path(root) / p.lstrip("/")
+        builder.stage_write = written.__setitem__
+        return builder, written
+
+    def test_the_support_bundle_collects_the_connection_of_every_managed_host(self):
+        with tempfile.TemporaryDirectory() as root:
+            units = Path(root, "etc/systemd/system")
+            units.mkdir(parents=True)
+            (units / "drlink-web-lane@.service").touch()
+            names = ["drlink-web-lane@%02d" % n for n in range(25)]
+
+            def run(args, timeout=0):
+                if args[1] == "list-units":
+                    return 0, "".join("%s.service loaded active running x\n" % n for n in names), ""
+                return 0, "ActiveState=failed\n" if args[0] == "systemctl" else "tunnel refused\n", ""
+            builder, written = self.bundle(root)
+            with mock.patch.object(frp_support_bundle, "run_cmd", run), mock.patch.dict(os.environ, {"FRP_SKIP_SYSTEMD": ""}), \
+                    mock.patch.object(frp_support_bundle.shutil, "which", lambda name: "/bin/" + name):
+                builder._write_service_status()
+                builder._write_logs()
+        self.assertIn("systemctl status drlink-web-lane@00", written["service-status.txt"])
+        self.assertIn("journalctl -u drlink-web-lane@19 ", written["logs/journal.txt"])
+        self.assertNotIn("drlink-web-lane@20", written["service-status.txt"])
+        self.assertIn("20 of 25", builder.skipped[0])
+
+    def test_the_support_bundle_replaces_no_file_and_names_a_path_it_cannot_use(self):
+        with tempfile.TemporaryDirectory() as root:
+            existing = Path(root, "config.tgz")
+            existing.write_text("mine")
+            for path, reason in ((existing, "exists already"), (Path(root, "x" * 300), "too long")):
+                done = subprocess.run([sys.executable, "-B", str(ROOT / "tools/frp-support-bundle"), "--output", str(path)],
+                                      env=dict(os.environ, FRP_DEPLOY_TEST_ROOT=root), capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertIn(reason, done.stderr)
+                self.assertNotIn("Traceback", done.stderr)
+            self.assertEqual(existing.read_text(), "mine")
+
+    def test_ctrl_c_during_a_support_bundle_is_no_internal_error(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {"FRP_DEPLOY_TEST_ROOT": root}), \
+                mock.patch.object(frp_support_bundle, "create_support_bundle", side_effect=KeyboardInterrupt), \
+                mock.patch("sys.stderr") as err:
+            self.assertEqual(frp_support_bundle.main([]), 130)
+        self.assertIn("Interrupted", str(err.mock_calls))
 
 
 class WindowsSetup(unittest.TestCase):

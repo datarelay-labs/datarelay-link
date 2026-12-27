@@ -915,7 +915,7 @@ frp_server_upgrade_verify_restored() {
     return 1
   fi
   python3 - "$snapshot" "$(frp_server_snapshot_root)" <<'PY'
-import json, sys
+import json, re, sys
 from pathlib import Path
 snap, root = Path(sys.argv[1]), Path(sys.argv[2])
 meta = json.loads((snap / "metadata.json").read_text(encoding="utf-8"))
@@ -925,6 +925,10 @@ for item in meta.get("present") or []:
         continue
     live = root / rel
     src = snap / "files" / rel
+    if rel == "etc/drlink/frontend.conf" and live.is_file() and any(
+            not Path(name).is_file() and not (root / name.lstrip("/")).is_file() for name in
+            re.findall(r"^\s*ssl_certificate(?:_key)?\s+([^;\s]+);", src.read_text(encoding="utf-8"), re.M)):
+        continue  # a certificate was renewed meanwhile: the restored release wrote this file anew
     if not src.is_file() or not live.is_file() or live.read_bytes() != src.read_bytes():
         sys.stderr.write("ERROR: restored project file does not match snapshot: %s\n" % rel)
         raise SystemExit(1)

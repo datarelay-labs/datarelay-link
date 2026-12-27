@@ -62,6 +62,7 @@ _STATE_PATHS = _load_state_paths()
 REQUIRED = set(_STATE_PATHS.restore_required_files()) | set(TRUST_REQUIRED)
 RESTORE_IGNORE = set(_STATE_PATHS.restore_ignore_files())
 FORENSIC_OPTIONAL = set(_STATE_PATHS.backup_forensic_optional_files())
+LOG_FILES = set(_STATE_PATHS.restore_optional_exact())
 OPTIONAL_EXACT = {
     "etc/drlink/frontend.conf",
     "etc/drlink/frontend-external-vhosts.json",
@@ -713,7 +714,9 @@ def apply_payload(root: Path, extracted: Path, allow_hook: bool = True, *, prese
         for rel in REQUIRED | OPTIONAL_EXACT
         if any(rel.startswith(prefix) for prefix in TREE_PREFIXES)
     }
-    for rel in sorted((REQUIRED | OPTIONAL_EXACT) - tree_files):
+    # The records of what happened since the backup stay. Only a Server without records takes those of the backup.
+    kept_logs = {rel for rel in LOG_FILES if (root / rel).is_file()}
+    for rel in sorted((REQUIRED | OPTIONAL_EXACT) - tree_files - kept_logs):
         # A legacy state migration restores data, not superseded software
         # identity. assert_same_version_restore already required installed 2.4.
         if rel == 'etc/drlink/version' and manifest.get('legacy_migration') == 'v2.3.0-to-v2.4.0':
@@ -739,7 +742,7 @@ def apply_payload(root: Path, extracted: Path, allow_hook: bool = True, *, prese
             raise RestoreError("simulated restore failure")
 
     for rel, source in _STATE_PATHS.collect_present_rotated_files(payload):
-        if not allowed_path(rel) or rel in ignore:
+        if not allowed_path(rel) or rel in ignore or rel.rpartition(".")[0] in kept_logs:
             continue
         atomic_file(source, root / rel, rel)
         count += 1
@@ -771,13 +774,22 @@ def _purge_restore_ignore(root: Path) -> None:
 
 
 def _atomic_restore_sqlite(source: Path, target: Path, rel: str) -> None:
-    """Replace live SQLite DB and drop stale WAL/SHM companions."""
+    """Replace live SQLite DB and drop stale WAL/SHM companions. The services that write it are stopped."""
     target.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(target.parent, 0o700)
     if os.geteuid() == 0:
         os.chown(target.parent, 0, 0)
     if target.is_symlink():
         raise RestoreError(f"refusing to restore through symlink: /{rel}")
+    if target.is_file():
+        # The log goes first, or it would be applied to the new file. A power failure in between must not
+        # take confirmed changes of the current database with it, so they are written into it before.
+        import sqlite3
+        try:
+            with contextlib.closing(sqlite3.connect(str(target), timeout=5)) as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error as exc:
+            print("The current control database cannot be read (%s); it is replaced." % exc, file=sys.stderr)
     for suffix in ("-wal", "-shm"):
         companion = Path(str(target) + suffix)
         try:
@@ -1256,35 +1268,43 @@ def _interrupted_execution_recovery(root: Path) -> bool:
     return isinstance(marker, dict) and "execution_recovery_epoch" in marker
 
 
-class _Interruption:
-    """Ctrl-C, a lost terminal or a stop request while files change is a failed restore: the earlier state returns."""
+def end_on_signal() -> None:
+    """A lost session or a stop request leaves in an orderly way, which removes the opened copy of the keys."""
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda number, _frame: sys.exit(128 + number))
 
-    SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
-    def __init__(self):
-        self._previous = {}
+def remove_left_copies() -> None:
+    """What an earlier run that was killed left of an opened backup: it holds private keys."""
+    locks = _load_module("frp_control_locks", "frp_control_locks.py")
+    for pattern in ("frp-restore-*", "drlink-restore-*") if locks is not None else ():
+        for left in Path(tempfile.gettempdir()).glob(pattern):
+            info = locks.lstat_if_present(left)
+            # A check of another backup may run at the same time. None takes an hour.
+            if (info is not None and stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                    and time.time() - info.st_mtime > 3600):
+                shutil.rmtree(left, ignore_errors=True)
 
-    def start(self):
-        for number in self.SIGNALS:
-            self._previous[number] = signal.signal(number, self._interrupt)
 
-    def _interrupt(self, number, _frame):
-        self.ignore()
-        if number == signal.SIGHUP:  # writing to a terminal that is gone would end the return
-            with open(os.devnull, "r+b") as null:
-                for stream in (0, 1, 2):
-                    os.dup2(null.fileno(), stream)
-        raise RestoreError("interrupted (%s)" % signal.Signals(number).name)
+def _read_txn(root: Path) -> bytes | None:
+    try:
+        return (root / "var/lib/drlink/server-update-pending.json").read_bytes()
+    except FileNotFoundError:
+        return None
 
-    def ignore(self):
-        if self._previous:
-            for number in self.SIGNALS:
-                signal.signal(number, signal.SIG_IGN)
 
-    def stop(self):
-        for number, handler in self._previous.items():
-            signal.signal(number, handler)
-        self._previous = {}
+def _return_txn(root: Path, earlier: bytes | None) -> None:
+    """Nothing was applied. An earlier restore that did not end is still not ended: its record comes back."""
+    if earlier is None:
+        _clear_txn(root)
+        return
+    marker = root / "var/lib/drlink/server-update-pending.json"
+    tmp = marker.with_name(".restore-txn-earlier")
+    tmp.write_bytes(earlier)
+    os.chmod(tmp, 0o644)
+    _to_disk(tmp)
+    os.replace(tmp, marker)
+    _to_disk(marker.parent)
 
 
 def _refuse_over_unfinished_work(root: Path) -> None:
@@ -1297,6 +1317,10 @@ def _refuse_over_unfinished_work(root: Path) -> None:
             operation = str(json.loads(marker.read_text(encoding="utf-8")).get("operation") or "unknown")
         except (OSError, ValueError, AttributeError) as exc:
             raise RestoreError(f"RECOVERY_REQUIRED: the record of an unfinished operation cannot be read: {marker}") from exc
+        if operation == "software-rollback":
+            raise RestoreError(
+                "RECOVERY_REQUIRED: a software rollback was interrupted and has to be completed first. "
+                "Run 'drlink system update rollback', then restore. No changes were applied.")
         if operation != "restore":
             raise RestoreError(
                 f"RECOVERY_REQUIRED: an earlier operation ({operation}) was interrupted and has to be completed first. "
@@ -1610,6 +1634,41 @@ def validate_restore_external_frontend(root: Path, extracted: Path):
         raise RestoreError("invalid effective external frontend intent: %s" % exc) from exc
 
 
+def _stop_db_writers(root: Path) -> bool:
+    """A service that writes the database while its file is replaced loses the change or damages the new file.
+
+    restart_services() starts them again. Returns whether the caller has to start the MCP service.
+    """
+    if os.environ.get("FRP_SKIP_SYSTEMD") or os.environ.get("FRP_DEPLOY_TEST_ROOT"):
+        return False
+    subprocess.run(["systemctl", "stop", "drlink-allocator.service"], check=False, timeout=60)
+    return _stop_recovery_mcp(root)
+
+
+def _renew_frontend(root: Path, *, restoring: bool) -> None:
+    """The stored frontend.conf may name certificate files that a renewal has deleted since. Write it for those of now."""
+    lib = str(Path(__file__).resolve().parent)
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    import drlink_web_manager
+    import frp_frontend
+    import frp_install_txn
+    try:
+        drlink_web_manager.Manager(root).prepare_frontend()
+        if restoring and frp_frontend.external_ingress_for_root(root)['digest'] != 'ABSENT':
+            # Canonical regeneration validates the restored operator intent,
+            # external certificate references and effective nginx config.
+            import drlink_mcp_tls
+            material = drlink_mcp_tls.frontend_tls_material(root)
+            drlink_mcp_tls.refresh_frontend_config(root, enabled=bool(material))
+        else:
+            frp_install_txn.render_frontend(root)
+    except Exception as exc:
+        if restoring:
+            raise RestoreError("the frontend cannot be started with the restored state: %s" % exc) from exc
+        print("WARNING: the frontend configuration of before is used as it was stored: %s" % exc, file=sys.stderr)
+
+
 def restart_services(root: Path, allow_hook: bool = True) -> None:
     if allow_hook and os.environ.get("FRP_RESTORE_HOOK_RESTART_FAIL") == "1":
         raise RestoreError("simulated service restart failure")
@@ -1623,17 +1682,7 @@ def restart_services(root: Path, allow_hook: bool = True) -> None:
         "drlink-tcp-egress.service",
     ]
     if (root / "etc/drlink/frontend.conf").is_file():
-        if allow_hook:
-            # Canonical regeneration validates the restored operator intent,
-            # external certificate references and effective nginx config.
-            lib = str(Path(__file__).resolve().parent)
-            if lib not in sys.path:
-                sys.path.insert(0, lib)
-            import frp_frontend
-            if frp_frontend.external_ingress_for_root(root)['digest']!='ABSENT':
-                import drlink_mcp_tls
-                material = drlink_mcp_tls.frontend_tls_material(root)
-                drlink_mcp_tls.refresh_frontend_config(root, enabled=bool(material))
+        _renew_frontend(root, restoring=allow_hook)
         units.append("drlink-frontend.service")
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "restart", *units], check=True)
@@ -1741,7 +1790,10 @@ def _validate_archive_arg(raw: str) -> Path:
         path = Path.cwd() / path
     if ".." in path.parts or "\\" in raw:
         raise RestoreError("refusing unsafe backup archive path")
-    _reject_symlink_components(path, "backup archive")
+    try:
+        _reject_symlink_components(path, "backup archive")
+    except OSError as exc:
+        raise RestoreError(f"the backup path cannot be used: {exc.strerror}") from exc
     if _is_symlink(path):
         raise RestoreError("backup archive is a symlink")
     if not path.is_file():
@@ -1824,6 +1876,7 @@ def calculate_restore_access_security_impact(root: Path, extracted: Path) -> dic
             live_conn = sqlite3.connect(":memory:")
             live_conn.row_factory = sqlite3.Row
             with ConnectionWriter(live_conn).batch():
+                live_conn.execute("CREATE TABLE clients (id TEXT, label TEXT, hostname TEXT, status TEXT, trust_status TEXT)")
                 for plane in ("remote", "internet", "ai"):
                     live_conn.execute(
                         "CREATE TABLE IF NOT EXISTS access_policies ("
@@ -1857,16 +1910,28 @@ def calculate_restore_access_security_impact(root: Path, extracted: Path) -> dic
             print('WARNING: live control connection close failed: %s' % type(close_exc).__name__, file=sys.stderr)
 
 
+def impact_digest(impact: dict | None) -> str:
+    """Names one reviewed impact, so that the restore can tell whether it is still the same."""
+    return hashlib.sha256(json.dumps(impact or {}, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def enforce_restore_access_security_impact(
-    root: Path, extracted: Path, *, confirmed: bool
+    root: Path, extracted: Path, *, confirmed: bool, reviewed: str = ""
 ) -> str:
     """Gate restore on access security-impact confirmation.
 
+    ``reviewed`` is the digest of the impact that the operator saw and agreed to.
+
     Returns:
       "ok" — proceed
-      "cancelled" — operator declined / missing confirmation (no mutation)
+      "cancelled" — operator declined / missing confirmation / something else than reviewed (no mutation)
     """
     impact = calculate_restore_access_security_impact(root, extracted)
+    if reviewed and impact_digest(impact) != reviewed:
+        print("The access of this Server changed while the question was open. The restore would now do this:")
+        print((impact or {}).get("warning") or "No access would be broadened.")
+        print("No changes were applied. Run the restore again and review it.")
+        return "cancelled"
     if not impact:
         return "ok"
     lib_dir = str(Path(__file__).resolve().parent.parent / "lib")
@@ -1876,6 +1941,8 @@ def enforce_restore_access_security_impact(
 
     message = v24.format_restore_access_security_impact(impact)
     if _confirm_requested_restore(confirmed):
+        if not reviewed:  # nobody has shown it yet
+            print(impact.get("warning") or "The access policy changes.")
         return "ok"
     if _confirm_restore_from_stdin(message):
         return "ok"
@@ -1888,8 +1955,12 @@ def main() -> int:
     validate_only = False
     confirmed = False
     withdraw_execution=False
+    reviewed = ""
     filtered: list[str] = []
     for arg in args:
+        if arg.startswith("--reviewed-impact="):
+            reviewed = arg.partition("=")[2]
+            continue
         if arg in {"--validate", "-Validate"}:
             validate_only = True
             continue
@@ -1902,7 +1973,8 @@ def main() -> int:
         filtered.append(arg)
     args = filtered
     if len(args) != 1 or args[0] in {"-h", "--help"}:
-        print("Usage: frp-restore [--validate] [--yes] [--withdraw-execution] BACKUP.tar.gz")
+        print("Usage: drlink system restore <FILE> [withdraw-execution]\n"
+              "       drlink system backup validate <FILE>")
         return 0 if args and args[0] in {"-h", "--help"} else 2
     test_root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
     if os.geteuid() != 0 and not test_root:
@@ -1916,10 +1988,9 @@ def main() -> int:
     root = Path(test_root or "/")
     sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent.parent / "lib", Path(__file__).resolve().parent)]
     import drlink_backup_seal as seal
+    from frp_install_txn import Interruption
     if seal.is_sealed(archive):
         import atexit
-        for number in (signal.SIGTERM, signal.SIGHUP):  # leave through atexit, which removes the opened backup
-            signal.signal(number, lambda number, _frame: sys.exit(128 + number))
         private = tempfile.mkdtemp(prefix="drlink-restore-")
         atexit.register(shutil.rmtree, private, True)
         try:
@@ -1993,7 +2064,7 @@ def main() -> int:
         manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
         assert_same_version_restore(root, manifest)
         timeout = float(os.environ.get("FRP_RESTORE_LOCK_TIMEOUT", "30"))
-        interruption = _Interruption()
+        interruption = Interruption()
         lock_cm = locks.acquire_maintenance_locks(root, timeout=timeout)
         lock_cm.__enter__()
         try:
@@ -2010,7 +2081,7 @@ def main() -> int:
             # Recalculate against live authoritative state immediately before cutover.
             # Cancel / missing confirmation must not create snapshots or mutate state.
             gate = enforce_restore_access_security_impact(
-                root, candidate, confirmed=confirmed
+                root, candidate, confirmed=confirmed, reviewed=reviewed
             )
             if gate == "cancelled":
                 return 1
@@ -2043,14 +2114,14 @@ def main() -> int:
                 if rollback is not None:
                     rollback_prepared=_prepare_withdrawn_execution_payload(rollback,Path(rollback_temp.name)/"withdrawn",generation)
                     rollback_recovery=(generation,rollback_prepared)
-            earlier_marker=_interrupted_execution_recovery(root)
+            earlier=_read_txn(root)
             interruption.start()
             try:
                 _write_txn(root, snapshot, rollback_kind=rollback_kind,
                            execution_recovery_epoch=execution_recovery[0] if execution_recovery else None)
             except Exception:
                 interruption.ignore()
-                if not earlier_marker:_clear_txn(root)
+                _return_txn(root,earlier)
                 raise
             if execution_recovery is not None:
                 try:
@@ -2059,10 +2130,11 @@ def main() -> int:
                 except Exception as exc:
                     # Nothing was applied, so nothing has to be recovered - unless an earlier restore left its marker.
                     interruption.ignore()
-                    if not earlier_marker:_clear_txn(root)
+                    _return_txn(root,earlier)
                     if mcp_stopped:subprocess.run(["systemctl","start","drlink-mcp-bridge.service"],check=False,timeout=40)
                     raise RestoreError("UEI recovery quiescence unconfirmed; no changes were applied: %s" % exc) from exc
             try:
+                mcp_stopped=_stop_db_writers(root) or mcp_stopped
                 apply_payload(root, candidate, execution_recovery=execution_recovery)
                 post_restore_reconcile(
                     root, payload_source=candidate,
@@ -2081,7 +2153,7 @@ def main() -> int:
                     try:
                         if execution_recovery is not None:
                             _assert_execution_quiescent(root)
-                            mcp_stopped=_stop_recovery_mcp(root) or mcp_stopped
+                        mcp_stopped=_stop_db_writers(root) or mcp_stopped
                         apply_payload(root, rollback, allow_hook=False, preserve_local_extension=False,
                                       execution_recovery=rollback_recovery)
                         post_restore_reconcile(root, payload_source=rollback,previous_revision=previous_revision if execution_recovery else None)
@@ -2131,7 +2203,7 @@ def main() -> int:
             details={"snapshot": snapshot.name, "rollback_kind": rollback_kind},
         )
         return 0
-    except (RestoreError, OSError, subprocess.SubprocessError, ValueError) as exc:
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
         error(str(exc))
         _audit_emit("restore.failed", result="failure", details={"error": type(exc).__name__})
         return 1
@@ -2144,4 +2216,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    end_on_signal()
+    remove_left_copies()
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:  # while files change, Ctrl-C is handled there and the earlier state returns
+        print("\nInterrupted. No changes were applied.", file=sys.stderr)
+        raise SystemExit(130)

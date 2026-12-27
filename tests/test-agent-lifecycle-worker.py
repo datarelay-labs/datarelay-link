@@ -45,6 +45,20 @@ class LifecycleWorker(unittest.TestCase):
         self.assertEqual([r.getMessage() for r in logs.records],
                          ["TLS: certificate expired", "TLS: certificate expired", "refused"])
 
+    def test_a_marker_of_an_interrupted_change_is_told_with_its_recovery(self):
+        from drlink_v24_runtime import _client_state_path
+        for name, recovery in (("apply-pending.json", "system synchronize"), ("enroll-pending.json", "installation command")):
+            marker = _client_state_path(self.root).with_name(name)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("{}")
+            with self.subTest(marker=name), mock.patch.object(lifecycle, "_reconcile_once") as work, \
+                    self.assertLogs(lifecycle.__name__, "WARNING") as logs:
+                self.assertEqual(lifecycle.reconcile_once(self.root)["status"], "DEFERRED")
+                work.assert_not_called()
+            self.assertIn(name, logs.output[0])
+            self.assertIn(recovery, logs.output[0])
+            marker.unlink()
+
     def test_the_loop_reports_the_exception(self):
         class Stop(BaseException):
             pass

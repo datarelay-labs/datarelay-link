@@ -2,9 +2,11 @@
 """Diagnostics look at what 2.4 uses, and maintenance of keys, settings and grants survives interruptions."""
 import json
 import os
+import re
 import socket
 import sqlite3
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
@@ -28,6 +30,7 @@ import frp_version_identity as identity  # noqa: E402
 class Report:
     def __init__(self):
         self.items = []
+        self.role, self.display = "server", {}
 
     def add(self, check, status, message, detail="", recovery="", section=""):
         self.items.append((check, status, message, detail, recovery))
@@ -59,6 +62,85 @@ class Doctor(Tree):
         self.assertEqual(doctor.classify_ssl_error(error), "EXPIRED_CERT")
         with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror(-3, "Temporary failure in name resolution")):
             self.assertEqual(doctor.https_healthz("https://relay.example/enroll", None)["error_class"], "dns")
+
+    def server(self, **facts):
+        report = Report()
+        with mock.patch.object(doctor, "check_egress_control"), mock.patch.object(doctor, "check_web_publishing"):
+            doctor.check_server(report, doctor.Paths(str(self.root)), dict({"systemd_usable": True}, **facts), True)
+        return report
+
+    def test_an_engine_that_cannot_run_is_a_finding_and_not_the_end_of_the_report(self):
+        self.write("usr/local/bin/frps", "\x7fELF broken", 0o755)
+        report = Report()
+        doctor.check_versions(report, doctor.Paths(str(self.root)), {"pinned_frp": "0.71.0"})
+        self.assertEqual(report.status("frp_version"), ["FAIL"])
+        self.assertIn("cannot be run", next(i[2] for i in report.items if i[0] == "frp_version"))
+
+    def test_an_old_inventory_does_not_stand_in_for_the_one_in_use(self):
+        self.write("etc/drlink/config.json", "{}")
+        self.write("var/lib/drlink/drlink.db", "x")
+        self.write("var/lib/drlink/registry.json", json.dumps({"schema_version": 2, "clients": {}, "reserved": []}))
+        self.assertEqual(self.server().status("server_registry"), ["WARN"])
+        self.write("var/lib/drlink/runtime/client-inventory.json", "{broken")
+        report = self.server()
+        self.assertEqual(report.status("server_registry"), ["FAIL"])
+        self.assertIn("INFO", report.status("obsolete_state_file"))
+
+    def test_an_allocator_that_does_not_answer_on_its_own_server_fails(self):
+        self.write("etc/drlink/config.json", "{}")
+        for error in ("timeout", "connection_refused", "HTTP_503", "UNKNOWN_CA"):
+            with self.subTest(error=error):
+                report = self.server(network={"allocator_healthz": {"ok": False, "error_class": error}})
+                self.assertEqual(report.status("allocator_health"), ["FAIL"])
+
+    def test_a_stopped_mcp_service_fails_and_belongs_to_its_scope(self):
+        self.write("etc/drlink/config.json", "{}")
+        self.write("etc/systemd/system/drlink-mcp-bridge.service")
+        report = self.server(units={"drlink-mcp-bridge": {"active": "failed", "enabled": "enabled"}})
+        self.assertEqual(report.status("mcp_bridge_service"), ["FAIL"])
+
+        def endpoint(**changed):
+            plane = mock.Mock(MCP_UNCHECKED="Configured (not checked)")
+            plane.mcp_endpoint_status.return_value = dict({
+                "backend": "Healthy", "bind": "127.0.0.1:6103", "deployment_mode": "single443",
+                "frontend_routed": True, "public_url": "https://mcp.example.com/mcp"}, **changed)
+            plane._mcp_service_problem = lambda mcp: "" if mcp["backend"] == "Healthy" else "Critical"
+            report = Report()
+            doctor.check_mcp_endpoint(report, plane)
+            return report
+        self.assertEqual((endpoint().status("mcp_endpoint"), endpoint().status("mcp_route")), (["PASS"], ["PASS"]))
+        self.assertEqual(endpoint(backend="Not answering").status("mcp_endpoint"), ["FAIL"])
+        self.assertEqual(endpoint(frontend_routed=False).status("mcp_route"), ["FAIL"])
+        self.assertEqual(endpoint(backend="Not configured").status("mcp_route"), [])
+
+    def test_the_mcp_check_asks_the_service(self):
+        plane = mock.Mock()
+        plane.native_mcp_runtime_status.return_value = {"readiness": "Disabled", "reason": "", "profile_consistency": "NOT_CONFIGURED"}
+        self.write("var/lib/drlink/drlink.db")
+        report = Report()
+        with mock.patch("drlink_control_plane.ControlPlane", return_value=plane), \
+                mock.patch("drlink_mcp_tls.doctor_checks", return_value=[]), \
+                mock.patch.object(doctor, "check_mcp_endpoint", create=True) as check:
+            doctor.check_mcp_tls(report, doctor.Paths(str(self.root)))
+        check.assert_called_once_with(report, plane)
+
+    def test_the_mcp_scope_keeps_what_decides_about_ai_operations(self):
+        def keeps(check_id, scope, status="WARN", section="security"):
+            return doctor.public_scope_keeps({"id": check_id, "status": status, "section": section}, scope)
+        for check_id in ("ai_execution_approval", "ai_permission_names", "ai_path_scopes", "mcp_endpoint"):
+            self.assertTrue(keeps(check_id, "mcp"), check_id)
+            self.assertFalse(keeps(check_id, "control-plane"), check_id)
+        for scope in doctor.PUBLIC_DIAGNOSTIC_SCOPES:
+            self.assertTrue(keeps("host_role", scope, "FAIL", "host"), scope)
+        self.assertFalse(keeps("server_token", "mcp"))
+
+    def test_an_interrupted_software_rollback_names_its_recovery(self):
+        self.write("var/lib/drlink/server-update-pending.json",
+                   json.dumps({"schema_version": 2, "operation": "software-rollback", "phase": "commit"}))
+        report = Report()
+        doctor.check_pending(report, doctor.Paths(str(self.root)))
+        self.assertEqual(report.status("pending_server_transaction"), ["FAIL"])
+        self.assertIn("drlink system update rollback", report.items[0][4])
 
     def test_checks_of_this_host_ignore_the_proxy_of_the_environment(self):
         with mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:1", "https_proxy": "http://127.0.0.1:1"}):
@@ -187,6 +269,25 @@ class Settings(Tree):
         self.assertIn("system restore", problem)
         self.write("var/lib/drlink/runtime/client-inventory.json", "{")
         self.assertIsNone(reconcile.load_authoritative_registry(str(self.root))[0])
+
+    def test_every_download_of_an_update_may_be_slow_but_not_stand_still(self):
+        for tool in ("frp-update", "frp-project-update"):
+            text = (ROOT / "tools" / tool).read_text().replace("\\\n", " ")
+            limits = re.findall(r"--max-time (\d+)(.*)", text)
+            self.assertTrue(limits)
+            for seconds, rest in limits:
+                self.assertEqual((seconds, rest.split()[:4]), ("3600", ["--speed-limit", "1024", "--speed-time", "60"]), tool)
+
+    def test_a_download_that_stands_still_is_not_an_unavailable_release(self):
+        source = (ROOT / "tools/frp-project-update").read_text()
+        body = source[source.index("frp_update_download() {"):].split("\n}\n", 1)[0] + "\n}\n"
+        for code, expected in ((28, "too slow or stands still"), (22, "is unavailable for channel dev")):
+            done = subprocess.run(["bash", "-c", "curl() { return %d; }\nFRP_RESOLVED_RELEASE_CHANNEL=dev FRP_RESOLVED_SOURCE_REF=x\n%s"
+                                   "frp_update_download /dev/null https://files.example/a/b bundle" % (code, body)],
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn(expected, done.stderr)
+            self.assertIn("No update changes were applied", done.stderr)
 
     def test_closed_grants_are_forgotten(self):
         store, now = self.root / "grants.json", int(time.time())

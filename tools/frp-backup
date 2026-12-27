@@ -289,7 +289,10 @@ def _validate_user_path(raw: str, *, what: str) -> Path:
         path = Path.cwd() / path
     if ".." in path.parts or "\\" in raw:
         fail(f"refusing unsafe {what}")
-    _reject_symlink_components(path, what)
+    try:
+        _reject_symlink_components(path, what)
+    except OSError as exc:
+        fail(f"the {what} cannot be used: {exc.strerror}. No changes were applied.")
     return path
 
 
@@ -489,7 +492,7 @@ def main() -> int:
     if encrypted:
         words.pop()
     if len(words) > 1 or words[:1] in (["-h"], ["--help"]):
-        print("Usage: frp-backup [OUTPUT] [encrypted]")
+        print("Usage: drlink system backup [PATH] [encrypted]")
         return 0 if len(words) == 1 else 2
     test_root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
     if os.geteuid() != 0 and not test_root:
@@ -533,4 +536,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted. No backup was created.", file=sys.stderr)
+        raise SystemExit(130)

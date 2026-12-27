@@ -140,6 +140,7 @@ def infrastructure_ports(cfg: Optional[dict] = None) -> Set[int]:
         cfg_egress_listen_port(cfg),
         cfg_access_plugin_port(cfg),
         cfg_frontend_listen_port(cfg),
+        MCP_BRIDGE_PORT,
     ):
         if port is not None:
             protected.add(port)

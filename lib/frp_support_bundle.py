@@ -58,7 +58,12 @@ PRODUCT_UNITS = (
     "drlink-relay", "drlink-web-authority", "drlink-web-manager", "drlink-mcp-bridge", "drlink-client", "drlink-web-client",
     "drlink-lifecycle", "drlink-ai-agent", "drlink-mcp-tls-renew",
 )
-
+# One instance per Managed Host with published hostnames.
+TEMPLATE_UNITS = ("drlink-web-lane@",)
+MAX_TEMPLATE_INSTANCES = 20
+MACOS_LABELS = ("com.datarelay.drlink.frpc", "com.datarelay.drlink.lifecycle", "com.datarelay.drlink.web")
+# By path or program: ps shows no unit names.
+PRODUCT_PROCESS_RE = re.compile(r"\b(?:frps|frpc)\b|/(?:usr/local/lib|etc|run|var/lib)/drlink|/drlink/|drlink[-_]")
 
 
 def fail(message: str) -> "NoReturn":
@@ -443,13 +448,25 @@ class BundleBuilder:
         self.stage_write("os-info.txt", "\n".join(chunks))
         self.add_section("os-info")
 
+    def _installed_units(self) -> List[str]:
+        """Installed services of the product, with the instances of its template units."""
+        units = [unit for unit in PRODUCT_UNITS if self.path("/etc/systemd/system/%s.service" % unit).is_file()]
+        for template in TEMPLATE_UNITS:
+            if not shutil.which("systemctl") or not self.path("/etc/systemd/system/%s.service" % template).is_file():
+                continue
+            _rc, out, _err = run_cmd(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--type=service",
+                                      template + "*"], timeout=8)
+            names = [line.split()[0] for line in out.splitlines() if line.split()]
+            names = [name[:-len(".service")] for name in names if name.startswith(template) and name.endswith(".service")]
+            units.extend(sorted(names)[:MAX_TEMPLATE_INSTANCES])
+            if len(names) > MAX_TEMPLATE_INSTANCES:
+                self.skip(template, "%d of %d instances collected" % (MAX_TEMPLATE_INSTANCES, len(names)))
+        return units
+
     def _write_service_status(self) -> None:
         lines: List[str] = []
         if shutil.which("systemctl") and os.environ.get("FRP_SKIP_SYSTEMD") != "1":
-            for unit in PRODUCT_UNITS:
-                unit_path = self.path("/etc/systemd/system/%s.service" % unit)
-                if not unit_path.is_file():
-                    continue
+            for unit in self._installed_units():
                 lines.append("=== systemctl status %s ===" % unit)
                 rc, out, err = run_cmd(
                     ["systemctl", "show", unit, "-p", "ActiveState", "-p", "SubState", "-p", "UnitFileState"],
@@ -458,10 +475,11 @@ class BundleBuilder:
                 lines.append(out.strip() or err.strip() or ("exit=%s" % rc))
                 lines.append("")
         elif sys.platform == "darwin" or os.environ.get("FRP_TEST_UNAME_S") == "Darwin":
-            label = os.environ.get("FRP_MACOS_LAUNCHD_LABEL") or "com.datarelay.drlink.frpc"
-            lines.append("=== launchctl print system/%s ===" % label)
-            rc, out, err = run_cmd(["launchctl", "print", "system/%s" % label], timeout=8)
-            lines.append(redact_text(out.strip() or err.strip() or ("exit=%s" % rc)))
+            first = os.environ.get("FRP_MACOS_LAUNCHD_LABEL") or MACOS_LABELS[0]
+            for label in (first,) + MACOS_LABELS[1:]:
+                lines.append("=== launchctl print system/%s ===" % label)
+                rc, out, err = run_cmd(["launchctl", "print", "system/%s" % label], timeout=8)
+                lines.append(redact_text(out.strip() or err.strip() or ("exit=%s" % rc)))
         else:
             lines.append("service status probes skipped (no usable systemd/launchd in this environment)")
             for unit in PRODUCT_UNITS:
@@ -776,10 +794,7 @@ class BundleBuilder:
     def _write_logs(self) -> None:
         lines: List[str] = []
         if shutil.which("journalctl") and os.environ.get("FRP_SKIP_SYSTEMD") != "1":
-            for unit in PRODUCT_UNITS + ("frps", "frpc"):
-                unit_path = self.path("/etc/systemd/system/%s.service" % unit)
-                if unit not in ("frps", "frpc") and not unit_path.is_file():
-                    continue
+            for unit in self._installed_units() + ["frps", "frpc"]:
                 rc, out, err = run_cmd(
                     ["journalctl", "-u", unit, "-n", "80", "--no-pager", "-o", "short-iso"],
                     timeout=12,
@@ -858,15 +873,10 @@ class BundleBuilder:
                 continue
             filtered = []
             for line in out.splitlines():
-                if re.search(
-                    r"\b(frps|frpc|drlink-server|drlink-allocator|drlink-access|"
-                    r"drlink-egress|drlink-tcp-egress|drlink-client|drlink-frontend|drlink-relay|drlink-web|frp-access|"
-                    r"frp-egress-gateway)\b",
-                    line,
-                ):
+                if PRODUCT_PROCESS_RE.search(line):
                     filtered.append(redact_text(line))
-            chunks.append("$ %s | grep frp*" % " ".join(args))
-            chunks.extend(filtered or ["(no matching FRP processes)"])
+            chunks.append("$ %s (processes of the product)" % " ".join(args))
+            chunks.extend(filtered or ["(no matching processes)"])
             chunks.append("")
             break
         self.stage_write("process-info.txt", "\n".join(chunks) + "\n")
@@ -1234,6 +1244,8 @@ def create_support_bundle(root: Path, output: Path, *, secure_parent: bool) -> D
         fail("refusing to overwrite a symlink")
     if _lexists(output) and not output.is_file():
         fail("output must be a regular file path")
+    if _lexists(output):
+        fail("%s exists already and is not replaced; name another file" % output)
 
     builder = BundleBuilder(root)
     stage = builder.collect()
@@ -1329,16 +1341,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     if os.geteuid() != 0 and not test_root:
         fail("run with sudo")
     root = Path(test_root or "/")
-    if args.output:
-        output = validate_output_path(args.output)
-        parent = output.parent
-        if not parent.is_dir() or _is_symlink(parent):
-            fail("output parent directory does not exist")
-        result = create_support_bundle(root, output, secure_parent=False)
-    else:
-        output = default_output_path(root)
-        # In test roots, ensure parent exists with secure mode.
-        result = create_support_bundle(root, output, secure_parent=True)
+    output = None
+    try:
+        if args.output:
+            output = validate_output_path(args.output)
+            parent = output.parent
+            if not parent.is_dir() or _is_symlink(parent):
+                fail("output parent directory does not exist")
+            result = create_support_bundle(root, output, secure_parent=False)
+        else:
+            output = default_output_path(root)
+            # In test roots, ensure parent exists with secure mode.
+            result = create_support_bundle(root, output, secure_parent=True)
+    except OSError as exc:
+        fail("the support bundle could not be written to %s: %s. No bundle was created."
+             % (output or args.output, exc.strerror or exc))
+    except KeyboardInterrupt:
+        print("\nInterrupted. No support bundle was created; nothing else was changed.", file=sys.stderr)
+        return 130
     print_summary(result)
     return 0
 
