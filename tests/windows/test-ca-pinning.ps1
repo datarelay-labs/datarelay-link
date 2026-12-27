@@ -1,4 +1,4 @@
-# test-ca-pinning.ps1 — unit-level helpers
+﻿# test-ca-pinning.ps1 — unit-level helpers
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot '_import.ps1')
 try {
@@ -16,12 +16,10 @@ try {
         Assert-FrpTrue ($_.Exception.Message -match 'https') 'http rejected'
     }
 
-    try {
-        Normalize-FrpCaSha256 -Value 'deadbeef' | Out-Null
-        throw 'expected short fingerprint reject'
-    } catch {
-        Assert-FrpTrue ($_.Exception.Message -match 'fingerprint') 'short fp rejected'
-    }
+    $shortRejected = $false
+    try { Normalize-FrpCaSha256 -Value 'deadbeef' | Out-Null }
+    catch { $shortRejected = $_.Exception.Message -match 'fingerprint' }
+    Assert-FrpTrue $shortRejected 'short fp rejected'
 
     # Genuine X.509 pin + atomic replacement under the lifecycle lock.
     # The separate source-provenance test covers the real qualification

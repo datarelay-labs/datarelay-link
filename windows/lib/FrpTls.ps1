@@ -1,4 +1,4 @@
-# FrpTls.ps1 — CA pin bootstrap + pinned HTTPS JSON client.
+﻿# FrpTls.ps1 — CA pin bootstrap + pinned HTTPS JSON client.
 # One request, for /ca.crt alone, takes any certificate; the process never does.
 
 if ((Test-Path variable:script:FrpTlsLoaded) -and $script:FrpTlsLoaded) { return }

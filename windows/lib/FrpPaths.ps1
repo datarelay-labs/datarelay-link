@@ -1,4 +1,4 @@
-# FrpPaths.ps1 — filesystem layout for the Windows FRP client.
+﻿# FrpPaths.ps1 — filesystem layout for the Windows FRP client.
 # Dot-source only. Respects FRP_WINDOWS_ROOT for non-Windows / test hosts.
 
 if ((Test-Path variable:script:FrpPathsLoaded) -and $script:FrpPathsLoaded) { return }

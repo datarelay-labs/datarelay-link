@@ -1,4 +1,4 @@
-# FrpProcess.ps1 — start/stop/status for project-managed frpc.
+﻿# FrpProcess.ps1 — start/stop/status for project-managed frpc.
 
 if ((Test-Path variable:script:FrpProcessLoaded) -and $script:FrpProcessLoaded) { return }
 $script:FrpProcessLoaded = $true

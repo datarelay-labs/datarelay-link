@@ -1,4 +1,4 @@
-# test-security.ps1 — no permanent global TLS bypass patterns; quoting hygiene
+﻿# test-security.ps1 — no permanent global TLS bypass patterns; quoting hygiene
 $ErrorActionPreference = 'Stop'
 
 function Assert-FrpTrue {

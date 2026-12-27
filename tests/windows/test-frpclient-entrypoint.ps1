@@ -1,4 +1,4 @@
-# test-frpclient-entrypoint.ps1 — powershell -File FrpClient.ps1 must expose lib functions
+﻿# test-frpclient-entrypoint.ps1 — powershell -File FrpClient.ps1 must expose lib functions
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot '_import.ps1')
 

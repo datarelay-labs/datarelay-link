@@ -1,4 +1,4 @@
-# FrpV24.ps1 — canonical v2.4 Windows Agent public surface.
+﻿# FrpV24.ps1 — canonical v2.4 Windows Agent public surface.
 # Windows keeps its native process implementation, while public state and
 # management operations follow the shared Remote Service / Bundle contract.
 if ((Test-Path variable:script:FrpV24Loaded) -and $script:FrpV24Loaded) { return }

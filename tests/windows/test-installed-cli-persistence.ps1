@@ -1,9 +1,11 @@
-# test-installed-cli-persistence.ps1 — product CLI works after temp bundle is gone
+﻿# test-installed-cli-persistence.ps1 — product CLI works after temp bundle is gone
 . (Join-Path $PSScriptRoot 'common.ps1')
 
 $tmpBundle = $null
 $installRoot = $null
 try {
+    $updateSource = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'windows/tools/FrpClient.ps1') -Raw
+    Assert-FrpTrue ($updateSource -match 'Install-FrpProjectLauncherDeferred -Source \$srcDrlink -Destination \$destDrlink') 'product update defers active launcher replacement'
     $installRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("frp-win-install-" + [guid]::NewGuid().ToString('N'))
     $tmpBundle = Join-Path ([System.IO.Path]::GetTempPath()) ("frp-win-bundle-" + [guid]::NewGuid().ToString('N'))
     $env:FRP_WINDOWS_ROOT = $installRoot
