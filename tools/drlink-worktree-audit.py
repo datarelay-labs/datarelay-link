@@ -196,7 +196,7 @@ def triage_tracked_patch(repo: str, main_sha: str, entry: dict) -> dict:
         outcome["status"] = "WORKTREE_HEAD_OR_STATUS_UNSTABLE"
         return outcome
     patch = subprocess.run(
-        ["git", "-C", path, "diff", "--binary", "HEAD", "--"],
+        ["git", "-C", path, "-c", "diff.autoRefreshIndex=false", "diff", "--binary", "HEAD", "--"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         check=False, timeout=30,
     )
