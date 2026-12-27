@@ -949,6 +949,15 @@ frpctl_nav_prompt_id 'Name: '
                 cli._configuration_export(self.plane, [str(path)])
         self.assertFalse(path.exists())
 
+    def test_configuration_export_reports_oserror_without_traceback(self):
+        directory = Path(self.tmp) / "export-directory"
+        directory.mkdir()
+        with self.assertRaises(SystemExit) as error:
+            cli._configuration_export(self.plane, [str(directory)])
+        self.assertIn(str(directory), str(error.exception))
+        self.assertIn("No changes were applied.", str(error.exception))
+        self.assertNotIn("[Errno", str(error.exception))
+
     def test_public_configuration_preview_keeps_authority_read_only(self):
         path = Path(self.tmp) / "canonical.yaml"
         path.write_text("configurationBundle:\n  context: server\n  networkObjects:\n    - name: preview-only\n      type: ip\n      value: 198.51.100.3\n")

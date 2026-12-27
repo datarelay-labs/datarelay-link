@@ -296,6 +296,7 @@ def ai_access_log(plane, *filters):
         permission = v24.CAP_TO_PERMISSION.get(capability, capability)
         found.append({"time": row.get("timestamp"), "identity": row.get("principal_name"), "destination": row.get("endpoint_name"),
                       "permission": permission, "operation": capability, "result": row.get("result") or row.get("decision"),
+                      "execution_state": row.get("execution_state"), "exit_code": row.get("exit_code"),
                       "rule": row.get("matched_rule")})
     return found
 

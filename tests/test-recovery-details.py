@@ -170,6 +170,23 @@ class PlaneTests(unittest.TestCase):
             drlink_v24_cli._show_ai_log(self.plane, [])
         self.assertIn("Only the latest %d entries" % self.plane.AI_ACTIVITY_LIMIT, out.getvalue())
 
+    def test_ai_access_log_includes_execution_outcome_and_unknown_filter(self):
+        import drlink_cli_json
+        import drlink_v24_cli
+        self.plane.record_ai_activity(principal="bot", endpoint="host", result="ALLOW",
+                                      capability="exec", execution_state="finished", exit_code=7)
+        row = drlink_cli_json.ai_access_log(self.plane)[0]
+        self.assertEqual(row["result"], "ALLOW")
+        self.assertEqual(row["execution_state"], "finished")
+        self.assertEqual(row["exit_code"], 7)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            drlink_v24_cli._show_ai_log(self.plane, [])
+            drlink_v24_cli._show_ai_log(self.plane, ["identity", "missing-bot"])
+        self.assertIn("finished", out.getvalue())
+        self.assertIn("7", out.getvalue())
+        self.assertIn("AI Identity 'missing-bot' is not known.", out.getvalue())
+
     def test_a_rule_is_removed_as_a_whole_or_not_at_all(self):
         import drlink_control_cli as cli
         v24.set_network_object(self.plane, "bad", type="ip", value="192.0.2.66", oneshot=True)

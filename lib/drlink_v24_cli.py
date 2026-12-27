@@ -1617,18 +1617,22 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
                                   capabilities=v24.capabilities_of(permission) if permission else None)
     visible_rows = [(row, row.get("capability") or row.get("action") or "-") for row in rows]
     if not visible_rows:
-        sys.stdout.write("No AI Access Log entries found.\n")
+        unknown = plane.unknown_ai_activity_name(principal=identity, endpoint=destination)
+        sys.stdout.write((unknown or "No AI Access Log entries found.") + "\n")
         return 0
-    sys.stdout.write("%-22s %-10s %-14s %-12s %s\n" % ("TIME", "IDENTITY", "DESTINATION", "PERMISSION", "RESULT"))
+    sys.stdout.write("%-22s %-10s %-14s %-12s %-10s %-11s %s\n" %
+                     ("TIME", "IDENTITY", "DESTINATION", "PERMISSION", "RESULT", "EXECUTION", "EXIT CODE"))
     for row, cap in visible_rows:
         sys.stdout.write(
-            "%-22s %-10s %-14s %-12s %s\n"
+            "%-22s %-10s %-14s %-12s %-10s %-11s %s\n"
             % (
                 row.get("timestamp") or "-",
                 row.get("principal") or row.get("principal_name") or "-",
                 row.get("endpoint_name") or row.get("endpoint") or "-",
                 v24.CAP_TO_PERMISSION.get(str(cap), str(cap)),
                 row.get("result") or row.get("decision") or "-",
+                row.get("execution_state") or "-",
+                row.get("exit_code") if row.get("exit_code") is not None else "-",
             )
         )
     if len(rows) >= plane.AI_ACTIVITY_LIMIT:

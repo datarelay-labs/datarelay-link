@@ -74,7 +74,11 @@ def _configuration_export(plane: ControlPlane, rest):
 
     text = export_configuration_v24(plane, live_pending=True)
     Path = __import__("pathlib").Path
-    Path(out_path).write_text(text, encoding="utf-8")
+    try:
+        Path(out_path).write_text(text, encoding="utf-8")
+    except OSError as exc:
+        raise SystemExit("Unable to write configuration export '%s': %s. No changes were applied." %
+                         (out_path, exc.strerror or "write failed")) from exc
     sys.stdout.write("Configuration exported (redacted): %s\n" % out_path)
     return 0
 
@@ -976,9 +980,6 @@ def _system(plane: ControlPlane, rest):
         for row in rows:
             revision = row["revision"] if row["revision"] is not None else "-"
             sys.stdout.write("%s rev=%s %s %s %s %s\n" % (row["timestamp"], revision, row["action"], row["entity_type"], row["entity_id"], row["result"]))
-        return 0
-    if rest[0] == "revoke" and len(rest) >= 3 and rest[1] == "client":
-        _run(plane.remove_client, rest[2], revoke_only=True)
         return 0
     if rest[0] == "certificate":
         return _system_certificate(plane, rest[1:])
