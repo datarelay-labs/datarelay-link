@@ -246,6 +246,10 @@ class PublicCommandInventory(unittest.TestCase):
             "local-services": "sample-service",
             "object-groups": "sample-object-group",
             "objects": "sample-object",
+            "service-object-names": "sample-service-object",
+            "service-groups": "sample-service-group",
+            "permission-objects": "sample-permission-object",
+            "permission-groups": "sample-permission-group",
         }
         services = {sample["clients"]: ["sample-client-service"]}
         clients = [{"id": sample["clients"], "hostname": "host.invalid"}]
@@ -342,12 +346,20 @@ class PublicCommandInventory(unittest.TestCase):
             "local-services": "sample-service",
             "object-groups": "sample-object-group",
             "objects": "sample-object",
+            "service-object-names": "sample-service-object",
+            "service-groups": "sample-service-group",
+            "permission-objects": "sample-permission-object",
+            "permission-groups": "sample-permission-group",
         }
         inventory = {
             catalog.C_AI_RULE: [sample["ai-access-rules"]],
             catalog.C_AI_PRINCIPAL: [sample["ai-principals"]],
             catalog.C_OBJECT: [sample["objects"]],
             catalog.C_OBJECT_GROUP: [sample["object-groups"]],
+            catalog.C_SERVICE_OBJECT: [sample["service-object-names"]],
+            catalog.C_SERVICE_GROUP: [sample["service-groups"]],
+            catalog.C_PERMISSION_OBJECT: [sample["permission-objects"]],
+            catalog.C_PERMISSION_GROUP: [sample["permission-groups"]],
         }
         services = {sample["clients"]: ["sample-client-service"]}
         checked = 0
@@ -766,6 +778,14 @@ class FrpctlMenuBehaviour(unittest.TestCase):
                         self.assertIsNotNone(catalog.find(target.split(), role), target)
                     elif kind == "workflow":
                         self.assertRegex(dispatcher, r"(?m)^\s*(?:\w+ \| )*%s(?: \| \w+)*\)" % re.escape(target))
+
+    def test_ai_access_help_distinguishes_policy_evaluation_from_live_execution(self):
+        impact = catalog._IMPACT_BY_PATH[("system", "execution")]
+        workflow = next(row for row in catalog.WORKFLOWS if row[0] == "AI Access lifecycle")
+        self.assertIn("does not run an OS operation", impact)
+        self.assertIn("system execution configure", workflow[2])
+        self.assertIn("authenticated MCP operation", workflow[2])
+        self.assertIn("Managed Host Group", workflow[2])
 
     def test_text_step_help_names_current_step_and_zero_cancels(self):
         rc, out = _run_repl(self.server, ["menu", "1", "5", "2", "?", "0", "0", "0", "9", "exit"], self.home)

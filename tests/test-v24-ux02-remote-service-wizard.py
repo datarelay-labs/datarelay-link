@@ -11,6 +11,8 @@ import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 
@@ -101,6 +103,21 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
         drafts = apply.call_args.kwargs["new_objects"]
         self.assertEqual([(d["kind"], d["name"], d["port"]) for d in drafts],
                          [("service-object", "lock-inline", 8080)])
+
+    def test_interrupt_during_server_write_is_not_reported_as_no_changes(self):
+        out = StringIO()
+        with mock.patch.object(v24, "detect_server_reachable", return_value=True), \
+             mock.patch.object(v24, "set_remote_service_agent", side_effect=KeyboardInterrupt), \
+             mock.patch("drlink_v24_wizard.wizard_available", return_value=True), redirect_stdout(out):
+            set_wizard_io(ScriptedIO(["this-host", "ssh", "none", "y", "1"]))
+            try:
+                rc = run_remote_service_wizard(self.plane, "web-svc")
+            finally:
+                set_wizard_io(None)
+        self.assertEqual(rc, 1)
+        text = out.getvalue()
+        self.assertIn("may have changed", text)
+        self.assertNotIn("No changes were applied", text)
 
     def test_destination_prompt_help_lists_existing_network_objects(self):
         out: list = []

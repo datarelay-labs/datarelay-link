@@ -26,6 +26,61 @@ GRAMMAR = load("frp_ctl_grammar", "lib/frp_ctl_grammar.py")
 
 
 class CompletionInventoryTests(unittest.TestCase):
+    def test_quote_token_round_trips_shell_metacharacters_backslashes_and_paths(self):
+        for value in ("/home/**", r"a\b", "R&D", "x$y", "a;b", "a|b", "(x)", "a?b", r"C:\Data"):
+            with self.subTest(value=value):
+                self.assertEqual(GRAMMAR.tokenize(GRAMMAR.quote_token(value)), [value])
+
+    def test_fallback_completion_replaces_the_whole_quoted_or_escaped_token(self):
+        inventory = {"objects": ["test machine"]}
+        cases = {
+            'show network-object "test ma"': 'show network-object "test machine" ',
+            "show network-object 'test ma'": 'show network-object "test machine" ',
+            r"show network-object test\ ma": 'show network-object "test machine" ',
+            "show network-object te": 'show network-object "test machine" ',
+            'show network-object "test ma': 'show network-object "test machine" ',
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(GRAMMAR.complete_line(line, "server", [], {}, [], inventory=inventory), expected)
+
+    def test_existing_service_permission_and_nested_access_selectors_complete(self):
+        inv = {"service-object-names": ["tcp-web"], "service-objects": ["tcp-web"], "service-groups": ["web-services"],
+               "permission-objects": ["read-files"], "permission-groups": ["safe-ops"],
+               "objects": ["office"], "object-groups": ["office-net"],
+               "ai-principals": ["automation-ai"], "ai-access-rules": ["allow-read"], "clients": ["host-a"]}
+        cases = {
+            "show service-object tcp": ["tcp-web"],
+            "show service-group web": ["web-services"],
+            "show permission-object read": ["read-files"],
+            "show permission-group safe": ["safe-ops"],
+            "set ai-access allow-read source auto": ["automation-ai"],
+            "set ai-access allow-read destination off": ["office", "office-net"],
+            "set ai-access allow-read permission read": ["read-files"],
+            "test ai-access source ": ["automation-ai"],
+            "test ai-access source automation-ai destination office permission ": ["read-files", "safe-ops"],
+            "test remote-access source ": ["office", "office-net"],
+            "test internet-access source office destination office-net service ": ["tcp-web", "web-services"],
+            "system execution exception ": ["status", "approve", "withdraw"],
+            "system execution exception approve ": ["host-a"],
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(GRAMMAR.completion_candidates(line, "server", [], {}, [], inventory=inv), expected)
+
+    def test_nested_help_keeps_catalog_summaries_and_group_errors_show_property_usage(self):
+        text = GRAMMAR.help_text(["system", "update"], "server")
+        self.assertIn("Update Data Relay Link management software", text)
+        self.assertIn("Update Relay Engine (FRP)", text)
+        for line in ("set managed-host-group edge name", "set managed-host-group edge bogus x"):
+            result = GRAMMAR.match(GRAMMAR.tokenize(line), "server")
+            self.assertIn("<VALUE>", result["message"], line)
+            self.assertNotIn("Usage:\n  set managed-host-group <GROUP>\n", result["message"], line)
+        for line, action in (('set managed-host-group edge description ""', "set_group"),
+                             ("set managed-host-group edge name far", "set_group"),
+                             ("set managed-host-group edge --description lab", "create_group")):
+            self.assertEqual(GRAMMAR.match(GRAMMAR.tokenize(line), "server").get("action"), action, line)
+
     def test_yes_confirmation_text_matches_public_command_support(self):
         for path in (("unset", "mcp-server", "purge"), ("unset", "remote-service")):
             command = GRAMMAR.CATALOG.find(path)

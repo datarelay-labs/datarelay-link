@@ -308,8 +308,12 @@ Authentication and authorization are separate: a connected AI Identity may do no
 1. **AI Identity.** Only a connected and verified one can get access. Without one the Wizard connects it first and then
    goes on; a sign-in that is cancelled or fails creates no Rule.
 2. **Access Target.** This DRLink Server (MCP Server); All Trusted Managed Hosts, present and future, without this
-   Server; an Individual Managed Host; or a Managed Host Group, which can be made here with its hosts. A Rule of a group
-   covers its members at the time of each call: membership changes access, and the Rule stays as it is.
+   Server; an Individual Managed Host; or a Managed Host Group, which can be made here with its hosts. The lists
+   name the platform of each host. When a Windows or macOS host is enrolled, the step says which hosts these are and that Windows
+   runs AI commands and file operations only through a Rule of that Individual Managed Host, and macOS not at all. Review shows
+   the readiness of each target, and why the Rule is not in effect when it is disabled, has expired or enforcement is off. If
+   every current target is denied, Apply asks once more. A Rule of a group covers its members at the time of each
+   call: membership changes access, and the Rule stays as it is.
 3. **Permissions.** Read Only (host information, processes, files); Run Commands (also run commands); Run Commands &
    Manage Files (also write, upload, download and delete); or Custom, with single permissions or a stored Permission
    Object or Group.
@@ -489,7 +493,7 @@ Output includes Mode, Enforcement, selectors, matched Rules, and Effective Resul
 
 When a selector is a Network Group, Service Group, or Permission Group, the public test expands every leaf member (stable sorted order), evaluates each concrete combination with the same atomic/runtime evaluators used for single Objects, and reports member/combination detail. Top-level Effective Result is ALLOW only when every expanded member/combination is ALLOW; mixed outcomes aggregate to DENY. Single Object / Service / Permission Object / atomic permission behavior is unchanged.
 
-For `server:self`, the test reports configured policy separately from each native execution grant (account and path) and marks live OS execution NOT TESTED. For command-only permission, an optional path is the initial cwd; when omitted, the approved default cwd is tested. For compound permissions a supplied path is the file operand and commands use the default cwd. For file permissions, omit `path` and `test ai-access` will not claim unconditional ALLOW (runtime requires an in-scope path). Provide `path <PATH>` to evaluate the same fail-closed path-scope contract used by MCP. Permission Groups that include file permissions apply that fail-closed rule per file member before aggregation.
+`test ai-access` evaluates saved policy and readiness only; it never runs an OS operation. It marks live OS execution NOT TESTED for every destination. For `server:self`, it also reports each native execution grant (account and path). Run an authenticated MCP operation to verify live behavior, then inspect `show ai-access-log`. For command-only permission, an optional path is the initial cwd; when omitted, the approved default cwd is tested. For compound permissions a supplied path is the file operand and commands use the default cwd. For file permissions, omit `path` and `test ai-access` will not claim unconditional ALLOW (runtime requires an in-scope path). Provide `path <PATH>` to evaluate the same fail-closed path-scope contract used by MCP. Permission Groups that include file permissions apply that fail-closed rule per file member before aggregation.
 
 ## 8. Server system commands
 
@@ -837,7 +841,7 @@ unset remote-service portal
 
 A new Remote Service whose Service Object has `application http` or `https` is published by hostname, on Linux, macOS and Windows Agents alike; `publication port` asks for a Port instead, and `publication fqdn` states the hostname explicitly. Nothing is concluded from a port number or a name. For new services the destination defaults to this-host. Without `hostname` the Server names the service `<Managed Host>-<Remote Service>.<publication-domain>`; one label such as `shop` is completed with the publication domain; a full name is taken as it is. Optional fields are `application http|https`, `public-scheme http|https`, `tls server|passthrough`, `origin-host <HOST[:PORT]|none>`, `origin-tls-name <DNS|none>` and `origin-trust <SERVER-REFERENCE|none>`. Omission preserves what is set; `none` clears; `tls passthrough` excludes the origin fields.
 
-Every change is made by the Server against the state that was reviewed. When that state has changed since, or the Server does not answer, the command stops and nothing is applied: a hostname is never queued offline and never replaced by a Port. The Wizard shows the name, what DNS says about it and what remains to be done before Apply. After a rename the old hostname keeps working until the new one is verified from outside.
+Every change is made by the Server against the state that was reviewed. If another publication reserves the automatic hostname after Review, Apply stops and shows the newly available name for another Review; it does not silently save a different address. When the reviewed state has changed since, or the Server does not answer, the command stops and nothing is applied: a hostname is never queued offline and never replaced by a Port. The Wizard shows the name, what DNS says about it and what remains to be done before Apply. After a rename the old hostname keeps working until the new one is verified from outside.
 
 ## 12. Fixed TCP
 

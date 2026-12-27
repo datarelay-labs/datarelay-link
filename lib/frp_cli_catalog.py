@@ -27,6 +27,10 @@ C_OBJECT = "objects"
 C_OBJECT_GROUP = "object-groups"
 C_REMOTE_RULE = "remote-access-rules"
 C_INTERNET_RULE = "internet-access-rules"
+C_SERVICE_OBJECT = "service-object-names"
+C_SERVICE_GROUP = "service-groups"
+C_PERMISSION_OBJECT = "permission-objects"
+C_PERMISSION_GROUP = "permission-groups"
 C_AI_PRINCIPAL = "ai-principals"
 C_AI_RULE = "ai-access-rules"
 C_NONE = None
@@ -1187,11 +1191,12 @@ def domain_help(topic, role):
             "AI Identity authentication is separate from AI Access authorization.\n"
             "Display name alone is not a verified identity.\n\n"
             "Lifecycle:\n"
-            "  1. Configure MCP Server connectivity and, if needed, local Server execution\n"
+            "  1. Configure MCP Server connectivity and approve execution on each target host with system execution configure\n"
             "  2. Connect and authenticate an AI Identity\n"
             "  3. Choose built-in permissions, or a custom Permission Object / Permission Group\n"
             "  4. Create an AI Access Rule binding Identity → Destination → Permission\n"
-            "  5. Test / explain, then review the Access Log\n\n"
+            "  5. test ai-access evaluates saved policy/readiness only; run an authenticated MCP operation, then review show ai-access-log\n"
+            "Destinations include server:self, managed-hosts:trusted, an individual Managed Host, or a Managed Host Group.\n\n"
             "Guided path:\n"
             "  menu → AI Access → MCP Server Settings\n\n"
             "Everyday commands:\n"
@@ -1451,7 +1456,9 @@ _IMPACT_BY_PATH = {
         "status only reads the stored approval and does not verify that a command really runs. "
         "configure approves the local accounts, roots and default directory for AI command "
         "execution. withdraw removes that approval, so AI command execution stops until it is "
-        "configured again. To check real behavior, use: test ai-access (read-only)."
+        "configured again. test ai-access evaluates saved policy and readiness only; it does not "
+        "run an OS operation. Use an authenticated MCP operation to verify live execution, then "
+        "inspect show ai-access-log."
     ),
     ("system", "update", "product"): (
         "Replaces the installed management software and restarts services; "
@@ -1960,7 +1967,10 @@ WORKFLOWS = (
             "show ai-access",
             "show ai-access-log",
         ),
-        "Authenticate the AI Identity before authorization. Built-in permission profiles or custom Permission Objects/Groups are supported.",
+        "Authenticate the AI Identity, approve execution on the target host with system execution "
+        "configure, then save the Access Rule. test ai-access evaluates saved policy/readiness only; "
+        "run an authenticated MCP operation to verify live behavior and inspect show ai-access-log. "
+        "Destinations include server:self, managed-hosts:trusted, an individual Managed Host, or a Managed Host Group. Built-in permission profiles or custom Permission Objects/Groups are supported.",
         "server",
     ),
     (

@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_control_cli as cli  # noqa: E402
-from drlink_control_plane import ControlPlane, ControlPlaneError, OAuthRequestError  # noqa: E402
+from drlink_control_plane import ConfirmationRequired, ControlPlane, ControlPlaneError, OAuthRequestError  # noqa: E402
 
 NAME = "agent-claude"
 OTHER = "other-claude"
@@ -214,6 +214,28 @@ class ReplFailureLine(unittest.TestCase):
             self.repl._drop_failure_note(path)
         self.assertFalse(os.path.exists(path))
         self.assertFalse(self.repl._failure_note_reported(path))
+
+    def test_no_command_says_cancelled_without_telling_the_repl(self):
+        """One helper says that a question was answered with no: a second spelling would bring the generic failure back."""
+        for name in ("drlink_control_cli.py", "drlink_v24_cli.py"):
+            lines = (ROOT / "lib" / name).read_text(encoding="utf-8").splitlines()
+            for number, line in enumerate(lines):
+                if '"Cancelled.' in line and "return 1" in " ".join(lines[number + 1:number + 3]):
+                    self.fail("%s:%d writes its own cancellation: %s" % (name, number + 1, line.strip()))
+
+    def test_cancelled_confirmation_marks_its_explanation_for_the_repl(self):
+        path = Path(tempfile.mktemp(prefix="drlink-cancel-note-"))
+        plane = mock.Mock()
+        plane.current_revision.return_value = "rev-1"
+        def needs_confirmation(_plane):
+            raise ConfirmationRequired("Delete this? [y/N]", {})
+        with mock.patch.dict(os.environ, {NOTE_ENV: str(path)}), \
+                mock.patch.object(cli, "_confirm_from_stdin", return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = cli._run(needs_confirmation, plane)
+        self.assertEqual(result, {"cancelled": True})
+        self.assertTrue(self.repl._failure_note_reported(str(path)))
+        self.assertFalse(self.repl._needs_generic_failure_line(1, ["unset", "network-group", "ng1"], reported=True))
 
     def test_note_helpers_report_whether_they_worked(self):
         """The helpers never swallow an OS error: the caller can tell written/removed from not."""

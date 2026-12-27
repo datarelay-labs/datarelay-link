@@ -10607,15 +10607,16 @@ def set_remote_service_agent(
                         item for item in effects if item is not recorded_mgmt_effect
                     ]
                 raise
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
                 # Treat an unexpected exception at the write boundary as
                 # ambiguous too: test doubles and lower transports can fail
                 # after the Server mutation but before the return reaches us.
+                cause = str(exc) or "interrupted from the keyboard"
                 report = reconcile_agent_mgmt_side_effects(plane_db, root=root)
                 if report.get("ok"):
                     raise ControlPlaneError(
                         "ERROR:\nServer endpoint allocation response was lost.\n\n"
-                        "Previous configuration was restored.\n\nOriginal error:\n%s" % exc
+                        "Previous configuration was restored.\n\nOriginal error:\n%s" % cause
                     ) from exc
                 details = "\n".join(
                     "  %s" % failure for failure in (report.get("failures") or [])
@@ -10624,7 +10625,7 @@ def set_remote_service_agent(
                     "ERROR:\nServer endpoint allocation response was lost.\n\n"
                     "PARTIAL: Server Remote Service state could not be fully restored.\n"
                     "RECOVERY_REQUIRED\n\nCompensation failures:\n%s\n\n"
-                    "Original error:\n%s\n\nRun:\n  system diagnostics" % (details, exc)
+                    "Original error:\n%s\n\nRun:\n  system diagnostics" % (details, cause)
                 ) from exc
         else:
             client_sel = identity.get("machine_id") or identity.get("hostname") or host_name

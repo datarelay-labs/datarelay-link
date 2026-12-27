@@ -130,6 +130,31 @@ class Guided(unittest.TestCase):
         self.assertIn("Enter keeps it; none = direct connection", shown.getvalue())
         self.assertIn("none clears it", shown.getvalue())
 
+    def test_managed_service_dependencies_stay_drafts_until_review_apply(self):
+        client = self.host()
+        revision = self.plane.current_revision()
+        io = wizard.ScriptedIO(["5", "app", "2222", "app", "2", "1", "192.0.2.50", "3"], out=[])
+        shown = StringIO()
+        io.out = _Joined(shown)
+        with self.assertRaises(wizard.WizardCancelled):
+            setup._add_service(self.plane, io, client, {})
+        self.assertIsNone(v24.get_service_object(self.plane, "app"))
+        self.assertIsNone(self.plane.get_object("enrolled-target-" + __import__("hashlib").sha256(b"192.0.2.50").hexdigest()[:24]))
+        self.assertEqual(self.plane.current_revision(), revision)
+
+    def test_managed_service_apply_failure_leaves_no_dependency_objects(self):
+        client = self.host()
+        io = wizard.ScriptedIO(["5", "app", "2222", "app", "2", "1", "192.0.2.50", "1"], out=[])
+        io.out = _Joined(StringIO())
+        revision = self.plane.current_revision()
+        with mock.patch.object(v24, "_managed_remote_service_duplicate", side_effect=ControlPlaneError("injected request failure")) as last:
+            with self.assertRaisesRegex(ControlPlaneError, "injected request failure"):
+                setup._add_service(self.plane, io, client, {})
+        self.assertIsNone(v24.get_service_object(self.plane, "app"))
+        self.assertIsNone(self.plane.get_object("enrolled-target-" + __import__("hashlib").sha256(b"192.0.2.50").hexdigest()[:24]))
+        last.assert_called_once()     # it failed after both objects were written
+        self.assertEqual(self.plane.current_revision(), revision)
+
 
 class _Joined:
     def __init__(self, target):

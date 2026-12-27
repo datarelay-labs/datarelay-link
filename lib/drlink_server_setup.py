@@ -960,24 +960,24 @@ def _target_address_step(io) -> str:
 
 @contextmanager
 def _objects_for(plane, destination, service):
-    """The names a Remote Service needs. What was made here goes again when the service was not stored."""
-    made, keep = [], []
+    """Prepare dependency definitions without storing them before the primary Review."""
+    drafts = []
     if destination != "this-host" and plane.get_object(destination) is None:
-        _target, name = v24.enrolled_destination_reference(destination)
+        target, name = v24.enrolled_destination_reference(destination)
         if name and plane.get_object(name) is None:
-            made.append((v24.unset_network_object, name))
-        destination = v24.ensure_enrolled_destination_object(plane, destination)[1] or "this-host"
+            try:
+                import ipaddress
+                ipaddress.ip_address(target)
+                kind = "ip"
+            except ValueError:
+                kind = "fqdn"
+            drafts.append({"kind": "network-object", "name": name, "type": kind, "value": target})
+        destination = name or "this-host"
     name, exists = _tcp_object(plane, service)
     if not exists:
-        v24.set_service_object(plane, name, type="tcp", port=service["local_port"], oneshot=True,
-                               **({"application": service["application"]} if service.get("application") else {}))
-        made.append((v24.unset_service_object, name))
-    try:
-        yield destination, name, lambda: keep.append(True)
-    finally:
-        if not keep:
-            for remove, item in made:
-                remove(plane, item, confirm=True)
+        drafts.append({"kind": "service-object", "name": name, "type": "tcp", "port": service["local_port"],
+                       **({"application": service["application"]} if service.get("application") else {})})
+    yield destination, name, drafts
 
 
 def _add_service(plane, io, client, chosen) -> None:
@@ -988,12 +988,10 @@ def _add_service(plane, io, client, chosen) -> None:
     destination = _destination_step(plane, io)
     if service["publication"] == "fqdn":
         _publication_step(plane, io, service, chosen)
-    with _objects_for(plane, destination, service) as (target, name, stored):
+    with _objects_for(plane, destination, service) as (target, name, drafts):
         if service["publication"] == "fqdn":
             wizard._reviewed_web_wizard(plane, io, service["name"], client=client, initial={
-                "destination": target, "service": name, "enabled": True})
-            if v24.pending_web_managed_record(plane, client["id"], service["name"]) is not None:
-                stored()
+                "destination": target, "service": name, "enabled": True}, new_objects=drafts)
             return
         action = wizard._review_menu(io, WizardSession("remote-service", service["name"], "create"), [
             "Managed Host : %s" % (client["label"] or client["id"]), "Name         : %s" % service["name"],
@@ -1005,10 +1003,8 @@ def _add_service(plane, io, client, chosen) -> None:
         if action != "apply":
             raise WizardCancelled()
         settle(io)
-        result = plane._mutate("set managed-host remote-service request", "Queue Managed Host Remote Service",
-                               lambda: v24.queue_managed_remote_service(plane, client["id"], service["name"], destination=target,
-                                                                        service=name, enabled=True))
-        stored()
+        result = v24.queue_managed_remote_service(plane, client["id"], service["name"], destination=target,
+                                                  service=name, enabled=True, new_objects=drafts)
     _await_request(plane, io, client, result)
     _show_one(plane, io, client, service["name"])
 

@@ -1655,7 +1655,9 @@ def _confirmed(question: str) -> bool:
         return False
     if _confirm_from_stdin(question):
         return True
-    sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+    from drlink_control_cli import _cancelled
+
+    _cancelled()
     return False
 
 
@@ -2444,7 +2446,8 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             if pending:
                 if not _confirm_from_stdin("Delete Remote Service %s? Visitors can then no longer reach %s. [y/N]:" %
                                            (name,pending["public_hostname"])):
-                    sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+                    from drlink_control_cli import _cancelled
+                    _cancelled()
                     return 1
                 v24.change_pending_web_managed(plane,host["id"],name,{},cancel=True,observed=pending)
                 sync_error = _sync_web(plane)
@@ -2457,7 +2460,8 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "Delete Remote Service %s on %s (endpoint port %s)? "
                 "The Agent will remove its configuration and release the endpoint. Continue? [y/N]:"
                 % (name, host["label"] or host["id"], existing["endpoint_port"])):
-                sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+                from drlink_control_cli import _cancelled
+                _cancelled()
                 return 1
             result = v24.queue_managed_remote_service(plane, host["id"], name, delete=True,
                                                       expected_definition=existing)
@@ -2490,7 +2494,8 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "Hostname: %s\n"
                 "Visitors can then no longer reach this hostname.\n\n" % (name,pending["public_hostname"]))
             if not _confirm_from_stdin("Continue? [y/N]:"):
-                sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+                from drlink_control_cli import _cancelled
+                _cancelled()
                 return 1
             v24.change_pending_web_agent(plane,name,{},cancel=True,observed=pending)
             sys.stdout.write("Remote Service deleted: %s\n" % name)
@@ -2517,7 +2522,8 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             % name
         )
         if not _confirm_from_stdin("Continue? [y/N]:"):
-            sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+            from drlink_control_cli import _cancelled
+            _cancelled()
             return 1
         _agent_operation_progress("Removing Remote Service; checking Server connectivity and local runtime...")
         with _agent_operation_wait_progress("Removing Remote Service"):
@@ -2641,7 +2647,7 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             for grant in plane.native_mcp_grant_test(kv["source"],kv["permission"],kv.get("path")):
                 sys.stdout.write("  %s: %s (%s)%s\n" % (grant["permission"],grant["result"],grant["reason"],
                                  " account="+grant["account"] if grant.get("account") else ""))
-            sys.stdout.write("Live OS execution: NOT TESTED (configured policy is not proof of successful execution).\n")
-            sys.stdout.write("Use system diagnostics mcp and an authenticated MCP operation to verify actual execution.\n")
+        sys.stdout.write("Live OS execution: NOT TESTED (test ai-access evaluates saved policy and readiness only; it does not run an OS operation).\n")
+        sys.stdout.write("Run an authenticated MCP operation to verify actual execution, then: show ai-access-log\n")
         return 0
     return None

@@ -1445,15 +1445,17 @@ def _select_network_selector(
         if choice == "+create:network-object":
             return _inline_network_object(io, session, plane)
         if choice == "+create:network-group":
-            return _inline_network_group(io, plane, session)
+            created = _inline_network_group(io, plane, session)
+            if internet_dest:
+                problem = _internet_destination_problem(plane, session, created)
+                if problem:
+                    _emit(io, problem + " Choose a group containing only network destinations.")
+                    continue
+            return created
         if internet_dest:
-            obj = plane.get_object(choice)
-            if obj and obj["type"] == "managed_endpoint":
-                _emit(
-                    io,
-                    "ERROR: Managed Host cannot be used as an Internet Access destination.\n"
-                    "Stay on this step.",
-                )
+            problem = _internet_destination_problem(plane, session, choice)
+            if problem:
+                _emit(io, problem + " Stay on this step.")
                 continue
         if title == "Source":
             obj = plane.get_object(choice)
@@ -1463,6 +1465,36 @@ def _select_network_selector(
                     _emit(io, problem + " Choose all Hosts at this address, or an IP/CIDR Network Object.")
                     continue
         return choice
+
+
+def _internet_destination_problem(plane: ControlPlane, session: WizardSession, name: str) -> Optional[str]:
+    """Reject a Managed Host anywhere in an Internet destination group, including inline drafts."""
+    drafts = {draft.name.casefold(): draft for draft in session.inline
+              if draft.kind in ("network-object", "network-group")}
+    seen = set()
+
+    def visit(item):
+        folded = str(item).casefold()
+        if folded in seen:
+            return False
+        seen.add(folded)
+        draft = drafts.get(folded)
+        if draft is not None:
+            if draft.kind == "network-object":
+                return str(draft.fields.get("type", "")).casefold() in ("managed_endpoint", "managed-endpoint")
+            return any(visit(member) for member in draft.fields.get("members", ()))
+        obj = plane.get_object(item)
+        if obj is not None:
+            return obj["type"] == "managed_endpoint"
+        group = plane.conn.execute("SELECT id FROM object_groups WHERE name=? COLLATE NOCASE", (item,)).fetchone()
+        if group is None:
+            return False
+        return any(member["type"] == "managed_endpoint"
+                   for member in plane._expand_group_members(group["id"], set()))
+
+    if visit(name):
+        return "ERROR: Managed Host cannot be used as an Internet Access destination, directly or through a Network Group."
+    return None
 
 
 def _select_service(io: WizardIO, plane: ControlPlane, session: WizardSession, default: Optional[str] = None) -> str:
@@ -2033,8 +2065,7 @@ def run_local_execution_setup(plane,action=None,io=None):
         _emit(io,_cancel_message())
         if action=="install":
             _emit(io,"AI commands are refused on this host until you run: sudo drlink system execution")
-            return 0
-        return 1
+        return 0
 
 
 def _approve_execution_exception(plane, name, io):
@@ -2334,7 +2365,7 @@ def _move_publication_to_port(plane, io, client, name):
     return 0
 
 
-def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
+def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None, new_objects=()):
     """One shared FQDN review/edit flow. No runtime write before Apply."""
     from frp_hostname import normalize_requested_hostname, WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS, normalize_web_origin_fields
     import drlink_mgmt_sync as mgmt
@@ -2345,6 +2376,11 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
         current = v24.pending_web_managed_record(plane,client["id"],name)
         epoch = v24.current_server_epoch(plane)
         catalog = mgmt.build_catalog_payload(plane,machine_id=client["id"])
+        for draft in new_objects:
+            if draft.get("kind") == "service-object":
+                catalog.setdefault("serviceObjects", []).append({"name": draft["name"], "type": draft["type"],
+                    "port": draft["port"], "application": draft.get("application"), "generation": 1,
+                    "id": "draft:" + draft["name"]})
     else:
         catalog = mgmt.fetch_server_catalog(root=plane.root)
         epoch,records = mgmt.pending_web_catalog_records(catalog)
@@ -2487,11 +2523,13 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
         if current is None or any(values[k]!=original[k] for k in ("public_hostname","hostname_intent")):
             fields["hostname"] = values["public_hostname"]
         try:
-            selector = mgmt.pending_web_selector_review(catalog,values["destination"],values["service"])
+            selector = None if new_objects else mgmt.pending_web_selector_review(catalog,values["destination"],values["service"])
             if managed:
-                result = v24.change_pending_web_managed(plane,client["id"],name,fields,reviewed=reviewed,selector_review=selector)
+                result = v24.change_pending_web_managed(plane,client["id"],name,fields,reviewed=reviewed,
+                    selector_review=selector, expected_hostname=expected.get("hostname"), new_objects=new_objects)
             else:
-                result = v24.change_pending_web_agent(plane,name,fields,reviewed=reviewed,selector_review=selector)
+                result = v24.change_pending_web_agent(plane,name,fields,reviewed=reviewed,
+                    selector_review=selector, expected_hostname=expected.get("hostname"))
         except ControlPlaneError as exc:
             if not is_terminal(io):
                 raise
@@ -2506,6 +2544,11 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
         except KeyboardInterrupt:
             return _stopped(plane,plane.current_revision(),stored=True)
         return 0
+
+
+def _remote_service_words(destination, service, enabled, hostname) -> dict:
+    """A Remote Service as Before and After of both Wizards (Agent and Server) show it."""
+    return {"Destination": destination, "Service": service, "Enabled": "YES" if enabled else "NO", "Public Hostname": hostname or "-"}
 
 
 def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
@@ -2527,17 +2570,13 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
         name,
         "edit" if existing else "create",
         before=(
-            {
-                "Destination": existing["destination"],
-                "Service": existing["service_object"],
-                "Enabled": "YES" if existing["enabled"] else "NO",
-                "Public Hostname": existing["public_hostname"] or "-",
-            }
+            _remote_service_words(existing["destination"], existing["service_object"], existing["enabled"], existing["public_hostname"])
             if existing
             else {}
         ),
     )
     hostname_prompted = bool(existing)
+    server_write_started = False
     try:
         while True:
             session.inline.clear()
@@ -2627,8 +2666,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                 "destination": dest, "service": service, "public_hostname": hostname,
                 "enabled": enabled,
             }
-            shown = {"Destination": dest, "Service": service, "Public Hostname": hostname or "-",
-                     "Enabled": "YES" if enabled else "NO"}
+            shown = _remote_service_words(dest, service, enabled, hostname)
             hostname_review = "Public Hostname: %s" % (hostname or "-")
             if not hostname_prompted:
                 hostname_review += " (optional; select Edit to set)"
@@ -2663,6 +2701,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                 hostname_prompted = True
                 continue
             reachable = v24.detect_server_reachable(plane)
+            server_write_started = bool(reachable)
             result = v24.set_remote_service_agent(
                 plane,
                 name,
@@ -2692,6 +2731,12 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
     except WizardCancelled:
         sys.stdout.write(_cancel_message())
         return 0
+    except (KeyboardInterrupt, EOFError):
+        if server_write_started:
+            sys.stdout.write("Interrupted while saving through the Server. Its Remote Service may have changed; check current state before retrying.\n")
+            return 1
+        sys.stdout.write(_cancel_message())
+        return 0
 
 
 def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str) -> int:
@@ -2711,8 +2756,8 @@ def _managed_remote_service(plane: ControlPlane, host: str, name: str, io: Wizar
         except (WizardCancelled,KeyboardInterrupt,EOFError):
             sys.stdout.write(_cancel_message())
             return 0
-    session = WizardSession("remote-service", name, "edit" if existing else "create",
-                            before=existing or {})
+    session = WizardSession("remote-service", name, "edit" if existing else "create", before=_remote_service_words(
+        existing["destination"], existing["service"], existing["enabled"], existing.get("public_hostname")) if existing else {})
     revision = plane.current_revision()
     requests = plane.conn.execute("SELECT COUNT(*) FROM managed_remote_service_requests").fetchone()[0]
     try:
@@ -2786,7 +2831,8 @@ def _managed_remote_service(plane: ControlPlane, host: str, name: str, io: Wizar
                 "Apply        : queued for owning Agent; no access policy change",
                 *(v24.remote_service_retarget_notice(plane, name, destination=destination, service=service,
                                                      client_id=client["id"]) or "").splitlines(),
-            ], offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=False) in ("tcp","http","https"))
+            ], draft=_remote_service_words(destination, service, enabled, hostname),
+                offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=False) in ("tcp","http","https"))
             if action == "web":
                 return _reviewed_web_wizard(plane,io,name,client=client,initial=session.draft)
             if action == "cancel":

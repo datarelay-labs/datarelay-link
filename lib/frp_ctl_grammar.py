@@ -123,6 +123,14 @@ def read_only_completion_inventory(role, root=""):
             )]
             result["inventory"]["service-objects"] = [str(row["name"]) for row in conn.execute(
                 "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]
+            result["inventory"][CATALOG.C_SERVICE_OBJECT] = [str(row["name"]) for row in conn.execute(
+                "SELECT name FROM service_objects ORDER BY name")]
+            result["inventory"][CATALOG.C_SERVICE_GROUP] = [str(row["name"]) for row in conn.execute(
+                "SELECT name FROM service_groups ORDER BY name")]
+            result["inventory"][CATALOG.C_PERMISSION_OBJECT] = [str(row["name"]) for row in conn.execute(
+                "SELECT name FROM permission_objects ORDER BY name")]
+            result["inventory"][CATALOG.C_PERMISSION_GROUP] = [str(row["name"]) for row in conn.execute(
+                "SELECT name FROM permission_groups ORDER BY name")]
         if client:
             result["local_services"] = [str(row["name"]) for row in conn.execute(
                 "SELECT name FROM agent_remote_services WHERE delete_pending = 0 "
@@ -701,6 +709,69 @@ def tokenize(line):
     return tokens
 
 
+def scan_last_token(line):
+    """``(start, quote, escaped)`` of the raw last token of a line that is still being typed.
+
+    ``start`` is where its first character, quote or backslash stands (the end of the line after a
+    separating space), ``quote`` is a quote still open, ``escaped`` a backslash that ends the line.
+    """
+    start, quote, escaped = None, None, False
+    for index, ch in enumerate(line or ""):
+        if escaped:
+            escaped = False
+        elif ch == "\\" and quote != "'":
+            escaped = True
+            start = index if start is None else start
+        elif quote:
+            if ch == quote:
+                quote = None
+        elif ch in " \t":
+            start = None
+        else:
+            quote = ch if ch in "'\"" else None
+            start = index if start is None else start
+    return len(line or "") if start is None else start, quote, escaped
+
+
+def starts_new_token(line):
+    """The next character begins a token: the line ends with a space that no quote or backslash holds."""
+    return bool(line) and scan_last_token(line)[0] == len(line)
+
+
+def tokenize_typed(line):
+    """The tokens of a line that is still being typed (its last quote may be open), or None."""
+    _start, quote, escaped = scan_last_token(line)
+    try:
+        return tokenize((line or "") + (quote if quote and not escaped else ""))
+    except ParseError:
+        return None
+
+
+def completed_token(line, cut, candidate, *, whole=True):
+    """What has to follow ``line[:cut]`` so that the last token of the line becomes ``candidate``.
+
+    ``cut`` may stand inside that token: readline replaces only the word after the last space.
+    ``whole=False`` is a shared prefix that is typed on, so its quote stays open. None when the part
+    before ``cut`` does not begin the candidate.
+    """
+    before = line[scan_last_token(line)[0]:cut]
+    quote = scan_last_token(before)[1] if before else None
+    if before:
+        typed = "".join(tokenize_typed(before) or [])
+        if candidate[:len(typed)].casefold() != typed.casefold():
+            return None
+        candidate = candidate[len(typed):]
+    if quote == "'" and "'" in candidate:
+        before, quote = "'", None
+    else:
+        before = ""
+    if quote:
+        body = candidate if quote == "'" else candidate.replace("\\", "\\\\").replace('"', '\\"')
+        return body + (quote + " " if whole else "")
+    quoted = quote_token(candidate) if candidate or not line[:cut].strip() else ""
+    return before + (quoted + " " if whole else candidate if quoted == candidate else quoted[:-1])
+
+
 def looks_secret(line):
     lowered = (line or "").lower()
     needles = (
@@ -721,7 +792,7 @@ def quote_token(token):
     text = "" if token is None else str(token)
     if not text:
         return '""'
-    if any(ch in text for ch in ' \t\'"'):
+    if any(ch in text for ch in ' \t\'"\\') or any(ch in UNQUOTED_META for ch in text):
         return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return text
 
@@ -834,9 +905,9 @@ def help_text(tokens, role):
         catalog_topic = _catalog_help_topic(tokens, role)
         if catalog_topic is not None:
             return catalog_topic
-        children = _catalog_next_path_tokens(tokens, role)
+        children, child_rows = _catalog_child_tokens(tokens, role)
         if children:
-            return _fmt_available([(child, "") for child in children])
+            return _fmt_available(child_rows)
     domain = CATALOG.domain_help(verb, role) if len(tokens) == 1 else None
     if domain is not None:
         return domain
@@ -1055,9 +1126,9 @@ def _catalog_context_help(tokens, role, names=None, clients=None):
     probe = [root] + list(tokens[1:])
     cmd = CATALOG.find(probe)
     if cmd is None or not CATALOG.role_allows(cmd["roles"], role):
-        nxt = _catalog_next_path_tokens(probe, role)
+        nxt, child_rows = _catalog_child_tokens(probe, role)
         if nxt:
-            return _fmt_available([(tok, "") for tok in nxt])
+            return _fmt_available(child_rows)
         return None
 
     if probe[:2] == ["set", "enrollment"] and len(probe) == 3 and probe[2] in ("zero-touch","manual"):
@@ -2047,6 +2118,12 @@ def match(tokens, role, names=None, clients=None):
     # Keep pre-resolve tokens so to_internal can preserve create vs edit-info
     # (both alias to set acl) and similar distinct safety semantics.
     raw_tokens = [str(t) for t in tokens]
+    if (raw_tokens[:2] == ["set", "managed-host-group"] and len(raw_tokens) >= 4
+            and not raw_tokens[3].startswith("--")):
+        # Only the usage errors come from here; a complete command keeps its own route.
+        checked = _match_set(raw_tokens, role, names)
+        if checked.get("status") != "ok":
+            return checked
     client, server = _role_parts(role)
     guesses = {
         ("show", "hosts"): "show managed-hosts" if server else "show agent",
@@ -2345,6 +2422,22 @@ def _match_set(tokens, role, names=None):
     if len(tokens) == 1:
         return incomplete("Missing resource.", ["set <resource> ..."], avail, tip="drlink help set")
     resource = tokens[1]
+    if resource == "managed-host-group":
+        if not server:
+            return {"status": "role", "need": "server", "command": "set managed-host-group"}
+        usage = ["set managed-host-group <GROUP> name <VALUE>",
+                 "set managed-host-group <GROUP> description <VALUE>"]
+        if len(tokens) < 3:
+            return incomplete("Missing group selector.", usage)
+        if len(tokens) == 3:
+            return _control_plane_ok(tokens)
+        if tokens[3] not in ("name", "description"):
+            return incomplete("Unknown group property.", usage)
+        if len(tokens) == 4:
+            return incomplete("Missing value.", ["set managed-host-group <GROUP> %s <VALUE>" % tokens[3]])
+        if len(tokens) > 5:
+            return incomplete("Too many arguments. Quote values that contain spaces.", usage)
+        return _control_plane_ok(tokens)
     if resource == "mcp-server":
         if not server:
             return {"status": "role", "need": "server", "command": "set mcp-server"}
@@ -2648,20 +2741,23 @@ def completion_candidates(
     service_profiles=None,
     inventory=None,
 ):
-    try:
-        tokens = tokenize(line)
-    except ParseError:
+    tokens = tokenize_typed(line)
+    if tokens is None:
         return []
     if reject_obsolete_surface(tokens, role) is not None:
         return []
     if _public_input_option_error(tokens) is not None:
         return []
     if trailing is None:
-        trailing = bool(line) and line[-1] in " \t"
+        trailing = starts_new_token(line)
     if not tokens:
         return canonical_verbs(role)
     if tokens[0].startswith("!"):
         return []
+    if tokens[:2] in (["test", "remote-access"], ["test", "internet-access"], ["test", "ai-access"]):
+        cmd = CATALOG.find(tokens[:2])
+        if cmd is not None and CATALOG.role_allows(cmd["roles"], role):
+            return _complete_access_test(tokens, cmd, inventory or {}, trailing, _current_prefix(tokens, trailing))
     if not trailing and len(tokens) == 1:
         prefix = tokens[0]
         root_hits = [v for v in canonical_verbs(role) if v.startswith(prefix)]
@@ -2747,11 +2843,10 @@ def _tab_desc_map(line, role, names=None, clients=None):
     """Token -> short description for Tab candidate display (never secrets)."""
     names = names or []
     clients = clients or []
-    try:
-        tokens = tokenize(line)
-    except ParseError:
+    tokens = tokenize_typed(line)
+    if tokens is None:
         return {}, "plain"
-    trailing = bool(line) and line[-1:] in " \t"
+    trailing = starts_new_token(line)
     filled = tokens if trailing else tokens[:-1]
     client, server = _role_parts(role)
     catalog_rows = _catalog_desc_map(filled, role)
@@ -3071,6 +3166,9 @@ def _inventory(
     for kind in (CATALOG.C_OBJECT, CATALOG.C_OBJECT_GROUP, CATALOG.C_AI_PRINCIPAL,
                  CATALOG.C_AI_RULE, CATALOG.C_REMOTE_RULE, CATALOG.C_INTERNET_RULE):
         pools[kind] = list((inventory or {}).get(kind) or [])
+    for kind in (CATALOG.C_SERVICE_OBJECT, CATALOG.C_SERVICE_GROUP, CATALOG.C_PERMISSION_OBJECT,
+                 CATALOG.C_PERMISSION_GROUP, "service-objects"):
+        pools[kind] = list((inventory or {}).get(kind) or [])
     return pools
 
 
@@ -3194,6 +3292,13 @@ def _catalog_candidates(
         revisions = list((inventory or {}).get("configuration-revisions") or [])
         if probe[2] in revisions:
             return [item for item in revisions if item != probe[2] and item.casefold().startswith(prefix.casefold())]
+    if probe[:3] == ["system", "execution", "exception"]:
+        if not _role_parts(role)[1]:
+            return []
+        if len(probe) == 3:
+            return _filter(["status", "approve", "withdraw"], prefix)
+        if len(probe) == 4 and probe[3] in ("approve", "withdraw"):
+            return _filter(list((inventory or {}).get(CATALOG.C_CLIENT, [])), prefix)
     index = len(probe) - len(cmd["path"])
     # Hidden / arity-1 flags take precedence over positional arg completion so
     # Tab never advertises preset/property overlays after `--preset `.
@@ -3268,6 +3373,9 @@ def _catalog_candidates(
                         return _filter(["this-host"] + list((inventory or {}).get(CATALOG.C_OBJECT, [])), prefix)
                     if field == "service":
                         return _filter(list((inventory or {}).get("service-objects", [])), prefix)
+                dynamic = _dynamic_tail_choices(cmd, field, inventory or {})
+                if dynamic is not None:
+                    return _filter(dynamic, prefix)
                 if isinstance(choices, list):
                     return _filter(choices, prefix)
                 return []
@@ -3288,6 +3396,43 @@ def _selector_before(cmd, probe, kind):
         if arg["complete"] == kind and base + offset < len(probe):
             return probe[base + offset]
     return ""
+
+
+def _dynamic_tail_choices(cmd, field, inventory):
+    path = tuple(cmd.get("path") or ())
+    objects = list(inventory.get(CATALOG.C_OBJECT, []))
+    groups = list(inventory.get(CATALOG.C_OBJECT_GROUP, []))
+    if path in (("set", "ai-access"), ("test", "ai-access")):
+        return {"source": list(inventory.get(CATALOG.C_AI_PRINCIPAL, [])),
+                "destination": ["server:self", "managed-hosts:trusted"] + objects + groups
+                    + ["managed-host-group:" + str(x) for x in inventory.get("groups", [])],
+                "permission": list(inventory.get(CATALOG.C_PERMISSION_OBJECT, []))
+                    + list(inventory.get(CATALOG.C_PERMISSION_GROUP, []))}.get(field)
+    if path in (("set", "remote-access"), ("set", "internet-access"),
+                ("test", "remote-access"), ("test", "internet-access")):
+        return {"source": objects + groups, "destination": objects + groups,
+                "service": list(inventory.get("service-objects", []))
+                    + list(inventory.get(CATALOG.C_SERVICE_GROUP, []))}.get(field)
+    return None
+
+
+def _complete_access_test(probe, cmd, inventory, trailing, prefix):
+    path = list(cmd["path"])
+    fields = ["source", "destination", "permission"] if path[-1] == "ai-access" else ["source", "destination", "service"]
+    tail = probe[len(path):]
+    if not tail:
+        return _filter(fields, prefix)
+    used = set()
+    pos = 0
+    while pos < len(tail):
+        field = tail[pos]
+        if field not in fields or field in used:
+            return []
+        used.add(field)
+        if pos + 1 >= len(tail):
+            return _filter(_dynamic_tail_choices(cmd, field, inventory) or [], prefix)
+        pos += 2
+    return _filter([field for field in fields if field not in used], prefix)
 
 
 def _canonical_completion(
@@ -3421,7 +3566,7 @@ def complete_line(
     service_profiles=None,
     inventory=None,
 ):
-    trailing = bool(line) and line[-1:] in " \t"
+    trailing = starts_new_token(line)
     cands = completion_candidates(
         line,
         role,
@@ -3444,37 +3589,16 @@ def complete_line(
         while shared and not item.startswith(shared):
             shared = shared[:-1]
     prefix = ""
-    try:
-        tokens = tokenize(line)
-        if tokens and not trailing:
-            prefix = tokens[-1]
-    except ParseError:
-        prefix = ""
+    tokens = tokenize_typed(line)
+    if tokens and not trailing:
+        prefix = tokens[-1]
     if shared and shared != prefix:
-        return _replace_last(line, shared, add_space=False)
+        return _replace_last(line, quote_token(shared), add_space=False)
     return line
 
 
 def _replace_last(line, token, add_space):
-    stripped = line.rstrip()
-    if not stripped:
-        new = token
-    elif line[-1:] in " \t":
-        new = stripped + " " + token
-    else:
-        try:
-            tokens = tokenize(stripped)
-        except ParseError:
-            tokens = stripped.split()
-        if len(tokens) <= 1:
-            new = token
-        else:
-            head = stripped
-            # Remove the last whitespace-separated raw suffix conservatively.
-            idx = len(stripped)
-            while idx > 0 and stripped[idx - 1] not in " \t":
-                idx -= 1
-            new = stripped[:idx] + token
+    new = line[:scan_last_token(line)[0]] + token
     if add_space:
         new += " "
     return new

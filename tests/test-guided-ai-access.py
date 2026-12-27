@@ -102,6 +102,80 @@ class Setup(unittest.TestCase):
 
 
 class Flow(Setup):
+    def test_one_ordinary_host_account_uses_the_approved_default_without_a_duplicate_choice(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        target = access._target(access.TARGET_HOST, "test01", "test01",
+                                ("object", self.plane.get_object("test01")["id"]))
+        io = wizard.ScriptedIO([])
+        binding = access._run_as_step(self.plane, io, target, {"command-exec"})
+        self.assertEqual(binding, dict(access.HOST_DEFAULT))
+        self.assertEqual(io.out, [])
+
+    def test_the_target_lists_name_the_platform_and_what_it_cannot_do(self):
+        self.host(A, "lin01", profile(account("dev", 1000)))
+        code, text = self.guided(["1", "3", "1", "1", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("lin01 \u2014 Linux, connected, runs as dev", text)
+        self.assertNotIn("macOS", text)
+        self.assertNotIn("Windows runs", text)
+        self.host(B, "mac01", platform="macos")
+        self.host(C, "win01", platform="windows")
+        shown = wizard.ScriptedIO(["3", "1"])
+        access._target_step(self.plane, shown)
+        text = "".join(shown.out)
+        self.assertIn("mac01: macOS does not run AI commands or file operations", text)
+        self.assertIn("win01: Windows runs AI commands and file operations only through a Rule of that Individual Managed Host", text)
+        self.assertIn("mac01 \u2014 macOS, connected, no AI commands or file operations", text)
+        self.assertIn("win01 \u2014 Windows, connected, AI operations only through a Rule of this one host", text)
+        code, text = self.guided(["1", "1", "4", "1", "desktops", "1,3", "1", "1"])
+        self.assertEqual(code, 0, text)
+        shown = wizard.ScriptedIO(["4", "1"])
+        self.assertEqual(access._target_step(self.plane, shown)["label"], "Managed Host Group desktops")
+        self.assertIn("desktops \u2014 2 host(s) now, 1 Windows", "".join(shown.out))
+
+    def test_review_of_a_disabled_rule_says_that_it_is_not_in_effect(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.guided(["1", "3", "1", "2", "1"])
+        existing = self.rule(self.rules()[0])
+        values = access._stored_values(self.plane, existing)
+        self.assertNotIn("Not in effect", "\n".join(access._review_lines(self.plane, values, existing)))
+        text = "\n".join(access._review_lines(self.plane, dict(values, enabled=False), existing))
+        self.assertIn("Not in effect: The Rule is disabled. Next on this Server: sudo drlink set ai-access %s enabled" % existing["name"], text)
+        self.assertRegex(text, r"test01 +Denied")
+        self.assertNotIn("Allowed", text)
+
+    def test_review_warns_when_enforcement_is_off(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.plane.conn.execute("UPDATE access_policies SET enforcement='disabled' WHERE plane='ai'")
+        self.plane.conn.commit()
+        values = {"name": "off-rule", "identity": "codex", "target": access._target(access.TARGET_HOST, "test01", "test01", ("object", self.plane.get_object("test01")["id"])),
+                  "permission": {"label": "Run Commands", "capabilities": readiness.READ_ONLY | {"command-exec"}},
+                  "execution": dict(access.HOST_DEFAULT), "paths": ["/**"], "job_timeout": None, "enabled": True, "expires": ""}
+        text = "\n".join(access._review_lines(self.plane, values, None))
+        self.assertIn("Not in effect: AI Access enforcement is off", text)
+
+    def test_all_denied_targets_require_a_separate_confirmation(self):
+        self.host(A, "mac", platform="macos")
+        target = access._target(access.TARGET_ALL, access.TARGET_ALL, v24.TRUSTED_MANAGED_HOSTS_TARGET,
+                                (v24.TRUSTED_MANAGED_HOSTS_KIND, v24.TRUSTED_MANAGED_HOSTS_REF_ID))
+        values = {"name": "mac-rule", "identity": "codex", "target": target,
+                  "permission": {"label": "Run Commands", "capabilities": readiness.READ_ONLY | {"command-exec"}},
+                  "execution": dict(access.HOST_DEFAULT), "paths": ["/**"], "job_timeout": None, "enabled": True, "expires": ""}
+        text = "\n".join(access._review_lines(self.plane, values, None))
+        self.assertIn("No target can run this Rule", text)
+        io = wizard.ScriptedIO(["n"])
+        with self.assertRaises(wizard.WizardCancelled):
+            access._apply(self.plane, io, values, None, None)
+        self.assertEqual(self.rules(), [])
+
+    def test_new_rule_asks_run_as_when_host_has_multiple_approved_accounts(self):
+        self.host(A, "test01", profile(account("dev", 1000), account("ops", 1001)))
+        code, text = self.guided(["1", "3", "1", "2", "3", "n", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("Run As on test01", text)
+        self.assertEqual(len(self.rules()), 1, text)
+        self.assertEqual(v24.ai_rule_execution(self.rule(self.rules()[0])), {"default": "ops", "accounts": ["ops"]}, text)
+
     def test_failed_new_group_apply_keeps_draft_for_same_review_retry(self):
         values = {"name": "retry-rule", "target": {"kind": access.TARGET_GROUP,
                   "label": "Managed Host Group retry-group (new)", "destination": None, "ref": None,
@@ -187,7 +261,7 @@ class Flow(Setup):
 
     def test_an_administrator_is_never_chosen_without_being_named(self):
         self.host(A, "test01", profile(account("root", 0, "/root", admin=True), account("dev", 1000)))
-        code, text = self.guided(["1", "2", "2", "1"])     # all hosts, Run Commands
+        code, text = self.guided(["1", "2", "2", "1", "y"])     # all hosts, Run Commands, stored although every host refuses it
         self.assertIn("DEFAULT ACCOUNT IS AN ADMINISTRATOR", text)
         self.assertEqual(self.decide("codex", "test01", "exec", "/root")["action"], "DENY")
         code, text = self.guided(["1", "1", "3", "1", "2", "root", "n", "1"])
@@ -321,6 +395,20 @@ class Readiness(Setup):
             self.assertIn("READY", out.getvalue(), words)
             self.assertIn("codex-test01-run", out.getvalue(), words)
 
+    def test_managed_host_policy_test_says_live_os_execution_was_not_run(self):
+        self.plane.get_principal = lambda _name: {"name": "codex"}
+        self.plane.get_object = lambda _name: {"name": "managed-hosts:trusted"}
+        output = StringIO()
+        with mock.patch.object(v24, "test_ai_access_v24", return_value={}), \
+                mock.patch.object(v24, "get_permission_object", return_value={"name": "command-exec"}), \
+                mock.patch.object(v24, "format_policy_test", return_value="Effective Result: ALLOW\n"), \
+                mock.patch("drlink_ai_readiness.explain_denial", return_value=""), \
+                redirect_stdout(output):
+            self.assertEqual(cli.handle_test(self.plane, ["ai-access", "source", "codex",
+                "destination", "managed-hosts:trusted", "permission", "command-exec"]), 0)
+        self.assertIn("Live OS execution: NOT TESTED", output.getvalue())
+        self.assertIn("does not run an OS operation", output.getvalue())
+
 
 class LocalApproval(unittest.TestCase):
     ME = pwd.struct_passwd(("installer", "x", 1500, 1500, "", "/home/installer", "/bin/bash"))
@@ -369,7 +457,6 @@ class LocalApproval(unittest.TestCase):
             io = wizard.ScriptedIO([])
             self.assertEqual(wizard._local_execution_review(plane, io, "install"), 0)
             self.assertEqual(io.out, [])
-
 
 if __name__ == "__main__":
     unittest.main()
