@@ -12,6 +12,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import e2e_execution_plan as execution
+
 PROFILES={"warmup":60,"steady":300,"soak":3600,
           "extended":28800,"endurance":86400}
 TRAFFIC_TOOLS={"curl","wget","iperf3","nc","ncat"}
@@ -28,6 +31,15 @@ def validate_command(argv):
            for arg in argv):
         raise ValueError("Do not put secrets into recorded command arguments")
 
+def check_case(scenario,profile,case):
+    """A scenario with several load cases names one, so each keeps its own window."""
+    names=execution.CASES.get(scenario,[])
+    if case and case not in names:
+        raise ValueError("load cases of %s: %s"%(scenario,", ".join(names) or "none"))
+    if profile in ("warmup","steady") and len(names)>1 and not case:
+        raise ValueError("name one load case of %s: %s"%(scenario,", ".join(names)))
+    return "-".join(x for x in (scenario,case,profile) if x)
+
 def timestamp():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds")
 
@@ -36,6 +48,7 @@ def main():
     p.add_argument("--run-root",type=Path,required=True)
     p.add_argument("--scenario",required=True)
     p.add_argument("--profile",choices=sorted(PROFILES),required=True)
+    p.add_argument("--case",default="",help="load case named in the execution plan")
     p.add_argument("--sample-seconds",type=int,default=15)
     p.add_argument("command",nargs=argparse.REMAINDER)
     a=p.parse_args()
@@ -47,10 +60,12 @@ def main():
         p.error("8h/24h are planned P-019 profiles; otherwise use 60/300/3600")
     if a.sample_seconds<5 or a.sample_seconds>60:
         p.error("sample seconds outside 5..60")
+    try: folder=check_case(a.scenario,a.profile,a.case)
+    except ValueError as exc: p.error(str(exc))
     root=a.run_root
     if root.is_symlink() or not root.is_dir() or root.stat().st_mode & 0o077:
         p.error("Existing private RUN_ID root (0700) required")
-    out=root.resolve()/"performance"/(a.scenario+"-"+a.profile)
+    out=root.resolve()/"performance"/folder
     out.mkdir(parents=True,mode=0o700,exist_ok=False)
     out.chmod(0o700)
     start=out/"start.json"
@@ -59,7 +74,7 @@ def main():
     with start.open("x") as f:
         os.chmod(start,0o600)
         json.dump({"utc":timestamp(),"pid":os.getpid(),"argv":cmd,
-                   "profile":a.profile,"minimum_seconds":duration(a.profile),
+                   "profile":a.profile,"case":a.case,"minimum_seconds":duration(a.profile),
                    "evidence_only":True},f)
         f.write("\n")
     begin=time.monotonic()
