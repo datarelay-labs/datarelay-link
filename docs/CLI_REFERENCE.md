@@ -697,6 +697,8 @@ system version
 system uninstall
 ```
 
+`system export configuration <FILE>` creates a new file and refuses to replace an existing file or symlink.
+
 Agent one-shot example:
 
 ```text

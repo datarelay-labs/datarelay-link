@@ -73,9 +73,11 @@ def _configuration_export(plane: ControlPlane, rest):
     from drlink_v24_bundle import export_configuration_v24
 
     text = export_configuration_v24(plane, live_pending=True)
-    Path = __import__("pathlib").Path
+    import os
     try:
-        Path(out_path).write_text(text, encoding="utf-8")
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
     except OSError as exc:
         raise SystemExit("Unable to write configuration export '%s': %s. No changes were applied." %
                          (out_path, exc.strerror or "write failed")) from exc
