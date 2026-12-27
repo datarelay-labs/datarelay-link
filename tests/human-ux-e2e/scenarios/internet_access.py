@@ -96,7 +96,7 @@ def hux_ia_003(env: ScenarioEnv) -> None:
         "https",
     )
     expect_true(r.rc == 0, "test internet-access failed", evidence=r.combined)
-    expect_any(r.combined, ("ALLOW", "DENY"))
+    expect_true("ALLOW" in r.combined.upper(), "matching enabled Internet Access rule did not ALLOW", evidence=r.combined)
 
 
 @scenario(
@@ -127,6 +127,9 @@ def hux_ia_004(env: ScenarioEnv) -> None:
     )
     r = s.run("set", "internet-access", "ia-dis", "disabled", confirm=True)
     expect_true(r.rc == 0, "disable failed", evidence=r.combined)
+    checked = s.run("test", "internet-access", "source", "corp-users", "destination", "example-fqdn", "service", "https")
+    expect_true(checked.rc == 0 and "DENY" in checked.combined.upper(),
+                "disabled Internet Access rule did not DENY", evidence=checked.combined)
 
 
 @scenario(
@@ -157,6 +160,9 @@ def hux_ia_005(env: ScenarioEnv) -> None:
     )
     r = s.run("set", "internet-access", "ia-en", "enabled", confirm=True)
     expect_true(r.rc == 0, "enable failed", evidence=r.combined)
+    checked = s.run("test", "internet-access", "source", "corp-users", "destination", "example-fqdn", "service", "https")
+    expect_true(checked.rc == 0 and "ALLOW" in checked.combined.upper(),
+                "enabled Internet Access rule did not ALLOW", evidence=checked.combined)
 
 
 @scenario(

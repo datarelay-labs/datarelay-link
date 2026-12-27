@@ -129,10 +129,17 @@ def hux_bundle_005(env: ScenarioEnv) -> None:
     domain="bundle",
 )
 def hux_bundle_006(env: ScenarioEnv) -> None:
-    from drlink_v24_bundle import prepare_v24_plan
+    from drlink_v24_bundle import prepare_v24_plan, read_bundle_stdin_with_end
+    import io
+    import sys
 
     h = env.ensure_server()
-    raw = _yaml_bundle()
+    old_stdin = sys.stdin
+    sys.stdin = io.StringIO(_yaml_bundle() + ":end\nignored after terminator\n")
+    try:
+        raw = read_bundle_stdin_with_end()
+    finally:
+        sys.stdin = old_stdin
     plan = prepare_v24_plan(h.server_plane, raw)
     env.recorder.note("stdin YAML accepted; plan=%s" % type(plan).__name__)
     expect_true(plan is not None, "stdin YAML plan failed")

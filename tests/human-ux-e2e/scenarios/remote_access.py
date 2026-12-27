@@ -169,6 +169,8 @@ def hux_ra_006(env: ScenarioEnv) -> None:
     s = CliSession(root=h.server_root, context=ExecutionContext.DRLINK_SERVER, recorder=env.recorder)
     r = s.run("unset", "remote-access", "ra-del", confirm=True)
     expect_true(r.rc == 0, "delete failed", evidence=r.combined)
+    expect_true(h.server_plane._get_rule("remote", "ra-del") is None,
+                "Remote Access rule remains after delete", evidence=r.combined)
 
 
 @scenario(
