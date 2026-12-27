@@ -111,6 +111,13 @@ class AccessPolicyDispatch(unittest.TestCase):
         self.assertIsNotNone(row, name)
         return self.plane._rule_view(row)
 
+    def test_AI_JOB_TIMEOUT_EMPTY_IS_REJECTED(self):
+        revision = self.plane.current_revision()
+        rc, _out, err = self._run("set", "ai-access", "rule", "job-timeout", "")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("job-timeout must be 1..86400 seconds or inherit", err.lower())
+        self.assertEqual(self.plane.current_revision(), revision)
+
     def test_REMOTE_ACCESS_FIRST_RULE_MODE_REQUIRED(self):
         rev = self.plane.current_revision()
         rc, _out, err = self._run(

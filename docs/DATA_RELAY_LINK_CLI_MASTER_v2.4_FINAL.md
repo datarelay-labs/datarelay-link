@@ -3971,6 +3971,7 @@ Agent CLI
 ```
 
 The exported document uses the same canonical schema accepted by `test`, `diff`, and `apply`.
+Export creates a new file and refuses to replace an existing file or symlink.
 
 Every exported Bundle also carries:
 

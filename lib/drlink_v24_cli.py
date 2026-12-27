@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover
 
 def _verify_access_rule_runtime(
     plane: ControlPlane, resource: str, *, after: Optional[float] = None,
-    max_freshness_wait_seconds: float = 4.5, idle_ok: bool = False,
+    expected_revision: Optional[int] = None, max_freshness_wait_seconds: float = 4.5, idle_ok: bool = False,
 ) -> Optional[str]:
     """Bounded post-commit observation, not a policy commit/rollback primitive.
 
@@ -78,10 +78,15 @@ def _verify_access_rule_runtime(
         until = time.monotonic() + max(0.0, max_freshness_wait_seconds)
         while True:
             try:
-                refreshed = all(
-                    Path(path).stat().st_mtime >= after for path in paths
-                )
-            except OSError:
+                if expected_revision is None:
+                    refreshed = all(Path(path).stat().st_mtime >= after for path in paths)
+                else:
+                    import json
+                    refreshed = all(
+                        int(json.loads(Path(path).read_text(encoding="utf-8")).get("policy_generation", -1))
+                        >= expected_revision for path in paths
+                    )
+            except (OSError, ValueError, TypeError, AttributeError):
                 refreshed = False
             if refreshed:
                 # Recheck unit state, worker health and every expected listener
@@ -191,7 +196,9 @@ def policy_change_result(plane: ControlPlane, resources, what: str) -> int:
         idle = str(policy["enforcement"]).lower() == "disabled" or not plane.conn.execute(
             "SELECT 1 FROM policy_rules WHERE plane = ? AND enabled = 1", (family,)).fetchone()
         reason = _verify_access_rule_runtime(
-            plane, resource, after=after if resource == "internet-access" else None, idle_ok=idle)
+            plane, resource, after=after if resource == "internet-access" else None,
+            expected_revision=plane.current_revision() if resource == "internet-access" else None,
+            idle_ok=idle)
         if reason:
             code = 1
             sys.stderr.write(
@@ -220,6 +227,14 @@ def _access_rule_activation_result(plane: ControlPlane, resource: str, name: str
     if resource == "internet-access":
         sys.stdout.write(v24.internet_rule_shared_address_note(plane, name))
     return 0
+
+
+def _verify_referenced_selector_runtime(plane: ControlPlane, references, what: str) -> int:
+    resources = sorted({
+        "remote-access" if ref.get("plane") == "remote" else "internet-access"
+        for ref in references if ref.get("kind") == "policy" and ref.get("plane") in ("remote", "internet")
+    })
+    return policy_change_result(plane, resources, what) if resources else 0
 
 
 def credential_word(principal) -> str:
@@ -952,20 +967,18 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             )
         if rest[2:4] == ["remote-services", "moves"] and len(rest) == 4:
             owner = plane.require_client(rest[1])["id"]
-            states, found = web_publication.status(plane), False
-            for sid, record in web_publication.moving(plane).items():
-                row = plane.conn.execute("SELECT name,public_port,client_id FROM published_services WHERE id=?", (sid,)).fetchone()
-                if row is None or row["client_id"] != owner:
-                    continue
+            host_selector = plane.host_selector(owner)
+            found = False
+            for move in web_publication.move_states(plane, owner):
                 found = True
-                state, detail = states.get(sid, ("PENDING_INGRESS", ""))
                 import drlink_web_check
-                seen = web_publication.external(plane).get(record["hostname"]) or {}
-                sys.stdout.write("%s: Port %s and %s\n  Hostname status: %s. %s\n  From outside: %s\n%s  %s\n" % (
-                    row["name"], row["public_port"], record["hostname"], state, detail, drlink_web_check.describe(seen),
+                seen = web_publication.external(plane).get(move["hostname"]) or {}
+                sys.stdout.write("%s: Port %s and %s (%s)\n  From outside: %s\n%s  %s\n%s\n" % (
+                    move["name"], move["port"], move["hostname"], move["state"], drlink_web_check.describe(seen),
                     "  To do: %s\n" % seen["advice"] if seen.get("advice") else "",
-                    "Finishing: the Agent is removing the Port." if record["state"] == "FINISHING" else
-                    "Both work. Finish or cancel: set managed-host %s remote-service %s move finish|cancel" % (rest[1], row["name"])))
+                    move.get("problem") or "Both work.",
+                    "Finishing: the Agent is removing the Port." if move.get("cancelling") else
+                    "Finish or cancel: set managed-host %s remote-service %s move finish|cancel" % (host_selector, move["name"])))
             if not found:
                 sys.stdout.write("No Remote Service of this host is being moved to a hostname.\n")
             return 0
@@ -1102,31 +1115,6 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         )
         from drlink_ai_readiness import show_host_access
         sys.stdout.write(show_host_access(plane, client))
-        return 0
-    if res == "enrollment":
-        _require_server(plane, "Enrollments")
-        if len(rest) != 2:
-            raise ControlPlaneError("Usage: show enrollment <ENROLLMENT>\nFind an identifier: show enrollments")
-        row = plane.conn.execute(
-            "SELECT id, kind, status, created_at, expires_at FROM enrollments WHERE id = ?",
-            (rest[1],),
-        ).fetchone()
-        if not row:
-            raise ControlPlaneError(v24.cli_error("Enrollment '%s' was not found." % rest[1]))
-        sys.stdout.write(
-            "Enrollment : %s\n"
-            "Kind       : %s\n"
-            "Status     : %s\n"
-            "Created    : %s\n"
-            "Expires    : %s\n"
-            % (
-                row["id"],
-                row["kind"],
-                row["status"],
-                row["created_at"],
-                row["expires_at"] or "-",
-            )
-        )
         return 0
     if res in ("ai-identities",):
         _require_server(plane, "AI Identities")
@@ -1344,21 +1332,11 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
                 eff = "DENY ALL" if family == "internet" else "ALLOW ALL"
             elif pol["mode"] == "whitelist":
                 # With zero rules, whitelist is DENY ALL
-                count = plane.conn.execute(
-                    "SELECT COUNT(*) FROM policy_rules WHERE plane = ?", (family,)
-                ).fetchone()[0]
+                count = v24._count_blocking_rules(plane, family)
                 if int(count or 0) == 0:
                     eff = "DENY ALL"
-                else:
-                    enabled = plane.conn.execute(
-                        "SELECT COUNT(*) FROM policy_rules WHERE plane = ? AND enabled = 1", (family,)
-                    ).fetchone()[0]
-                    if int(enabled or 0) == 0:
-                        eff = "DENY ALL"
             elif pol["mode"] == "blacklist" and family == "remote":
-                count = plane.conn.execute(
-                    "SELECT COUNT(*) FROM policy_rules WHERE plane = ?", (family,)
-                ).fetchone()[0]
+                count = v24._count_blocking_rules(plane, family)
                 if int(count or 0) == 0:
                     eff = "ALLOW ALL"
             sys.stdout.write(
@@ -1450,7 +1428,7 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
             )
             if str(pol["enforcement"]).lower() == "disabled":
                 eff = "DENY ALL"
-            count = plane.conn.execute("SELECT COUNT(*) FROM ai_policy_rules").fetchone()[0]
+            count = v24._count_blocking_rules(plane, "ai")
             if pol["mode"] == "whitelist" and int(count or 0) == 0 and str(pol["enforcement"]).lower() != "disabled":
                 eff = "DENY ALL"
             sys.stdout.write(
@@ -1610,6 +1588,18 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
     i = 0
     while i < len(args):
         key = args[i].lower()
+        if key not in ("identity", "destination", "permission"):
+            raise ControlPlaneError(v24.cli_error(
+                "Unknown AI Access Log filter '%s'." % args[i],
+                expected=("  show ai-access-log [identity <IDENTITY>] "
+                          "[destination <DESTINATION>] [permission <PERMISSION>]"),
+            ))
+        if {"identity": identity, "destination": destination, "permission": permission}[key] is not None:
+            raise ControlPlaneError(v24.cli_error(
+                "AI Access Log filter '%s' was given more than once." % key,
+                expected=("  show ai-access-log [identity <IDENTITY>] "
+                          "[destination <DESTINATION>] [permission <PERMISSION>]"),
+            ))
         if key in ("identity", "destination", "permission") and i + 1 >= len(args):
             raise ControlPlaneError(v24.cli_error(
                 "AI Access Log filter '%s' requires a value." % key,
@@ -1625,23 +1615,26 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
                 permission = args[i + 1]
             i += 2
             continue
-        i += 1
     rows = plane.list_ai_activity(principal=identity, endpoint=destination,
                                   capabilities=v24.capabilities_of(permission) if permission else None)
     visible_rows = [(row, row.get("capability") or row.get("action") or "-") for row in rows]
     if not visible_rows:
-        sys.stdout.write("No AI Access Log entries found.\n")
+        unknown = plane.unknown_ai_activity_name(principal=identity, endpoint=destination)
+        sys.stdout.write((unknown or "No AI Access Log entries found.") + "\n")
         return 0
-    sys.stdout.write("%-22s %-10s %-14s %-12s %s\n" % ("TIME", "IDENTITY", "DESTINATION", "PERMISSION", "RESULT"))
+    sys.stdout.write("%-22s %-10s %-14s %-12s %-10s %-11s %s\n" %
+                     ("TIME", "IDENTITY", "DESTINATION", "PERMISSION", "RESULT", "EXECUTION", "EXIT CODE"))
     for row, cap in visible_rows:
         sys.stdout.write(
-            "%-22s %-10s %-14s %-12s %s\n"
+            "%-22s %-10s %-14s %-12s %-10s %-11s %s\n"
             % (
                 row.get("timestamp") or "-",
                 row.get("principal") or row.get("principal_name") or "-",
                 row.get("endpoint_name") or row.get("endpoint") or "-",
                 v24.CAP_TO_PERMISSION.get(str(cap), str(cap)),
                 row.get("result") or row.get("decision") or "-",
+                row.get("execution_state") or "-",
+                row.get("exit_code") if row.get("exit_code") is not None else "-",
             )
         )
     if len(rows) >= plane.AI_ACTIVITY_LIMIT:
@@ -1688,9 +1681,10 @@ def _sync_web(plane):
         problems = drlink_web_manager.sync()["problems"]
     except (OSError, ValueError, drlink_web_manager.WebManagerError) as exc:
         sys.stdout.write("Attention: the change is stored, but web publishing could not confirm it: %s\n" % exc)
-        return
+        return True
     for problem in sorted({str(p) for p in problems.values()}):
         sys.stdout.write("Attention: %s\n" % problem)
+    return bool(problems)
 
 
 def _agent_web_running(plane):
@@ -1792,35 +1786,59 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if len(rest) < 4:
             raise ControlPlaneError("Usage: set managed-host <HOST> remote-service <NAME>")
         host, name = rest[1], rest[3]
+        host_selector = plane.host_selector(plane.require_client(host)["id"])
         if len(rest) > 4 and rest[4] == "move":
             from frp_hostname import WEB_ORIGIN_CLI_FIELDS
             owner = plane.require_client(host)["id"]
-            fields = v24.parse_kv_tokens(rest[4:], allowed={"move", "hostname", "origin-host", "origin-tls-name", "origin-trust"},
+            fields = v24.parse_kv_tokens(rest[4:], allowed={"move", "publication", "hostname", "origin-host", "origin-tls-name", "origin-trust"},
                 resource="Move to hostname", allowed_hint="move start|finish|cancel [hostname FQDN|auto] [origin-host ... origin-tls-name ... origin-trust ...]")
             operation = fields.pop("move", None)
-            if operation not in ("start", "finish", "cancel") or operation != "start" and fields:
+            publication = fields.pop("publication", "fqdn")
+            if publication not in ("fqdn", "port") or operation not in ("start", "finish", "cancel") or operation != "start" and fields:
                 raise ControlPlaneError("Usage: set managed-host <HOST> remote-service <NAME> move start [hostname <FQDN|auto>] | finish | cancel")
             if operation == "start":
-                result = web_publication.start_move(plane, owner, name, hostname=fields.get("hostname", "auto"),
-                    origin={key: fields[cli] for key, cli in WEB_ORIGIN_CLI_FIELDS.items() if cli in fields})
-                text = "%s is now also published as https://%s. Port %s keeps working.\n" % (
-                    result["name"], result["hostname"], result["port"])
-                if result["dns"]["state"] != "NOT_CHECKED":
-                    text += "DNS: %s\n" % result["dns"]["detail"]
-                if result["advice"]:
-                    text += "To do: %s\n" % result["advice"]
-                text += "Finish or cancel the move later. It can be finished once the hostname is verified from outside.\n"
+                if publication == "port":
+                    result = web_publication.start_move_to_port(plane, owner, name)
+                    text = "%s keeps working at https://%s. The Agent is opening Port %s.\n" % (
+                        result["name"], result["hostname"], result.get("port") or "(pending)")
+                    text += "Check show managed-host %s remote-services moves, then finish or cancel.\n" % host_selector
+                else:
+                    result = web_publication.start_move(plane, owner, name, hostname=fields.get("hostname", "auto"),
+                        origin={key: fields[cli] for key, cli in WEB_ORIGIN_CLI_FIELDS.items() if cli in fields})
+                    text = "%s is now also published as https://%s. Port %s keeps working.\n" % (
+                        result["name"], result["hostname"], result["port"])
+                if publication == "fqdn":
+                    if result["dns"]["state"] != "NOT_CHECKED":
+                        text += "DNS: %s\n" % result["dns"]["detail"]
+                    if result["advice"]:
+                        text += "To do: %s\n" % result["advice"]
+                    text += "Finish or cancel the move later. It can be finished once the hostname is verified from outside.\n"
             elif operation == "cancel":
-                if not _confirmed("Withdraw the hostname of %s and end its connections? The Port stays. [y/N]:" % name):
+                reviewed = web_publication.move_state(plane, owner, name)
+                if reviewed is None:
+                    raise ControlPlaneError("Remote Service %s is not being moved" % name)
+                question = ("Close Port %s again? The hostname stays. [y/N]:" % reviewed["port"]
+                            if reviewed["to"] == "port" else
+                            "Withdraw the hostname of %s and end its connections? The Port stays. [y/N]:" % name)
+                if not _confirmed(question):
                     return 1
-                result = web_publication.cancel_move(plane, owner, name)
+                result = web_publication.cancel_move(plane, owner, name, reviewed=reviewed)
                 text = "%s is published on Port %s only.\n" % (result["name"], result["port"])
             else:
-                if not _confirmed("Release the Port of %s and keep only the hostname? [y/N]:" % name):
+                reviewed = web_publication.move_state(plane, owner, name)
+                if reviewed is None:
+                    raise ControlPlaneError("Remote Service %s is not being moved" % name)
+                question = ("Withdraw the hostname of %s and end its connections? Port %s stays. [y/N]:" %
+                            (name, reviewed["port"]) if reviewed["to"] == "port" else
+                            "Release the Port of %s and keep only the hostname? [y/N]:" % name)
+                if not _confirmed(question):
                     return 1
-                result = web_publication.finish_move(plane, owner, name)
-                text = "%s keeps https://%s. Port %s is released as soon as the Agent has removed it.\n" % (
-                    result["name"], result["hostname"], result["port"])
+                result = web_publication.finish_move(plane, owner, name, reviewed=reviewed)
+                if reviewed["to"] == "port":
+                    text = "%s keeps Port %s. Its hostname is withdrawn.\n" % (result["name"], result["port"])
+                else:
+                    text = "%s keeps https://%s. Port %s is released as soon as the Agent has removed it.\n" % (
+                        result["name"], result["hostname"], result["port"])
             sys.stdout.write(text)
             _sync_web(plane)
             return 0
@@ -1840,7 +1858,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if pending or kv.get("publication") == "fqdn":
             result = v24.change_pending_web_managed(plane,host,name,kv)
             _sync_web(plane)
-            _print_pending_web(result,edit="set managed-host %s remote-service" % host)
+            _print_pending_web(result,edit="set managed-host %s remote-service" % host_selector)
             return 0
         if set(kv) & {"application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"} or kv.get("hostname") == "auto":
             raise ControlPlaneError("Web publication fields require explicit publication fqdn")
@@ -1851,13 +1869,15 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         notice = v24.remote_service_retarget_notice(
             plane, name, destination=kv.get("destination"), service=kv.get("service"),
             client_id=plane.require_client(host)["id"])
+        reviewed = v24._managed_remote_service_definition(plane, plane.require_client(host)["id"], name)
         if notice and not _confirmed(notice + "\nChange it? [y/N]:"):
             return 1
         result = v24.queue_managed_remote_service(
             plane, host, name, destination=kv.get("destination"), service=kv.get("service"), enabled=enabled,
+            expected_definition=reviewed,
             **({"public_hostname": hostname_arg} if "hostname" in kv else {}))
         sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n"
-                         "Inspect: show managed-host %s remote-services\n" % (result["id"], host))
+                         "Inspect: show managed-host %s remote-services\n" % (result["id"], host_selector))
         return 0
     # Policy enable/disable without rule name
     if res in ("remote-access", "internet-access", "ai-access") and len(rest) == 2 and rest[1] in ("enabled", "disabled"):
@@ -1915,7 +1935,8 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             sys.stdout.write("NO CHANGE: Network Object %s already has the requested value.\n" % name)
         else:
             sys.stdout.write("Network Object %s: %s\n" % ({"create":"created","update":"updated"}.get(result["operation"],result["operation"]), name))
-        return 0
+        refs = plane.object_references(name)
+        return _verify_referenced_selector_runtime(plane, refs, "Network Object %s was changed" % name)
     if res == "network-group":
         _require_server(plane, "Network Groups")
         if len(rest) < 2:
@@ -1947,7 +1968,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
         sys.stdout.write("Network Group set: %s\n" % name)
-        return 0
+        return _verify_referenced_selector_runtime(plane, v24.network_group_references(plane, name), "Network Group %s was changed" % name)
     if res == "service-object":
         _require_server(plane, "Service Objects")
         if len(rest) < 2:
@@ -1978,7 +1999,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
         sys.stdout.write("Service Object set: %s\n" % name)
-        return 0
+        return _verify_referenced_selector_runtime(plane, v24.service_object_references(plane, name), "Service Object %s was changed" % name)
     if res == "service-group":
         _require_server(plane, "Service Groups")
         if len(rest) < 2:
@@ -2010,7 +2031,10 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
         sys.stdout.write("Service Group set: %s\n" % name)
-        return 0
+        refs = []
+        for row in plane.conn.execute("SELECT r.plane FROM rule_service_refs x JOIN policy_rules r ON r.id=x.rule_id WHERE x.ref_kind='service_group' AND x.ref_id=(SELECT id FROM service_groups WHERE name=? COLLATE NOCASE)", (name,)):
+            refs.append({"kind": "policy", "plane": row["plane"]})
+        return _verify_referenced_selector_runtime(plane, refs, "Service Group %s was changed" % name)
     if res == "permission-object":
         _require_server(plane, "Permission Objects")
         if len(rest) < 2:
@@ -2159,7 +2183,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         job_timeout_seconds = None
         if "job-timeout" in kv:
             token = str(kv["job-timeout"]).strip().lower()
-            if token not in ("inherit", "none", ""):
+            if token not in ("inherit", "none"):
                 try:
                     job_timeout_seconds = int(token)
                 except ValueError as exc:
@@ -2226,7 +2250,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             sys.stdout.write("Publication: FQDN (default for a new Web service; use publication port for legacy Port)\n")
         if pending or kv.get("publication") == "fqdn":
             if kv.get("publication","fqdn") != "fqdn":
-                raise ControlPlaneError("FQDN to port migration is not implemented")
+                raise ControlPlaneError(v24.MOVE_TO_PORT_ON_SERVER % (name, name))
             reviewed=(pending["server_epoch"],pending["id"],pending["generation"]) if pending else None
             result = v24.change_pending_web_agent(plane,name,kv,reviewed=reviewed)
             _connect_pending_web(plane,result)
@@ -2239,6 +2263,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             enabled = str(kv["enabled"]).lower() in ("yes", "true", "1", "enabled")
         notice = v24.remote_service_retarget_notice(
             plane, name, destination=kv.get("destination"), service=kv.get("service"))
+        reviewed = v24.agent_service_definition(plane, name)
         if notice and not _confirmed(notice + "\nChange it? [y/N]:"):
             return 1
         address = v24.managed_host_address_notice(plane, kv.get("destination"))
@@ -2260,6 +2285,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 oneshot=True,
                 root=plane.root,
                 server_reachable=reachable,
+                expected_definition=reviewed,
             )
         sys.stdout.write(v24.format_remote_service_view(result.get("view") or {"name": name, "destination": "-", "service": "-", "status": "HEALTHY", "endpoint": "-"}))
         return 1 if result.get("activation_failed") else 0
@@ -2272,7 +2298,8 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     res = rest[0]
     if _legacy_backend_resource(res):
         return None
-    if len(rest) == 1 and res in v24.NAME_TABLES and _guided_create_available():
+    chooser_resources = set(v24.NAME_TABLES) | {"managed-host", "managed-host-group", "enrollment"}
+    if len(rest) == 1 and res in chooser_resources and _guided_create_available():
         _require_owner(plane, res)
         from drlink_v24_wizard import choose_existing
         chosen = choose_existing(plane, res)
@@ -2421,8 +2448,9 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     sys.stdout.write("Cancelled.\nNo changes were applied.\n")
                     return 1
                 v24.change_pending_web_managed(plane,host["id"],name,{},cancel=True,observed=pending)
+                sync_error = _sync_web(plane)
                 sys.stdout.write("Remote Service deleted: %s\n" % name)
-                return 0
+                return 1 if sync_error else 0
             existing = v24._managed_remote_service_definition(plane, host["id"], name)
             if existing is None:
                 raise ControlPlaneError("Remote Service not found on this Managed Host.")
@@ -2436,17 +2464,8 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                                                       expected_definition=existing)
             sys.stdout.write("Remote Service deletion request: %s (PENDING Agent application)\n" % result["id"])
             return 0
-        from drlink_control_cli import _confirm_from_stdin
-        from drlink_control_plane import ConfirmationRequired
-
-        try:
-            result = plane.unset_managed_host(rest[1])
-        except ConfirmationRequired as exc:
-            if _confirm_from_stdin(str(exc)):
-                result = plane.unset_managed_host(rest[1], confirm=True)
-            else:
-                sys.stdout.write("Cancelled.\nNo changes were applied.\n")
-                return 1
+        from drlink_control_cli import _run
+        result = _run(plane.unset_managed_host, rest[1])
         host = (result.get("entity") or {}).get("name") or rest[1]
         sys.stdout.write("Managed Host removed: %s\n" % host)
         return 0
@@ -2490,6 +2509,7 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "No changes were applied.\n"
             )
             return 1
+        reviewed = v24.agent_service_definition(plane, name)
         sys.stdout.write(
             "Delete Remote Service\n"
             "=====================\n\n"
@@ -2504,7 +2524,8 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         with _agent_operation_wait_progress("Removing Remote Service"):
             reachable = v24.detect_server_reachable(plane, plane.root)
             v24.unset_remote_service_agent(
-                plane, name, root=plane.root, server_reachable=reachable
+                plane, name, root=plane.root, server_reachable=reachable,
+                expected_definition=reviewed,
             )
         # The Server can answer the first question and not the second: what is stored counts.
         waits = plane.conn.execute(
@@ -2587,6 +2608,12 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     "Usage: test ai-access source <AI_IDENTITY> destination <DESTINATION> "
                     "permission <PERMISSION> [path <PATH>]"
                 )
+        if plane.get_principal(kv["source"]) is None:
+            raise ControlPlaneError("AI Identity '%s' was not found. Find one: show ai-identities" % kv["source"])
+        if not plane.get_object(kv["destination"]):
+            raise ControlPlaneError("Destination '%s' was not found. Find one: show destinations" % kv["destination"])
+        if not v24.get_permission_object(plane, kv["permission"]):
+            raise ControlPlaneError("Permission '%s' was not found. Find one: show permission-objects" % kv["permission"])
         evaluation = v24.test_ai_access_v24(
             plane,
             identity=kv["source"],

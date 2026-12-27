@@ -191,19 +191,19 @@ The owner-run authentication of the three clients is not performed by this tool.
 
 | Existing tool family | UEI target input/behavior |
 |---|---|
-| get_server / get_host / list_hosts | Identity-filtered effective approved account names, default and readiness; no grant internals. |
+| get_server / get_host / list_hosts | Identity-filtered effective approved account names, default and readiness; get_host includes the accounts this Identity can use on that Managed Host under current AI Access Rules. |
 | exec / server_exec / server_run / server_git | Existing required command or argv, optional run_as and cwd. Omitted account uses complete-rule-approved default, no root retry. |
 | read_file / write_file / delete_file / upload_file / download_file and server aliases | Existing required path/content, optional run_as where authorized. I/O as approved account, not management owner. |
 | list_processes | Existing target and optional run_as only when permitted; read-only has no arbitrary account switch. |
-| job_start | Existing endpoint/command/execution_timeout, optional run_as and cwd; identity frozen at admission. |
+| job_start | Existing endpoint/command/execution_timeout, optional run_as; identity frozen at admission and the account is re-authorized at admission and execution. |
 | job_poll / job_input / job_stop and server aliases | Original job identity and existing bounded cursor/input/stop fields, no run_as or cwd override. |
 
 What the current source does on a Managed Host differs from the table:
 
-- `get_host` returns no account names. An AI cannot look up there which accounts it may use.
-- `job_start` takes only `endpoint`, `command` and `execution_timeout`. It refuses `run_as` and `cwd`; the job runs as the default account of the Rule.
+- `get_host` returns the effective account names allowed by current AI Access Rules for the authenticated AI Identity on that Managed Host.
+- On an account-bound Agent that supports the existing job API, `job_start` accepts optional `run_as` and rechecks the same execution grant at admission and execution. Older job APIs reject an account override; no Agent protocol extension is used.
 - `exec`, the file tools and `list_processes` pass `run_as` on to a Managed Host with approved accounts, and the tool descriptions say so. The name must be one that the Rule allows.
 
-So an additional account in a Rule for a Managed Host has an effect only when the AI is told the account name.
+An additional account in a Rule is discoverable through `get_host`; `job_start` may select one of those names with `run_as`.
 
 Preserve existing public names, compatibility and actual metadata annotations; deny unknown or forged internal fields. A global tool schema must not imply every target supports the operation: discovery and execution readiness must distinguish qualified from incompatible targets. Keep actual current-version signature examples until the implemented schema is verified.

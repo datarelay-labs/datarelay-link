@@ -185,16 +185,20 @@ def answer(role, result):
     if status == "incomplete":
         sys.stdout.write(message + "\n")
         return 0 if os.environ.get("FRP_CTL_REPL") == "1" else 2
+    if status == "ok" and result.get("action") == "context_help":
+        sys.stdout.write("\n%s\n\n" % message.rstrip())
+        return 0
     if role not in INSTALLED:
+        tokens = [str(token).lower() for token in result.get("tokens") or []]
+        if tokens in (["show", "status"], ["system", "version"], ["menu"]):
+            sys.stdout.write("This host has no completed DRLink installation. Run the installer or use system diagnostics to inspect setup.\n")
+            return 0
         return None
     if status == "role":
         sys.stderr.write((message or "ERROR: that command is not available on this host role.") + "\n")
         return 1
     if status != "ok":
         return None
-    if result.get("action") == "context_help":
-        sys.stdout.write("\n%s\n\n" % message.rstrip())
-        return 0
     if result.get("action") == "control_plane":
         os.environ["DRLINK_CONFIRM"] = ""  # an inherited approval is not the operator's
         import drlink_control_cli
@@ -257,6 +261,7 @@ def main(argv):
         return in_json(tokens[:-1], role, root)
     approved = tokens[-1:] == ["--yes"]
     result = match(tokens[:-1] if approved else tokens, role, root)
+    result["tokens"] = tokens[:-1] if approved else tokens
     if approved:
         import frp_cli_catalog as catalog
 

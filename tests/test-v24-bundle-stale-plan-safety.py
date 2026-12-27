@@ -156,6 +156,24 @@ class BundleStalePlanSafety(unittest.TestCase):
         for key in ("FRP_DEPLOY_TEST_ROOT", "DRLINK_CONFIRM"):
             os.environ.pop(key, None)
 
+    def test_interrupt_during_server_apply_closes_transaction_and_restores_state(self):
+        import drlink_v24_bundle as bundle
+        plan = prepare_v24_plan(
+            self.plane,
+            """configurationBundle:
+  context: server
+  networkObjects:
+    - name: interrupted
+      type: ip
+      value: 192.0.2.88
+""",
+        )
+        with mock.patch.object(bundle, "_apply_one", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                apply_v24_plan(self.plane, plan, confirm=True)
+        self.assertFalse(self.plane.conn.in_transaction)
+        self.assertIsNone(self.plane.get_object("interrupted"))
+
     def test_export_revision_and_rows_use_same_sqlite_snapshot(self):
         import drlink_v24_bundle as bundle
         initial=self.plane.current_revision()

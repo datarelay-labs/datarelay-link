@@ -950,11 +950,11 @@ def _rule_matches_desired(plane: ControlPlane, family: str, existing, desired: d
         return False
     if "enabled" in desired and bool(view["enabled"]) != bool(desired["enabled"]):
         return False
-    src = (view.get("sources") or [None])[0]
-    dst = (view.get("destinations") or [None])[0]
-    if str(src or "").lower() != str(desired.get("source") or "").lower():
+    sources = [str(value or "").lower() for value in (view.get("sources") or [])]
+    destinations = [str(value or "").lower() for value in (view.get("destinations") or [])]
+    if sources != [str(desired.get("source") or "").lower()]:
         return False
-    if str(dst or "").lower() != str(desired.get("destination") or "").lower():
+    if destinations != [str(desired.get("destination") or "").lower()]:
         return False
     # service object name
     ref = plane.conn.execute(
@@ -991,6 +991,24 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
             "requires_confirmation": True,
         })
 
+    if context == "agent":
+        for c in changes:
+            if c.get("kind") != "remote-service" or c.get("op") != "SET":
+                continue
+            item = c.get("item") or {}
+            old = plane.conn.execute(
+                "SELECT destination,service_object FROM agent_remote_services WHERE name=? COLLATE NOCASE AND delete_pending=0",
+                (c.get("name"),),
+            ).fetchone()
+            if old is None:
+                continue
+            before = {"destination": old["destination"], "service": old["service_object"]}
+            after = {"destination": item.get("destination", old["destination"]),
+                     "service": item.get("service", old["service_object"])}
+            if before != after:
+                add("WARNING: Remote Service '%s' changes its destination or service.\nBefore: %s\nAfter: %s\nReview the published traffic target." %
+                    (c.get("name"), json.dumps(before, sort_keys=True), json.dumps(after, sort_keys=True)), broaden=True)
+        return impact, structured
     if context != "server":
         return impact, structured
     for family, key, title in (
@@ -1064,6 +1082,27 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
                 )
         # whitelist → zero enabled rules after merge with authoritative state
         want_mode = section.get("mode") or pol.get("mode")
+        if (want_mode == "whitelist" and pol.get("mode") in (None, "allow")
+                and str(section.get("enforcement") or "enabled").lower() != "disabled"):
+            enabled_before = v24._count_blocking_rules(plane, family)
+            enabled_after = enabled_before
+            rules = section.get("rules") or []
+            for rule in rules:
+                name = str(rule.get("name") or "").strip()
+                if not name:
+                    continue
+                if rule.get("state") == "absent" or rule.get("enabled") is False:
+                    enabled_after -= 1
+                else:
+                    row = (plane.conn.execute(
+                        "SELECT enabled FROM ai_policy_rules WHERE name = ? COLLATE NOCASE", (name,)
+                    ).fetchone() if family == "ai" else plane._get_rule(family, name))
+                    if not row or not bool(row["enabled"]):
+                        enabled_after += 1
+            add(
+                "WARNING: This change narrows %s by changing the default ALLOW policy to WHITELIST; %d Rule(s) will allow access and other traffic will be denied."
+                % (title, max(0, enabled_after)), narrow=True,
+            )
         if want_mode == "whitelist":
             rules = section.get("rules")
             if rules is not None:
@@ -1182,6 +1221,12 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
                 type=item.get("type"),
                 port=int(port) if port is not None else None,
             )
+            refs = v24.service_object_references(plane, name)
+            affected = sorted({r["name"] for r in refs if r.get("kind") == "remote-service"})
+            old = v24.get_service_object(plane, name)
+            if affected and old is not None and port is not None and int(old["port"]) != int(port):
+                add("WARNING: Service Object '%s' port changes from %s to %s for Remote Service(s): %s." %
+                    (name, old["port"], port, ", ".join(affected)), broaden=True)
         elif kind == "service-group" and op == "SET":
             hit = v24.referenced_selector_mutation_security_impact(
                 plane,
@@ -1743,20 +1788,29 @@ def prepare_v24_plan(
                 continue
             existing = plane.get_object(name)
             store_type = v24.NETWORK_STORE.get(str(item.get("type") or "").lower())
-            if (
-                existing
-                and store_type
-                and existing["type"] == store_type
-                and plane._object_values(existing["id"])[:1] == [str(item.get("value"))]
-            ):
+            same_value = False
+            if existing and store_type and existing["type"] == store_type:
+                try:
+                    from drlink_control_plane import normalize_object_value
+                    wanted_value = normalize_object_value(existing["type"], item.get("value"))
+                    same_value = plane._object_values(existing["id"])[:1] == [wanted_value]
+                except ControlPlaneError:
+                    same_value = False
+            if same_value:
                 changes.append({"op": "NO_CHANGE", "kind": "network-object", "name": name})
             else:
+                before = None
+                if existing:
+                    values = plane._object_values(existing["id"])
+                    before = {"type": existing["type"], "value": values[0] if values else None}
                 changes.append(
                     {
                         "op": "CREATE" if not existing else "UPDATE",
                         "kind": "network-object",
                         "name": name,
                         "item": item,
+                        "before": before,
+                        "after": {"type": store_type, "value": item.get("value")},
                     }
                 )
         for item in ngs:
@@ -1770,7 +1824,8 @@ def prepare_v24_plan(
                 if _group_members_equal(members, item.get("members") or []):
                     changes.append({"op": "NO_CHANGE", "kind": "network-group", "name": name})
                     continue
-            changes.append({"op": "SET", "new": not existing, "kind": "network-group", "name": name, "item": item})
+            changes.append({"op": "SET", "new": not existing, "kind": "network-group", "name": name, "item": item,
+                            "before": members if existing else None, "after": list(item.get("members") or [])})
         for item in sos:
             name = item["name"]
             existing = v24.get_service_object(plane, name)
@@ -1790,6 +1845,8 @@ def prepare_v24_plan(
                         "kind": "service-object",
                         "name": name,
                         "item": item,
+                        "before": {"type": existing["type"], "port": existing["port"], "application": existing["application"]} if existing else None,
+                        "after": {"type": item.get("type"), "port": item.get("port"), "application": item.get("application")},
                     }
                 )
         for item in sgs:
@@ -1897,6 +1954,8 @@ def prepare_v24_plan(
                         "name": "policy",
                         "mode": mode,
                         "enforcement": enforcement,
+                        "before_mode": present.get("mode"),
+                        "before_enforcement": present.get("enforcement"),
                     }
                 )
             if rules is not None:
@@ -2152,6 +2211,16 @@ def format_v24_plan(plan: V24Plan) -> str:
         for c in plan.mutating_changes:
             op = c["op"] if c["op"] != "SET" or "new" not in c else "CREATE" if c["new"] else "UPDATE"
             lines.append("  %s %s %s" % (op, c["kind"], c.get("name") or ""))
+            if c.get("before") is not None and c.get("after") is not None:
+                lines.append("    Before: %s" % json.dumps(c["before"], sort_keys=True))
+                lines.append("    After:  %s" % json.dumps(c["after"], sort_keys=True))
+            if c.get("kind", "").endswith("-access") and c.get("op") == "CONFIGURE":
+                before_mode = c.get("before_mode") or "none"
+                before_enforcement = c.get("before_enforcement") or "enabled"
+                after_mode = c.get("mode") or before_mode
+                after_enforcement = c.get("enforcement") or before_enforcement
+                lines.append("    Before: mode=%s enforcement=%s" % (before_mode, before_enforcement))
+                lines.append("    After:  mode=%s enforcement=%s" % (after_mode, after_enforcement))
             if c["kind"] == "pending-web-publication" and c["op"] == "SET":
                 item = c["item"]
                 lines.append("    %s %s -> %s/%s (published by hostname)" %
@@ -2547,6 +2616,10 @@ def apply_v24_plan(
                     "ConfigurationBundle with dependency-aware delete ordering."
                 ) from exc
             raise ControlPlaneError("No changes were applied. %s" % exc) from exc
+        except BaseException:
+            plane._rollback_precommit_runtime(runtime_checkpoint)
+            plane._rollback_open_transaction()
+            raise
 
         if is_agent and any(c["kind"] == "remote-service" for c in fresh.mutating_changes):
             _finalize_agent_bundle_runtime(plane, fresh, checkpoint)

@@ -73,8 +73,14 @@ def _configuration_export(plane: ControlPlane, rest):
     from drlink_v24_bundle import export_configuration_v24
 
     text = export_configuration_v24(plane, live_pending=True)
-    Path = __import__("pathlib").Path
-    Path(out_path).write_text(text, encoding="utf-8")
+    import os
+    try:
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+    except OSError as exc:
+        raise SystemExit("Unable to write configuration export '%s': %s. No changes were applied." %
+                         (out_path, exc.strerror or "write failed")) from exc
     sys.stdout.write("Configuration exported (redacted): %s\n" % out_path)
     return 0
 
@@ -577,7 +583,7 @@ def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
             mode = "auto-acme" if values["mode"] == automatic else "user-certificate"
             action = _review_menu(io, WizardSession("mcp-server", values["host"], "create"), [
                 "Review MCP Server: hostname=%s, certificate=%s" % (values["host"], mode),
-                "AI clients will use: https://%s/mcp" % values["host"],
+                "AI clients will use: %s" % mcp_tls.mcp_url(values["host"], plane.root),
                 "Activating a different certificate may interrupt MCP/OAuth connections."])
             if action == "cancel":
                 emit("Cancelled. No changes were applied.\n")
@@ -654,7 +660,11 @@ def _set_mcp_tls(plane: ControlPlane, rest):
     sys.stdout.write("MCP TLS intent updated.\n")
     sys.stdout.write("Mode: %s\n" % (state.get("mode") or "(unset)"))
     sys.stdout.write("Hostname: %s\n" % (state.get("hostname") or "(unset)"))
-    if state.get("mode") == mcp_tls.MODE_AUTO_ACME:
+    if prop in ("acme-directory", "acme-directory-url"):
+        sys.stdout.write("ACME directory: %s\n" % (state.get("acme_directory_url") or "(default)"))
+    if not state.get("hostname"):
+        sys.stdout.write("Next: set mcp-server hostname <FQDN>\n")
+    elif state.get("mode") == mcp_tls.MODE_AUTO_ACME:
         sys.stdout.write("Next: system certificate issue\n")
     elif state.get("mode") == mcp_tls.MODE_USER_CERTIFICATE:
         sys.stdout.write("Next: system certificate import <CERT> <KEY> [CHAIN]\n")
@@ -977,9 +987,6 @@ def _system(plane: ControlPlane, rest):
             revision = row["revision"] if row["revision"] is not None else "-"
             sys.stdout.write("%s rev=%s %s %s %s %s\n" % (row["timestamp"], revision, row["action"], row["entity_type"], row["entity_id"], row["result"]))
         return 0
-    if rest[0] == "revoke" and len(rest) >= 3 and rest[1] == "client":
-        _run(plane.remove_client, rest[2], revoke_only=True)
-        return 0
     if rest[0] == "certificate":
         return _system_certificate(plane, rest[1:])
     raise SystemExit("Unknown system operation.")
@@ -1057,8 +1064,8 @@ def _print_record(view):
 
 def _serve_certificates(plane):
     from drlink_v24_cli import _sync_web
-    sys.stdout.write("Stored. Published names use it from now on; existing connections stay.\n")
-    _sync_web(plane)
+    sys.stdout.write("Stored. Web publishing sync requested; check status to confirm activation.\n")
+    return _sync_web(plane)
 
 
 def _read_secret(label):
@@ -1098,6 +1105,9 @@ def _wildcard_certificate(plane, rest):
         _print_wildcard(plane)
         return 0
     if op == "remove":
+        if not mcp_tls.wildcard_status(plane.root).get("provider"):
+            sys.stdout.write("No DNS provider is configured. No changes were applied.\n")
+            return 0
         if not _confirm_from_stdin("Remove the DNS provider and its API token from this Server? The present certificate stays in use, "
                                    "but it is not renewed any more. [y/N]"):
             sys.stdout.write("Cancelled. No changes applied.\n")
@@ -1172,10 +1182,20 @@ def _remote_service_certificate(plane: ControlPlane, rest):
         raise SystemExit("Remote Service certificate management requires a DRLink Server.")
     try:
         if rest == ["status"]:
-            sys.stdout.write(json.dumps({"purpose": "remote-service", "certificates":
+            view = {"purpose": "remote-service", "certificates":
                 _certificates_in_use(plane, mcp_tls.remote_service_certificate_status(plane.root)),
                 "wildcard":mcp_tls.wildcard_status(plane.root),
-                "origin_trust":mcp_tls.remote_service_origin_trust_status(plane.root)}, indent=2) + "\n")
+                "origin_trust":mcp_tls.remote_service_origin_trust_status(plane.root)}
+            if sys.stdout.isatty():
+                if not view["certificates"]:
+                    sys.stdout.write("No public name certificates are configured.\n")
+                for record in view["certificates"]:
+                    _print_record(record)
+                _print_wildcard(plane)
+                for item in view["origin_trust"]:
+                    sys.stdout.write("Origin trust %s: %s\n" % (item.get("reference", "-"), item.get("state", "unknown")))
+            else:
+                sys.stdout.write(json.dumps(view, indent=2) + "\n")
             return 0
         if rest and rest[0] == "wildcard":
             return _wildcard_certificate(plane, rest[1:])
@@ -1196,6 +1216,16 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             return 0
         if len(rest) == 3 and rest[0] in ("rollback", "revoke"):
             operation, scope, revision = rest
+            if not re.fullmatch(r"[0-9a-f]{64}", scope):
+                try:
+                    hostname = mcp_tls.canonicalize_hostname(scope)
+                except (ValueError, mcp_tls.McpTlsError):
+                    hostname = ""
+                matches = [record for record in mcp_tls.remote_service_certificate_status(plane.root)
+                           if hostname and hostname in (record.get("sans") or [])]
+                if len(matches) != 1:
+                    raise SystemExit("No unique certificate scope is recorded for %s; run system certificate remote-service status." % scope)
+                scope = matches[0]["scope_id"]
             if not _confirm_from_stdin(
                     "Confirm certificate %s for scope %s revision %s? %s No MCP change. [y/N]"
                     % (operation, scope, revision, "The previous certificate is served again; connections stay." if operation=="rollback"
@@ -1373,7 +1403,10 @@ def _system_certificate(plane: ControlPlane, rest):
                         sys.stdout.write("Reason: %s\n" % result["detail"])
                     sys.stdout.write(
                         "The present certificate stays in use.\n"
-                        if mcp_tls.status_view(plane, root).get("certificate") in (mcp_tls.STATUS_VALID, mcp_tls.STATUS_RENEWAL_DUE)
+                        if mcp_tls.status_view(plane, root).get("certificate") in (
+                            mcp_tls.STATUS_VALID, mcp_tls.STATUS_RENEWAL_DUE,
+                            mcp_tls.STATUS_RENEWAL_FAILED,
+                        )
                         else "There is no valid certificate now.\n")
             sys.stdout.write(mcp_tls.format_status(mcp_tls.status_view(plane, root)))
             return 0 if result.get("renewed") or result.get("reason") in ("not_due", "backoff", "renewal_not_applicable", "renewal_disabled") else 1

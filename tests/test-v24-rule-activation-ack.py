@@ -2,6 +2,7 @@
 """BUG-02: a policy commit must not masquerade as live activation."""
 import io
 import sys
+import types
 import unittest
 import subprocess
 from contextlib import redirect_stdout, redirect_stderr
@@ -12,6 +13,32 @@ import drlink_v24_cli as cli
 
 
 class ActivationAcknowledgementTests(unittest.TestCase):
+    def test_referenced_selector_edit_checks_each_policy_runtime(self):
+        plane = mock.MagicMock()
+        refs = [{"kind": "policy", "plane": "remote"}, {"kind": "policy", "plane": "internet"}]
+        with mock.patch.object(cli, "policy_change_result", return_value=1) as verify:
+            result = cli._verify_referenced_selector_runtime(plane, refs, "selector changed")
+        self.assertEqual(result, 1)
+        verify.assert_called_once_with(plane, ["internet-access", "remote-access"], "selector changed")
+
+    def test_web_sync_returns_failure_when_publication_is_unconfirmed(self):
+        plane = type("Live", (), {"root": "/"})()
+        manager = types.SimpleNamespace(WebManagerError=RuntimeError,
+                                        sync=lambda: (_ for _ in ()).throw(RuntimeError("stopped")))
+        with mock.patch.dict(sys.modules, {"drlink_web_manager": manager}), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertTrue(cli._sync_web(plane))
+
+    def test_internet_ack_rejects_old_policy_generation_with_new_mtime(self):
+        plane = type("Live", (), {"root": None})()
+        active = subprocess.CompletedProcess(["systemctl"], 0, stdout="active\n", stderr="")
+        with mock.patch("subprocess.run", return_value=active), \
+             mock.patch("pathlib.Path.read_text", return_value='{"policy_generation":4,"healthy":true,"policy_healthy":true}'):
+            reason = cli._verify_access_rule_runtime(
+                plane, "internet-access", after=9999999999, expected_revision=5,
+                max_freshness_wait_seconds=0)
+        self.assertIn("snapshots were not refreshed", reason)
+
     def test_server_remote_plugin_frozen_is_saved_but_not_activated(self):
         with mock.patch('drlink_v24_cli._verify_access_rule_runtime', return_value='access plugin /healthz failed'):
             result = cli._access_rule_activation_result(None, 'remote-access', 'test-remote')

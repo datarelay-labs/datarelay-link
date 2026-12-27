@@ -22,6 +22,22 @@ def shown(active, realtime, monotonic):
 
 
 class RenewalScheduleTests(unittest.TestCase):
+    def test_corrupt_active_mcp_cert_does_not_skip_web_renewal(self):
+        import importlib.util
+        path = ROOT / "lib/drlink_mcp_tls_renew.py"
+        spec = importlib.util.spec_from_file_location("renew_entry_test", path)
+        entry = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(entry)
+        fake_tls = mock.MagicMock()
+        fake_tls.McpTlsError = RuntimeError
+        fake_tls.renew_if_due.side_effect = ValueError("damaged active certificate")
+        fake_tls.renew_remote_service_acme_if_due.return_value = {"renewed": 0, "failed": 0, "deferred": 0}
+        fake_tls.wildcard_missing.return_value = False
+        with mock.patch.object(entry, "_load", return_value=(fake_tls, lambda _root: mock.MagicMock())), \
+             mock.patch("sys.stdout", new_callable=__import__("io").StringIO):
+            self.assertEqual(entry.main(), 1)
+        fake_tls.renew_remote_service_acme_if_due.assert_called_once()
+
     def test_timer_has_a_calendar_schedule_and_catches_up(self):
         lines = (ROOT / "server/drlink-mcp-tls-renew.timer").read_text(encoding="utf-8").splitlines()
         self.assertIn("OnCalendar=*-*-* 00/12:00:00", lines)

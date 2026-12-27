@@ -8,6 +8,7 @@ for file capabilities without canonical path scopes.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import sys
 import tempfile
@@ -81,6 +82,17 @@ class AiAuthConvergence(unittest.TestCase):
         self.plane.set_ai_principal("bot", enabled=True)
         _verify(self.plane, "bot")
         self.principal = self.plane.get_principal("bot")
+
+    def test_verified_client_credential_remains_authenticatable(self):
+        secret = "fixture-client-secret"
+        self.plane.conn.execute(
+            "UPDATE ai_principals SET credential_status='verified',credential_hash=? WHERE name='bot'",
+            (hashlib.sha256(secret.encode("utf-8")).hexdigest(),),
+        )
+        self.plane.conn.commit()
+        row = self.plane.authenticate_static_bearer(secret)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["name"], "bot")
 
         v24.set_permission_object(
             self.plane,

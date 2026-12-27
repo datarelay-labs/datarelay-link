@@ -724,6 +724,81 @@ class PublicCliDispatch(unittest.TestCase):
         for k in ("DRLINK_CONFIRM", "DRLINK_SKIP_ACTIVATION"):
             os.environ.pop(k, None)
 
+    def test_wildcard_remove_without_configured_provider_is_noop(self):
+        with mock.patch.object(cli.mcp_tls, "wildcard_status", return_value={"provider": None}), \
+             mock.patch.object(cli, "_confirm_from_stdin") as confirm, \
+             redirect_stdout(io.StringIO()) as output:
+            result = cli._wildcard_certificate(self.plane, ["remove"])
+        self.assertEqual(result, 0)
+        self.assertIn("No DNS provider is configured", output.getvalue())
+        confirm.assert_not_called()
+
+    def test_uninstalled_host_answers_context_help_locally(self):
+        import drlink_cli
+        with redirect_stdout(io.StringIO()) as output:
+            result = drlink_cli.answer(None, {"status": "ok", "action": "context_help", "message": "Commands"})
+        self.assertEqual(result, 0)
+        self.assertIn("Commands", output.getvalue())
+        for tokens in (["show", "status"], ["system", "version"], ["menu"]):
+            with redirect_stdout(io.StringIO()) as output:
+                result = drlink_cli.answer(None, {"status": "role", "tokens": tokens})
+            self.assertEqual(result, 0)
+            self.assertIn("no completed DRLink installation", output.getvalue())
+
+    def test_certificate_revoke_resolves_hostname_before_change(self):
+        scope = "a" * 64
+        revision = "b" * 64
+        record = {"scope_id": scope, "sans": ["web.example.com"], "revision": revision,
+                  "fingerprint_sha256": "fixture", "state": "active"}
+        with mock.patch.object(cli.mcp_tls, "remote_service_certificate_status", return_value=[record]), \
+             mock.patch.object(cli.mcp_tls, "change_remote_service_certificate", return_value=record) as change, \
+             mock.patch.object(cli, "_confirm_from_stdin", return_value=True), \
+             mock.patch.object(cli, "_serve_certificates"), \
+             mock.patch.object(cli.mcp_tls, "_audit"), \
+             redirect_stdout(io.StringIO()):
+            result = cli._remote_service_certificate(self.plane, ["revoke", "web.example.com", revision])
+        self.assertEqual(result, 0)
+        change.assert_called_once_with(self.tmp, scope=scope, revision=revision, operation="revoke")
+
+    def test_mcp_wizard_review_uses_configured_public_port(self):
+        import drlink_mcp_tls as tls
+        from drlink_v24_wizard import ScriptedIO
+        reviewed = []
+        def capture(_io, _session, lines):
+            reviewed.extend(lines)
+            return "cancel"
+        with mock.patch.object(tls, "require_public_frontend"), \
+             mock.patch.object(tls, "status_view", return_value={"frontend_available": False}), \
+             mock.patch.object(tls, "load_state", return_value={}), \
+             mock.patch.object(tls, "mcp_url", return_value="https://mcp.example.com:8443/mcp"), \
+             mock.patch("drlink_v24_wizard._ask_text", return_value="mcp.example.com"), \
+             mock.patch("drlink_v24_wizard._ask_choice", return_value="Automatic public certificate"), \
+             mock.patch("drlink_v24_wizard._review_menu", side_effect=capture):
+            result = cli._guide_mcp_server(self.plane, io=ScriptedIO([]))
+        self.assertEqual(result, 0)
+        self.assertIn("AI clients will use: https://mcp.example.com:8443/mcp", reviewed)
+
+    def test_certificate_status_uses_human_view_in_terminal(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        output = Terminal()
+        with mock.patch.object(cli.mcp_tls, "remote_service_certificate_status", return_value=[{"hostname": "web.example.com", "state": "VALID"}]), \
+             mock.patch.object(cli, "_certificates_in_use", side_effect=lambda _p, rows: rows), \
+             mock.patch.object(cli.mcp_tls, "wildcard_status", return_value={"name": None, "state": "not configured", "detail": "", "provider": {}, "certificate": {}}), \
+             mock.patch.object(cli.mcp_tls, "remote_service_origin_trust_status", return_value=[]), \
+             redirect_stdout(output):
+            self.assertEqual(cli._remote_service_certificate(self.plane, ["status"]), 0)
+        self.assertIn("web.example.com", output.getvalue())
+        self.assertNotIn('"purpose"', output.getvalue())
+
+    def test_unreachable_legacy_dispatch_branches_are_removed(self):
+        root = Path(__file__).resolve().parents[1]
+        control_source = (root / "lib/drlink_control_cli.py").read_text(encoding="utf-8")
+        v24_source = (root / "lib/drlink_v24_cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("plane.remove_client", control_source)
+        self.assertNotIn('if res == "enrollment":', v24_source)
+
     def test_public_dispatch_oneshot_and_wizard(self):
         out = io.StringIO()
         with redirect_stdout(out):

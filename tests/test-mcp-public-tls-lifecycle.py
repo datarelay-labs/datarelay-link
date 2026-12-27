@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -800,8 +801,20 @@ class McpTlsLifecycleTests(unittest.TestCase):
             {"role": "server", "deployment_mode": "single443", "public_host": "203.0.113.10",
              "allocator_public_url": "https://203.0.113.10/frp-client"}))
         self.assertEqual(mcp_tls.renew_if_due(self.plane, self.tmp, reload=False)["reason"], "not_due")
-        with mock.patch.object(mcp_tls, "_lacks_authority_key", return_value=True):
-            result = mcp_tls.renew_if_due(self.plane, self.tmp, reload=False)
+        leaf_key = serialization.load_pem_private_key((active / "privkey.pem").read_bytes(), password=None)
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
+        now = datetime.now(timezone.utc)
+        old_leaf = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+                    .public_key(leaf_key.public_key()).serial_number(x509.random_serial_number())
+                    .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=365))
+                    .add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), critical=False)
+                    .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                    .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+                    .add_extension(x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key()), critical=False)
+                    .sign(leaf_key, hashes.SHA256()))
+        (active / "fullchain.pem").write_bytes(old_leaf.public_bytes(serialization.Encoding.PEM))
+        self.assertTrue(mcp_tls._lacks_authority_key((active / "fullchain.pem").read_bytes()))
+        result = mcp_tls.renew_if_due(self.plane, self.tmp, reload=False)
         self.assertTrue(result["renewed"], result)
 
     def _served(self, chain, key):
@@ -925,6 +938,103 @@ class McpTlsLifecycleTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.failure_class, "PROXY_CONFIG_INVALID")
         self.assertEqual(mcp_tls.status_view(self.plane, self.tmp)["fingerprint_sha256"], fp1)
+
+    def test_failure_before_activation_keeps_current_generation(self):
+        host = "mcp.example.test"
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_PRIVATE_CA, hostname=host)
+        generations = []
+        for days in (20, 60):
+            cert, key = _synth_leaf(host, days=days)
+            meta = mcp_tls.validate_cert_key_pair(cert, key, hostname=host)
+            meta.update(mode=mcp_tls.MODE_PRIVATE_CA, hostname=host,
+                        fullchain_pem=cert, key_pem=key)
+            generations.append(meta)
+            mcp_tls.activate_material(self.plane, self.tmp, meta, reload=False)
+        current = mcp_tls.read_active_material(self.tmp)["fingerprint_sha256"]
+        def fail_before(_digests):
+            raise OSError("receipt write failed")
+        with self.assertRaises(mcp_tls.McpTlsError):
+            mcp_tls.activate_material(self.plane, self.tmp, generations[0], reload=False,
+                                       _before_activation=fail_before)
+        self.assertEqual(mcp_tls.read_active_material(self.tmp)["fingerprint_sha256"], current)
+
+    def test_remote_certificate_rollback_keeps_acme_renewal_policy(self):
+        host = "web.example.com"
+        cert1, key1 = _synth_leaf(host, days=60)
+        cert2, key2 = _synth_leaf(host, days=90)
+        policy = {"hostname": host, "directory": "https://acme.example.com/directory",
+                  "contact_email": "ops@example.com", "failures": 0, "retry_after": 0}
+        mcp_tls._stage_remote_service_material(self.tmp, cert1, key1, renewal_policy=policy)
+        mcp_tls._stage_remote_service_material(self.tmp, cert2, key2, renewal_policy=policy)
+        scope, _names, _canonical = mcp_tls._remote_service_scope(mcp_tls._pem_first_cert(cert2))
+        record_path = mcp_tls._remote_service_store(self.tmp) / (scope + ".json")
+        record = mcp_tls._read_remote_service_record(record_path)
+        mcp_tls.change_remote_service_certificate(
+            self.tmp, scope=scope, revision=record["revision"], operation="rollback"
+        )
+        self.assertEqual(mcp_tls._read_remote_service_record(record_path)["acme_renewal"], policy)
+
+    def test_active_certificate_hostname_mismatch_is_due(self):
+        state = mcp_tls.default_state()
+        state.update(mode=mcp_tls.MODE_AUTO_ACME, hostname="new.example.test",
+                     fingerprint_sha256="abc", days_remaining=80)
+        self.assertEqual(
+            mcp_tls.compute_status(state, {"hostname": "old.example.test", "days_remaining": 80}),
+            mcp_tls.STATUS_RENEWAL_DUE,
+        )
+
+    def test_mode_without_hostname_guides_to_hostname_first(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dispatch(["set", "mcp-server", "mode", "auto-acme"], root=self.tmp)
+        self.assertIn("Next: set mcp-server hostname <FQDN>", out.getvalue())
+        self.assertNotIn("Next: system certificate issue", out.getvalue())
+
+    def test_renewal_entrypoint_exits_nonzero_for_classified_failure(self):
+        import drlink_mcp_tls_renew as entrypoint
+        fake = mock.Mock()
+        fake.renew_if_due.return_value = {"renewed": False, "reason": "failed",
+                                          "failure_class": "PRIVATE_CA_MISSING", "detail": "no key"}
+        fake.renew_remote_service_acme_if_due.return_value = {"renewed": 0, "failed": 0, "deferred": 0}
+        fake.wildcard_missing.return_value = False
+        plane = mock.Mock()
+        with mock.patch.object(entrypoint, "_load", return_value=(fake, lambda root: plane)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(entrypoint.main(), 1)
+        plane.close.assert_called_once_with()
+
+    def test_renewal_failure_reports_still_valid_current_certificate(self):
+        import drlink_control_cli
+        state = {"certificate": mcp_tls.STATUS_RENEWAL_FAILED}
+        failed = {"renewed": False, "reason": "failed", "failure_class": "ACME_UNAVAILABLE",
+                  "detail": "directory unavailable"}
+        out = io.StringIO()
+        with mock.patch.object(mcp_tls, "renew_if_due", return_value=failed), \
+             mock.patch.object(mcp_tls, "status_view", return_value=state), \
+             mock.patch.object(mcp_tls, "format_status", return_value="status\n"), \
+             contextlib.redirect_stdout(out):
+            drlink_control_cli._system_certificate(self.plane, ["renew"])
+        self.assertIn("The present certificate stays in use.", out.getvalue())
+        self.assertNotIn("There is no valid certificate now.", out.getvalue())
+
+    def test_acme_directory_setting_rejects_non_url(self):
+        with self.assertRaisesRegex(mcp_tls.McpTlsError, "ACME directory must be an HTTPS URL") as error:
+            mcp_tls.configure_intent(self.plane, acme_directory_url="not-a-url")
+        self.assertEqual(error.exception.failure_class, "ACME_DIRECTORY_INVALID")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dispatch(["set", "mcp-server", "acme-directory", "https://acme.example.com/directory"], root=self.tmp)
+        self.assertIn("ACME directory: https://acme.example.com/directory", out.getvalue())
+
+    def test_user_certificate_activation_disables_automatic_renewal(self):
+        host = "mcp.example.test"
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)
+        cert, key = _synth_leaf(host)
+        meta = mcp_tls.validate_cert_key_pair(cert, key, hostname=host)
+        meta.update(mode=mcp_tls.MODE_USER_CERTIFICATE, hostname=host,
+                    fullchain_pem=cert, key_pem=key)
+        state = mcp_tls.activate_material(self.plane, self.tmp, meta, reload=False)
+        self.assertFalse(state["renewal_enabled"])
 
     def test_renewal_backoff_preserves_cert(self):
         host = "mcp.example.test"

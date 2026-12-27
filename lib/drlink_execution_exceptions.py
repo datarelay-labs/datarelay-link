@@ -126,7 +126,10 @@ def format_review(hosts):
 
 
 def find_host(plane, name):
-    rows = plane.conn.execute("SELECT * FROM clients WHERE id=? OR label=? COLLATE NOCASE", (name, name)).fetchall()
+    rows = plane.conn.execute(
+        "SELECT * FROM clients WHERE id=? OR id LIKE ? OR label=? COLLATE NOCASE "
+        "OR hostname=? COLLATE NOCASE", (name, name + "%", name, name)
+    ).fetchall()
     if len(rows) != 1:
         raise ControlPlaneError("%s Managed Host is called %s. No changes were applied." % ("No" if not rows else "More than one", name))
     return rows[0]
