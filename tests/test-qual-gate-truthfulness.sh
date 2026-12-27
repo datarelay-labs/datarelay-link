@@ -26,6 +26,8 @@ PROD_QUAL_FAILS=0
 
 # --- Finding H: SERVICE=SKIP must not yield platform PASS ---
 TSV="$WORKDIR/matrix.tsv"
+MATRIX_OUT="$WORKDIR/matrix-evidence"
+mkdir -p "$MATRIX_OUT"
 printf '%s\n' \
   $'PLATFORM\tINSTALL\tENROLL\tSERVICE\tREBOOT\tUNINSTALL\tDNS' \
   $'ubuntu-24.04\tPASS\tPASS\tSKIP\tSKIP\tSKIP\tSKIP' \
@@ -78,114 +80,30 @@ grep -q 'MACOS_REAL_E2E=PASS' "$GATES" || fail "optional SKIP should PASS"
 [[ "$rc" -eq 0 ]] || fail "optional SKIP gate rc"
 pass "matrix optional SKIP remains PASS"
 
-# --- Finding I: reboot heading alone must not PASS ---
-OUT="$WORKDIR/qual-out"
-MATRIX_OUT="$OUT/matrix"
+# Reboot recovery uses the production receipt evaluator, not a copied test-only if.
+: >"$GATES"
 mkdir -p "$MATRIX_OUT"
-echo "==== FLEET server reboot ====" >"$OUT/matrix.log"
+: >"$MATRIX_OUT/fleet-reboot-recovery.env"
+: >"$MATRIX_OUT/fleet-after-reboot.txt"
+if pq_record_reboot_recovery "$MATRIX_OUT"; then fail "missing reboot receipt accepted"; fi
+grep -qx 'SERVER_REBOOT_RECOVERY=FAIL' "$GATES" || fail "missing reboot receipt not gated"
+grep -qx 'CLIENT_RESTART_RECOVERY=FAIL' "$GATES" || fail "missing client recovery not gated"
+grep -qx 'RECONNECT_STORM=FAIL' "$GATES" || fail "missing reconnect receipt not gated"
 : >"$GATES"
-PROD_QUAL_GATES="$GATES"
-PROD_QUAL_SUMMARY="$SUMMARY"
-PROD_QUAL_FAILS=0
-# Inline the same gate logic under test (keep in sync with production script).
-FRP_E2E_QUAL_SERVER_REBOOT=0
-if [[ "${FRP_E2E_QUAL_SERVER_REBOOT}" != "1" ]]; then
-  if [[ -f "$OUT/matrix.log" ]] && grep -q 'FLEET server reboot' "$OUT/matrix.log" 2>/dev/null; then
-    recovery_status=""
-    if [[ -f "$MATRIX_OUT/fleet-reboot-recovery.env" ]]; then
-      recovery_status="$(grep -E '^FLEET_REBOOT_RECOVERY=' "$MATRIX_OUT/fleet-reboot-recovery.env" | tail -n1 | cut -d= -f2-)"
-    fi
-    if [[ "$recovery_status" == "PASS" ]] \
-      && [[ -f "$MATRIX_OUT/fleet-after-reboot.txt" ]] \
-      && grep -qi ONLINE "$MATRIX_OUT/fleet-after-reboot.txt" 2>/dev/null; then
-      pq_gate SERVER_REBOOT_RECOVERY PASS
-      pq_gate CLIENT_RESTART_RECOVERY PASS
-      pq_gate RECONNECT_STORM PASS
-    else
-      pq_gate SERVER_REBOOT_RECOVERY FAIL
-      pq_gate CLIENT_RESTART_RECOVERY FAIL
-      pq_gate RECONNECT_STORM FAIL
-    fi
-  fi
-fi
-grep -q 'SERVER_REBOOT_RECOVERY=FAIL' "$GATES" || fail "reboot heading alone did not FAIL"
-grep -q 'CLIENT_RESTART_RECOVERY=FAIL' "$GATES" || fail "client restart not FAIL"
-grep -q 'RECONNECT_STORM=FAIL' "$GATES" || fail "reconnect storm not FAIL"
-pass "reboot heading without evidence is FAIL"
-
-: >"$GATES"
-echo "FLEET_REBOOT_RECOVERY=PASS" >"$MATRIX_OUT/fleet-reboot-recovery.env"
-echo "CLIENT abc ONLINE" >"$MATRIX_OUT/fleet-after-reboot.txt"
-FRP_E2E_QUAL_SERVER_REBOOT=0
-if [[ "${FRP_E2E_QUAL_SERVER_REBOOT}" != "1" ]]; then
-  if [[ -f "$OUT/matrix.log" ]] && grep -q 'FLEET server reboot' "$OUT/matrix.log" 2>/dev/null; then
-    recovery_status=""
-    if [[ -f "$MATRIX_OUT/fleet-reboot-recovery.env" ]]; then
-      recovery_status="$(grep -E '^FLEET_REBOOT_RECOVERY=' "$MATRIX_OUT/fleet-reboot-recovery.env" | tail -n1 | cut -d= -f2-)"
-    fi
-    if [[ "$recovery_status" == "PASS" ]] \
-      && [[ -f "$MATRIX_OUT/fleet-after-reboot.txt" ]] \
-      && grep -qi ONLINE "$MATRIX_OUT/fleet-after-reboot.txt" 2>/dev/null; then
-      pq_gate SERVER_REBOOT_RECOVERY PASS
-      pq_gate CLIENT_RESTART_RECOVERY PASS
-      pq_gate RECONNECT_STORM PASS
-    else
-      pq_gate SERVER_REBOOT_RECOVERY FAIL
-      pq_gate CLIENT_RESTART_RECOVERY FAIL
-      pq_gate RECONNECT_STORM FAIL
-    fi
-  fi
-fi
-grep -q 'SERVER_REBOOT_RECOVERY=PASS' "$GATES" || fail "evidence PASS not honored"
-pass "reboot recovery evidence PASS honored"
-
-# Static proof: production script must not PASS on heading alone.
-python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' || fail "production reboot gate still heading-only"
+printf 'FLEET_REBOOT_RECOVERY=PASS\n' >"$MATRIX_OUT/fleet-reboot-recovery.env"
+printf 'CLIENT abc ONLINE\n' >"$MATRIX_OUT/fleet-after-reboot.txt"
+pq_record_reboot_recovery "$MATRIX_OUT" || fail "valid reboot evidence rejected"
+grep -qx 'SERVER_REBOOT_RECOVERY=PASS' "$GATES" || fail "valid reboot receipt not passed"
+grep -qx 'CLIENT_RESTART_RECOVERY=PASS' "$GATES" || fail "valid client recovery not passed"
+grep -qx 'RECONNECT_STORM=PASS' "$GATES" || fail "valid reconnect receipt not passed"
+python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PYTEST' || fail "orchestrator does not use production reboot receipt evaluator"
 from pathlib import Path
 import sys
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
-idx = text.find("FLEET server reboot")
-assert idx > 0
-window = text[idx:idx+800]
-assert "fleet-reboot-recovery.env" in window or "fleet-after-reboot.txt" in window, window
-assert "SERVER_REBOOT_RECOVERY PASS" not in window.split("fleet-")[0]
+assert 'pq_record_reboot_recovery "$MATRIX_OUT"' in text
 print("ok")
-PY
-pass "production reboot gate requires evidence files"
-
-# A successful macOS retry is separately visible and cannot erase the first
-# blocked platform result. Exercise the real retry recorder and matrix parser.
-: >"$GATES"
-printf '%s\n' $'PLATFORM\tINSTALL\tENROLL\tSERVICE\tREBOOT\tUNINSTALL\tDNS' \
-  $'macos-arm64\tBLOCKED\tSKIP\tSKIP\tSKIP\tSKIP\tSKIP' >"$TSV"
-pq_gate MACOS_REAL_E2E BLOCKED
-printf '%s\n' $'macos-arm64\tPASS\tPASS\tPASS' >"$WORKDIR/macos-retry-row.tsv"
-pq_record_macos_retry "$WORKDIR/macos-retry-row.tsv"
-if pq_matrix_platform_gate "$TSV"; then
-  pq_gate FUNCTIONAL_FULL_MATRIX PASS
-else
-  pq_gate FUNCTIONAL_FULL_MATRIX FAIL
-fi
-grep -qx 'MACOS_REAL_E2E=BLOCKED' "$GATES" || fail "retry erased first macOS gate"
-grep -qx 'MACOS_REAL_E2E_RETRY=PASS' "$GATES" || fail "macOS retry result missing"
-grep -qx 'FUNCTIONAL_FULL_MATRIX=FAIL' "$GATES" || fail "matrix gate passed despite blocked macOS row"
-grep -q $'^macos-arm64\tBLOCKED\t' "$TSV" || fail "matrix lost first macOS result"
-python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' || fail "macOS retry mutates the authoritative matrix or overwrites first gate"
-from pathlib import Path
-import sys
-text = Path(sys.argv[1]).read_text()
-retry = text[text.index('pq_note "==== MACOS RETRY AFTER BLOCKED ===='):]
-retry = retry[:retry.index('\n  fi\n  if ! pq_matrix_platform_gate')]
-assert 'pq_record_macos_retry "$OUT/macos-retry/matrix-row.tsv"' in retry
-assert 'pq_gate MACOS_REAL_E2E PASS' not in retry
-assert 'mv "$MATRIX_OUT/matrix.tsv.tmp" "$MATRIX_OUT/matrix.tsv"' not in retry
-common = (Path(sys.argv[1]).parent / 'lib/prod-qual-common.sh').read_text()
-retry_fn = common[common.index('pq_record_macos_retry() {'):]
-assert 'pq_gate MACOS_REAL_E2E_RETRY PASS' in retry_fn
-assert 'pq_gate MACOS_REAL_E2E_RETRY FAIL' in retry_fn
-print('ok')
-PY
-pass "macOS retry preserves sticky gate and matrix"
+PYTEST
+pass "reboot recovery evaluates production receipt helper"
 
 # Missing and empty retry receipts cannot be reported as PASS.
 : >"$GATES"

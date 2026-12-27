@@ -167,6 +167,26 @@ pq_record_head_unchanged() {
   return 1
 }
 
+pq_record_reboot_recovery() {
+  local evidence_dir="$1" recovery_status=""
+  local recovery_file="$evidence_dir/fleet-reboot-recovery.env"
+  local clients_file="$evidence_dir/fleet-after-reboot.txt"
+  if [[ -f "$recovery_file" ]]; then
+    recovery_status="$(grep -E '^FLEET_REBOOT_RECOVERY=' "$recovery_file" | tail -n1 | cut -d= -f2-)"
+  fi
+  if [[ "$recovery_status" == PASS && -f "$clients_file" ]] && grep -qi ONLINE "$clients_file"; then
+    pq_gate SERVER_REBOOT_RECOVERY PASS
+    pq_gate CLIENT_RESTART_RECOVERY PASS
+    pq_gate RECONNECT_STORM PASS
+    return 0
+  fi
+  pq_note "matrix reboot recovery evidence missing/failed (status=${recovery_status:-absent})"
+  pq_gate SERVER_REBOOT_RECOVERY FAIL
+  pq_gate CLIENT_RESTART_RECOVERY FAIL
+  pq_gate RECONNECT_STORM FAIL
+  return 1
+}
+
 pq_precheck_hosts() {
   local fails=0
   local stale

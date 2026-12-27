@@ -103,66 +103,7 @@ if python3 "$ROOT/lib/drlink_qualified_artifacts.py" lookup \
 fi
 grep -q 'No changes were applied' "$WORKDIR/bad-arch.err" || fail "wrong-arch public error"
 
-# Use a tiny static server from the installed artifact tree.
-PORT_FILE="$WORKDIR/port"
-python3 - "$WORKDIR/artifacts" "$PORT_FILE" <<'PY' &
-import http.server, os, sys, json
-from pathlib import Path
-root = Path(sys.argv[1])
-port_file = Path(sys.argv[2])
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        rel = self.path.split('?', 1)[0]
-        if rel == '/artifacts' or rel == '/artifacts/':
-            rel = '/artifacts/manifest.json'
-        if not rel.startswith('/artifacts/'):
-            self.send_error(404)
-            return
-        path = (root / rel[len('/artifacts/'):]).resolve()
-        try:
-            path.relative_to(root.resolve())
-        except ValueError:
-            self.send_error(404)
-            return
-        if not path.is_file():
-            self.send_error(404)
-            return
-        data = path.read_bytes()
-        self.send_response(200)
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-    def log_message(self, format, *args):
-        return
-
-httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-port_file.write_text(str(httpd.server_address[1]))
-httpd.serve_forever()
-PY
-HTTP_PID=$!
-trap 'kill $HTTP_PID 2>/dev/null || true; rm -rf "$WORKDIR"' EXIT
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  [[ -s "$PORT_FILE" ]] && break
-  sleep 0.1
-done
-PORT="$(cat "$PORT_FILE")"
-[[ -n "$PORT" ]] || fail "artifact http server port"
-
-# HTTPS is required for production URLs; this loopback check uses the tree
-# plus curl against the local static map to prove serving + SHA256.
-curl -fsS "http://127.0.0.1:${PORT}/artifacts/manifest.json" >"$WORKDIR/manifest.json"
-python3 - "$WORKDIR/manifest.json" <<'PY' || fail "served manifest"
-import json,sys
-data=json.load(open(sys.argv[1], encoding="utf-8"))
-assert data["drlink_version"]=="2.4.0"
-assert data["frp_version"]=="0.71.0"
-assert data["frp_upstream_commit"]=="4a23aa181c1d7e28eecaa8216024ed753b9d27c8"
-PY
-GOT="$(curl -fsS "http://127.0.0.1:${PORT}/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" | sha256sum | awk '{print $1}')"
-[[ "$GOT" == "$FRP_SHA256_AMD64" ]] || fail "served FRP sha256"
-pass "SERVER_LOCAL_SERVING"
-
+# The Python unit test exercises the product artifact resolver. This fixture checks only the staged files; it is not HTTP-server evidence.
 # Corrupt copy fails closed.
 cp "$WORKDIR/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" "$WORKDIR/frp-good.tar.gz"
 cp "$WORKDIR/frp-good.tar.gz" "$WORKDIR/frp-bad.tar.gz"
