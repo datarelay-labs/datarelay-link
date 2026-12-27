@@ -165,6 +165,29 @@ class EgressPolicyTests(unittest.TestCase):
                 )
                 self.assertNotIn("secret", stderr.getvalue().lower())
 
+    def test_effective_snapshot_is_written_to_private_temp_then_replaced(self):
+        gateway = SimpleNamespace(
+            cache=SimpleNamespace(engine=SimpleNamespace(snapshot=lambda: SimpleNamespace(healthy=True), generation=7),
+                                  path=self.state_path),
+            max_concurrent=4, per_source_limit=2, dns_pending_limit=3, dns_worker_limit=2,
+            dns=SimpleNamespace(workers_busy=0, pending_count=0), native_broker=None,
+        )
+        snapshot = self.root / "run/drlink/egress/effective.json"
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        snapshot.write_text('{"old": true}\n')
+        real_replace = os.replace
+        observations = []
+
+        def checked_replace(source, destination):
+            observations.append((Path(source).stat().st_mode & 0o777, Path(destination)))
+            return real_replace(source, destination)
+
+        with mock.patch.object(EG_SERVER.os, "replace", side_effect=checked_replace):
+            EG_SERVER._write_effective_config("127.0.0.1", 12345, gateway)
+        self.assertEqual(observations, [(0o600, snapshot)])
+        self.assertNotIn("old", snapshot.read_text())
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+
     def test_simple_error_response_ignores_disconnected_client_socket(self):
         class DisconnectedSocket:
             def sendall(self, _payload):
@@ -975,6 +998,34 @@ class EgressAdversarialTests(EgressProxyFunctionalTests):
             sock.sendall(hello)
             time.sleep(0.25)
         self.assertTrue(self._upstream_saw(hello))
+
+    def test_connect_peer_disappearing_after_200_does_not_send_plaintext_error(self):
+        original_connect = self.gw_state.connect_fn
+
+        class PeerGone:
+            def __init__(self, sock):
+                self.sock = sock
+
+            def getpeername(self):
+                raise OSError("peer reset after CONNECT")
+
+            def __getattr__(self, name):
+                return getattr(self.sock, name)
+
+        self.gw_state.connect_fn = lambda ip, port, hostname, timeout: PeerGone(
+            original_connect(ip, port, hostname, timeout))
+        hello = build_client_hello("allowed.test")
+        req = b"CONNECT allowed.test:443 HTTP/1.1\r\nHost: allowed.test:443\r\n\r\n"
+        with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5) as sock:
+            sock.sendall(req)
+            response = b""
+            while b"\r\n\r\n" not in response:
+                response += sock.recv(4096)
+            self.assertTrue(response.startswith(b"HTTP/1.1 200"), response[:80])
+            sock.sendall(hello)
+            sock.settimeout(2)
+            after_connect = sock.recv(256)
+        self.assertEqual(after_connect, b"")
 
     def test_connect_sni_mismatch_deny(self):
         hello = build_client_hello("blocked.example.com")
@@ -2133,6 +2184,34 @@ class EgressHardeningFeatureTests(unittest.TestCase):
         for thread in dead:
             thread.join(5)
         self.assertEqual((dns.pending_count, dns.workers_busy, dns._running), (0, 0, {}))
+
+    def test_stuck_lookups_of_other_sources_leave_a_worker_for_each_further_source(self):
+        """The OS may keep a lookup for a long time: whoever asks for names that nobody answers holds only its own."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def lookup(host):
+            if host.startswith("stuck"):
+                release.wait(10)
+            return ["1.2.3.4"]
+
+        dns = self.GW.DnsResolver(resolve_fn=lookup, worker_limit=8, pending_limit=64, timeout=0.5)
+        threads = [threading.Thread(target=self._quiet, args=(dns.resolve_validated, "stuck%d-%d.test" % (source, i), "10.0.0.%d" % source))
+                   for source in range(1, 7) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 5
+        while len(dns._running) < 6 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # The first sources fill the eight workers, and each of the others still gets one.
+        self.assertEqual(len(dns._running), 6)
+        for i in range(3):
+            self.assertEqual(dns.resolve_validated("name%d.test" % i, "10.0.0.9"), ["1.2.3.4"])
+        self.assertLessEqual(max(dns._running.values()), 4)
+        self.assertLessEqual(dns.workers_busy, 8 * self.GW.RT.DNS_RESERVED_FACTOR)
+        release.set()
+        for thread in threads:
+            thread.join(5)
 
     @staticmethod
     def _quiet(function, *args):

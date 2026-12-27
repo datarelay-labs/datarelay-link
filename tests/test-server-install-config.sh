@@ -3,6 +3,15 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+python3 - "$ROOT" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+example = json.loads((root / "server/config.example.json").read_text())
+expected = "/var/lib/drlink/runtime/client-inventory.json"
+assert example["registry_file"] == expected, "example registry_file does not match installed runtime path"
+installer = (root / "install-server.sh").read_text()
+assert expected in installer, "installer no longer uses example registry_file path"
+PY
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 export FRP_SERVER_TEST_ROOT="$WORKDIR/isolated-root"

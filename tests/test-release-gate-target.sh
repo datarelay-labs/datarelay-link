@@ -2,6 +2,15 @@
 # Release-gate targets must be explicit, owner-assigned and identity-consistent.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+paths = yaml.safe_load((Path(sys.argv[1]) / ".engineering/tests.yaml").read_text())["paths"]
+for path in ("lib/drlink_*wizard.py", "lib/drlink_*setup.py", "lib/drlink_ai_readiness.py"):
+    assert path in paths, "public-surface invalidation path missing: " + path
+    assert "DRLINK-PUBLIC-SURFACE-PARITY-001" in paths[path]["invalidates"]
+PY
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
 

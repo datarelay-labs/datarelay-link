@@ -29,15 +29,22 @@ root = Path(sys.argv[1])
 HARD_GLOBS = (
     "docs/**/*.md",
     "README.md",
+    "README.ko.md",
     "GITHUB_SETUP.md",
     "CHANGELOG.md",
     "packaging/**/*",
     "dist/**/*",
+    "native/**/*",
+    "examples/**/*",
+    "schemas/**/*",
 )
 
 # Operational / test paths: scan for unexpected live metadata, but allow
 # explicit lab fixtures declared via environment or known placeholder nets.
 SOFT_GLOBS = (
+    "AGENTS.md",
+    ".engineering/**/*",
+    "experiments/**/*",
     "tests/**/*.{sh,py,ps1,json,yml,yaml}",
     "scripts/**/*.{sh,py}",
     "*.sh",

@@ -1631,6 +1631,11 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             upstream.close()
             return
 
+        try:
+            connected_ip = RT.normalize_ip(upstream.getpeername()[0])
+        except OSError:
+            upstream.close()
+            return
         session_id = _new_ids()[1]
         session = {
             "session_id": session_id,
@@ -1644,7 +1649,7 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             "policy_generation": int(decision.get("policy_generation") or 0),
             "candidate_ips": list(decision.get("candidate_ips") or []),
             "authorized_candidates": list(decision.get("authorized_candidates") or []),
-            "connected_ip": RT.normalize_ip(upstream.getpeername()[0]),
+            "connected_ip": connected_ip,
             "start_time": time.time(),
         }
         gw.register_session(session)
@@ -2122,17 +2127,27 @@ def _write_effective_config(host: str, port: int, gw: GatewayState) -> None:
             "policy_healthy": bool(snap and snap.healthy),
             "written_at": EG.utc_now_iso(),
         }
-        path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        fd, temporary = tempfile.mkstemp(prefix=".effective-", dir=str(path.parent))
         try:
-            os.chmod(path, 0o600)
-        except OSError as exc:
-            # This status snapshot contains no credentials, so a chmod failure
-            # must not stop traffic. Keep the least-privilege failure visible
-            # instead of silently claiming the intended mode was applied.
-            sys.stderr.write(
-                "[drlink-egress] effective snapshot permission update failed error=%s\n"
-                % type(exc).__name__
-            )
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.chmod(temporary, 0o600)
+            except OSError as exc:
+                # mkstemp already creates a private file; keep this visible if
+                # the explicit mode check cannot be applied.
+                sys.stderr.write(
+                    "[drlink-egress] effective snapshot permission update failed error=%s\n"
+                    % type(exc).__name__
+                )
+            os.replace(temporary, path)
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
     except Exception as exc:
         sys.stderr.write(
             "[drlink-egress] effective snapshot write failed path=%s error=%s\n"

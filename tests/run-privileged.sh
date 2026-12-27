@@ -36,11 +36,14 @@ export DRLINK_REQUIRE_LIVE_ACCOUNT_TEST=1 PYTHONDONTWRITEBYTECODE=1
 # so the shared groups drlink-state and drlink-run are not made here.
 id drlink-egress >/dev/null 2>&1 ||
   useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin drlink-egress
+getent group drlink-run >/dev/null 2>&1 || groupadd --system drlink-run
+usermod -a -G drlink-run drlink-egress
 
 failed=0
 for name in web-relay-dataplane mcp-server-full-control v24-managed-host-long-jobs v24-real-managed-host-executor \
     execution-approval-migration restore-corrupt-current umcp-rust-server approval-account-drift \
-    egress-runtime-permissions egress-runtime-no-list-permission native-runtime-package-selection; do
+    egress-runtime-permissions egress-runtime-no-list-permission native-runtime-package-selection \
+    native-egress-library-and-enrollment-help; do
   echo "=== test-$name (root) ==="
   python3 "tests/test-$name.py" -v >"$work/log" 2>&1 && rc=0 || rc=$?
   skipped="$(grep -E '\.\.\. skipped ' "$work/log" || true)"
@@ -50,4 +53,11 @@ for name in web-relay-dataplane mcp-server-full-control v24-managed-host-long-jo
   fi
   tail -n 3 "$work/log"
 done
+echo "=== test-install-egress-db-readable.sh (root) ==="
+bash tests/test-install-egress-db-readable.sh >"$work/log" 2>&1 && rc=0 || rc=$?
+if [[ "$rc" != 0 ]] || grep -q '^SKIP ' "$work/log"; then
+  failed=1
+  cat "$work/log"
+fi
+tail -n 3 "$work/log"
 [[ "$failed" == 0 ]] && echo "PRIVILEGED_TESTS=PASS" || { echo "PRIVILEGED_TESTS=FAIL"; exit 1; }

@@ -20,10 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_v24 as v24  # noqa: E402
+import drlink_v24_wizard  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 from drlink_v24_wizard import (  # noqa: E402
     ScriptedIO,
-    _move_publication_to_port,
     run_managed_remote_service_wizard,
     set_wizard_io,
 )
@@ -136,7 +136,7 @@ class ManagedRemoteServiceWizardTests(unittest.TestCase):
                 mock.patch.object(publication, "start_move_to_port", return_value={"state": "OPENING"}), \
                 mock.patch.object(publication, "finish_move", return_value={"state": "FINISHED"}) as finish, \
                 mock.patch.object(cli, "_sync_web"):
-            rc = _move_publication_to_port(self.plane, ScriptedIO(["Check status", "Finish: keep the Port and release the hostname"]),
+            rc = drlink_v24_wizard._move_publication_to_port(self.plane, ScriptedIO(["Check status", "Finish: keep the Port and release the hostname"]),
                                            self.plane.require_client(MACHINE), "portal")
         self.assertEqual(rc, 0)
         self.assertEqual(finish.call_args.kwargs["reviewed"], both)
@@ -149,7 +149,7 @@ class ManagedRemoteServiceWizardTests(unittest.TestCase):
         with mock.patch.object(publication, "move_state", return_value=opening), \
                 mock.patch.object(publication, "cancel_move", return_value={"state": "CANCELLED"}) as cancel, \
                 mock.patch.object(cli, "_sync_web"):
-            rc = _move_publication_to_port(self.plane, ScriptedIO(["Cancel move; keep hostname"]),
+            rc = drlink_v24_wizard._move_publication_to_port(self.plane, ScriptedIO(["Cancel move; keep hostname"]),
                                            self.plane.require_client(MACHINE), "portal")
         self.assertEqual(rc, 0)
         self.assertEqual(cancel.call_args.kwargs["reviewed"], opening)

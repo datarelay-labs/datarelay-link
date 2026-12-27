@@ -1334,6 +1334,12 @@ def issue_bootstrap_ticket(
         assert_zero_touch_issuance_capacity(
             bootstrap_dir, int(requested_count or 1), now=now
         )
+        if web_services:
+            import drlink_web_enrollment
+            normalized_web = drlink_web_enrollment.normalize(list(web_services), services)
+            drlink_web_enrollment.refuse_taken_names(
+                (cfg or {}).get('control_plane_root'), cfg or {}, normalized_web, label
+            )
         return _allocate_and_persist_bootstrap_ticket_pair(
             enrollments_dir,
             bootstrap_dir,
@@ -1392,6 +1398,16 @@ def issue_bootstrap_ticket_batch(
         assert_zero_touch_issuance_capacity(bootstrap_dir, count, now=now)
         try:
             for row in rows:
+                web_services = row.get('web_services') or ()
+                if web_services:
+                    import drlink_web_enrollment
+                    normalized_web = drlink_web_enrollment.normalize(
+                        list(web_services), row.get('services') or []
+                    )
+                    drlink_web_enrollment.refuse_taken_names(
+                        (cfg or {}).get('control_plane_root'), cfg or {},
+                        normalized_web, row.get('label') or '',
+                    )
                 enroll_record, ticket_record = (
                     _allocate_and_persist_bootstrap_ticket_pair(
                         enrollments_dir,
@@ -1402,6 +1418,7 @@ def issue_bootstrap_ticket_batch(
                         label=row.get('label') or '',
                         batch_id=batch_id,
                         entry_platform=entry_platform,
+                        web_services=web_services,
                     )
                 )
                 enroll_path = enrollment_file_path(enrollments_dir, enroll_record['id'])
@@ -2052,7 +2069,10 @@ class Allocator:
         self._entry_rate_total = 0
         self._entry_rate_sources = {}
         self.cfg = {}
-        self._apply_config(initial_cfg if initial_cfg is not None else load_json(config_path), force_paths=True)
+        # A caller read initial_cfg at a time that is not known here: the first request looks at the file again.
+        config_mtime_ns = self._config_mtime_ns() if initial_cfg is None else None
+        self._apply_config(initial_cfg if initial_cfg is not None else load_json(config_path), force_paths=True,
+                           config_mtime_ns=config_mtime_ns)
         ensure_secret_dir(self.enrollments_dir, 0o700)
         ensure_secret_dir(self.bootstrap_dir, 0o700)
 
@@ -2079,7 +2099,7 @@ class Allocator:
         except OSError:
             return None
 
-    def _apply_config(self, cfg, force_paths=False):
+    def _apply_config(self, cfg, force_paths=False, config_mtime_ns=None):
         """Apply config dict. Path fields are sticky unless force_paths=True."""
         if not isinstance(cfg, dict):
             raise TypeError('config must be a JSON object')
@@ -2090,7 +2110,7 @@ class Allocator:
             self.token_file = cfg['token_file']
             self.nonce_file = Path(self.registry_file).resolve().parent / 'mgmt-nonces.json'
         self.cfg = cfg
-        self._cfg_mtime_ns = self._config_mtime_ns()
+        self._cfg_mtime_ns = config_mtime_ns
 
     def reload_cfg_if_changed(self):
         """Refresh in-memory config when config.json changes on disk.
@@ -2106,7 +2126,7 @@ class Allocator:
             cfg = load_json(self.config_path)
         except (OSError, json.JSONDecodeError, TypeError):
             return False
-        self._apply_config(cfg, force_paths=False)
+        self._apply_config(cfg, force_paths=False, config_mtime_ns=mtime_ns)
         return True
 
     def registry_lock(self):
@@ -2520,6 +2540,22 @@ class Allocator:
                 record['operation_id'] = operation_id
             else:
                 record.pop('operation_id', None)
+            web_services = record.get('web_services') or []
+            if web_services and not record.get('web_results'):
+                import drlink_web_enrollment
+                plane = None
+                try:
+                    plane = RP.open_plane(self.cfg)
+                    if plane is None:
+                        return 'RECOVERY_REQUIRED: control plane unavailable for web publication recovery; preserve the journal'
+                    record['web_results'] = drlink_web_enrollment.publish(
+                        plane, machine_id, web_services, config=self.cfg,
+                        enrollment_id=enrollment_id)
+                except Exception as exc:
+                    return 'RECOVERY_REQUIRED: web publication recovery failed (%s); preserve the journal' % type(exc).__name__
+                finally:
+                    if plane is not None:
+                        _close_control_plane(plane, 'web enrollment recovery')
             try:
                 self.save_enrollment(record_path, record)
                 self.write_enrollment_transaction(path, dict(journal, phase='record_committed'))
@@ -2716,6 +2752,9 @@ class Allocator:
                     self.save_bootstrap(path, record)
                     return 200, {'status': 'approved',
                                  'fingerprint': fingerprint, 'challenge': challenge}
+        except RegistrySchemaError as exc:
+            print('allocator registration inventory error: %s' % exc, flush=True)
+            return 500, api_error('Server registration inventory is unavailable', 'REGISTRY_INVALID')
         except (ValueError, TypeError, KeyError, RuntimeError):
             return self._invalid_ticket_response()
         except OSError:
@@ -3151,16 +3190,7 @@ class Allocator:
                 active = False
                 checked = None
 
-    @staticmethod
-    def mgmt_status(client):
-        if not isinstance(client, dict):
-            return 'legacy'
-        status = client.get('mgmt_status')
-        if status in ('enrolled', 'legacy', 'revoked'):
-            return status
-        if client.get('mgmt_pubkey'):
-            return 'enrolled'
-        return 'legacy'
+    mgmt_status = staticmethod(CREG.mgmt_status)
 
     def register_mgmt_identity(self, client, payload, enrollment_secret, machine_id):
         raw = payload.get('mgmt_pubkey')
@@ -4845,7 +4875,7 @@ def make_handler(allocator):
                         # ProfileError / KeyError -> 404
                         msg = str(exc) or 'profile not found'
                         lowered = msg.lower()
-                        if 'unknown profile' in lowered or 'unavailable' in lowered:
+                        if 'unknown profile' in lowered or 'unavailable' in lowered or 'retired' in lowered:
                             self.send_json(404, api_error(msg, 'AUTH_FAILED'))
                             return
                         print('allocator profile error: %s' % exc, flush=True)
@@ -5075,7 +5105,13 @@ def make_handler(allocator):
                         return
                     if path == '/bootstrap/install-grant':
                         source = CREG.request_source_ip(self.client_address[0], self.headers)
-                        if self.path != path or allocator.entry_rate_limited(source):
+                        try:
+                            grant_payload = json.loads(body.decode('utf-8'))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            grant_payload = {}
+                        locator = grant_payload.get('locator') if isinstance(grant_payload, dict) else ''
+                        if self.path != path or allocator.entry_rate_limited(
+                                source, locator=locator if isinstance(locator, str) else ''):
                             self._send_bootstrap_headers(
                                 429, 'application/json',
                                 json.dumps(api_error('bootstrap unavailable', 'BOOTSTRAP_RATE_LIMIT')),

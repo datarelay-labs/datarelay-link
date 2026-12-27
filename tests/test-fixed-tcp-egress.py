@@ -571,6 +571,33 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
             any(row.get("decision") == EG.DECISION_DENY for row in audits), audits
         )
 
+    def test_an_address_rule_decides_after_the_name_is_resolved(self):
+        """The Network of a rule covers a relay whose destination is a name, as in the HTTP gateway."""
+        import drlink_v24 as v24
+        from drlink_control_plane import ControlPlane
+
+        for network, allowed in (("8.8.8.0/24", True), ("9.9.9.0/24", False)):
+            with self.subTest(network=network):
+                plane = ControlPlane(str(self.root))
+                try:
+                    v24.set_network_object(plane, "relay-network", type="cidr", value=network, oneshot=True, confirm=True)
+                    v24.set_access_rule(plane, "internet", "fixed-allow", mode="whitelist", source="loopback-source",
+                                        destination="relay-network", service="fixed-service", enabled=True, oneshot=True, confirm=True)
+                    plane.compile_runtime()
+                finally:
+                    plane.close()
+                self.connect_attempts.clear()
+                with socket.create_connection(("127.0.0.1", self.listen_port), timeout=5) as sock:
+                    sock.settimeout(5)
+                    answer = b""
+                    try:
+                        sock.sendall(b"hello")
+                        answer = sock.recv(5)
+                    except OSError:
+                        pass
+                self.assertEqual(answer, b"hello" if allowed else b"")
+                self.assertEqual(self.connect_attempts, [("8.8.8.8", 443, "fixed.test")] if allowed else [])
+
     def test_sqlite_policy_denies_unmatched_source_before_connect(self):
         client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         client.settimeout(20)

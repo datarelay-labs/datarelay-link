@@ -350,7 +350,8 @@ def handle_tcp_client(
             source_acquired = True
 
         decision, cfg = _authorize_fixed_tcp_isolated(state, relay_id, source_ip)
-        if decision.get("decision") != EG.DECISION_ALLOW:
+        if (decision.get("decision") != EG.DECISION_ALLOW
+                and not decision.get("address_rules")):
             EG.emit_conn_log(
                 {
                     "timestamp": EG.utc_now_iso(),
@@ -376,7 +377,7 @@ def handle_tcp_client(
         port = int(decision.get("port"))
         try:
             validated = state.dns.resolve_validated(hostname, source_ip)
-            if state.native_broker is not None:
+            if decision.get("address_rules") or state.native_broker is not None:
                 current, cfg = _authorize_fixed_tcp_isolated(
                     state, relay_id, source_ip, candidate_ips=validated)
                 approved = list(current.get("authorized_candidates") or [])

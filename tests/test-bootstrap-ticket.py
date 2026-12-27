@@ -295,6 +295,21 @@ def test_malformed_claims_do_not_bind():
         env.cleanup()
 
 
+def test_corrupt_registry_is_not_reported_as_invalid_ticket():
+    env = Env()
+    try:
+        locator, _enrollment, _record = env.issue()
+        env.registry.write_text('{"schema_version": 999, "clients": {}}\n')
+        payload = env.claim('request', locator, 'machine-a', 'host-a', MOD.MGMT.new_nonce())
+        code, result = env.allocator.request_entry_registration(payload)
+        if code != 500 or result.get('error_class') != 'REGISTRY_INVALID':
+            fail('corrupt registry reported as ticket input failure', '%s %s' % (code, result))
+            return
+        pass_('CORRUPT_REGISTRY_REPORTED_AS_SERVER_INVENTORY_FAILURE')
+    finally:
+        env.cleanup()
+
+
 def test_bind_race():
     env = Env()
     try:
@@ -1097,6 +1112,60 @@ def test_batch_ticket_issue_blocks_insecure_enrollment_directory():
         env.cleanup()
 
 
+def test_initial_enrollment_recovery_rebuilds_web_results():
+    from types import SimpleNamespace
+    from unittest import mock
+    env = Env()
+    try:
+        _locator, _enroll, issued = env.issue()
+        enrollment_id = issued.get('enrollment_id') or issued['id']
+        machine_id = 'a' * 32
+        services = env.ssh_services()
+        state = MOD.empty_registry()
+        state['clients'][machine_id] = {'hostname': 'host-a', 'services': {
+            service['id']: dict(service, remote_port=19000 + index)
+            for index, service in enumerate(services)
+        }}
+        env.allocator.save_registry(state)
+        record, record_path = env.allocator.load_enrollment(enrollment_id)
+        record['web_services'] = [{
+            'name': 'docs', 'application': 'http', 'public_scheme': 'http',
+            'hostname': 'docs.example.test', 'hostname_intent': 'explicit',
+            'local_ip': '127.0.0.1', 'local_port': 8080,
+        }]
+        env.allocator.save_enrollment(record_path, record)
+        journal = {
+            'schema_version': 1, 'phase': 'sqlite_committed',
+            'machine_id': machine_id, 'enrollment_id': enrollment_id,
+            'operation_id': None, 'request_sha256': 'a' * 64,
+            'services_sha256': hashlib.sha256(
+                MOD.canonical_json(state['clients'][machine_id]['services']).encode('utf-8')
+            ).hexdigest(), 'sqlite_prior_client': False,
+            'committed_at': MOD.utc_now_iso(),
+        }
+        env.allocator.write_enrollment_transaction(
+            env.allocator.enrollment_transaction_path(enrollment_id), journal)
+        results = [{'name': 'docs', 'scheme': 'http', 'hostname': 'docs.example.test'}]
+        fake_web = SimpleNamespace(publish=lambda *args, **kwargs: results)
+        with mock.patch.object(MOD, 'verify_sqlite_apply_authority'), \
+                mock.patch.object(env.allocator, 'enrollment_control_plane_client_exists', return_value=True), \
+                mock.patch.object(env.allocator, 'complete_bootstrap_for_enrollment', return_value=True), \
+                mock.patch.object(MOD.RP, 'open_plane', return_value=object()), \
+                mock.patch.object(MOD, '_close_control_plane'), \
+                mock.patch.dict(sys.modules, {'drlink_web_enrollment': fake_web}):
+            recovered = env.allocator.recover_initial_enrollment_transaction(machine_id, enrollment_id)
+        if not isinstance(recovered, dict) or recovered.get('recovered') is not True:
+            fail('initial enrollment web recovery result', recovered)
+            return
+        stored, _ = env.allocator.load_enrollment(enrollment_id)
+        if stored.get('web_results') != results:
+            fail('initial enrollment recovery omitted web results', stored.get('web_results'))
+            return
+        pass_('initial enrollment recovery rebuilds web publication results')
+    finally:
+        env.cleanup()
+
+
 def main():
     test_issue_stores_no_credential()
     test_secret_directory_mode_failure_blocks_use()
@@ -1106,6 +1175,7 @@ def main():
     test_secret_directory_symlink_is_rejected_without_changing_target()
     test_ticket_persistence_reports_incomplete_compensation()
     test_batch_ticket_issue_blocks_insecure_enrollment_directory()
+    test_initial_enrollment_recovery_rebuilds_web_results()
     test_ticket_of_an_earlier_version_is_unusable()
     test_compact_redaction_and_command_length()
     test_shell_safety_floor()
@@ -1113,6 +1183,7 @@ def main():
     test_redeem_bind_and_retry()
     test_expired_and_invalid()
     test_malformed_claims_do_not_bind()
+    test_corrupt_registry_is_not_reported_as_invalid_ticket()
     test_bind_race()
     test_create_race()
     test_cleanup_expired()

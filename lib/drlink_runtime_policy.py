@@ -670,6 +670,7 @@ def authorize_fixed_tcp(
         "port": None,
         "relay_name": None,
         "authorized_candidates": [],
+        "address_rules": False,
     }
     if not gen["healthy"]:
         result["reason"] = REASON_GENERATION_MISMATCH if gen["mismatch"] else REASON_DB_UNAVAILABLE
@@ -731,6 +732,7 @@ def authorize_fixed_tcp(
         admitted=admitted,
     )
     result["authorized_candidates"] = list(policy.get("authorized_candidates") or [])
+    result["address_rules"] = bool(policy.get("address_rules"))
     result["decision"] = policy["decision"]
     result["reason"] = policy["reason"]
     result["policy_generation"] = policy.get("policy_generation")

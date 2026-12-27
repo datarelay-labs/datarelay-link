@@ -20,6 +20,69 @@ PROD_QUAL_FAILS=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
+python3 - "$ROOT" <<'PY' || fail "completion notification uses real line breaks"
+import importlib.util, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("terminal_completion_notify_test", root / "tools/terminal_completion_notify.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+actual = module.notification_message("datarelay-labs/datarelay-link", "A8", "a" * 40, "done")
+expected = "Repository: datarelay-labs/datarelay-link\nWorkstream: A8\nHEAD: " + "a" * 40 + "\ndone"
+assert actual == expected and actual.count("\\n") == 0, repr(actual)
+print("PASS COMPLETION_NOTIFICATION_REAL_NEWLINES")
+PY
+
+# Coordinator check collection must be exact and complete across API pages.
+python3 - "$ROOT" <<'PY' || fail "coordinator CI reads all exact-repository checks"
+import importlib.util, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("coordinator_watch_collect_test", root / "tools/coordinator_watch_collect.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module._git_stdout = lambda worktree, args: "https://github.com/datarelay-labs/datarelay-link-fork.git"
+assert not module._origin_matches(pathlib.Path("."), "datarelay-labs/datarelay-link"), "substring repository match accepted"
+module._git_stdout = lambda worktree, args: "git@github.com:datarelay-labs/datarelay-link.git"
+assert module._origin_matches(pathlib.Path("."), "datarelay-labs/datarelay-link"), "exact SSH repository rejected"
+calls = []
+def gh(args):
+    calls.append(args[-1])
+    page = int(args[-1].rsplit("page=", 1)[1])
+    if page == 1:
+        return {"total_count": 101, "check_runs": [{"status": "completed", "conclusion": "success"}] * 100}
+    return {"total_count": 101, "check_runs": [{"status": "completed", "conclusion": "failure"}]}
+module._run_gh = gh
+doc = module._all_check_runs("datarelay-labs/datarelay-link", "a" * 40)
+assert len(doc["check_runs"]) == 101 and len(calls) == 2, (len(doc["check_runs"]), calls)
+assert module._with_check_runs("PASS", doc) == "FAIL", "101st failed check was omitted"
+print("PASS COORDINATOR_ALL_CHECK_RUNS_EXACT_ORIGIN")
+PY
+
+python3 - "$ROOT" <<'PY' || fail "unreserved intent cannot block the next effect"
+import importlib.util, json, pathlib, sys, tempfile
+from unittest import mock
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "tools"))
+spec = importlib.util.spec_from_file_location("coordinator_watch_host_test", root / "tools/coordinator_watch_host.py")
+host = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+with tempfile.TemporaryDirectory() as tmp:
+    journal = pathlib.Path(tmp) / "journal.json"
+    journal.write_text(json.dumps({"schema_version": 1, "phase": "INTENT",
+        "effect_sha256": "a" * 64, "dispatch_id": "dispatch-a", "receipt": "",
+        "kind": "NOTIFY_OWNER", "attempt_id": "attempt-a"}))
+    request = {"journal_path": journal}
+    watch = {"result": "NOTIFY_OWNER", "next_eligible_check_at": None}
+    with mock.patch.object(host, "_dispatch_id", return_value="dispatch-a"), \
+         mock.patch.object(host, "owner_notification_configured", return_value=True), \
+         mock.patch.object(host, "reserve_dispatch", return_value="reserved"), \
+         mock.patch.object(host, "send_effect", return_value={"outcome": "SUCCEEDED", "receipt": "notice-1", "level": "INFO"}), \
+         mock.patch.object(host, "finalize_dispatch", return_value="ok"), \
+         mock.patch.object(host, "_record_applied", return_value={"result": "DELIVERED"}):
+        result = host._execute_authorized(request, watch, [], {"summary": "new effect"})
+    assert result["result"] == "DELIVERED", result
+print("PASS COORDINATOR_UNRESERVED_INTENT_REPLACED")
+PY
+
 # Sticky semantics: a later PASS cannot erase a recorded FAIL, and the gate
 # file still holds exactly one line per gate.
 pq_gate DEMO FAIL

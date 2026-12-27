@@ -320,6 +320,17 @@ def keep_shared_group(fd, path) -> None:
         os.fchmod(fd, 0o640)
 
 
+def rooted(path, root):
+    """``path`` below the test root of an isolated run; unchanged without one."""
+    path = Path(path)
+    if not root:
+        return path
+    text = str(path)
+    if text.startswith("/"):
+        return Path(root + text)
+    return Path(root) / path
+
+
 def durable_replace(tmp, path):
     """os.replace() that also survives a power failure (F16).
 
