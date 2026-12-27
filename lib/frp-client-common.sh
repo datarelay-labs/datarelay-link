@@ -5590,7 +5590,12 @@ frp_client_set_lifecycle_intent() {
   PYTHONPATH="${lib_dir}${PYTHONPATH:+:$PYTHONPATH}" python3 - "$root" "$intent" <<'PY'
 import sys
 from drlink_agent_lifecycle import set_lifecycle_intent
-set_lifecycle_intent(sys.argv[2], root=sys.argv[1])
+try:
+    set_lifecycle_intent(sys.argv[2], root=sys.argv[1])
+except KeyboardInterrupt:
+    if sys.argv[2] == 'paused':
+        print('Interrupted. The Agent is paused. Run: sudo drlink system resume', file=sys.stderr)
+    raise SystemExit(130)
 PY
 }
 
@@ -5602,7 +5607,10 @@ frp_client_is_paused() {
 import sys
 from drlink_agent_lifecycle import load_lifecycle_intent
 # A record that cannot be read may say "paused": nothing is started on a guess.
-sys.exit(0 if load_lifecycle_intent(sys.argv[1]) != "running" else 1)
+try:
+    sys.exit(0 if load_lifecycle_intent(sys.argv[1]) != "running" else 1)
+except KeyboardInterrupt:
+    raise SystemExit(130)
 PY
 }
 
@@ -5715,7 +5723,10 @@ frp_client_invalidate_runtime_verification_for_restart() {
 import sys
 from drlink_v24 import invalidate_runtime_verification_for_restart
 
-invalidate_runtime_verification_for_restart(root=sys.argv[1])
+try:
+    invalidate_runtime_verification_for_restart(root=sys.argv[1])
+except KeyboardInterrupt:
+    raise SystemExit(130)
 PY
 }
 

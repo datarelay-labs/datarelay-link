@@ -209,13 +209,6 @@ class OperationalUxClosureTests(unittest.TestCase):
         start = text.index("Starting Data Relay Link Agent")
         self.assertLess(mgmt, start)
 
-    def test_state_diff_helper_semantics_clear(self):
-        text = (LIB / "frp-client-common.sh").read_text(encoding="utf-8")
-        self.assertIn("frp_state_has_no_diff()", text)
-        # Compatibility alias may remain, but primary callers should use clear name.
-        client = (ROOT / "tools" / "frp-client").read_text(encoding="utf-8")
-        self.assertIn("frp_state_has_no_diff", client)
-
     def test_legacy_pending_service_commands_not_public(self):
         for tokens in (
             ["system", "services", "apply"],

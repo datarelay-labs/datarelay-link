@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
+# What 'drlink' runs on an Agent Host for the update, the lifecycle and the
+# proxy of this Agent. Remote Services are managed with 'sudo drlink' only.
 set -euo pipefail
+trap 'exit 130' INT
 export PYTHONDONTWRITEBYTECODE=1
 
 frp_client_source_lib() {
@@ -27,68 +30,6 @@ frp_client_source_lib() {
 }
 
 frp_client_source_lib
-
-frp_state_add_payload() {
-  python3 - "$CANDIDATE_FILE" "$1" "$(frp_health_check_py)" <<'PY'
-import importlib.util, json, re, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-raw = json.loads(sys.argv[2])
-spec = importlib.util.spec_from_file_location('frp_health_check', sys.argv[3])
-HC = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(HC)
-state = json.loads(path.read_text(encoding='utf-8'))
-services = state.setdefault('services', {})
-sid = str(raw.get('id', '')).strip().lower()
-if not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,31}', sid or ''):
-    raise SystemExit('ERROR: invalid service id; use [a-z0-9][a-z0-9._-]{0,31}')
-if sid in services:
-    raise SystemExit(
-        f'ERROR: duplicate service id: {sid}\n\n'
-        'A service with this ID already exists.\n'
-        'Service IDs are lowercase and case-insensitive.'
-    )
-protocol = str(raw.get('protocol', 'tcp') or 'tcp').strip().lower()
-if protocol != 'tcp':
-    raise SystemExit('ERROR: only tcp services are supported')
-preset = str(raw.get('preset', 'custom') or 'custom').strip().lower()
-if preset not in ('ssh', 'http', 'https', 'custom'):
-    raise SystemExit('ERROR: invalid service preset')
-name = str(raw.get('name', '') or sid).strip() or sid
-if len(name) > 64 or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in name):
-    raise SystemExit('ERROR: invalid service display name')
-local_ip = str(raw.get('local_ip', '')).strip()
-if (not local_ip or len(local_ip) > 253
-        or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in local_ip)
-        or any(c in local_ip for c in ' /\\;|&$`\'"<>')):
-    raise SystemExit('ERROR: invalid target host')
-try:
-    local_port = int(str(raw.get('local_port', '')).strip())
-except Exception:
-    raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
-if local_port < 1 or local_port > 65535:
-    raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
-if len(services) >= 32:
-    raise SystemExit('ERROR: too many services')
-item = {
-    'id': sid,
-    'name': name,
-    'protocol': 'tcp',
-    'local_ip': local_ip,
-    'local_port': local_port,
-    'preset': preset,
-    'enabled': True,
-}
-if 'ssh_user' in raw:
-    raise SystemExit('ERROR: ssh_user is no longer supported')
-try:
-    HC.copy_health_check(raw, item)
-except HC.HealthCheckError as exc:
-    raise SystemExit('ERROR: %s' % exc)
-services[sid] = item
-path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-PY
-}
 
 frp_require_root() {
   if [[ ${EUID} -ne 0 && -z "${FRP_CLIENT_TEST_ROOT:-}" ]]; then
@@ -146,143 +87,6 @@ EOF
   frp_client_fetch_and_upgrade "$source" "$check_only"
 }
 
-# A draft or journal is a copy of the whole state, so it also carries the host
-# execution approval as it was then. Only the local approval command changes that
-# record: Apply keeps what the live state holds now (the caller holds the worker
-# barrier that the approval writer takes too).
-frp_keep_local_execution_approval() {
-  python3 - "$1" "$2" <<'PY'
-import json, sys
-from pathlib import Path
-current, candidate = Path(sys.argv[1]), Path(sys.argv[2])
-live = json.loads(current.read_text(encoding='utf-8')) if current.is_file() else {}
-data = json.loads(candidate.read_text(encoding='utf-8'))
-key, missing = 'execution_identity', object()
-if data.get(key, missing) == live.get(key, missing):
-    raise SystemExit(0)
-if key in live:
-    data[key] = live[key]
-else:
-    data.pop(key, None)
-candidate.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-PY
-}
-
-frp_copy_state() {
-  python3 - "$1" "$2" <<'PY'
-import json, sys
-from pathlib import Path
-src, dest = Path(sys.argv[1]), Path(sys.argv[2])
-data = json.loads(src.read_text(encoding='utf-8'))
-dest.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-PY
-}
-
-frp_client_status() {
-  local path
-  path="$(frp_client_state_path)"
-  # status is read-only: do not contact the allocator or mutate local state.
-  # Use `frp-client sync` (or apply) to reconcile released services.
-  frp_load_client_state "$path"
-  python3 - "$path" "$(frp_client_installed_frp_version)" "${FRP_CLIENT_TEST_ROOT:-}" "${FRP_SKIP_SYSTEMD:-}" "$(frp_identity_label)" "$(frp_client_installed_project_version)" "$(frp_client_installed_release_channel)" "$(frp_client_installed_source_ref)" "$(frp_client_installed_bundle_sha256)" "$(frp_client_service_status)" "$(frp_health_check_py)" <<'PY'
-import importlib.util, json, sys
-from pathlib import Path
-data = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-tested = sys.argv[2]
-test_root = sys.argv[3]
-skip_systemd = sys.argv[4]
-project_version = sys.argv[6]
-release_channel = sys.argv[7]
-source_ref = sys.argv[8]
-bundle_sha256 = sys.argv[9]
-services = data.get('services') or {}
-enabled = sum(1 for s in services.values() if s.get('enabled', True) is not False)
-disabled = len(services) - enabled
-active = sys.argv[10]
-spec = importlib.util.spec_from_file_location('frp_health_check', sys.argv[11])
-HC = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(HC)
-client_label = HC.client_status_label(active)
-allocator = 'configured' if data.get('allocator_url') else 'missing'
-print('Data Relay Link Agent Host')
-print('==========')
-print()
-print(f"Role            : Agent Host")
-print(f"Project version : {project_version}")
-print(f"Release channel : {release_channel}")
-print(f"Source ref      : {source_ref}")
-print(f"Hostname        : {data.get('hostname', '')}")
-print(f"Data Relay Link server : {data.get('frp_server', '')}:{data.get('frp_server_port', '')}")
-print(f"Allocator       : {allocator}")
-print(f"Management identity : {sys.argv[5]}")
-print(f"FRP version     : {tested}")
-print(f"Bundle SHA256   : {bundle_sha256}")
-print(f"frpc            : {active}")
-print()
-print(f"Remote Services : {enabled} enabled / {disabled} disabled")
-print()
-ordered = list(services.items())
-# One bounded, deadline-capped batch: N unreachable targets must not make
-# status wait N x timeout.
-targets = HC.target_status_labels(item for _, item in ordered)
-for (sid, item), target in zip(ordered, targets):
-    state = 'enabled' if item.get('enabled', True) is not False else 'disabled'
-    print(item.get('id') or sid)
-    if item.get('local_ip') is not None:
-        print(f"  target        : {item.get('local_ip')}:{item.get('local_port')}")
-    if item.get('remote_port') is not None:
-        print(f"  public port   : {item.get('remote_port')}")
-    print(f"  state         : {state}")
-    print(f"  health        : {HC.format_health_config(item.get('health_check'))}")
-    print(f"  AGENT         : {client_label}")
-    print(f"  TUNNEL        : {HC.tunnel_status_label(item)}")
-    print(f"  TARGET        : {target}")
-    print()
-PY
-  # Pending draft discoverability (read-only).
-  if [[ -f "$(frp_client_draft_path)" ]]; then
-    if ! frp_state_has_no_diff "$(frp_client_state_path)" "$(frp_client_draft_path)"; then
-      echo "Legacy local service draft : PRESENT"
-      echo
-      echo "Current public workflow:"
-      echo "  show remote-services"
-      echo "  system synchronize"
-      echo
-    fi
-  fi
-  frp_lifecycle_report
-  pending="$(frp_client_pending_path)"
-  if [[ -f "$pending" ]]; then
-    python3 - "$pending" <<'PY'
-import json, sys
-from pathlib import Path
-try:
-    data = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-except Exception:
-    raise SystemExit(0)
-fail = data.get('failure_class') or data.get('FAILURE_CLASS') or ''
-if fail:
-    print(f"Last failure      : {fail}")
-    print("Recovery required : yes")
-PY
-  fi
-}
-
-frp_client_list() {
-  local path
-  path="$(frp_client_state_path)"
-  # list is read-only: do not contact the allocator or mutate local state.
-  # Use `frp-client sync` (or apply) to reconcile released services.
-  frp_load_client_state "$path"
-  if [[ -f "$(frp_client_draft_path)" ]] \
-    && ! frp_state_has_no_diff "$path" "$(frp_client_draft_path)"; then
-    echo "Legacy local service draft : PRESENT"
-    echo "Current Remote Service inventory follows. Reconcile with: system synchronize"
-    echo
-  fi
-  frp_print_state_services "$path"
-}
-
 frp_client_info() {
   local path tmp server
   path="$(frp_client_state_path)"
@@ -302,177 +106,39 @@ frp_client_info() {
   rm -f "$tmp"
 }
 
-frp_client_sync() {
-  # Explicit mutation: reconcile local services and management metadata.
-  frp_load_client_state "$(frp_client_state_path)"
-  frp_acquire_client_lock || return 1
-  trap 'frp_release_client_lock' EXIT
-  frp_pending_validate || return 1
-  if [[ -f "$(frp_client_pending_path)" ]]; then
-    echo "ERROR: RECOVERY_REQUIRED: retry the original pending Apply before synchronization." >&2
-    return 1
-  fi
-  if ! frp_client_reconcile_released_services 1; then
-    return 1
-  fi
-  echo "Agent synchronization complete."
-}
+# --- Completing an Apply of an earlier release ---------------------------
+#
+# Until 2.4 this tool could change Remote Services ("Apply"). An Apply that was
+# cut off left a journal, and the Agent changes nothing while it exists. This
+# release makes no journal; it only completes one, by what the Server proves.
 
-frp_select_service_id() {
-  python3 - "$CANDIDATE_FILE" "$1" <<'PY'
+# The journal holds a copy of the whole state, so it also carries the host
+# execution approval as it was then. Only the local approval command changes that
+# record: keep what the live state holds now (the caller holds the worker
+# barrier that the approval writer takes too).
+frp_keep_local_execution_approval() {
+  python3 - "$1" "$2" <<'PY'
 import json, sys
 from pathlib import Path
-state = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-services = list((state.get('services') or {}).items())
-try:
-    idx = int(sys.argv[2])
-except Exception:
-    raise SystemExit('ERROR: invalid service number')
-if idx < 1 or idx > len(services):
-    raise SystemExit('ERROR: service number out of range')
-print(services[idx-1][0])
-PY
-}
-
-menu_add_service() {
-  local payload=""
-  frp_ux_prompt_new_service payload
-  if [[ -z "$payload" ]]; then
-    return 0
-  fi
-  if [[ "$payload" == "__FRP_USE_SERVICE_PROFILE__" ]]; then
-    local selector sid name
-    echo
-    echo "Use a Service Profile"
-    echo "====================="
-    echo
-    echo "Enter the Service Profile name or PROFILE ID from the server."
-    echo "Example: e2e240-closure-http"
-    echo
-    selector="$(read_tty "Service Profile: " "")"
-    [[ -n "$selector" ]] || {
-      echo "ERROR: Service Profile is required" >&2
-      return 0
-    }
-    sid="$(read_tty "Service ID (blank = profile default): " "")"
-    name="$(read_tty "Display name (blank = profile default): " "")"
-    frp_client_add_service_from_profile "$selector" "$sid" "$name" || return 0
-    return 0
-  fi
-  if ! frp_state_add_payload "$payload"; then
-    return 0
-  fi
-}
-
-menu_edit_service() {
-  local choice sid name host port
-  echo
-  echo "Current Remote Services:"
-  echo
-  frp_print_state_services "$CANDIDATE_FILE"
-  frp_read_step choice "Edit service number: " "" frp_ux_service_number_help || return 0
-  if ! sid="$(frp_select_service_id "$choice")"; then
-    return 0
-  fi
-  echo "Service ID ${sid} cannot be changed."
-  echo "The Service ID plus this machine's identity keeps the public port stable."
-  echo "To use a different ID, add a new service and disable this one."
-  echo
-  local meta old_name old_host old_port preset
-  meta="$(python3 - "$CANDIDATE_FILE" "$sid" <<'PY'
-import json,sys
-from pathlib import Path
-item=json.loads(Path(sys.argv[1]).read_text())['services'][sys.argv[2]]
-print(item.get('name',''))
-print(item.get('local_ip',''))
-print(item.get('local_port',''))
-print(item.get('preset','custom'))
-PY
-)"
-  old_name="$(printf '%s\n' "$meta" | sed -n '1p')"
-  old_host="$(printf '%s\n' "$meta" | sed -n '2p')"
-  old_port="$(printf '%s\n' "$meta" | sed -n '3p')"
-  preset="$(printf '%s\n' "$meta" | sed -n '4p')"
-  echo "Display name"
-  echo "  Label shown in status and connection information."
-  echo
-  frp_read_step name "Display name [${old_name}]: " "$old_name" frp_ux_display_name_help || return 0
-  frp_ux_target_host_help
-  frp_read_step host "Target host [${old_host}]: " "$old_host" frp_ux_target_host_help || return 0
-  frp_ux_target_port_help "$preset"
-  port="$(read_tty "Target port [${old_port}]: " "$old_port")"
-  maybe_warn_connectivity "$host" "$port" "TCP"
-  if ! python3 - "$CANDIDATE_FILE" "$sid" "$name" "$host" "$port" <<'PY'
-import json, re, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-sid, name, host, port = sys.argv[2:6]
-state = json.loads(path.read_text(encoding='utf-8'))
-item = state['services'][sid]
-if len(name) > 64 or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in name):
-    raise SystemExit('ERROR: invalid service display name')
-if (not host or len(host) > 253
-        or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in host)
-        or any(c in host for c in ' /\\;|&$`\'"<>')):
-    raise SystemExit('ERROR: invalid target host')
-try:
-    local_port = int(port)
-except Exception:
-    raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
-if local_port < 1 or local_port > 65535:
-    raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
-item['name'] = name.strip() or sid
-item['local_ip'] = host
-item['local_port'] = local_port
-path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-PY
-  then
-    return 0
-  fi
-}
-
-menu_enable_disable() {
-  local choice sid
-  echo
-  echo "Current Remote Services:"
-  echo
-  frp_print_state_services "$CANDIDATE_FILE"
-  frp_read_step choice "Service number: " "" frp_ux_service_number_help || return 0
-  if ! sid="$(frp_select_service_id "$choice")"; then
-    return 0
-  fi
-  if ! python3 - "$CANDIDATE_FILE" "$sid" <<'PY'
-import json, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-sid = sys.argv[2]
-state = json.loads(path.read_text(encoding='utf-8'))
-item = state['services'][sid]
-currently = item.get('enabled', True) is not False
-if currently:
-    item['enabled'] = False
-    print(f"Service {sid} will be disabled.")
-    print('The server-side public port reservation will remain.')
-    remaining = sum(1 for rec in state['services'].values() if rec.get('enabled', True) is not False)
-    if remaining == 0:
-        print('Management-only mode: no enabled services remain after apply.')
+current, candidate = Path(sys.argv[1]), Path(sys.argv[2])
+live = json.loads(current.read_text(encoding='utf-8')) if current.is_file() else {}
+data = json.loads(candidate.read_text(encoding='utf-8'))
+key, missing = 'execution_identity', object()
+if data.get(key, missing) == live.get(key, missing):
+    raise SystemExit(0)
+if key in live:
+    data[key] = live[key]
 else:
-    item['enabled'] = True
-    print(f"Service {sid} will be re-enabled.")
-path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    data.pop(key, None)
+candidate.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
 PY
-  then
-    return 0
-  fi
 }
 
-frp_apply_candidate() (
-  # The caller holds the Agent management lock. Share the software/worker
-  # barrier as well so reconciliation cannot rewrite files during Apply.
-  frp_pending_validate || return 1
-  local worker_lock worker_fd
+frp_client_recover_apply() (
+  # Shares the software/worker barrier, so that reconciliation cannot rewrite
+  # files meanwhile. A subshell: its exit closes the barrier and removes the work.
   worker_lock="$(frp_client_path /etc/frp/client-software-upgrade.lock)"
-  frp_require_safe_write_path "$worker_lock" || return 1
+  frp_require_safe_write_path "$worker_lock" || exit 1
   # Bash 3.2 (macOS) has no `{var}` descriptor allocation: pick the first free
   # numbered fd >= 10. `command true` keeps a bad-fd redirection non-fatal.
   worker_fd=10
@@ -483,9 +149,9 @@ frp_apply_candidate() (
     fi
     break
   done
-  ((worker_fd < 256)) || return 1
-  eval "exec ${worker_fd}>>\"\$worker_lock\"" || return 1
-  chmod 0600 "$worker_lock" || return 1
+  ((worker_fd < 256)) || exit 1
+  eval "exec ${worker_fd}>>\"\$worker_lock\"" || exit 1
+  chmod 0600 "$worker_lock" || exit 1
   if ! python3 - "$worker_fd" <<'PYWORKER'
 import fcntl, sys
 try:
@@ -494,595 +160,166 @@ except BlockingIOError:
     raise SystemExit(1)
 PYWORKER
   then
-    echo "ERROR: Agent lifecycle reconciliation is running; retry Apply." >&2
-    return 1
+    echo "ERROR: Agent lifecycle reconciliation is running; run this again." >&2
+    exit 1
   fi
-  frp_apply_candidate_locked
+  work="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$work"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  frp_client_recover_apply_locked
 )
 
-frp_apply_candidate_locked() {
-  local current candidate recovery_phase="" recovery_operation="" recovery_info="" legacy_journal_status=""
+frp_client_recovery_stopped() {
+  echo "ERROR: RECOVERY_REQUIRED: $1; the record of the interrupted change is kept." >&2
+  frp_emit_failure_class RECOVERY_REQUIRED
+  return 1
+}
+
+frp_client_state_value() {
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get(sys.argv[2]) or "")' "$1" "$2"
+}
+
+frp_client_recover_apply_locked() {
+  local current candidate="$work/candidate.json" allocated="$work/allocated.json" meta="$work/meta.json"
+  local status info operation phase prior allocator_url machine_id hostname_value host_id token transport
   current="$(frp_client_state_path)"
-  candidate="$CANDIDATE_FILE"
-  frp_pending_validate || return 1
-  # An older release's journal has no original candidate to resume; clear it
-  # only when the local state proves it complete, otherwise keep it below.
-  legacy_journal_status="$(frp_pending_recover_legacy)" || return 1
-  [[ "$legacy_journal_status" == PENDING_JOURNAL_NONE ]] || echo "$legacy_journal_status" >&2
-  if [[ -f "$(frp_client_pending_path)" ]]; then
-    recovery_info="$(frp_pending_resume "$current" "$candidate")" || return 1
-    read -r recovery_operation recovery_phase <<<"$recovery_info"
-    [[ -n "$recovery_operation" && -n "$recovery_phase" ]] || return 1
-    if [[ "$(frp_identity_status)" != enrolled ]]; then
-      echo "ERROR: RECOVERY_REQUIRED: pending Apply requires existing authenticated Agent identity; preserve journal." >&2
-      return 1
-    fi
-    echo "Recovering the original pending Apply using current signed Server authority."
-  fi
-  frp_keep_local_execution_approval "$current" "$candidate" || return 1
-  if [[ -z "$recovery_phase" && -f "$current" ]]; then
-    if [[ ! -f "$(frp_client_access_path)" ]]; then
-      frp_regenerate_access_from_state || true
-    fi
-    if [[ ! -f "$(frp_client_toml_path)" ]]; then
-      local rec_token="" rec_backup=""
-      rec_backup="$(frp_latest_backup_dir || true)"
-      if [[ -n "$rec_backup" && -f "$rec_backup/frpc.toml" ]]; then
-        rec_token="$(frp_token_from_toml_file "$rec_backup/frpc.toml" || true)"
-      fi
-      if [[ -n "$rec_token" ]]; then
-        frp_regenerate_toml_from_state "$rec_token" || true
-      fi
-    fi
-  fi
-  if [[ -z "$recovery_phase" ]] && frp_state_has_no_diff "$current" "$candidate"; then
-    echo "No pending changes."
+  # A journal of a release before the original candidate was recorded: cleared
+  # only when the local state proves that the change was complete.
+  status="$(frp_pending_recover_legacy)" || return 1
+  if [[ "$status" == PENDING_JOURNAL_RECOVERED* ]]; then
+    echo "$status" >&2
+    echo "The interrupted change was already complete."
     return 0
   fi
-  # Zero enabled services is a legitimate management-only client state.
-  echo
-  frp_state_diff "$current" "$candidate" || true
-  frp_ux_print_apply_summary "$current" "$candidate"
-  if python3 - "$candidate" <<'PY'
-import json, sys
-from pathlib import Path
-state = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-services = state.get("services") or {}
-enabled = [
-    1
-    for rec in services.values()
-    if isinstance(rec, dict) and rec.get("enabled", True) is not False
-]
-raise SystemExit(0 if enabled else 1)
-PY
-  then
-    :
-  else
-    echo "Management-only mode: no enabled services remain after apply."
+  frp_pending_extract_candidate "$candidate" || return 1
+  CANDIDATE_FILE="$candidate"
+  frp_load_client_state "$current" || return 1
+  info="$(frp_pending_resume "$current" "$candidate")" || return 1
+  read -r operation phase <<<"$info"
+  [[ -n "$operation" && -n "$phase" ]] || return 1
+  if [[ "$(frp_identity_status)" != enrolled ]]; then
+    frp_client_recovery_stopped "completing the change needs the existing authenticated Agent identity"
+    return 1
   fi
+  frp_keep_local_execution_approval "$current" "$candidate" || return 1
+  echo "Completing the interrupted change with what the Server confirms now."
 
-  local change_class ident_status auth_mode="enrollment"
-  change_class="$(frp_state_change_class "$current" "$candidate")"
-  [[ -z "$recovery_phase" ]] || change_class=runtime
-  ident_status="$(frp_identity_status)"
-  if [[ "$change_class" == runtime ]]; then
-    if [[ "$ident_status" == enrolled ]]; then
-      echo "Authentication: existing Agent identity"
-    elif [[ "$ident_status" == corrupt ]]; then
-      echo "ERROR: this Agent's management identity is unusable." >&2
-      echo "Create a new Enrollment Code on the Data Relay Link server with sudo drlink set enrollment manual," >&2
-      echo "then re-enroll this Agent. Do not overwrite the damaged identity file automatically." >&2
-      return 1
-    else
-      echo "This is an existing Agent without a management identity."
-      echo "A one-time Enrollment Code is required to establish trust."
-      echo "Future configuration changes will not require an Enrollment Code."
-      echo "Authentication: one-time Enrollment Code"
-    fi
-    echo
-  fi
-  if [[ -z "${FRP_CLIENT_CANDIDATE:-}" ]]; then
-    if ! frp_confirm_yes "Continue? [Y/n]: "; then
-      echo "Apply cancelled."
-      return 0
-    fi
-  fi
-
-  if [[ "$change_class" == local ]]; then
-    frp_apply_local_metadata "$current" "$candidate"
-    return $?
-  fi
-
-  if [[ -z "$recovery_phase" ]]; then
-    if ! frp_client_reconcile_released_services; then
-      echo "ERROR: cannot apply because Agent synchronization failed." >&2
-      return 1
-    fi
-    if frp_state_has_no_diff "$current" "$candidate"; then
-      echo "No pending changes."
-      return 0
-    fi
-    change_class="$(frp_state_change_class "$current" "$candidate")"
-    if [[ "$change_class" == local ]]; then
-      frp_apply_local_metadata "$current" "$candidate"
-      return $?
-    fi
-    if [[ "$change_class" == none ]]; then
-      echo "No pending changes."
-      return 0
-    fi
-
-    if ! frp_lifecycle_recover; then
-      if [[ ! -f "$(frp_client_toml_path)" ]] && [[ "$(frp_identity_status)" == enrolled ]]; then
-        echo "ERROR: local runtime configuration is incomplete and cannot be repaired automatically." >&2
-        frp_emit_failure_class RECOVERY_REQUIRED
-        return 1
-      fi
-    fi
-
-  fi  # Fresh Apply only: recovery must not prune or rewrite original intent.
-
-  local enroll_id="" enroll_secret=""
-  if [[ "$ident_status" == enrolled ]]; then
-    auth_mode="identity"
-    echo
-    echo "Authenticating Agent..."
-  else
-    echo
-    frp_ux_enrollment_help
-    prompt_secret "Enrollment Code: " FRP_ENROLLMENT_CODE
-    if [[ "$FRP_ENROLLMENT_CODE" != *.* ]]; then
-      echo "ERROR: invalid enrollment code format" >&2
-      unset FRP_ENROLLMENT_CODE
-      return 1
-    fi
-    enroll_id="${FRP_ENROLLMENT_CODE%%.*}"
-    enroll_secret="${FRP_ENROLLMENT_CODE#*.}"
-    unset FRP_ENROLLMENT_CODE
-    if ! frp_identity_ensure; then
-      return 1
-    fi
-    echo "Authenticating Agent..."
-  fi
-  echo "Applying configuration..."
-
-  local work allocated meta token server port host_id machine_id hostname_value allocator_url
-  local ciphertext backup local_rollback="N/A" server_rollback="N/A" restore_needed=0
-  local operation_id recovery_mode=0
-  if [[ -n "$recovery_phase" ]]; then
-    operation_id="$recovery_operation"
-    recovery_mode=1
-  else
-    operation_id="$(python3 - <<'PY'
-import secrets
-print(secrets.token_hex(16))
-PY
-)"
-  fi
-  export FRP_CLIENT_OPERATION_ID="$operation_id"
-  work="$(mktemp -d)"
-  allocated="$work/allocated.json"
-  meta="$work/meta.json"
-  local prior_authority_sha256=""
-  if [[ "$recovery_mode" == 0 ]]; then
-  python3 - "$candidate" "$current" <<'PY'
-import json,sys
-from pathlib import Path
-cand=json.loads(Path(sys.argv[1]).read_text())
-cur=json.loads(Path(sys.argv[2]).read_text())
-for key in ('allocator_url','frp_server','frp_server_port','hostname','machine_id','host_id','public_hostname'):
-    if key in cur and key not in cand:
-        cand[key] = cur[key]
-    elif key in cur:
-        cand.setdefault(key, cur.get(key))
-Path(sys.argv[1]).write_text(json.dumps(cand, indent=2, sort_keys=True)+'\n', encoding='utf-8')
-PY
-    allocator_url="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["allocator_url"])' "$candidate")"
-    machine_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["machine_id"])' "$candidate")"
-    hostname_value="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["hostname"])' "$candidate")"
-    if [[ "$auth_mode" == identity ]]; then
-      local preflight_rc=0
-      frp_enroll_services "$allocator_url" "" "" \
-        "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" identity 3 \
-        || preflight_rc=$?
-      if [[ "$preflight_rc" -eq 2 ]]; then
-        # A revoked identity must follow the established explicit re-enrollment
-        # flow below; it cannot authorize a read-only CAS preflight.
-        prior_authority_sha256=""
-      elif [[ "$preflight_rc" -ne 0 ]]; then
-        rm -rf "$work"
-        unset FRP_CLIENT_OPERATION_ID
-        echo "ERROR: RECOVERY_REQUIRED: could not capture prior Server authority; Apply was not sent." >&2
-        return 1
-      else
-        prior_authority_sha256="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("prior_authority_sha256", ""))' "$meta")"
-        [[ "$prior_authority_sha256" =~ ^[0-9a-f]{64}$ ]] || {
-          rm -rf "$work"
-          unset FRP_CLIENT_OPERATION_ID
-          echo "ERROR: RECOVERY_REQUIRED: preflight omitted the prior authority digest; Apply was not sent." >&2
-          return 1
-        }
-      fi
-    fi
-    if ! frp_pending_write prepare "$operation_id" pending "" "$prior_authority_sha256"; then
-      rm -rf "$work"
-      unset FRP_CLIENT_OPERATION_ID
-      return 1
-    fi
-    if ! frp_client_test_hook AFTER_PREPARE; then
-      rm -rf "$work"
-      unset enroll_secret FRP_CLIENT_OPERATION_ID || true
-      frp_emit_failure_class RECOVERY_REQUIRED
-      return 1
-    fi
-  fi
-
-  allocator_url="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["allocator_url"])' "$candidate")"
-  machine_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["machine_id"])' "$candidate")"
-  hostname_value="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["hostname"])' "$candidate")"
-  host_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["host_id"])' "$candidate")"
-  if [[ "$recovery_mode" == 1 ]]; then
-    prior_authority_sha256="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("prior_authority_sha256", ""))' "$(frp_client_pending_path)")"
-  fi
+  export FRP_CLIENT_OPERATION_ID="$operation"
+  allocator_url="$(frp_client_state_value "$candidate" allocator_url)"
+  machine_id="$(frp_client_state_value "$candidate" machine_id)"
+  hostname_value="$(frp_client_state_value "$candidate" hostname)"
+  host_id="$(frp_client_state_value "$candidate" host_id)"
+  prior="$(frp_client_state_value "$(frp_client_pending_path)" prior_authority_sha256)"
 
   local enroll_rc=0
-  frp_enroll_services "$allocator_url" "$enroll_id" "$enroll_secret" \
-    "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" "$auth_mode" "$recovery_mode" "" \
-    "$prior_authority_sha256" \
+  frp_enroll_services "$allocator_url" "" "" "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" identity 1 \
     || enroll_rc=$?
-  if [[ "$recovery_mode" == 1 && "$enroll_rc" -eq 4 ]]; then
+  if [[ "$enroll_rc" -eq 4 ]]; then
     # The signed read-only query proved the original Server generation is
     # still current. Replay the same operation only with mutation-time CAS.
     enroll_rc=0
-    frp_enroll_services "$allocator_url" "$enroll_id" "$enroll_secret" \
-      "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" identity 0 "" \
-      "$prior_authority_sha256" || enroll_rc=$?
-  fi
-  if [[ "$recovery_mode" == 0 && "$enroll_rc" -eq 2 && "$auth_mode" == identity ]]; then
-    echo "ERROR: this Agent's management identity has been revoked." >&2
-    echo "Run the server enrollment command to create a new Enrollment Code," >&2
-    echo "then re-enroll this Agent." >&2
-    if [[ -z "${FRP_ENROLLMENT_CODE:-}" && -n "${FRP_CLIENT_CANDIDATE:-}" ]]; then
-      rm -rf "$work"
-      unset enroll_secret FRP_CLIENT_OPERATION_ID || true
-      frp_pending_clear || return 1
-      frp_emit_failure_class MANAGEMENT_IDENTITY
-      return 1
-    fi
-    echo
-    echo "A one-time Enrollment Code is required to re-establish trust."
-    echo "Future configuration changes will not require an Enrollment Code."
-    echo
-    frp_ux_enrollment_help
-    prompt_secret "Enrollment Code: " FRP_ENROLLMENT_CODE
-    if [[ "$FRP_ENROLLMENT_CODE" != *.* ]]; then
-      echo "ERROR: invalid enrollment code format" >&2
-      unset FRP_ENROLLMENT_CODE
-      rm -rf "$work"
-      unset enroll_secret FRP_CLIENT_OPERATION_ID || true
-      frp_emit_failure_class MANAGEMENT_IDENTITY
-      return 1
-    fi
-    enroll_id="${FRP_ENROLLMENT_CODE%%.*}"
-    enroll_secret="${FRP_ENROLLMENT_CODE#*.}"
-    unset FRP_ENROLLMENT_CODE
-    auth_mode="enrollment"
-    echo "Authenticating Agent..."
-    echo "Applying configuration..."
-    enroll_rc=0
-    frp_enroll_services "$allocator_url" "$enroll_id" "$enroll_secret" \
-      "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" "$auth_mode" \
-      || enroll_rc=$?
+    frp_enroll_services "$allocator_url" "" "" "$machine_id" "$hostname_value" "$candidate" "$allocated" "$meta" identity 0 \
+      "$prior" || enroll_rc=$?
   fi
   if [[ "$enroll_rc" -ne 0 ]]; then
-    rm -rf "$work"
-    unset enroll_secret FRP_CLIENT_OPERATION_ID || true
-    if [[ "$recovery_mode" == 0 && "$enroll_rc" -eq 3 ]]; then
-      frp_pending_clear || return 1
-      echo "ERROR: Server rejected Apply before mutation; local configuration was not changed." >&2
-      frp_emit_failure_class SERVER_MUTATION_FAILED
-    else
-      echo "ERROR: RECOVERY_REQUIRED: Server outcome is unverified; preserve pending Apply and original candidate." >&2
-      frp_emit_failure_class RECOVERY_REQUIRED
-    fi
+    frp_client_recovery_stopped "the Server did not confirm the interrupted change"
+    return 1
+  fi
+  if [[ "$phase" != local_commit ]] && ! frp_pending_write server_mutation "$operation" "$allocated"; then
+    frp_client_recovery_stopped "the confirmed change could not be recorded"
     return 1
   fi
   if ! frp_client_test_hook AFTER_SERVER_MUTATION; then
-    # Emit the failure class before any best-effort bookkeeping. Under set -e,
-    # a failing pending-marker write must not abort before FAILURE_CLASS is
-    # reported (lifecycle tests and operators both depend on the marker).
-    echo "ERROR: apply interrupted after the server accepted the change; local configuration was not changed." >&2
-    echo "The server reservation is preserved. Retry Apply to reconcile." >&2
-    frp_emit_failure_class FAILED_WITH_RESERVATION_PRESERVED
-    if [[ "$recovery_phase" != local_commit ]]; then
-      frp_pending_write server_mutation "$operation_id" ok "$allocated" || true
-    fi
-    rm -rf "$work"
-    unset enroll_secret FRP_CLIENT_OPERATION_ID || true
-    echo "LOCAL_ROLLBACK=PASS"
-    echo "SERVER_ROLLBACK=N/A"
-    return 1
-  fi
-  if [[ "$recovery_phase" != local_commit ]] && ! frp_pending_write server_mutation "$operation_id" ok "$allocated"; then
-    rm -rf "$work"
-    unset enroll_secret FRP_CLIENT_OPERATION_ID
-    frp_emit_failure_class RECOVERY_REQUIRED
-    return 1
-  fi
-  server="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["frp_server"])' "$meta")"
-  port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["frp_server_port"])' "$meta")"
-  ciphertext="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("token_ciphertext") or "")' "$meta")"
-  if [[ -n "$ciphertext" ]]; then
-    if ! token="$(frp_decrypt_token "$ciphertext" "$enroll_secret")"; then
-      echo "ERROR: token decryption failed; local configuration was not changed." >&2
-      if frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-        "$machine_id" "$hostname_value" "$current" "$auth_mode" "$meta"; then
-        server_rollback="PASS"
-      else
-        server_rollback="FAIL"
-      fi
-      rm -rf "$work"
-      unset enroll_secret token FRP_CLIENT_OPERATION_ID
-      echo "LOCAL_ROLLBACK=PASS"
-      echo "SERVER_ROLLBACK=${server_rollback}"
-      if [[ "$server_rollback" != "PASS" ]]; then
-        echo "WARNING: server registry may not match local configuration. Reconcile with a new enrollment." >&2
-        frp_emit_failure_class RECOVERY_REQUIRED
-      else
-        frp_pending_clear
-        frp_emit_failure_class CONFIG_GENERATION_FAILED
-      fi
-      return 1
-    fi
-  else
-    if ! token="$(frp_read_existing_token)"; then
-      echo "ERROR: existing FRP client configuration is missing the FRP token; re-enroll this client." >&2
-      if frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-        "$machine_id" "$hostname_value" "$current" "$auth_mode" "$meta"; then
-        server_rollback="PASS"
-      else
-        server_rollback="FAIL"
-      fi
-      rm -rf "$work"
-      unset enroll_secret FRP_CLIENT_OPERATION_ID
-      echo "LOCAL_ROLLBACK=PASS"
-      echo "SERVER_ROLLBACK=${server_rollback}"
-      if [[ "$server_rollback" != "PASS" ]]; then
-        echo "WARNING: server registry may not match local configuration. Reconcile with a new enrollment." >&2
-        frp_emit_failure_class RECOVERY_REQUIRED
-      else
-        frp_pending_clear
-        frp_emit_failure_class CONFIG_GENERATION_FAILED
-      fi
-      return 1
-    fi
-  fi
-
-  python3 - "$candidate" "$server" "$port" "$meta" <<'PY'
-import json,sys
-from pathlib import Path
-p=Path(sys.argv[1])
-s=json.loads(p.read_text())
-s['frp_server']=sys.argv[2]
-s['frp_server_port']=int(sys.argv[3])
-meta=json.loads(Path(sys.argv[4]).read_text())
-transport=str(meta.get('frp_transport') or s.get('frp_transport') or 'tcp').strip().lower() or 'tcp'
-if transport not in ('tcp', 'wss'):
-    raise SystemExit('ERROR: allocator returned an unsupported FRP transport')
-s['frp_transport']=transport
-if 'public_hostname' in meta:
-    alias=str(meta.get('public_hostname') or '').strip()
-    if alias:
-        s['public_hostname']=alias
-    else:
-        s.pop('public_hostname', None)
-p.write_text(json.dumps(s, indent=2, sort_keys=True)+'\n')
-PY
-  if ! frp_merge_ports_into_state "$candidate" "$allocated"; then
-    echo "ERROR: allocator response could not be merged; local configuration was not changed." >&2
-    frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-      "$machine_id" "$hostname_value" "$current" "$auth_mode" "$meta" || true
-    rm -rf "$work"
-    unset enroll_secret token FRP_CLIENT_OPERATION_ID
-    frp_emit_failure_class SERVER_MUTATION_FAILED
+    frp_client_recovery_stopped "the change was interrupted before the local configuration was written"
     return 1
   fi
 
-  if ! frp_client_test_hook BEFORE_STATE_COMMIT; then
-    echo "ERROR: apply stopped before local state commit; previous local configuration was kept." >&2
-    echo "The server reservation is preserved. Retry Apply to reconcile." >&2
-    frp_emit_failure_class FAILED_WITH_RESERVATION_PRESERVED
-    rm -rf "$work"
-    unset enroll_secret token FRP_CLIENT_OPERATION_ID || true
-    echo "LOCAL_ROLLBACK=PASS"
-    echo "SERVER_ROLLBACK=N/A"
-    return 1
-  fi
-
-  local tmp_toml tmp_access tmp_state enabled_list transport
-  tmp_toml="$work/frpc.toml"
-  tmp_access="$work/access-info.txt"
-  tmp_state="$work/client-state.json"
-  enabled_list="$work/enabled.json"
-  frp_enabled_services_list "$candidate" >"$enabled_list"
-  transport="$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1],encoding="utf-8")).get("frp_transport") or "tcp"))' "$candidate")"
-  if ! frp_client_test_hook CONFIG_GENERATION; then
-    echo "ERROR: generated frpc configuration failed verification." >&2
-    if frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-      "$machine_id" "$hostname_value" "$current" "$auth_mode" "$meta"; then
-      server_rollback="PASS"
-      frp_pending_clear
-      frp_emit_failure_class CONFIG_GENERATION_FAILED
-    else
-      server_rollback="FAIL"
-      frp_emit_failure_class RECOVERY_REQUIRED
-    fi
-    rm -rf "$work"
-    unset enroll_secret token FRP_CLIENT_OPERATION_ID
-    echo "LOCAL_ROLLBACK=PASS"
-    echo "SERVER_ROLLBACK=${server_rollback}"
-    if [[ "$server_rollback" != "PASS" ]]; then
-      echo "WARNING: server registry may not match local configuration. Reconcile with a new enrollment." >&2
-    fi
-    return 1
-  fi
-  render_frpc_toml "$tmp_toml" "$server" "$port" "$token" "$host_id" "$enabled_list" "$transport"
-  if ! frp_client_verify_config "$tmp_toml"; then
-    echo "ERROR: generated frpc configuration failed verification." >&2
-    if frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-      "$machine_id" "$hostname_value" "$current" "$auth_mode" "$meta"; then
-      server_rollback="PASS"
-      frp_pending_clear
-      frp_emit_failure_class CONFIG_GENERATION_FAILED
-    else
-      server_rollback="FAIL"
-      frp_emit_failure_class RECOVERY_REQUIRED
-    fi
-    rm -rf "$work"
-    unset enroll_secret token FRP_CLIENT_OPERATION_ID
-    echo "LOCAL_ROLLBACK=PASS"
-    echo "SERVER_ROLLBACK=${server_rollback}"
-    if [[ "$server_rollback" != "PASS" ]]; then
-      echo "WARNING: server registry may not match local configuration. Reconcile with a new enrollment." >&2
-    fi
-    return 1
-  fi
-  render_access_info "$tmp_access" "$server" "$candidate"
-  frp_copy_state "$candidate" "$tmp_state"
-  frp_state_has_secrets "$tmp_state" || {
-    echo "ERROR: refusing to write client-state containing secrets" >&2
-    rm -rf "$work"
-    unset enroll_secret token FRP_CLIENT_OPERATION_ID
-    frp_emit_failure_class LOCAL_STATE_WRITE_FAILED
+  token="$(frp_read_existing_token)" || {
+    frp_client_recovery_stopped "the FRP token of this Agent is missing; restore frpc.toml or enroll this Agent again"
     return 1
   }
-
-  backup="$(frp_backup_client_files)"
-  if ! frp_client_test_hook BEFORE_CONFIG_REPLACE; then
-    echo "ERROR: apply stopped before replacing runtime files; previous configuration was kept." >&2
-    rm -rf "$work"
-    unset enroll_secret token FRP_CLIENT_OPERATION_ID
-    echo "LOCAL_ROLLBACK=PASS"
-    echo "SERVER_ROLLBACK=N/A"
-    frp_emit_failure_class FAILED_WITH_RESERVATION_PRESERVED
-    return 1
-  fi
-  if ! frp_pending_write local_commit "$operation_id" ok; then
-    rm -rf "$work"
-    unset enroll_secret token FRP_CLIENT_OPERATION_ID
-    frp_emit_failure_class RECOVERY_REQUIRED
-    return 1
-  fi
-  if ! frp_atomic_copy_file "$(frp_client_toml_path)" "$tmp_toml" 0600 \
-    || ! frp_atomic_copy_file "$(frp_client_access_path)" "$tmp_access" 0644 \
-    || ! frp_atomic_write_json_file "$(frp_client_state_path)" "$tmp_state" 0600; then
-    echo "ERROR: failed to write local Agent state; previous readable state was kept." >&2
-    if [[ "$recovery_mode" == 1 ]]; then
-      frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
-      rm -rf "$work"
-      unset enroll_secret token FRP_CLIENT_OPERATION_ID
-      frp_emit_failure_class RECOVERY_REQUIRED
-      return 1
-    fi
-    frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
-    if frp_restore_client_files "$backup"; then
-      local_rollback=PASS
-    else
-      local_rollback=FAIL
-    fi
-    rm -rf "$work"
-    unset enroll_secret token FRP_CLIENT_OPERATION_ID
-    echo "LOCAL_ROLLBACK=${local_rollback}"
-    echo "SERVER_ROLLBACK=N/A"
-    frp_emit_failure_class LOCAL_STATE_WRITE_FAILED
-    return 1
-  fi
-
-  local enabled_count
-  enabled_count="$(python3 - "$candidate" <<'PY'
+  if ! python3 - "$candidate" "$meta" <<'PY'
 import json, sys
 from pathlib import Path
-state = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
-print(sum(1 for rec in (state.get('services') or {}).values() if rec.get('enabled', True) is not False))
+p = Path(sys.argv[1])
+s, meta = json.loads(p.read_text()), json.loads(Path(sys.argv[2]).read_text())
+transport = str(meta.get('frp_transport') or s.get('frp_transport') or 'tcp').strip().lower() or 'tcp'
+if transport not in ('tcp', 'wss'):
+    raise SystemExit('ERROR: allocator returned an unsupported FRP transport')
+s.update(frp_server=meta['frp_server'], frp_server_port=int(meta['frp_server_port']), frp_transport=transport)
+if 'public_hostname' in meta:
+    alias = str(meta.get('public_hostname') or '').strip()
+    s.pop('public_hostname', None)
+    if alias:
+        s['public_hostname'] = alias
+p.write_text(json.dumps(s, indent=2, sort_keys=True) + '\n')
 PY
-)"
-  if [[ "$enabled_count" -eq 0 ]]; then
-    if ! frp_client_stop; then
-      restore_needed=1
-    fi
-  elif ! frp_client_restart; then
-    restore_needed=1
-  else
-    PROXY_NAMES=()
-    while IFS= read -r _frp_proxy_name; do
-      [[ -n "$_frp_proxy_name" ]] && PROXY_NAMES+=("$_frp_proxy_name")
-    done < <(SERVICES_FILE="$enabled_list" proxy_names_from_services "$host_id")
-    if ! frp_client_wait_proxies ${PROXY_NAMES[@]+"${PROXY_NAMES[@]}"}; then
-      restore_needed=1
-    fi
+  then
+    frp_client_recovery_stopped "the answer of the Server cannot be used"
+    return 1
   fi
-
-  if [[ "$restore_needed" == "1" ]]; then
-    if [[ "$recovery_mode" == 1 ]]; then
-      frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
-      rm -rf "$work"
-      unset enroll_secret token FRP_CLIENT_OPERATION_ID
-      echo "ERROR: RECOVERY_REQUIRED: recovered runtime could not be verified; preserve journal and current configuration." >&2
-      frp_emit_failure_class RECOVERY_REQUIRED
-      return 1
-    fi
-    echo "ERROR: activation failed; restoring previous local configuration." >&2
-    local stopped=0
-    if frp_client_stop; then stopped=1; fi
-    if frp_restore_client_files "$backup"; then
-      local_rollback="PASS"
-    else
-      local_rollback="FAIL"
-    fi
-    if [[ "$stopped" == 1 && "$local_rollback" == PASS ]] &&
-      frp_compensate_previous "$allocator_url" "$enroll_id" "$enroll_secret" \
-        "$machine_id" "$hostname_value" "$backup/client-state.json" "$auth_mode" "$meta"; then
-      server_rollback="PASS"
-      # A previously management-only state must remain stopped.
-      if [[ "$(python3 -c 'import json,sys; print(sum(v.get("enabled", True) is not False for v in json.load(open(sys.argv[1]))["services"].values()))' "$current")" != 0 ]]; then
-        if ! frp_client_restart; then
-          local_rollback="FAIL"
-          frp_client_stop || true
-        fi
-      fi
-    else
-      server_rollback="FAIL"
-      frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
-    fi
-    rm -rf "$work"
-    unset enroll_secret token FRP_CLIENT_OPERATION_ID
-    echo "LOCAL_ROLLBACK=${local_rollback}"
-    echo "SERVER_ROLLBACK=${server_rollback}"
-    if [[ "$local_rollback" != "PASS" ]]; then
-      frp_emit_failure_class ROLLBACK_FAILED
-    elif [[ "$server_rollback" != "PASS" ]]; then
-      echo "WARNING: server registry may not match local configuration. Reconcile with a new enrollment." >&2
-      frp_emit_failure_class RECOVERY_REQUIRED
-    else
-      frp_pending_clear
-      frp_emit_failure_class FRPC_RESTART_FAILED
-    fi
+  transport="$(frp_client_state_value "$candidate" frp_transport)"
+  if ! frp_merge_ports_into_state "$candidate" "$allocated" ||
+      ! frp_enabled_services_list "$candidate" >"$work/enabled.json" ||
+      ! render_frpc_toml "$work/frpc.toml" "$(frp_client_state_value "$candidate" frp_server)" \
+        "$(frp_client_state_value "$candidate" frp_server_port)" "$token" "$host_id" "$work/enabled.json" "$transport" ||
+      ! frp_client_verify_config "$work/frpc.toml" ||
+      ! render_access_info "$work/access-info.txt" "$(frp_client_state_value "$candidate" frp_server)" "$candidate" ||
+      ! frp_state_has_secrets "$candidate"; then
+    frp_client_recovery_stopped "the configuration of the change could not be prepared; the local files were not changed"
+    return 1
+  fi
+  if ! frp_backup_client_files >/dev/null || ! frp_pending_write local_commit "$operation"; then
+    frp_client_recovery_stopped "the local files could not be saved first; they were not changed"
+    return 1
+  fi
+  if ! frp_atomic_copy_file "$(frp_client_toml_path)" "$work/frpc.toml" 0600 ||
+      ! frp_atomic_copy_file "$(frp_client_access_path)" "$work/access-info.txt" 0644 ||
+      ! frp_atomic_write_json_file "$current" "$candidate" 0600; then
+    frp_client_recovery_stopped "the local files could not be written; the ones before are in $(frp_client_backup_dir)"
     return 1
   fi
 
-  if [[ "$recovery_mode" == 1 ]]; then
-    # Detect changes while the recovered runtime was being activated.
-    # This is a second observation, not a distributed transaction/lease.
-    local recheck_error="" recheck_rc=0 recheck_prior_ack=0
-    frp_enroll_services "$allocator_url" "" "" "$machine_id" "$hostname_value" \
-      "$candidate" "$work/recheck-allocated.json" "$work/recheck-meta.json" identity 1 \
-      || recheck_rc=$?
-    if [[ "$recheck_rc" -eq 4 ]]; then
-      # A no-op Server mutation can legitimately leave the same generation as
-      # the saved ACK (for example, changing only a disabled service). Accept
-      # this receipt only when the current signed generation is byte-for-byte
-      # the generation acknowledged by this Apply.
-      if python3 - "$meta" "$work/recheck-meta.json" <<'PYACK'
+  if ! frp_client_run_recovered_services "$host_id" "$work/enabled.json"; then
+    frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
+    frp_client_recovery_stopped "the Agent does not run with the completed change"
+    return 1
+  fi
+  if ! frp_client_recovery_still_confirmed; then
+    frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
+    frp_client_recovery_stopped "the Server changed what it holds for this Host meanwhile"
+    return 1
+  fi
+  frp_pending_clear || return 1
+  echo "The interrupted change is complete."
+}
+
+frp_client_run_recovered_services() {
+  local host_id="$1" enabled="$2" name names=()
+  if [[ "$(frp_count_enabled_services "$(frp_client_state_path)")" -eq 0 ]]; then
+    frp_client_stop
+    return
+  fi
+  frp_client_restart || return 1
+  ! frp_client_is_paused || return 0
+  while IFS= read -r name; do
+    [[ -n "$name" ]] && names+=("$name")
+  done < <(SERVICES_FILE="$enabled" proxy_names_from_services "$host_id")
+  frp_client_wait_proxies ${names[@]+"${names[@]}"}
+}
+
+frp_client_recovery_still_confirmed() {
+  # A second observation after the runtime was started, not a distributed lease.
+  local rc=0
+  frp_enroll_services "$allocator_url" "" "" "$machine_id" "$hostname_value" "$candidate" \
+    "$work/recheck-allocated.json" "$work/recheck-meta.json" identity 1 || rc=$?
+  if [[ "$rc" -eq 4 ]]; then
+    # A no-op Server mutation can legitimately leave the same generation as
+    # the saved ACK (for example, changing only a disabled service). Accept
+    # this receipt only when the current signed generation is byte-for-byte
+    # the generation acknowledged by this Apply.
+    python3 - "$meta" "$work/recheck-meta.json" <<'PYACK'
 import json, re, sys
 from pathlib import Path
 ack, current = (json.loads(Path(p).read_text(encoding='utf-8')) for p in sys.argv[1:])
@@ -1094,662 +331,44 @@ if (not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected)
                ('frp_server', 'frp_server_port', 'frp_transport', 'public_hostname'))):
     raise SystemExit(1)
 PYACK
-      then
-        recheck_rc=0
-        recheck_prior_ack=1
-      fi
-    fi
-    if [[ "$recheck_rc" -ne 0 ]]; then
-      recheck_error="Server authority changed during recovered activation; signed read-only reconciliation did not verify (code ${recheck_rc})"
-    elif [[ "$recheck_prior_ack" == 0 ]] && ! python3 - "$allocated" "$work/recheck-allocated.json" "$meta" "$work/recheck-meta.json" <<'PYRECHECK'
+    return
+  fi
+  [[ "$rc" -eq 0 ]] || return 1
+  python3 - "$allocated" "$work/recheck-allocated.json" "$meta" "$work/recheck-meta.json" <<'PYRECHECK'
 import json, sys
 from pathlib import Path
 a, b, m, n = (json.loads(Path(p).read_text()) for p in sys.argv[1:])
 if sorted(a, key=lambda item: item['id']) != sorted(b, key=lambda item: item['id']) or m != n:
     raise SystemExit('ERROR: recovered Server endpoint or reservation changed during activation')
 PYRECHECK
-    then
-      recheck_error="signed Server endpoint/reservation receipt changed during activation"
-    fi
-    if [[ -n "$recheck_error" ]]; then
-      frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
-      rm -rf "$work"
-      unset enroll_secret token FRP_CLIENT_OPERATION_ID
-      echo "ERROR: RECOVERY_REQUIRED: ${recheck_error}; preserve journal." >&2
-      frp_emit_failure_class RECOVERY_REQUIRED
-      return 1
-    fi
-  fi
-  frp_copy_state "$(frp_client_state_path)" "$CANDIDATE_FILE"
-  frp_pending_clear || return 1
-  rm -rf "$work"
-  unset enroll_secret token FRP_CLIENT_OPERATION_ID
-  echo "Applied pending changes."
-  if [[ "$enabled_count" -gt 0 ]]; then
-    frp_print_public_exposure_notice || true
-  fi
-  echo "LOCAL_ROLLBACK=N/A"
-  echo "SERVER_ROLLBACK=N/A"
-}
-
-frp_compensate_previous() {
-  if [[ -n "${recovery_phase:-}" ]]; then
-    echo "ERROR: RECOVERY_REQUIRED: refusing to overwrite Server authority during read-only recovery." >&2
-    frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
-    return 1
-  fi
-  local allocator_url="$1" enroll_id="$2" enroll_secret="$3"
-  local machine_id="$4" hostname_value="$5" previous_state="$6"
-  local auth_mode="${7:-enrollment}" authority_meta="${8:-}"
-  local work allocated meta
-  work="$(mktemp -d)"
-  allocated="$work/allocated.json"
-  meta="$work/meta.json"
-  echo "Attempting conditional Server compensation with the previous service set ..."
-  if [[ "$auth_mode" == identity && -f "$authority_meta" ]] &&
-    frp_enroll_services "$allocator_url" "$enroll_id" "$enroll_secret" \
-      "$machine_id" "$hostname_value" "$previous_state" "$allocated" "$meta" identity 2 "$authority_meta" &&
-    python3 - "$previous_state" "$allocated" "$meta" <<'PYCOMP'
-import json, sys
-from pathlib import Path
-state, allocated, meta = (json.loads(Path(p).read_text()) for p in sys.argv[1:])
-want = {sid: rec.get('remote_port') for sid, rec in state['services'].items()
-        if rec.get('enabled', True) is not False}
-got = {rec['id']: rec['remote_port'] for rec in allocated}
-if (len(got) != len(allocated) or got != want
-        or str(state.get('frp_server')) != str(meta.get('frp_server'))
-        or str(state.get('frp_server_port')) != str(meta.get('frp_server_port'))
-        or (state.get('frp_transport') or 'tcp') != meta.get('frp_transport')
-        or (state.get('public_hostname') or '') != (meta.get('public_hostname') or '')):
-    raise SystemExit('ERROR: RECOVERY_REQUIRED: compensation endpoint or reservations differ')
-PYCOMP
-  then
-    rm -rf "$work"
-    return 0
-  fi
-  rm -rf "$work"
-  frp_client_stop || echo "WARNING: Agent stop could not be verified." >&2
-  return 1
-}
-
-frp_client_interactive() {
-  local current
-  current="$(frp_client_state_path)"
-  frp_load_client_state "$current"
-  frp_acquire_client_lock || exit 1
-  CANDIDATE_FILE="$(mktemp)"
-  trap 'rm -f "$CANDIDATE_FILE"; unset FRP_ENROLLMENT_CODE FRP_CLIENT_OPERATION_ID; frp_release_client_lock' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  frp_pending_validate || return 1
-  if [[ -f "$(frp_client_pending_path)" ]]; then
-    frp_pending_extract_candidate "$CANDIDATE_FILE" || return 1
-  else
-    frp_copy_state "$current" "$CANDIDATE_FILE"
-  fi
-
-  local choice
-  while true; do
-    python3 - "$CANDIDATE_FILE" <<'PY'
-import json,sys
-from pathlib import Path
-data=json.loads(Path(sys.argv[1]).read_text())
-print()
-print('Data Relay Link Agent Management')
-print('=====================')
-print()
-print(f"Agent Host: {data.get('hostname','')}")
-print(f"Server: {data.get('frp_server','')}")
-print()
-print('Values in [brackets] are defaults. Press Enter to accept.')
-print('After enrollment, ordinary changes use this Agent identity.')
-print('An Enrollment Code is only needed to establish or recover that identity.')
-print()
-print('Current Remote Services:')
-print()
-PY
-    frp_print_state_services "$CANDIDATE_FILE"
-    if ! frp_state_has_no_diff "$(frp_client_state_path)" "$CANDIDATE_FILE"; then
-      echo
-      frp_state_diff "$(frp_client_state_path)" "$CANDIDATE_FILE" || true
-      echo
-    fi
-    echo "Actions:"
-    echo
-    echo "1) Add service"
-    echo "2) Edit service"
-    echo "3) Enable / disable service"
-    echo "4) Show connection info"
-    echo "5) Status"
-    echo "6) Apply pending changes"
-    echo "7) Discard pending changes"
-    echo "8) Exit"
-    echo
-    echo "? Help"
-    echo
-    if [[ "${FRP_CLIENT_TEST_MENU:-}" == "1" ]]; then
-      return 0
-    fi
-    frp_read_menu_choice choice "Select: " || return 0
-    local _frp_nav_rc=0
-    frp_menu_nav top "Agent menu" 8 "$choice" || _frp_nav_rc=$?
-    case "$_frp_nav_rc" in
-      10|11) continue ;;
-    esac
-    if [[ -e "$(frp_client_pending_path)" || -L "$(frp_client_pending_path)" ]]; then
-      case "$choice" in
-        1|2|3|7)
-          echo "ERROR: RECOVERY_REQUIRED: retry the original pending Apply before editing or discarding." >&2
-          continue ;;
-      esac
-    fi
-    case "$choice" in
-      1) menu_add_service ;;
-      2) menu_edit_service ;;
-      3) menu_enable_disable ;;
-      4) echo; frp_client_info ;;
-      5) echo; frp_client_status ;;
-      6)
-        if [[ -f "$(frp_client_pending_path)" ]]; then
-          frp_pending_extract_candidate "$CANDIDATE_FILE" || continue
-        fi
-        frp_apply_candidate || true
-        ;;
-      7)
-        frp_copy_state "$(frp_client_state_path)" "$CANDIDATE_FILE"
-        echo "Pending changes discarded."
-        ;;
-      8)
-        echo "Exit."
-        return 0
-        ;;
-      *) frp_menu_invalid top 8 8 ;;
-    esac
-  done
-}
-
-frp_client_draft_path() {
-  printf '%s' "$(frp_client_path /var/lib/drlink/client-draft.json)"
-}
-
-frp_client_ensure_pending() {
-  frp_pending_validate || return 1
-  if [[ -f "$(frp_client_pending_path)" ]]; then
-    echo "ERROR: RECOVERY_REQUIRED: retry the original pending Apply before editing the draft." >&2
-    return 1
-  fi
-  local pending current
-  pending="$(frp_client_draft_path)"
-  current="$(frp_client_state_path)"
-  mkdir -p "$(dirname "$pending")"
-  if [[ ! -f "$pending" ]]; then
-    frp_copy_state "$current" "$pending"
-  fi
-  CANDIDATE_FILE="$pending"
-}
-
-frp_client_set_service_field() {
-  local sid="$1" prop="$2" value="$3"
-  frp_client_ensure_pending || return 1
-  python3 - "$CANDIDATE_FILE" "$sid" "$prop" "$value" "$(frp_health_check_py)" <<'PY'
-import importlib.util, json, re, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-sid, prop, value = sys.argv[2:5]
-spec = importlib.util.spec_from_file_location('frp_health_check', sys.argv[5])
-HC = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(HC)
-state = json.loads(path.read_text(encoding='utf-8'))
-item = (state.get('services') or {}).get(sid)
-if not isinstance(item, dict):
-    raise SystemExit('ERROR: unknown service: %s' % sid)
-if prop == 'name':
-    if len(value) > 64 or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value):
-        raise SystemExit('ERROR: invalid service display name')
-    item['name'] = value.strip() or sid
-elif prop == 'target-host':
-    if (not value or len(value) > 253
-            or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)
-            or any(c in value for c in ' /\\;|&$`\'"<>')):
-        raise SystemExit('ERROR: invalid target host')
-    item['local_ip'] = value
-elif prop == 'target-port':
-    try:
-        port = int(value)
-    except Exception:
-        raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
-    if port < 1 or port > 65535:
-        raise SystemExit('ERROR: invalid local_port; must be an integer 1-65535')
-    item['local_port'] = port
-elif prop in HC.SERVICE_HEALTH_PROPS:
-    try:
-        HC.apply_health_property(item, prop, value)
-    except HC.HealthCheckError as exc:
-        raise SystemExit('ERROR: %s' % exc)
-else:
-    raise SystemExit('ERROR: unknown service property')
-path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-print('Pending service %s %s updated. Run apply to make it live.' % (sid, prop))
-PY
-}
-
-frp_client_set_service_enabled() {
-  local sid="$1" enable="$2"
-  frp_client_ensure_pending || return 1
-  python3 - "$CANDIDATE_FILE" "$sid" "$enable" <<'PY'
-import json, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-sid, enable = sys.argv[2], sys.argv[3] == '1'
-state = json.loads(path.read_text(encoding='utf-8'))
-item = (state.get('services') or {}).get(sid)
-if not isinstance(item, dict):
-    raise SystemExit('ERROR: unknown service: %s' % sid)
-currently = item.get('enabled', True) is not False
-if enable:
-    item['enabled'] = True
-    print('Service %s will be enabled. Run apply to make it live.' % sid)
-elif currently:
-    item['enabled'] = False
-    print('Service %s will be disabled. The public reservation remains until release service.' % sid)
-    remaining = sum(1 for rec in state['services'].values() if rec.get('enabled', True) is not False)
-    if remaining == 0:
-        print('Management-only mode: no enabled services remain after apply.')
-else:
-    print('Service %s is already disabled in the pending state.' % sid)
-path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-PY
-}
-
-frp_client_resolve_profile_json() {
-  local selector="$1"
-  python3 - "$selector" <<'PY'
-import importlib.util
-import json
-import os
-import ssl
-import sys
-import time
-import urllib.error
-import urllib.request
-from pathlib import Path
-from urllib.parse import quote, urlparse
-
-selector = sys.argv[1].strip()
-root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "") or os.environ.get("FRP_CLIENT_TEST_ROOT", "")
-
-
-def load_module(name, filename):
-    candidates = []
-    lib = os.environ.get("FRP_CLIENT_LIB", "")
-    if lib:
-        base = Path(lib).resolve().parent
-        candidates.append(base / filename)
-        candidates.append(base.parent / "lib" / filename)
-    if root:
-        candidates.append(Path(root) / "usr/local/lib/drlink" / filename)
-    candidates.append(Path("/usr/local/lib/drlink") / filename)
-    # Source checkout when tools/frp-client is used directly.
-    candidates.append(Path(__file__).resolve().parent.parent / "lib" / filename if False else Path("."))
-    here = Path(sys.argv[0]).resolve() if sys.argv[0] else Path.cwd()
-    # When invoked as `python3 -`, argv0 is '-'; fall back to CWD heuristics via env.
-    src = os.environ.get("FRP_SOURCE_ROOT", "")
-    if src:
-        candidates.insert(0, Path(src) / "lib" / filename)
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location(name, str(path))
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
-    raise SystemExit("ERROR: missing %s" % filename)
-
-
-PROF = load_module("frp_service_profiles", "frp_service_profiles.py")
-
-
-def rooted(path):
-    path = Path(path)
-    if root and str(path).startswith("/"):
-        return Path(root + str(path))
-    return path
-
-
-cfg_path = rooted("/etc/drlink/config.json")
-cfg = None
-if cfg_path.is_file():
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-profiles_path = PROF.service_profiles_path(cfg)
-if profiles_path.is_file():
-    state = PROF.load_profiles_state(path=profiles_path, cfg=cfg)
-    _pid, profile = PROF.resolve_profile(state, selector)
-    print(json.dumps(PROF.public_profile_view(profile)))
-    raise SystemExit(0)
-
-state_path = rooted("/etc/frp/client-state.json")
-if not state_path.is_file():
-    raise SystemExit("ERROR: profile store not found locally and client-state.json is missing")
-client_state = json.loads(state_path.read_text(encoding="utf-8"))
-allocator_url = str(client_state.get("allocator_url") or "").strip()
-machine_id = str(client_state.get("machine_id") or "").strip()
-if not allocator_url or not machine_id:
-    raise SystemExit("ERROR: client-state is missing allocator_url or machine_id")
-
-MGMT = load_module("frp_mgmt_auth", "frp_mgmt_auth.py")
-key_path = rooted("/etc/frp/client-identity.key")
-if not key_path.is_file():
-    raise SystemExit("ERROR: management identity is missing; re-enroll this client")
-
-body = b""
-ts = int(time.time())
-nonce = MGMT.new_nonce()
-message = MGMT.signed_message(machine_id, body, ts, nonce)
-signature = MGMT.sign_message(str(key_path), message)
-parsed = urlparse(allocator_url)
-if parsed.scheme != "https" or not parsed.netloc:
-    raise SystemExit("ERROR: invalid allocator_url")
-fetch_url = "%s://%s/v1/profiles/%s" % (parsed.scheme, parsed.netloc, quote(selector, safe=""))
-
-req = urllib.request.Request(fetch_url, method="GET")
-req.add_header("X-Mgmt-Auth", "1")
-req.add_header("X-Timestamp", str(ts))
-req.add_header("X-Mgmt-Nonce", nonce)
-req.add_header("X-Mgmt-Signature", signature)
-req.add_header("X-Machine-Id", machine_id)
-
-ctx = ssl.create_default_context()
-ca = os.environ.get("FRP_ALLOCATOR_CA", "")
-ca_path = Path(ca) if ca else rooted("/etc/drlink/allocator-ca.crt")
-if ca_path.is_file():
-    ctx.load_verify_locations(cafile=str(ca_path))
-try:
-    with urllib.request.urlopen(req, context=ctx, timeout=20) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-except urllib.error.HTTPError as exc:
-    detail = exc.read().decode("utf-8", errors="replace")
-    raise SystemExit("ERROR: profile fetch failed: HTTP %s %s" % (exc.code, detail)) from exc
-except Exception as exc:
-    raise SystemExit("ERROR: profile fetch failed: %s" % exc) from exc
-if not isinstance(payload, dict) or not payload.get("id"):
-    raise SystemExit("ERROR: allocator returned an invalid profile")
-print(json.dumps(payload))
-PY
-}
-
-frp_client_add_service_from_profile() {
-  local selector="$1" sid="$2" name="$3"
-  local profile_json payload
-  export FRP_SOURCE_ROOT="${FRP_SOURCE_ROOT:-}"
-  if [[ -z "${FRP_SOURCE_ROOT}" ]]; then
-    local here
-    here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [[ -f "$here/../lib/frp_service_profiles.py" ]]; then
-      export FRP_SOURCE_ROOT="$(cd "$here/.." && pwd)"
-    fi
-  fi
-  profile_json="$(frp_client_resolve_profile_json "$selector")" || return $?
-  frp_client_ensure_pending || return 1
-  payload="$(PROFILE_JSON="$profile_json" FRP_SOURCE_ROOT="${FRP_SOURCE_ROOT:-}" python3 - "$sid" "$name" <<'PY'
-import importlib.util
-import json
-import os
-import sys
-from pathlib import Path
-
-def load_prof():
-    candidates = []
-    src = os.environ.get("FRP_SOURCE_ROOT", "")
-    if src:
-        candidates.append(Path(src) / "lib" / "frp_service_profiles.py")
-    lib = os.environ.get("FRP_CLIENT_LIB", "")
-    if lib:
-        base = Path(lib).resolve().parent
-        candidates.append(base / "frp_service_profiles.py")
-        candidates.append(base.parent / "lib" / "frp_service_profiles.py")
-    root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "") or os.environ.get("FRP_CLIENT_TEST_ROOT", "")
-    if root:
-        candidates.append(Path(root) / "usr/local/lib/drlink/frp_service_profiles.py")
-    candidates.append(Path("/usr/local/lib/drlink/frp_service_profiles.py"))
-    for path in candidates:
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("frp_service_profiles", str(path))
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
-    raise SystemExit("ERROR: missing frp_service_profiles.py")
-
-PROF = load_prof()
-profile = json.loads(os.environ["PROFILE_JSON"])
-payload = PROF.profile_to_service_payload(profile, service_id=sys.argv[1], name=sys.argv[2])
-print(json.dumps(payload))
-PY
-)" || return $?
-  frp_state_add_payload "$payload"
-  sid="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["id"])' "$payload")"
-  python3 - "$payload" "$selector" <<'PY' 2>/dev/null || true
-import importlib.util, json, os, sys
-from pathlib import Path
-payload = json.loads(sys.argv[1])
-selector = sys.argv[2]
-candidates = []
-src = os.environ.get("FRP_SOURCE_ROOT", "")
-if src:
-    candidates.append(Path(src) / "lib" / "frp_audit.py")
-root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
-if root:
-    candidates.append(Path(root) / "usr/local/lib/drlink/frp_audit.py")
-candidates.append(Path("/usr/local/lib/drlink/frp_audit.py"))
-for path in candidates:
-    if path.is_file():
-        spec = importlib.util.spec_from_file_location("frp_audit", str(path))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        mod.try_emit(
-            "profile.applied_to_draft",
-            profile_id=selector,
-            details={"service_id": payload.get("id"), "preset": payload.get("preset")},
-        )
-        break
-PY
-  echo "Pending service ${sid} added from profile ${selector}. Run apply to make it live."
-}
-
-frp_client_add_service_cli() {
-  local preset="custom" sid="" name="" host="127.0.0.1" port="" profile=""
-  if [[ $# -eq 0 ]]; then
-    if [[ -n "${FRP_CTL_TEST_INPUT:-}" || -n "${FRP_CLIENT_TEST_INPUT+x}" || -t 0 ]]; then
-      # Allow drlink FRP_CTL_TEST_INPUT to drive client prompts.
-      if [[ -n "${FRP_CTL_TEST_INPUT:-}" && -z "${FRP_CLIENT_TEST_INPUT+x}" ]]; then
-        export FRP_CLIENT_TEST_INPUT="${FRP_CTL_TEST_INPUT}"
-      fi
-      frp_client_ensure_pending || return 1
-      menu_add_service
-      return $?
-    fi
-    echo "ERROR: set service requires an interactive session." >&2
-    echo "Run: sudo drlink" >&2
-    echo "Then: set service" >&2
-    echo "Use the current Remote Service workflow through sudo drlink." >&2
-    return 2
-  fi
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --profile) profile="$2"; shift 2 ;;
-      --preset) preset="$2"; shift 2 ;;
-      --id) sid="$2"; shift 2 ;;
-      --name) name="$2"; shift 2 ;;
-      --target-host) host="$2"; shift 2 ;;
-      --target-port) port="$2"; shift 2 ;;
-      *)
-        echo "ERROR: unknown add service option: $1" >&2
-        return 2
-        ;;
-    esac
-  done
-  if [[ -n "$profile" ]]; then
-    if [[ "$preset" != "custom" || -n "$port" ]]; then
-      echo "ERROR: when using --profile, do not also set --preset/--target-port" >&2
-      return 2
-    fi
-    # host default is 127.0.0.1; allow it without treating as conflict unless explicitly needed
-    frp_client_add_service_from_profile "$profile" "$sid" "$name"
-    return $?
-  fi
-  case "$preset" in
-    ssh) sid="${sid:-ssh}"; name="${name:-SSH}"; port="${port:-22}" ;;
-    http) sid="${sid:-http}"; name="${name:-HTTP}"; port="${port:-80}" ;;
-    https) sid="${sid:-https}"; name="${name:-HTTPS}"; port="${port:-443}" ;;
-    custom)
-      [[ -n "$sid" ]] || { echo "ERROR: --id is required for custom services" >&2; return 2; }
-      name="${name:-$sid}"
-      [[ -n "$port" ]] || { echo "ERROR: --target-port is required" >&2; return 2; }
-      ;;
-    *) echo "ERROR: preset must be ssh, http, https, or custom" >&2; return 2 ;;
-  esac
-  frp_client_ensure_pending || return 1
-  local payload
-  payload="$(python3 -c 'import json,sys; print(json.dumps({
-    "id": sys.argv[1], "name": sys.argv[2], "preset": sys.argv[3],
-    "protocol": "tcp", "local_ip": sys.argv[4], "local_port": int(sys.argv[5]),
-  }))' "$sid" "$name" "$preset" "$host" "$port")"
-  frp_state_add_payload "$payload"
-  echo "Pending service ${sid} added. Run apply to make it live."
 }
 
 frp_client_apply_pending() {
-  local pending current remove_draft=0
-  pending="$(frp_client_draft_path)"
-  current="$(frp_client_state_path)"
-  frp_acquire_client_lock || return 1
-  trap 'unset FRP_ENROLLMENT_CODE FRP_CLIENT_OPERATION_ID; frp_release_client_lock' EXIT
-  frp_pending_validate || return 1
-  if [[ -f "$(frp_client_pending_path)" ]]; then
-    # Recover from the immutable journal, even after a menu exit or a lost
-    # temporary draft. Preserve any unrelated draft rather than deleting it.
-    if [[ -f "$pending" ]] && frp_pending_resume "$current" "$pending" >/dev/null 2>&1; then
-      remove_draft=1
-    fi
-    (
-      CANDIDATE_FILE="$(mktemp)" || exit 1
-      trap 'rm -f "$CANDIDATE_FILE"' EXIT
-      frp_pending_extract_candidate "$CANDIDATE_FILE" || exit 1
-      export FRP_CLIENT_CANDIDATE="$CANDIDATE_FILE"
-      frp_load_client_state "$current" || exit 1
-      frp_apply_candidate
-    ) || return $?
-    if [[ "$remove_draft" == 1 ]]; then rm -f "$pending"; fi
-    return 0
-  fi
-  if [[ ! -f "$pending" ]]; then
-    echo "No pending service changes."
-    return 0
-  fi
-  CANDIDATE_FILE="$pending"
-  export FRP_CLIENT_CANDIDATE="$pending"
-  frp_load_client_state "$current"
-  frp_apply_candidate || return $?
-  rm -f "$pending"
-}
-
-frp_client_discard_pending() {
-  local pending
-  pending="$(frp_client_draft_path)"
   frp_acquire_client_lock || return 1
   trap 'frp_release_client_lock' EXIT
   frp_pending_validate || return 1
-  if [[ -f "$(frp_client_pending_path)" ]]; then
-    echo "ERROR: RECOVERY_REQUIRED: preserve the original pending Apply; discard is unsafe." >&2
-    return 1
+  if [[ ! -f "$(frp_client_pending_path)" ]]; then
+    echo "No interrupted change of an earlier release is left on this Agent."
+    return 0
   fi
-  rm -f "$pending"
-  echo "Pending service changes discarded."
+  frp_client_recover_apply
 }
 
 frp_client_cmd_main() {
   local cmd="${1:-}"
   case "$cmd" in
-    '' )
-      frp_require_root
-      frp_client_interactive
-      ;;
-    status)
-      frp_require_root
-      frp_client_status
-      ;;
     info)
       frp_require_root
       frp_client_info
-      ;;
-    list)
-      frp_require_root
-      frp_client_list
-      ;;
-    sync|reconcile)
-      frp_require_root
-      frp_client_sync
-      ;;
-    apply)
-      frp_require_root
-      current="$(frp_client_state_path)"
-      frp_load_client_state "$current"
-      CANDIDATE_FILE="${FRP_CLIENT_CANDIDATE:-}"
-      if [[ -z "$CANDIDATE_FILE" || ! -f "$CANDIDATE_FILE" ]]; then
-        echo "ERROR: FRP_CLIENT_CANDIDATE must point at a candidate state file" >&2
-        exit 1
-      fi
-      frp_acquire_client_lock || exit 1
-      trap 'unset FRP_ENROLLMENT_CODE FRP_CLIENT_OPERATION_ID; frp_release_client_lock' EXIT
-      trap 'exit 130' INT
-      trap 'exit 143' TERM
-      frp_apply_candidate
       ;;
     update)
       frp_require_root
       shift
       frp_client_update_cmd "$@"
       ;;
-    add-service)
-      frp_require_root
-      shift
-      frp_acquire_client_lock || exit 1
-      trap 'frp_release_client_lock' EXIT
-      frp_load_client_state "$(frp_client_state_path)"
-      frp_client_add_service_cli "$@"
-      ;;
-    set-service)
-      frp_require_root
-      shift
-      [[ $# -ge 3 ]] || { echo "ERROR: usage: frp-client set-service <id> <property> <value>" >&2; exit 2; }
-      frp_acquire_client_lock || exit 1
-      trap 'frp_release_client_lock' EXIT
-      frp_load_client_state "$(frp_client_state_path)"
-      frp_client_set_service_field "$1" "$2" "$3"
-      ;;
-    enable-service)
-      frp_require_root
-      shift
-      [[ $# -ge 1 ]] || { echo "ERROR: usage: frp-client enable-service <id>" >&2; exit 2; }
-      frp_acquire_client_lock || exit 1
-      trap 'frp_release_client_lock' EXIT
-      frp_load_client_state "$(frp_client_state_path)"
-      frp_client_set_service_enabled "$1" 1
-      ;;
-    disable-service)
-      frp_require_root
-      shift
-      [[ $# -ge 1 ]] || { echo "ERROR: usage: frp-client disable-service <id>" >&2; exit 2; }
-      frp_acquire_client_lock || exit 1
-      trap 'frp_release_client_lock' EXIT
-      frp_load_client_state "$(frp_client_state_path)"
-      frp_client_set_service_enabled "$1" 0
-      ;;
     apply-pending)
       frp_require_root
       frp_client_apply_pending
-      ;;
-    discard-pending)
-      frp_require_root
-      frp_client_discard_pending
       ;;
     pause)
       frp_require_root
@@ -1775,30 +394,18 @@ frp_client_cmd_main() {
       fi
       frp_client_proxy_cmd "${1:-show}" "${@:2}"
       ;;
-    -h|--help|help)
+    ''|-h|--help|help)
       cat <<'EOF'
-Usage: frp-client [status|info|list|sync|update]
+Manage this Agent with: sudo drlink
 
-  (no args)   Interactive service management menu
-  status      Show local client and service status (read-only)
-  info        Show connection information (read-only)
-  list        List configured services (read-only)
-  sync        Reconcile local services against server releases
-  update      Upgrade Data Relay Link management tools without re-enrolling
-
-An Enrollment Code is required only to enroll this client or to
-recover its management identity. Ordinary later changes are
-authorized by the local client identity and do not require a
-new Enrollment Code. A software update does not require an
-Enrollment Code. Read-only commands (status/info/list) do not
-contact the allocator. Use sync (or apply) to reconcile releases.
-
-For everyday use, prefer: sudo drlink
+frp-client is the part of it that drlink runs itself. One use is left for a
+person: when diagnostics report an interrupted change (Apply) of an earlier
+release, complete it with:
+  sudo frp-client apply-pending
 EOF
       ;;
     *)
-      echo "ERROR: unknown command: $cmd" >&2
-      echo "Usage: frp-client [status|info|list|sync|update]" >&2
+      echo "ERROR: frp-client has no command '$cmd'. Manage this Agent with: sudo drlink" >&2
       exit 2
       ;;
   esac

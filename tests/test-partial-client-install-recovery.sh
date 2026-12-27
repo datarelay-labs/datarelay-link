@@ -6,6 +6,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
+install_class() {
+  if frp_client_has_existing_install; then echo complete; elif frp_client_has_partial_install; then echo partial; else echo none; fi
+}
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
@@ -75,7 +78,7 @@ assert_class() {
   local tree="$1" want="$2" label="$3"
   export FRP_CLIENT_TEST_ROOT="$tree"
   local got
-  got="$(frp_client_install_class)"
+  got="$(install_class)"
   [[ "$got" == "$want" ]] || fail "$label class=$got want=$want"
 }
 
@@ -181,7 +184,7 @@ if grep -q bootstrap_redeem "$WORKDIR/dp1.hook"; then
   fail "DP1 redeemed ticket"
 fi
 export FRP_CLIENT_TEST_ROOT="$DP1"
-[[ "$(frp_client_install_class)" == "complete" ]] || fail "FINAL_INSTALL_CLASS"
+[[ "$(install_class)" == "complete" ]] || fail "FINAL_INSTALL_CLASS"
 pass "DP1_PARTIAL_AUTO_REPAIR"
 
 # --- DP2-DP4 repair must not hide a command that names a different Server ----

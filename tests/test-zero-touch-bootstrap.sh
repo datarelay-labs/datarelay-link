@@ -14,6 +14,9 @@ LISTEN_PID=""
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/frp-test-procs.sh"
 frp_test_arm_cleanup
 
+install_class() {
+  if frp_client_has_existing_install; then echo complete; elif frp_client_has_partial_install; then echo partial; else echo none; fi
+}
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
@@ -1110,7 +1113,7 @@ export FRP_CLIENT_SOURCED=1
 # shellcheck source=../install-client.sh
 . "$ROOT/install-client.sh"
 export FRP_CLIENT_TEST_ROOT="$DP1"
-[[ "$(frp_client_install_class)" == "partial" ]] || fail "DP1 class should be partial"
+[[ "$(install_class)" == "partial" ]] || fail "DP1 class should be partial"
 if frp_client_has_existing_install; then
   fail "DP1 must not classify as complete"
 fi
@@ -1139,7 +1142,7 @@ fi
 DP1_KEY_AFTER="$(sha256sum "$DP1/etc/frp/client-identity.key" | awk '{print $1}')"
 [[ "$DP1_KEY_BEFORE" == "$DP1_KEY_AFTER" ]] || fail "DP1 repair rotated identity"
 export FRP_CLIENT_TEST_ROOT="$DP1"
-[[ "$(frp_client_install_class)" == "complete" ]] || fail "DP1 should be complete after repair"
+[[ "$(install_class)" == "complete" ]] || fail "DP1 should be complete after repair"
 pass "DP1_PARTIAL_INSTALL_REPAIR"
 
 # Expired ticket via client.

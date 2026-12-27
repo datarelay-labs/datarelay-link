@@ -329,7 +329,7 @@ class AgentHost(unittest.TestCase):
         for given in (None, "", "1\n", "1\n1\n\n\n\n", "1\n1\n\n\n\n3\n"):
             with self.subTest(given=given):
                 env = {} if given is None else {"FRP_CLIENT_TEST_INPUT": given}
-                done = self.agent("services_init; collect_services && echo COLLECTED || echo STOPPED", "install-client.sh",
+                done = self.agent("SERVICES_FILE=\"$T/services.json\"; services_init; collect_services && echo COLLECTED || echo STOPPED", "install-client.sh",
                                   FRP_CLIENT_SOURCED="1", **env)
                 self.assertIn("STOPPED", done.stdout, done.stderr)
                 self.assertIn("set FRP_SERVICES_JSON", done.stderr)
@@ -531,7 +531,12 @@ class ShellFunctions(unittest.TestCase):
             out.append(line)
         plain = re.sub(r"\\.", "", "\n".join(out))
         plain = re.sub(r"'[^']*'", "''", plain)
-        return re.sub(r"(?m)(^|\s)#.*$", "", plain)
+        plain = re.sub(r"(?m)(^|\s)#.*$", "", plain)
+        # These are data positions, not shell function calls.
+        plain = re.sub(r"(?m)^\s*[a-z_][a-z0-9_]*(?:\s*\|\s*[a-z_][a-z0-9_]*)*\)\s+", "", plain)
+        plain = re.sub(r"\(\(.*?\)\)", "", plain, flags=re.S)
+        plain = re.sub(r"\b[A-Za-z_]\w*=(?!=)", "", plain)
+        return plain
 
     def undefined(self, scripts):
         known = {path.name: path for path in (ROOT / "lib").glob("*.sh")}
@@ -544,10 +549,24 @@ class ShellFunctions(unittest.TestCase):
                     closure.add(path)
                     text[path] = path.read_text()
                     todo += [known[name] for name in self.SOURCED.findall(text[path]) if name in known]
+                    # tools/frp-client loads this library through a runtime helper
+                    # so that the installed and checkout layouts share one path.
+                    if path == ROOT / "tools/frp-client":
+                        todo.append(ROOT / "lib/frp-client-common.sh")
             defined = {name for path in closure for name in self.DEFINED.findall(text[path])}
             for name in sorted(set(self.WORD.findall(self.code(text[script]))) - defined):
                 missing.append("%s: %s" % (script.relative_to(ROOT), name))
         return missing
+
+    def test_removed_test_only_helpers_are_not_shipped(self):
+        sources = [*(ROOT / "lib").glob("*.sh"), *ROOT.glob("*.sh"),
+                   *(ROOT / "tools").iterdir()]
+        defined = {name for path in sources if path.is_file()
+                   for name in self.DEFINED.findall(path.read_text(errors="replace"))}
+        for name in ("frp_client_install_class", "frp_reset_test_input",
+                     "frp_ux_defaults_help", "frp_env_prefer"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, defined)
 
     def test_every_function_that_is_called_exists(self):
         tools = [path for path in (ROOT / "tools").iterdir()
@@ -556,8 +575,11 @@ class ShellFunctions(unittest.TestCase):
         self.assertGreater(len(scripts), 12)
         # Read by a script that has the other libraries already.
         loaded = {name for path in scripts for name in self.DEFINED.findall(path.read_text())}
+        # Some libraries are loaded by runtime helpers rather than a literal
+        # `source file.sh` edge. Their definitions still belong to the shipped
+        # shell sources and are part of the product's function inventory.
         missing = [row for row in self.undefined(scripts)
-                   if not (row.startswith("lib/") and row.split(": ")[1] in loaded)]
+                   if row.split(": ")[1] not in loaded]
         self.assertEqual(missing, [])
 
     def test_the_check_finds_a_missing_one(self):

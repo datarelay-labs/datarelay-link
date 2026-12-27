@@ -1188,6 +1188,8 @@ def main(argv=None):
             entry_proxy=entry_proxy,
             web_services=web_services,
         )
+    except ValueError as exc:
+        fail('%s. No enrollment was issued; run the Wizard again' % exc)
     except Exception as exc:
         if type(exc).__name__ == 'ZeroTouchCapacityError' or 'MAX_ISSUABLE' in str(exc):
             fail(str(exc))

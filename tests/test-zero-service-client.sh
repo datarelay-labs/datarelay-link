@@ -220,29 +220,4 @@ PY
 pass_f17="PASS F17 interactive onboarding requires a service; automation empty OK"
 echo "$pass_f17"
 
-# A management-only client can publish a service afterwards.
-(
-  set -euo pipefail
-  LATER="$WORK/later-add"
-  export FRP_CLIENT_TEST_ROOT="$LATER/root"
-  export FRP_SKIP_SYSTEMD=1
-  export FRP_SKIP_CONNECTIVITY_CHECK=1
-  mkdir -p "$FRP_CLIENT_TEST_ROOT/etc/frp" "$FRP_CLIENT_TEST_ROOT/var/lib/drlink" \
-    "$FRP_CLIENT_TEST_ROOT/usr/local/lib/drlink"
-  cp "$ROOT/lib/frp_health_check.py" "$FRP_CLIENT_TEST_ROOT/usr/local/lib/drlink/"
-  cp "$ROOT/lib/frp-client-common.sh" "$FRP_CLIENT_TEST_ROOT/usr/local/lib/drlink/"
-  cp "$WORK/state.json" "$FRP_CLIENT_TEST_ROOT/etc/frp/client-state.json"
-  "$ROOT/tools/frp-client" add-service --preset ssh --id ssh --name SSH \
-    --target-port 22 >"$LATER.out" 2>&1 \
-    || { cat "$LATER.out" >&2; echo "FAIL F17 service add after management-only install" >&2; exit 1; }
-  python3 - "$FRP_CLIENT_TEST_ROOT/var/lib/drlink/client-draft.json" <<'PY' \
-    || { echo "FAIL F17 added service missing from pending state" >&2; exit 1; }
-import json, sys
-from pathlib import Path
-draft = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-assert draft["services"]["ssh"]["preset"] == "ssh", draft
-PY
-) || exit 1
-echo "PASS F17 service add works after a management-only install"
-
 echo "ZERO_SERVICE_CLIENT_TEST=PASS"

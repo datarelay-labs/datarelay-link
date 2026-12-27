@@ -6,6 +6,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
+install_class() {
+  if frp_client_has_existing_install; then echo complete; elif frp_client_has_partial_install; then echo partial; else echo none; fi
+}
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
@@ -252,7 +255,7 @@ while read -r program; do
 done < <(client_programs)
 [[ "$(cat "$LIFECYCLE_SEEN")" == "disconnect worker=stopped" ]] \
   || fail "the Server is told of the removal while the lifecycle worker still reports: $(cat "$LIFECYCLE_SEEN")"
-[[ "$(frp_client_install_class)" == "none" ]] || fail "post-uninstall class=$(frp_client_install_class)"
+[[ "$(install_class)" == "none" ]] || fail "post-uninstall class=$(install_class)"
 pass "CLIENT_UNINSTALL_ZERO_RESIDUE"
 pass "POST_UNINSTALL_CLASSIFICATION"
 
@@ -260,7 +263,7 @@ if ! "$ROOT/uninstall-client.sh" >"$WORKDIR/c2.out" 2>"$WORKDIR/c2.err"; then
   fail "second client uninstall: $(cat "$WORKDIR/c2.err")"
 fi
 assert_client_zero_residue "$TREE" "second client"
-[[ "$(frp_client_install_class)" == "none" ]] || fail "second uninstall class=$(frp_client_install_class)"
+[[ "$(install_class)" == "none" ]] || fail "second uninstall class=$(install_class)"
 
 # ---------------------------------------------------------------------------
 # Conflicting role state refuses either role uninstall before mutation.
