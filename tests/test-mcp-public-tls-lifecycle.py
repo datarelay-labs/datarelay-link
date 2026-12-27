@@ -801,8 +801,20 @@ class McpTlsLifecycleTests(unittest.TestCase):
             {"role": "server", "deployment_mode": "single443", "public_host": "203.0.113.10",
              "allocator_public_url": "https://203.0.113.10/frp-client"}))
         self.assertEqual(mcp_tls.renew_if_due(self.plane, self.tmp, reload=False)["reason"], "not_due")
-        with mock.patch.object(mcp_tls, "_lacks_authority_key", return_value=True):
-            result = mcp_tls.renew_if_due(self.plane, self.tmp, reload=False)
+        leaf_key = serialization.load_pem_private_key((active / "privkey.pem").read_bytes(), password=None)
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
+        now = datetime.now(timezone.utc)
+        old_leaf = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+                    .public_key(leaf_key.public_key()).serial_number(x509.random_serial_number())
+                    .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=365))
+                    .add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), critical=False)
+                    .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                    .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+                    .add_extension(x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key()), critical=False)
+                    .sign(leaf_key, hashes.SHA256()))
+        (active / "fullchain.pem").write_bytes(old_leaf.public_bytes(serialization.Encoding.PEM))
+        self.assertTrue(mcp_tls._lacks_authority_key((active / "fullchain.pem").read_bytes()))
+        result = mcp_tls.renew_if_due(self.plane, self.tmp, reload=False)
         self.assertTrue(result["renewed"], result)
 
     def _served(self, chain, key):

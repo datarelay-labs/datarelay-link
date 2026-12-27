@@ -6064,7 +6064,7 @@ class ControlPlane:
     def authenticate_static_bearer(self, token: str) -> Optional[sqlite3.Row]:
         digest = hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
         return self.conn.execute(
-            "SELECT * FROM ai_principals WHERE credential_hash = ? AND credential_status = 'active' AND enabled = 1",
+            "SELECT * FROM ai_principals WHERE credential_hash = ? AND lower(credential_status) IN ('active','verified') AND enabled = 1",
             (digest,),
         ).fetchone()
 

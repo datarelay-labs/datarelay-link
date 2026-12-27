@@ -991,6 +991,24 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
             "requires_confirmation": True,
         })
 
+    if context == "agent":
+        for c in changes:
+            if c.get("kind") != "remote-service" or c.get("op") != "SET":
+                continue
+            item = c.get("item") or {}
+            old = plane.conn.execute(
+                "SELECT destination,service_object FROM agent_remote_services WHERE name=? COLLATE NOCASE AND delete_pending=0",
+                (c.get("name"),),
+            ).fetchone()
+            if old is None:
+                continue
+            before = {"destination": old["destination"], "service": old["service_object"]}
+            after = {"destination": item.get("destination", old["destination"]),
+                     "service": item.get("service", old["service_object"])}
+            if before != after:
+                add("WARNING: Remote Service '%s' changes its destination or service.\nBefore: %s\nAfter: %s\nReview the published traffic target." %
+                    (c.get("name"), json.dumps(before, sort_keys=True), json.dumps(after, sort_keys=True)), broaden=True)
+        return impact, structured
     if context != "server":
         return impact, structured
     for family, key, title in (
@@ -1203,6 +1221,12 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
                 type=item.get("type"),
                 port=int(port) if port is not None else None,
             )
+            refs = v24.service_object_references(plane, name)
+            affected = sorted({r["name"] for r in refs if r.get("kind") == "remote-service"})
+            old = v24.get_service_object(plane, name)
+            if affected and old is not None and port is not None and int(old["port"]) != int(port):
+                add("WARNING: Service Object '%s' port changes from %s to %s for Remote Service(s): %s." %
+                    (name, old["port"], port, ", ".join(affected)), broaden=True)
         elif kind == "service-group" and op == "SET":
             hit = v24.referenced_selector_mutation_security_impact(
                 plane,
@@ -1775,12 +1799,18 @@ def prepare_v24_plan(
             if same_value:
                 changes.append({"op": "NO_CHANGE", "kind": "network-object", "name": name})
             else:
+                before = None
+                if existing:
+                    values = plane._object_values(existing["id"])
+                    before = {"type": existing["type"], "value": values[0] if values else None}
                 changes.append(
                     {
                         "op": "CREATE" if not existing else "UPDATE",
                         "kind": "network-object",
                         "name": name,
                         "item": item,
+                        "before": before,
+                        "after": {"type": store_type, "value": item.get("value")},
                     }
                 )
         for item in ngs:
@@ -1794,7 +1824,8 @@ def prepare_v24_plan(
                 if _group_members_equal(members, item.get("members") or []):
                     changes.append({"op": "NO_CHANGE", "kind": "network-group", "name": name})
                     continue
-            changes.append({"op": "SET", "new": not existing, "kind": "network-group", "name": name, "item": item})
+            changes.append({"op": "SET", "new": not existing, "kind": "network-group", "name": name, "item": item,
+                            "before": members if existing else None, "after": list(item.get("members") or [])})
         for item in sos:
             name = item["name"]
             existing = v24.get_service_object(plane, name)
@@ -1814,6 +1845,8 @@ def prepare_v24_plan(
                         "kind": "service-object",
                         "name": name,
                         "item": item,
+                        "before": {"type": existing["type"], "port": existing["port"], "application": existing["application"]} if existing else None,
+                        "after": {"type": item.get("type"), "port": item.get("port"), "application": item.get("application")},
                     }
                 )
         for item in sgs:
@@ -2178,6 +2211,9 @@ def format_v24_plan(plan: V24Plan) -> str:
         for c in plan.mutating_changes:
             op = c["op"] if c["op"] != "SET" or "new" not in c else "CREATE" if c["new"] else "UPDATE"
             lines.append("  %s %s %s" % (op, c["kind"], c.get("name") or ""))
+            if c.get("before") is not None and c.get("after") is not None:
+                lines.append("    Before: %s" % json.dumps(c["before"], sort_keys=True))
+                lines.append("    After:  %s" % json.dumps(c["after"], sort_keys=True))
             if c.get("kind", "").endswith("-access") and c.get("op") == "CONFIGURE":
                 before_mode = c.get("before_mode") or "none"
                 before_enforcement = c.get("before_enforcement") or "enabled"

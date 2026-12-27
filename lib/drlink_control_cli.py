@@ -1064,8 +1064,8 @@ def _print_record(view):
 
 def _serve_certificates(plane):
     from drlink_v24_cli import _sync_web
-    sys.stdout.write("Stored. Published names use it from now on; existing connections stay.\n")
-    _sync_web(plane)
+    sys.stdout.write("Stored. Web publishing sync requested; check status to confirm activation.\n")
+    return _sync_web(plane)
 
 
 def _read_secret(label):
@@ -1182,10 +1182,20 @@ def _remote_service_certificate(plane: ControlPlane, rest):
         raise SystemExit("Remote Service certificate management requires a DRLink Server.")
     try:
         if rest == ["status"]:
-            sys.stdout.write(json.dumps({"purpose": "remote-service", "certificates":
+            view = {"purpose": "remote-service", "certificates":
                 _certificates_in_use(plane, mcp_tls.remote_service_certificate_status(plane.root)),
                 "wildcard":mcp_tls.wildcard_status(plane.root),
-                "origin_trust":mcp_tls.remote_service_origin_trust_status(plane.root)}, indent=2) + "\n")
+                "origin_trust":mcp_tls.remote_service_origin_trust_status(plane.root)}
+            if sys.stdout.isatty():
+                if not view["certificates"]:
+                    sys.stdout.write("No public name certificates are configured.\n")
+                for record in view["certificates"]:
+                    _print_record(record)
+                _print_wildcard(plane)
+                for item in view["origin_trust"]:
+                    sys.stdout.write("Origin trust %s: %s\n" % (item.get("reference", "-"), item.get("state", "unknown")))
+            else:
+                sys.stdout.write(json.dumps(view, indent=2) + "\n")
             return 0
         if rest and rest[0] == "wildcard":
             return _wildcard_certificate(plane, rest[1:])
@@ -1208,7 +1218,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             operation, scope, revision = rest
             if not re.fullmatch(r"[0-9a-f]{64}", scope):
                 try:
-                    hostname = mcp_tls.normalize_hostname(scope)
+                    hostname = mcp_tls.canonicalize_hostname(scope)
                 except (ValueError, mcp_tls.McpTlsError):
                     hostname = ""
                 matches = [record for record in mcp_tls.remote_service_certificate_status(plane.root)

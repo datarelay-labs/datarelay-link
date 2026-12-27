@@ -1706,9 +1706,10 @@ def _sync_web(plane):
         problems = drlink_web_manager.sync()["problems"]
     except (OSError, ValueError, drlink_web_manager.WebManagerError) as exc:
         sys.stdout.write("Attention: the change is stored, but web publishing could not confirm it: %s\n" % exc)
-        return
+        return True
     for problem in sorted({str(p) for p in problems.values()}):
         sys.stdout.write("Attention: %s\n" % problem)
+    return bool(problems)
 
 
 def _agent_web_running(plane):
