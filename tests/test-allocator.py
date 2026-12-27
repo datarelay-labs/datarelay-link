@@ -940,6 +940,12 @@ def case_http_routes_health_ca_and_unknown_paths():
         def reload_cfg_if_changed(self):
             return None
 
+        def authenticate_mgmt_read(self, headers, body=b''):
+            return 'machine-a', None
+
+        def get_profile_payload(self, selector):
+            raise KeyError('service profiles retired; use published-service / service-preset')
+
         def load_registry(self):
             if self.registry_error is not None:
                 raise self.registry_error
@@ -978,6 +984,8 @@ def case_http_routes_health_ca_and_unknown_paths():
             ca.unlink()
             status, raw = call('GET', '/ca.crt')
             assert status == 500 and 'CA certificate' in json.loads(raw)['error'], (status, raw)
+            status, raw = call('GET', '/v1/profiles/retired')
+            assert status == 404 and 'retired' in json.loads(raw)['error'], (status, raw)
             status, raw = call('DELETE', '/no-such-route')
             assert status == 404 and json.loads(raw) == {'error': 'not found'}, (status, raw)
             status, raw = call('POST', '/no-such-route', b'{}')

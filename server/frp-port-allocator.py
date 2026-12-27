@@ -2733,6 +2733,9 @@ class Allocator:
                     self.save_bootstrap(path, record)
                     return 200, {'status': 'approved',
                                  'fingerprint': fingerprint, 'challenge': challenge}
+        except RegistrySchemaError as exc:
+            print('allocator registration inventory error: %s' % exc, flush=True)
+            return 500, api_error('Server registration inventory is unavailable', 'REGISTRY_INVALID')
         except (ValueError, TypeError, KeyError, RuntimeError):
             return self._invalid_ticket_response()
         except OSError:
@@ -4862,7 +4865,7 @@ def make_handler(allocator):
                         # ProfileError / KeyError -> 404
                         msg = str(exc) or 'profile not found'
                         lowered = msg.lower()
-                        if 'unknown profile' in lowered or 'unavailable' in lowered:
+                        if 'unknown profile' in lowered or 'unavailable' in lowered or 'retired' in lowered:
                             self.send_json(404, api_error(msg, 'AUTH_FAILED'))
                             return
                         print('allocator profile error: %s' % exc, flush=True)
@@ -5092,7 +5095,13 @@ def make_handler(allocator):
                         return
                     if path == '/bootstrap/install-grant':
                         source = CREG.request_source_ip(self.client_address[0], self.headers)
-                        if self.path != path or allocator.entry_rate_limited(source):
+                        try:
+                            grant_payload = json.loads(body.decode('utf-8'))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            grant_payload = {}
+                        locator = grant_payload.get('locator') if isinstance(grant_payload, dict) else ''
+                        if self.path != path or allocator.entry_rate_limited(
+                                source, locator=locator if isinstance(locator, str) else ''):
                             self._send_bootstrap_headers(
                                 429, 'application/json',
                                 json.dumps(api_error('bootstrap unavailable', 'BOOTSTRAP_RATE_LIMIT')),

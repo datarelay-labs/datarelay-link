@@ -233,6 +233,29 @@ frp_entry_claim_payload request "$TEST_LOCATOR" machine-a host-a '' "$TEST_CLAIM
         self.assertFalse(self.a.entry_rate_limited("another",now=180))
         self.assertEqual(len(self.a._entry_rate_sources),1)
 
+    def test_install_grant_rate_limit_receives_command_locator(self):
+        seen = []
+        self.a.entry_rate_limited = lambda source, locator='': seen.append(locator) or locator != self.locator
+        self.a.open_request_plane = lambda: None
+        handler = MOD.make_handler(self.a)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        body = json.dumps({"locator": self.locator}).encode()
+        request = urllib.request.Request(
+            "http://127.0.0.1:%d/bootstrap/install-grant" % server.server_port,
+            data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            urllib.request.urlopen(request, timeout=5)
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+        else:
+            self.fail("grant request unexpectedly succeeded without a control plane")
+        self.assertEqual(seen, [self.locator])
+        self.assertEqual(status, 503)
+
     def test_expiry_and_paired_revocation_fail_closed(self):
         status,pending=self.request()
         self.assertEqual(status,200)

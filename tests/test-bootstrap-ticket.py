@@ -295,6 +295,21 @@ def test_malformed_claims_do_not_bind():
         env.cleanup()
 
 
+def test_corrupt_registry_is_not_reported_as_invalid_ticket():
+    env = Env()
+    try:
+        locator, _enrollment, _record = env.issue()
+        env.registry.write_text('{"schema_version": 999, "clients": {}}\n')
+        payload = env.claim('request', locator, 'machine-a', 'host-a', MOD.MGMT.new_nonce())
+        code, result = env.allocator.request_entry_registration(payload)
+        if code != 500 or result.get('error_class') != 'REGISTRY_INVALID':
+            fail('corrupt registry reported as ticket input failure', '%s %s' % (code, result))
+            return
+        pass_('CORRUPT_REGISTRY_REPORTED_AS_SERVER_INVENTORY_FAILURE')
+    finally:
+        env.cleanup()
+
+
 def test_bind_race():
     env = Env()
     try:
@@ -1113,6 +1128,7 @@ def main():
     test_redeem_bind_and_retry()
     test_expired_and_invalid()
     test_malformed_claims_do_not_bind()
+    test_corrupt_registry_is_not_reported_as_invalid_ticket()
     test_bind_race()
     test_create_race()
     test_cleanup_expired()
