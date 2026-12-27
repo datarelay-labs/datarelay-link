@@ -178,94 +178,66 @@ class DocConsistencyV24(unittest.TestCase):
         def doc(name):
             return (ROOT / "docs" / name).read_text(encoding="utf-8")
 
+        def has(text, *items):
+            for item in items:
+                self.assertIn(item, text)
+
+        def lacks(text, *items):
+            for item in items:
+                self.assertNotIn(item, text)
+
         readme_ko = (ROOT / "README.ko.md").read_text(encoding="utf-8")
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertIn("Server의 `set managed-host <HOST> remote-service", readme_ko)
-        self.assertIn("Remote Services can be changed", changelog)
-
         sys.path.insert(0, str(ROOT / "lib"))
         import drlink_ai_access_setup
         permission_doc = doc("AI_ACCESS_MCP.md")
-        for profile, _permission, _bits, _description in drlink_ai_access_setup.PROFILES:
-            self.assertIn(profile, permission_doc)
-        self.assertNotIn("Read-only, Full management, and Custom choices", permission_doc)
-
         github = (ROOT / "GITHUB_SETUP.md").read_text(encoding="utf-8")
-        self.assertNotIn("git init", github)
-        self.assertNotIn("raw.githubusercontent.com", github)
-        self.assertIn("set enrollment zero-touch", github)
-
         fcs = doc("CLI_FEATURE_SCENARIO_RECONCILIATION.md")
         cli = doc("CLI_REFERENCE.md")
-        self.assertNotIn("unset mcp-server purge` and `unset managed-host-group` interactive-only", fcs)
-        self.assertIn("controlled automation may use the documented `--yes` option", cli)
-        self.assertIn("show managed-hosts --json", cli)
-        self.assertIn("show managed-services --json", cli)
-        self.assertIn("| 130 | Interrupted by the operator (SIGINT) |", cli)
-        self.assertIn("A **Managed Host Group**", cli)
-        self.assertIn("can be selected by AI Access Rules", cli)
-
         egress = doc("CONTROLLED_EGRESS.md")
-        self.assertIn("management HTTPS response provides a short-lived session secret", egress)
-        self.assertIn("installation grants do not change Internet Access policy", egress)
-        self.assertNotIn("response carries the Server's existing Egress listener endpoint", egress)
         architecture = doc("CONTROL_PLANE_ARCHITECTURE.md")
-        self.assertIn("withdraws authorization from a running Managed Host job", architecture)
-        self.assertIn("If compilation fails before commit, the transaction rolls back", architecture)
-        self.assertIn("If activation or active-revision verification fails after commit", architecture)
-
         master = MASTER.read_text(encoding="utf-8")
-        self.assertNotIn(":6101", master)
-        self.assertNotIn(":6102", master)
-        for command in (
-            "show managed-services", "set server publication-domain <FQDN>",
-            "set server web-publishing enabled", "move start publication port",
-            "show managed-host <HOST> remote-services moves",
-            "system certificate remote-service import-origin-trust",
-            "system certificate remote-service wildcard set",
-            "system restore <FILE> withdraw-execution", "set proxy <URL|none>",
-            "system execution configure|status|withdraw", "system autostart",
-        ):
-            self.assertIn(command, master)
-        self.assertIn("goes to the previous step when one exists", master)
-        self.assertIn("at the first step it cancels the Wizard", master)
-        self.assertIn("hostname-published HTTPS Service is reached by its FQDN on TCP/443", master)
-
         index = doc("DOCUMENTATION_INDEX.md")
-        self.assertIn("NRA-5A/4B as CLOSED/RETAIN", index)
-        for name in ("PACKAGE_DISTRIBUTION.md", "RELEASE_SIGNING.md", "MANAGED_HOST_LONG_JOBS.md"):
-            self.assertIn(f"`{name}`", index)
         deployment = doc("DEPLOYMENT_MODES.md")
-        for port in ("TCP/80", "TCP/6200-6299", "TCP/6102"):
-            self.assertIn(port, deployment)
-        self.assertIn("terminates TLS on the Server by default", deployment)
-        self.assertIn("`PAUSED`", doc("FRP_UPGRADE.md"))
         history = doc("HSI_WEB_PUBLISHING_HISTORY.md")
-        self.assertNotIn("Nothing described here is in the product", history)
-        self.assertIn("publication-domain and Remote Service certificate commands remain available", history)
-
         installation = doc("INSTALLATION.md")
-        self.assertIn("sudo /usr/local/lib/drlink/frp-server-set managed-job-timeout-cap", installation)
-        self.assertIn("does not support AI command execution on macOS Agent Hosts", installation)
         macos = doc("MACOS_CLIENT.md")
-        self.assertIn("sudo drlink unset managed-host <HOST>", macos)
         remote = doc("REMOTE_ACCESS.md")
-        self.assertNotIn("TCP or UDP port", remote)
-        for status in ("INGRESS_READY", "UNVERIFIED", "PENDING_INGRESS", "PAUSED"):
-            self.assertIn(status, remote)
-
         release = doc("RELEASE_CHECKLIST.md")
-        self.assertNotIn("Client reports eligible local addresses", release)
         validation = doc("RELEASE_VALIDATION.md")
-        self.assertIn("does not ingest local Agent address inventories", validation)
         package = doc("PACKAGE_DISTRIBUTION.md")
-        self.assertIn("workflow_dispatch", (ROOT / ".github/workflows/package-r2-test.yml").read_text(encoding="utf-8"))
-        self.assertIn("Run the `Package distribution R2 test namespace` workflow manually", package)
-        self.assertNotIn("runs on pushes to the structural-hardening branch", package)
-
         upgrade = doc("UPGRADE.md")
-        self.assertLess(upgrade.index("### Offline source refresh"), upgrade.index("For a prior-stable installation"))
-        self.assertLess(upgrade.index("For a prior-stable installation"), upgrade.index("For Server-qualified exact-candidate validation"))
+        checks = (
+            ("CA-140", lambda: (has(readme_ko, "Server의 `set managed-host <HOST> remote-service"), has(changelog, "Remote Services can be changed"))),
+            ("CA-141", lambda: (has(doc("CLI_ONLY_E2E_SCENARIOS.md"), "source implemented; installed qualification required"), lacks(doc("CLI_EXHAUSTIVE_AUDIT.md"), "after implementing the owner-approved proxy-selected exception"))),
+            ("CA-142", lambda: (has(permission_doc, *(profile for profile, _p, _b, _d in drlink_ai_access_setup.PROFILES)), lacks(permission_doc, "Read-only, Full management, and Custom choices"))),
+            ("CA-143", lambda: (lacks(github, "git init", "raw.githubusercontent.com"), has(github, "set enrollment zero-touch"))),
+            ("CA-145", lambda: (lacks(fcs, "unset mcp-server purge` and `unset managed-host-group` interactive-only"), has(cli, "controlled automation may use the documented `--yes` option"))),
+            ("CA-148", lambda: (has(cli, "Managed Host Group", "can be selected by AI Access Rules"), has(master, "membership is resolved for each access evaluation"))),
+            ("CA-149", lambda: has(cli, "show managed-hosts --json", "show managed-services --json", "| 130 | Interrupted by the operator (SIGINT) |", "system restore <PATH> withdraw-execution")),
+            ("CA-150", lambda: (has(egress, "management HTTPS response provides a short-lived session secret", "installation grants do not change Internet Access policy"), lacks(egress, "response carries the Server's existing Egress listener endpoint"))),
+            ("CA-151", lambda: has(architecture, "withdraws authorization from a running Managed Host job", "If compilation fails before commit, the transaction rolls back", "If activation or active-revision verification fails after commit")),
+            ("CA-154", lambda: has(master, "goes to the previous step when one exists", "at the first step it cancels the Wizard")),
+            ("CA-155", lambda: has(master, "show managed-services", "set server publication-domain <FQDN>", "set server web-publishing enabled", "move start publication port", "show managed-host <HOST> remote-services moves", "system certificate remote-service import-origin-trust", "system certificate remote-service wildcard set", "system restore <FILE> withdraw-execution", "set proxy <URL|none>", "system execution configure|status|withdraw", "system autostart")),
+            ("CA-156", lambda: has(master, "hostname-published HTTPS Service is reached by its FQDN on TCP/443")),
+            ("CA-157", lambda: lacks(master, ":6101", ":6102")),
+            ("CA-158", lambda: (has(index, "NRA-5A/4B as CLOSED/RETAIN", "`PACKAGE_DISTRIBUTION.md`", "`RELEASE_SIGNING.md`", "`MANAGED_HOST_LONG_JOBS.md`"), lacks(index, "NRA-1A/2A/2B/4A/3A are outstanding implementation items"))),
+            ("CA-159", lambda: has(deployment, "TCP/80", "TCP/6200-6299", "TCP/6102", "terminates TLS on the Server by default")),
+            ("CA-160", lambda: has(doc("DATA_RELAY_ROADMAP.md"), "Server (`server:self`)", "Managed Host Group", "managed-hosts:trusted")),
+            ("CA-162", lambda: has(doc("FRP_UPGRADE.md"), "Agent-facing state for paused Remote Services is `PAUSED`")),
+            ("CA-173", lambda: (lacks(history, "Nothing described here is in the product"), has(history, "publication-domain and Remote Service certificate commands remain available"))),
+            ("CA-174", lambda: has(installation, "sudo /usr/local/lib/drlink/frp-server-set managed-job-timeout-cap")),
+            ("CA-175", lambda: has(macos, "sudo drlink unset managed-host <HOST>")),
+            ("CA-176", lambda: has(installation, "does not support AI command execution on macOS Agent Hosts")),
+            ("CA-177", lambda: has(doc("PRODUCT_MASTER.md"), "source implemented; qualification open", "source implementation is integrated")),
+            ("CA-179", lambda: (lacks(remote, "A published TCP or UDP port"), has(remote, "INGRESS_READY", "UNVERIFIED", "PENDING_INGRESS", "PAUSED"))),
+            ("CA-180", lambda: (self.assertLess(upgrade.index("### Offline source refresh"), upgrade.index("For a prior-stable installation")), self.assertLess(upgrade.index("For a prior-stable installation"), upgrade.index("For Server-qualified exact-candidate validation")))),
+            ("CA-310", lambda: (lacks(release, "Client reports eligible local addresses"), has(validation, "does not ingest local Agent address inventories"))),
+            ("CA-333", lambda: (has((ROOT / ".github/workflows/package-r2-test.yml").read_text(encoding="utf-8"), "workflow_dispatch"), has(package, "Run the `Package distribution R2 test namespace` workflow manually"), lacks(package, "runs on pushes to the structural-hardening branch"))),
+        )
+        for finding, check in checks:
+            with self.subTest(finding=finding):
+                check()
 
 
 if __name__ == "__main__":
