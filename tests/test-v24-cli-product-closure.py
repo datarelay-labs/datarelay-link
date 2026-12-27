@@ -787,6 +787,13 @@ class PublicCliDispatch(unittest.TestCase):
         self.assertIn("web.example.com", output.getvalue())
         self.assertNotIn('"purpose"', output.getvalue())
 
+    def test_unreachable_legacy_dispatch_branches_are_removed(self):
+        root = Path(__file__).resolve().parents[1]
+        control_source = (root / "lib/drlink_control_cli.py").read_text(encoding="utf-8")
+        v24_source = (root / "lib/drlink_v24_cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("plane.remove_client", control_source)
+        self.assertNotIn('if res == "enrollment":', v24_source)
+
     def test_public_dispatch_oneshot_and_wizard(self):
         out = io.StringIO()
         with redirect_stdout(out):
