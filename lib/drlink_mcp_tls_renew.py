@@ -48,7 +48,7 @@ def main() -> int:
         if web["renewed"]:
             import drlink_web_manager
             drlink_web_manager.sync(root)
-        return 1 if reason=="failed" or web["failed"] else 0
+        return 1 if result.get("reason") == "failed" or web["failed"] else 0
     finally:
         plane.close()
 

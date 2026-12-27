@@ -978,6 +978,19 @@ class McpTlsLifecycleTests(unittest.TestCase):
         self.assertIn("Next: set mcp-server hostname <FQDN>", out.getvalue())
         self.assertNotIn("Next: system certificate issue", out.getvalue())
 
+    def test_renewal_entrypoint_exits_nonzero_for_classified_failure(self):
+        import drlink_mcp_tls_renew as entrypoint
+        fake = mock.Mock()
+        fake.renew_if_due.return_value = {"renewed": False, "reason": "failed",
+                                          "failure_class": "PRIVATE_CA_MISSING", "detail": "no key"}
+        fake.renew_remote_service_acme_if_due.return_value = {"renewed": 0, "failed": 0, "deferred": 0}
+        fake.wildcard_missing.return_value = False
+        plane = mock.Mock()
+        with mock.patch.object(entrypoint, "_load", return_value=(fake, lambda root: plane)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(entrypoint.main(), 1)
+        plane.close.assert_called_once_with()
+
     def test_user_certificate_activation_disables_automatic_renewal(self):
         host = "mcp.example.test"
         mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)
