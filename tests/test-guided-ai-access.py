@@ -102,6 +102,15 @@ class Setup(unittest.TestCase):
 
 
 class Flow(Setup):
+    def test_one_ordinary_host_account_uses_the_approved_default_without_a_duplicate_choice(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        target = access._target(access.TARGET_HOST, "test01", "test01",
+                                ("object", self.plane.get_object("test01")["id"]))
+        io = wizard.ScriptedIO([])
+        binding = access._run_as_step(self.plane, io, target, {"command-exec"}, ask=True)
+        self.assertEqual(binding, dict(access.HOST_DEFAULT))
+        self.assertEqual(io.out, [])
+
     def test_review_warns_when_enforcement_is_off(self):
         self.host(A, "test01", profile(account("dev", 1000)))
         self.plane.conn.execute("UPDATE access_policies SET enforcement='disabled' WHERE plane='ai'")
@@ -223,7 +232,8 @@ class Flow(Setup):
         code, text = self.guided(["1", "2", "2", "1"])     # all hosts, Run Commands
         self.assertIn("DEFAULT ACCOUNT IS AN ADMINISTRATOR", text)
         self.assertEqual(self.decide("codex", "test01", "exec", "/root")["action"], "DENY")
-        code, text = self.guided(["1", "1", "3", "1", "2", "root", "n", "1"])
+        with mock.patch.object(access, "_server_account", return_value={"default": "root", "accounts": ["root"]}):
+            code, text = self.guided(["1", "1", "3", "1"])
         self.assertIn("ADMINISTRATOR: this Rule names an account with full rights", text)
         self.assertEqual(self.decide("codex", "test01", "exec", "/root", run_as="root")["action"], "ALLOW")
 

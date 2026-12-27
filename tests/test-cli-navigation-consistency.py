@@ -246,6 +246,10 @@ class PublicCommandInventory(unittest.TestCase):
             "local-services": "sample-service",
             "object-groups": "sample-object-group",
             "objects": "sample-object",
+            "service-object-names": "sample-service-object",
+            "service-groups": "sample-service-group",
+            "permission-objects": "sample-permission-object",
+            "permission-groups": "sample-permission-group",
         }
         services = {sample["clients"]: ["sample-client-service"]}
         clients = [{"id": sample["clients"], "hostname": "host.invalid"}]
@@ -342,12 +346,20 @@ class PublicCommandInventory(unittest.TestCase):
             "local-services": "sample-service",
             "object-groups": "sample-object-group",
             "objects": "sample-object",
+            "service-object-names": "sample-service-object",
+            "service-groups": "sample-service-group",
+            "permission-objects": "sample-permission-object",
+            "permission-groups": "sample-permission-group",
         }
         inventory = {
             catalog.C_AI_RULE: [sample["ai-access-rules"]],
             catalog.C_AI_PRINCIPAL: [sample["ai-principals"]],
             catalog.C_OBJECT: [sample["objects"]],
             catalog.C_OBJECT_GROUP: [sample["object-groups"]],
+            catalog.C_SERVICE_OBJECT: [sample["service-object-names"]],
+            catalog.C_SERVICE_GROUP: [sample["service-groups"]],
+            catalog.C_PERMISSION_OBJECT: [sample["permission-objects"]],
+            catalog.C_PERMISSION_GROUP: [sample["permission-groups"]],
         }
         services = {sample["clients"]: ["sample-client-service"]}
         checked = 0

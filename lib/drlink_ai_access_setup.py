@@ -310,6 +310,8 @@ def _run_as_step(plane, io, target, capabilities, *, ask=False, present=None):
         raise ControlPlaneError("%s has approved administrators only. Read Only needs an ordinary account there: %s" % (
             target["label"], APPROVE_THERE))
     ordinary = not profile["accounts"][profile["default"]]["administrative"]
+    if ordinary and len(names) == 1:
+        return dict(HOST_DEFAULT)
     if ordinary and not ask:
         return dict(HOST_DEFAULT)
     standard = "The default approved on the host (now %s; recommended)" % profile["default"]
