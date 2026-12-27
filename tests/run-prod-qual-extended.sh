@@ -866,16 +866,17 @@ phase_failure_load() {
   ensure_egress_listener || true
   local blackhole_obj="pq-blackhole"
   local blackhole_rule="pq-blackhole-https"
-  pq_ssh "$SERVER" "sudo bash -s" <<EOF
+  local setup_rc=0 load_rc=0 before_rc=0 after_rc=0 resource_rc=0
+  pq_ssh "$SERVER" "sudo bash -s" <<EOF || setup_rc=$?
 set -euo pipefail
 drlink unset internet-access "$blackhole_rule" >/dev/null 2>&1 || true
 printf 'y\n' | drlink unset network-object "$blackhole_obj" >/dev/null 2>&1 || true
 drlink set network-object "$blackhole_obj" type ip value 198.51.100.1
 drlink set internet-access "$blackhole_rule" source pq-any-source destination "$blackhole_obj" service pq-https enabled
 EOF
-  pq_sample_server_resources "$OUT/resources/fail-before.json"
+  pq_sample_server_resources "$OUT/resources/fail-before.json" || before_rc=$?
   # Generate ~250 concurrent failed connections across hosts
-  run_connect_load 250 "failstorm" || true
+  run_connect_load 250 "failstorm" || load_rc=$?
   # Point CONNECT at blackhole port via raw sockets already used example:443 — additionally hit port 81
   local host
   for host in "${LINUX_CLIENTS[@]}"; do
@@ -894,7 +895,12 @@ print('failstorm-host-done')
 \"" >/dev/null 2>&1 || true
   done
   sleep 5
-  pq_sample_server_resources "$OUT/resources/fail-after.json"
+  pq_sample_server_resources "$OUT/resources/fail-after.json" || after_rc=$?
+  if [[ "$before_rc" -eq 0 && "$after_rc" -eq 0 ]]; then
+    pq_check_resource_bounds "$OUT/resources/fail-before.json" "$OUT/resources/fail-after.json" || resource_rc=$?
+  else
+    resource_rc=1
+  fi
   # Recovery: allow example.com:443 again via main profile and succeed
   local recover
   recover="$(pq_ssh "$PQ_BASELINE" "curl -sS -o /dev/null -w '%{http_code}' --max-time 25 -x http://${SERVER_IP}:${EGRESS_PORT} https://example.com/ || true")"
@@ -907,11 +913,10 @@ set -euo pipefail
 printf 'y\n' | drlink unset internet-access "$blackhole_rule" >/dev/null 2>&1 || true
 printf 'y\n' | drlink unset network-object "$blackhole_obj" >/dev/null 2>&1 || true
 EOF
+  pq_gate_from_all_rcs FAILURE_LOAD_RESOURCE_BOUND "$setup_rc" "$load_rc" "$resource_rc"
   if [[ "$recover" == "200" && "$status_ok" -eq 1 && "$doctor_ok" -eq 1 ]]; then
-    pq_gate FAILURE_LOAD_RESOURCE_BOUND PASS
     pq_gate POST_FAILURE_RECOVERY PASS
   else
-    pq_gate FAILURE_LOAD_RESOURCE_BOUND FAIL
     pq_gate POST_FAILURE_RECOVERY FAIL
   fi
 }
@@ -1185,7 +1190,7 @@ for name, blob in hosts.items():
                 egress_connect.append(v)
                 connect_attempt += 1
                 connect_success += 1
-        m = re_http.search(s)
+        m = re_http.search(s) if "DRLINK_HTTP" in s.upper() else None
         if m or ("_HTTP_" in s.upper() and "code=" in s):
             http_attempt += 1
             code = None
@@ -1293,7 +1298,10 @@ doc = {
             "p95": _pct(ssh_lat, 95),
             "p99": _pct(ssh_lat, 99),
         },
-        "failure_rate": connect_failure_rate if connect_failure_rate is not None else 0.0,
+        "attempt_count": len(ssh_lat),
+        "success_count": len(ssh_lat),
+        "failure_count": 0,
+        "failure_rate": 0.0 if ssh_lat else None,
     },
     "controlled_egress": {
         "concurrency": None,
@@ -1601,15 +1609,7 @@ PY
   (cd "$ROOT" && python3 tests/test-allocator.py 2>/dev/null | tee "$OUT/extended/allocator-case.log" | tail -20)
   local arc=$?
   set -uo pipefail
-  if [[ "$arc" -eq 0 ]] || grep -q 'CASE K' "$OUT/extended/allocator-case.log" 2>/dev/null; then
-    pq_gate PORT_ALLOCATOR_CONCURRENCY PASS
-  else
-    if pq_ssh "$SERVER" 'sudo python3 -c "import sqlite3; c=sqlite3.connect(\"/var/lib/drlink/drlink.db\"); ports=[int(r[0]) for r in c.execute(\"SELECT public_port FROM published_services WHERE released=0 AND public_port IS NOT NULL\")]; print(len(ports),len(set(ports))); assert len(ports)==len(set(ports))"'; then
-      pq_gate PORT_ALLOCATOR_CONCURRENCY PASS
-    else
-      pq_gate PORT_ALLOCATOR_CONCURRENCY FAIL
-    fi
-  fi
+  pq_gate_from_rc PORT_ALLOCATOR_CONCURRENCY "$arc"
 }
 
 # ---------------------------------------------------------------------------
@@ -1625,11 +1625,11 @@ phase_enrollment_burst() {
   set +e
   pq_ssh "$SERVER" "sudo bash -s" >"$OUT/extended/enroll-burst-server.log" 2>&1 <<'EOF'
 set -euo pipefail
-drlink show enrollments | awk 'NR>2 && $1 !~ /^\\(/ {print $1}' | sort -u >/tmp/pq-enroll-pre.ids
+drlink show enrollments | awk 'NR>2 && $1 !~ /^\(/ {print $1}' | sort -u >/tmp/pq-enroll-pre.ids
 drlink set enrollment bulk --count 10 --ttl 1h --label-prefix pq-burst >/tmp/pq-enroll-bulk.txt
 grep -q . /tmp/pq-enroll-bulk.txt
 drlink show enrollments | tee /tmp/pq-enroll-after.txt
-awk 'NR>2 && $1 !~ /^\\(/ {print $1}' /tmp/pq-enroll-after.txt | sort -u >/tmp/pq-enroll-post.ids
+awk 'NR>2 && $1 !~ /^\(/ {print $1}' /tmp/pq-enroll-after.txt | sort -u >/tmp/pq-enroll-post.ids
 comm -13 /tmp/pq-enroll-pre.ids /tmp/pq-enroll-post.ids >/tmp/pq-enroll-new.ids
 test "$(wc -l </tmp/pq-enroll-new.ids)" -eq 10
 echo ENROLL_CREATE_10=OK
@@ -1638,7 +1638,7 @@ while IFS= read -r id; do
   printf 'y\n' | drlink unset enrollment "$id" >/dev/null
   printf 'y\n' | drlink unset enrollment "$id" >/dev/null
 done </tmp/pq-enroll-new.ids
-drlink show enrollments | awk 'NR>2 && $1 !~ /^\\(/ {print $1}' | sort -u >/tmp/pq-enroll-final.ids
+drlink show enrollments | awk 'NR>2 && $1 !~ /^\(/ {print $1}' | sort -u >/tmp/pq-enroll-final.ids
 if comm -12 /tmp/pq-enroll-new.ids /tmp/pq-enroll-final.ids | grep -q .; then
   echo 'bulk enrollment cleanup residue' >&2
   exit 1
@@ -1647,13 +1647,7 @@ echo ENROLL_CLEANUP=PASS
 EOF
   local src=$?
   set -uo pipefail
-  if [[ "$erc" -eq 0 && "$src" -eq 0 ]]; then
-    pq_gate ENROLLMENT_BURST PASS
-  elif [[ "$src" -eq 0 ]]; then
-    pq_gate ENROLLMENT_BURST PASS
-  else
-    pq_gate ENROLLMENT_BURST FAIL
-  fi
+  pq_gate_from_all_rcs ENROLLMENT_BURST "$erc" "$src"
 }
 
 # ---------------------------------------------------------------------------
@@ -1696,23 +1690,17 @@ IPT=iptables
 sleep 10
 \$IPT -D OUTPUT -d ${SERVER_IP} -p tcp --dport 443 -j DROP || true
 sleep 15
-# client agent should reconnect
-systemctl is-active drlink-client 2>/dev/null || systemctl is-active frpc 2>/dev/null || true
+# client agent must reconnect; at least one supported unit must be active.
+systemctl is-active --quiet drlink-client || systemctl is-active --quiet drlink-agent
 echo FLAP_DONE
 EOF
   local frc=$?
   set -uo pipefail
   sleep 10
   # identity preserved?
-  if pq_ssh "$SERVER" 'sudo drlink show managed-hosts' | tee "$OUT/extended/after-flap-clients.txt" | grep -q .; then
-    if [[ "$frc" -eq 0 ]]; then
-      pq_gate NETWORK_FLAP_RECOVERY PASS
-    else
-      pq_gate NETWORK_FLAP_RECOVERY FAIL
-    fi
-  else
-    pq_gate NETWORK_FLAP_RECOVERY FAIL
-  fi
+  local host_rc=0
+  pq_ssh "$SERVER" 'sudo drlink show managed-hosts' | tee "$OUT/extended/after-flap-clients.txt" | grep -q . || host_rc=$?
+  pq_gate_from_all_rcs NETWORK_FLAP_RECOVERY "$frc" "$host_rc"
 }
 
 # ---------------------------------------------------------------------------
@@ -1814,7 +1802,16 @@ phase_fixed_tcp_remote_service() {
   if [[ "$target_rc" -eq 0 && "$object_rc" -eq 0 && "$create_rc" -eq 0 && "$fixed_port" =~ ^[0-9]+$ && "$normal_port" =~ ^[0-9]+$ ]]; then
     setup_rc=0
     set +e
-    pq_ssh "$SERVER" "sudo python3 -c \"import sqlite3; c=sqlite3.connect('/var/lib/drlink/drlink.db'); rows=c.execute(\'SELECT s.name,s.public_port,m.pool_class FROM published_services s JOIN remote_service_meta m ON m.service_id=s.id WHERE s.name IN (?,?) AND s.released=0 ORDER BY s.name\', (\'$fixed_rs\',\'$normal_rs\')).fetchall(); print(rows); d={r[0]:r for r in rows}; assert d[\'$fixed_rs\'][2]==\'fixed-tcp\'; assert d[\'$normal_rs\'][2]==\'normal\'; assert d[\'$fixed_rs\'][1] != d[\'$normal_rs\'][1]\"" >>"$evidence" 2>&1
+    pq_ssh "$SERVER" "sudo python3 -" >>"$evidence" 2>&1 <<PY
+import sqlite3
+c=sqlite3.connect('/var/lib/drlink/drlink.db')
+rows=c.execute('SELECT s.name,s.public_port,m.pool_class FROM published_services s JOIN remote_service_meta m ON m.service_id=s.id WHERE s.name IN (?,?) AND s.released=0 ORDER BY s.name', ('$fixed_rs','$normal_rs')).fetchall()
+print(rows)
+d={r[0]:r for r in rows}
+assert d['$fixed_rs'][2]=='fixed-tcp'
+assert d['$normal_rs'][2]=='normal'
+assert d['$fixed_rs'][1] != d['$normal_rs'][1]
+PY
     pool_ok=$?
 
     pq_ssh "$PQ_AWS" "curl -fsS --max-time 15 http://${SERVER_IP}:$fixed_port/ | grep -q fixed-tcp-ok" >>"$evidence" 2>&1

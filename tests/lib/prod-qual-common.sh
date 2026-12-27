@@ -157,6 +157,43 @@ pq_gate_from_rc() {
   fi
 }
 
+# Record PASS only when every required command in a phase completed successfully.
+pq_gate_from_all_rcs() {
+  local gate="$1"
+  shift
+  local rc
+  for rc in "$@"; do
+    if [[ "$rc" != "0" ]]; then
+      pq_gate "$gate" FAIL
+      return 1
+    fi
+  done
+  pq_gate "$gate" PASS
+  return 0
+}
+
+pq_check_resource_bounds() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+from pathlib import Path
+before = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+after = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+units_before, units_after = before.get("units") or {}, after.get("units") or {}
+if not units_before or set(units_before) != set(units_after):
+    raise SystemExit("resource samples do not contain the same units")
+for unit, old in units_before.items():
+    new = units_after[unit]
+    for key, threshold, additive in (("VmRSS", 2, 50000), ("fds", 1, 200), ("Threads", 1, 50)):
+        try:
+            prior = int(str(old[key]).split()[0])
+            current = int(str(new[key]).split()[0])
+        except (KeyError, ValueError, IndexError):
+            raise SystemExit("missing %s measurement for %s" % (key, unit))
+        if current > prior * threshold + additive:
+            raise SystemExit("%s bound exceeded for %s: %s -> %s" % (key, unit, prior, current))
+PY
+}
+
 pq_record_head_unchanged() {
   local expected="$1" actual="$2"
   if [[ -n "$expected" && "$expected" == "$actual" ]]; then
