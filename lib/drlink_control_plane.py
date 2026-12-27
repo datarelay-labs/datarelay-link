@@ -3605,6 +3605,8 @@ class ControlPlane:
                 "INSERT OR IGNORE INTO %s(rule_id, ref_kind, ref_id) VALUES (?, ?, ?)" % table,
                 (rule["id"], kind, ref["id"]),
             )
+            if plane == "remote" and field == "source":
+                self.require_provable_remote_sources(rule["id"])
             self.conn.execute(
                 "UPDATE policy_rules SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
                 (utc_now_iso(), rule["id"]),

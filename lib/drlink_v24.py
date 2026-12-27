@@ -4819,6 +4819,8 @@ def set_access_rule(
                 "INSERT INTO rule_sources(rule_id, ref_kind, ref_id) VALUES (?, ?, ?)",
                 (rule_id, kind, ref["id"]),
             )
+            if plane == "remote":
+                plane_db.require_provable_remote_sources(rule_id)
         if destination is not None:
             kind, ref = _resolve_network_selector(plane_db, destination, plane=plane, field="destination")
             plane_db.conn.execute("DELETE FROM rule_destinations WHERE rule_id = ?", (rule_id,))
