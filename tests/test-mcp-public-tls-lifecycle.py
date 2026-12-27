@@ -926,6 +926,44 @@ class McpTlsLifecycleTests(unittest.TestCase):
         self.assertEqual(ctx.exception.failure_class, "PROXY_CONFIG_INVALID")
         self.assertEqual(mcp_tls.status_view(self.plane, self.tmp)["fingerprint_sha256"], fp1)
 
+    def test_failure_before_activation_keeps_current_generation(self):
+        host = "mcp.example.test"
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_PRIVATE_CA, hostname=host)
+        generations = []
+        for days in (20, 60):
+            cert, key = _synth_leaf(host, days=days)
+            meta = mcp_tls.validate_cert_key_pair(cert, key, hostname=host)
+            meta.update(mode=mcp_tls.MODE_PRIVATE_CA, hostname=host,
+                        fullchain_pem=cert, key_pem=key)
+            generations.append(meta)
+            mcp_tls.activate_material(self.plane, self.tmp, meta, reload=False)
+        current = mcp_tls.read_active_material(self.tmp)["fingerprint_sha256"]
+        def fail_before(_digests):
+            raise OSError("receipt write failed")
+        with self.assertRaises(mcp_tls.McpTlsError):
+            mcp_tls.activate_material(self.plane, self.tmp, generations[0], reload=False,
+                                       _before_activation=fail_before)
+        self.assertEqual(mcp_tls.read_active_material(self.tmp)["fingerprint_sha256"], current)
+
+    def test_active_certificate_hostname_mismatch_is_due(self):
+        state = mcp_tls.default_state()
+        state.update(mode=mcp_tls.MODE_AUTO_ACME, hostname="new.example.test",
+                     fingerprint_sha256="abc", days_remaining=80)
+        self.assertEqual(
+            mcp_tls.compute_status(state, {"hostname": "old.example.test", "days_remaining": 80}),
+            mcp_tls.STATUS_RENEWAL_DUE,
+        )
+
+    def test_user_certificate_activation_disables_automatic_renewal(self):
+        host = "mcp.example.test"
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)
+        cert, key = _synth_leaf(host)
+        meta = mcp_tls.validate_cert_key_pair(cert, key, hostname=host)
+        meta.update(mode=mcp_tls.MODE_USER_CERTIFICATE, hostname=host,
+                    fullchain_pem=cert, key_pem=key)
+        state = mcp_tls.activate_material(self.plane, self.tmp, meta, reload=False)
+        self.assertFalse(state["renewal_enabled"])
+
     def test_renewal_backoff_preserves_cert(self):
         host = "mcp.example.test"
         dispatch(["set", "mcp-server", "hostname", host], root=self.tmp)

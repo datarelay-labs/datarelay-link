@@ -991,6 +991,8 @@ def change_remote_service_certificate(root, *, scope, revision, operation):
                 _, host, cert = _remote_service_cert_identity(previous, scope)
                 validate_remote_service_certificate(cert, previous["key_pem"], hostname=host)
                 updated = {"state": "STAGED", "current": previous, "previous": None}
+                if "acme_renewal" in record:
+                    updated["acme_renewal"] = record["acme_renewal"]
             updated.update(version=2, revision=secrets.token_hex(32))
             view = _remote_service_record_view(scope, updated)
             _write_remote_service_record(path, updated)
@@ -1782,6 +1784,8 @@ def compute_status(state: dict, meta: Optional[dict] = None) -> str:
         }
     if not state.get("fingerprint_sha256"):
         return STATUS_ABSENT
+    if info is not None and state.get("hostname") and info.get("hostname") != state.get("hostname"):
+        return STATUS_RENEWAL_DUE
     days = None
     if info is not None:
         days = info.get("days_remaining")
@@ -3286,6 +3290,7 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
                 )
         # Snapshot whether we had a prior valid cert
         prior = read_active_material(root)
+        prior_digests = _issuance_active_digests(root)
         frontend_snapshot = None
         reload_attempted=False
         try:
@@ -3314,10 +3319,14 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
                     )
         except Exception as exc:
             try:
-                if prior:
+                # A pre-activation failure has not changed active material.
+                # Restoring the rollback slot in that case would replace the
+                # current generation with an older certificate.
+                activation_changed = _issuance_active_digests(root) != prior_digests
+                if activation_changed and prior:
                     if not restore_previous_on_failure(root):
                         raise ValueError('previous certificate unavailable')
-                else:
+                elif activation_changed:
                     for child in active_dir(root).iterdir():
                         if child.is_file():
                             child.unlink()
@@ -3350,8 +3359,7 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
         state["status"] = compute_status(state, meta)
         state["cloud_compatible"] = cloud_compatible_for_mode(mode)
         state["private_ca_warning"] = mode == MODE_PRIVATE_CA
-        if mode == MODE_AUTO_ACME:
-            state["renewal_enabled"] = True
+        state["renewal_enabled"] = mode in (MODE_AUTO_ACME, MODE_PRIVATE_CA)
         if _renewal:
             state["last_renewal_at"] = state["last_success_at"]
             state["renewal_attempt_count"] = 0
@@ -3948,7 +3956,9 @@ def renew_if_due(
     active = read_active_material(root)
     if active:
         days = active.get("days_remaining")
-    due = (force or days is None or int(days) <= RENEWAL_DAYS_BEFORE_EXPIRY
+    hostname_mismatch = bool(active and state.get("hostname")
+                             and active.get("hostname") != state.get("hostname"))
+    due = (force or hostname_mismatch or days is None or int(days) <= RENEWAL_DAYS_BEFORE_EXPIRY
            or bool(active) and mode == MODE_PRIVATE_CA and _lacks_authority_key(Path(active["cert_path"]).read_bytes()))
     if not due:
         return {"renewed": False, "reason": "not_due", "state": state}
