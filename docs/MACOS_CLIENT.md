@@ -84,7 +84,7 @@ removed. Server-side enrollment records and port reservations are intentionally
 retained and must be released explicitly on the server with:
 
 ```bash
-unset managed-host <HOST>
+sudo drlink unset managed-host <HOST>
 ```
 
 ## UEI execution support boundary (target)

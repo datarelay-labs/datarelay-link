@@ -20,7 +20,7 @@ Remote Access
 
 A policy Rule never creates a Remote Service.
 
-A published TCP or UDP port listens on the IPv4 addresses of the Server; visitors cannot reach it over IPv6.
+A published TCP port listens on the IPv4 addresses of the Server; UDP Remote Service publication is rejected. Visitors cannot reach these endpoints over IPv6. Port-published HTTPS remains TCP passthrough; hostname-published HTTPS uses the configured web-publishing TLS mode (Server termination by default).
 
 ## 2. Remote Service ownership
 
@@ -88,11 +88,15 @@ set remote-service internal-db-postgres destination internal-db service postgres
 HEALTHY
 DEGRADED
 DISABLED
+PAUSED
+INGRESS_READY
+UNVERIFIED
+PENDING_INGRESS
 ```
 
 `DEGRADED` means configuration remains valid but runtime connectivity, synchronization, destination reachability, or endpoint allocation is temporarily unavailable.
 
-`DISABLED` is deliberate operator state.
+`DISABLED` is deliberate operator state. `PAUSED` is the Agent-facing state while the Agent is paused. Hostname publication may show `INGRESS_READY`, `UNVERIFIED`, or `PENDING_INGRESS`; these describe ingress verification rather than port-service health. When a policy change withdraws authorization, running jobs that lost access are asked to stop while unaffected jobs continue.
 
 ## 7. Endpoint stability
 

@@ -164,7 +164,8 @@ missing logs cannot establish HEALTHY. A successful full apply refreshes all
 included service verification, while explicit unreachable dependencies remain
 degraded. On Linux, unchanged runtime artifacts with a verified current process
 and connection epoch preserve existing sessions instead of restarting FRPC.
-Paused Remote Services report DEGRADED with an explicit Agent-paused reason;
+The Agent-facing state for paused Remote Services is `PAUSED`; the internal
+stored health may remain `DEGRADED` with an Agent-paused reason;
 management reachability alone does not establish an Agent transport connection. Unknown/transitional Doctor checks
 remain visible and prevent a clean all-green diagnostic result.
 

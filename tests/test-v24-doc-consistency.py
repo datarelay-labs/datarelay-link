@@ -192,7 +192,7 @@ class DocConsistencyV24(unittest.TestCase):
 
         github = (ROOT / "GITHUB_SETUP.md").read_text(encoding="utf-8")
         self.assertNotIn("git init", github)
-        self.assertNotIn("bootstrap-client.sh", github)
+        self.assertNotIn("raw.githubusercontent.com", github)
         self.assertIn("set enrollment zero-touch", github)
 
         fcs = doc("CLI_FEATURE_SCENARIO_RECONCILIATION.md")
@@ -227,7 +227,7 @@ class DocConsistencyV24(unittest.TestCase):
             "system execution configure|status|withdraw", "system autostart",
         ):
             self.assertIn(command, master)
-        self.assertIn("previous Wizard step", master)
+        self.assertIn("goes to the previous step when one exists", master)
         self.assertIn("at the first step it cancels the Wizard", master)
         self.assertIn("hostname-published HTTPS Service is reached by its FQDN on TCP/443", master)
 
