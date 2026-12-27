@@ -1921,6 +1921,8 @@ def prepare_v24_plan(
                         "name": "policy",
                         "mode": mode,
                         "enforcement": enforcement,
+                        "before_mode": present.get("mode"),
+                        "before_enforcement": present.get("enforcement"),
                     }
                 )
             if rules is not None:
@@ -2176,6 +2178,13 @@ def format_v24_plan(plan: V24Plan) -> str:
         for c in plan.mutating_changes:
             op = c["op"] if c["op"] != "SET" or "new" not in c else "CREATE" if c["new"] else "UPDATE"
             lines.append("  %s %s %s" % (op, c["kind"], c.get("name") or ""))
+            if c.get("kind", "").endswith("-access") and c.get("op") == "CONFIGURE":
+                before_mode = c.get("before_mode") or "none"
+                before_enforcement = c.get("before_enforcement") or "enabled"
+                after_mode = c.get("mode") or before_mode
+                after_enforcement = c.get("enforcement") or before_enforcement
+                lines.append("    Before: mode=%s enforcement=%s" % (before_mode, before_enforcement))
+                lines.append("    After:  mode=%s enforcement=%s" % (after_mode, after_enforcement))
             if c["kind"] == "pending-web-publication" and c["op"] == "SET":
                 item = c["item"]
                 lines.append("    %s %s -> %s/%s (published by hostname)" %

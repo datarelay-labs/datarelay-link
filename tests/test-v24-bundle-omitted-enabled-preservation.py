@@ -23,6 +23,7 @@ from drlink_v24_bundle import (
     BundleError,
     apply_v24_plan,
     export_configuration_v24,
+    format_v24_plan,
     prepare_v24_plan,
 )
 
@@ -509,6 +510,9 @@ class BundleOmittedEnabledPreservation(unittest.TestCase):
         self.assertTrue(any(x.get("requires_confirmation") and x.get("access_narrowed")
                             for x in plan.structured_security_impact))
         self.assertTrue(any("default allow" in line.lower() for line in plan.security_impact))
+        review = format_v24_plan(plan)
+        self.assertIn("Before: mode=none enforcement=enabled", review)
+        self.assertIn("After:  mode=whitelist enforcement=enabled", review)
 
     def test_bundle_canonicalizes_network_object_value_before_comparison(self):
         v24.set_network_object(self.plane, "v6", type="ip", value="2001:db8::5", oneshot=True)
