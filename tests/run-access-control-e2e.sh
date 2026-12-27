@@ -3,6 +3,7 @@
 # Proves policy explain + actual allow/deny + live rule update, then restores the pre-run ConfigurationBundle.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/tests/lib/access-control-e2e.sh"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new)
 SERVER="${FRP_E2E_SERVER_ALIAS:-frp-e2e-server}"
 CLIENT_HOST="${FRP_ACCESS_E2E_CLIENT:-${FRP_E2E_CLIENT_ALIAS:-frp-e2e-client}}"
@@ -29,8 +30,23 @@ restore(){
   if [[ "$RESTORE_ARMED" != "1" ]]; then
     return 0
   fi
+  # Remove only this run's unique rows before applying the captured snapshot.
+  # The exported Bundle's sourceRevision is deliberately omitted so Apply
+  # pins its optimistic check to the current revision after this test's writes.
+  printf 'y\n' | sshx "$SERVER" "sudo drlink unset remote-access '$RULE'" >/dev/null 2>&1 || true
+  printf 'y\n' | sshx "$SERVER" "sudo drlink unset network-object '$SRC_A'" >/dev/null 2>&1 || true
+  printf 'y\n' | sshx "$SERVER" "sudo drlink unset network-object '$SRC_B'" >/dev/null 2>&1 || true
+  if ! sshx "$SERVER" "sudo sed -i '/^[[:space:]]*sourceRevision:/d' '$PRE'" >>"$OUT_DIR/restore-pre-run.log" 2>&1; then
+    echo "RESTORE_PREPARATION_FAILED: could not refresh Bundle revision semantics" >&2
+    return 1
+  fi
   if ! sshx_confirm_yes "$SERVER" "sudo drlink system apply configuration '$PRE'" >"$OUT_DIR/restore-pre-run.log" 2>&1; then
     echo "RESTORE_FAILED: pre-run ConfigurationBundle remains at $PRE" >&2
+    return 1
+  fi
+  if ! sshx "$SERVER" "sudo drlink show remote-access" >"$OUT_DIR/policy-after.txt" 2>&1 \
+      || ! access_control_policy_lists_match "$OUT_DIR/policy-before.txt" "$OUT_DIR/policy-after.txt"; then
+    echo "RESTORE_COMPARISON_FAILED: Remote Access policy/rule list differs from pre-run state" >&2
     return 1
   fi
   if ! sshx "$SERVER" "sudo rm -f '$PRE'" >>"$OUT_DIR/restore-pre-run.log" 2>&1; then
@@ -89,6 +105,8 @@ PY"
 }
 
 sshx "$SERVER" "sudo drlink system export configuration '$PRE'" >/dev/null || blocker "cannot export pre-run configuration"
+sshx "$SERVER" 'sudo drlink show remote-access' >"$OUT_DIR/policy-before.txt" \
+  || blocker "cannot capture pre-run Remote Access policy/rule list"
 RESTORE_ARMED=1
 
 # Establish an isolated deny-by-default Remote Access policy for this test.
@@ -104,7 +122,7 @@ if probe "$SOURCE_B_HOST"; then fail "B actual traffic unexpectedly allowed"; fi
 pass "REMOTE_ACCESS_ALLOW_DENY"
 
 # Live policy update: move the same rule from A to B and verify traffic flips.
-sshx "$SERVER" "sudo drlink set remote-access '$RULE' source '$SRC_B' enabled"
+printf 'y\n' | sshx "$SERVER" "sudo drlink set remote-access '$RULE' source '$SRC_B' enabled"
 sshx "$SERVER" "sudo drlink test remote-access source '$SRC_A' destination '$HOST_NAME' service '$SERVICE_OBJECT'" | grep -q 'Effective Result.*DENY' || fail "A explain did not flip to DENY"
 sshx "$SERVER" "sudo drlink test remote-access source '$SRC_B' destination '$HOST_NAME' service '$SERVICE_OBJECT'" | grep -q 'Effective Result.*ALLOW' || fail "B explain did not flip to ALLOW"
 if probe "$SOURCE_A_HOST"; then fail "A actual traffic still allowed after live update"; fi
