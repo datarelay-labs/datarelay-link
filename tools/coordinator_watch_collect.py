@@ -240,7 +240,21 @@ def _git_stdout(worktree: Path, args: list[str]) -> str | None:
 
 def _origin_matches(worktree: Path, repository: str) -> bool:
     url = _git_stdout(worktree, ["remote", "get-url", "origin"])
-    return bool(url and repository in url.strip())
+    if not url:
+        return False
+    value = url.strip()
+    scp = re.fullmatch(r"(?:[^/@:]+@)?([^/:]+):(.+)", value)
+    if scp and "://" not in value:
+        host, path = scp.group(1), scp.group(2)
+    else:
+        parsed = urllib.parse.urlsplit(value)
+        host, path = parsed.hostname or "", parsed.path.lstrip("/")
+    if host.lower() not in ("github.com", "www.github.com"):
+        return False
+    path = path.rstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    return path.casefold() == repository.casefold()
 
 
 def _worktree_bound(worktree: Path, repository: str, branch: str, head: str) -> bool:
@@ -387,6 +401,26 @@ def _with_check_runs(state: str, document: Any) -> str:
     return next(result for result in ("FAIL", "PENDING", "PASS") if result in seen)
 
 
+def _all_check_runs(repository: str, sha: str) -> dict[str, Any]:
+    """Read every page of check runs; incomplete pagination is an error."""
+    base = f"repos/{repository}/commits/{sha}/check-runs?per_page=100&page="
+    first = _run_gh(["api", base + "1"])
+    if not isinstance(first, dict) or type(first.get("total_count")) is not int or not isinstance(first.get("check_runs"), list):
+        raise CollectError("GitHub check-run response is incomplete")
+    total = first["total_count"]
+    runs = list(first["check_runs"])
+    page = 2
+    while len(runs) < total:
+        document = _run_gh(["api", base + str(page)])
+        if not isinstance(document, dict) or not isinstance(document.get("check_runs"), list) or not document["check_runs"]:
+            raise CollectError("GitHub check-run pagination ended before total_count")
+        runs.extend(document["check_runs"])
+        page += 1
+    if len(runs) != total:
+        raise CollectError("GitHub check-run pagination did not match total_count")
+    return {"total_count": total, "check_runs": runs}
+
+
 def collect_authoritative(
     *,
     repository: str,
@@ -430,7 +464,7 @@ def collect_authoritative(
     ci_state = CI_FROM_GITHUB.get(github_state, "UNKNOWN")
     if not (status_doc.get("statuses") if isinstance(status_doc, dict) else None):
         ci_state = "UNKNOWN"  # GitHub says "pending" for a commit on which nobody reported a status
-    ci_state = _with_check_runs(ci_state, _run_gh(["api", f"repos/{repository}/commits/{sha}/check-runs?per_page=100"]))
+    ci_state = _with_check_runs(ci_state, _all_check_runs(repository, sha))
     pulls = _run_gh(["pr", "list", "--repo", repository, "--head", branch, "--json", "number,state,headRefOid", "--limit", "1"])
     if not isinstance(pulls, list):
         raise CollectError("authenticated pull request read was not a list")

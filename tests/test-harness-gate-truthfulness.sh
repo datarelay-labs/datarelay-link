@@ -20,6 +20,31 @@ PROD_QUAL_FAILS=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
+# Coordinator check collection must be exact and complete across API pages.
+python3 - "$ROOT" <<'PY' || fail "coordinator CI reads all exact-repository checks"
+import importlib.util, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("coordinator_watch_collect_test", root / "tools/coordinator_watch_collect.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module._git_stdout = lambda worktree, args: "https://github.com/datarelay-labs/datarelay-link-fork.git"
+assert not module._origin_matches(pathlib.Path("."), "datarelay-labs/datarelay-link"), "substring repository match accepted"
+module._git_stdout = lambda worktree, args: "git@github.com:datarelay-labs/datarelay-link.git"
+assert module._origin_matches(pathlib.Path("."), "datarelay-labs/datarelay-link"), "exact SSH repository rejected"
+calls = []
+def gh(args):
+    calls.append(args[-1])
+    page = int(args[-1].rsplit("page=", 1)[1])
+    if page == 1:
+        return {"total_count": 101, "check_runs": [{"status": "completed", "conclusion": "success"}] * 100}
+    return {"total_count": 101, "check_runs": [{"status": "completed", "conclusion": "failure"}]}
+module._run_gh = gh
+doc = module._all_check_runs("datarelay-labs/datarelay-link", "a" * 40)
+assert len(doc["check_runs"]) == 101 and len(calls) == 2, (len(doc["check_runs"]), calls)
+assert module._with_check_runs("PASS", doc) == "FAIL", "101st failed check was omitted"
+print("PASS COORDINATOR_ALL_CHECK_RUNS_EXACT_ORIGIN")
+PY
+
 # Sticky semantics: a later PASS cannot erase a recorded FAIL, and the gate
 # file still holds exactly one line per gate.
 pq_gate DEMO FAIL
