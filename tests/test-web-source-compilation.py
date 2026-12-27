@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The source list given to the web relay decides exactly as evaluate_remote_access does."""
 import ipaddress
+import json
 import random
 import sys
 import tempfile
@@ -15,7 +16,12 @@ from drlink_control_plane import ControlPlane  # noqa: E402
 ADDRESSES = ["10.0.0.5", "10.0.1.9", "10.1.2.3", "192.168.7.7", "203.0.113.9", "2001:db8::5", "2001:db8:1::9", "172.16.0.4"]
 
 
+# The relay itself answers this table in native/drlink-egress/src/router_tests.rs.
+CASES = json.loads((Path(__file__).resolve().parents[1] / "native/drlink-egress/src/router_source_cases.json").read_text())["cases"]
+
+
 def relay_allows(compiled, address):
+    """The relay's decision, for the random policies below."""
     now, ip = time.time(), ipaddress.ip_address(address)
     listed = any(ip in ipaddress.ip_network(s["net"]) and now < s.get("until", now + 1) for s in compiled["sources"])
     return {"open": True, "whitelist": listed, "blacklist": not listed}[compiled["policy"]]
@@ -31,6 +37,8 @@ class SourceCompilation(unittest.TestCase):
         self.conn.execute("PRAGMA foreign_keys=OFF")
 
     def insert(self, table, **values):
+        if table == "object_values":
+            values.setdefault("normalized", values["value"])
         info = {r["name"]: r for r in self.conn.execute("PRAGMA table_info(%s)" % table)}
         row = {}
         for name, column in info.items():
@@ -89,6 +97,33 @@ class SourceCompilation(unittest.TestCase):
                         self.insert(table, rule_id=rid, ref_kind=kind, ref_id=ref)
             self.insert("rule_services", rule_id=rid, protocol="tcp", port=rng.choice([443, 443, 8080]))
         self.conn.commit()
+
+    def test_the_policy_gives_the_answers_of_the_shared_table(self):
+        self.assertGreaterEqual(len(CASES), 10)
+        for mode in ("whitelist", "blacklist"):
+            for case in CASES:
+                for table in ("access_policies", "policy_rules", "rule_sources", "rule_destinations", "rule_services",
+                              "objects", "object_values"):
+                    self.conn.execute("DELETE FROM " + table)
+                self.insert("access_policies", plane="remote", mode=mode, enforcement="enabled")
+                self.insert("objects", id="s", name="s", type="network")
+                # As an older release stored it: the value as it was typed.
+                self.insert("object_values", object_id="s", value=case["net"], normalized=case["net"])
+                self.insert("objects", id="d", name="d", type="host")
+                self.insert("object_values", object_id="d", value="10.0.0.5")
+                self.insert("policy_rules", id="r", name="r", plane="remote", enabled=1, action="allow", expires_at=None)
+                self.insert("rule_sources", rule_id="r", ref_kind="object", ref_id="s")
+                self.insert("rule_destinations", rule_id="r", ref_kind="object", ref_id="d")
+                self.insert("rule_services", rule_id="r", protocol="tcp", port=443)
+                compiled = self.plane.compile_remote_access("d", "tcp", 443)
+                for key, listed in (("in", True), ("out", False)):
+                    for address in case[key]:
+                        wanted = "ALLOW" if listed == (mode == "whitelist") else "DENY"
+                        with self.subTest(mode=mode, net=case["net"], address=address):
+                            self.assertEqual(self.plane.evaluate_remote_access(address, "d", "tcp", 443)["action"], wanted)
+                            visitor = ipaddress.ip_address(address)
+                            self.assertEqual(relay_allows(compiled, str(getattr(visitor, "ipv4_mapped", None) or visitor)),
+                                             wanted == "ALLOW")
 
     def test_same_decision_for_every_source(self):
         decisions = {True: 0, False: 0}

@@ -146,6 +146,9 @@ audit write 0.73 ms, one result poll 0.02 ms, about 2 ms in total.
     two concurrent requests could both receive new tokens, in one process or in several (AUD-22,
     found while proving D7, reproduced by `tests/test-mcp-bridge-workers.py`: 4 of 4 racing
     requests succeeded). It now claims the refresh token with one atomic statement first.
+    A client that got no answer may repeat the request: within 60 seconds, and as long as none of the
+    tokens issued for it was used, the old refresh token yields new tokens and the unused earlier ones
+    end. Of two concurrent requests both can therefore succeed; only the tokens of the later one work.
   - *Process-local test seams.* `_job_results`, `_agents` and `running_ops` are hermetic-test seams
     and unused in production.
   - *Supervisor.* Forks before it opens any database, socket or thread; restarts a dead child at

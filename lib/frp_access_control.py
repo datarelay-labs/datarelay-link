@@ -37,35 +37,23 @@ DEFAULT_PLUGIN_PATH = "/access-auth"
 ENTRY_ID_HEX_LEN = 12
 
 MODE_PUBLIC = "PUBLIC"
-MODE_ALLOWLIST = "ALLOWLIST"
-VALID_MODES = frozenset({MODE_PUBLIC, MODE_ALLOWLIST})
 
 
 DECISION_ALLOW = "ALLOW"
 DECISION_DENY = "DENY"
 
 REASON_PUBLIC = "PUBLIC"
-REASON_CIDR_MATCH = "CIDR_MATCH"
 REASON_SOURCE_NOT_ALLOWED = "SOURCE_NOT_ALLOWED"
-REASON_ENTRY_EXPIRED = "ENTRY_EXPIRED"
-REASON_ACCESS_LIST_MISSING = "ACCESS_LIST_MISSING"
-REASON_POLICY_INVALID = "POLICY_INVALID"
-REASON_AUTHORIZATION_ERROR = "AUTHORIZATION_ERROR"
-REASON_EMPTY_ALLOWLIST = "EMPTY_ALLOWLIST"
-REASON_UNMAPPED_PROXY = "UNMAPPED_PROXY"
-REASON_SERVICE_DISABLED = "SERVICE_DISABLED"
 
 
 PUBLIC_EXPOSURE_LINES = (
-    "Exposure      : PUBLIC",
-    "Source policy : Any source that can reach this public port may attempt a connection",
+    "Exposure      : a public port of the Server",
+    "Source policy : decided on the Server. Without a Remote Access Rule any source may attempt a connection",
     "Target auth   : SSH/application authentication is still required",
     "",
-    "Recommended:",
-    "  Restrict this service with an ACL if public access is not intended.",
-    "",
-    "Example:",
-    "  set acl <ACL> service <CLIENT> <SERVICE>",
+    "See or restrict who may connect, on the Server:",
+    "  drlink show remote-access",
+    "  drlink set remote-access",
 )
 
 
@@ -126,27 +114,6 @@ def utc_now() -> datetime:
 
 def utc_now_iso() -> str:
     return utc_now().isoformat().replace("+00:00", "Z")
-
-
-def parse_iso_ts(value: Any) -> Optional[datetime]:
-    if value is None or value == "":
-        return None
-    text = str(value).strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError as exc:
-        raise AccessError("invalid expires_at timestamp: %s" % value) from exc
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).replace(microsecond=0)
-
-
-def format_iso(dt: Optional[datetime]) -> Optional[str]:
-    if dt is None:
-        return None
-    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def deploy_root() -> str:
@@ -294,20 +261,6 @@ def expected_proxy_name(hostname: str, machine_id: str, service_id: str) -> str:
     return "%s-%s" % (expected_host_id(hostname, machine_id), str(service_id).strip().lower())
 
 
-def get_service_binding(state: dict, machine_id: str, service_id: str) -> dict:
-    services = (state.get("service_access") or {}).get(machine_id) or {}
-    binding = services.get(service_id) if isinstance(services, dict) else None
-    if not isinstance(binding, dict):
-        return {"access_mode": MODE_PUBLIC, "access_list_id": None}
-    mode = str(binding.get("access_mode") or MODE_PUBLIC).upper()
-    if mode not in VALID_MODES:
-        return {"access_mode": MODE_PUBLIC, "access_list_id": None}
-    list_id = binding.get("access_list_id")
-    if mode == MODE_PUBLIC:
-        list_id = None
-    return {"access_mode": mode, "access_list_id": list_id}
-
-
 def parse_remote_addr(remote_addr: str) -> str:
     """Strip host:port / [ipv6]:port down to a bare IP string."""
     text = str(remote_addr or "").strip()
@@ -385,172 +338,6 @@ def build_proxy_map(registry: dict) -> dict[str, dict]:
 def validate_proxy_name_uniqueness(registry: dict) -> None:
     """Registry invariant: derived FRP proxy names must be unique."""
     build_proxy_map(registry)
-
-def evaluate_source_against_list(
-    access_list: dict,
-    source_ip: str,
-    now: Optional[datetime] = None,
-) -> dict:
-    now = now or utc_now()
-    try:
-        addr = ipaddress.ip_address(source_ip)
-    except ValueError as exc:
-        raise AccessError("invalid source IP: %s" % source_ip) from exc
-    entries = access_list.get("entries") if isinstance(access_list, dict) else None
-    if not isinstance(entries, list) or not entries:
-        return {
-            "decision": DECISION_DENY,
-            "reason": REASON_EMPTY_ALLOWLIST,
-            "matched_entry": None,
-        }
-    expired_hit = None
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        try:
-            net = ipaddress.ip_network(entry.get("cidr") or "", strict=False)
-        except ValueError:
-            return {
-                "decision": DECISION_DENY,
-                "reason": REASON_POLICY_INVALID,
-                "matched_entry": None,
-            }
-        if addr not in net:
-            continue
-        exp = parse_iso_ts(entry.get("expires_at")) if entry.get("expires_at") else None
-        if exp is not None and exp <= now:
-            expired_hit = entry
-            continue
-        return {
-            "decision": DECISION_ALLOW,
-            "reason": REASON_CIDR_MATCH,
-            "matched_entry": entry,
-        }
-    if expired_hit is not None:
-        return {
-            "decision": DECISION_DENY,
-            "reason": REASON_ENTRY_EXPIRED,
-            "matched_entry": expired_hit,
-        }
-    return {
-        "decision": DECISION_DENY,
-        "reason": REASON_SOURCE_NOT_ALLOWED,
-        "matched_entry": None,
-    }
-
-
-def authorize(
-    access_state: dict,
-    registry: dict,
-    *,
-    proxy_name: Optional[str] = None,
-    client_id: Optional[str] = None,
-    service_id: Optional[str] = None,
-    source_ip: str,
-    now: Optional[datetime] = None,
-) -> dict:
-    """Authorize a user connection. Fail closed for ALLOWLIST problems."""
-    now = now or utc_now()
-    result = {
-        "timestamp": format_iso(now),
-        "client_id": None,
-        "client_label": None,
-        "service_id": None,
-        "public_port": None,
-        "source_ip": None,
-        "access_mode": MODE_PUBLIC,
-        "access_list_id": None,
-        "access_list_name": None,
-        "matched_entry_id": None,
-        "matched_entry_name": None,
-        "decision": DECISION_DENY,
-        "reason": REASON_AUTHORIZATION_ERROR,
-        "proxy_name": proxy_name,
-    }
-    try:
-        try:
-            result["source_ip"] = str(ipaddress.ip_address(str(source_ip).strip()))
-        except ValueError:
-            result["source_ip"] = parse_remote_addr(source_ip)
-
-        mapped = None
-        if proxy_name:
-            mapped = build_proxy_map(registry).get(proxy_name)
-            if mapped is None:
-                # Mapping failure must fail closed. Never treat unmapped
-                # managed-proxy names as PUBLIC / ALLOWLIST bypass.
-                result.update(
-                    {
-                        "decision": DECISION_DENY,
-                        "reason": REASON_UNMAPPED_PROXY,
-                        "access_mode": MODE_ALLOWLIST,
-                    }
-                )
-                return result
-            client_id = mapped["client_id"]
-            service_id = mapped["service_id"]
-            result["public_port"] = mapped.get("public_port")
-            result["client_label"] = mapped.get("client_label") or None
-            # Authoritative registry enabled=false must deny even if a stale
-            # frpc still presents the proxy (do not rely on client cleanup).
-            if not mapped.get("enabled", True):
-                result["client_id"] = client_id
-                result["service_id"] = str(service_id).strip().lower()
-                result["decision"] = DECISION_DENY
-                result["reason"] = REASON_SERVICE_DISABLED
-                return result
-        if not client_id or not service_id:
-            result["reason"] = REASON_POLICY_INVALID
-            return result
-
-        result["client_id"] = client_id
-        result["service_id"] = str(service_id).strip().lower()
-        client = (registry.get("clients") or {}).get(client_id) or {}
-        if isinstance(client, dict):
-            result["client_label"] = result["client_label"] or client.get("label") or None
-            svc = (client.get("services") or {}).get(result["service_id"]) or {}
-            if isinstance(svc, dict):
-                if result["public_port"] is None:
-                    result["public_port"] = svc.get("remote_port")
-                # Fail closed when authorizing by client_id/service_id directly.
-                if not bool(svc.get("enabled", True)):
-                    result["decision"] = DECISION_DENY
-                    result["reason"] = REASON_SERVICE_DISABLED
-                    return result
-
-        binding = get_service_binding(access_state, client_id, result["service_id"])
-        result["access_mode"] = binding["access_mode"]
-        result["access_list_id"] = binding.get("access_list_id")
-
-        if binding["access_mode"] == MODE_PUBLIC:
-            result["decision"] = DECISION_ALLOW
-            result["reason"] = REASON_PUBLIC
-            return result
-
-        list_id = binding.get("access_list_id")
-        access_list = (access_state.get("access_lists") or {}).get(list_id)
-        if not isinstance(access_list, dict):
-            result["decision"] = DECISION_DENY
-            result["reason"] = REASON_ACCESS_LIST_MISSING
-            return result
-        result["access_list_name"] = access_list.get("name")
-        verdict = evaluate_source_against_list(access_list, result["source_ip"], now=now)
-        result["decision"] = verdict["decision"]
-        result["reason"] = verdict["reason"]
-        matched = verdict.get("matched_entry")
-        if isinstance(matched, dict):
-            result["matched_entry_id"] = matched.get("id")
-            result["matched_entry_name"] = matched.get("name")
-        return result
-    except AccessError:
-        result["decision"] = DECISION_DENY
-        result["reason"] = REASON_POLICY_INVALID
-        return result
-    except Exception:
-        result["decision"] = DECISION_DENY
-        result["reason"] = REASON_AUTHORIZATION_ERROR
-        return result
-
 
 _conn_log_pruned = None
 

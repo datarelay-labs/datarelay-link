@@ -129,7 +129,7 @@ DB_CORRUPTION_FAIL_CLOSED=
 - [ ] Internet Access / AI Access Enforcement DISABLED preserves Mode/Rules but is effective DENY ALL.
 - [ ] Effective access also requires an enabled/reachable Remote Service.
 - [ ] Policy changes apply immediately to new connections.
-- [ ] Established connections are not implicitly terminated by policy edit.
+- [ ] An open connection that a policy change no longer allows ends, within the time that SECURITY.md section 10 gives for its way: public port, hostname, Internet Access and Fixed TCP, AI job. Connections that are still allowed stay.
 
 ## 8. Internet Access policy/security
 

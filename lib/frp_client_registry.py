@@ -16,17 +16,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+def _sibling(name):
+    """A module beside this one; tools load this file by its path, without lib on sys.path."""
+    mod = sys.modules.get(name)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(name, str(Path(__file__).resolve().parent / (name + '.py')))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
 def durable_replace(tmp, path):
     """Shared durable replace (lib/frp_control_locks.py)."""
-    mod = sys.modules.get('frp_control_locks')
-    if mod is None:
-        spec = importlib.util.spec_from_file_location(
-            'frp_control_locks', str(Path(__file__).resolve().parent / 'frp_control_locks.py')
-        )
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules['frp_control_locks'] = mod
-        spec.loader.exec_module(mod)
-    return mod.durable_replace(tmp, path)
+    return _sibling('frp_control_locks').durable_replace(tmp, path)
 
 
 HOSTNAME_MAX_LEN = 253
@@ -37,6 +40,7 @@ GROUP_NAME_MAX_LEN = 64
 GROUP_DESCRIPTION_MAX_LEN = 1024
 GROUP_ID_PREFIX = 'grp_'
 GROUP_ID_HEX_LEN = 8
+GROUP_ID_MIN_BEGINNING = 4
 RESERVED_GROUP_NAMES = frozenset({'all', 'ungrouped'})
 SYSTEM_GROUP_ALL = 'all'
 SYSTEM_GROUP_UNGROUPED = 'ungrouped'
@@ -218,22 +222,6 @@ def short_machine_id(machine_id, length=SHORT_MACHINE_ID_LEN):
     return text[:length]
 
 
-def unique_short_id(machine_id, all_ids, min_len=SHORT_MACHINE_ID_LEN):
-    """Shortest unique prefix of machine_id, at least min_len characters."""
-    text = str(machine_id or '')
-    if not text:
-        return ''
-    others = [str(item) for item in (all_ids or []) if str(item)]
-    length = min(max(int(min_len), 1), len(text))
-    while length <= len(text):
-        prefix = text[:length]
-        matches = [item for item in others if item.startswith(prefix)]
-        if len(matches) == 1:
-            return prefix
-        length += 1
-    return text
-
-
 def display_name(client, machine_id):
     if not isinstance(client, dict):
         client = {}
@@ -268,40 +256,23 @@ def sorted_clients(state):
 
 
 def format_candidate_table(matches):
-    lines = [
-        '%-10s %-18s %s' % ('CLIENT ID', 'LABEL', 'HOSTNAME'),
-    ]
-    mids = [item[0] for item in matches]
-    for mid, client in matches:
-        cid = sanitize_display(unique_short_id(mid, mids), 16)
-        label = sanitize_display(client.get('label') or '-', 18)
-        host = sanitize_display(client.get('hostname') or '-', 12)
-        lines.append('%-10s %-18s %s' % (cid, label, host))
-    return '\n'.join(lines) + '\n'
+    """Complete IDs and names: what is shown here is what the operator types next."""
+    rows = [('HOST ID', 'LABEL', 'HOSTNAME')]
+    rows += [(sanitize_display(mid, 128), sanitize_display(client.get('label') or '-', HOSTNAME_MAX_LEN),
+              sanitize_display(client.get('hostname') or '-', HOSTNAME_MAX_LEN)) for mid, client in matches]
+    widths = [max(len(row[i]) for row in rows) for i in (0, 1)]
+    return ''.join('%-*s  %-*s  %s\n' % (widths[0], row[0], widths[1], row[1], row[2]) for row in rows)
 
 
 def resolve_client(state, query):
-    """Find the one Host that ``query`` names: its ID, its label, its hostname, or the first 8 or more characters of its ID.
-
-    A label comes before a hostname. A name that is also the beginning of the ID
-    of another Host is refused with both, because the caller may remove a Host.
-    """
+    """Find the one Host that ``query`` stands for (frp_hostname.match_hosts), or refuse with all that it could mean."""
     query = '' if query is None else str(query).strip()
     if not query:
         raise ClientLookupError('client identifier is required')
     clients = sorted_clients(state)
-    for item in clients:
-        if item[0] == query:
-            return item
-
-    def named(field):
-        return [item for item in clients
-                if str(item[1].get(field) or '').strip().lower() == query.lower()]
-
-    matches = named('label') or named('hostname')
-    if len(query) >= 8:
-        known = [item[0] for item in matches]
-        matches += [item for item in clients if item[0].startswith(query) and item[0] not in known]
+    found = _sibling('frp_hostname').match_hosts(
+        ((mid, (client.get('label'), client.get('hostname'))) for mid, client in clients), query)
+    matches = [item for item in clients if item[0] in found]
     if len(matches) > 1:
         raise ClientLookupError('multiple clients matched', matches)
     if not matches:
@@ -315,7 +286,7 @@ def resolve_client_or_exit(state, query):
     except ClientLookupError as exc:
         if exc.matches:
             sys.stderr.write('ERROR: multiple Managed Hosts matched.\n\n')
-            sys.stderr.write(format_candidate_table(exc.matches).replace('CLIENT ID', 'HOST ID', 1))
+            sys.stderr.write(format_candidate_table(exc.matches))
             sys.stderr.write('\nUse the complete Host ID.\n')
         elif str(exc) == 'client not found':
             shown = sanitize_display(query, 128)
@@ -458,7 +429,11 @@ def format_group_candidate_table(matches):
 
 
 def resolve_group(state, query):
-    """Resolve exact ID, unique ID prefix, then unique exact name."""
+    """Find the one group with this ID, this name, or an ID that begins so.
+
+    Every ID begins with ``grp_``, so a beginning counts only from the characters after it on. A text that
+    stands for several groups is refused with all of them.
+    """
     query = str(query or '').strip()
     if not query:
         raise GroupLookupError('group identifier is required')
@@ -469,20 +444,17 @@ def resolve_group(state, query):
     exact = [item for item in groups if item[0] == query]
     if exact:
         return exact[0]
-    prefixes = [item for item in groups if item[0].startswith(query)]
-    if len(prefixes) == 1:
-        return prefixes[0]
-    if len(prefixes) > 1:
-        raise GroupLookupError('multiple groups matched', prefixes)
-    names = [
+    beginning = len(query) >= len(GROUP_ID_PREFIX) + GROUP_ID_MIN_BEGINNING
+    matches = [
         item for item in groups
         if str(item[1].get('name') or '').strip().lower() == lower
+        or (beginning and item[0].startswith(query))
     ]
-    if len(names) == 1:
-        return names[0]
-    if len(names) > 1:
-        raise GroupLookupError('multiple groups matched', names)
-    raise GroupLookupError('group not found')
+    if len(matches) > 1:
+        raise GroupLookupError('multiple groups matched', matches)
+    if not matches:
+        raise GroupLookupError('group not found')
+    return matches[0]
 
 
 def resolve_group_or_exit(state, query):
@@ -492,7 +464,7 @@ def resolve_group_or_exit(state, query):
         if exc.matches:
             sys.stderr.write('ERROR: multiple groups matched.\n\n')
             sys.stderr.write(format_group_candidate_table(exc.matches))
-            sys.stderr.write('\nUse a longer GROUP ID prefix.\n')
+            sys.stderr.write('\nUse the complete GROUP ID.\n')
         else:
             sys.stderr.write('ERROR: %s: %s\n' % (exc, sanitize_display(query, 128)))
         raise SystemExit(1)

@@ -362,3 +362,55 @@ def ai_job_spool_status(self) -> dict:
         "files_removed": int(counter[0]) if counter else 0,
     }
     return result
+
+
+# --- Managed Hosts ------------------------------------------------------
+def remove_client(self, selector: str, *, revoke_only: bool = False) -> dict:
+    client = self.require_client(selector)
+    ep = self.conn.execute(
+        "SELECT o.* FROM objects o JOIN managed_endpoints e ON e.object_id = o.id WHERE e.client_id = ?",
+        (client["id"],),
+    ).fetchone()
+
+    def write():
+        if revoke_only:
+            self.conn.execute(
+                "UPDATE clients SET trust_status = 'revoked', connected = 0, updated_at = ? WHERE id = ?",
+                (utc_now_iso(), client["id"]),
+            )
+            self.conn.execute(
+                "DELETE FROM system_meta WHERE key = ?",
+                (self._ai_agent_credential_key(client["id"]),),
+            )
+            return {"entity": {"type": "client", "id": client["id"]}, "operation": "revoke"}
+        refs = []
+        if ep:
+            refs = self.object_references(ep["name"])
+        self._retire_client_owned_state(client["id"])
+        self.conn.execute(
+            "DELETE FROM system_meta WHERE key = ?",
+            (self._ai_agent_credential_key(client["id"]),),
+        )
+        if ep and refs:
+            _transitions.transition(
+                self.conn, "objects", ep["id"],
+                frm=str(ep["status"] or "").lower(),
+                frm_reason=ep["orphan_reason"], to="orphaned",
+                updates={"orphan_reason": "Client removed", "updated_at": utc_now_iso()},
+            )
+            self.conn.execute(
+                "UPDATE managed_endpoints SET client_id = NULL WHERE object_id = ?",
+                (ep["id"],),
+            )
+        elif ep:
+            self.conn.execute("DELETE FROM endpoint_addresses WHERE endpoint_object_id = ?", (ep["id"],))
+            self.conn.execute("DELETE FROM managed_endpoints WHERE object_id = ?", (ep["id"],))
+            self.conn.execute("DELETE FROM objects WHERE id = ?", (ep["id"],))
+        self.conn.execute("DELETE FROM clients WHERE id = ?", (client["id"],))
+        return {"entity": {"type": "client", "id": client["id"]}, "operation": "remove"}
+
+    return self._mutate(
+        "system revoke client" if revoke_only else "unset client %s" % selector,
+        "revoke" if revoke_only else "remove client",
+        write,
+    )

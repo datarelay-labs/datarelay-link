@@ -50,6 +50,8 @@ python3 tests/test-sqlite-partial-index-fallback.py
 python3 tests/test-python-syntax-floor.py
 python3 tests/test-ci-timing-bounds.py
 python3 tests/test-legacy-restrictive-fail-closed.py
+python3 tests/test-remote-access-open-connections.py
+python3 tests/test-ai-access-records.py
 python3 tests/test-v24-managed-host-long-jobs.py
 
 echo "=== tests ==="

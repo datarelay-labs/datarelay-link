@@ -275,7 +275,7 @@ Relay Host to another LAN destination
 BLACKLIST deny match
 WHITELIST allow match and non-match deny
 Enforcement disable/enable behavior
-an open port session stays, one published by hostname ends, when a policy edit no longer allows it
+an open session ends when a policy edit no longer allows it, on a public port as well as by hostname; others stay
 new connection uses new policy immediately
 ```
 

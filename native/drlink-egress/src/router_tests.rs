@@ -31,6 +31,29 @@ fn outcome(router: &Arc<Router>, host: &str, ip: IpAddr) -> Option<Refusal> {
     router.admit(host, Serve::Http, ip, false).err()
 }
 
+/// The same table that tests/test-web-source-compilation.py asks the policy of the Control DB.
+#[test]
+fn both_policies_admit_the_sources_of_the_shared_table() {
+    let table: Value = serde_json::from_str(include_str!("router_source_cases.json")).unwrap();
+    let cases = table["cases"].as_array().unwrap();
+    assert!(cases.len() >= 10);
+    for case in cases {
+        for policy in ["whitelist", "blacklist"] {
+            let mut route = route("a1", "a.example", 2001);
+            route["policy"] = json!(policy);
+            route["sources"] = json!([{"net": case["net"]}]);
+            let lane = compile(serde_json::from_value(view("a", 2000, json!([route]))).unwrap()).ok().unwrap();
+            for (key, listed) in [("in", true), ("out", false)] {
+                for ip in case[key].as_array().unwrap() {
+                    let ip = ip.as_str().unwrap();
+                    assert_eq!(lane.routes["a1"].allows(ip.parse().unwrap(), false), listed == (policy == "whitelist"),
+                        "{policy} {} {ip}", case["net"]);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn source_networks() {
     let has = |net: &str, ip: &str| Net::parse(net).unwrap().contains(ip.parse().unwrap());

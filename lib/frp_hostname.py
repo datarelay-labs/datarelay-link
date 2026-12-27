@@ -1,9 +1,28 @@
-"""Validation for operator-owned public Remote Service DNS identities."""
+"""Public DNS names of Remote Services, and the names that select a Managed Host."""
 from __future__ import annotations
 
 import ipaddress
 import re
 from typing import Optional
+
+
+def match_hosts(hosts, selector) -> list:
+    """The IDs of the Managed Hosts that ``selector`` stands for; more than one means that it is ambiguous.
+
+    ``hosts`` yields ``(host_id, names)``. A complete ID stands for its Host. Any other text stands for every
+    Host with this name, whatever kind of name it is, and from 8 characters on for every Host whose ID begins
+    with it. No kind comes first: the caller may be about to remove the Host.
+    """
+    text = str(selector or "").strip()
+    if not text:
+        return []
+    hosts = [(str(host_id), names) for host_id, names in hosts]
+    if any(host_id == text for host_id, _names in hosts):
+        return [text]
+    name = text.lower()
+    return [host_id for host_id, names in hosts
+            if (len(text) >= 8 and host_id.startswith(text))
+            or any(str(known or "").strip().lower() == name for known in names)]
 
 
 def normalize_stored_public_hostname(value: Optional[str]) -> Optional[str]:

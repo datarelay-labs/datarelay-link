@@ -1126,6 +1126,10 @@ Remote Access supports TCP and Fixed TCP Remote Services only.
 No changes were applied.
 ```
 
+A Managed Host as Remote Access source means this host only. The Rule is refused when the Server knows no address of the host, or when another Managed Host has the same address and is not a source of the Rule too. A Rule that becomes ambiguous after it was stored allows nothing from that address; `show status` and `test remote-access` say so. Only an IP/CIDR Network Object allows an address with everything behind it.
+
+A selector for a Managed Host is its complete Host ID, or a name (Network Object name, label or OS hostname) or a beginning of the Host ID with at least 8 characters that stands for this host only. A selector that stands for several hosts is refused with their complete Host IDs.
+
 ---
 
 ## 20.2 Internet Access Rule

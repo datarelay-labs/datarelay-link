@@ -155,16 +155,19 @@ enum Command {
     Verified { id: u64, ok: bool },
 }
 
+/// IPv4 and IPv6 are never compared with each other: `::/0` says nothing about an IPv4 visitor.
 #[derive(Clone, Copy)]
 struct Net {
+    v4: bool,
     base: u128,
-    prefix: u8,
+    mask: u128,
 }
 
-fn bits(ip: IpAddr) -> u128 {
-    match ip {
-        IpAddr::V4(v) => u128::from(v.to_ipv6_mapped()),
-        IpAddr::V6(v) => u128::from(v),
+/// An IPv4 address written as IPv6 (`::ffff:192.0.2.1`) is that IPv4 address.
+fn bits(ip: IpAddr) -> (bool, u128) {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => (true, u32::from(v).into()),
+        IpAddr::V6(v) => (false, v.into()),
     }
 }
 
@@ -174,19 +177,25 @@ impl Net {
             Some((ip, p)) => (ip.parse::<IpAddr>().ok()?, Some(p.parse::<u8>().ok()?)),
             None => (text.parse::<IpAddr>().ok()?, None),
         };
-        let (width, shift) = if ip.is_ipv4() { (32, 96) } else { (128, 0) };
-        let prefix = prefix.unwrap_or(width);
-        if prefix > width {
+        let written = if ip.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.unwrap_or(written);
+        if prefix > written {
             return None;
         }
-        let prefix = prefix + shift;
-        let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix as u32) };
-        Some(Self { base: bits(ip) & mask, prefix })
+        let (v4, value) = match ip {
+            // Shorter than the part that marks it as IPv4: a network of IPv6 addresses.
+            IpAddr::V6(v) if prefix < 96 => (false, v.into()),
+            _ => bits(ip),
+        };
+        let width = if v4 { 32 } else { 128 };
+        let host_bits = u32::from(written - prefix);
+        let mask = if host_bits >= width { 0 } else { (u128::MAX >> (128 - width)) & (u128::MAX << host_bits) };
+        Some(Self { v4, base: value & mask, mask })
     }
 
     fn contains(&self, ip: IpAddr) -> bool {
-        let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - self.prefix as u32) };
-        bits(ip) & mask == self.base
+        let (v4, value) = bits(ip);
+        self.v4 == v4 && value & self.mask == self.base
     }
 }
 

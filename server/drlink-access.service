@@ -20,6 +20,9 @@ RestartSec=2
 User=drlink-access
 Group=drlink-access
 PermissionsStartOnly=true
+# Only to reset open connections of frps whose access was withdrawn (OpenConnections in the plugin).
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
 # Hardening below requires systemd 232+. The installer strips these lines on
 # older systemd (Amazon Linux 2 is 219) rather than failing unit load.
 NoNewPrivileges=true
@@ -36,7 +39,7 @@ ProtectControlGroups=true
 RestrictNamespaces=true
 RestrictRealtime=true
 LockPersonality=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

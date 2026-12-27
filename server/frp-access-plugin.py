@@ -4,13 +4,20 @@
 Listens on loopback only. frps POSTs NewUserConn events; this process
 returns reject=true/false. SQLite control-plane policy is authoritative.
 Connection logging is best-effort and never changes the authorization decision.
+
+It also ends open connections of public ports once a change withdraws their
+access (OpenConnections): frps itself asks once and keeps what it accepted.
 """
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import logging
 import os
+import pwd
+import socket
+import struct
 import sys
 import threading
 import time
@@ -573,6 +580,7 @@ class AccessCallbacks:
         self._server = self._queue = self._undecided = self._decided = None
         self._health_slots = threading.BoundedSemaphore(self.HEALTH_CHECKS)
         self._refused, self._report_at = Counter(), 0.0
+        self.open_connections = None  # set by main(): it acts on the frps of this machine
 
     def attach(self, server):
         self._server = server
@@ -695,7 +703,9 @@ class AccessCallbacks:
             ok = load_error is None and plane is not None
             return 200 if ok else 503, {
                 "ok": ok, "error": load_error, "clients": int(state.get("clients") or 0),
-                "published_services": int(state.get("services") or 0), "authority": "sqlite"}
+                "published_services": int(state.get("services") or 0), "authority": "sqlite",
+                "open_connections": getattr(self.open_connections, "problem", None) or "ended when access is withdrawn"
+                if self.open_connections is not None else "not watched"}
         finally:
             _release_plane(self._cache, plane)
 
@@ -796,6 +806,141 @@ class UndecidedLog:
                     for (proxy, source, reason), (count, first) in counts.items()], cfg=self._cfg())
 
 
+class TcpSockets:
+    """The TCP sockets of one account, read and ended through the kernel's socket diagnosis (as ``ss -K`` does).
+
+    Ending a socket of another process needs CAP_NET_ADMIN, which drlink-access.service grants for this only.
+    """
+    STATES = 1 << 1 | 1 << 4 | 1 << 5 | 1 << 8  # ESTABLISHED, FIN_WAIT1, FIN_WAIT2, CLOSE_WAIT: data may still flow
+    BY_FAMILY, DESTROY = 20, 21                 # SOCK_DIAG_BY_FAMILY, SOCK_DESTROY
+    REQUEST, ACK, DUMP = 1, 4, 0x300
+    ERROR, DONE = 2, 3
+
+    def __init__(self, uid):
+        self._uid = uid
+
+    def _ask(self, kind, flags, family, states, sockid):
+        """Every answer to one request as ``(message type, payload)``."""
+        body = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 0, 0, states) + sockid
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 4) as link:  # NETLINK_SOCK_DIAG
+            link.settimeout(5)
+            link.bind((0, 0))
+            link.sendto(struct.pack("=IHHII", 16 + len(body), kind, self.REQUEST | flags, 1, 0) + body, (0, 0))
+            while True:
+                data = link.recv(1 << 18)
+                while len(data) >= 16:
+                    size, message, _flags, _number, _port = struct.unpack_from("=IHHII", data)
+                    if message == self.DONE:
+                        return
+                    yield message, data[16:size]
+                    if message == self.ERROR:
+                        return
+                    data = data[(size + 3) & ~3:]
+
+    def open(self):
+        """``[(local port, peer address, handle)]``; the handle stays valid for this very socket only."""
+        found = []
+        for family in (socket.AF_INET, socket.AF_INET6):
+            for message, payload in self._ask(self.BY_FAMILY, self.DUMP, family, self.STATES, bytes(48)):
+                if message == self.ERROR:
+                    code = -struct.unpack_from("=i", payload)[0]
+                    raise OSError(code, os.strerror(code))
+                sockid = payload[4:52]
+                if struct.unpack_from("=I", payload, 64)[0] != self._uid:
+                    continue
+                port = struct.unpack_from("!H", sockid)[0]
+                peer = socket.inet_ntop(family, sockid[20:24] if family == socket.AF_INET else sockid[20:36])
+                found.append((port, str(RP.canonical_ip(peer)), (family, sockid)))
+        return found
+
+    def end(self, handle):
+        """Reset one connection; False when it had already ended."""
+        family, sockid = handle
+        for _message, payload in self._ask(self.DESTROY, self.ACK, family, self.STATES, sockid):
+            code = -struct.unpack_from("=i", payload)[0]
+            if code in (errno.ENOENT, errno.ESTALE):
+                return False
+            if code:
+                raise OSError(code, os.strerror(code))
+            return True
+        return False
+
+    def problem(self):
+        """Why connections could not be ended here; empty when they can."""
+        try:
+            self.end((socket.AF_INET, bytes(48)))  # no socket has these addresses: a kernel that can says so
+        except OSError as exc:
+            return "this kernel cannot end a connection of another process (%s)" % exc
+        with open("/proc/self/status", encoding="ascii") as status:
+            capabilities = next(int(line.split()[1], 16) for line in status if line.startswith("CapEff:"))
+        return "" if capabilities >> 12 & 1 else "the service has no CAP_NET_ADMIN"
+
+
+class OpenConnections:
+    """Ends open connections of public ports that a change of the configuration no longer allows.
+
+    The kernel's table of the sockets of frps is the list of open connections, so nothing is lost when this process
+    or frps restarts. It is compared with the policy when the configuration revision changes; a change that has no
+    revision is noticed within ``FULL_SECONDS``. Connections that are still allowed are not touched.
+    """
+    POLL_SECONDS = 1.0
+    FULL_SECONDS = 15.0
+
+    def __init__(self, cache, sockets):
+        self._cache, self._sockets = cache, sockets
+        self._seen, self._revision, self._looked_at, self._warned = None, None, 0.0, None
+        self.problem = sockets.problem()
+        if self.problem:
+            _LOG.warning("open connections stay when their access is withdrawn: %s", self.problem)
+
+    def start(self):
+        threading.Thread(target=self._run, name="drlink-access-open", daemon=True).start()
+        return self
+
+    def _run(self):
+        while True:
+            time.sleep(self.POLL_SECONDS)
+            try:
+                self.look()
+                self._warned = None
+            except Exception as exc:
+                if str(exc) != self._warned:
+                    self._warned = str(exc)
+                    _LOG.warning("open connections could not be checked: %s", exc)
+
+    def look(self):
+        """One comparison; returns how many connections were ended. What fails is tried again the next time."""
+        root = RP.root_from_cfg(json.loads(self._cache.config_path.read_text(encoding="utf-8")))
+        seen = self._cache._db_fingerprint(root)  # taken first: a commit during the work causes another look
+        if seen == self._seen:
+            return 0
+        open_now = self._sockets.open()
+        if not open_now:
+            self._seen, self._revision = seen, None
+            return 0
+        plane, load_error, cfg = self._cache.open_isolated()
+        if plane is None:
+            raise RuntimeError(load_error)
+        try:
+            revision = plane.current_revision()
+            if revision == self._revision and time.monotonic() - self._looked_at < self.FULL_SECONDS:
+                return 0  # an Agent reported something; the configuration is the same
+            withdrawn = RP.withdrawn_port_connections(plane, [(port, source) for port, source, _handle in open_now])
+        finally:
+            _release_plane(self._cache, plane)
+        if withdrawn is None:
+            raise RuntimeError("the policy cannot be read now")
+        ended = Counter(key for key, handle in (((port, source), handle) for port, source, handle in open_now)
+                        if key in withdrawn and self._sockets.end(handle))
+        self._seen, self._revision, self._looked_at = seen, revision, time.monotonic()
+        if ended and ACL is not None:
+            ACL.emit_conn_logs([dict(
+                {field: withdrawn[key].get(field) for field in ("client_id", "client_label", "service_id")},
+                public_port=key[0], source_ip=key[1], decision=RP.DECISION_DENY, reason=RP.REASON_POLICY_REVOKED,
+                policy_generation=revision, timestamp=_utc_now(), count=count) for key, count in sorted(ended.items())], cfg=cfg)
+        return sum(ended.values())
+
+
 def _utc_now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -846,6 +991,11 @@ def main():
     # Reading callbacks must not wait 5 ms for every system call while a decision runs.
     sys.setswitchinterval(0.001)
     server = AccessServer((host, port), handler)
+    if not ROOT:
+        try:
+            handler.open_connections = OpenConnections(cache, TcpSockets(pwd.getpwnam("drlink-frps").pw_uid)).start()
+        except Exception as exc:  # new connections are decided whatever happens here
+            _LOG.warning("open connections stay when their access is withdrawn: %s", exc)
     print("drlink-access listening on http://%s:%s%s" % (host, port, plugin_path), flush=True)
     try:
         server.serve_forever(poll_interval=0.5)

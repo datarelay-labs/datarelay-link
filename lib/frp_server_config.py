@@ -2,7 +2,6 @@
 """Shared server config helpers for public IP vs optional public hostname.
 
 control_host  — FRP control / infrastructure endpoint (public_ip, legacy public_host)
-access_host   — user-facing published-service endpoint (public_hostname or control_host)
 public_url_host — install-time canonical host for Enrollment/Management HTTPS,
                   allocator URL, Server-local installer links, Zero-Touch commands,
                   and status/help public links (domain or IP, chosen once at install)
@@ -331,14 +330,6 @@ def bootstrap_authority(cfg):
     return allocator.netloc
 
 
-def access_host(cfg):
-    """User-facing access host: optional hostname, else control host."""
-    alias = public_hostname(cfg)
-    if alias:
-        return alias
-    return control_host(cfg)
-
-
 def resolve_public_endpoint_host(cfg=None, *, root=None, fallback=""):
     """Resolve the operator-facing public endpoint host for Remote Services.
 
@@ -444,6 +435,14 @@ def resolve_dns_addresses(hostname, timeout=2.0):
     return seen, ''
 
 
+def _address(text):
+    """An address for a comparison: IPv6 has more than one spelling. Anything else stays as it is."""
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return text
+
+
 def assess_dns(hostname, public_ip, timeout=2.0):
     """Return status dict: NOT_CONFIGURED|PENDING|READY|MISMATCH (+ details)."""
     alias = _strip(hostname)
@@ -471,7 +470,7 @@ def assess_dns(hostname, public_ip, timeout=2.0):
     ip = _strip(public_ip)
     if ip.startswith('[') and ip.endswith(']'):
         ip = ip[1:-1]
-    if ip and ip in addresses:
+    if ip and _address(ip) in [_address(found) for found in addresses]:
         return {
             'status': 'READY',
             'message': 'hostname resolves and includes the configured public IP',

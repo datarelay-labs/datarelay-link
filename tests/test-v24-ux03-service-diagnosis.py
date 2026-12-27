@@ -86,6 +86,20 @@ class StageLogicTests(unittest.TestCase):
                                   enabled_rules=0, executor_readiness=None)
         self.assertEqual(diag.first_failing(s).name, "Effective permission")
 
+    def test_rules_whose_time_is_over_do_not_count(self):
+        class Plane:
+            class conn:
+                @staticmethod
+                def execute(_sql):
+                    return [{"enabled": 1, "expires_at": when} for when in ("2020-01-01T00:00:00Z", rest)] + [
+                        {"enabled": 0, "expires_at": None}]
+
+        for rest, count, state in (("2020-01-02T00:00:00Z", 0, diag.FAILED), (None, 1, diag.OK)):
+            self.assertEqual(diag.enabled_rule_count(Plane(), "ai_policy_rules"), count)
+            stages = diag.ai_access_stages(mode="whitelist", enforcement="enabled", enabled_rules=count,
+                                           executor_readiness="Configured")
+            self.assertEqual({x.name: x.state for x in stages}["Effective permission"], state)
+
     def test_unreadable_rule_count_is_unknown_not_zero(self):
         class BrokenConnection:
             def execute(self, _sql):
