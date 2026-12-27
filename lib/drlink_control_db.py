@@ -1694,6 +1694,7 @@ def _ensure_ai_auth_schema_in_batch(conn: sqlite3.Connection) -> bool:
     ensure_enrollment_plans_schema(conn)
     ensure_ai_jobs_safety_schema(conn)
     ensure_ai_activity_correlation_schema(conn)
+    ensure_ai_activity_execution_schema(conn)
     return unmarked
 
 
@@ -1705,6 +1706,17 @@ def ensure_ai_activity_correlation_schema(conn: sqlite3.Connection) -> None:
     cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(ai_activity)")}
     if cols and "correlation_id" not in cols:
         conn.execute("ALTER TABLE ai_activity ADD COLUMN correlation_id TEXT")
+
+
+def ensure_ai_activity_execution_schema(conn: sqlite3.Connection) -> None:
+    """Additive execution outcome columns for AI activity records."""
+    cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(ai_activity)")}
+    if not cols:
+        return
+    if "execution_state" not in cols:
+        conn.execute("ALTER TABLE ai_activity ADD COLUMN execution_state TEXT")
+    if "exit_code" not in cols:
+        conn.execute("ALTER TABLE ai_activity ADD COLUMN exit_code INTEGER")
 
 
 def ensure_oauth_pending_completion_schema(conn: sqlite3.Connection) -> None:

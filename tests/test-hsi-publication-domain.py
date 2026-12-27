@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +16,14 @@ import frp_ctl_grammar as grammar
 
 
 class PublicationDomainTests(unittest.TestCase):
+    def test_old_control_host_helper_is_retired(self):
+        self.assertFalse(hasattr(config, "access_host"))
+
+    def test_dns_public_ip_comparison_uses_canonical_address(self):
+        with mock.patch.object(config, "resolve_dns_addresses", return_value=(["2001:db8::1"], "")):
+            result = config.assess_dns("web.example.com", "2001:DB8:0:0::1")
+        self.assertEqual(result["status"], "READY", result)
+
     def test_config_and_public_grammar(self):
         cfg = {"public_ip":"192.0.2.8","public_hostname":"access.example.com",
                "bootstrap_hostname":"bootstrap.example.com",
@@ -25,9 +34,11 @@ class PublicationDomainTests(unittest.TestCase):
         self.assertEqual({k:v for k,v in cfg.items() if k != "publication_domain"},prior)
         self.assertEqual(config.set_publication_domain(cfg,""),"web.example.com")
         self.assertEqual(cfg,prior)
-        for bad in ("https://example.com","*.example.com","192.0.2.8","localhost","host.local"):
-            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+        for bad in ("https://example.com","*.example.com","192.0.2.8","localhost","host.local", "bad_domain"):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError) as caught:
                 config.set_publication_domain(cfg,bad)
+            self.assertIn("publication domain", str(caught.exception))
+            self.assertNotIn("public hostname", str(caught.exception))
         self.assertEqual(cfg,prior)
         result=grammar.match(["set","server","publication-domain","web.example.com"],"server")
         self.assertEqual(result["action"],"set_server_publication_domain")

@@ -52,6 +52,12 @@ class Sockets:
 
 
 class Withdrawal(unittest.TestCase):
+    def test_release_checklist_matches_open_connection_contract(self):
+        text = (ROOT / "docs/RELEASE_CHECKLIST.md").read_text(encoding="utf-8")
+        self.assertIn("Policy changes apply immediately to new connections.", text)
+        self.assertIn("An open connection that a policy change no longer allows ends", text)
+        self.assertIn("Connections that are still allowed stay.", text)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="drlink-open-")
         self.addCleanup(tmp.cleanup)

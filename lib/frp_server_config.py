@@ -224,7 +224,7 @@ def validate_publication_domain(value):
     try:
         domain = module.normalize_public_hostname(value)
     except ValueError as exc:
-        raise ConfigError(str(exc)) from exc
+        raise ConfigError(str(exc).replace("public hostname", "publication domain")) from exc
     if not domain:
         raise ConfigError("publication domain must be a DNS name")
     return domain

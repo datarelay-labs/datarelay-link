@@ -20,6 +20,12 @@ import product_fixtures  # noqa: E402,F401
 class OAuthRefreshTokenRaceTests(unittest.TestCase):
     """Two requests redeeming one refresh token at once must not both succeed."""
 
+    def test_retry_exception_is_documented(self):
+        text = (ROOT / "docs/MCP_BRIDGE_DISPATCH_DESIGN.md").read_text(encoding="utf-8")
+        self.assertIn("within 60 seconds", text)
+        self.assertIn("Of two concurrent requests both can therefore succeed", text)
+        self.assertIn("only the tokens of the later one work", text)
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="drlink-oauth-race-")
         os.environ["DRLINK_TEST_ROOT"] = self.tmp

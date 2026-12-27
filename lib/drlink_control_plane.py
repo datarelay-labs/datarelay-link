@@ -6676,7 +6676,8 @@ class ControlPlane:
         if capability=='exec' and 'execution_timeout' in arguments:
             cap=rule['job_timeout_seconds']
             if cap is not None and (type(cap) is not int or arguments['execution_timeout']>cap):
-                raise ControlPlaneError('Account-bound job duration exceeds Rule cap')
+                raise ControlPlaneError('execution_timeout %d exceeds effective cap %d seconds (source: rule)' %
+                    (arguments['execution_timeout'], cap))
         refs = v24.ai_authorization_references(self,{'principal_row':principal,'endpoint_row':endpoint,
             'authorization_policy_row_version':policy['row_version'],'matched_rules':[rule['name']],
             'matched_rule_versions':[{'id':rule['id'],'row_version':rule['row_version']}]})
