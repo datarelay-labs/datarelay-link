@@ -510,6 +510,20 @@ class BundleOmittedEnabledPreservation(unittest.TestCase):
                             for x in plan.structured_security_impact))
         self.assertTrue(any("default allow" in line.lower() for line in plan.security_impact))
 
+    def test_bundle_canonicalizes_network_object_value_before_comparison(self):
+        v24.set_network_object(self.plane, "v6", type="ip", value="2001:db8::5", oneshot=True)
+        plan = prepare_v24_plan(
+            self.plane,
+            """configurationBundle:
+  context: server
+  networkObjects:
+    - name: v6
+      type: ip
+      value: 2001:DB8:0:0::5
+""",
+        )
+        self.assertTrue(plan.no_change)
+
         with self.assertRaises(BundleError):
             prepare_v24_plan(
                 self.plane,

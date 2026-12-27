@@ -952,6 +952,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             )
         if rest[2:4] == ["remote-services", "moves"] and len(rest) == 4:
             owner = plane.require_client(rest[1])["id"]
+            host_selector = plane.host_selector(owner)
             found = False
             for move in web_publication.move_states(plane, owner):
                 found = True
@@ -962,7 +963,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     "  To do: %s\n" % seen["advice"] if seen.get("advice") else "",
                     move.get("problem") or "Both work.",
                     "Finishing: the Agent is removing the Port." if move.get("cancelling") else
-                    "Finish or cancel: set managed-host %s remote-service %s move finish|cancel" % (rest[1], move["name"])))
+                    "Finish or cancel: set managed-host %s remote-service %s move finish|cancel" % (host_selector, move["name"])))
             if not found:
                 sys.stdout.write("No Remote Service of this host is being moved to a hostname.\n")
             return 0
@@ -1783,6 +1784,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if len(rest) < 4:
             raise ControlPlaneError("Usage: set managed-host <HOST> remote-service <NAME>")
         host, name = rest[1], rest[3]
+        host_selector = plane.host_selector(plane.require_client(host)["id"])
         if len(rest) > 4 and rest[4] == "move":
             from frp_hostname import WEB_ORIGIN_CLI_FIELDS
             owner = plane.require_client(host)["id"]
@@ -1797,7 +1799,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     result = web_publication.start_move_to_port(plane, owner, name)
                     text = "%s keeps working at https://%s. The Agent is opening Port %s.\n" % (
                         result["name"], result["hostname"], result.get("port") or "(pending)")
-                    text += "Check show managed-host %s remote-services moves, then finish or cancel.\n" % host
+                    text += "Check show managed-host %s remote-services moves, then finish or cancel.\n" % host_selector
                 else:
                     result = web_publication.start_move(plane, owner, name, hostname=fields.get("hostname", "auto"),
                         origin={key: fields[cli] for key, cli in WEB_ORIGIN_CLI_FIELDS.items() if cli in fields})
@@ -1854,7 +1856,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if pending or kv.get("publication") == "fqdn":
             result = v24.change_pending_web_managed(plane,host,name,kv)
             _sync_web(plane)
-            _print_pending_web(result,edit="set managed-host %s remote-service" % host)
+            _print_pending_web(result,edit="set managed-host %s remote-service" % host_selector)
             return 0
         if set(kv) & {"application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"} or kv.get("hostname") == "auto":
             raise ControlPlaneError("Web publication fields require explicit publication fqdn")
@@ -1873,7 +1875,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             expected_definition=reviewed,
             **({"public_hostname": hostname_arg} if "hostname" in kv else {}))
         sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n"
-                         "Inspect: show managed-host %s remote-services\n" % (result["id"], host))
+                         "Inspect: show managed-host %s remote-services\n" % (result["id"], host_selector))
         return 0
     # Policy enable/disable without rule name
     if res in ("remote-access", "internet-access", "ai-access") and len(rest) == 2 and rest[1] in ("enabled", "disabled"):

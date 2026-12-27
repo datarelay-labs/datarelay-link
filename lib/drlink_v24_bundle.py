@@ -1764,12 +1764,15 @@ def prepare_v24_plan(
                 continue
             existing = plane.get_object(name)
             store_type = v24.NETWORK_STORE.get(str(item.get("type") or "").lower())
-            if (
-                existing
-                and store_type
-                and existing["type"] == store_type
-                and plane._object_values(existing["id"])[:1] == [str(item.get("value"))]
-            ):
+            same_value = False
+            if existing and store_type and existing["type"] == store_type:
+                try:
+                    from drlink_control_plane import normalize_object_value
+                    wanted_value = normalize_object_value(existing["type"], item.get("value"))
+                    same_value = plane._object_values(existing["id"])[:1] == [wanted_value]
+                except ControlPlaneError:
+                    same_value = False
+            if same_value:
                 changes.append({"op": "NO_CHANGE", "kind": "network-object", "name": name})
             else:
                 changes.append(
