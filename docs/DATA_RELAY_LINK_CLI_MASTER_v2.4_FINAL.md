@@ -2678,6 +2678,9 @@ show ai-access-log destination <DESTINATION>
 show ai-access-log permission <PERMISSION>
 ```
 
+AI Access log entries keep the authorization `Result` separate from `Execution`. Command executions include their
+completion state and exit code when known; file and information operations have no exit code.
+
 ---
 
 ## 49.2 Set
