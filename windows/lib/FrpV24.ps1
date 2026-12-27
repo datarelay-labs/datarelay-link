@@ -2556,6 +2556,33 @@ function ConvertFrom-FrpV24YamlScalar {
     return $v
 }
 
+function Remove-FrpV24YamlInlineComment {
+    param([AllowEmptyString()][string]$Line)
+    $quote = [char]0
+    $escaped = $false
+    for ($i = 0; $i -lt $Line.Length; $i++) {
+        $ch = $Line[$i]
+        if ($quote -eq '"') {
+            if ($escaped) { $escaped = $false; continue }
+            if ($ch -eq '\') { $escaped = $true; continue }
+            if ($ch -eq '"') { $quote = [char]0 }
+            continue
+        }
+        if ($quote -eq "'") {
+            if ($ch -eq "'") {
+                if ($i + 1 -lt $Line.Length -and $Line[$i + 1] -eq "'") { $i++; continue }
+                $quote = [char]0
+            }
+            continue
+        }
+        if ($ch -eq '"' -or $ch -eq "'") { $quote = $ch; continue }
+        if ($ch -eq '#' -and ($i -eq 0 -or [char]::IsWhiteSpace($Line[$i - 1]))) {
+            return $Line.Substring(0, $i).TrimEnd()
+        }
+    }
+    return $Line
+}
+
 function ConvertFrom-FrpV24BundleHostnameScalar {
     param([AllowEmptyString()][string]$Text)
     $v = $Text.Trim()
@@ -2746,7 +2773,7 @@ function Read-FrpV24AgentBundle {
     $inRemote = $false
     $sequenceIndent = $null
     foreach ($rawLine in ($text -split "[$([char]13)$([char]10)]+")) {
-        $line = $rawLine
+        $line = Remove-FrpV24YamlInlineComment -Line $rawLine
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         if ($line.TrimStart().StartsWith('#')) { continue }
         if ($line -match '^configurationBundle:[ ]*$') {
