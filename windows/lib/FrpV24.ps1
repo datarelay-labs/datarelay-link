@@ -3508,7 +3508,7 @@ function Show-FrpV24Agent {
     Write-Host ('  Hostname   : {0}' -f [string]$state.hostname)
     Write-Host ('  Server     : {0}' -f [string]$state.frp_server)
     Write-Host ('  Runtime    : {0}' -f $(if ($status.Running) { 'active' } else { 'stopped' }))
-    Write-Host ('  Autostart  : {0}' -f $(if (Test-FrpAutostartTaskExists) { 'enabled' } else { 'disabled' }))
+    Write-Host ('  Autostart  : {0}' -f $(if ($status.AutostartEnabled) { 'enabled' } else { 'disabled' }))
     return 0
 }
 function Test-FrpV24OfflineEligibleError {

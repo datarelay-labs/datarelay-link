@@ -32,6 +32,14 @@ try {
     $script:TaskState = 4
     Assert-FrpEqual $false (Get-FrpClientStatus).LifecycleStopped 'a running lifecycle task'
 
+    $script:TaskState = 3
+    Set-FrpAutostartIntent -Intent disabled
+    Assert-FrpEqual $false (Get-FrpClientStatus).AutostartEnabled 'explicit disabled autostart remains disabled while task exists'
+    $v24Source = Get-Content -LiteralPath (Join-Path $script:WindowsLib 'FrpV24.ps1') -Raw
+    $clientSource = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'windows/tools/FrpClient.ps1') -Raw
+    Assert-FrpTrue ($v24Source -match '\$status\.AutostartEnabled\) \{ ''enabled''') 'show agent uses shared autostart status'
+    Assert-FrpTrue ($clientSource -match '\(Get-FrpClientStatus\)\.AutostartEnabled') 'system autostart status uses shared autostart status'
+
     # What schtasks answers for the boot task, without a Task Scheduler.
     $actualHost = ${function:Test-FrpIsWindowsHost}
     $enabledXml = New-FrpAutostartTaskXml -Command (Get-FrpAutostartRunCommand)

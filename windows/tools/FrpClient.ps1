@@ -1578,7 +1578,7 @@ function Invoke-FrpClientAutostart {
         Write-Host 'Runs as SYSTEM; no interactive login is required.'
         return 0
     }
-    if (Test-FrpAutostartTaskExists -TaskName $taskName) {
+    if ((Get-FrpClientStatus).AutostartEnabled) {
         Write-Host 'Autostart : enabled'
         Write-Host 'Supervisor: Scheduled Task'
     } else {
