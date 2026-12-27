@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))
 from drlink_control_plane import ControlPlane
-from drlink_v24_bundle import prepare_v24_plan, apply_v24_plan, format_v24_plan
+from drlink_v24_bundle import prepare_v24_plan, apply_v24_plan, format_v24_plan, _security_impact_for_plan
 import drlink_v24 as v24
 
 BUNDLE = '''configurationBundle:
@@ -22,6 +22,29 @@ BUNDLE = '''configurationBundle:
 
 
 class BundlePreviewWriterIsolation(unittest.TestCase):
+    def test_agent_remote_service_retarget_requires_review(self):
+        from types import SimpleNamespace
+        plane = SimpleNamespace(conn=__import__('unittest').mock.MagicMock())
+        plane.conn.execute.return_value.fetchone.return_value = {"destination": "old-host", "service_object": "old-port"}
+        changes = [{"kind": "remote-service", "op": "SET", "name": "web", "item": {"destination": "new-host", "service": "new-port"}}]
+        impact, structured = _security_impact_for_plan(plane, "agent", {}, changes)
+        self.assertIn("old-host", impact[0])
+        self.assertIn("new-host", impact[0])
+        self.assertTrue(structured[0]["requires_confirmation"])
+
+    def test_server_service_port_change_names_affected_remote_services(self):
+        from unittest import mock
+        plane = __import__('unittest').mock.MagicMock()
+        with mock.patch("drlink_v24_bundle.v24.service_object_references", return_value=[{"kind": "remote-service", "name": "public-web"}]), \
+             mock.patch("drlink_v24_bundle.v24.get_service_object", return_value={"port": 80}), \
+             mock.patch("drlink_v24_bundle.v24.referenced_selector_mutation_security_impact", return_value=None):
+            impact, structured = _security_impact_for_plan(
+                plane, "server", {}, [{"kind": "service-object", "op": "UPDATE", "name": "http", "item": {"port": 8080}}])
+        self.assertIn("public-web", impact[0])
+        self.assertIn("80", impact[0])
+        self.assertIn("8080", impact[0])
+        self.assertTrue(structured[0]["requires_confirmation"])
+
     def test_review_shows_selector_values_before_and_after(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {
                 'FRP_DEPLOY_TEST_ROOT': root, 'DRLINK_SKIP_ACTIVATION': '1'}):
