@@ -159,6 +159,52 @@ PY
 "$GSET" delete pilot --yes </dev/null | has 'Deleted Managed Host Group'
 ! group_exists pilot
 
+# An AI Access Rule covers the group: what is added is the host and the rules
+# that the question named, not what their names mean when the answer comes.
+"$GSET" create watched
+python3 - "$ROOT/tools/frp-group-set" "$REG" "$TREE/var/lib/drlink/drlink.db" <<'PY'
+import contextlib, importlib.util, io, json, sqlite3, sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from unittest import mock
+tool, reg, db = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+loader = SourceFileLoader('frp_group_set', tool)
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader('frp_group_set', loader))
+loader.exec_module(module)
+A, B = 'aaaaaaaa11111111aaaaaaaa11111111', 'bbbbbbbb22222222bbbbbbbb22222222'
+gid = next(g for g, v in json.loads(reg.read_text())['groups'].items() if v['name'] == 'watched')
+conn = sqlite3.connect(db)
+conn.execute('CREATE TABLE ai_policy_rules (name, enabled, destination_ref_kind, destination_ref_id)')
+def rule(name, enabled=1):
+    conn.execute("INSERT INTO ai_policy_rules VALUES (?,?,'managed-host-group',?)", (name, enabled, gid))
+    conn.commit()
+rule('assistant')
+def rename_hosts():
+    state = json.loads(reg.read_text())
+    state['clients'][A]['label'], state['clients'][B]['label'] = 'was-acme', 'acme-gw'
+    reg.write_text(json.dumps(state))
+def add(meanwhile):
+    def answer(_prompt):
+        meanwhile()
+        return 'y'
+    out = io.StringIO()
+    with mock.patch('builtins.input', answer), mock.patch.object(sys.stdin, 'isatty', lambda: True), \
+            contextlib.redirect_stdout(out):
+        try:
+            module.main()
+            return ''
+        except SystemExit as stop:
+            return str(stop.code or '')
+members = lambda: {m for m, c in json.loads(reg.read_text())['clients'].items() if gid in (c.get('group_ids') or [])}
+sys.argv = ['frp-group-set', 'add-member', 'acme-gw', 'watched']
+assert 'changed while waiting' in add(lambda: rule('second')), 'a new rule was not noticed'
+assert members() == set(), members()
+assert add(rename_hosts) == '', 'the reviewed host was refused'
+assert members() == {A}, 'another host than the reviewed one was added: %s' % members()
+conn.execute('DROP TABLE ai_policy_rules')
+conn.commit()
+PY
+
 python3 - "$REG" "$GID" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))

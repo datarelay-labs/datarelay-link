@@ -57,7 +57,7 @@ frp_require_allocator_url() {
 
 menu_add_service() {
   local payload=""
-  frp_ux_prompt_new_service payload
+  frp_ux_prompt_new_service payload || return 1
   if [[ -z "$payload" ]]; then
     return 0
   fi
@@ -80,10 +80,15 @@ menu_remove_service() {
   echo "Remove from this install list only."
   echo "Nothing has been published yet, so no public port is reserved."
   echo
-  choice="$(read_tty "Remove service number: " "")"
+  choice="$(read_tty "Remove service number: " "")" || return 1
   if ! services_remove_index "$choice"; then
     return 0
   fi
+}
+
+frp_client_services_input_ended() {
+  echo "ERROR: there is no more input, and the list of services is not complete. This Host was not registered." >&2
+  echo "Run the installer in a terminal, or set FRP_SERVICES_JSON ('[]' registers this Host without services)." >&2
 }
 
 collect_services_interactive() {
@@ -96,10 +101,10 @@ collect_services_interactive() {
       echo "2) Remove a service"
       echo "3) Cancel"
       echo
-      choice="$(read_tty "Select an option [1]: " "1")"
+      choice="$(read_tty "Select an option [1]: " "1")" || { frp_client_services_input_ended; return 1; }
       case "$choice" in
-        1) menu_add_service ;;
-        2) menu_remove_service ;;
+        1) menu_add_service || { frp_client_services_input_ended; return 1; } ;;
+        2) menu_remove_service || { frp_client_services_input_ended; return 1; } ;;
         3)
           echo "Cancelled."
           return 1
@@ -117,10 +122,10 @@ collect_services_interactive() {
       echo "3) Install and connect"
       echo "4) Cancel"
       echo
-      choice="$(read_tty "Select: " "")"
+      choice="$(read_tty "Select: " "")" || { frp_client_services_input_ended; return 1; }
       case "$choice" in
-        1) menu_add_service ;;
-        2) menu_remove_service ;;
+        1) menu_add_service || { frp_client_services_input_ended; return 1; } ;;
+        2) menu_remove_service || { frp_client_services_input_ended; return 1; } ;;
         3)
           frp_ux_print_install_summary "$SERVICES_FILE" "$FRP_VERSION"
           if frp_confirm_yes "Continue? [Y/n]: "; then
@@ -264,11 +269,11 @@ for item in services:
         print('Connect:')
         if preferred:
             print('  Preferred:')
-            print('    %s:%s' % (preferred, remote_port))
+            print('    %s:%s' % (host_for_url(preferred), remote_port))
             print('  Fallback:')
-            print('    %s:%s' % (server, remote_port))
+            print('    %s:%s' % (host_for_url(server), remote_port))
         else:
-            print('  %s:%s' % (server, remote_port))
+            print('  %s:%s' % (host_for_url(server), remote_port))
         print()
 PY
     return 0
@@ -332,31 +337,31 @@ for item in services:
         print()
         if preferred:
             print('  Preferred:')
-            print(f'    http://{preferred}:{remote_port}')
+            print(f'    http://{host_for_url(preferred)}:{remote_port}')
             print('  Fallback:')
-            print(f'    http://{server}:{remote_port}')
+            print(f'    http://{host_for_url(server)}:{remote_port}')
         else:
-            print(f'  http://{server}:{remote_port}')
+            print(f'  http://{host_for_url(server)}:{remote_port}')
     elif preset == 'https':
         print('Access:')
         print()
         if preferred:
             print('  Preferred:')
-            print(f'    https://{preferred}:{remote_port}')
+            print(f'    https://{host_for_url(preferred)}:{remote_port}')
             print('  Fallback:')
-            print(f'    https://{server}:{remote_port}')
+            print(f'    https://{host_for_url(server)}:{remote_port}')
         else:
-            print(f'  https://{server}:{remote_port}')
+            print(f'  https://{host_for_url(server)}:{remote_port}')
     else:
         print('Connect:')
         print()
         if preferred:
             print('  Preferred:')
-            print(f'    {preferred}:{remote_port}')
+            print(f'    {host_for_url(preferred)}:{remote_port}')
             print('  Fallback:')
-            print(f'    {server}:{remote_port}')
+            print(f'    {host_for_url(server)}:{remote_port}')
         else:
-            print(f'  {server}:{remote_port}')
+            print(f'  {host_for_url(server)}:{remote_port}')
     print()
 print('For normal operation, this is the only command you need to remember:')
 print()
@@ -754,6 +759,41 @@ frp_client_redeem_setup() {
   unset FRP_SERVICES_JSON
 }
 
+frp_client_confirm_enrolled_host() {
+  # The answer of a completed registration is kept on this Host, but the
+  # administrator may have removed the Host since. Only the Server knows.
+  local rc=0
+  frp_enroll_services "$ALLOCATOR_URL" "" "" "$MACHINE_ID" "$HOSTNAME_VALUE" "$SERVICES_FILE" \
+    "$_FRP_CLIENT_ENROLL_TMPDIR/host" "$_FRP_CLIENT_ENROLL_TMPDIR/host" identity 4 || rc=$?
+  if [[ "$rc" == 0 ]]; then
+    echo "Reusing the previously completed enrollment response; the one-time setup of this command is not used."
+    return 0
+  fi
+  if [[ "$rc" != 2 ]]; then
+    echo "ERROR: this Host is registered, but the DRLink Server could not confirm it now. Nothing was changed." >&2
+    echo "Run the same command again when the Server answers." >&2
+    exit 1
+  fi
+  return 1
+}
+
+frp_client_new_setup_after_rejection() {
+  # The Server will never accept the unfinished setup again. Only now is the
+  # new command used; the old record stays until the new one replaces it.
+  if ! frp_zero_touch_active; then
+    echo "ERROR: the DRLink Server no longer has this Host. Create a new setup command on the Server and run it here." >&2
+    exit 1
+  fi
+  echo "The unfinished setup is no longer valid; continuing with the new command." >&2
+  FRP_RESUME_PENDING=0
+  FRP_CLIENT_OPERATION_ID="$(openssl rand -hex 16)"
+  export FRP_CLIENT_OPERATION_ID
+  if ! frp_client_redeem_setup; then
+    echo "Create a new setup command on the DRLink Server (each command works once) and run it here." >&2
+    exit 1
+  fi
+}
+
 frp_client_main() {
   if [[ ${EUID} -ne 0 && -z "${FRP_CLIENT_TEST_ROOT:-}" ]]; then
     echo "ERROR: run as root, e.g. curl ... | sudo env FRP_ALLOCATOR_URL=... bash" >&2
@@ -791,6 +831,12 @@ frp_client_main() {
       # replacement pending transaction is atomically written below.
       FRP_REPLACE_PENDING=1
     elif frp_zero_touch_active && frp_pending_enroll_is_for_another_server; then
+      if frp_client_has_enrolled_local_state; then
+        # Only the last steps are missing: this Host belongs to the other Server.
+        frp_client_repair_server_mismatch_guidance
+        frp_emit_failure_class RECOVERY_REQUIRED
+        return 1
+      fi
       echo "An unfinished setup belongs to another DRLink Server; this command starts over." >&2
       # Its certificate is public and comes again with that Server's own command.
       rm -f "$(frp_allocator_ca_path)"
@@ -982,12 +1028,13 @@ frp_client_main() {
     frp_client_redeem_setup || return 1
   fi
 
-  if [[ "$FRP_RESUME_PENDING" == "1" && "$RESUME_PHASE" == "enrolled" ]]; then
-    # The server-committed /enroll response was cached locally before the
-    # prior crash; finish the local commit without another network round
-    # trip or ticket/enrollment-code reuse.
-    echo "Reusing the previously completed enrollment response ..."
-  else
+  if [[ "$FRP_RESUME_PENDING" == "1" && "$RESUME_PHASE" == "enrolled" && "$(frp_identity_status)" != enrolled ]]; then
+    RESUME_PHASE=redeemed # nothing to ask with; the exact replay of /enroll decides
+  fi
+  if [[ "$FRP_RESUME_PENDING" == "1" && "$RESUME_PHASE" == "enrolled" ]] && ! frp_client_confirm_enrolled_host; then
+    frp_client_new_setup_after_rejection
+  fi
+  if [[ "$FRP_RESUME_PENDING" != "1" || "$RESUME_PHASE" != "enrolled" ]]; then
     # Persist the enrollment secret and exact request now, before calling
     # /enroll, so a crash after the server commits (but before the response
     # is received or written) can be recovered by an exact replay instead of
@@ -997,17 +1044,8 @@ frp_client_main() {
     echo "Validating enrollment and requesting persistent public ports ..."
     if ! frp_enroll_services "$ALLOCATOR_URL" "$ENROLL_ID" "$ENROLL_SECRET" \
       "$MACHINE_ID" "$HOSTNAME_VALUE" "$SERVICES_FILE" "$ALLOCATED_FILE" "$ENROLL_META_FILE"; then
-      [[ "${FRP_ENROLL_REJECTED:-0}" == "1" && "$FRP_RESUME_PENDING" == "1" ]] && frp_zero_touch_active || exit 1
-      # The Server will never accept the unfinished setup again. Only now is the
-      # new command used; the old record stays until the new one replaces it.
-      echo "The unfinished setup is no longer valid; continuing with the new command." >&2
-      FRP_RESUME_PENDING=0
-      FRP_CLIENT_OPERATION_ID="$(openssl rand -hex 16)"
-      export FRP_CLIENT_OPERATION_ID
-      if ! frp_client_redeem_setup; then
-        echo "Create a new setup command on the DRLink Server (each command works once) and run it here." >&2
-        exit 1
-      fi
+      [[ "${FRP_ENROLL_REJECTED:-0}" == "1" && "$FRP_RESUME_PENDING" == "1" ]] || exit 1
+      frp_client_new_setup_after_rejection
       frp_pending_enroll_write redeemed "$MACHINE_ID" "$HOSTNAME_VALUE" "$ALLOCATOR_URL" \
         "$ENROLL_ID" "$ENROLL_SECRET" "$SERVICES_FILE"
       frp_enroll_services "$ALLOCATOR_URL" "$ENROLL_ID" "$ENROLL_SECRET" \
@@ -1046,7 +1084,7 @@ frp_client_main() {
   if [[ "${FRP_SKIP_DOWNLOAD:-}" != "1" ]]; then
     ARCHIVE="$_FRP_CLIENT_ENROLL_TMPDIR/frp.tar.gz"
     if [[ -z "${ALLOCATOR_URL:-}" ]]; then
-      frp_qualified_artifact_missing "$(frp_os)" "$FRP_ARCH"
+      frp_qualified_artifact_missing "$(frp_os)" "$FRP_ARCH" agent
       frp_emit_failure_class DOWNLOAD_FAILED
       exit 1
     fi
@@ -1055,18 +1093,18 @@ frp_client_main() {
       exit 1
     }
     if frp_is_public_frp_download_url "$URL"; then
-      frp_qualified_artifact_missing "$(frp_os)" "$FRP_ARCH"
+      frp_qualified_artifact_missing "$(frp_os)" "$FRP_ARCH" agent
       frp_emit_failure_class DOWNLOAD_FAILED
       exit 1
     fi
     echo "Installing qualified FRP ${FRP_VERSION} ($(frp_os)/${FRP_ARCH}) from DRLink Server ..."
     if [[ "${FRP_INSTALL_HOOK_DOWNLOAD_FAIL:-}" == "1" ]]; then
-      frp_qualified_artifact_missing "$(frp_os)" "$FRP_ARCH"
+      frp_qualified_artifact_missing "$(frp_os)" "$FRP_ARCH" agent
       frp_emit_failure_class DOWNLOAD_FAILED
       exit 1
     fi
     if ! frp_allocator_curl -fL --max-time 3600 --speed-limit 1024 --speed-time 60 --proto '=https' --tlsv1.2 --retry 3 -o "$ARCHIVE" "$URL"; then
-      frp_qualified_artifact_missing "$(frp_os)" "$FRP_ARCH"
+      frp_qualified_artifact_missing "$(frp_os)" "$FRP_ARCH" agent
       frp_emit_failure_class DOWNLOAD_FAILED
       exit 1
     fi
@@ -1117,7 +1155,10 @@ frp_client_main() {
 
   # Install management/recovery tooling before runtime start so a later
   # service/proxy failure still leaves a discoverable recovery command.
-  frp_client_install_management_files "${_FRP_INSTALL_CLIENT_DIR}"
+  frp_client_install_management_files "${_FRP_INSTALL_CLIENT_DIR}" || {
+    frp_emit_failure_class FILE_COMMIT_FAILED
+    exit 1
+  }
 
   FRP_ENROLLED_PROXIES_VERIFIED=0
   if [[ "$(services_count)" != "0" && "${FRP_SKIP_SYSTEMD:-}" != "1" && -z "${FRP_CLIENT_TEST_ROOT:-}" ]]; then

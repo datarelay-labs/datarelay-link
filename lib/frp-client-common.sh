@@ -1057,18 +1057,6 @@ frp_client_has_partial_install() {
   return 1
 }
 
-frp_client_install_class() {
-  if frp_client_has_existing_install; then
-    printf '%s\n' complete
-    return 0
-  fi
-  if frp_client_has_partial_install; then
-    printf '%s\n' partial
-    return 0
-  fi
-  printf '%s\n' none
-}
-
 frp_client_state_json_usable() {
   local path
   path="$(frp_client_state_path)"
@@ -1118,15 +1106,8 @@ if ! declare -F frp_emit_failure_class >/dev/null 2>&1; then
   }
 fi
 
-_FRP_TEST_INPUT_READY=0
-
 frp_test_input_path() {
   printf '%s' "${FRP_CLIENT_TEST_INPUT_FILE:-${TMPDIR:-/tmp}/frp-client-test-input.$$}"
-}
-
-frp_reset_test_input() {
-  _FRP_TEST_INPUT_READY=0
-  rm -f "$(frp_test_input_path)"
 }
 
 frp_using_test_input() {
@@ -1179,7 +1160,11 @@ prompt_secret() {
     return 0
   fi
   if [[ -r /dev/tty ]]; then
-    read -r -s -p "$prompt" "$var" </dev/tty
+    if ! read -r -s -p "$prompt" "$var" </dev/tty; then
+      echo >&2
+      echo "ERROR: End of input; $var is not set" >&2
+      return 1
+    fi
     echo >/dev/tty
   else
     echo "ERROR: no TTY and $var is not set" >&2
@@ -1187,17 +1172,28 @@ prompt_secret() {
   fi
 }
 
+# An empty line is the default. The end of the input (Ctrl-D, no terminal) is
+# not an answer: status 1 and no value.
 read_tty() {
   local prompt="$1" default="${2:-}"
   local value=""
   if frp_using_test_input; then
     printf '%s\n' "$prompt" >&2
+    frp_open_test_input
+    if [[ ! -s "$(frp_test_input_path)" ]]; then
+      echo "End of input." >&2
+      return 1
+    fi
     value="$(frp_read_test_line)"
     printf '%s' "${value:-$default}"
     return 0
   fi
   if [[ -r /dev/tty ]]; then
-    read -r -p "$prompt" value </dev/tty || true
+    if ! read -r -p "$prompt" value </dev/tty; then
+      echo >&2
+      echo "End of input." >&2
+      return 1
+    fi
   else
     echo "ERROR: no TTY for interactive setup; set FRP_SERVICES_JSON or FRP_CLIENT_TEST_INPUT" >&2
     exit 1
@@ -1280,14 +1276,15 @@ frp_menu_invalid() {
 }
 
 # Reads one step of a guided entry. '?' shows this step's help and asks again
-# (the step is kept); '0' cancels the entry. Returns 2 when cancelled.
+# (the step is kept); '0' cancels the entry. Returns 2 when cancelled, 1 at the
+# end of the input.
 # frp_read_step <out_var> <prompt> <default> <help_fn> [help_args...]
 frp_read_step() {
   local _frp_out="$1" _frp_prompt="$2" _frp_default="$3" _frp_help="$4"
   shift 4
   local _frp_val
   while true; do
-    _frp_val="$(read_tty "$_frp_prompt" "$_frp_default")"
+    _frp_val="$(read_tty "$_frp_prompt" "$_frp_default")" || return 1
     case "$_frp_val" in
       '?')
         "$_frp_help" "$@" >&2
@@ -1357,7 +1354,7 @@ maybe_warn_connectivity() {
 frp_confirm_yes() {
   local prompt="${1:-Continue? [Y/n]: }"
   local answer
-  answer="$(read_tty "$prompt" "Y")"
+  answer="$(read_tty "$prompt" "Y")" || return 1
   case "$answer" in
     ''|Y|y|yes|YES) return 0 ;;
     *) return 1 ;;
@@ -1424,15 +1421,6 @@ Enrollment Code
   Needed for first enrollment, recovering a lost local identity,
   or after an administrator revokes this Agent Host's management access.
   Ordinary later changes use this Agent Host's local management identity.
-
-EOF
-}
-
-frp_ux_defaults_help() {
-  cat <<'EOF'
-Tip:
-  Values shown in [brackets] are defaults.
-  Press Enter to accept the default value.
 
 EOF
 }
@@ -1642,7 +1630,7 @@ frp_ux_prompt_new_service() {
       if [[ -n "$dest" ]]; then
         printf -v "$dest" '%s' ""
       fi
-      return 0
+      return 1
     fi
     local _frp_nav_rc=0
     frp_menu_nav sub "Add a service" 5 "$choice" || _frp_nav_rc=$?
@@ -2268,7 +2256,9 @@ render_frpc_toml() {
   local _hc_py
   _hc_py="$(frp_health_check_py)" || return 1
   # The token is not an argument: every local user can read those of a running program.
-  FRP_RENDER_TOKEN="$token" python3 - "$dest" "$server" "$server_port" "$host_id" "$services_json_file" "$transport" "$ca_file" "$_hc_py" <<'PY'
+  # The customer proxy is a setting of this Agent, wherever the file is rendered first.
+  FRP_RENDER_TOKEN="$token" python3 - "$dest" "$server" "$server_port" "$host_id" "$services_json_file" "$transport" "$ca_file" "$_hc_py" \
+    "$(frp_client_toml_path)" <<'PY'
 import importlib.util, json, os, sys
 from pathlib import Path
 dest, server, server_port, host_id, svc_path, transport, ca_file = sys.argv[1:8]
@@ -2279,12 +2269,12 @@ try:
 except ImportError:
     # Mixed-version lib dir: only safe while no customer proxy was ever saved.
     AP = None
-    if (Path(dest).parent / 'agent-proxy.json').exists():
+    if Path(sys.argv[9]).with_name('agent-proxy.json').exists():
         raise SystemExit('ERROR: customer proxy support files are missing')
 customer_proxy = None
 if AP is not None:
     try:
-        customer_proxy = AP.load_proxy_beside(dest)
+        customer_proxy = AP.load_proxy_beside(sys.argv[9])
     except AP.ProxyConfigError as exc:
         raise SystemExit('ERROR: %s' % exc)
 spec = importlib.util.spec_from_file_location('frp_health_check', sys.argv[8])
@@ -2954,9 +2944,8 @@ PY
 
 frp_pending_enroll_is_for_another_server() {
   # The Server of this command (address and certificate) is not the one that the
-  # unfinished setup talked to. Not once the Agent state of that setup is written.
+  # unfinished setup talked to.
   local ours theirs pinned
-  frp_client_has_enrolled_local_state && return 1
   ours="$(frp_allocator_origin_url "${FRP_ALLOCATOR_URL:-}" 2>/dev/null)" || return 1
   theirs="$(frp_allocator_origin_url "$(frp_pending_enroll_allocator_url)" 2>/dev/null)" || return 1
   [[ "$(printf '%s' "$ours" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$theirs" | tr '[:upper:]' '[:lower:]')" ]] || return 0
@@ -3024,7 +3013,14 @@ frp_entry_registration_response() {
       --data-binary @"$request_file" "$origin/bootstrap/entry/request")" || return 1
   parsed="$(ENTRY_RESPONSE="$response" python3 - "$fingerprint" <<'PYRESP'
 import json, os, re, sys
-d=json.loads(os.environ['ENTRY_RESPONSE'])
+try:
+    d=json.loads(os.environ['ENTRY_RESPONSE'])
+except ValueError:
+    d=None
+if not isinstance(d, dict):
+    print('ERROR: the answer did not come from the DRLink Server; a proxy or gateway on the way returned a page of its own. '
+          'Check the way to the Server, then run the same command again.', file=sys.stderr)
+    raise SystemExit(1)
 if d.get('error'):
     cls=d.get('error_class')
     if cls not in ('BOOTSTRAP_TICKET_INVALID','BOOTSTRAP_RATE_LIMIT','SERVER_MUTATION_FAILED'):
@@ -3627,10 +3623,13 @@ print(urlunsplit((p.scheme, p.netloc, '/enroll/compensate', '', '')))
 PYCOMPURL
 )" || return 1
   fi
+  # Mode 4 changes nothing: does the Server still have this Host? 0: yes, 2: no.
   local verify_rc=0 reconcile_header=0
-  [[ "$recovery_mode" != 1 && "$recovery_mode" != 3 ]] || reconcile_header=1
+  [[ "$recovery_mode" != 1 && "$recovery_mode" != 3 && "$recovery_mode" != 4 ]] || reconcile_header=1
   if [[ "$recovery_mode" == 3 ]]; then
     frp_client_hook_log apply_preflight
+  elif [[ "$recovery_mode" == 4 ]]; then
+    frp_client_hook_log host_check
   else
     frp_client_hook_log enroll
   fi
@@ -3638,7 +3637,7 @@ PYCOMPURL
     echo "ERROR: allocator unavailable" >&2
     return 3 # explicit pre-send fixture: no mutation possible
   fi
-  if [[ "$recovery_mode" != 3 && -n "${FRP_CLIENT_ENROLL_COUNT_FILE:-}" ]]; then
+  if [[ "$recovery_mode" != 3 && "$recovery_mode" != 4 && -n "${FRP_CLIENT_ENROLL_COUNT_FILE:-}" ]]; then
     python3 - "$FRP_CLIENT_ENROLL_COUNT_FILE" <<'PY'
 from pathlib import Path
 p = Path(__import__('sys').argv[1])
@@ -3804,6 +3803,10 @@ canonical=json.dumps(d,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 expected=hmac.new(secret.encode(),canonical.encode(),hashlib.sha256).hexdigest()
 if not received or not hmac.compare_digest(received,expected):
     raise SystemExit('ERROR: allocator response HMAC verification failed')
+if os.environ['RECOVERY_MODE'] == '4':
+    if not isinstance(d.get('registry_service_ids'), list):
+        raise SystemExit('ERROR: allocator returned a malformed reconcile response')
+    raise SystemExit(0)
 if os.environ['RECOVERY_MODE'] == '1':
     common = (d.get('operation_id') == os.environ.get('FRP_CLIENT_OPERATION_ID')
               and d.get('request_nonce') == os.environ['RECOVERY_NONCE'])
@@ -5204,6 +5207,32 @@ frp_client_macos_lifecycle_needs_converge() {
   return 1
 }
 
+# The launchd job of frpc is rendered on this Mac, so no file of the package shows that it is old.
+frp_client_macos_frpc_job_needs_converge() {
+  local live wanted rc=1
+  if ! { declare -F frp_is_darwin >/dev/null 2>&1 && frp_is_darwin; }; then
+    return 1
+  fi
+  live="$(frp_client_path /etc/systemd/system/drlink-client.service)"
+  [[ -f "$live" ]] || return 1
+  wanted="$(mktemp)" || return 1
+  if frp_macos_render_plist "$wanted" && ! cmp -s "$wanted" "$live"; then
+    rc=0
+  fi
+  rm -f "$wanted"
+  return "$rc"
+}
+
+frp_client_converge_macos_frpc_job() {
+  frp_client_macos_frpc_job_needs_converge || return 0
+  frp_macos_launchd_install || return 1
+  # Paused, or an Agent without services: launchd reads the new job at the next start.
+  if frp_launchd_usable && frp_macos_launchd_running; then
+    frp_macos_launchd_reregister || return 1
+    _frp_client_relay_restarted=1
+  fi
+}
+
 frp_client_linux_units_need_converge() {
   local source="${1:-}"
   if declare -F frp_is_darwin >/dev/null 2>&1 && frp_is_darwin; then
@@ -5247,7 +5276,7 @@ frp_client_capture_linux_unit_state() {
       done
       live="$(frp_client_path /etc/systemd/system/frpc.service)"
       if frp_legacy_client_unit_is_product_owned "$live"; then
-        install -m 0644 "$live" "${dest}/legacy-frpc.service"
+        frp_client_snapshot_file "$live" "${dest}/legacy-frpc.service" 0644 || return 1
         enabled="disabled"; active="inactive"
         if [[ "$mode" == "live" ]]; then
           ctl="${FRP_SYSTEMCTL_BIN:-systemctl}"
@@ -5263,16 +5292,18 @@ frp_client_capture_linux_unit_state() {
 }
 
 frp_client_capture_ai_agent_service_state() {
-  local dest="$1" live
-  frp_client_capture_linux_unit_state "$dest"
+  local dest="$1" live job
+  frp_client_capture_linux_unit_state "$dest" || return 1
   if declare -F frp_is_darwin >/dev/null 2>&1 && frp_is_darwin; then
-    live="$(frp_client_path /etc/systemd/system/drlink-lifecycle.service)"
-    if [[ -f "$live" ]]; then
-      install -m 0644 "$live" "${dest}/macos-lifecycle.plist"
-      printf '%s\n' present >"${dest}/macos-lifecycle.state"
-    else
-      printf '%s\n' absent >"${dest}/macos-lifecycle.state"
-    fi
+    for job in client lifecycle; do
+      live="$(frp_client_path "/etc/systemd/system/drlink-${job}.service")"
+      if [[ -f "$live" ]]; then
+        frp_client_snapshot_file "$live" "${dest}/macos-${job}.plist" 0644 &&
+          printf '%s\n' present >"${dest}/macos-${job}.state" || return 1
+      else
+        printf '%s\n' absent >"${dest}/macos-${job}.state" || return 1
+      fi
+    done
   fi
 }
 
@@ -5425,6 +5456,14 @@ frp_client_restore_linux_unit_state() {
 frp_client_restore_ai_agent_service_state() {
   local backup="$1" state live
   if declare -F frp_is_darwin >/dev/null 2>&1 && frp_is_darwin; then
+    # Older snapshots do not hold the job of frpc; it was not changed then.
+    live="$(frp_client_path /etc/systemd/system/drlink-client.service)"
+    if [[ -f "${backup}/macos-client.plist" ]] && ! cmp -s "${backup}/macos-client.plist" "$live"; then
+      frp_client_atomic_install "${backup}/macos-client.plist" "$live" 0644 || return 1
+      if [[ -z "${FRP_CLIENT_TEST_ROOT:-}" ]] && frp_macos_launchd_running; then
+        frp_macos_launchd_reregister || return 1
+      fi
+    fi
     state="$(cat "${backup}/macos-lifecycle.state" 2>/dev/null || printf absent)"
     live="$(frp_client_path /etc/systemd/system/drlink-lifecycle.service)"
     # Test-root rollback must never touch the host launchd service namespace.
@@ -5632,6 +5671,14 @@ frp_client_resume_cmd() {
   frp_client_runtime_active && was_active=1
   frp_client_autostart_enabled && was_auto=1
   if [[ "$was_active" == "1" && "$was_auto" == "1" ]]; then
+    if frp_client_is_paused; then
+      # It runs, but its record says otherwise or cannot be read: the rest of the
+      # product goes by the record.
+      frp_client_set_lifecycle_intent running || return 1
+      echo "The stored state of this Agent was written anew: running."
+      frp_client_web_connection resume ||
+        echo "WARNING: the connection for published hostnames has not started yet; the Agent tries again within a minute." >&2
+    fi
     echo "Agent is already active."
     echo "Runtime    : active"
     echo "Autostart  : enabled"
@@ -5794,7 +5841,10 @@ frp_client_service_status() {
   elif frp_is_darwin; then
     frp_macos_launchd_running && printf 'active' || printf 'inactive'
   else
-    systemctl is-active drlink-client 2>/dev/null || printf 'unknown'
+    # is-active prints "inactive" and fails; only silence means unknown.
+    local state
+    state="$(systemctl is-active drlink-client 2>/dev/null || true)"
+    printf '%s' "${state:-unknown}"
   fi
 }
 
@@ -6058,7 +6108,7 @@ frp_client_server_artifact_curl() {
   # first hop when configured; repository grants are not widened for this path.
   # A fresh install has no saved Agent state yet; its caller passes the
   # origin it already pinned from the allocator URL and the verified CA.
-  local local_info origin ca module python transport_py config rc=0
+  local local_info origin ca module python transport_py config
   if [[ -n "${_FRP_SERVER_ARTIFACT_ORIGIN:-}" && -n "${_FRP_SERVER_ARTIFACT_CA:-}" ]]; then
     origin="$_FRP_SERVER_ARTIFACT_ORIGIN"
     ca="$_FRP_SERVER_ARTIFACT_CA"
@@ -6076,9 +6126,14 @@ frp_client_server_artifact_curl() {
     echo "ERROR: authenticated DRLink install transport is unavailable." >&2
     return 1
   }
-  config="$(mktemp "${TMPDIR:-/tmp}/drlink-management-transport.XXXXXX")" || return 1
-  chmod 600 "$config" || { rm -f "$config"; return 1; }
-  if ! "$python" - "$module" "$config" "$origin" "$ca" <<'PY'
+  # The file can hold the login of the customer proxy: it goes away with this
+  # subshell, whatever ends the download.
+  (
+  config="$(mktemp "${TMPDIR:-/tmp}/drlink-management-transport.XXXXXX")" || exit 1
+  trap 'rm -f "$config"' EXIT
+  trap 'exit 130' INT TERM HUP
+  chmod 600 "$config" || exit 1
+  "$python" - "$module" "$config" "$origin" "$ca" <<'PY' || exit 1
 import importlib.util
 import json
 import os
@@ -6111,13 +6166,8 @@ with open(config_path, "w", encoding="utf-8") as stream:
     json.dump(config, stream, separators=(",", ":"))
 os.chmod(config_path, 0o600)
 PY
-  then
-    rm -f "$config"
-    return 1
-  fi
-  "$python" "$transport_py" --config "$config" -- curl --max-redirs 0 "$@" || rc=$?
-  rm -f "$config"
-  return "$rc"
+  "$python" "$transport_py" --config "$config" -- curl --max-redirs 0 "$@"
+  )
 }
 
 frp_client_proxy_cmd() {
@@ -6247,7 +6297,12 @@ frp_client_proxy_change() {
   # change below: a "set" recovery after it finished would treat the restored
   # setting as an unconfirmed one and delete it. Ignore signals across both.
   trap '' INT TERM HUP
-  python3 "$py" rollback --dir "$dir" || true
+  if ! python3 "$py" rollback --dir "$dir"; then
+    # .previous stays: it is the only copy of the setting that worked.
+    printf 'RECOVERY_REQUIRED: the previous proxy setting could not be put back; the Agent still has the new one. The previous setting is kept.\nRun: python3 "%s" recover --dir "%s" --mode %s\nThen: sudo drlink system restart\n' \
+      "$py" "$dir" "$action" >&2
+    return 1
+  fi
   # The setting is back on disk; only frpc.toml and the runtime still follow.
   _FRP_PROXY_PHASE="resync"
   trap 'frp_client_proxy_signal_exit 130 "$py" "$dir" "$state" "$token"' INT
@@ -6380,85 +6435,28 @@ if problems:
 PY
 }
 
+# Every file of the package that an Agent keeps, by the list of the update path.
+# The systemd units are written with the service definition.
 frp_client_install_management_files() {
-  local source="$1"
-  local libdir bindir f
-  libdir="$(frp_client_lib_dir)"
-  bindir="$(frp_client_path /usr/local/bin)"
-  mkdir -p "$libdir" "$bindir"
+  local source="$1" rel mode src rows
   [[ -f "${source}/lib/drlink_agent_payload.py" ]] || {
     echo "ERROR: missing ${source}/lib/drlink_agent_payload.py" >&2
     return 1
   }
-  [[ -f "${source}/tools/frp-client" ]] || {
-    echo "ERROR: missing ${source}/tools/frp-client" >&2
-    return 1
-  }
-  [[ -f "${source}/tools/frpctl" ]] || {
-    echo "ERROR: missing ${source}/tools/frpctl" >&2
-    return 1
-  }
-  [[ -f "${source}/tools/drlink" ]] || {
-    echo "ERROR: missing ${source}/tools/drlink" >&2
-    return 1
-  }
-  [[ -f "${source}/tools/frp-support-bundle" ]] || {
-    echo "ERROR: missing ${source}/tools/frp-support-bundle" >&2
-    return 1
-  }
-  [[ -f "${source}/tools/frp-update" ]] || {
-    echo "ERROR: missing ${source}/tools/frp-update" >&2
-    return 1
-  }
-  while IFS= read -r f; do
-    [[ -n "$f" ]] || continue
-    [[ -f "${source}/lib/${f}" ]] || {
-      echo "ERROR: missing ${source}/lib/${f}" >&2
+  rows="$(frp_client_upgrade_destinations "${source}/lib" | grep -v '^etc/systemd/')" && [[ -n "$rows" ]] || return 1
+  while IFS=: read -r rel mode src; do
+    [[ -f "${source}/${src}" ]] || {
+      echo "ERROR: missing ${source}/${src}" >&2
       return 1
     }
-    mkdir -p "${libdir}/$(dirname -- "${f}")"
-    install -m 0644 "${source}/lib/${f}" "${libdir}/${f}"
-  done < <(PYTHONPATH="${source}/lib${PYTHONPATH:+:$PYTHONPATH}" python3 -c \
-    'from drlink_agent_payload import agent_lib_files; print("\n".join(agent_lib_files()))')
-  if [[ -f "${source}/uninstall-client.sh" ]]; then
-    install -m 0755 "${source}/uninstall-client.sh" "${libdir}/uninstall-client.sh"
-  fi
-  install -m 0755 "${source}/tools/frp-client" "${bindir}/frp-client"
-  install -m 0755 "${source}/tools/frpctl" "${libdir}/frpctl"
-  install -m 0755 "${source}/tools/drlink" "${bindir}/drlink"
-  # RHEL/Rocky sudo defaults omit /usr/local/bin from secure_path.
-  # Keep a copy on the secure_path so `sudo drlink` works after install.
-  # macOS SIP forbids writing /usr/bin; brew/prefix PATH already covers sudo.
-  if ! frp_is_darwin && [[ "$(frp_client_path /usr/bin)" != "$bindir" ]]; then
-    mkdir -p "$(frp_client_path /usr/bin)"
-    install -m 0755 "${source}/tools/drlink" "$(frp_client_path /usr/bin/drlink)"
-  fi
-  install -m 0755 "${source}/tools/frp-support-bundle" "${bindir}/frp-support-bundle"
-  install -m 0755 "${source}/tools/frp-update" "${bindir}/frp-update"
-  # Keep the prior CLI until upgrade commits; rollback can remove a newly
-  # created canonical CLI that was absent in the prior installation.
-  if [[ "${_FRP_CLIENT_UPGRADE_MUTATION_STARTED:-0}" != "1" ]]; then
-    rm -f "${bindir}/frpctl" "$(frp_client_path /usr/local/sbin/frpctl)" 2>/dev/null || true
-  fi
+  done <<<"$rows"
+  while IFS=: read -r rel mode src; do
+    frp_client_atomic_install "${source}/${src}" "$(frp_client_path "/${rel}")" "$mode" || return 1
+  done <<<"$rows"
+  rm -f "$(frp_client_path /usr/local/bin/frpctl)" "$(frp_client_path /usr/local/sbin/frpctl)" 2>/dev/null || true
   # Keep a stale /usr/local/sbin/frp-client from shadowing the updated binary.
   if [[ -e "$(frp_client_path /usr/local/sbin/frp-client)" ]]; then
-    install -m 0755 "${source}/tools/frp-client" "$(frp_client_path /usr/local/sbin/frp-client)"
-  fi
-  chmod 0755 "${bindir}/drlink" "${libdir}/frpctl"
-  if ! frp_is_darwin && [[ -x "$(frp_client_path /usr/bin/drlink)" ]]; then
-    chmod 0755 "$(frp_client_path /usr/bin/drlink)"
-  fi
-  if [[ -f "${source}/client/${FRP_MACOS_LAUNCHD_LABEL}.plist" ]]; then
-    install -m 0644 "${source}/client/${FRP_MACOS_LAUNCHD_LABEL}.plist" \
-      "${libdir}/${FRP_MACOS_LAUNCHD_LABEL}.plist"
-  fi
-  if [[ -f "${source}/client/${FRP_MACOS_LIFECYCLE_LABEL}.plist" ]]; then
-    install -m 0644 "${source}/client/${FRP_MACOS_LIFECYCLE_LABEL}.plist" \
-      "${libdir}/${FRP_MACOS_LIFECYCLE_LABEL}.plist"
-  fi
-  if [[ -f "${source}/client/drlink-frpc-launch" ]]; then
-    install -m 0755 "${source}/client/drlink-frpc-launch" \
-      "${libdir}/drlink-frpc-launch"
+    frp_client_atomic_install "${source}/tools/frp-client" "$(frp_client_path /usr/local/sbin/frp-client)" 0755 || return 1
   fi
   frp_client_write_runtime_lineage "${source}/lib" || return 1
   frp_client_upgrade_source_version "$source"
@@ -6484,6 +6482,8 @@ frp_client_upgrade_destinations() {
     "usr/local/bin/frp-support-bundle:0755:tools/frp-support-bundle" \
     "usr/local/bin/frp-update:0755:tools/frp-update"
   if ! frp_is_darwin; then
+    # The secure_path of sudo on Enterprise Linux has no /usr/local/bin, so a
+    # copy of drlink is in /usr/bin. macOS does not allow writing there.
     printf '%s\n' \
       "usr/bin/drlink:0755:tools/drlink" \
       "etc/systemd/system/drlink-client.service:0644:client/drlink-client.service" \
@@ -6812,42 +6812,47 @@ frp_client_upgrade_validate_staged() {
   return 0
 }
 
+frp_client_snapshot_file() {
+  # live file, its copy, mode
+  mkdir -p "$(dirname "$2")" && install -m "$3" "$1" "$2" && cmp -s "$1" "$2" && return 0
+  echo "ERROR: ${1} could not be saved before the update; nothing was changed." >&2
+  return 1
+}
+
 frp_client_upgrade_backup_tools() {
-  local stamp dest live rel mode src backup_file
+  local stamp dest live rel mode src rows
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   dest="$(frp_client_upgrade_backup_root)/${stamp}"
-  mkdir -p "$dest"
-  chmod 700 "$(frp_client_upgrade_backup_root)" 2>/dev/null || true
-  chmod 700 "$dest"
   # An all-absent inventory is still a current-format snapshot. Preserve the
   # layout marker so restore does not mistake it for a legacy basename dump.
-  mkdir -p "${dest}/files"
+  mkdir -p "${dest}/files" || return 1
+  chmod 700 "$(frp_client_upgrade_backup_root)" 2>/dev/null || true
+  chmod 700 "$dest" || return 1
+  rows="$(frp_client_upgrade_destinations)" && [[ -n "$rows" ]] || return 1
   while IFS=: read -r rel mode src; do
     [[ -n "$rel" ]] || continue
     live="$(frp_client_path "/${rel}")"
-    backup_file="${dest}/files/${rel}"
     if [[ -f "$live" ]]; then
-      mkdir -p "$(dirname "$backup_file")"
-      install -m "$mode" "$live" "$backup_file"
-      printf 'present %s\n' "$rel" >>"${dest}/manifest"
+      frp_client_snapshot_file "$live" "${dest}/files/${rel}" "$mode" || return 1
+      printf 'present %s\n' "$rel" >>"${dest}/manifest" || return 1
     else
-      printf 'absent %s\n' "$rel" >>"${dest}/manifest"
+      printf 'absent %s\n' "$rel" >>"${dest}/manifest" || return 1
     fi
-  done < <(frp_client_upgrade_destinations)
+  done <<<"$rows"
   live="$(frp_client_version_file)"
   if [[ -f "$live" ]]; then
-    install -m 0644 "$live" "${dest}/version"
-    printf 'present version\n' >>"${dest}/manifest"
+    frp_client_snapshot_file "$live" "${dest}/version" 0644 || return 1
+    printf 'present version\n' >>"${dest}/manifest" || return 1
   else
-    printf 'absent version\n' >>"${dest}/manifest"
+    printf 'absent version\n' >>"${dest}/manifest" || return 1
   fi
-  frp_client_capture_ai_agent_service_state "$dest"
+  frp_client_capture_ai_agent_service_state "$dest" || return 1
   frp_client_mgmt_origin_invoke snapshot "${dest}/mgmt-origin-state" || return 1
   live="$(frp_allocator_ca_path)"
   if [[ -f "$live" ]]; then
-    install -m 0644 "$live" "${dest}/allocator-ca.before"
+    frp_client_snapshot_file "$live" "${dest}/allocator-ca.before" 0644 || return 1
   else
-    touch "${dest}/allocator-ca.absent"
+    touch "${dest}/allocator-ca.absent" || return 1
   fi
   python3 - "$(frp_client_upgrade_backup_root)" "$FRP_CLIENT_UPGRADE_BACKUP_KEEP" <<'PY'
 import shutil, sys
@@ -6909,6 +6914,21 @@ for raw in manifest.read_text(encoding="utf-8").splitlines():
 PY
 }
 
+# A copy that is named present and is not there is a damaged snapshot, never a
+# reason to remove the installed file.
+frp_client_upgrade_snapshot_is_complete() {
+  local backup="$1" state rel copy
+  while read -r state rel; do
+    [[ "$state" == present ]] || continue
+    copy="${backup}/files/${rel}"
+    [[ "$rel" != version ]] || copy="${backup}/version"
+    if [[ ! -f "$copy" ]]; then
+      echo "ERROR: the snapshot ${backup} has no copy of ${rel}; installed files were not changed." >&2
+      return 1
+    fi
+  done <"${backup}/manifest"
+}
+
 frp_client_upgrade_restore_tools() {
   local backup="$1" live rel mode src backup_file
   [[ -d "$backup" ]] || return 1
@@ -6924,6 +6944,9 @@ frp_client_upgrade_restore_tools() {
     echo "ERROR: legacy Agent snapshot cannot be mapped safely; installed files were not changed." >&2
     return 1
   fi
+  if [[ -d "${backup}/files" ]] && ! frp_client_upgrade_snapshot_is_complete "$backup"; then
+    return 1
+  fi
   if [[ "${FRP_CLIENT_UPGRADE_HOOK_ROLLBACK_FAIL:-}" == "1" ]]; then
     echo "ERROR: simulated update rollback failure" >&2
     return 1
@@ -6934,29 +6957,26 @@ frp_client_upgrade_restore_tools() {
     if [[ -d "${backup}/files" ]]; then
       backup_file="${backup}/files/${rel}"
       if [[ -f "$backup_file" ]]; then
-        mkdir -p "$(dirname "$live")"
-        install -m "$mode" "$backup_file" "$live"
+        frp_client_atomic_install "$backup_file" "$live" "$mode" || return 1
       else
-        rm -f "$live"
+        rm -f "$live" || return 1
       fi
     else
       backup_file="${backup}/${rel##*/}"
       local state
       state="$(awk -v r="$rel" '$2==r {print $1; exit}' "${backup}/manifest")"
       if [[ "$state" == present && -f "$backup_file" ]]; then
-        mkdir -p "$(dirname "$live")"
-        install -m "$mode" "$backup_file" "$live"
+        frp_client_atomic_install "$backup_file" "$live" "$mode" || return 1
       else
-        rm -f "$live"
+        rm -f "$live" || return 1
       fi
     fi
   done < <(frp_client_upgrade_destinations)
   live="$(frp_client_version_file)"
   if [[ -f "${backup}/version" ]]; then
-    mkdir -p "$(dirname "$live")"
-    install -m 0644 "${backup}/version" "$live"
+    frp_client_atomic_install "${backup}/version" "$live" 0644 || return 1
   else
-    rm -f "$live"
+    rm -f "$live" || return 1
   fi
   frp_client_mgmt_origin_invoke restore "${backup}/mgmt-origin-state" || return 1
   if [[ -f "${backup}/legacy-frpc.service" ]]; then
@@ -7406,7 +7426,7 @@ frp_client_apply_upgrade() {
   fi
 
   if [[ "$update_needed" == "0" ]] && { frp_client_linux_units_need_converge "$source" \
-      || frp_client_macos_lifecycle_needs_converge; }; then
+      || frp_client_macos_lifecycle_needs_converge || frp_client_macos_frpc_job_needs_converge; }; then
     update_needed=1
   fi
   # Same-bundle convergence must still repair a legacy :6099 management origin.
@@ -7557,6 +7577,11 @@ PY
   if declare -F frp_is_darwin >/dev/null 2>&1 && frp_is_darwin; then
     if ! frp_client_converge_lifecycle_unit "$source"; then
       echo "ERROR: failed to converge macOS Agent lifecycle worker; restoring previous management files." >&2
+      frp_client_upgrade_rollback "$backup" HEALTH_CHECK_FAILED || return 2
+      return 1
+    fi
+    if ! frp_client_converge_macos_frpc_job; then
+      echo "ERROR: failed to bring the launchd job of the Agent to this version; restoring previous management files." >&2
       frp_client_upgrade_rollback "$backup" HEALTH_CHECK_FAILED || return 2
       return 1
     fi

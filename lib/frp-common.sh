@@ -340,6 +340,20 @@ frp_server_local_sha256sums_url() {
   python3 "$(frp_qualified_artifacts_py)" sha256sums-url --allocator-url "${1:-}"
 }
 
+frp_qualified_artifact_missing() {
+  # What the DRLink Server should hold and could not be used. Arg 3: whose step
+  # stopped (agent: the Host is already registered and keeps its place).
+  local platform="$1" arch="$2" side="${3:-server}"
+  echo "ERROR: the qualified package for ${platform}/${arch} is not available from the DRLink Server." >&2
+  if [[ "$side" == agent ]]; then
+    echo "This Host is already registered; nothing has to be registered again." >&2
+    echo "Check that this Host still reaches the DRLink Server, then run the same command again: it continues here." >&2
+    echo "If it stops here again, run on the Server: sudo drlink system diagnostics" >&2
+  else
+    echo "Check the public HTTPS address of this Server, then install again from the complete release package." >&2
+  fi
+}
+
 frp_is_public_frp_download_url() {
   local url="${1:-}"
   case "$url" in
@@ -704,23 +718,6 @@ frp_platform_map_path() {
 }
 
 # Legacy FRP Auto Deploy filesystem roots (pre Data Relay Link rename).
-
-# Prefer canonical DRLINK_* operator env vars; accept legacy FRP_* as upgrade compat.
-frp_env_prefer() {
-  # frp_env_prefer CANONICAL_NAME LEGACY_NAME
-  local canon="$1" legacy="$2"
-  local cval lval
-  eval "cval=\"\${${canon}:-}\""
-  eval "lval=\"\${${legacy}:-}\""
-  if [[ -n "$cval" && -n "$lval" && "$cval" != "$lval" ]]; then
-    echo "WARNING: ${canon} and ${legacy} both set; using ${canon}" >&2
-  fi
-  if [[ -n "$cval" ]]; then
-    printf '%s' "$cval"
-  else
-    printf '%s' "$lval"
-  fi
-}
 
 frp_export_drlink_env_aliases() {
   # User-facing DRLINK_* wins and is copied into internal FRP_* names.
@@ -2003,7 +2000,11 @@ frp_collect_missing_python_packages() {
     if frp_python_module_importable "$module"; then
       continue
     fi
-    pkg="$(frp_python_package_for_module "$module" "$pm")" || return 1
+    if ! pkg="$(frp_python_package_for_module "$module" "$pm")"; then
+      # Only PyYAML is required; the certificate modules are optional here.
+      [[ "$module" == yaml ]] && return 1
+      continue
+    fi
     existing=0
     for existing_pkg in "${MISSING_PYTHON_PACKAGES[@]:-}"; do
       if [[ "$existing_pkg" == "$pkg" ]]; then
@@ -2033,6 +2034,12 @@ frp_required_python_package_missing() {
     fi
   done
   return 1
+}
+
+frp_print_unmapped_python_error() {
+  echo "ERROR: PyYAML is required, and this system has no package of it for its python3." >&2
+  echo "Install PyYAML for that interpreter (python3 -m pip install PyYAML), or make a python3 with a" >&2
+  echo "packaged PyYAML the default (Enterprise Linux 8: python39 with python39-pyyaml), then run the installer again." >&2
 }
 
 frp_print_missing_required_python_error() {
@@ -2195,7 +2202,7 @@ ensure_dependencies() {
   MISSING_COMMANDS=()
   MISSING_PYTHON_PACKAGES=()
   frp_collect_missing_commands
-  frp_collect_missing_python_packages
+  frp_collect_missing_python_packages || { frp_print_unmapped_python_error; return 1; }
   if ((${#MISSING_COMMANDS[@]} == 0)) && ((${#MISSING_PYTHON_PACKAGES[@]} == 0)); then
     frp_prefer_newer_python || true
     return 0
@@ -2249,7 +2256,7 @@ ensure_dependencies() {
   fi
   frp_prefer_newer_python || true
   frp_collect_missing_commands
-  frp_collect_missing_python_packages
+  frp_collect_missing_python_packages || { frp_print_unmapped_python_error; return 1; }
   if ((${#MISSING_COMMANDS[@]} > 0)); then
     echo "ERROR: missing required command after dependency installation:" >&2
     for cmd in "${MISSING_COMMANDS[@]:-}"; do
