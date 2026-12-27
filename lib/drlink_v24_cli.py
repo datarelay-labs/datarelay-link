@@ -1598,6 +1598,18 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
     i = 0
     while i < len(args):
         key = args[i].lower()
+        if key not in ("identity", "destination", "permission"):
+            raise ControlPlaneError(v24.cli_error(
+                "Unknown AI Access Log filter '%s'." % args[i],
+                expected=("  show ai-access-log [identity <IDENTITY>] "
+                          "[destination <DESTINATION>] [permission <PERMISSION>]"),
+            ))
+        if {"identity": identity, "destination": destination, "permission": permission}[key] is not None:
+            raise ControlPlaneError(v24.cli_error(
+                "AI Access Log filter '%s' was given more than once." % key,
+                expected=("  show ai-access-log [identity <IDENTITY>] "
+                          "[destination <DESTINATION>] [permission <PERMISSION>]"),
+            ))
         if key in ("identity", "destination", "permission") and i + 1 >= len(args):
             raise ControlPlaneError(v24.cli_error(
                 "AI Access Log filter '%s' requires a value." % key,
@@ -1613,7 +1625,6 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
                 permission = args[i + 1]
             i += 2
             continue
-        i += 1
     rows = plane.list_ai_activity(principal=identity, endpoint=destination,
                                   capabilities=v24.capabilities_of(permission) if permission else None)
     visible_rows = [(row, row.get("capability") or row.get("action") or "-") for row in rows]

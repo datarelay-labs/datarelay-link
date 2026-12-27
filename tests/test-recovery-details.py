@@ -23,7 +23,7 @@ import drlink_egress_worker as egress  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 import drlink_v24_ai_identity as identity  # noqa: E402
 import frp_doctor  # noqa: E402
-from drlink_control_plane import ControlPlane  # noqa: E402
+from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
 import product_fixtures  # noqa: E402,F401
 
 
@@ -186,6 +186,12 @@ class PlaneTests(unittest.TestCase):
         self.assertIn("finished", out.getvalue())
         self.assertIn("7", out.getvalue())
         self.assertIn("AI Identity 'missing-bot' is not known.", out.getvalue())
+
+    def test_ai_access_log_rejects_unknown_and_duplicate_filters(self):
+        import drlink_v24_cli
+        for args in (["identiy", "bot"], ["identity", "bot", "identity", "other"]):
+            with self.subTest(args=args), self.assertRaises(ControlPlaneError):
+                drlink_v24_cli._show_ai_log(self.plane, args)
 
     def test_a_rule_is_removed_as_a_whole_or_not_at_all(self):
         import drlink_control_cli as cli
