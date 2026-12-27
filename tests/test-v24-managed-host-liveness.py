@@ -110,14 +110,14 @@ class ManagedHostLivenessTests(unittest.TestCase):
         self.assertEqual(self.plane.get_client(HOST)["id"], MACHINE)
         self.assertEqual(self.plane.get_client("expernet-dp1")["id"], MACHINE)
 
-        # Label precedence remains stronger than hostname, matching the legacy
-        # registry selector contract.
+        # The label of one Host is the hostname of another: neither may be taken for the other.
         self.plane.conn.execute(
             "UPDATE clients SET hostname = ? WHERE id = ?",
             (HOST, OTHER),
         )
         self.plane.commit_if_autonomous()
-        self.assertEqual(self.plane.get_client(HOST)["id"], MACHINE)
+        with self.assertRaises(ControlPlaneError):
+            self.plane.get_client(HOST)
 
         # Duplicate hostnames are ambiguous and fail closed.
         self.plane.conn.execute(

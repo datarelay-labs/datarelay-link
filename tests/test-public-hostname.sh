@@ -49,10 +49,8 @@ cfg = {
     'public_host': '203.0.113.10',
 }
 assert S.control_host(cfg) == '203.0.113.10'
-assert S.access_host(cfg) == '203.0.113.10'
 cfg['public_hostname'] = 'frp.example.com'
 assert S.control_host(cfg) == '203.0.113.10'
-assert S.access_host(cfg) == 'frp.example.com'
 
 # Enrollment/public URL identity never opts into publicly trusted short-URL 443.
 assert S.public_url_host(cfg) == 'frp.example.com'  # falls back to public_hostname
@@ -79,6 +77,12 @@ assert S.short_url_hostname(cfg) == 'frp.example.com'
 guidance = S.dns_record_guidance('frp.example.com', '203.0.113.10')
 assert 'Type  : A' in guidance
 assert 'Value : 203.0.113.10' in guidance
+# One address, two spellings.
+found, S.resolve_dns_addresses = S.resolve_dns_addresses, lambda name, timeout=2.0: (['2001:db8::1'], '')
+assert S.assess_dns('frp.example.com', '2001:DB8:0:0::1')['status'] == 'READY'
+assert S.assess_dns('frp.example.com', '[2001:DB8::1]')['status'] == 'READY'
+assert S.assess_dns('frp.example.com', '2001:db8::2')['status'] == 'MISMATCH'
+S.resolve_dns_addresses = found
 assessment = S.assess_dns('', '203.0.113.10')
 assert assessment['status'] == 'NOT_CONFIGURED'
 print('helpers ok')

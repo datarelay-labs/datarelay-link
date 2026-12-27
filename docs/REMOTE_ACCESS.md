@@ -163,6 +163,20 @@ no enabled Rule match → DENY
 
 Rules are not ordered and do not carry a per-rule ALLOW/DENY action.
 
+### A Managed Host as source
+
+A Managed Host as source means this host and no other. A Remote Access connection shows the Server only the address that it comes from, so the Rule is stored only if that address proves the host:
+
+- the Server knows no address of the host yet, or another Managed Host has the same address: the Rule is refused, with the reason;
+- the Rule names every Managed Host of the address (for example with a Network Group): it is stored;
+- to allow an address with everything behind it, use an IP or CIDR Network Object.
+
+If another Managed Host appears at the address later, the Rule allows nothing from there any more (in a BLACKLIST the address is refused). `show status` and `test remote-access` name the Rule, the hosts and the address.
+
+### Open connections
+
+A change of the policy also ends the open connections that it no longer allows, on public ports normally within 2 seconds. [SECURITY.md](SECURITY.md) section 10 has the details and the limits.
+
 ## 10. Enforcement vs reset
 
 ```text

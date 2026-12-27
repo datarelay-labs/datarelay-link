@@ -22,7 +22,7 @@ from drlink_control_plane import ControlPlane  # noqa: E402
 MCP_OK = {
     "public_url": "https://mcp.example.test/mcp", "frontend_routed": True, "backend": "Healthy",
     "bind": "127.0.0.1:1", "protocol": "MCP", "transport": "HTTP", "authentication": "OAuth",
-    "auth_model": "AI Identity", "remote_ready": True, "deployment_mode": "single443",
+    "auth_model": "AI Identity", "remote_ready": True, "deployment_mode": "single443", "public_url_known": True,
 }
 
 
@@ -74,6 +74,14 @@ class VerificationLayers(unittest.TestCase):
         self.assertIn("NOT EXECUTABLE", text)
         self.assertIn("Next action               : system execution configure", text)
         self.assertNotIn("Next query (read-only)", text)
+
+    def test_an_unknown_public_url_is_not_healthy(self):
+        unknown = dict(MCP_OK, public_url="Unable to determine (TLS state unavailable)", public_url_known=False,
+                       remote_ready=False)
+        with mock.patch.object(self.plane, "mcp_endpoint_status", return_value=unknown):
+            text = self.plane.diagnostics_mcp()
+        self.assertIn("MCP Public Endpoint : Warning", text)
+        self.assertRegex(text, r"1 Endpoint / TLS +: Warning")
 
     def test_endpoint_failure_does_not_hide_the_other_layers(self):
         broken = dict(MCP_OK, frontend_routed=False)

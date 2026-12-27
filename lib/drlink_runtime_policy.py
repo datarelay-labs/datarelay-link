@@ -63,6 +63,8 @@ REASON_RELAY_MISSING = "RELAY_MISSING"
 # Refused without a decision; one line stands for ``count`` connections.
 REASON_OVERLOAD = "OVERLOAD"
 REASON_DECISION_TIMEOUT = "DECISION_TIMEOUT"
+# An open connection that was ended because a change withdrew its access.
+REASON_POLICY_REVOKED = "POLICY_REVOKED"
 
 _HOST_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -444,7 +446,9 @@ def authorize_remote(
     if action != DECISION_ALLOW:
         _observe_lapsed(lambda: plane.observe_lapsed_remote_denial(result["source_ip"], dest, proto, port))
     result["decision"] = DECISION_ALLOW if action == DECISION_ALLOW else DECISION_DENY
-    if evaluation.get("implicit") and action != DECISION_ALLOW:
+    if action != DECISION_ALLOW and evaluation.get("ambiguous_managed_source_rules"):
+        result["reason"] = evaluation.get("reason") or REASON_POLICY_DENY
+    elif evaluation.get("implicit") and action != DECISION_ALLOW:
         result["reason"] = REASON_IMPLICIT_DENY
     elif action == DECISION_ALLOW:
         result["reason"] = evaluation.get("reason") or "REMOTE_ACCESS_ALLOW"
@@ -494,6 +498,41 @@ def _authorize_remote_on_snapshot(plane: ControlPlane, requests: list, validated
         elif verdict.get("reason") != REASON_AUTHORIZATION_ERROR:
             validated_revision = verdict.get("db_revision")
     return verdicts
+
+
+@coherent_read
+def withdrawn_port_connections(plane: ControlPlane, connections) -> Optional[dict]:
+    """The open connections ``(public_port, source_ip)`` that the current configuration no longer allows, with their service.
+
+    None when the policy cannot be read now: that is no reason to end a connection. The end of a Rule's validity
+    alone does not end what it admitted; a port that never belonged to a Remote Service is not looked at.
+    """
+    if not generation_status(plane, "remote")["healthy"]:
+        return None
+    services, reserved = {}, set()
+    for entry in proxy_map(plane)[0].values():
+        if entry["public_port"]:
+            services[int(entry["public_port"])] = entry
+    # A service whose connection name is ambiguous is published, but not decided here.
+    undecided = {int(row[0]) for row in plane.conn.execute(
+        "SELECT public_port FROM published_services WHERE released = 0 AND public_port IS NOT NULL")} - set(services)
+    reserved.update(int(row[0]) for row in plane.conn.execute("SELECT public_port FROM port_reservations"))
+    withdrawn, compiled = {}, {}
+    for port, source_ip in set(connections):
+        service = services.get(port)
+        if port in undecided or (service is None and port not in reserved):
+            continue
+        if service is not None and service["enabled"]:
+            if port not in compiled:
+                view = plane.compile_remote_access(
+                    _destination_for_service(plane, service), "tcp", int(service["target_port"] or 0))
+                compiled[port] = view["policy"], [ipaddress.ip_network(item["net"]) for item in view["sources"]]
+            policy, networks = compiled[port]
+            listed = any(ipaddress.ip_address(source_ip) in network for network in networks)
+            if policy == "open" or listed == (policy == "whitelist"):
+                continue
+        withdrawn[(port, source_ip)] = service or {}
+    return withdrawn
 
 
 @coherent_read

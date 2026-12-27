@@ -22,6 +22,7 @@ from drlink_v24_bundle import (
     build_v24_rollback_bundle, export_configuration_v24, parse_v24_bundle,
     prepare_v24_plan,
 )
+import drlink_cli_json as cli_json
 import drlink_v24_cli as cli
 import drlink_v24 as v24
 import frp_frontend
@@ -81,7 +82,7 @@ class HsiServiceHostnames(unittest.TestCase):
         row=self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(a["id"],)).fetchone()
         self.assertEqual((row["enabled"],row["public_port"],row["publication_mode"]),(0,None,"fqdn"))
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
-        self.assertIn("PENDING_INGRESS", self.plane.format_published_service(OWNER_A,"portal"))
+        self.assertIn("PENDING_INGRESS", cli_json.managed_services(self.plane, OWNER_A)[0]["status"])
         with self.assertRaisesRegex(ControlPlaneError, "binding already uses"):
             reserve(OWNER_A,"duplicate")
         with self.assertRaises(ControlPlaneError):
@@ -274,9 +275,8 @@ class HsiServiceHostnames(unittest.TestCase):
         ).fetchone()
         self.assertEqual(row["public_hostname"], "xn--bcher-kva.example")
         self.assertEqual(row["public_port"], 6000)
-        shown = self.plane.format_published_service(OWNER_A, "portal")
-        self.assertIn("Public Hostname  : xn--bcher-kva.example", shown)
-        self.assertIn("Public Port      : 6000", shown)
+        shown = cli_json.managed_services(self.plane, OWNER_A)[0]
+        self.assertEqual((shown["public_hostname"], shown["public_port"]), ("xn--bcher-kva.example", 6000))
 
     def test_hostname_is_globally_unique_and_collision_is_atomic(self):
         self._service(OWNER_A, "portal", public_hostname="portal.example.com")

@@ -207,7 +207,8 @@ def ai_access_stages(
                             "enabled rules could not be read"))
     elif str(mode).lower() == "whitelist" and enabled_rules == 0:
         stages.append(Stage("Effective permission", FAILED, CONFIGURED,
-                            "no enabled allow Rule; all requests are denied", "set ai-access"))
+                            "no Rule is in effect (each one is disabled or expired, or there is none); "
+                            "all requests are denied", "set ai-access"))
     else:
         stages.append(Stage("Effective permission", OK, CONFIGURED))
     if executor_readiness is None:
@@ -238,11 +239,12 @@ def collect_executor_readiness(plane) -> Optional[str]:
 
 
 def enabled_rule_count(plane, table: str) -> Optional[int]:
-    if table not in ("ai_policy_rules", "internet_access_rules", "remote_access_rules"):
+    """Rules that decide now; one whose time is over allows nothing (drlink_rule_expiry)."""
+    from drlink_rule_expiry import rule_in_effect
+
+    if table != "ai_policy_rules":
         raise ValueError(table)
     try:
-        return int(
-            plane.conn.execute("SELECT COUNT(*) FROM %s WHERE enabled = 1" % table).fetchone()[0]
-        )
+        return sum(rule_in_effect(row) for row in plane.conn.execute("SELECT * FROM " + table))
     except Exception:
         return None

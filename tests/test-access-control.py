@@ -30,9 +30,7 @@ class AccessControlTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.access_path = self.root / "access-control.json"
         self.log_path = self.root / "access-conn.jsonl"
-        self.state = {"schema_version": ACL.ACCESS_SCHEMA_VERSION, "access_lists": {}, "service_access": {}}
         self.registry = {
             "schema_version": 2,
             "clients": {
@@ -62,32 +60,6 @@ class AccessControlTests(unittest.TestCase):
             ACL.canonicalize_cidr("not-an-ip")
         with self.assertRaises(ACL.AccessError):
             ACL.canonicalize_cidr("192.0.2.0/99")
-
-    def test_public_allow(self):
-        result = ACL.authorize(
-            self.state,
-            self.registry,
-            client_id="machine-aaa",
-            service_id="ssh",
-            source_ip="198.51.100.9",
-        )
-        self.assertEqual(result["decision"], ACL.DECISION_ALLOW)
-        self.assertEqual(result["reason"], ACL.REASON_PUBLIC)
-
-    def test_missing_list_fail_closed(self):
-        self.state.setdefault("service_access", {}).setdefault("machine-aaa", {})["ssh"] = {
-            "access_mode": ACL.MODE_ALLOWLIST,
-            "access_list_id": "acl_missing",
-        }
-        result = ACL.authorize(
-            self.state,
-            self.registry,
-            client_id="machine-aaa",
-            service_id="ssh",
-            source_ip="203.0.113.5",
-        )
-        self.assertEqual(result["decision"], ACL.DECISION_DENY)
-        self.assertEqual(result["reason"], ACL.REASON_ACCESS_LIST_MISSING)
 
     def test_conn_log_allow_deny_without_secrets(self):
         event = {

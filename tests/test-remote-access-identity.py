@@ -3,7 +3,8 @@
 
 1. Two Remote Services of one Managed Host never share a connection name, and where an older database holds such a
    pair, only these two are refused.
-2. A Rule for one Managed Host does not cover another one that the Server sees under the same address.
+2. A Rule for one Managed Host does not cover another one that the Server sees under the same address: neither as
+   destination nor as source. A source that the address does not prove is refused, or allows nothing afterwards.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -20,7 +22,7 @@ os.environ["DRLINK_SKIP_ACTIVATION"] = "1"
 import drlink_mgmt_sync as mgmt  # noqa: E402
 import drlink_runtime_policy as policy  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
-from drlink_control_plane import ControlPlane  # noqa: E402
+from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
 from drlink_v24_runtime import remote_service_proxy_id  # noqa: E402
 
 A, B = "a" * 32, "b" * 32
@@ -130,6 +132,71 @@ class IdentityTests(unittest.TestCase):
         v24.set_network_object(self.plane, "site", type="cidr", value="203.0.113.0/24", oneshot=True)
         self.rule("site", "site")
         self.assertEqual(self.ask(A, "agent-a", "ssh-a")["decision"], "ALLOW")
+
+    # --- a Managed Host as source -------------------------------------------
+    def from_host(self, source, mode="whitelist"):
+        """A Rule as set_access_rule stores it, without the check at saving."""
+        v24.set_access_rule(self.plane, "remote", "r", mode=mode, source=source, destination="target",
+                            service="ssh", enabled=True, oneshot=True, confirm=True)
+
+    def decide(self, address):
+        answer = self.plane.evaluate_remote_access(address, "10.0.0.9", "tcp", 22)
+        compiled = self.plane.compile_remote_access("10.0.0.9", "tcp", 22)
+        listed = any(net.split("/")[0] == address for net in (s["net"] for s in compiled["sources"]))
+        self.assertEqual(answer["action"] == "ALLOW", listed == (compiled["policy"] == "whitelist"),
+                         "the web relay decides the same")
+        return answer
+
+    def test_a_host_with_an_address_of_its_own_is_a_source(self):
+        self.hosts()
+        v24.set_network_object(self.plane, "target", type="ip", value="10.0.0.9", oneshot=True)
+        self.from_host("agent-a")
+        rule = self.plane._get_rule("remote", "r")["id"]
+        self.plane.require_provable_remote_sources(rule)
+        self.assertEqual(self.plane.unprovable_remote_sources(), [])
+        self.assertEqual([self.decide(a)["action"] for a in ("203.0.113.5", "203.0.113.6")], ["ALLOW", "DENY"])
+
+    def test_another_host_behind_the_address_closes_it(self):
+        self.hosts()
+        v24.set_network_object(self.plane, "target", type="ip", value="10.0.0.9", oneshot=True)
+        self.from_host("agent-a")
+        self.hosts(b="203.0.113.5")  # after saving
+        answer = self.decide("203.0.113.5")
+        self.assertEqual((answer["action"], answer["ambiguous_managed_source_rules"]), ("DENY", ["r"]))
+        shown = v24.format_policy_test("remote", v24.evaluate_selector_policy(
+            self.plane, "remote", source_name="agent-a", destination_name="target", service_name="ssh"), {})
+        for text in (answer["reason"], shown, self.plane.format_status()):
+            for part in ("agent-a", "agent-b", "203.0.113.5"):
+                self.assertIn(part, text)
+        self.assertEqual([(d["rule"], d["host"], d["address"], d["others"]) for d in self.plane.unprovable_remote_sources()],
+                         [("r", "agent-a", "203.0.113.5", ["agent-b"])])
+        with self.assertRaises(ControlPlaneError) as caught:
+            self.plane.require_provable_remote_sources(self.plane._get_rule("remote", "r")["id"])
+        for part in ("agent-a", "agent-b", "203.0.113.5", "Network Object", "No changes were applied"):
+            self.assertIn(part, str(caught.exception))
+
+    def test_a_blacklist_closes_the_shared_address(self):
+        self.hosts(b="203.0.113.5")
+        v24.set_network_object(self.plane, "target", type="ip", value="10.0.0.9", oneshot=True)
+        with mock.patch.object(ControlPlane, "require_provable_remote_sources", create=True):
+            self.from_host("agent-a", mode="blacklist")
+        self.assertEqual([self.decide(a)["action"] for a in ("203.0.113.5", "203.0.113.6")], ["DENY", "ALLOW"])
+
+    def test_every_host_of_the_address_or_the_address_itself_is_a_source(self):
+        self.hosts(b="203.0.113.5")
+        v24.set_network_object(self.plane, "target", type="ip", value="10.0.0.9", oneshot=True)
+        v24.set_network_group(self.plane, "site", members=["agent-a", "agent-b"], oneshot=True)
+        v24.set_network_object(self.plane, "site-ip", type="ip", value="::ffff:203.0.113.5", oneshot=True)
+        for source in ("site", "site-ip"):
+            with self.subTest(source=source):
+                self.from_host(source)
+                self.plane.require_provable_remote_sources(self.plane._get_rule("remote", "r")["id"])
+                self.assertEqual(self.decide("203.0.113.5")["action"], "ALLOW")
+
+    def test_a_host_without_a_known_address_is_no_source(self):
+        self.plane.upsert_client(A, label="agent-a", hostname="agent-a")
+        self.assertIn("agent-a", self.plane.unprovable_source(self.plane.get_object("agent-a")["id"]))
+        self.assertEqual(self.plane.unprovable_source(self.plane.get_object("visitor")["id"]), "")
 
 
 if __name__ == "__main__":

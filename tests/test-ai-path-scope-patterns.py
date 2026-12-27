@@ -22,7 +22,7 @@ import drlink_v24 as v24
 import drlink_v24_bundle as bundle
 
 REFUSED = ("/app/*.log", "/app/*", "/*", "/app/a.lo?", "/app/[ab]", "/a/**/b", "/a/../b", "/a/./b", "/a/../**",
-           "relative/x", "app/**", "**", "/app/", "//app", "/a%2e%2e/b", "/a\\b", "/a\nb",
+           "relative/x", "app/**", "**", "/app/", "//app", "/a%2e%2e/b", "/a\\b", "/a\nb", "/app\\**",
            "C:/Data/*", "C:/Data/../x", "C:", "C:relative", "D:/a*/**")
 ACCEPTED = ("/**", "/app/a.log", "/app/**", "/", "C:/Data/**", "c:\\Data\\a.txt", "D:/**", "C:\\Data\\**")
 

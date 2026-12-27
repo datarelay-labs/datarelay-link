@@ -138,11 +138,6 @@ def test_display_and_match():
         fail('fewer than 8 characters of an ID must not select a Host')
     except creg.ClientLookupError:
         pass
-    ids = ['abcdabcd11112222', 'abcdabcd99998888', '24cd7856aabbccdd']
-    if creg.unique_short_id('24cd7856aabbccdd', ids) != '24cd7856':
-        fail('unique short id')
-    if creg.unique_short_id('abcdabcd11112222', ids) != 'abcdabcd1':
-        fail('longer unique prefix', creg.unique_short_id('abcdabcd11112222', ids))
     amb = {
         'schema_version': 2,
         'clients': {
@@ -156,8 +151,18 @@ def test_display_and_match():
     except creg.ClientLookupError as exc:
         if len(exc.matches) != 2:
             fail('ambiguous prefix candidates', exc.matches)
+        shown = creg.format_candidate_table(exc.matches)
+        if any(mid not in shown for mid in amb['clients']):
+            fail('the table must show complete IDs', shown)
+    groups = {'groups': {'grp_1a2b3c4d': {'name': 'edge'}, 'grp_99999999': {'name': 'grp'}}}
+    for text in ('g', 'gr', 'grp_', 'grp_1'):
+        try:
+            fail('part of the common beginning of all IDs selected a group', creg.resolve_group(groups, text))
+        except creg.GroupLookupError:
+            pass
+    if [creg.resolve_group(groups, text)[0] for text in ('grp', 'grp_1a2b', 'EDGE')] != ['grp_99999999'] + ['grp_1a2b3c4d'] * 2:
+        fail('group by name or by a distinctive beginning of its ID')
     pass_('LABEL_HOSTNAME_PREFIX_LOOKUP')
-    pass_('CLIENT_ID_UNIQUE_SHORT')
 
 
 def test_seed_does_not_overwrite():

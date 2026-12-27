@@ -150,13 +150,16 @@ No Policy / No Rules → effective ALLOW.
 Rules are not ordered and do not carry per-rule ALLOW/DENY actions.
 Disabling enforcement preserves Mode/Rules but makes policy effective ALLOW ALL.
 
-A policy change applies at once to new connections. What it does to a connection that is open depends on the way:
+A policy change applies at once to new connections. An open connection that it no longer allows is ended; the others are not touched. This holds for a changed, disabled or removed Rule, object or group, for changed enforcement, for a disabled Remote Service and for a removed Managed Host. The end of a rule's validity alone ends no connection.
 
 | Way | Open connection that the new policy does not allow |
 | --- | --- |
-| Internet Access, Fixed TCP | ended (`POLICY_REVOKED`); the end of a rule's validity alone does not end it |
-| Remote Service published by hostname | ended |
-| Remote Service on a public port | stays until one side closes it |
+| Internet Access, Fixed TCP | ended (`POLICY_REVOKED`): each open connection is authorized again every 2 seconds |
+| Remote Service published by hostname | ended: the web relay gets the new policy when the change is stored. A browser's TLS connection may stay open, but every request in it is decided again |
+| Remote Service on a public port | ended (`POLICY_REVOKED`), normally within 2 seconds |
+| AI jobs | a job on the Server is stopped within about a second; a long job on a Managed Host when its lease of at most 8 seconds is not renewed; an older Agent's job when the check every 30 seconds reaches it. A short operation that has already started runs to its end or its time limit |
+
+The official FRP server asks once, when a connection to a public port arrives, and has no way to end one connection. The access service `drlink-access` therefore compares the open connections of the FRP server with the policy after each change and lets the kernel reset the withdrawn ones (`SOCK_DESTROY`, the function behind `ss -K`). For this alone it holds `CAP_NET_ADMIN`; it runs as the account `drlink-access` and listens on loopback only. Where the kernel lacks this function (built without `CONFIG_INET_DIAG_DESTROY`, or older than 4.5) or systemd cannot grant the capability (before 229), open port connections stay until one side closes them. The log of `drlink-access` and `open_connections` in its `/healthz` answer then say so. If the policy cannot be read, no port connection is ended and the comparison is repeated; new ones are refused.
 
 ## 11. Internet Access boundary
 

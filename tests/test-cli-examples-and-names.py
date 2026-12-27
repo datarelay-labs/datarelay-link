@@ -44,6 +44,13 @@ class Examples(unittest.TestCase):
                 answer = grammar.match(re.sub(r"<[^>]+>", "7", example).split(), role)
                 self.assertEqual(answer.get("status"), "ok", (example, answer))
 
+    def test_the_notice_after_an_agent_change_names_commands_of_the_server(self):
+        named = [line.split()[1:] for line in access.PUBLIC_EXPOSURE_LINES if line.strip().startswith(("drlink ", "set ", "show "))]
+        self.assertTrue(named)
+        for words in named:
+            self.assertEqual(grammar.match(words, "server").get("status"), "ok", words)
+        self.assertNotIn("PUBLIC", "\n".join(access.PUBLIC_EXPOSURE_LINES), "the Agent does not know the policy")
+
     def test_examples_of_objects_and_rules_do_what_they_say(self):
         for line in ("set network-object office-admin type ip value 203.0.113.10",
                      "set network-object vpn-admin type ip value 203.0.113.11",

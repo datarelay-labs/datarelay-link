@@ -589,6 +589,8 @@ Registered Managed Hosts appear in `show network-objects` with type `Managed Hos
 
 Managed Host lifecycle is never performed through `set/unset network-object`.
 
+Remote Access source may use a Managed Host only while its address proves it: the Rule is refused when the Server knows no address of the host or another Managed Host has the same one. Select all hosts of that address, or an IP/CIDR Network Object, which allows everything behind it.
+
 Internet Access source may use a Managed Host. Because the egress proxy is agentless, that selector is proven only when the observed proxy peer IP matches an eligible active address for the Managed Host. Internet Access is WHITELIST-only, so an unprovable or NAT-translated Managed Host source does not match and is denied. Behind NAT, prefer an IP/CIDR selector for the proxy-visible source. Internet Access destination may not use a Managed Host, directly or through a Network Group.
 
 Internet Access supports TCP, HTTP and HTTPS CONNECT. UDP Service Objects and

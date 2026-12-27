@@ -444,6 +444,20 @@ class ConcurrencyError(ControlPlaneError):
     pass
 
 
+class AmbiguousHostError(ControlPlaneError):
+    """A selector that stands for several Managed Hosts; ``matches`` holds the id and the names of each."""
+
+    def __init__(self, selector: str, matches: list):
+        self.matches = matches
+        rows = [("HOST ID", "NAME", "LABEL", "HOSTNAME")]
+        rows += [tuple(str(host[key] or "-") for key in ("id", "name", "label", "hostname")) for host in matches]
+        widths = [max(len(row[i]) for row in rows) for i in range(3)]
+        super().__init__(
+            "ERROR:\n'%s' stands for %d Managed Hosts.\n\n%s\n\nUse the complete Host ID.\n\nNo changes were applied." % (
+                selector, len(matches),
+                "\n".join("  %-*s  %-*s  %-*s  %s" % (widths[0], r[0], widths[1], r[1], widths[2], r[2], r[3]) for r in rows)))
+
+
 def _epoch_ms() -> int:
     """Wall-clock milliseconds; comparable across the Bridge and allocator processes."""
     return int(time.time() * 1000)
@@ -562,6 +576,14 @@ def canonical_ip(value):
     return getattr(address, "ipv4_mapped", None) or address
 
 
+def canonical_network(value):
+    """The network; one inside ::ffff:0:0/96 is the IPv4 network that it stands for."""
+    network = ipaddress.ip_network(str(value).strip(), strict=False)
+    if network.version == 6 and network.prefixlen >= 96 and network.network_address.ipv4_mapped is not None:
+        return ipaddress.ip_network((network.network_address.ipv4_mapped, network.prefixlen - 96))
+    return network
+
+
 def normalize_object_value(obj_type: str, value: str) -> str:
     text = str(value or "").strip()
     if not text:
@@ -584,8 +606,7 @@ def normalize_object_value(obj_type: str, value: str) -> str:
             ) from None
     if kind == "network":
         try:
-            net = ipaddress.ip_network(text, strict=False)
-            return str(net)
+            return str(canonical_network(text))
         except ValueError:
             raise ControlPlaneError(
                 "Invalid network value. Use an IPv4 or IPv6 CIDR prefix "
@@ -2091,46 +2112,39 @@ class ControlPlane:
             "SELECT * FROM object_groups WHERE name = ? COLLATE NOCASE", (name,)
         ).fetchone()
 
+    def _host_names(self) -> list:
+        """(Host ID, (Network Object name, label, OS hostname)) of every Managed Host."""
+        return [(row["id"], (row["name"], row["label"], row["hostname"])) for row in self.conn.execute(
+            "SELECT c.id, c.label, c.hostname, (SELECT o.name FROM managed_endpoints e JOIN objects o "
+            "ON o.id = e.object_id WHERE e.client_id = c.id) AS name FROM clients c ORDER BY c.id")]
+
     def get_client(self, selector: str) -> Optional[sqlite3.Row]:
+        """The one Managed Host that a selector stands for (frp_hostname.match_hosts), or None."""
         text = str(selector or "").strip()
         if not text:
             return None
         row = self.conn.execute("SELECT * FROM clients WHERE id = ?", (text,)).fetchone()
         if row:
             return row
-        rows = self.conn.execute(
-            "SELECT * FROM clients WHERE lower(label) = lower(?)", (text,)
-        ).fetchall()
-        if len(rows) == 1:
-            return rows[0]
-        if len(rows) > 1:
-            raise ControlPlaneError("multiple clients matched")
-        rows = self.conn.execute(
-            "SELECT * FROM clients WHERE lower(hostname) = lower(?)", (text,)
-        ).fetchall()
-        if len(rows) == 1:
-            return rows[0]
-        if len(rows) > 1:
-            raise ControlPlaneError("multiple clients matched")
-        row = self.get_object(text)
-        if row and row["type"] == "managed_endpoint":
-            ep = self.conn.execute(
-                "SELECT client_id FROM managed_endpoints WHERE object_id = ?",
-                (row["id"],),
-            ).fetchone()
-            if ep and ep["client_id"]:
-                return self.conn.execute(
-                    "SELECT * FROM clients WHERE id = ?", (ep["client_id"],)
-                ).fetchone()
-        # A name comes first. What is left may be the beginning of a Host ID.
-        if not re.fullmatch(r"[0-9A-Za-z-]{8,}", text):
-            return None
-        rows = self.conn.execute(
-            "SELECT * FROM clients WHERE substr(id, 1, ?) = ?", (len(text), text)
-        ).fetchall()
-        if len(rows) > 1:
-            raise ControlPlaneError("multiple clients matched")
-        return rows[0] if rows else None
+        from frp_hostname import match_hosts
+
+        hosts = self._host_names()
+        found = match_hosts(hosts, text)
+        if len(found) > 1:
+            names = dict(hosts)
+            raise AmbiguousHostError(text, [
+                dict(zip(("id", "name", "label", "hostname"), (host_id,) + names[host_id])) for host_id in found])
+        return self.conn.execute("SELECT * FROM clients WHERE id = ?", (found[0],)).fetchone() if found else None
+
+    def host_selector(self, client_id: str) -> str:
+        """What to type for this Managed Host: its name, or its complete ID where another Host shares the name."""
+        from frp_hostname import match_hosts
+
+        hosts = self._host_names()
+        for name in dict(hosts).get(client_id) or ():
+            if name and match_hosts(hosts, name) == [client_id]:
+                return name
+        return client_id
 
     def require_client(self, selector: str) -> sqlite3.Row:
         row = self.get_client(selector)
@@ -2163,10 +2177,11 @@ class ControlPlane:
         return rows
 
     def _object_values(self, object_id: str) -> list[str]:
+        """The canonical values. ``object_values.value`` holds them as an older release was given them."""
         return [
-            r["value"]
+            r["normalized"]
             for r in self.conn.execute(
-                "SELECT value FROM object_values WHERE object_id = ? ORDER BY value",
+                "SELECT normalized FROM object_values WHERE object_id = ? ORDER BY normalized",
                 (object_id,),
             )
         ]
@@ -2305,7 +2320,7 @@ class ControlPlane:
                 return {"entity": {"type": "object", "id": obj["id"], "name": obj["name"]}, "operation": "noop", "after": normalized}
             self.conn.execute(
                 "INSERT INTO object_values(object_id, value, normalized) VALUES (?, ?, ?)",
-                (obj["id"], value.strip(), normalized),
+                (obj["id"], normalized, normalized),
             )
             self.conn.execute(
                 "UPDATE objects SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
@@ -2394,7 +2409,7 @@ class ControlPlane:
             self.conn.execute("DELETE FROM object_values WHERE object_id = ?", (obj["id"],))
             self.conn.execute(
                 "INSERT INTO object_values(object_id, value, normalized) VALUES (?, ?, ?)",
-                (obj["id"], value.strip(), normalized),
+                (obj["id"], normalized, normalized),
             )
             self.conn.execute(
                 "UPDATE objects SET row_version = row_version + 1, updated_at = ? WHERE id = ?",
@@ -2623,33 +2638,6 @@ class ControlPlane:
             confirm=confirm,
         )
 
-    def format_object(self, name: str) -> str:
-        view = self._object_view(self.require_object(name))
-        type_label = {
-            "host": "Host",
-            "network": "Network",
-            "fqdn": "FQDN",
-            "managed_endpoint": "Managed Host",
-        }.get(view["type"], view["type"])
-        origin = "Data Relay" if view["origin"] == "managed" else "Static"
-        lines = [
-            "Object: %s" % view["name"],
-            "Type  : %s" % type_label,
-            "Origin: %s" % origin,
-        ]
-        if view.get("status") == "orphaned":
-            lines.append("Status: Orphaned")
-            if view.get("orphan_reason"):
-                lines.append("Reason: %s" % view["orphan_reason"])
-        if view.get("description"):
-            lines.append("Description: %s" % view["description"])
-        lines.extend(["", "Values", "------"])
-        if view["values"]:
-            lines.extend(view["values"])
-        else:
-            lines.append("(none)")
-        return "\n".join(lines) + "\n"
-
     def unset_object_group(
         self,
         name: str,
@@ -2696,29 +2684,6 @@ class ControlPlane:
             },
             confirm=confirm,
         )
-
-    def format_object_group(self, name: str) -> str:
-        grp = self.get_object_group(name)
-        if grp is None:
-            raise ControlPlaneError("Object Group not found: %s" % name)
-        members = self.conn.execute(
-            "SELECT member_kind, member_id FROM object_group_members WHERE group_id = ?",
-            (grp["id"],),
-        ).fetchall()
-        lines = ["Object Group: %s" % grp["name"]]
-        if grp["description"]:
-            lines.append("Description : %s" % grp["description"])
-        lines.extend(["", "Members", "-------"])
-        if not members:
-            lines.append("(none)")
-        for mem in members:
-            if mem["member_kind"] == "object":
-                obj = self.conn.execute("SELECT name FROM objects WHERE id = ?", (mem["member_id"],)).fetchone()
-                lines.append(obj["name"] if obj else mem["member_id"])
-            else:
-                g = self.conn.execute("SELECT name FROM object_groups WHERE id = ?", (mem["member_id"],)).fetchone()
-                lines.append("(group) %s" % (g["name"] if g else mem["member_id"]))
-        return "\n".join(lines) + "\n"
 
     # --- clients / endpoints ----------------------------------------------
     def upsert_client(
@@ -2862,11 +2827,11 @@ class ControlPlane:
             if not addr:
                 continue
             try:
-                ip = ipaddress.ip_address(addr)
+                ip = canonical_ip(addr)
             except ValueError:
                 continue
             family = "ipv6" if ip.version == 6 else "ipv4"
-            scope = classify_address(addr)
+            scope = classify_address(str(ip))
             self.conn.execute(
                 "INSERT INTO endpoint_addresses(endpoint_object_id, address, address_family, interface_name, "
                 "scope, active, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2907,41 +2872,6 @@ class ControlPlane:
                 }
             )
         return rows
-
-    def format_managed_endpoint(self, name: str) -> str:
-        obj = self.require_object(name)
-        if obj["type"] != "managed_endpoint":
-            raise ControlPlaneError("Not a Managed Host: %s" % name)
-        ep = self.conn.execute(
-            "SELECT * FROM managed_endpoints WHERE object_id = ?", (obj["id"],)
-        ).fetchone()
-        client = None
-        if ep and ep["client_id"]:
-            client = self.conn.execute("SELECT * FROM clients WHERE id = ?", (ep["client_id"],)).fetchone()
-        if obj["status"] == "orphaned":
-            status = "Orphaned"
-        else:
-            presence = self.managed_host_connectivity(client)
-            status = {"connected": "Connected", "stale": "Stale"}.get(presence, "Disconnected")
-        lines = [
-            "Managed Host: %s" % obj["name"],
-            "Client ID       : %s" % ((client["id"][:8] if client else (ep["client_id"][:8] if ep and ep["client_id"] else "-"))),
-            "Status          : %s" % status,
-            "Origin          : Data Relay",
-        ]
-        if obj["status"] == "orphaned":
-            lines.append("Reason          : %s" % (obj["orphan_reason"] or "Client removed"))
-        lines.extend(["", "Addresses", "---------"])
-        addrs = [a for a in self.endpoint_addresses(name) if a["scope"] not in ("loopback", "link-local", "special")]
-        if not addrs:
-            lines.append("(none)")
-        for addr in addrs:
-            lines.append(addr["address"])
-            lines.append("  Interface : %s" % (addr["interface"] or "-"))
-            lines.append("  Scope     : %s" % addr["scope"])
-            lines.append("  Active    : %s" % ("yes" if addr["active"] else "no"))
-            lines.append("")
-        return "\n".join(lines).rstrip() + "\n"
 
     def _retire_client_owned_state(self, client_id: str) -> list[str]:
         """Release reservations and delete Agent-owned published services for a client."""
@@ -2984,56 +2914,6 @@ class ControlPlane:
         self.conn.execute("DELETE FROM client_group_members WHERE client_id = ?", (client_id,))
         self.conn.execute("DELETE FROM client_tags WHERE client_id = ?", (client_id,))
         return cleaned
-
-    def remove_client(self, selector: str, *, revoke_only: bool = False) -> dict:
-        client = self.require_client(selector)
-        ep = self.conn.execute(
-            "SELECT o.* FROM objects o JOIN managed_endpoints e ON e.object_id = o.id WHERE e.client_id = ?",
-            (client["id"],),
-        ).fetchone()
-
-        def write():
-            if revoke_only:
-                self.conn.execute(
-                    "UPDATE clients SET trust_status = 'revoked', connected = 0, updated_at = ? WHERE id = ?",
-                    (utc_now_iso(), client["id"]),
-                )
-                self.conn.execute(
-                    "DELETE FROM system_meta WHERE key = ?",
-                    (self._ai_agent_credential_key(client["id"]),),
-                )
-                return {"entity": {"type": "client", "id": client["id"]}, "operation": "revoke"}
-            refs = []
-            if ep:
-                refs = self.object_references(ep["name"])
-            self._retire_client_owned_state(client["id"])
-            self.conn.execute(
-                "DELETE FROM system_meta WHERE key = ?",
-                (self._ai_agent_credential_key(client["id"]),),
-            )
-            if ep and refs:
-                _transitions.transition(
-                    self.conn, "objects", ep["id"],
-                    frm=str(ep["status"] or "").lower(),
-                    frm_reason=ep["orphan_reason"], to="orphaned",
-                    updates={"orphan_reason": "Client removed", "updated_at": utc_now_iso()},
-                )
-                self.conn.execute(
-                    "UPDATE managed_endpoints SET client_id = NULL WHERE object_id = ?",
-                    (ep["id"],),
-                )
-            elif ep:
-                self.conn.execute("DELETE FROM endpoint_addresses WHERE endpoint_object_id = ?", (ep["id"],))
-                self.conn.execute("DELETE FROM managed_endpoints WHERE object_id = ?", (ep["id"],))
-                self.conn.execute("DELETE FROM objects WHERE id = ?", (ep["id"],))
-            self.conn.execute("DELETE FROM clients WHERE id = ?", (client["id"],))
-            return {"entity": {"type": "client", "id": client["id"]}, "operation": "remove"}
-
-        return self._mutate(
-            "system revoke client" if revoke_only else "unset client %s" % selector,
-            "revoke" if revoke_only else "remove client",
-            write,
-        )
 
     def unset_managed_host(
         self, selector: str, *, confirm: Optional[bool] = None
@@ -3634,59 +3514,6 @@ class ControlPlane:
     def set_published_service_enabled(self, client_sel: str, name: str, enabled: bool) -> dict:
         return self.set_published_service(client_sel, name, enabled=enabled)
 
-    def format_published_service(self, client_or_endpoint: str, service: str) -> str:
-        client = self.get_client(client_or_endpoint)
-        if client is None:
-            obj = self.get_object(client_or_endpoint)
-            if obj and obj["type"] == "managed_endpoint":
-                ep = self.conn.execute(
-                    "SELECT client_id FROM managed_endpoints WHERE object_id = ?", (obj["id"],)
-                ).fetchone()
-                if ep and ep["client_id"]:
-                    client = self.conn.execute("SELECT * FROM clients WHERE id = ?", (ep["client_id"],)).fetchone()
-        if client is None:
-            raise ControlPlaneError("client not found: %s" % client_or_endpoint)
-        svc = self.conn.execute(
-            "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
-            (client["id"], service),
-        ).fetchone()
-        if svc is None:
-            raise ControlPlaneError("Published Service not found: %s" % service)
-        ep = self.conn.execute(
-            "SELECT o.name FROM objects o JOIN managed_endpoints e ON e.object_id = o.id WHERE e.client_id = ?",
-            (client["id"],),
-        ).fetchone()
-        endpoint_name = ep["name"] if ep else (client["label"] or client["id"][:8])
-        mode = str(svc["target_mode"]).upper()
-        lines = [
-            "Published Service: %s" % svc["name"],
-            "Client           : %s" % (client["label"] or endpoint_name),
-            "Type             : %s" % str(svc["service_type"]).upper(),
-            "Target Mode      : %s" % mode,
-        ]
-        if mode == "SELF":
-            lines.append("Local Target     : %s:%s" % (svc["target_host"], svc["target_port"]))
-            lines.append("Effective Target : %s" % endpoint_name)
-        else:
-            lines.append("Target           : %s:%s" % (svc["target_host"], svc["target_port"]))
-            lines.append("Via              : %s" % endpoint_name)
-        lines.append("Public Port      : %s" % (svc["public_port"] or "-"))
-        lines.append("Public Hostname  : %s" % (svc["public_hostname"] or "-"))
-        if "publication_mode" in svc.keys() and svc["publication_mode"] == "fqdn":
-            intent = json.loads(svc["publication_intent_json"])
-            lines.extend([
-                "Publication      : FQDN (reservation)",
-                "Application      : %s" % intent["application"],
-                "Public Scheme    : %s" % intent["public_scheme"],
-                "TLS Mode         : %s" % (intent["tls_mode"] or "-"),
-                "Desired State    : %s" % ("Enabled" if intent["desired_enabled"] else "Disabled"),
-                "Status           : %s" % __import__("drlink_web_publication").status(self).get(
-                    svc["id"], ("PENDING_INGRESS", ""))[0],
-            ])
-        else:
-            lines.append("Status           : %s" % ("Enabled" if svc["enabled"] else "Disabled"))
-        return "\n".join(lines) + "\n"
-
     # --- network policy ---------------------------------------------------
     def _get_rule(self, plane: str, name: str) -> Optional[sqlite3.Row]:
         return self.conn.execute(
@@ -3835,115 +3662,6 @@ class ControlPlane:
         row = self.conn.execute("SELECT name FROM object_groups WHERE id = ?", (ref_id,)).fetchone()
         return row["name"] if row else ref_id
 
-    def format_rulebase(self, plane: str) -> str:
-        title = "Remote Access" if plane == "remote" else "Internet Access"
-        lines = [
-            title,
-            "=" * len(title),
-            "",
-            "%-4s %-18s %-14s %-14s %-12s %-8s %s"
-            % ("#", "NAME", "SOURCE", "DESTINATION", "SERVICE", "ACTION", "STATUS"),
-        ]
-        for rule in self.list_rules(plane):
-            src = ",".join(rule["sources"]) or "-"
-            dst = ",".join(rule["destinations"]) or "-"
-            svc = ",".join(rule["services"]) or "-"
-            lines.append(
-                "%-4s %-18s %-14s %-14s %-12s %-8s %s"
-                % (
-                    rule["display_position"],
-                    rule["name"][:18],
-                    src[:14],
-                    dst[:14],
-                    svc[:12],
-                    rule["action"].upper(),
-                    "enabled" if rule["enabled"] else "disabled",
-                )
-            )
-        lines.append("")
-        lines.append("%-4s %-18s %-14s %-14s %-12s %-8s" % ("", "Implicit Default", "", "", "", "DENY"))
-        return "\n".join(lines) + "\n"
-
-    def shadow_analysis(self, plane: str) -> list[dict]:
-        rules = [r for r in self.list_rules(plane) if r["enabled"]]
-        findings = []
-        for i, later in enumerate(rules):
-            for earlier in rules[:i]:
-                if self._rule_covers(earlier, later):
-                    findings.append(
-                        {
-                            "shadowed": later["name"],
-                            "by": earlier["name"],
-                            "earlier_pos": earlier["display_position"],
-                            "later_pos": later["display_position"],
-                            "effective": earlier["action"].upper(),
-                            "partial": not self._rule_equal_selectors(earlier, later),
-                        }
-                    )
-                    break
-        return findings
-
-    def _rule_equal_selectors(self, a: dict, b: dict) -> bool:
-        return set(a["sources"]) == set(b["sources"]) and set(a["destinations"]) == set(b["destinations"]) and set(a["services"]) == set(b["services"])
-
-    def _rule_covers(self, earlier: dict, later: dict) -> bool:
-        # Conservative: same-or-superset selectors in all dimensions.
-        return (
-            self._selector_covers(earlier["sources"], later["sources"])
-            and self._selector_covers(earlier["destinations"], later["destinations"])
-            and self._selector_covers(earlier["services"], later["services"])
-        )
-
-    def _selector_covers(self, earlier: list[str], later: list[str]) -> bool:
-        if not later:
-            return True
-        if not earlier:
-            return False
-        return set(later).issubset(set(earlier)) or bool(set(earlier) & set(later))
-
-    def format_shadow(self, plane: str) -> str:
-        findings = self.shadow_analysis(plane)
-        if not findings:
-            return "No shadowed rules.\n"
-        lines = []
-        for item in findings:
-            kind = "partially shadowed" if item["partial"] else "shadowed"
-            lines.append(
-                "Rule #%s %s is %s by #%s %s."
-                % (item["later_pos"], item["shadowed"], kind, item["earlier_pos"], item["by"])
-            )
-            lines.append("Traffic matches #%s first." % item["earlier_pos"])
-            lines.append("Effective action: %s" % item["effective"])
-            lines.append("")
-        return "\n".join(lines)
-
-    def format_rule_impact(self, plane: str, name: str) -> str:
-        rule = self._rule_view(self._require_rule(plane, name))
-        shadows = [s for s in self.shadow_analysis(plane) if s["shadowed"] == name or s["by"] == name]
-        lines = [
-            "%s Access Rule: %s" % ("Remote" if plane == "remote" else "Internet", rule["name"]),
-            "Position : #%s" % rule["display_position"],
-            "Action   : %s" % rule["action"].upper(),
-            "Enabled  : %s" % ("yes" if rule["enabled"] else "no"),
-            *(
-                ["Expires  : %s" % _rule_expiry.format_expiry(rule["expires_at"]),
-                 "           %s" % _rule_expiry.DISCLOSURE]
-                if rule.get("expires_at")
-                else []
-            ),
-            "Source   : %s" % (", ".join(rule["sources"]) or "-"),
-            "Dest     : %s" % (", ".join(rule["destinations"]) or "-"),
-            "Service  : %s" % (", ".join(rule["services"]) or "-"),
-            "",
-        ]
-        if shadows:
-            lines.append("Shadow analysis")
-            lines.append("---------------")
-            lines.append(self.format_shadow(plane).rstrip())
-        else:
-            lines.append("Shadow analysis: none")
-        return "\n".join(lines) + "\n"
-
     def completion_candidates(self, plane: str, field: str) -> list[str]:
         out = []
         for obj in self.conn.execute("SELECT * FROM objects ORDER BY name"):
@@ -3971,16 +3689,16 @@ class ControlPlane:
                     return True
             return False
         for val in self._object_values(obj["id"]) if known is None else known["values"].get(obj["id"], ()):
-            if obj["type"] == "host" and val == ip:
-                return True
-            if obj["type"] == "network":
-                try:
-                    if ipaddress.ip_address(ip) in ipaddress.ip_network(val, strict=False):
-                        return True
-                except ValueError:
-                    continue
-            if obj["type"] == "fqdn" and val.lower() == str(ip).lower():
-                return True
+            if obj["type"] == "fqdn":
+                if val.lower() == str(ip).lower():
+                    return True
+                continue
+            try:
+                # A single address is a network of its own size; both sides are canonical here.
+                if canonical_ip(ip) in canonical_network(val):
+                    return True
+            except ValueError:
+                continue
         return False
 
     def _object_matches_host(self, obj: sqlite3.Row, host: str, known: Optional[dict] = None) -> bool:
@@ -4046,18 +3764,6 @@ class ControlPlane:
             return False
         return False
 
-    def _ref_matches_ip(self, kind: str, ref_id: str, ip: str, *, role: str) -> bool:
-        if kind == "object":
-            obj = self.conn.execute("SELECT * FROM objects WHERE id = ?", (ref_id,)).fetchone()
-            return bool(obj) and self._object_matches_ip(obj, ip, role=role)
-        grp = self.conn.execute("SELECT * FROM object_groups WHERE id = ?", (ref_id,)).fetchone()
-        if not grp:
-            return False
-        for obj in self._expand_group_members(grp["id"], set()):
-            if self._object_matches_ip(obj, ip, role=role):
-                return True
-        return False
-
     def _ref_members(self, kind: str, ref_id: str) -> list:
         """The objects that a Rule reference stands for."""
         if kind == "object":
@@ -4072,6 +3778,80 @@ class ControlPlane:
             "SELECT o.id, o.name FROM endpoint_addresses a JOIN objects o ON o.id = a.endpoint_object_id "
             "WHERE a.address = ? AND a.active = 1 AND a.scope NOT IN ('loopback', 'link-local', 'special') "
             "ORDER BY o.name", (address,))}
+
+    def _rule_source_members(self, rule_id: str) -> list:
+        return [obj for ref in self.conn.execute(
+            "SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id = ?", (rule_id,)).fetchall()
+            for obj in self._ref_members(ref["ref_kind"], ref["ref_id"])]
+
+    def _sources_match(self, members: list, source_ip: str, at_address: dict) -> bool:
+        """Whether a connection from this address comes from one of the sources of a Rule.
+
+        The Server knows its caller by the address only. It proves a Managed Host where the Rule names every
+        Managed Host that has this address (``at_address``); another one behind the same router is another host.
+        """
+        named = {obj["id"] for obj in members if obj["type"] == "managed_endpoint"}
+        return bool(at_address) and named.issuperset(at_address) or any(
+            obj["type"] != "managed_endpoint" and self._object_matches_ip(obj, source_ip, role="source")
+            for obj in members)
+
+    def _host_source_addresses(self, object_id: str) -> list:
+        """The addresses by which the Server can meet a Managed Host as the source of a connection."""
+        return [row["address"] for row in self.conn.execute(
+            "SELECT address FROM endpoint_addresses WHERE endpoint_object_id = ? AND active = 1 "
+            "AND scope NOT IN ('loopback', 'link-local', 'special') ORDER BY address", (object_id,))]
+
+    def _unprovable_hosts(self, members: list) -> list:
+        """[(name, address or None, names of the Managed Hosts there)] for each source that an address does not prove."""
+        named = {obj["id"]: obj["name"] for obj in members if obj["type"] == "managed_endpoint"}
+        found = []
+        for object_id, name in sorted(named.items(), key=lambda item: item[1].lower()):
+            addresses = self._host_source_addresses(object_id)
+            if not addresses:
+                found.append((name, None, []))
+            for address in addresses:
+                there = self.managed_hosts_at(address)
+                if not set(there) <= set(named):
+                    found.append((name, address, list(there.values())))
+        return found
+
+    def unprovable_source(self, object_ids) -> str:
+        """Why these Network Objects or Groups cannot be the source of a Remote Access Rule; empty when they can."""
+        members = [obj for object_id in ([object_ids] if isinstance(object_ids, str) else object_ids)
+                   for kind in ("object", "group") for obj in self._ref_members(kind, object_id)]
+        for name, address, there in self._unprovable_hosts(members):
+            if address is None:
+                return ("Managed Host '%s' cannot be the source of a Remote Access Rule yet: the Server has not seen "
+                        "its address.\n\nLet the host connect once, or use a Network Object with its public address." % name)
+            return ("Managed Host '%s' cannot be the source of a Remote Access Rule by itself. %s, and a Remote Access "
+                    "connection shows the Server nothing but its address.\n\n%s. A Network Object with an address "
+                    "allows everything behind that address." % (
+                        name, shared_address_text(address, there), SHARED_ADDRESS_NEXT))
+        return ""
+
+    def require_provable_remote_sources(self, rule_id: str) -> None:
+        """Refuse to store a Remote Access Rule for a Managed Host that its address does not prove.
+
+        Called inside the write transaction, once the sources are stored: the refusal undoes the change.
+        """
+        problem = self.unprovable_source([ref["ref_id"] for ref in self.conn.execute(
+            "SELECT ref_id FROM rule_sources WHERE rule_id = ?", (rule_id,)).fetchall()])
+        if problem:
+            raise ControlPlaneError("ERROR:\n%s\n\nNo changes were applied." % problem)
+
+    def unprovable_remote_sources(self) -> list:
+        """Enabled Remote Access Rules with a Managed Host source that became ambiguous after they were saved.
+
+        Nothing is allowed for it there (evaluate_remote_access); this is what status and diagnostics show.
+        """
+        found = []
+        for rule in self.conn.execute(
+                "SELECT * FROM policy_rules WHERE plane = 'remote' AND enabled = 1 ORDER BY name").fetchall():
+            if _rule_expiry.rule_in_effect(rule):
+                found += [{"rule": rule["name"], "rule_id": rule["id"], "host": name, "address": address, "others": [
+                    other for other in there if other != name]}
+                    for name, address, there in self._unprovable_hosts(self._rule_source_members(rule["id"]))]
+        return found
 
     def _ref_covers_destination(self, kind: str, ref_id: str, address: str, named: Optional[sqlite3.Row]) -> bool:
         """Whether a Rule destination covers one service host.
@@ -4142,8 +3922,9 @@ class ControlPlane:
     def _known_object_values(self) -> dict:
         """Values and addresses of all objects, read once instead of once per object."""
         known = {"values": {}, "addresses": {}}
-        for row in self.conn.execute("SELECT object_id, value FROM object_values ORDER BY object_id, value"):
-            known["values"].setdefault(row["object_id"], []).append(row["value"])
+        for row in self.conn.execute(
+                "SELECT object_id, normalized FROM object_values ORDER BY object_id, normalized"):
+            known["values"].setdefault(row["object_id"], []).append(row["normalized"])
         for row in self.conn.execute("SELECT endpoint_object_id, address, scope, active FROM endpoint_addresses"):
             known["addresses"].setdefault(row["endpoint_object_id"], []).append(row)
         return known
@@ -4166,9 +3947,13 @@ class ControlPlane:
         proto = str(protocol).lower()
         if proto in ("https", "http"):
             proto = "tcp"
+        try:
+            source_ip = str(canonical_ip(source_ip))
+        except ValueError:
+            pass  # matches no address
         dest_ip = destination
         try:
-            dest_ip = str(ipaddress.ip_address(destination))
+            dest_ip = str(canonical_ip(destination))
         except ValueError:
             obj = self.get_object(destination)
             if obj and obj["type"] == "managed_endpoint":
@@ -4196,6 +3981,7 @@ class ControlPlane:
                 "traces": [],
                 "winner": None,
                 "matched_rules": [],
+                "ambiguous_managed_source_rules": [],
                 "mode": None,
                 "enforcement": pol["enforcement"],
                 "action": "DENY",
@@ -4206,17 +3992,16 @@ class ControlPlane:
             }
         traces = []
         matched = []
+        ambiguous = []
+        at_address = self.managed_hosts_at(source_ip)
         for rule_row in self.conn.execute(
             "SELECT * FROM policy_rules WHERE plane = 'remote' ORDER BY name"
         ):
             if not _rule_expiry.rule_in_effect(rule_row, ignore_expiry=_ignore_expiry):
                 continue
             view = self._rule_view(rule_row)
-            src_ok = False
-            for s in self.conn.execute("SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id = ?", (rule_row["id"],)):
-                if self._ref_matches_ip(s["ref_kind"], s["ref_id"], source_ip, role="source"):
-                    src_ok = True
-                    break
+            members = self._rule_source_members(rule_row["id"])
+            src_ok = self._sources_match(members, source_ip, at_address)
             dst_ok = False
             for s in self.conn.execute("SELECT ref_kind, ref_id FROM rule_destinations WHERE rule_id = ?", (rule_row["id"],)):
                 if self._ref_covers_destination(s["ref_kind"], s["ref_id"], dest_ip, dest_obj):
@@ -4224,10 +4009,16 @@ class ControlPlane:
                     break
             svc_ok = rule_matches_service(self, rule_row["id"], proto, port)
             hit = bool(src_ok and dst_ok and svc_ok)
-            traces.append({"rule": view, "evaluated": True, "source": src_ok, "dest": dst_ok, "service": svc_ok, "match": hit})
+            unproven = bool(not src_ok and dst_ok and svc_ok and {obj["id"] for obj in members} & set(at_address))
+            traces.append({"rule": view, "evaluated": True, "source": src_ok, "source_ambiguous": unproven,
+                           "dest": dst_ok, "service": svc_ok, "match": hit})
             if hit:
                 matched.append(view)
+            elif unproven:
+                ambiguous.append(view["name"])
         action = effective_policy_result(pol["mode"], pol["enforcement"], bool(matched), plane="remote")
+        if ambiguous and pol["mode"] == "blacklist" and str(pol["enforcement"]).lower() != "disabled":
+            action = "DENY"  # it may be the Host that the Rule blocks
         winner = matched[0] if matched else None
         published = self._published_for_destination(dest_ip, proto, port, dest_obj)
         if pol["mode"] is None:
@@ -4236,6 +4027,9 @@ class ControlPlane:
             reason = "Policy enforcement DISABLED (ALLOW ALL)"
         elif matched:
             reason = "Remote Access matched rule(s): %s" % ", ".join(m["name"] for m in matched)
+        elif ambiguous:
+            reason = "Rule(s) %s cannot be applied to this address; fail closed. %s. %s" % (
+                ", ".join(ambiguous), shared_address_text(source_ip, at_address.values()), SHARED_ADDRESS_NEXT)
         else:
             reason = "No enabled Remote Access rule matched (%s)" % (
                 "ALLOW" if pol["mode"] == "blacklist" else "DENY"
@@ -4250,6 +4044,7 @@ class ControlPlane:
             "traces": traces,
             "winner": winner,
             "matched_rules": [m["name"] for m in matched],
+            "ambiguous_managed_source_rules": ambiguous,
             "mode": pol["mode"],
             "enforcement": pol["enforcement"],
             "action": action,
@@ -4280,7 +4075,7 @@ class ControlPlane:
         named = self.get_object(destination)
         address = destination
         try:
-            address = str(ipaddress.ip_address(destination))
+            address = str(canonical_ip(destination))
         except ValueError:
             if named and named["type"] == "managed_endpoint":
                 own = [a["address"] for a in self.endpoint_addresses(named["name"])
@@ -4301,33 +4096,28 @@ class ControlPlane:
             ):
                 continue
             until = _rule_expiry.expires_epoch(rule)
-            for source in self.conn.execute(
-                "SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id = ?", (rule["id"],)
-            ):
-                for net in self._ref_networks(source["ref_kind"], source["ref_id"]):
-                    if net in until_by_net and (until is None or until_by_net[net] is None):
-                        until_by_net[net] = None
-                    else:
-                        until_by_net[net] = max(until, until_by_net.get(net, until)) if until is not None else None
+            for net in self._source_networks(self._rule_source_members(rule["id"]), mode):
+                if net in until_by_net and (until is None or until_by_net[net] is None):
+                    until_by_net[net] = None
+                else:
+                    until_by_net[net] = max(until, until_by_net.get(net, until)) if until is not None else None
         return {"policy": mode, "sources": [
             {"net": net, **({} if until is None else {"until": until})}
             for net, until in sorted(until_by_net.items())
         ]}
 
-    def _ref_networks(self, kind: str, ref_id: str) -> set:
-        """Every network ``_ref_matches_ip`` accepts for this reference."""
-        if kind == "object":
-            row = self.conn.execute("SELECT * FROM objects WHERE id = ?", (ref_id,)).fetchone()
-            members = [row] if row else []
-        else:
-            row = self.conn.execute("SELECT id FROM object_groups WHERE id = ?", (ref_id,)).fetchone()
-            members = self._expand_group_members(row["id"], set()) if row else []
+    def _source_networks(self, members: list, mode: str) -> set:
+        """Every network that ``evaluate_remote_access`` decides by a Rule with these sources.
+
+        An address that does not prove the named Managed Hosts is left out of a WHITELIST and stays in a BLACKLIST:
+        both refuse it.
+        """
+        named = {obj["id"] for obj in members if obj["type"] == "managed_endpoint"}
         networks = set()
         for obj in members:
             if obj["type"] == "managed_endpoint":
-                values = [a["address"] for a in self.conn.execute(
-                    "SELECT address, scope, active FROM endpoint_addresses WHERE endpoint_object_id = ?", (obj["id"],))
-                    if a["active"] and a["scope"] not in ("loopback", "link-local", "special")]
+                values = [address for address in self._host_source_addresses(obj["id"])
+                          if mode == "blacklist" or named.issuperset(self.managed_hosts_at(address))]
             elif obj["type"] in ("host", "network"):
                 values = self._object_values(obj["id"])
             else:
@@ -4452,20 +4242,13 @@ class ControlPlane:
                 continue
             rule_rows.append(rule_row)
 
-        # The proxy knows its caller by the address only. It proves a Managed Host where the Rule names every
-        # Managed Host that has this address; another one behind the same router is another host.
         at_address = self.managed_hosts_at(source_ip)
 
         def _rule_src_svc(rule_row):
             view = self._rule_view(rule_row)
-            members = [obj for s in self.conn.execute(
-                "SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id = ?", (rule_row["id"],)).fetchall()
-                for obj in self._ref_members(s["ref_kind"], s["ref_id"])]
-            named_hosts = {obj["id"] for obj in members if obj["type"] == "managed_endpoint"}
-            managed_source = bool(named_hosts)
-            src_ok = bool(at_address) and named_hosts.issuperset(at_address) or any(
-                obj["type"] != "managed_endpoint" and self._object_matches_ip(obj, source_ip, role="source")
-                for obj in members)
+            members = self._rule_source_members(rule_row["id"])
+            managed_source = any(obj["type"] == "managed_endpoint" for obj in members)
+            src_ok = self._sources_match(members, source_ip, at_address)
             svc_ok = rule_matches_service(self, rule_row["id"], proto, port)
             return view, src_ok, svc_ok, managed_source
 
@@ -7980,35 +7763,6 @@ class ControlPlane:
             (endpoint_obj_id,),
         ).fetchone()
 
-    def _ai_rule_view(self, row: sqlite3.Row) -> dict:
-        p = None
-        if row["principal_id"]:
-            p = self.conn.execute("SELECT name FROM ai_principals WHERE id = ?", (row["principal_id"],)).fetchone()
-        targets = []
-        for t in self.conn.execute("SELECT target_kind, target_id FROM ai_rule_targets WHERE rule_id = ?", (row["id"],)):
-            if t["target_kind"] == "endpoint":
-                obj = self.conn.execute("SELECT name FROM objects WHERE id = ?", (t["target_id"],)).fetchone()
-                targets.append(obj["name"] if obj else t["target_id"])
-            else:
-                g = self.conn.execute("SELECT name FROM client_groups WHERE id = ?", (t["target_id"],)).fetchone()
-                targets.append("client-group:%s" % (g["name"] if g else t["target_id"]))
-        caps = [c["capability"] for c in self.conn.execute("SELECT capability FROM ai_rule_capabilities WHERE rule_id = ?", (row["id"],))]
-        paths = [c["pattern"] for c in self.conn.execute("SELECT pattern FROM ai_path_scopes WHERE rule_id = ?", (row["id"],))]
-        return {
-            "id": row["id"],
-            "name": row["name"],
-            "position": row["position"],
-            "display_position": display_position(row["position"]),
-            "action": row["action"],
-            "enabled": bool(row["enabled"]),
-            "principal": p["name"] if p else None,
-            "targets": targets,
-            "capabilities": caps,
-            "paths": paths,
-            "exec_timeout": row["exec_timeout"],
-            "description": row["description"],
-        }
-
     def record_ai_activity(
         self,
         *,
@@ -8021,15 +7775,24 @@ class ControlPlane:
         operand: Optional[str] = None,
         correlation_id: Optional[str] = None,
         outcome: Optional[str] = None,
+        execution_state: Optional[str] = None,
+        exit_code: Optional[int] = None,
     ) -> None:
+        """One operation in both audit ledgers.
+
+        ``result`` says whether it was allowed and delivered. What became of it is ``execution_state`` (running,
+        finished, timed_out, stopped, output_limit, rejected, unknown; None: nothing known) and ``exit_code``.
+        """
         if getattr(_HOUSEKEEPING, "active", False) and result != "DENY":
             return
         p = self.get_principal(principal)
         summary = str(operand or "")
         if len(summary) > 200:
             summary = summary[:197] + "..."
+        audited = summary[:80]
         if outcome:
-            summary = (summary + " [%s]" % outcome).lstrip()
+            # Behind the shortened text: how a long command ended must not be cut off with it.
+            summary, audited = ((text + " [%s]" % outcome).lstrip() for text in (summary, audited))
         host = self.conn.execute(
             "SELECT e.client_id FROM objects o JOIN managed_endpoints e ON e.object_id=o.id "
             "WHERE o.name=? COLLATE NOCASE", (endpoint,)).fetchone()
@@ -8039,37 +7802,27 @@ class ControlPlane:
         # MCP tools/call would fail with "internal error".  "No revision yet" is stored as NULL, exactly as
         # _audit(revision=None) already does; once a revision exists the rows keep referencing it.
         revision = self.current_revision() or None
-        values = (
-            utc_now_iso(),
-            p["id"] if p else None,
-            principal,
-            host[0] if host else None,
-            endpoint,
-            capability,
-            rule or "",
-            result,
-            duration_ms,
-            revision,
-            summary,
-        )
+        values = {
+            "timestamp": utc_now_iso(),
+            "principal_id": p["id"] if p else None,
+            "principal_name": principal,
+            "endpoint_id": host[0] if host else None,
+            "endpoint_name": endpoint,
+            "capability": capability,
+            "matched_rule": rule or "",
+            "result": result,
+            "duration_ms": duration_ms,
+            "revision": revision,
+            "operand_summary": summary,
+        }
+        # Only dispatched calls carry a correlation id (AUD-21 D4), only ended or running ones an execution result.
+        values.update((name, value) for name, value in (
+            ("correlation_id", correlation_id), ("execution_state", execution_state), ("exit_code", exit_code))
+            if value is not None)
         # Commit both audit ledgers together; no second fsync or partial intent.
         with ConnectionWriter(self.conn).batch():
-            # Only dispatched calls carry a correlation id (AUD-21 D4); every other
-            # audit row keeps the original statement.
-            if correlation_id is None:
-                self.conn.execute(
-                    "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
-                    "capability, matched_rule, result, duration_ms, revision, operand_summary) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    values,
-                )
-            else:
-                self.conn.execute(
-                    "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
-                    "capability, matched_rule, result, duration_ms, revision, operand_summary, correlation_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    values + (correlation_id,),
-                )
+            self.conn.execute("INSERT INTO ai_activity(%s) VALUES (%s)" % (
+                ", ".join(values), ", ".join("?" * len(values))), tuple(values.values()))
             self.conn.execute(
                 "INSERT INTO audit_events(timestamp, revision, actor, action, entity_type, "
                 "entity_id, operation, before_summary, after_summary, impact_summary, result) "
@@ -8083,7 +7836,7 @@ class ControlPlane:
                     principal,
                     capability,
                     "",
-                    "%s %s" % (endpoint, summary[:80]),
+                    "%s %s" % (endpoint, audited),
                     rule or "",
                     result,
                 ),
@@ -8099,17 +7852,22 @@ class ControlPlane:
         if capabilities is not None:
             sql += " AND capability IN (%s)" % ",".join("?" * len(capabilities))
             args.extend(capabilities)
-        if principal:
-            sql += " AND principal_name = ?"
-            args.append(principal)
-        if endpoint:
-            sql += " AND endpoint_name = ?"
-            args.append(endpoint)
+        for column, name in (("principal_name", principal), ("endpoint_name", endpoint)):
+            if name:
+                sql += " AND %s = ? COLLATE NOCASE" % column
+                args.append(name)
         sql += " ORDER BY id DESC LIMIT %d" % self.AI_ACTIVITY_LIMIT
-        out = []
-        for row in self.conn.execute(sql, args):
-            out.append(dict(row))
-        return out
+        return [dict(row) for row in self.conn.execute(sql, args)]
+
+    def unknown_ai_activity_name(self, *, principal: Optional[str] = None, endpoint: Optional[str] = None) -> str:
+        """Which of these filters names nothing: neither what exists now nor what the log holds."""
+        for title, name, column, known in (
+                ("AI Identity", principal, "principal_name", principal and self.get_principal(principal)),
+                ("Destination", endpoint, "endpoint_name", endpoint and self.get_object(endpoint))):
+            if name and not known and not self.conn.execute(
+                    "SELECT 1 FROM ai_activity WHERE %s = ? COLLATE NOCASE LIMIT 1" % column, (name,)).fetchone():
+                return "%s '%s' is not known." % (title, name)
+        return ""
 
     def format_ai_activity(self, rows: list[dict]) -> str:
         if not rows:
@@ -8126,6 +7884,9 @@ class ControlPlane:
                         "Path      : %s" % (row["operand_summary"] or "-"),
                         "Rule      : %s" % (row["matched_rule"] or "-"),
                         "Result    : %s" % row["result"],
+                        "Execution : %s%s" % (
+                            row.get("execution_state") or "-",
+                            ", exit %d" % row["exit_code"] if row.get("exit_code") is not None else ""),
                         "Revision  : %s" % (row["revision"] or "-"),
                         "Duration  : %sms" % (row["duration_ms"] if row["duration_ms"] is not None else "-"),
                     ]
@@ -8134,6 +7895,19 @@ class ControlPlane:
         return "\n\n".join(blocks) + "\n"
 
     # --- runtime compiler -------------------------------------------------
+    def _ai_rule_summaries(self) -> list:
+        """The AI Access Rules that decide, for whoever reads the runtime files; nothing is decided by them."""
+        if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'ai_policy_rules'").fetchone():
+            return []
+        return [{
+            "id": row["id"], "name": row["name"], "enabled": bool(row["enabled"]),
+            "expires_at": _rule_expiry.row_expires_at(row), "identity": row["identity"],
+            "destination": [row["destination_ref_kind"], row["destination_ref_id"]],
+            "permission": [row["permission_ref_kind"], row["permission_ref_id"]],
+        } for row in self.conn.execute(
+            "SELECT r.*, p.name AS identity FROM ai_policy_rules r "
+            "LEFT JOIN ai_principals p ON p.id = r.source_identity_id ORDER BY r.name")]
+
     def compile_runtime(self, *, fail: Optional[str] = None) -> dict:
         self.runtime.mkdir(parents=True, exist_ok=True)
         if fail:
@@ -8152,7 +7926,7 @@ class ControlPlane:
             planes = {
                 "remote": self.list_rules("remote"),
                 "internet": self.list_rules("internet"),
-                "ai": [self._ai_rule_view(r) for r in self.conn.execute("SELECT * FROM ai_access_rules ORDER BY position")],
+                "ai": self._ai_rule_summaries(),
             }
             if self.current_revision() != rev:
                 continue
@@ -8370,6 +8144,11 @@ class ControlPlane:
             extra.append("Remote Services : %s" % rs_count)
         else:
             extra.append("Remote Services  : %s" % st["services"])
+            for item in self.unprovable_remote_sources():
+                extra.append("Remote Access    : Warning. Rule %s allows nothing for Managed Host %s: %s" % (
+                    item["rule"], item["host"],
+                    "the Server has not seen its address" if item["address"] is None else
+                    "%s. %s" % (shared_address_text(item["address"], [item["host"]] + item["others"]), SHARED_ADDRESS_NEXT)))
         if role == "server":
             mcp = self.mcp_endpoint_status()
             extra.append("MCP Public Endpoint : %s" % (
@@ -8517,6 +8296,7 @@ class ControlPlane:
             "authentication": " / ".join(modes) or "Not configured",
             "auth_model": MCP_AUTH_MODEL,
             "frontend_routed": routed,
+            "public_url_known": known,
             "remote_ready": bool(known and routed and public_url != "Not configured" and backend in ("Healthy", self.MCP_UNCHECKED)),
         }
 
@@ -8735,6 +8515,8 @@ class ControlPlane:
             endpoint = "Warning (public URL is not configured)"
         elif self._mcp_service_problem(mcp):
             endpoint = self._mcp_service_problem(mcp)
+        elif not mcp.get("public_url_known", True):
+            endpoint = "Warning (the public URL cannot be determined: TLS state unavailable)"
         else:
             endpoint = "Healthy"
         readiness = str(status.get("readiness") or "Unknown")
@@ -8766,7 +8548,6 @@ class ControlPlane:
     def diagnostics_mcp(self) -> str:
         mcp = self.mcp_endpoint_status()
         lines = ["MCP diagnostics", "===============", ""]
-        public_ok = mcp["public_url"] != "Not configured" and mcp["frontend_routed"]
         if mcp.get("deployment_mode") == "direct":
             lines.append("MCP Public Endpoint : Warning")
             lines.append("Reason              : Direct mode has no public HTTPS MCP frontend")
@@ -8783,7 +8564,7 @@ class ControlPlane:
             lines.append("Reason              : Public URL is not configured (direct mode has no 443 MCP frontend)")
         else:
             lines.append("MCP Public Endpoint : %s" % (
-                self._mcp_service_problem(mcp) or ("Healthy" if public_ok else "Warning")))
+                self._mcp_service_problem(mcp) or ("Healthy" if mcp["public_url_known"] else "Warning")))
         lines.append("Backend             : %s" % mcp["backend"])
         lines.append("Backend Bind        : %s" % mcp["bind"])
         lines.append("Public URL          : %s" % mcp["public_url"])
@@ -9224,9 +9005,10 @@ def canonical_path_scope(pattern: str) -> str:
     any other wildcard would mean one thing on the Server and nothing on a host.
     """
     text = str(pattern or "").strip()
-    tree = text.endswith(("/**", "\\**"))
+    drive_path = re.match(r"[A-Za-z]:", text)
+    tree = text.endswith(("/**", "\\**") if drive_path else "/**")
     base = text[:-3] if tree else text
-    if re.match(r"[A-Za-z]:", base):
+    if drive_path:
         drive = base + "/" if len(base) == 2 else base
         valid = windows_absolute_path(drive) is not None and (tree or len(base) > 2)
     else:
@@ -9404,7 +9186,7 @@ def _require_write_transaction(conn, what: str) -> None:
 def _network_text(value) -> Optional[str]:
     """Canonical network of a stored address value; None for one that is not an address (a hostname)."""
     try:
-        return str(ipaddress.ip_network(value, strict=False))
+        return str(canonical_network(value))
     except ValueError:
         return None
 

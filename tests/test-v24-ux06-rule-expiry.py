@@ -2,6 +2,8 @@
 """UX-06: optional expiry of WHITELIST allow Rules (admission-only, fail closed)."""
 from __future__ import annotations
 
+import contextlib
+import io
 import shutil
 import sqlite3
 import sys
@@ -16,6 +18,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_rule_expiry as rx  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
+import drlink_v24_cli as cli  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 import product_fixtures  # noqa: E402,F401
 
@@ -157,7 +160,10 @@ class RulePlaneTests(unittest.TestCase):
         with mock.patch.object(rx, "utcnow", return_value=T0):
             self.plane.set_rule_expires("remote", "allow-lan", "1h")
         with mock.patch.object(rx, "utcnow", return_value=T0 + timedelta(hours=2)):
-            text = self.plane.format_rule_impact("remote", "allow-lan")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.handle_show(self.plane, ["remote-access", "allow-lan"]), 0)
+            text = out.getvalue()
         self.assertIn("EXPIRED", text)
         self.assertIn("2026-12-01T13:00:00Z", text)
 
