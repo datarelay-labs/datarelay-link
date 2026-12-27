@@ -65,6 +65,12 @@ class Reviewed(Publications, unittest.TestCase):
 
     def test_two_enrollments_are_not_promised_one_name(self):
         import drlink_web_enrollment as enrollment
+        import importlib.util
+
+        allocator_path = ROOT / "server" / "frp-port-allocator.py"
+        spec = importlib.util.spec_from_file_location("allocator_for_web_ticket_test", allocator_path)
+        allocator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(allocator)
 
         services = [{"name": "wiki", "hostname": "host9-wiki." + DOMAIN}]
         enrollment.refuse_taken_names(self.root, self.settings, services, "host9")
@@ -73,6 +79,15 @@ class Reviewed(Publications, unittest.TestCase):
             {"expires_at": int(time.time()) + 600, "enrollment_id": "e1", "web_services": services}))
         with self.assertRaisesRegex(web_names.WebNameError, "already used by this Server"):
             enrollment.refuse_taken_names(self.root, self.settings, services, "host9")
+        enrollment_dir = self.root / "enrollments"
+        ticket_services = [{"name": "wiki", "hostname": "host9-wiki." + DOMAIN,
+                            "hostname_intent": "explicit", "application": "http",
+                            "public_scheme": "http", "local_port": 8080}]
+        with self.assertRaisesRegex(web_names.WebNameError, "already used by this Server"):
+            allocator.issue_bootstrap_ticket(
+                enrollment_dir, self.root / "bootstrap", [], 600, cfg=self.settings,
+                label="host10", entry_platform="linux", web_services=ticket_services,
+            )
 
 
 class Names(unittest.TestCase):

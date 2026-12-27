@@ -1334,6 +1334,12 @@ def issue_bootstrap_ticket(
         assert_zero_touch_issuance_capacity(
             bootstrap_dir, int(requested_count or 1), now=now
         )
+        if web_services:
+            import drlink_web_enrollment
+            normalized_web = drlink_web_enrollment.normalize(list(web_services), services)
+            drlink_web_enrollment.refuse_taken_names(
+                (cfg or {}).get('control_plane_root'), cfg or {}, normalized_web, label
+            )
         return _allocate_and_persist_bootstrap_ticket_pair(
             enrollments_dir,
             bootstrap_dir,
@@ -1392,6 +1398,16 @@ def issue_bootstrap_ticket_batch(
         assert_zero_touch_issuance_capacity(bootstrap_dir, count, now=now)
         try:
             for row in rows:
+                web_services = row.get('web_services') or ()
+                if web_services:
+                    import drlink_web_enrollment
+                    normalized_web = drlink_web_enrollment.normalize(
+                        list(web_services), row.get('services') or []
+                    )
+                    drlink_web_enrollment.refuse_taken_names(
+                        (cfg or {}).get('control_plane_root'), cfg or {},
+                        normalized_web, row.get('label') or '',
+                    )
                 enroll_record, ticket_record = (
                     _allocate_and_persist_bootstrap_ticket_pair(
                         enrollments_dir,
@@ -1402,6 +1418,7 @@ def issue_bootstrap_ticket_batch(
                         label=row.get('label') or '',
                         batch_id=batch_id,
                         entry_platform=entry_platform,
+                        web_services=web_services,
                     )
                 )
                 enroll_path = enrollment_file_path(enrollments_dir, enroll_record['id'])
