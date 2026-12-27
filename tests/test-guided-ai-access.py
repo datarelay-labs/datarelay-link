@@ -235,7 +235,9 @@ class Flow(Setup):
         with mock.patch.object(access, "_server_account", return_value={"default": "root", "accounts": ["root"]}):
             code, text = self.guided(["1", "1", "3", "1"])
         self.assertIn("ADMINISTRATOR: this Rule names an account with full rights", text)
-        self.assertEqual(self.decide("codex", "test01", "exec", "/root", run_as="root")["action"], "ALLOW")
+        self.assertTrue(any(v24.ai_rule_execution(self.rule(name)) ==
+                            {"default": "root", "accounts": ["root"]} for name in self.rules()))
+        self.assertEqual(self.decide("codex", "test01", "exec", "/root", run_as="root")["action"], "DENY")
 
     def test_change_an_existing_rule_shows_before_and_after_and_keeps_its_own_permission_object(self):
         self.host(A, "test01", profile(account("dev", 1000)))
