@@ -463,6 +463,10 @@ AI sessions / activity
 Targets:
 
 ```text
+Server (`server:self`)
+Managed Host
+Managed Host Group
+managed-hosts:trusted
 Network Object
 Network Group
 ```

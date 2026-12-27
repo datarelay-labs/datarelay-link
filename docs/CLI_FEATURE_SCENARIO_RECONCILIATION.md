@@ -844,7 +844,7 @@ Required contract:
 - no mutation before any required confirmation;
 - automation-safe exit status.
 
-Do **not** invent a universal TTY-only rule for all destructive commands. For example, current canonical documentation explicitly makes `unset mcp-server purge` and `unset managed-host-group` interactive-only, while other y/N safety flows may accept documented stdin confirmation.
+Do **not** invent a universal TTY-only rule for all destructive commands. For example, `unset mcp-server purge` and `unset managed-host-group` require explicit confirmation and accept documented `--yes` automation; other y/N safety flows may accept documented stdin confirmation.
 
 Missing isolated regression coverage for a security-sensitive/destructive contract may itself be a finding.
 
@@ -1457,7 +1457,7 @@ Do not perform product-state mutation, host discovery, installation, upgrade, un
 
 ## Pending IE/AP surface reconciliation (owner 2026-12-11)
 
-Planned only: existing Enrollment guided workflow gains optional proxy choice; Agent-only set/show/unset proxy plus status/diagnostics, unchanged update/remote-service grammar; existing Egress engine reused for scoped installation/update without public Internet Access CLI change. Reconcile actual help/catalog/menu/completion, installer and scenario mappings on implementation, not by adding unimplemented commands to the current oracle. See roadmap and Full User E2E planned extension.
+Implemented in source: the Enrollment guided workflow supports optional proxy choice; Agent-only set/show/unset proxy plus status/diagnostics; and existing Egress is reused for scoped installation/update without a public Internet Access CLI change. Installed-package and supported-platform qualification remain separate. Reconcile the catalog and scenario mapping against the current source contract; see the roadmap for qualification status.
 
 ## UEI feature-to-surface mapping (target)
 

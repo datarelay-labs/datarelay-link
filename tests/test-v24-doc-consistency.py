@@ -172,6 +172,101 @@ class DocConsistencyV24(unittest.TestCase):
         self.assertIn("AI Access: WHITELIST only, deny-by-default", model)
         self.assertNotIn("Initial policy state is No Policy / No Rules with effective access ALLOW", model)
 
+    def test_d1_current_documents_match_source_and_public_workflows(self):
+        import sys
+
+        def doc(name):
+            return (ROOT / "docs" / name).read_text(encoding="utf-8")
+
+        readme_ko = (ROOT / "README.ko.md").read_text(encoding="utf-8")
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("Server의 `set managed-host <HOST> remote-service", readme_ko)
+        self.assertIn("Remote Services can be changed", changelog)
+
+        sys.path.insert(0, str(ROOT / "lib"))
+        import drlink_ai_access_setup
+        permission_doc = doc("AI_ACCESS_MCP.md")
+        for profile, _permission, _bits, _description in drlink_ai_access_setup.PROFILES:
+            self.assertIn(profile, permission_doc)
+        self.assertNotIn("Read-only, Full management, and Custom choices", permission_doc)
+
+        github = (ROOT / "GITHUB_SETUP.md").read_text(encoding="utf-8")
+        self.assertNotIn("git init", github)
+        self.assertNotIn("bootstrap-client.sh", github)
+        self.assertIn("set enrollment zero-touch", github)
+
+        fcs = doc("CLI_FEATURE_SCENARIO_RECONCILIATION.md")
+        cli = doc("CLI_REFERENCE.md")
+        self.assertNotIn("unset mcp-server purge` and `unset managed-host-group` interactive-only", fcs)
+        self.assertIn("controlled automation may use the documented `--yes` option", cli)
+        self.assertIn("show managed-hosts --json", cli)
+        self.assertIn("show managed-services --json", cli)
+        self.assertIn("| 130 | Interrupted by the operator (SIGINT) |", cli)
+        self.assertIn("A **Managed Host Group**", cli)
+        self.assertIn("can be selected by AI Access Rules", cli)
+
+        egress = doc("CONTROLLED_EGRESS.md")
+        self.assertIn("management HTTPS response provides a short-lived session secret", egress)
+        self.assertIn("installation grants do not change Internet Access policy", egress)
+        self.assertNotIn("response carries the Server's existing Egress listener endpoint", egress)
+        architecture = doc("CONTROL_PLANE_ARCHITECTURE.md")
+        self.assertIn("withdraws authorization from a running Managed Host job", architecture)
+        self.assertIn("If compilation fails before commit, the transaction rolls back", architecture)
+        self.assertIn("If activation or active-revision verification fails after commit", architecture)
+
+        master = MASTER.read_text(encoding="utf-8")
+        self.assertNotIn(":6101", master)
+        self.assertNotIn(":6102", master)
+        for command in (
+            "show managed-services", "set server publication-domain <FQDN>",
+            "set server web-publishing enabled", "move start publication port",
+            "show managed-host <HOST> remote-services moves",
+            "system certificate remote-service import-origin-trust",
+            "system certificate remote-service wildcard set",
+            "system restore <FILE> withdraw-execution", "set proxy <URL|none>",
+            "system execution configure|status|withdraw", "system autostart",
+        ):
+            self.assertIn(command, master)
+        self.assertIn("previous Wizard step", master)
+        self.assertIn("at the first step it cancels the Wizard", master)
+        self.assertIn("hostname-published HTTPS Service is reached by its FQDN on TCP/443", master)
+
+        index = doc("DOCUMENTATION_INDEX.md")
+        self.assertIn("NRA-5A/4B as CLOSED/RETAIN", index)
+        for name in ("PACKAGE_DISTRIBUTION.md", "RELEASE_SIGNING.md", "MANAGED_HOST_LONG_JOBS.md"):
+            self.assertIn(f"`{name}`", index)
+        deployment = doc("DEPLOYMENT_MODES.md")
+        for port in ("TCP/80", "TCP/6200-6299", "TCP/6102"):
+            self.assertIn(port, deployment)
+        self.assertIn("Server termination by default", deployment)
+        self.assertIn("`PAUSED`", doc("FRP_UPGRADE.md"))
+        history = doc("HSI_WEB_PUBLISHING_HISTORY.md")
+        self.assertNotIn("Nothing described here is in the product", history)
+        self.assertIn("publication-domain and Remote Service certificate commands remain available", history)
+
+        installation = doc("INSTALLATION.md")
+        self.assertIn("sudo /usr/local/lib/drlink/frp-server-set managed-job-timeout-cap", installation)
+        self.assertIn("does not support AI command execution on macOS Agent Hosts", installation)
+        macos = doc("MACOS_CLIENT.md")
+        self.assertIn("sudo drlink unset managed-host <HOST>", macos)
+        remote = doc("REMOTE_ACCESS.md")
+        self.assertNotIn("TCP or UDP port", remote)
+        for status in ("INGRESS_READY", "UNVERIFIED", "PENDING_INGRESS", "PAUSED"):
+            self.assertIn(status, remote)
+
+        release = doc("RELEASE_CHECKLIST.md")
+        self.assertNotIn("Client reports eligible local addresses", release)
+        validation = doc("RELEASE_VALIDATION.md")
+        self.assertIn("does not ingest local Agent address inventories", validation)
+        package = doc("PACKAGE_DISTRIBUTION.md")
+        self.assertIn("workflow_dispatch", (ROOT / ".github/workflows/package-r2-test.yml").read_text(encoding="utf-8"))
+        self.assertIn("Run the `Package distribution R2 test namespace` workflow manually", package)
+        self.assertNotIn("runs on pushes to the structural-hardening branch", package)
+
+        upgrade = doc("UPGRADE.md")
+        self.assertLess(upgrade.index("### Offline source refresh"), upgrade.index("For a prior-stable installation"))
+        self.assertLess(upgrade.index("For a prior-stable installation"), upgrade.index("For Server-qualified exact-candidate validation"))
+
 
 if __name__ == "__main__":
     unittest.main()

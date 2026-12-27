@@ -12,7 +12,7 @@
 
 The [NRA-0–6 roadmap](DATA_RELAY_ROADMAP.md) requires all admitted architecture changes to be integrated before the final NRA-6 qualification campaign. During implementation use focused RED/GREEN and affected interface/security tests; consolidate audit/fix before freeze. Do not restart full regression, soak or Full User E2E after each subtask. Preserve active runs and independently selected E2E contracts; this rule does not delay an explicit E2E request or remove required coverage. Once frozen, use one shared exact HEAD and unified evidence ledger. Required two complete same-HEAD PASS runs for release and applicable retest after candidate changes remain mandatory.
 
-**2026-12-14 expanded inventory:** NRA-1A/2A/2B/4A/3A must be implemented and wired, conditional NRA-5A/4B disposition recorded and canonical assets/package refreshed before final integrated qualification. First-batch `c1414072` results remain exact-candidate evidence only. Targeted compile/contract/security tests during the additional source batch; consolidated tests, tuning, native OS lifecycle, mixed load/soak and actual user/client acceptance after freeze. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
+**2026-12-14 expanded inventory (source closed):** NRA-1A/2A/2B/3A/4A are source-integrated at approved hybrid boundaries; NRA-5A/4B are CLOSED/RETAIN. Integrated packaging, correctness/performance measurement, native OS lifecycle, mixed load/soak and actual user/client acceptance remain separate qualification work. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
 
 ### Test-method documentation proposal — review boundary (2026-11-01)
 
@@ -99,7 +99,7 @@ After each real Direct/AI scenario action, **update the existing scenario-result
 
 **Release state remains HOLD** until actual independent E2E, CLI-FCS, machine qualification, CI/hash/provenance/smoke and owner acceptance gates pass.
 
-For the planned Universal MCP candidate, execute the actual four-client UMCP-6/7 acceptance in the [canonical DL-9 roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) in addition to the retained owner/UI gate; do not infer interoperability from SDK or synthetic evidence.
+For the source-integrated Universal MCP candidate, execute the actual four-client UMCP-6/7 qualification in the [canonical DL-9 roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) in addition to the retained owner/UI gate; do not infer interoperability from SDK or synthetic evidence.
 
 ## UEI integrated qualification (target)
 

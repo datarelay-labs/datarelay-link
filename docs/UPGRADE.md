@@ -62,44 +62,11 @@ artifact, and an Agent ignores a different download address from its environment
 
 On an enrolled Windows Agent Host, run `drlink system update product` in an elevated shell. The installed CLI downloads the qualified manifest and SHA256SUMS from its enrolled Server over pinned HTTPS, verifies channel, immutable source and bootstrap SHA256, and invokes the verified bootstrap in upgrade mode without enrollment. `drlink system update product -Check` reads and verifies metadata without downloading or applying the executable. Missing or mismatched qualification fails closed. An explicit paused runtime remains paused; a failed software refresh restores the prior management files and provenance from a protected snapshot. A failed rollback reports RECOVERY_REQUIRED and its backup location. Native Windows qualification is required before release.
 
-For explicitly reviewed offline source refresh, obtain the complete
-repository package for the intended immutable release tag or exact 40-character
-source SHA, including its `windows/` directory and repository metadata. Before
-running it, verify the source identity, release channel and package/file SHA256
-checksums against the trusted release or explicitly qualified candidate evidence.
-Do not use mutable `main`, an unverified download, or a copy of the installed
-product tree as the source. Keep this verified package outside the installation.
+### Offline source refresh
 
-In an elevated PowerShell process, point the existing source selector at that
-package's `windows/` directory, then invoke the public command. Restore the prior
-process environment value afterward:
+Obtain the complete repository package for the intended immutable release tag or exact 40-character source SHA, including its `windows/` directory and repository metadata. Verify source identity, release channel and package/file SHA256 checksums against trusted release or explicitly qualified candidate evidence. Do not use mutable `main`, an unverified download, or a copy of the installed product tree. Keep the verified package outside the installation.
 
-For a prior-stable installation whose installed CLI does not yet support
-`system update product`, invoke the **verified candidate package's public
-`windows\tools\drlink.cmd`** for this first update. For example, replace the
-`drlink system update product` line below with:
-
-```powershell
-& 'C:\verified-drlink-source\windows\tools\drlink.cmd' system update product
-```
-
-The candidate discovers the existing enrolled `ProgramData\frp-auto-deploy`
-root and refreshes it in place. Do not override `FRP_WINDOWS_ROOT`, move identity
-files, uninstall, or enroll again. Two enrolled product roots are ambiguous and
-are rejected. Subsequent updates use the refreshed installed `drlink` command.
-
-For Server-qualified exact-candidate validation, download the Server's
-`/artifacts/agent/bootstrap-client.ps1` using the existing enrolled CA, verify
-its SHA256 against the qualified Server artifact manifest, then execute:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\bootstrap-client.ps1 -Upgrade
-if ($LASTEXITCODE -ne 0) { throw 'Agent software upgrade failed.' }
-```
-
-This path verifies the outer bootstrap with the existing Server before updating
-management files and records its qualified Source HEAD. It accepts no new
-Bootstrap Ticket and does not update `frpc.exe` or recreate identity.
+For a current installed CLI, point the source selector at that package's `windows/` directory and invoke the public command. Restore the prior process environment value afterward:
 
 ```powershell
 $previousSource = $env:FRP_WINDOWS_PROJECT_SRC
@@ -116,14 +83,22 @@ try {
 }
 ```
 
-Source verification is an operator prerequisite for this local-source path; the
-source selector alone does not authenticate a package. This refresh preserves
-existing Agent identity, enrollment trust, desired configuration and reserved
-ports. Start a new PowerShell session to load the refreshed modules, then check
-`drlink system version`, `drlink show status` and `drlink system diagnostics`.
-Version/provenance output must agree with the verified package; preserve and
-investigate any mismatch rather than claiming the update is qualified.
+For a prior-stable installation whose CLI does not yet support `system update product`, replace the command in that block with the verified candidate package's public `windows\tools\drlink.cmd`:
 
+```powershell
+& 'C:\verified-drlink-source\windows\tools\drlink.cmd' system update product
+```
+
+The candidate discovers the existing enrolled `ProgramData\frp-auto-deploy` root and refreshes it in place. Do not override `FRP_WINDOWS_ROOT`, move identity files, uninstall or enroll again. Two enrolled product roots are ambiguous and are rejected. Subsequent updates use the refreshed installed `drlink` command.
+
+For Server-qualified exact-candidate validation, download the Server's `/artifacts/agent/bootstrap-client.ps1` using the existing enrolled CA, verify its SHA256 against the qualified Server artifact manifest, then execute:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\bootstrap-client.ps1 -Upgrade
+if ($LASTEXITCODE -ne 0) { throw 'Agent software upgrade failed.' }
+```
+
+This path verifies the outer bootstrap with the existing Server before updating management files and records its qualified Source HEAD. It accepts no new Bootstrap Ticket and does not update `frpc.exe` or recreate identity. Source verification remains an operator prerequisite; the selector alone does not authenticate the package. Preserve identity, enrollment trust, desired configuration and reserved ports. Check `drlink system version`, `drlink show status` and `drlink system diagnostics`; preserve any provenance mismatch instead of claiming qualification.
 If no verified source package is available, the update fails without applying
 changes. Obtain and verify the package before retrying. Do not uninstall or
 re-enroll to repair a software update: the first-time installer rejects an

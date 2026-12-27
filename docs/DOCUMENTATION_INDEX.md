@@ -5,9 +5,9 @@
 
 ## Native Runtime improvement roadmap and execution authority
 
-The [Data Relay Link Roadmap](DATA_RELAY_ROADMAP.md), NRA-0–6 and [Issue #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672280146), is the canonical future architecture and integrated-development plan. Product Master remains the product authority; Control Plane Architecture, Controlled Egress, Server Native MCP, AI Access MCP, Security, Windows Client Design and platform/lifecycle guides define domain boundaries. AGENTS.md governs the one-batch implementation and focused-test scheduling; E2E Execution Procedure, E2E Test Method Policy, Release Validation and Release Checklist preserve final mandatory qualification. Historical LPERF and AUD-21 evidence does not establish current installed behavior or new full-path performance.
+The [Data Relay Link Roadmap](DATA_RELAY_ROADMAP.md), NRA-0–6 and [Issue #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672280146), records the integrated Native Runtime source scope and remaining qualification work. Product Master remains the product authority; Control Plane Architecture, Controlled Egress, Server Native MCP, AI Access MCP, Security, Windows Client Design and platform/lifecycle guides define domain boundaries. AGENTS.md governs the one-batch implementation and focused-test scheduling; E2E Execution Procedure, E2E Test Method Policy, Release Validation and Release Checklist preserve final mandatory qualification. Historical LPERF and AUD-21 evidence does not establish current installed behavior or new full-path performance.
 
-The expanded 2026-12-14 inventory is in the same NRA-0–6 section and [active packet](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672563312): NRA-1A/2A/2B/4A/3A are outstanding implementation items, NRA-5A/4B conditional. First-batch `c1414072` is historical exact-candidate evidence, not a completed expanded roadmap. [Implementation ledger](../native/drlink-egress/NRA_IMPLEMENTATION.md) records source integration and remaining work. Preserve all historical audit receipts and public CLI specifications.
+The final NRA source audit records NRA-1A/2A/2B/3A/4A as source-integrated, and NRA-5A/4B as CLOSED/RETAIN. The first-batch `c1414072` remains historical package evidence; source closure does not establish current packaging, performance, installed acceptance or release qualification. See the [roadmap](DATA_RELAY_ROADMAP.md) and [implementation ledger](../native/drlink-egress/NRA_IMPLEMENTATION.md).
 
 ## Authority order
 
@@ -25,7 +25,7 @@ External copies, Project/chat attachments, exported snapshots, and same-named do
 
 ## Canonical product and CLI specifications
 
-The owner-approved Rust Native Universal MCP Bridge & Server WBS is maintained in [DATA_RELAY_ROADMAP.md, DL-9](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Four clients only; current implementation and historical evidence are distinct from the planned native-server target.
+The source-integrated Rust Native Universal MCP Bridge & Server and its four-client parity/upgrade qualification are tracked in [DATA_RELAY_ROADMAP.md, DL-9](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30).
 
 | Area | Canonical document |
 |---|---|
@@ -37,11 +37,14 @@ The owner-approved Rust Native Universal MCP Bridge & Server WBS is maintained i
 | Internet Access datapath/security | `CONTROLLED_EGRESS.md` |
 | Security / trust boundaries | `SECURITY.md` |
 | Version governance | `VERSION_POLICY.md` |
+| Package distribution and R2 test workflow | `PACKAGE_DISTRIBUTION.md` |
+| Release signing and provenance | `RELEASE_SIGNING.md` |
+| Managed Host long-running jobs | `MANAGED_HOST_LONG_JOBS.md` |
 | Release qualification | `RELEASE_CHECKLIST.md`, `RELEASE_VALIDATION.md` |
 | Feature ↔ CLI/AI ↔ Operator Workflow reconciliation | `CLI_FEATURE_SCENARIO_RECONCILIATION.md` — `FCS_CLI_ONLY` (13 Direct) or `FCS_FULL` (15 with AI/MCP) |
 | Exhaustive direct CLI audit | `CLI_EXHAUSTIVE_AUDIT.md` |
 | Internal control-plane architecture | `CONTROL_PLANE_ARCHITECTURE.md` |
-| Rust-native public MCP migration and four-client acceptance | [DL-9 UMCP-1–7](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) (planned; not an installed support claim) |
+| Rust-native public MCP migration and four-client acceptance | [DL-9 UMCP-1–7](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) (source integrated; installed and four-client qualification remains open) |
 
 ## Operator lifecycle documents
 
@@ -163,7 +166,7 @@ CLI-only exhaustive requests execute `CLI_EXHAUSTIVE_AUDIT.md`. Retained AI/MCP 
 
 ## Pending owner-approved IE/AP design (2026-12-11)
 
-[Product Master](PRODUCT_MASTER.md) and [Roadmap](DATA_RELAY_ROADMAP.md) own the approved scope; [Controlled Egress](CONTROLLED_EGRESS.md), [Deployment Modes](DEPLOYMENT_MODES.md), [Security](SECURITY.md) and [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) define boundaries; CLI/installation/OS/upgrade docs describe planned UX. These sections are future behavior, not current installed capability. Existing CLI catalog and E2E IDs remain authoritative for the current candidate until implementing source and derived artifacts are reconciled. No separate design document or new proxy subsystem.
+[Product Master](PRODUCT_MASTER.md) and [Roadmap](DATA_RELAY_ROADMAP.md) own the approved scope; [Controlled Egress](CONTROLLED_EGRESS.md), [Deployment Modes](DEPLOYMENT_MODES.md), [Security](SECURITY.md) and [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) define boundaries; CLI, installation, OS and upgrade docs describe the current public/source contract and mark remaining native or installed qualification explicitly. Existing CLI catalog and E2E IDs remain authoritative for public grammar and acceptance. No separate design document or new proxy subsystem.
 
 ## UEI document authority (P0)
 

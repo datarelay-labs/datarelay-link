@@ -14,7 +14,7 @@ host restart, cancellation, handle and working-set qualification remains
 required; the Python and PowerShell fixture results do not establish installed
 Windows or macOS behavior.
 
-The first-batch `c1414072` also integrates Linux pidfd exit observation (older-kernel fallback), native bounded stdin/child output pump and partial-write accounting. Additional NRA-2A/2B move transport admission, held claim waiting and Agent communication into bounded native runtime; NRA-4A adds bounded file/process helpers without replacing this durable supervisor. Preserve current job IDs, identity/attempt ownership, signed claim/complete, nonce/MAC, timeout, cursors, no replay and restart metadata. Complete the [expanded roadmap](DATA_RELAY_ROADMAP.md) before integrated testing; Windows Job Object remains, full port conditional.
+The integrated source includes Linux pidfd exit observation (older-kernel fallback), native bounded stdin/child output pump and partial-write accounting. NRA-2A/2B source integration adds bounded transport admission, held claim waiting and Agent communication; NRA-4A integrates bounded file/process helpers without replacing this durable supervisor. Preserve current job IDs, identity/attempt ownership, signed claim/complete, nonce/MAC, timeout, cursors, no replay and restart metadata. Complete the [expanded roadmap](DATA_RELAY_ROADMAP.md) before integrated testing; Windows Job Object remains, full port conditional.
 
 ## MCP tools (Managed Hosts only)
 
@@ -110,9 +110,7 @@ larger difference nothing runs, and the answer names the clock.
   window (disabled principal, revoked or changed rule, command no longer matched) and queues a
   grant-free `job_stop` once. For authorized jobs, it makes a zero-wait state poll with cursors at
   the Agent output-spool ceiling. This observes terminal state without consuming caller output and
-  releases server quota even when the caller no longer polls. It runs every 30 s
-  (`DRLINK_MCP_JOB_SWEEP_SECONDS`, 0 turns it off) in the single-worker bridge and in worker 0 of a
-  multi-worker bridge.
+  releases server quota even when the caller no longer polls. The Server-side sweeper is started by `drlink_mcp_control.py` and periodically runs this reconciliation; it is not tied to a worker-0 or multi-worker bridge topology.
 - If the Agent link drops, a failed `job_start` still returns the server-assigned `job_id` with
   `retryable: false` and a hint to `job_poll` instead of resubmitting; lost `job_poll`/`job_stop`
   results are `retryable: true`, lost `job_input` is `retryable: false`.
@@ -170,7 +168,7 @@ The native Windows executor explicitly returns `UNSUPPORTED` for asynchronous Ma
 operations before invoking its synchronous shell executor; this prevents accidental command
 execution but does not implement Windows long-job supervision or ConPTY.
 
-## UEI durable execution identity (target)
+## UEI durable execution identity (source integrated; installed qualification open)
 
 Keep the existing JobSupervisor, job IDs, timeout caps, cursors, claim/complete protocol and terminal metadata. Bind job_start to the approved local default or explicit allowed run_as and exact account identity; poll/input/stop inherit it without switch. Recheck current grants and independently bound local expiry during disconnection; the Server sweep is additional protection, not the offline authority. Account/group/default changes, revocation and expiry fence access and terminate tracked descendants through native containment. Restart verifies process start/boot, account identity, grant expiry and containment; unknown execution is quarantined and never replayed. Existing process-group cleanup and 30-second Server sweep alone do not establish detached descendant termination or offline expiry. Apply the same contract to transient Server jobs; public compatibility is retained until versioned UEI qualification.
 
@@ -204,6 +202,4 @@ watchdog service or job registry is introduced. The fixed systemd runtime
 ceiling remains independent of the lease. An isolated native fixture exercised
 local expiry without renewal and a deliberately blocked supervisor, including
 a descendant in a separate process session. This is not a network-loss,
-installed-service or production qualification result. Long-job integration,
-Server-self adaptation and installed/mixed-version qualification remain
-pending; the public job contract is unchanged.
+installed-service or production qualification result. The source integrates long-job and Server-self adaptations; installed and mixed-version qualification remain pending. The public job contract is unchanged.

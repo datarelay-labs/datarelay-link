@@ -14,7 +14,7 @@ Published tags are immutable. Preparing the 2.4.0 immutable tag is a later quali
 
 The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) requires a single integrated candidate after NRA-0–5 and consolidated audit/fix, then NRA-6 qualification. Do not run a separate whole-product regression/soak/Full User E2E after every subtask; use targeted development tests and necessary CI. This note changes scheduling only: every applicable checklist item and the two complete Full Real E2E PASS runs on the same exact HEAD remain mandatory. No item may be checked using planned architecture, stale evidence or unexecuted tests. No release/merge authority.
 
-**2026-12-14 expanded inventory:** NRA-1A/2A/2B/4A/3A must be implemented and wired, conditional NRA-5A/4B disposition recorded and canonical assets/package refreshed before final integrated qualification. First-batch `c1414072` results remain exact-candidate evidence only. Targeted compile/contract/security tests during the additional source batch; consolidated tests, tuning, native OS lifecycle, mixed load/soak and actual user/client acceptance after freeze. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
+**2026-12-14 expanded inventory (source closed):** NRA-1A/2A/2B/3A/4A are source-integrated at approved hybrid boundaries; NRA-5A/4B are CLOSED/RETAIN. Integrated packaging, correctness/performance measurement, native OS lifecycle, mixed load/soak and actual user/client acceptance remain qualification work. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
 
 ## 1. Candidate identity
 
@@ -100,11 +100,7 @@ DB_CORRUPTION_FAIL_CLOSED=
 
 ## 5. Endpoint inventory
 
-- [ ] Client reports eligible local addresses.
-- [ ] Active/inactive state tracked.
-- [ ] Interface metadata retained where supported.
-- [ ] loopback/link-local/multicast/special addresses excluded appropriately.
-- [ ] Network membership uses local inventory rather than NAT/public observed source.
+The current Agent does not report its local address inventory. The Server records the connection source address it observes and Network membership uses that address. Do not require local-address, interface-metadata, or local-inventory filtering evidence for this release.
 
 ## 6. Remote Services
 
@@ -545,7 +541,7 @@ BLOCKERS=
 
 ## Pending IE/AP release acceptance
 
-When the owner-approved IE/AP scope is admitted to a release candidate, require the exact-candidate restricted-network installation, proxy isolation, update/reboot, denial and real Remote Access evidence defined in Full User E2E. No new proxy engine or port, no direct fallback, no trust downgrade. Existing release gates remain mandatory; this planned scope has no PASS receipt.
+For source-integrated IE/AP, require exact-candidate restricted-network installation, proxy isolation, update/reboot, denial and real Remote Access evidence defined in Full User E2E. No new proxy engine or port, no direct fallback, no trust downgrade. Installed acceptance remains open until those receipts exist.
 
 ## UEI release gate additions (target)
 

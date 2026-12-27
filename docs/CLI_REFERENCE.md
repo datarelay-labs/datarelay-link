@@ -281,11 +281,13 @@ Every operand is the name of an object or group: `update-server` is a Network Ob
 `job_start` defaults to 3,600 seconds; its hard maximum is 86,400 seconds. The
 requested timeout must be within the minimum configured Server, Agent and
 matching Rule caps or the Bridge denies the start and records the requested
-timeout, effective cap and limiting source. Use `frp-server-set managed-job-timeout-cap <1..86400>`
+timeout, effective cap and limiting source. Use `sudo /usr/local/lib/drlink/frp-server-set managed-job-timeout-cap <1..86400>`
 for the Server setting and
 `job-timeout <seconds|inherit>` on an AI Access Rule. The Agent-local cap is
 `DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS` in its service environment. These
 settings apply only to Async Jobs; synchronous `exec` remains 30 seconds.
+### Rule expiry
+
 - Only an allow Rule in a WHITELIST can expire. A BLACKLIST Rule or a deny Rule is rejected with no change.
 - An expired Rule is kept and shown as `expired`, which is different from `disabled`. Setting a later
   `expires` (or `never`) on an enabled expired Rule reactivates it after the normal review.
@@ -457,7 +459,7 @@ unset mcp-server
 unset mcp-server purge
 ```
 
-`unset mcp-server` clears TLS intent and removes the active public MCP route while retaining DRLink-owned certificate and ACME account material. Active MCP/OAuth connections may be interrupted; the explicit command approves this change without an additional confirmation prompt. Check `system certificate status` and `system diagnostics mcp` afterward. `unset mcp-server purge` removes that retained material only after interactive y/N confirmation; non-interactive use fails closed.
+`unset mcp-server` clears TLS intent and removes the active public MCP route while retaining DRLink-owned certificate and ACME account material. Active MCP/OAuth connections may be interrupted; the explicit command approves this change without an additional confirmation prompt. Check `system certificate status` and `system diagnostics mcp` afterward. `unset mcp-server purge` removes that retained material after explicit y/N confirmation; controlled automation may use the documented `--yes` option, while non-interactive use without it fails closed.
 
 Referenced Objects/Groups/Identities/Managed Hosts are protected from deletion until references are removed.
 
@@ -479,7 +481,7 @@ For Permission dependencies, inspect `show ai-access` and `show ai-access <RULE>
 
 `unset enrollment <ENROLLMENT>`, `unset network-object`, `unset network-group`, `unset service-object`, `unset service-group`, `unset permission-object`, `unset permission-group`, and `unset ai-identity` are destructive lifecycle operations and require explicit `y/N` confirmation after existence/reference validation. Default is No and cancellation applies no change. Enrollment accepts only the 16-hexadecimal-character ID from `show enrollments`, validates existence and lifecycle state before confirmation, and asks once for revoke or terminal deletion. These are normal `y_n` flows rather than TTY-only flows, so controlled automation may provide `y`/`yes` on stdin; `--yes` at the end of the command answers the same question. No environment variable does. Policy Rule deletion uses effect-aware `conditional_y_n`: confirmation is required when the calculated change broadens or materially narrows access, while full `unset <plane>-access policy` reset always requires explicit confirmation.
 
-A **Managed Host Group** is an inventory grouping of registered Managed Hosts. Use `show managed-host-groups` for the group list and counts; `show managed-host-group <GROUP>` shows its actual members (full Host ID, name and hostname), or an explicit empty-group message. Tab completes current group names even when the group has no members. It is distinct from a **Network Group**, which is a reusable policy selector made from Network Objects. Adding or removing Managed Host Group membership does not retire the Managed Host, change Remote Services, reallocate public ports, or create/change a Network Group. The explicit `unset managed-host <HOST> group <GROUP>` command approves that metadata edit without an additional prompt. Bare `unset managed-host <HOST>` remains reference-safe irreversible retirement with explicit y/N confirmation. `unset managed-host-group <GROUP>` requires y/N confirmation, or `--yes` at the end.
+A **Managed Host Group** is an inventory grouping of registered Managed Hosts and can be selected by AI Access Rules. Membership is resolved when access is evaluated, so adding or removing a Host changes which Hosts that Rule can reach. Use `show managed-host-groups` for the group list and counts; `show managed-host-group <GROUP>` shows its actual members (full Host ID, name and hostname), or an explicit empty-group message. Tab completes current group names even when the group has no members. It is distinct from a **Network Group**, which is a reusable policy selector made from Network Objects. Membership edits do not retire the Managed Host, change Remote Services, reallocate public ports, or create/change a Network Group. The explicit `unset managed-host <HOST> group <GROUP>` command approves that metadata edit without an additional prompt. Bare `unset managed-host <HOST>` remains reference-safe irreversible retirement with explicit y/N confirmation. `unset managed-host-group <GROUP>` requires y/N confirmation, or `--yes` at the end.
 
 ## 7. Policy test commands
 
@@ -501,7 +503,7 @@ The Server guided System menu includes Configuration (Test / Diff / Apply / Expo
 
 For Internet Access, Policy readiness describes configuration enforcement only. Runtime readiness separately reports unavailable endpoints or connectivity not tested. Use `system diagnostics` to investigate runtime readiness.
 
-Inside the interactive `drlink>` session on a Server or an Agent Host, `system history` lists the commands of this session (it is never written to disk) and `system clear` clears the screen.
+On supported Server, Linux Agent and macOS Agent CLI sessions, `system history` lists the current session commands (never written to disk) and `system clear` clears the screen. Windows Agent does not provide these two commands.
 
 **Documented automation options:** `system diagnostics --json`, `--verbose`, `--quiet`; `system support-bundle --output <PATH>`; `set managed-host-group <GROUP> --description <TEXT>`. These explicitly supported options do not grant additional authority or bypass confirmations. Enrollment remains guided without GNU options. Declining policy reset returns nonzero for all three policy families.
 
@@ -959,8 +961,8 @@ available on every `show` command, `system version`, `system revisions`,
 answer with text and an exit code only. For `test remote-access`, `test internet-access` and
 `test ai-access`, exit code 0 says that the policy was evaluated, also when the result is DENY;
 read the result from the text. Windows Agents have no `--json`; the same
-facts are on the Server (`show agents --json`, `show remote-services --json`). There, `--yes`
-answers `system apply configuration`, `system uninstall` and `unset remote-service`.
+facts are on the Server (`show managed-hosts --json`, `show managed-services --json`). There, `--yes`
+answers `system apply configuration`, `system uninstall`, `unset remote-service`, `unset mcp-server purge`, and `unset managed-host-group`.
 
 ```json
 {"schema": "drlink.cli/v1", "command": "show network-object office", "role": "server",
@@ -983,6 +985,7 @@ answers with yes. Inherited environment variables never do. `system restore`,
 | 0 | Done, or answered |
 | 1 | Refused or failed: wrong role, not found, not confirmed, not possible now |
 | 2 | Not a valid command: unknown word, missing or extra argument, unknown option |
+| 130 | Interrupted by the operator (SIGINT) |
 | 3 | `system update rollback` only: the return failed and the running release was recovered |
 | 4 | `system update rollback` only: the recovery failed as well; the output names the actual state |
 

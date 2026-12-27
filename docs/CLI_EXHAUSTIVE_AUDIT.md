@@ -567,7 +567,7 @@ A prior audit report may be used to select regression targets, but it never coun
 
 ## Pending IE/AP audit delta
 
-Current fixed-entry assertions apply to the no-proxy default; after implementing the owner-approved proxy-selected exception, qualify the native downloader option, eight-character locator, local auth input, secret-safe outputs, Agent-only set/show/unset proxy, invalid inputs and persisted route. Do not broaden normal Internet Access rules. Retain current installed-product oracle until implementation and update affected tests/catalog together.
+The fixed-entry assertions apply to the no-proxy default; source-integrated proxy selection uses the native downloader option, eight-character locator, local authentication input, secret-safe outputs, Agent-only set/show/unset proxy, invalid-input handling and persisted route. Qualify these paths on supported installed platforms. Do not broaden normal Internet Access rules; reconcile tests and catalog against the current source.
 
 ## UEI surface audit delta (target)
 

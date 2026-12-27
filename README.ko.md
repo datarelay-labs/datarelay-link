@@ -137,7 +137,7 @@ sudo drlink
 | **Server** | Managed Hosts, Network/Service/Permission Object·Group, Access Policy, Internet Access, AI Access / AI Identity, Server ConfigurationBundle |
 | **Agent Host** | 해당 Agent의 local lifecycle과 소유 Remote Service, Agent ConfigurationBundle |
 
-Remote Service mutation은 소유 Agent Host에서만 수행됩니다. Server의 Remote Service 설정 조회는 read-only입니다. destination이 다른 host이면 현재 Agent Host가 Relay Host가 됩니다.
+Remote Service는 소유 Agent Host에서 직접 변경하거나 Server의 `set managed-host <HOST> remote-service ...` 요청으로 변경할 수 있습니다. Server의 직접 조회는 read-only이며, 다른 Host가 destination이면 현재 Agent Host가 Relay Host가 됩니다.
 
 ## 안전한 빠른 시작 / discovery
 
@@ -363,14 +363,14 @@ automatic firewall / DNS management
 
 통제 조건과 쉬운 요약은 [LICENSE](LICENSE)와 [LICENSING.md](LICENSING.md)를 참고하십시오.
 
-## 제한망 Agent 설치 개선 계획 (미구현)
+## 제한망 Agent 설치와 고객 Proxy (구현됨; 설치 자격 검증 대기)
 
-기존 Controlled Egress를 재사용하여 Enrollment/Agent 인증 기반의 일시적 설치·업데이트 다운로드만 허용하고, 고객 Proxy 설정은 해당 Agent에만 적용합니다. 기존 OS 패키지 관리자가 의존성을 처리하며 신규 Proxy 엔진, 패키지 Catalog, Mirror, Cache 또는 신규 공개 포트는 추가하지 않습니다. Direct 및 Single-443 공통 적용 예정입니다. [로드맵](docs/DATA_RELAY_ROADMAP.md), [설치 문서](docs/INSTALLATION.md) 참고.
+기존 Controlled Egress를 통해 Enrollment/Agent 인증 기반의 일시적 설치·업데이트 다운로드만 허용하고 고객 Proxy 설정은 해당 Agent에만 적용합니다. 기존 OS 패키지 관리자가 의존성을 처리하며 신규 Proxy 엔진, 패키지 Catalog, Mirror, Cache 또는 공개 포트는 추가하지 않습니다. Direct 및 Single-443에 구현되어 있으며 설치된 제품과 제한망 수용 검증은 별도 자격 확인 단계입니다. [로드맵](docs/DATA_RELAY_ROADMAP.md), [설치 문서](docs/INSTALLATION.md) 참고.
 
 ## Native Runtime 아키텍처 개선 로드맵 (확장)
 
-[NRA-0~6 통합 로드맵](docs/DATA_RELAY_ROADMAP.md)은 1차 Rust Egress/MCP/POSIX 런타임 구현과 개발 패키지 `c1414072`를 보존한다. 추가 Rust 전환 대상은 Egress 연결 수립, Management API Transport, Agent 통신, File/Process Worker, FRP Access Plugin Transport이다. Python은 CLI·인증·정책·SQLite·Nonce·감사 단일 권위를 유지하고 공식 FRP(Go), Shell/PowerShell 설치·복구와 Windows Job Object는 유지한다. Grant Relay 및 Windows Executor 전면 재작성은 조건부 검토 대상이다. 추가 구현을 모두 통합한 뒤 패키징·기능/보안/성능 테스트와 튜닝을 일괄 수행한다. 기존 공개 계약, 신뢰/권한, 롤백, 동일 HEAD Full Real E2E 2회 조건은 변경하지 않는다. 현재 설치 기능 또는 성능 검증 완료를 주장하지 않는다.
+[NRA-0~6 통합 로드맵](docs/DATA_RELAY_ROADMAP.md)은 1차 Rust Egress/MCP/POSIX 런타임 구현과 개발 패키지 `c1414072`를 보존한다. 선택된 Rust 통합 구현은 승인된 하이브리드 경계에서 완료되었다. Python은 CLI·인증·정책·SQLite·Nonce·감사 단일 권위를 유지하고 공식 FRP(Go), 기존 설치·복구와 Windows Job Object를 유지한다. NRA-5A/4B는 CLOSED/RETAIN이다. 패키징·기능/보안/성능 검증과 설치 제품 자격 확인은 남아 있다. 기존 공개 계약, 신뢰/권한, 롤백, 동일 HEAD Full Real E2E 2회 조건은 변경하지 않는다. 현재 설치 기능 또는 성능 검증 완료를 주장하지 않는다.
 
-## 통합 실행 신원 (UEI, 개발 예정)
+## 통합 실행 신원 (UEI, 소스 구현 완료; 설치 자격 검증 대기)
 
-2026-12-16 결정에 따라 Server-self와 Managed Host는 기존 AI Access를 재사용하며 호스트별 기존 OS 기본 실행 계정을 한 번 설정하고, 필요한 경우에만 추가 계정을 선택합니다. 일반 AI 작업마다 계정 지정이나 추가 승인을 요구하지 않습니다. 신규 모델 미설정 또는 미지원 시 AI 실행은 차단되며 Remote Access와 Internet Access는 유지합니다. root/SYSTEM 자동 실행은 허용하지 않습니다. Link는 IAM/PAM/PEDM이 아니며 일반 Shell은 선택된 OS 계정의 실제 권한을 사용합니다. 아직 설치 환경에서 검증된 기능이 아닙니다. [제품 명세](docs/PRODUCT_MASTER.md), [로드맵](docs/DATA_RELAY_ROADMAP.md) 참조.
+2026-12-16 결정에 따라 Server-self와 Managed Host는 기존 AI Access를 재사용하며 호스트별 기존 OS 기본 실행 계정을 한 번 설정하고, 필요한 경우에만 추가 계정을 선택합니다. 일반 AI 작업마다 계정 지정이나 추가 승인을 요구하지 않습니다. 신규 모델 미설정 또는 미지원 시 AI 실행은 차단되며 Remote Access와 Internet Access는 유지합니다. root/SYSTEM 자동 실행은 허용하지 않습니다. Link는 IAM/PAM/PEDM이 아니며 일반 Shell은 선택된 OS 계정의 실제 권한을 사용합니다. 소스 구현은 통합되었으며 지원 플랫폼 설치와 전체 표면 자격 검증은 남아 있습니다. [제품 명세](docs/PRODUCT_MASTER.md), [로드맵](docs/DATA_RELAY_ROADMAP.md) 참조.

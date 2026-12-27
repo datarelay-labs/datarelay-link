@@ -94,7 +94,7 @@ it does not rewrite or delete them.
 Managed Host Async Jobs default to a 3,600-second execution deadline and cannot
 exceed 86,400 seconds. The Server-wide cap is stored as
 `managed_job_timeout_cap_seconds` in `/etc/drlink/config.json` and managed with
-`frp-server-set managed-job-timeout-cap <1..86400>`; when absent, it inherits
+`sudo /usr/local/lib/drlink/frp-server-set managed-job-timeout-cap <1..86400>`; when absent, it inherits
 the 86,400-second hard maximum. Each Agent may set its local cap through its
 service environment variable `DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS` (default
 86,400). A matching AI Access Rule may set a narrower `job-timeout` cap. A
@@ -311,4 +311,4 @@ Use `RELEASE_VALIDATION.md` and the exact release checklist for candidate qualif
 
 ## Command execution on a host
 
-Enrollment and connectivity do not depend on it. Commands of an AI Identity run on a host only after its owner has approved an account there. An installation on a terminal asks for it as its last step and recommends the ordinary account that ran the installation, with its home directory; `Set up later` leaves it out. Without a terminal nothing is asked and nothing is approved. `sudo drlink system execution` asks the same at any time; an administrator account, several accounts and other directories are under Advanced. On Windows the command is `drlink system execution configure`. An approval stays through updates and restarts. Without an approval only AI execution is refused. `sudo drlink system execution status` shows what is approved, and `sudo drlink system execution withdraw` takes it back.
+Enrollment and connectivity do not depend on it. Commands of an AI Identity run on a host only after its owner has approved an account there. A Linux installation on a terminal asks for it as its last step and recommends the ordinary account that ran the installation, with its home directory; `Set up later` leaves it out. Without a terminal nothing is asked and nothing is approved. On Linux, `sudo drlink system execution` opens the same setup at any time; an administrator account, several accounts and other directories are under Advanced. This version does not support AI command execution on macOS Agent Hosts. On Windows the command is `drlink system execution configure`. An approval stays through updates and restarts. Without an approval only AI execution is refused. `sudo drlink system execution status` shows what is approved, and `sudo drlink system execution withdraw` takes it back.

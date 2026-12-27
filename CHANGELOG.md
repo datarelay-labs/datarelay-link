@@ -156,9 +156,9 @@ Unified Execution Identity supersedes the historical Server-self-only account-se
   ConfigurationBundle). Stored in UTC, admission-only, evaluated per new authorization including queued AI
   jobs, retained when expired, audited without flooding. No new command, menu or resource.
 
-### Planned follow-on (not implemented or released)
+### Source-integrated follow-on (qualification and release evidence open)
 
-- Rust Native Universal MCP Bridge & Server for ChatGPT Web, Claude Web, Claude Code and Codex only. See [DL-9 UMCP-1–7](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). The candidate on draft PR #332 retires the obsolete Python public Server paths; acceptance still requires actual four-client parity and state-preserving upgrade/rollback evidence. Current Control Plane, Agent and relay contracts are preserved. This is not a new version or support claim.
+- Rust Native Universal MCP Bridge & Server source for ChatGPT Web, Claude Web, Claude Code and Codex only. See [DL-9 UMCP-1–7](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30). Actual four-client parity and state-preserving upgrade/rollback qualification remain open. Current Control Plane, Agent and relay contracts are preserved; source integration is not installed or release qualification.
 
 ## 2.4.0 — development target
 
@@ -193,7 +193,7 @@ v2.4.0 remains a development target. The following is approved architecture scop
 - Public terminology is frozen around Managed Host, Network/Service/Permission Objects and Groups, AI Identity, Remote Service, Remote Access, Internet Access, and AI Access.
 - Remote Access starts with No Policy / No Rules and ALLOW; Internet Access and AI Access start DENY. BLACKLIST is Remote Access only; WHITELIST permits matching enabled Rules and denies unmatched traffic.
 - Rules are not ordered and do not carry per-rule ALLOW/DENY actions; Policy Reset and Enforcement disable/enable have explicit semantics.
-- Remote Service mutation is Agent Host-local; Server-side Remote Service inspection is read-only for configuration.
+- Remote Services can be changed on the owning Agent Host or by a Server-side Managed Host request; direct Server inspection remains read-only.
 - Internet Access source selectors may include Managed Hosts; destinations reject Managed Hosts directly or through a Network Group containing one.
 - Fixed TCP endpoint allocation uses a separate implementation-managed port pool and does not create a separate policy hierarchy.
 - Canonical guided Server CLI root becomes Managed Hosts / Network Objects / Service Objects / Remote Access / Internet Access / AI Access / System / Help / Exit.

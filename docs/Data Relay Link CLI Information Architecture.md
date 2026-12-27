@@ -16,7 +16,7 @@ This document is derived from the v2.4 CLI Master. If this document, older scree
 
 The previous intermediate model based on `Clients / Objects / Published Services / Service Presets / ordered ALLOW-DENY rulebases / AI Principals` is superseded and is not the v2.4 public CLI contract.
 
-The planned [Rust Native Universal MCP candidate](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) retains the same MCP Server Settings, AI Identity and AI Access navigation. ChatGPT Web, Claude Web, Claude Code and Codex are the only target clients; use one common connection workflow rather than separate client-specific menu trees. Automation authentication remains separately scoped. This does not change the current CLI grammar or assert installed client support.
+The source-integrated [Rust Native Universal MCP service](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) retains the same MCP Server Settings, AI Identity and AI Access navigation. ChatGPT Web, Claude Web, Claude Code and Codex are the target clients; use one common connection workflow rather than separate client-specific menu trees. Automation authentication remains separately scoped. Installed and actual-client qualification remains open.
 
 ## 2. Core mental model
 

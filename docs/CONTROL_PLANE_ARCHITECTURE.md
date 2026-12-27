@@ -127,7 +127,7 @@ Canonical sentence for network policy timing:
 
 > **Policy changes apply immediately to new connections.**
 
-For AI operations, each new MCP tool invocation is authorized against the current policy revision. An unrelated policy edit does not implicitly kill a command that was already running; loss of a tracked native Server job's effective grant follows the native execution cancellation contract.
+For AI operations, each new MCP tool invocation is authorized against the current policy revision. An unrelated policy edit does not implicitly kill a command that was already running; a job that loses its effective grant is stopped under the native execution cancellation contract.
 
 ## 3. Product planes
 
@@ -168,7 +168,7 @@ The database owns durable identity, relationships, policy, revision metadata, an
 
 Delayed operations that cross an authorization/use boundary carry immutable typed IDs and the admitted `row_version` of each dependency. `drlink_references.capture_references()` records these snapshots, `references_of()` provides the shared incoming-dependency inventory for deletion checks, and `revalidate_at_use()` checks the snapshot inside the same SQLite write transaction as the state transition or effect. A missing, unknown, malformed, or changed reference fails closed. Deletion paths retain their resource-specific reference listings and repeat the shared integrity check at the write boundary.
 
-Queued MCP Bridge operations re-evaluate the current AI Access policy and then revalidate captured policy, identity, endpoint, Rule, and referenced Object/Group/Permission versions immediately before claim. Managed Host Groups are backed by the signed client registry rather than SQLite rows; their membership is checked by the same current-policy evaluation at claim, not represented as a fabricated SQLite row version. A policy edit does not terminate an already-running command. Pre-snapshot Bridge jobs with the old `{operand}` authorization context remain compatible: they receive current-policy authorization at claim but have no historical row-version snapshot to compare. Low-level direct queue callers that omit authorization context retain their existing internal queue contract; the MCP Bridge never uses that path. New Bridge dispatches always include the typed snapshot.
+Queued MCP Bridge operations re-evaluate the current AI Access policy and then revalidate captured policy, identity, endpoint, Rule, and referenced Object/Group/Permission versions immediately before claim. Managed Host Groups are backed by the signed client registry rather than SQLite rows; their membership is checked by the same current-policy evaluation at claim, not represented as a fabricated SQLite row version. When a policy edit withdraws authorization from a running Managed Host job, the Server asks that job and its descendants to stop; unaffected jobs continue. Pre-snapshot Bridge jobs with the old `{operand}` authorization context remain compatible: they receive current-policy authorization at claim but have no historical row-version snapshot to compare. Low-level direct queue callers that omit authorization context retain their existing internal queue contract; the MCP Bridge never uses that path. New Bridge dispatches always include the typed snapshot.
 
 Recommended SQLite settings:
 
@@ -819,7 +819,7 @@ read current state + row_version
 → verify active revision
 ```
 
-If compilation or activation fails, the database remains authoritative but system health must report the generation mismatch and enforcement must fail closed for affected policy paths.
+If compilation fails before commit, the transaction rolls back and the previous authoritative state remains. If activation or active-revision verification fails after commit, the committed database remains authoritative, health reports the generation mismatch, and enforcement fails closed for affected policy paths until reconciliation.
 
 ### 31.1 Configuration ingestion and shared Change Plan
 

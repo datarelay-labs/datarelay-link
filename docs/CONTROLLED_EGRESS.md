@@ -66,7 +66,7 @@ Applications that use an application-specific standard proxy setting may use tha
 
 A per-command proxy override such as `curl -x ...` is useful for diagnostics, but it is not sufficient evidence that the protected-host user workflow works as designed.
 
-### 2.2 Planned installation/update use of the existing engine (owner 2026-12-11)
+### 2.2 Implemented installation/update use of the existing engine (qualification open)
 
 Keep the base agentless HTTP/HTTPS product and its source selectors unchanged. The Agent installer must reuse the same Egress engine when external dependencies are needed in either deployment mode through a separately authenticated, time-bounded installation grant. Before Agent installation, the valid Bootstrap/Enrollment flow obtains this grant; an installed Agent update uses its existing authenticated identity. Grant scope is installation repository FQDN/port and lifetime only; no package-by-package engine. Ordinary source-IP rules, user policy and default DENY are not relaxed, and shared NAT/customer Proxy IP is never sufficient to identify a grant holder. Existing FQDN, SNI/CONNECT, DNS, SSRF and revalidation protections apply. HTTPS CONNECT does not prove file/package purpose; destination restrictions and short lifetime bound this deliberate limitation.
 
@@ -93,18 +93,17 @@ A grant is a record of its own, in `install-grants.json` (mode `0600`) beside th
 
 The installer and the update run their package manager steps through the Agent-side helper (`frp_client_install_grant_run`): it opens a grant, runs one command with the endpoint as its process environment, and closes the grant. Without a grant the step is refused; there is no direct download.
 
-The Agent uses the grant only for installer-owned download processes: the response carries the Server's existing Egress listener endpoint, which is applied as process environment for those commands and nothing else. No OS-wide proxy setting is written, the endpoint never carries credentials, and a refused or unusable grant stops the download instead of falling back to a direct route.
+The Agent uses the grant only for installer-owned download processes. The signed management HTTPS response provides a short-lived session secret and the allowed repository endpoints; the installer helper relays each package-manager request through the configured management HTTPS address. It does not use an Egress listener endpoint or change OS-wide proxy settings. The session secret is not placed in the URL, and a refused or unusable grant stops the download instead of falling back to a direct route.
 
 #### Installation grant store lock
 
 Grant record reads and read-modify-write operations share one private lock across
 Server workers. Waiting to acquire it is bounded to 10 seconds; this is not a
 maximum hold duration. Once acquired, the lock covers local grant-store I/O and
-the corresponding Internet Access database changes or cleanup. Opening a grant
+grant cleanup only; installation grants do not change Internet Access policy. Opening a grant
 accepts at most eight repository endpoints, and the critical section makes no
 network calls. SQLite busy waits are bounded to 5 seconds per database lock
-acquisition. There is no separate hard wall-clock hold deadline: releasing a
-lock while policy and grant records are being changed would be unsafe, and OS
+acquisition. There is no separate hard wall-clock hold deadline, and OS
 scheduling or storage stalls can extend the hold.
 
 A lock-file symlink or unsafe path is refused. Temporary resource pressure while

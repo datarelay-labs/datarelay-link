@@ -93,9 +93,6 @@ DOC_COMMAND_EXCEPTIONS = {
     ("WINDOWS_CLIENT.md", "system update engine -Check"): "switch of the Windows program",
     ("RELEASE_VALIDATION.md", "system service"): "a level of qualification, not a command",
     ("TROUBLESHOOTING.md", "show permission-object ... references"): "the text says that it does not exist",
-    # Not right: the document is wrong and is being corrected; these two lines go with the correction.
-    ("CLI_REFERENCE.md", "show agents --json"): "DEFECT: the Server has show managed-hosts",
-    ("CLI_REFERENCE.md", "show remote-services --json"): "DEFECT: the Server has show managed-services",
 }
 _COMMAND_LINE = re.compile(r"(?:show|set|unset|test|system)(?:\s|$)")
 _FENCE = re.compile(r"^[ \t]*```[^\n]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

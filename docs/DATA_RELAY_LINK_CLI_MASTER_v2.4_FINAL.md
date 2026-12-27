@@ -555,7 +555,7 @@ All guided surfaces — the `drlink` Server and Agent menus, the legacy Agent me
 | Key | Meaning |
 |---|---|
 | `?` | Context help for the **current** menu or Wizard step. The operator stays where they are; no value is consumed and no state changes. |
-| `0` | Go back to the previous menu. In a Wizard step or a text prompt, `0` cancels the current entry (`c` / `cancel` also work in Wizards); nothing is applied. |
+| `0` | Go back to the previous menu. In a Wizard, `0` goes to the previous step when one exists; at the first step it cancels the Wizard. `c` / `cancel` always cancel. In a text prompt, `0` cancels the current entry; nothing is applied. |
 | top-level menu `0` | There is no previous menu. The CLI says so ("this is the top menu, enter N to exit") and stays; it never exits silently. |
 | empty line | The documented default in a prompt that shows `[default]`. Without a default a Wizard asks the question again; any other text prompt cancels. |
 
@@ -564,7 +564,7 @@ Agent menus — shows help for that step on `?` ("Current step: <step name>") an
 it. A numbered step accepts only the listed numbers and answers anything else with
 `ERROR: select 1-N (? for help, 0 to cancel)`; it never falls back to a default
 silently. A yes/no step accepts only `y`, `yes`, `n` or `no` (an empty line uses the
-default shown in `[ ]`). `0` cancels with `Cancelled. No changes were applied.`.
+default shown in `[ ]`). `0` goes back one step when possible; at the first step it cancels with `Cancelled. No changes were applied.`. `c` / `cancel` always cancel.
 End of input (Ctrl-D) inside a Wizard says `End of input. Cancelled.` and `No changes were applied.`; at a menu it says `End of input. Leaving the menu.` once and exits with
 status 0.
 
@@ -1604,10 +1604,10 @@ Name        : ssh-access
 Destination : ubuntu-prod
 Service     : ssh
 Status      : HEALTHY
-Endpoint    : drlink.example:6101
+Endpoint    : drlink.example:6001
 
 Connection:
-  ssh -p 6101 user@drlink.example
+  ssh -p 6001 user@drlink.example
 ```
 
 one-shot CLI in Agent context:
@@ -1986,7 +1986,7 @@ Destination : internal-db
 Relay Host  : branch-gateway
 Service     : postgres
 Status      : DEGRADED
-Endpoint    : drlink.example:6102
+Endpoint    : drlink.example:6002
 
 Reason:
   Destination is currently unreachable from Relay Host.
@@ -2347,7 +2347,7 @@ Remote Services
 ===============
 
 NAME         DESTINATION   SERVICE   ENDPOINT                 STATUS
-ssh-access   ubuntu-prod   ssh       drlink.example:6101      HEALTHY
+ssh-access   ubuntu-prod   ssh       drlink.example:6001      HEALTHY
 ```
 
 Relay example:
@@ -2358,7 +2358,7 @@ show managed-host branch-gateway remote-services
 
 ```text
 NAME                  DESTINATION   SERVICE    ENDPOINT                 STATUS
-internal-db-postgres  internal-db   postgres   drlink.example:6102      DEGRADED
+internal-db-postgres  internal-db   postgres   drlink.example:6002      DEGRADED
 ```
 
 The read commands remain read-only. Server-side operator mutations use:
@@ -2534,6 +2534,11 @@ status` after a runtime change.
 Agent Host local commands:
 
 ```text
+set proxy <URL|none>
+show proxy
+unset proxy
+system execution configure|status|withdraw
+system autostart
 show status
 show agent
 
@@ -2633,6 +2638,23 @@ A role error should not be reduced to an unexplained `Unknown command`.
 # 49. Server CLI reference
 
 All `show` commands, `system version`, `system revisions` and the certificate status commands take `--json` at the end.
+
+The public reference also includes these command families (the command catalog is the complete grammar):
+
+```text
+show managed-services
+set server publication-domain <FQDN>
+unset server publication-domain
+set server web-publishing enabled [review]
+set server web-publishing disabled
+set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]
+set managed-host <HOST> remote-service <NAME> move start publication port
+set managed-host <HOST> remote-service <NAME> move verify
+set managed-host <HOST> remote-service <NAME> move finish|cancel|recover
+show managed-host <HOST> remote-services moves
+system restore <FILE> withdraw-execution
+```
+
 A command that asks takes `--yes`, except the ones that ask only in a terminal (CLI Reference, Automation).
 A Rule takes `expires`, and an AI Access Rule also `job-timeout <SECONDS|inherit>`.
 
@@ -2771,7 +2793,7 @@ set mcp-server acme-directory <URL>
 
 Human invocation enters Guided Create/Edit unless a complete one-shot form is supplied. Bootstrap hostname inherits public hostname and retains the allocator HTTPS port unless explicitly configured; if both are unset, use the allocator HTTPS authority. Installer sources are automatic qualified Server-local artifacts. Server settings remain action-first under `set server ...` / `unset server ...`; the guided placement for ordinary Server settings is System → Server Settings. MCP Server Settings has its single guided entry under AI Access; explicit TLS intent is also under `set mcp-server <SETTING> <VALUE>`.
 
-A **Managed Host Group** is an inventory grouping for registered Managed Hosts and is not a **Network Group**. Network Groups are policy selectors built from Network Objects. Managed Host Group membership changes do not retire a host, alter Remote Services, reallocate public ports, or mutate Network Group policy state.
+A **Managed Host Group** is an inventory grouping for registered Managed Hosts and may be selected by AI Access Rules; membership is resolved for each access evaluation, so membership changes alter the Hosts reachable through those Rules. It is not a **Network Group**, which is a policy selector built from Network Objects. Membership changes do not retire a host, alter Remote Services, reallocate public ports, or mutate Network Group policy state.
 
 ---
 
@@ -4301,7 +4323,7 @@ Host address selects every Host at that address; choose an IP/CIDR Network
 Object explicitly for a range. Apply refuses changed definitions from the
 Review. Use a complete Host ID for follow-up commands when a name is ambiguous.
 
-**ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, or installer body in the customer command. It carries the SHA-256 of the script that it runs and, with a certificate of the private CA, the public key pin of the Server (revised 2026-12-24). All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
+**ZT-P0-CONTRACT-20260026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, or installer body in the customer command. It carries the SHA-256 of the script that it runs and, with a certificate of the private CA, the public key pin of the Server (revised 2026-12-24). All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
 
 Zero-Touch signed LAN targets must not be rewritten as `this-host`: use
 the same canonical Network Object/destination across Server and Agent.
@@ -4354,10 +4376,10 @@ Result:
 Remote Service activated.
 
 Status   : HEALTHY
-Endpoint : remote.example:6101
+Endpoint : remote.example:6001
 
 Connection:
-  ssh -p 6101 <username>@remote.example
+  ssh -p 6001 <username>@remote.example
 ```
 
 No Remote Access Policy exists yet:
@@ -4577,7 +4599,7 @@ Expected:
 Remote Service created.
 
 Status   : DEGRADED
-Endpoint : drlink.example:6102
+Endpoint : drlink.example:6002
 
 Reason:
   Destination is currently unreachable from Relay Host.
@@ -4595,7 +4617,7 @@ DEGRADED
 Endpoint stays:
 
 ```text
-drlink.example:6102
+drlink.example:6002
 ```
 
 ---
@@ -4679,7 +4701,7 @@ Existing:
 ```text
 Remote Service : ssh-access
 Service        : ssh
-Endpoint       : drlink.example:6101
+Endpoint       : drlink.example:6001
 ```
 
 User edits Service to:
@@ -5342,7 +5364,7 @@ Existing:
 
 ```text
 Remote Service : ssh-access
-Endpoint       : drlink.example:6101
+Endpoint       : drlink.example:6001
 Status         : HEALTHY
 ```
 
@@ -5352,7 +5374,7 @@ Expected:
 
 ```text
 Status         : DEGRADED
-Endpoint       : drlink.example:6101
+Endpoint       : drlink.example:6001
 Port reservation retained
 ```
 
@@ -5362,7 +5384,7 @@ Expected:
 
 ```text
 Status         : HEALTHY
-Endpoint       : drlink.example:6101
+Endpoint       : drlink.example:6001
 ```
 
 No operator action required.
@@ -5623,8 +5645,7 @@ Optional unique HTTPS origin:
 set remote-service portal destination this-host service https hostname portal.example.net enabled
 ```
 
-Enter `hostname none` to clear the hostname of a Port service. It is reached by that hostname plus its allocated port,
-and the backend terminates TLS. DNS and the certificate of the service are operator-managed. Names on TCP/443 are
+Enter `hostname none` clears the hostname from a Port service. A Port service is reached by its hostname plus its allocated port, and its backend terminates TLS. By contrast, a hostname-published HTTPS Service is reached by its FQDN on TCP/443 and uses the configured web-publishing TLS mode (Server termination by default); its HTTPS origin must pass the configured origin-trust check. DNS and backend certificates are operator-managed. Names on TCP/443 are
 served by web publishing (section 32.1). Applications that
 set parent-domain cookies or redirect to a fixed origin still need their own
 base-URL configuration.

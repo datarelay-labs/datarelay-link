@@ -27,7 +27,7 @@ Remote Service alias and is not the Private CA / FRP control identity. See
 The addresses `203.0.113.10` and `192.0.2.50` are documentation-only (RFC 5737).
 
 
-> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) adds native Egress connection setup, Management API, Agent communication and FRP Access transport without changing Direct or Enterprise single-443 public endpoints, TLS roles, configured CA/SNI, customer proxy or official FRP. Native Grant Relay transport remains conditional (NRA-5A); no extra public listener or direct download fallback. First-batch c1414072 is development evidence, not installed activation. Implement all selected runtime paths before integrated native deployment qualification.
+> **Native Runtime status:** The [NRA roadmap](DATA_RELAY_ROADMAP.md) records the selected source integrations at their approved hybrid boundaries. NRA-5A and NRA-4B are CLOSED/RETAIN. Direct and Enterprise single-443 public endpoints, TLS roles, configured CA/SNI, customer proxy and official FRP remain unchanged. Packaging, performance and installed qualification remain open.
 
 ## Why single-443 exists
 
@@ -95,11 +95,9 @@ allocator HTTPS                  FRP control over WSS
                           TCP/6000-6098 services
 ```
 
-Public inbound: **TCP/443** (allocator HTTPS + FRP control over WSS) and
-**TCP/6000-6098** (Remote Services). The allocator backend (default 6099)
-and FRP control backend (default 7000) must not be published.
+Public inbound: **TCP/443** (allocator HTTPS + FRP control over WSS), **TCP/80** (hostname publishing / HTTP-01), **TCP/6000-6098** (Remote Services), and **TCP/6200-6299** (Fixed TCP). TCP/6102 is needed only by hosts using Internet Access through this Server. The allocator backend (default 6099) and FRP control backend (default 7000) must not be published.
 
-For AI Access, the single443 frontend also routes the configured public MCP TLS hostname to the MCP Server on loopback; see [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Direct mode cannot expose public MCP through its FRP control listener. The planned Rust-native MCP service changes the loopback backend only, not public hostname, certificate lifecycle, FRP/WSS, allocator or unrelated virtual hosts. Verify those paths and certificate selection together during UMCP upgrade and rollback.
+For AI Access, the single443 frontend also routes the configured public MCP TLS hostname to the MCP Server on loopback; see [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Direct mode cannot expose public MCP through its FRP control listener. The source-integrated Rust-native MCP service changes the loopback backend only, not public hostname, certificate lifecycle, FRP/WSS, allocator or unrelated virtual hosts; installed and four-client qualification remain open. Verify those paths and certificate selection together during UMCP upgrade and rollback.
 
 Non-interactive:
 
