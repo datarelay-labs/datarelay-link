@@ -30,6 +30,16 @@ def unix_response(installed="NO", source=None, paths=(), active=False):
 
 
 class LabReadinessSupportingTests(unittest.TestCase):
+    def test_linux_cleanroom_probe_covers_installed_runtime_files_and_units(self):
+        probe = lab.UNIX_READ_ONLY
+        self.assertIn("/usr/local/lib/drlink", probe)
+        for unit in ("drlink-ai-agent.service", "drlink-web-client.service",
+                     "drlink-lifecycle.service", "drlink-access.service",
+                     "drlink-egress.service", "drlink-tcp-egress.service",
+                     "drlink-frontend.service", "drlink-mcp-bridge.service"):
+            self.assertIn(unit, probe)
+        self.assertIn("systemctl show", probe)
+
     def test_valid_assigned_host_set_and_invalid_alias_fails_closed(self):
         self.assertFalse(lab.verify_manifest({"hosts": [host()]}))
         for alias in ("frp-e2e-macos",
