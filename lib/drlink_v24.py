@@ -8647,15 +8647,6 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
     from drlink_mgmt_sync import _require_managed_host
     from drlink_upgrade_reconcile import resolve_authoritative_remote_target
 
-    if new_objects:
-        def both():
-            with plane.batch():
-                create_new_objects(plane, new_objects)
-                return queue_managed_remote_service(
-                    plane, host, name, destination=destination, service=service, enabled=enabled,
-                    public_hostname=public_hostname, delete=delete, expected_definition=expected_definition)
-        return plane._mutate("set managed-host remote-service %s" % name, "new objects and Remote Service request", both)
-
     if detect_cli_role(plane.root) == "agent":
         raise ControlPlaneError(role_error_server_resource("Managed Host Remote Services"))
     name = validate_public_name(name, "Remote Service name")
@@ -8664,6 +8655,8 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
 
     def write():
         nonlocal name
+        if new_objects:
+            create_new_objects(plane, new_objects)
         _require_managed_host(plane, client_id)
         _expire_managed_requests(plane, client_id)
         stored = plane.conn.execute("SELECT name,publication_mode FROM published_services WHERE client_id=? "
