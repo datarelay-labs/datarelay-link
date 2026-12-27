@@ -106,10 +106,23 @@ class Concurrency(unittest.TestCase):
     def test_places_are_kept_for_stopping_a_job(self):
         ordinary = agent.SHORT_WORKERS - agent.SHORT_WORKERS_FOR_FOLLOW_UPS
         self.run_jobs(*("slow%d" % i for i in range(ordinary)), "read")
-        self.assertEqual(self.done, [("read", True)], "without a place the claim loop works itself")
         self.run_jobs("stop")
         self.wait_for("stop")
-        self.assertFalse(dict(self.done)["stop"])
+        # The claim loop alone receives the next request to stop a job, so it never works itself.
+        self.assertNotIn("read", dict(self.done))
+        self.release.set()
+        self.wait_for("read")
+        self.assertNotIn(True, dict(self.done).values())
+
+    def test_a_request_to_stop_passes_the_attempts_that_wait(self):
+        self.run_jobs(*("slow%d" % i for i in range(agent.SHORT_WORKERS)), "read")
+        with self.loop._short_lock:
+            self.loop._short_waiting.append({"id": "stop", "execution": {"continuation": {}}})
+            self.assertEqual(self.loop._next_short_attempt()["id"], "stop")
+            self.assertIsNone(self.loop._next_short_attempt())
+        self.release.set()
+        self.wait_for("read")
+        self.assertFalse(self.loop._short_waiting)
 
     def test_a_worker_is_used_again(self):
         for index in range(20):

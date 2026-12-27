@@ -313,6 +313,17 @@ class FullControlRuntimeTests(unittest.TestCase):
         with self.assertRaises(full.FullControlDenied):
             full.execute_file_action("read_file", {"path": "/etc/passwd"}, self.patterns)
 
+    def test_the_reason_of_a_failed_file_operation_reaches_the_caller(self):
+        import struct
+        account=mock.Mock(roots=("/",))
+        for code,reason in ((-9,"no space is left"),(-10,"read-only"),(-11,"name is too long"),(-1,"cannot be opened safely")):
+            answer=b"DRF1"+struct.pack("!i",code)+b"\0"
+            with self.subTest(code=code),patch.object(full,"_capture_file_worker",return_value=(answer,False)), \
+                    patch.object(full,"allowed_path"),self.assertRaisesRegex(full.FullControlDenied,reason) as refused:
+                full._execute_native_file_action(Path("/worker"),"write_file",
+                    {"path":str(self.root/"new/file"),"content":"x"},self.patterns,account)
+            self.assertNotIn(str(self.root),str(refused.exception))
+
     def test_native_file_worker_and_process_read_skip_python_interpreter(self):
         binary=full._native_file_worker()
         if binary is None:
@@ -826,6 +837,18 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         self.bridge._native_full.profile_reader=lambda:None
         self.assertTrue(self.bridge.call_tool(self.principal,"server_run",args).get("isError"))
         print("UEI Server-self: public Bridge, selected UID, literal argv, file operations, durable reopen, stdin/EOF, stop, owner/rule/profile denial PASS",flush=True)
+
+    def test_a_file_operation_ends_when_its_approval_is_withdrawn(self):
+        runtime=full.NativeServerRuntime(supervisor=mock.Mock(),profile_reader=lambda:{},policy_root=str(self.root))
+        seen={}
+        with patch.object(runtime,"_binding",return_value=("account",{"patterns":["/**"]})), \
+                patch.object(runtime,"_current",return_value=True) as current, \
+                patch.object(full,"execute_account_file_action",side_effect=lambda *_args,**kwargs:seen.update(kwargs)):
+            runtime.file_action("owner","write_file",{"path":"/x","content":""},["/**"],
+                                account_name="a",grant_rule="r",grant_evidence={})
+            self.assertTrue(seen["authority_check"]())
+            current.return_value=False
+            self.assertFalse(seen["authority_check"]())
 
     def test_a_command_may_remove_the_directory_it_started_in(self):
         import drlink_v24 as v24

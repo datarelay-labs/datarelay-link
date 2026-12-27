@@ -36,7 +36,7 @@ from typing import Any
 LIBRARY = Path(__file__).resolve().parent
 if str(LIBRARY) not in sys.path:
     sys.path.insert(0, str(LIBRARY))
-from drlink_ai_agent import (LocalFileNotFound, execute_local, prepare_native_file_path,
+from drlink_ai_agent import (LocalFileNotFound, LocalFileRefused, execute_local, prepare_native_file_path,
                              decode_file_content, native_file_result, process_list_result)
 
 _LOG = logging.getLogger(__name__)
@@ -1411,6 +1411,8 @@ def _execute_native_file_action(binary, action, arguments, patterns, account, ti
         return native_file_result(action,target,content,code,raw[9:],bool(raw[8]))
     except LocalFileNotFound:
         raise FullControlFileNotFound("File does not exist") from None
+    except LocalFileRefused as exc:
+        raise FullControlDenied("Native file operation failed: %s" % exc) from exc
     except (ControlPlaneError, OSError, ValueError) as exc:
         raise FullControlDenied("Native file operation denied by account or path policy") from exc
 
@@ -1713,11 +1715,11 @@ class NativeServerRuntime:
         exit_status=result["exit_status"]
         if exit_status is None and result.get("signal") is not None:
             exit_status=-result["signal"]
-        incomplete=result["state"] in ("UNKNOWN","OUTPUT_LIMIT")
+        incomplete=result["state"] in ("UNKNOWN","OUTPUT_LIMIT") or result["reason"]=="output_incomplete"
         return {"job_id":identifier,"state":"running" if active else "completed",
             "exit_status":exit_status,"timed_out":result["state"]=="TIMEOUT",
             "output_complete":not active and not incomplete,
-            "error":result["reason"] if incomplete else None,
+            "error":result["reason"] if incomplete else None,"reason":result["reason"],
             "stdout":self._page(result["stdout"],cursors[0]),"stderr":self._page(result["stderr"],cursors[1]),
             "execution_user":binding["account"],"cwd":binding["operand"],
             "fingerprint":record["fingerprint"][:16],
@@ -1747,7 +1749,8 @@ class NativeServerRuntime:
         if list(patterns)!=binding["patterns"] or not self._current(owner,binding):
             raise FullControlDenied("AI Access: Native Server file/process grant changed")
         return execute_account_file_action(account,action,arguments,patterns,timeout=30,
-                                           authority_deadline=time.monotonic()+30)
+                                           authority_deadline=time.monotonic()+30,
+                                           authority_check=lambda:self._current(owner,binding))
 
     def close(self):
         self.supervisor.shutdown_children()

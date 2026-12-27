@@ -389,6 +389,156 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         self.assertGreater(seen['authority_deadline']-time.monotonic(),2)
         self.assertGreater(seen['left'],2)
 
+    def test_uei_another_clock_on_this_host_refuses_nothing_and_adds_no_time(self):
+        """A host one second behind the Server refused every operation as "Execution authority expired"."""
+        import datetime as clock
+        import drlink_ai_agent as agent
+        import drlink_mcp_full_control as full
+        from unittest.mock import patch
+        self._file_jobs()
+        loop=AgentLoop(agent_root=self.agent_a_tmp,require_account_bound=True)
+        left,answers=[],[]
+        def run(_account,_capability,_arguments,_patterns,**kwargs):
+            left.append(kwargs['authority_deadline']-time.monotonic())
+            return {'done':True}
+        def attempt(offset,change=lambda job:None):
+            class Wall(clock.datetime):
+                @classmethod
+                def now(cls,tz=None):return clock.datetime.now(tz)+clock.timedelta(seconds=offset)
+            self.plane.enqueue_uei_job(principal_id=self.principal['id'],endpoint_object_id=self.plane.get_object(HOST_A)['id'],
+                client_id=MACHINE_A,capability='read_file',arguments={'path':str(self.agent_a_root/'hostname')})
+            left.clear();answers.clear()
+            with patch.object(agent,'datetime',Wall),patch.object(full,'execute_account_file_action',run), \
+                    patch.object(loop,'_complete',lambda _id,result,**_binding:answers.append(result)):
+                job,=loop._claim()
+                change(job)
+                loop._execute_claim(job)
+            return answers[0]
+        for offset in (0,-1,-2,-250,5,45,250):
+            with self.subTest(offset=offset):
+                self.assertEqual(attempt(offset),{'done':True})
+                self.assertGreater(left[0],20)
+                self.assertLessEqual(left[0],30)
+        # The time that the exchange took counts as used, whatever the clock says.
+        def slow(job):job['claim_time'].sent-=31
+        for offset in (0,-60,60):
+            self.assertIn('authority expired',attempt(offset,slow)['error'])
+            self.assertEqual(left,[])
+        # Nothing runs with a difference that the signed exchange would not accept either.
+        for offset,word in ((-400,'behind'),(400,'ahead of')):
+            answer=attempt(offset)
+            self.assertEqual(answer['result'],'DENY')
+            self.assertIn('clock of this Managed Host is 6 minutes '+word,answer['error'])
+            self.assertEqual(left,[])
+
+    def test_uei_a_command_without_an_ordinary_end_says_why(self):
+        profile,_jobs=self._file_jobs()
+        report={'version':1,'profile':profile,'worker':'native-job-v1'}
+        mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)
+        self.plane.enqueue_uei_job(principal_id=self.principal['id'],endpoint_object_id=self.plane.get_object(HOST_A)['id'],
+            client_id=MACHINE_A,capability='exec',arguments={'command':'true'})
+        job,=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)['jobs']
+        empty={'data_b64':'','next_cursor':0}
+        class Supervisor:
+            max_execution_seconds=86400
+            native_short_ready=owner_watchdog_ready=lambda self:True
+            input=lambda self,*_args,**_kwargs:None
+            def start(self,*_args,**_kwargs):return {'state':'RUNNING'}
+            def poll(self,*_args,**_kwargs):
+                return dict(self.end,signal=None,started_at=1,finished_at=2,stdout=empty,stderr=empty)
+        supervisor=Supervisor()
+        for state,reason,code,result,text in (
+                ('DONE',None,3,'ALLOW',None),
+                ('DONE','output_incomplete',0,'ALLOW','still held its output'),
+                ('OUTPUT_LIMIT','output_limit',None,'ERROR','more than 1 MiB'),
+                ('STOPPED','authority_revoked',None,'DENY','permission or approval'),
+                ('TIMEOUT','authority_expired',None,'TIMEOUT','job_start'),
+                ('UNKNOWN','native_owner_restarted',None,'ERROR','could not be confirmed')):
+            supervisor.end={'state':state,'reason':reason,'exit_status':code}
+            with self.subTest(state=state,reason=reason):
+                answer=AgentLoop(agent_root=self.agent_a_tmp,job_supervisor=supervisor)._execute_account_bound_operation(job)
+                self.assertEqual((answer['result'],answer['state'],answer['exit_status']),(result,state,code))
+                said=answer.get('error' if state!='DONE' else 'notice')
+                self.assertEqual(said,None) if text is None else self.assertIn(text,said)
+
+    def test_uei_a_job_refused_by_the_host_says_why_and_every_refusal_is_on_record(self):
+        profile,_jobs=self._file_jobs()
+        report={'version':1,'profile':profile,'worker':'native-job-v1'}
+        claim=lambda:mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)['jobs']
+        claim()
+        def call(tool,principal=None,**arguments):
+            answer=self.bridge.call_tool(principal or self.principal,tool,arguments)
+            return bool(answer.get('isError')),self._text(answer)
+        def start(**extra):
+            return call('job_start',endpoint=HOST_A,command='echo marker',**extra)
+        def last():
+            return dict(self.plane.conn.execute('SELECT * FROM ai_activity ORDER BY rowid DESC').fetchone())
+        def refused_on_host(answer):
+            failed,text=start(execution_timeout=30)
+            self.assertFalse(failed,text)
+            job_id=json.loads(text)['job_id'];job,=claim()
+            mgmt.complete_ai_job_on_server(root=self.agent_a_tmp,job_id=job['id'],result=answer,
+                claim_token=job['claim_token'],attempt_id=job['attempt_id'])
+            return job_id
+        cause='execution_timeout 30 exceeds the limit of this Managed Host (10 seconds)'
+        job_id=refused_on_host({'result':'DENY','error':cause})
+        for tool,extra in (('job_poll',{}),('job_input',{'eof':True}),('job_stop',{})):
+            with self.subTest(tool=tool):
+                failed,text=call(tool,job_id=job_id,**extra)
+                self.assertTrue(failed)
+                self.assertEqual((json.loads(text)['state'],json.loads(text)['error']),('REJECTED',cause))
+                self.assertEqual((last()['result'],last()['execution_state']),('DENY','rejected'))
+        self.assertEqual(self.plane.conn.execute('SELECT terminal_state FROM managed_job_reservations WHERE job_id=?',
+                                                 (job_id,)).fetchone()[0],'REJECTED')
+        # An error leaves open whether it started. Only the host knows, by its record.
+        job_id=refused_on_host({'result':'ERROR','error':'no process could be started'})
+        with unittest.mock.patch.object(self.bridge,'_dispatch_endpoint',return_value=('x',{'result':'ERROR','error':'job not found'})):
+            failed,text=call('job_poll',job_id=job_id)
+        self.assertEqual((failed,json.loads(text)['state'],json.loads(text)['error']),(True,'REJECTED','no process could be started'))
+        # Refusals on the Server itself.
+        def refused(outcome,text,operand):
+            self.assertTrue(outcome[0]);self.assertIn(text,outcome[1])
+            row=last()
+            self.assertEqual((row['result'],row['endpoint_name'],row['capability']),('DENY',HOST_A,'exec'))
+            self.assertIn(operand,row['operand_summary']);self.assertIn(text,row['operand_summary'])
+        with unittest.mock.patch.object(self.bridge,'_server_job_timeout_cap',return_value=10):
+            refused(start(execution_timeout=30),'execution_timeout 30 exceeds effective cap 10 seconds (source: server)','echo marker')
+        refused(start(run_as='root'),'invalid job_start arguments','echo marker')
+        failed,text=start(execution_timeout=30);waiting=json.loads(text)['job_id']
+        refused(call('job_input',job_id=waiting,eof=True),'Job has not started','job_input')
+        refused(call('job_poll',job_id=waiting,wait_ms=-1),'wait_ms must be a non-negative integer','job_poll')
+        self.plane.set_ai_principal('stranger',enabled=True)
+        _verify(self.plane,'stranger')
+        stranger=self.plane.get_principal('stranger')
+        refused(call('job_start',stranger,endpoint=HOST_A,command='echo marker'),'No complete account-bound AI Access grant','echo marker')
+        self.assertEqual(last()['principal_name'],'stranger')
+
+    def test_the_audit_tells_permission_and_end_of_a_command_apart(self):
+        self._file_jobs()
+        for answer,expected in (
+                ({'result':'ALLOW','state':'DONE','exit_status':42,'fingerprint':'x'},('ALLOW','finished',42)),
+                ({'result':'ALLOW','exit_status':0,'fingerprint':'x'},('ALLOW','finished',0)),
+                ({'result':'TIMEOUT','state':'TIMEOUT','exit_status':None,'fingerprint':'x'},('TIMEOUT','timed_out',None)),
+                ({'result':'ERROR','state':'OUTPUT_LIMIT','exit_status':None,'fingerprint':'x'},('ERROR','output_limit',None)),
+                ({'result':'DENY','error':'refused'},('DENY','rejected',None)),
+                ({'result':'TIMEOUT','error':'agent did not complete the job'},('TIMEOUT','unknown',None))):
+            with self.subTest(answer=answer),unittest.mock.patch.object(self.bridge,'_dispatch_endpoint',return_value=('x',answer)):
+                self._call('exec',command='true')
+                row=self.plane.conn.execute('SELECT result,execution_state,exit_code FROM ai_activity ORDER BY rowid DESC').fetchone()
+                self.assertEqual(tuple(row),expected)
+        import drlink_mcp_bridge as bridge
+        for answer,expected in (
+                ({'state':'running','exit_status':None},('running',None)),
+                ({'state':'completed','exit_status':1,'timed_out':False,'error':None,'reason':None},('finished',1)),
+                ({'state':'completed','exit_status':0,'error':'output_incomplete','reason':'output_incomplete'},('finished',0)),
+                ({'state':'completed','exit_status':-15,'reason':'stop_requested'},('stopped',-15)),
+                ({'state':'completed','exit_status':-9,'timed_out':True,'reason':'authority_expired'},('timed_out',-9)),
+                ({'state':'completed','exit_status':None,'error':'native_owner_restarted'},('unknown',None)),
+                ({'job_id':'sj','accepted_bytes':3,'input_closed':False},(None,None)),
+                ({'path':'/x','bytes':3},('finished',None))):
+            with self.subTest(server=answer):
+                self.assertEqual(tuple(bridge._execution(answer).values()),expected)
+
     def test_uei_jobs_start_and_their_audit_names_the_approved_account(self):
         # The grant names the account by a digest. The audit asked it for a UID that it never had, so
         # job_start always failed and every other operation failed after it had been carried out.
@@ -1062,6 +1212,27 @@ AgentLoop(agent_root=base,job_supervisor=sup,wait_ms=0).run()
         text = self._text(self._call("read_file", path=str(outside)))
         self.assertIn("DENY", text)
         self.assertNotIn("secret", text)
+
+    def test_the_agent_itself_refuses_a_path_outside_its_scope(self):
+        """The Server refuses first, so only a direct call shows that the second check is there."""
+        import drlink_ai_agent as agent
+        from unittest.mock import patch
+        outside = Path(self.agent_a_tmp) / "outside-scope.txt"
+        outside.write_text("secret\n", encoding="utf-8")
+        patterns = [str(self.agent_a_root) + "/**"]
+        variants = {"python": None}
+        if agent.open_native_file_ops() is not None:
+            variants["native"] = agent.open_native_file_ops()
+        for name, operations in variants.items():
+            with patch.object(agent, "open_native_file_ops", return_value=operations):
+                for capability in ("read_file", "download_file", "write_file", "upload_file", "delete_file"):
+                    arguments = {"path": str(outside), "content": "changed"}
+                    with self.subTest(variant=name, capability=capability), self.assertRaises(agent.ControlPlaneError):
+                        agent.execute_local(capability, arguments, patterns=patterns, timeout=None)
+                    self.assertEqual(outside.read_text(encoding="utf-8"), "secret\n")
+                inside = agent.execute_local("read_file", {"path": str(self.agent_a_root / "hostname")},
+                                             patterns=patterns, timeout=None)
+                self.assertGreater(inside["bytes"], 0)
 
     def test_command_execution_reports_agent_marker(self):
         self._start_mgmt_worker(self.agent_a_tmp)

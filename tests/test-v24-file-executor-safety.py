@@ -8,6 +8,7 @@ Every test drives the real executor against real files in a temp directory.
 from __future__ import annotations
 
 import base64
+import errno
 import os
 import shutil
 import struct
@@ -17,6 +18,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -375,6 +377,61 @@ class ReplacedFileTests(_TempTree):
                 agent.write_file(str(path), b"new", [str(self.scope) + "/**"])
         self.assertEqual(path.read_text(), "old")
         self.assertEqual(sorted(p.name for p in self.scope.iterdir()), ["theirs"])
+
+
+class ReplacedFileAttributeTests(unittest.TestCase):
+    """The file of the Python way: used where the native library is not available."""
+
+    def setUp(self):
+        import drlink_ai_agent as agent
+        self.agent = agent
+        patch = mock.patch.object(agent, "open_native_file_ops", return_value=None)
+        patch.start()
+        self.addCleanup(patch.stop)
+        folder = tempfile.TemporaryDirectory(prefix="drlink-attributes-")
+        self.addCleanup(folder.cleanup)
+        self.path = Path(os.path.realpath(folder.name)) / "page"
+        self.path.write_text("old", encoding="utf-8")
+        self.patterns = [str(self.path.parent) + "/**"]
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux extended attributes")
+    def test_user_attributes_stay_also_on_a_read_only_file(self):
+        try:
+            os.setxattr(str(self.path), "user.drlink.origin", b"kept")
+        except OSError as exc:
+            self.skipTest("the temporary directory has no user attributes: %s" % exc)
+        self.path.chmod(0o444)
+        self.agent.write_file(str(self.path), b"new", self.patterns)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "new")
+        self.assertEqual(os.getxattr(str(self.path), "user.drlink.origin"), b"kept")
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o444)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux extended attributes")
+    def test_a_label_is_kept_or_the_write_is_refused(self):
+        label = "security.selinux"
+        read, write, exists, given = os.getxattr, os.setxattr, os.path.exists, []
+        def getxattr(path, name, **options):
+            if name != label:
+                return read(path, name, **options)
+            return b"web_content" if isinstance(path, str) else b"default"
+        for refusal in (None, PermissionError(errno.EACCES, "relabel")):
+            def setxattr(target, name, value, **options):
+                if name != label:
+                    return write(target, name, value, **options)
+                if refusal:
+                    raise refusal
+                given.append(value)
+            self.path.write_text("old", encoding="utf-8")
+            with mock.patch.object(os, "getxattr", getxattr), mock.patch.object(os, "setxattr", setxattr), \
+                    mock.patch.object(os.path, "exists", lambda path: path == "/sys/fs/selinux/enforce" or exists(path)):
+                if refusal is None:
+                    self.agent.write_file(str(self.path), b"new", self.patterns)
+                    self.assertEqual(given, [b"web_content"])
+                    self.assertEqual(self.path.read_text(encoding="utf-8"), "new")
+                else:
+                    with self.assertRaisesRegex(self.agent.ControlPlaneError, "security label"):
+                        self.agent.write_file(str(self.path), b"new", self.patterns)
+                    self.assertEqual(self.path.read_text(encoding="utf-8"), "old")
 
 
 if __name__ == "__main__":

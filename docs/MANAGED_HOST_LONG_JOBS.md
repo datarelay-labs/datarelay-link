@@ -25,6 +25,10 @@ The first-batch `c1414072` also integrates Linux pidfd exit observation (older-k
 | `job_input(job_id, data_b64?, eof?)` | Write stdin / close stdin | 64 KiB per chunk, 1 MiB total. |
 | `job_stop(job_id)` | Graceful stop, then bounded force kill | Idempotent. |
 
+A start is answered with `STARTING` before the Managed Host has it. When the host refuses the command before it
+starts, `job_poll`, `job_input` and `job_stop` answer with state `REJECTED` and the reason of the host in `error`;
+the reserved capacity is free again. A refused operation is on record in the AI activity as `DENY` with its reason.
+
 All four are authorized under the existing `exec` AI Access grant. No new capability name
 exists, so the AI Access policy schema and CLI are unchanged.
 The server exposes ordinary JSON object schemas through the MCP tools/list response; a local
@@ -45,7 +49,8 @@ ChatGPT Web, Claude Web, Claude Code and Codex has not been qualified by that sc
 
 `execution_timeout` is the lowest of three limits; a request above the lowest one is denied
 (`DENY: execution_timeout N exceeds effective cap M seconds (source: ...)`) and audited with the
-requested value, the effective cap and its source:
+requested value, the effective cap and its source. A host with approved execution accounts applies its own
+limit itself: the job becomes `REJECTED` with `execution_timeout N exceeds the limit of this Managed Host (M seconds)`.
 
 - Server: `managed_job_timeout_cap_seconds` in the Server configuration. When unset the Server adds
   no cap below the 86400 s hard maximum; the default `execution_timeout` itself is 3600 s.
@@ -79,6 +84,25 @@ Detached process group per job, private 0700 job directory, atomic `meta.json`, 
 an `exit` file, bounded output (1 MiB per stream, overflow = `OUTPUT_LIMIT`), TERM then KILL of the
 whole tree, TTL reaping, and restart recovery by PID start token (`UNKNOWN` when it cannot be
 proven; it never guesses).
+
+A host with approved execution accounts runs every job in a systemd unit of its own:
+
+- The end of one job never holds up the supervision of the others. A unit that ignores the request to stop is killed
+  by systemd after one second.
+- A process that the command moved out of its unit (`su - user -c 'app &'`, `systemd-run --scope`) runs on. It can hold
+  the output open; that is given up after one second. The job then ends as usual with its exit status and
+  `reason: output_incomplete`. Redirect the output of such a process.
+- Exit status 125 and 200 to 255 is reported as the command's own when the command itself had started. Otherwise the
+  state is `UNKNOWN`, because systemd uses the same numbers for a failed launch.
+- `reason` names every other end: `output_limit`, `authority_revoked`, `native_execution_deadline`, `stop_requested`.
+  `exec` returns it with a sentence in `error`.
+
+## Clocks
+
+The clock of a Managed Host may differ from the Server by up to 300 seconds, as for every signed management request.
+The Agent counts the time of a claimed operation from the signed exchange that delivered it, on its monotonic clock, and
+counts the whole exchange as used. So a difference neither refuses an operation nor lengthens its authority. With a
+larger difference nothing runs, and the answer names the clock.
 
 ## Unattended jobs and lost results
 

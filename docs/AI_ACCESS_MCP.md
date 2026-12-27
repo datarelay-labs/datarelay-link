@@ -373,7 +373,8 @@ not a permission.
 
 A command that outlasts the wait time of its call goes on as a job: poll it with the returned `job_id`. The tool
 descriptions give the size and time limits. A file tool reads or writes a file of at most 1 MiB; a larger file is refused
-with `file too large`.
+with `file too large`. A replaced file keeps its owner, group, permissions, POSIX access list, SELinux label and user
+attributes; when the account cannot keep one of them, nothing is written.
 
 ## 9. Secrets
 

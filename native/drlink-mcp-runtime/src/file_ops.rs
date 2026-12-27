@@ -152,10 +152,11 @@ fn parent(parts: &[CString], create: bool) -> Result<OwnedFd> {
     for part in &parts[..parts.len() - 1] {
         let next = match open_at(fd.as_raw_fd(), part, flags, 0) {
             Err(MISSING) if create => {
-                if unsafe { libc::mkdirat(fd.as_raw_fd(), part.as_ptr(), 0o777) } < 0
-                    && io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST)
-                {
-                    return Err(DENIED);
+                if unsafe { libc::mkdirat(fd.as_raw_fd(), part.as_ptr(), 0o777) } < 0 {
+                    let failed = err();
+                    if failed != EXISTS {
+                        return Err(failed);
+                    }
                 }
                 open_at(fd.as_raw_fd(), part, flags, 0)?
             }
@@ -300,6 +301,7 @@ pub fn operate(op: u8, path: &[u8], input: &[u8]) -> Result<Output> {
             if let Some(old) = previous.as_ref() {
                 // Same file for everybody else: its owner, group and permissions stay.
                 let raw = file.as_raw_fd();
+                keep_label(fd, leaf, raw)?;
                 if (written.st_uid, written.st_gid) != (old.st_uid, old.st_gid)
                     && unsafe { libc::fchown(raw, old.st_uid, old.st_gid) } < 0
                 {
@@ -338,24 +340,64 @@ pub fn operate(op: u8, path: &[u8], input: &[u8]) -> Result<Output> {
 const POSIX_ACL: &std::ffi::CStr =
     unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(b"system.posix_acl_access\0") };
 
-/// Gives the new file the access list of the old one. Without it the group bits, which are the
-/// mask of a list, would become what the owning group may do, and everybody named in it lose access.
 #[cfg(target_os = "linux")]
-fn keep_acl(parent: RawFd, leaf: &CString, new: RawFd) -> Result<()> {
-    let old = name(&[format!("/proc/self/fd/{parent}/").as_bytes(), leaf.as_bytes()].concat())?;
-    let attribute = POSIX_ACL;
-    let mut list = vec![0u8; 65536];
+fn old_path(parent: RawFd, leaf: &CString) -> Result<CString> {
+    name(&[format!("/proc/self/fd/{parent}/").as_bytes(), leaf.as_bytes()].concat())
+}
+
+/// Gives the new file one attribute of the old one, if that has it.
+#[cfg(target_os = "linux")]
+fn keep_attribute(old: &CString, attribute: &std::ffi::CStr, new: RawFd) -> Result<()> {
+    let mut value = vec![0u8; 65536];
     let size =
-        unsafe { libc::lgetxattr(old.as_ptr(), attribute.as_ptr(), list.as_mut_ptr().cast(), list.len()) };
+        unsafe { libc::lgetxattr(old.as_ptr(), attribute.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
     if size < 0 {
         return match io::Error::last_os_error().raw_os_error() {
             Some(libc::ENODATA) | Some(libc::ENOTSUP) => Ok(()),
             _ => Err(OWNER),
         };
     }
-    if unsafe { libc::fsetxattr(new, attribute.as_ptr(), list.as_ptr().cast(), size as usize, 0) } < 0 {
+    let value = &value[..size as usize];
+    let mut now = vec![0u8; 65536];
+    let present = unsafe { libc::fgetxattr(new, attribute.as_ptr(), now.as_mut_ptr().cast(), now.len()) };
+    if present == size && &now[..value.len()] == value {
+        return Ok(());
+    }
+    if unsafe { libc::fsetxattr(new, attribute.as_ptr(), value.as_ptr().cast(), value.len(), 0) } < 0 {
         return Err(OWNER);
     }
+    Ok(())
+}
+
+/// Gives the new file the access list of the old one. Without it the group bits, which are the
+/// mask of a list, would become what the owning group may do, and everybody named in it lose access.
+#[cfg(target_os = "linux")]
+fn keep_acl(parent: RawFd, leaf: &CString, new: RawFd) -> Result<()> {
+    keep_attribute(&old_path(parent, leaf)?, POSIX_ACL, new)
+}
+
+/// Gives the new file the SELinux label and the user attributes of the old one, while it still
+/// belongs to this account. Without the label the service that reads the file may no longer do so.
+#[cfg(target_os = "linux")]
+fn keep_label(parent: RawFd, leaf: &CString, new: RawFd) -> Result<()> {
+    let old = old_path(parent, leaf)?;
+    let mut names = vec![0u8; 65536];
+    let size = unsafe { libc::llistxattr(old.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+    if size < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ENOTSUP) {
+        return Err(OWNER);
+    }
+    for attribute in names[..size.max(0) as usize].split(|b| *b == 0).filter(|n| n.starts_with(b"user.")) {
+        keep_attribute(&old, &name(attribute)?, new)?;
+    }
+    // A label has a meaning, and can be set, only where SELinux is active.
+    if std::path::Path::new("/sys/fs/selinux/enforce").exists() {
+        keep_attribute(&old, &name(b"security.selinux")?, new)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn keep_label(_parent: RawFd, _leaf: &CString, _new: RawFd) -> Result<()> {
     Ok(())
 }
 
@@ -485,5 +527,46 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), b"new");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_file_keeps_its_user_attributes() {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("drlink-attribute-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("page");
+        std::fs::write(&path, "old").unwrap();
+        // An attribute of a file that is read-only afterwards must arrive as well.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let target = CString::new(path.to_str().unwrap()).unwrap();
+        let attribute = CString::new("user.drlink.origin").unwrap();
+        let set = unsafe { libc::setxattr(target.as_ptr(), attribute.as_ptr(), b"kept".as_ptr().cast(), 4, 0) };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if set == 0 {
+            assert!(operate(WRITE, path.to_str().unwrap().as_bytes(), b"new").is_ok());
+            let mut now = [0u8; 16];
+            let size = unsafe {
+                libc::getxattr(target.as_ptr(), attribute.as_ptr(), now.as_mut_ptr().cast(), now.len())
+            };
+            assert_eq!(&now[..size.max(0) as usize], b"kept");
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o444);
+        } else {
+            eprintln!("user attributes are not supported in the temporary directory: not tested");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_made_says_why() {
+        let long = "n".repeat(300);
+        let path = format!("{}/{long}/file", std::fs::canonicalize(std::env::temp_dir()).unwrap().display());
+        assert_eq!(operate(WRITE, path.as_bytes(), b"new").err(), Some(NAME_TOO_LONG));
+        if std::path::Path::new("/proc/self").exists() {
+            // procfs takes no new folder at all: still a refusal, not a reason that it did not give.
+            assert_eq!(operate(WRITE, b"/proc/drlink-missing/file", b"new").err(), Some(MISSING));
+        }
     }
 }
