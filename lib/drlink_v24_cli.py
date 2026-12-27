@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover
 
 def _verify_access_rule_runtime(
     plane: ControlPlane, resource: str, *, after: Optional[float] = None,
-    max_freshness_wait_seconds: float = 4.5, idle_ok: bool = False,
+    expected_revision: Optional[int] = None, max_freshness_wait_seconds: float = 4.5, idle_ok: bool = False,
 ) -> Optional[str]:
     """Bounded post-commit observation, not a policy commit/rollback primitive.
 
@@ -78,10 +78,15 @@ def _verify_access_rule_runtime(
         until = time.monotonic() + max(0.0, max_freshness_wait_seconds)
         while True:
             try:
-                refreshed = all(
-                    Path(path).stat().st_mtime >= after for path in paths
-                )
-            except OSError:
+                if expected_revision is None:
+                    refreshed = all(Path(path).stat().st_mtime >= after for path in paths)
+                else:
+                    import json
+                    refreshed = all(
+                        int(json.loads(Path(path).read_text(encoding="utf-8")).get("policy_generation", -1))
+                        >= expected_revision for path in paths
+                    )
+            except (OSError, ValueError, TypeError, AttributeError):
                 refreshed = False
             if refreshed:
                 # Recheck unit state, worker health and every expected listener
@@ -191,7 +196,9 @@ def policy_change_result(plane: ControlPlane, resources, what: str) -> int:
         idle = str(policy["enforcement"]).lower() == "disabled" or not plane.conn.execute(
             "SELECT 1 FROM policy_rules WHERE plane = ? AND enabled = 1", (family,)).fetchone()
         reason = _verify_access_rule_runtime(
-            plane, resource, after=after if resource == "internet-access" else None, idle_ok=idle)
+            plane, resource, after=after if resource == "internet-access" else None,
+            expected_revision=plane.current_revision() if resource == "internet-access" else None,
+            idle_ok=idle)
         if reason:
             code = 1
             sys.stderr.write(
