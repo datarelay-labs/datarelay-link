@@ -1090,6 +1090,46 @@ function Test-FrpPendingEnrollIsForAnotherServer {
     return ((Get-FrpSha256Hex -Bytes $pinned.RawData) -ne ($CaSha256 -replace '[^0-9a-fA-F]', ''))
 }
 
+function Get-FrpEnrolledHostStatus {
+    <# Ask the Server, with the management identity, whether it still has this Host: known, refused or unknown. #>
+    try {
+        Invoke-FrpV24MgmtRequest -Method GET -Path '/v1/catalog' | Out-Null
+        return @{ Status = 'known'; Reason = '' }
+    } catch {
+        $reason = [string]$_.Exception.Message
+        # A wrong clock can be set right; it says nothing about the Host.
+        $refused = (@('AUTH_FAILED', 'REVOKED') -contains [string]$_.Exception.Data['FrpErrorClass'] -and
+            $reason -notmatch 'timestamp|clock')
+        return @{ Status = $(if ($refused) { 'refused' } else { 'unknown' }); Reason = $reason }
+    }
+}
+
+function Write-FrpUnconfirmedHost {
+    <# Says why an unfinished setup cannot go on, and what to do. Returns the exit code. #>
+    param([Parameter(Mandatory = $true)][hashtable]$Answer)
+    if ($Answer.Status -eq 'refused') {
+        Write-Host 'ERROR: the DRLink Server no longer has this Host. Create a new setup command on the Server and run it here.'
+    } else {
+        Write-Host 'ERROR: this PC has an unfinished setup, but the DRLink Server could not confirm it now. Nothing was changed.'
+        Write-Host $Answer.Reason
+        Write-Host 'Check that this PC can reach the DRLink Server, then run the same command again.'
+    }
+    return 1
+}
+
+function Backup-FrpUnfinishedEnrollment {
+    <# Sets the unfinished enrollment aside, so a new command starts over; the machine id stays. #>
+    $backup = New-FrpBackupRoot -Prefix 'enrollment'
+    foreach ($path in @((Get-FrpStatePath), (Get-FrpTomlPath), (Get-FrpIdentityMacPath), (Get-FrpAllocatorCaPath))) {
+        if (Test-Path -LiteralPath $path) { Copy-FrpProtectedFile -Source $path -Destination (Join-Path $backup (Split-Path -Leaf $path)) | Out-Null }
+    }
+    # The state goes last: until then this is still the same unfinished setup.
+    foreach ($path in @((Get-FrpIdentityMacPath), (Get-FrpTomlPath), (Get-FrpStatePath))) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
+    }
+    Write-Host ("The earlier enrollment files were kept in {0}." -f $backup)
+}
+
 function Invoke-FrpZeroTouch {
     <#
     .NOTES
@@ -1130,22 +1170,49 @@ function Invoke-FrpZeroTouch {
         return 1
     }
     try {
+        $newCommand = -not [string]::IsNullOrWhiteSpace($BootstrapLocator)
+        $commandProxy = $(if ($env:DRLINK_CUSTOMER_PROXY) { ConvertTo-FrpCustomerProxy -Url $env:DRLINK_CUSTOMER_PROXY })
+        $otherServer = $false
         if (Test-FrpIsEnrolled) {
             if (Test-FrpCanResumeInstall) {
-                Write-Host 'Resuming incomplete install (same identity and ports; ticket not re-redeemed)...'
-                return (Complete-FrpZeroTouchPostEnroll -SkipStart:$SkipStart -SkipDownload:$SkipDownload)
-            }
-            if (Test-FrpIsInstallComplete) {
+                $startOver = $false
+                if ($newCommand -and (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl ([string](Read-FrpClientState).allocator_url) -AllocatorUrl $AllocatorUrl -CaSha256 $CaSha256)) {
+                    Write-Host 'An unfinished setup belongs to another DRLink Server; this command starts over.'
+                    Write-Host 'If that Server still lists this PC as a Managed Host, remove it there.'
+                    $startOver = $true
+                    $otherServer = $true
+                } else {
+                    # The proxy of this command also carries the question to the Server.
+                    $storedProxy = Read-FrpCustomerProxy
+                    if ($newCommand) { Write-FrpCustomerProxy -Proxy $commandProxy }
+                    $answer = Get-FrpEnrolledHostStatus
+                    if ($newCommand -and $answer.Status -eq 'refused') {
+                        Write-Host 'The DRLink Server no longer has the unfinished setup of this PC; continuing with the new command.'
+                        $startOver = $true
+                    } elseif ($answer.Status -ne 'known') {
+                        if ($newCommand) { Write-FrpCustomerProxy -Proxy $storedProxy }
+                        return (Write-FrpUnconfirmedHost -Answer $answer)
+                    }
+                }
+                if (-not $startOver) {
+                    Write-Host 'Resuming incomplete install (same identity and ports; ticket not re-redeemed)...'
+                    return (Complete-FrpZeroTouchPostEnroll -SkipStart:$SkipStart -SkipDownload:$SkipDownload)
+                }
+                Backup-FrpUnfinishedEnrollment
+                # Its certificate is public and comes again with that Server's own command.
+                if ($otherServer) { Remove-Item -LiteralPath (Get-FrpAllocatorCaPath) -Force -ErrorAction SilentlyContinue }
+            } elseif (Test-FrpIsInstallComplete) {
+                Write-Host 'ERROR: this machine is already enrolled.'
+                Write-Host 'ENROLL ONCE: refuse re-ticket path. Use: drlink system resume'
+                Write-Host 'To replace this install, uninstall locally first (server reservations are preserved).'
+                return 2
+            } else {
+                # Legacy enrolled installs without install_status: treat as complete / refuse re-ticket
                 Write-Host 'ERROR: this machine is already enrolled.'
                 Write-Host 'ENROLL ONCE: refuse re-ticket path. Use: drlink system resume'
                 Write-Host 'To replace this install, uninstall locally first (server reservations are preserved).'
                 return 2
             }
-            # Legacy enrolled installs without install_status: treat as complete / refuse re-ticket
-            Write-Host 'ERROR: this machine is already enrolled.'
-            Write-Host 'ENROLL ONCE: refuse re-ticket path. Use: drlink system resume'
-            Write-Host 'To replace this install, uninstall locally first (server reservations are preserved).'
-            return 2
         }
 
         # Finding A: Zero-Touch lost-response recovery. Compute the machine
@@ -1157,7 +1224,7 @@ function Invoke-FrpZeroTouch {
         Initialize-FrpDirectories
         Protect-FrpExecutionTree
         # The proxy of this command, before the first request; an earlier attempt's does not remain.
-        Write-FrpCustomerProxy -Proxy $(if ($env:DRLINK_CUSTOMER_PROXY) { ConvertTo-FrpCustomerProxy -Url $env:DRLINK_CUSTOMER_PROXY })
+        Write-FrpCustomerProxy -Proxy $commandProxy
         $machineId = Get-FrpOrCreateClientId
         if (-not $Hostname) {
             $Hostname = $env:COMPUTERNAME
@@ -1167,7 +1234,6 @@ function Invoke-FrpZeroTouch {
 
         $resumePending = $false
         $pending = $null
-        $newCommand = -not [string]::IsNullOrWhiteSpace($BootstrapLocator)
         if (Test-FrpPendingEnrollMatches -MachineId $machineId) {
             $pendingUrl = [string](Get-FrpPendingEnrollRaw).allocator_url
             if ($newCommand -and (Test-FrpPendingEnrollIsForAnotherServer -PendingUrl $pendingUrl -AllocatorUrl $AllocatorUrl -CaSha256 $CaSha256)) {
@@ -1245,7 +1311,10 @@ function Invoke-FrpZeroTouch {
         }
 
         $enrollResult = $null
-        if ($resumePending -and [string]$pending.Phase -eq 'enrolled' -and $pending.EnrollMeta -and @($pending.AllocatedServices).Count -gt 0) {
+        # With a new command the finished request goes to the Server again: it answers the same for
+        # a Host that it still has, and refuses one that was removed.
+        $cachedResponse = ($resumePending -and -not $newCommand -and [string]$pending.Phase -eq 'enrolled')
+        if ($cachedResponse -and $pending.EnrollMeta -and @($pending.AllocatedServices).Count -gt 0) {
             # The server-committed /enroll response was cached locally before
             # the prior crash; finish the local commit without another
             # network round trip or ticket/enrollment-code reuse.
@@ -1348,6 +1417,12 @@ function Invoke-FrpZeroTouch {
         # transaction is no longer needed; clear it so it is never replayed
         # against a future, unrelated Enrollment Code.
         Clear-FrpPendingEnroll
+
+        # A cached response says nothing about the Host today.
+        if ($cachedResponse) {
+            $answer = Get-FrpEnrolledHostStatus
+            if ($answer.Status -ne 'known') { return (Write-FrpUnconfirmedHost -Answer $answer) }
+        }
 
         return (Complete-FrpZeroTouchPostEnroll -SkipStart:$SkipStart -SkipDownload:$SkipDownload -Services $merged)
     } finally {

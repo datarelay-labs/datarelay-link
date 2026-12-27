@@ -111,6 +111,7 @@ try {
             $respObj['response_hmac'] = $hmac
             return (Get-FrpCanonicalJson -Object $respObj)
         }
+        if ($Url -like '*/v1/catalog') { return '{"remoteServices":[]}' }
         throw "unexpected URL in test mock: $Url"
     }
 
