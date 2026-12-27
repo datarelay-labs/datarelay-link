@@ -234,6 +234,23 @@ print("ok")
 PY
 pass "current targeted E2E harness grammar is canonical"
 
+python3 - "$ROOT/tests/live-distro-smoke.sh" "$ROOT/lib/frp_support_bundle.py" <<'PY' || fail "live distro smoke uses retired 2.3 command/unit names"
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+support = Path(sys.argv[2]).read_text(encoding="utf-8")
+for retired in ("unit_probe frps", "unit_probe frpc", "have frpctl", "frpc verify", "frpctl status"):
+    assert retired not in text, retired
+for current in ("unit_probe drlink-server", "unit_probe drlink-client", "drlink show status", "drlink system diagnostics"):
+    assert current in text, current
+start = support.index("PRODUCT_UNITS = (")
+end = support.index(")", start)
+for unit in __import__("re").findall(r'"(drlink-[a-z0-9-]+)"', support[start:end]):
+    assert unit in text, "smoke omits shipped unit " + unit
+print("ok")
+PY
+pass "live distro smoke checks current drlink services and CLI"
+
 # Require PERFORMANCE_BASELINE FAIL path exists for missing artifact / null metrics.
 grep -q 'PERFORMANCE_BASELINE FAIL' "$ROOT/tests/run-prod-qual-extended.sh"
 grep -q 'PERF_BASELINE_HTTP_METRICS' "$ROOT/tests/run-prod-qual-extended.sh" \
