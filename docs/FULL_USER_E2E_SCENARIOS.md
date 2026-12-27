@@ -1983,6 +1983,28 @@ deletion/release. Verify that conflicting local changes are not overwritten
 and another Agent cannot receive or acknowledge the host's request.
 Record any unsupported Agent implementation explicitly; do not count it as PASS.
 
+Publication by hostname substep:
+
+~~~text
+set server publication-domain <FQDN>
+set server web-publishing enabled review
+set server web-publishing enabled
+set managed-host <HOST> remote-service <NAME> move start hostname auto
+show managed-host <HOST> remote-services moves
+set managed-host <HOST> remote-service <NAME> move finish
+set managed-host <HOST> remote-service <NAME> move cancel
+set server web-publishing disabled
+~~~
+
+Create a Remote Service whose Service Object has application http or https and
+verify that it gets a hostname. Compare the DNS record that the CLI names with the
+answer of public DNS. Open the hostname from a client outside the network and verify
+the certificate. Before DNS or the certificate is in place, the CLI must show the
+service as not yet reachable from outside, and move finish must refuse to release the
+Port. After an outside check, finish releases the Port and cancel keeps it.
+Disabling web publishing must end the connections of published names and leave Port
+services untouched.
+
 ## O-005 — Server outage, offline Agent edit, and synchronization — MANDATORY
 
 With synchronized local metadata, make the Server temporarily unreachable.
@@ -2334,6 +2356,7 @@ set permission-object <PERMISSION>
 set permission-group <GROUP>
 set ai-access
 set ai-access <RULE>
+set ai-access <RULE> job-timeout <SECONDS|inherit>
 set ai-access enabled
 set ai-access disabled
 
@@ -2453,7 +2476,11 @@ system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
 system certificate remote-service rollback <SCOPE> <REVISION>
 system certificate remote-service revoke <SCOPE> <REVISION>
 system certificate remote-service import-origin-trust <NAME> <CA>
-system certificate remote-service wildcard set/status/check/renew/remove
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
 system execution [status|configure|withdraw]
 system execution exception [status|approve <HOST>|withdraw <HOST>]
 system support-bundle

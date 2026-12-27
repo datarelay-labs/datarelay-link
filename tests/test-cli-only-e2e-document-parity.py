@@ -137,8 +137,11 @@ class CLIDerivationContractTest(unittest.TestCase):
         section=source.split("## U-012 —",1)[1].split("## U-013 —",1)[0]
         for cmd in ("set proxy <URL>","show proxy","unset proxy"):
             self.assertIn(cmd,section)
-        for name in ("system update check-rollback","system update rollback","wildcard set/status/check/renew/remove"):
+        for name in ("system update check-rollback","system update rollback"):
             self.assertIn(name,source)
+        section=source.split("## O-004 —",1)[1].split("## O-005 —",1)[0]
+        for cmd in ("set server publication-domain","set server web-publishing enabled","move start","move finish","move cancel"):
+            self.assertIn(cmd,section)
 
     def test_generated_file_matches_current_full_source_exactly(self):
         m=module()
