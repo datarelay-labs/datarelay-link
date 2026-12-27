@@ -3154,7 +3154,8 @@
     "args": [
       {
         "name": "SERVICE",
-        "required": true
+        "required": true,
+        "complete": "service-object-names"
       },
       {
         "name": "[VIEW]",
@@ -3213,7 +3214,8 @@
     "args": [
       {
         "name": "GROUP",
-        "required": true
+        "required": true,
+        "complete": "service-groups"
       },
       {
         "name": "[VIEW]",
@@ -3251,7 +3253,8 @@
     "args": [
       {
         "name": "NAME",
-        "required": true
+        "required": true,
+        "complete": "service-object-names"
       }
     ],
     "tail": "any",
@@ -3293,7 +3296,8 @@
     "args": [
       {
         "name": "NAME",
-        "required": true
+        "required": true,
+        "complete": "service-groups"
       }
     ],
     "tail": "any",
@@ -3403,7 +3407,8 @@
     "args": [
       {
         "name": "PERMISSION",
-        "required": true
+        "required": true,
+        "complete": "permission-objects"
       }
     ],
     "tail": null,
@@ -3454,7 +3459,8 @@
     "args": [
       {
         "name": "GROUP",
-        "required": true
+        "required": true,
+        "complete": "permission-groups"
       }
     ],
     "tail": null,
@@ -3483,7 +3489,8 @@
     "args": [
       {
         "name": "NAME",
-        "required": true
+        "required": true,
+        "complete": "permission-objects"
       }
     ],
     "tail": "any",
@@ -3515,7 +3522,8 @@
     "args": [
       {
         "name": "NAME",
-        "required": true
+        "required": true,
+        "complete": "permission-groups"
       }
     ],
     "tail": "any",
