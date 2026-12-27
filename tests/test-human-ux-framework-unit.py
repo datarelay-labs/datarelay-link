@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import sys
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[0]  # tests/
 REPO = Path(__file__).resolve().parents[1]  # repo root
@@ -17,6 +20,7 @@ from framework.extractors import extract_drlink_commands, extract_ssh_hints  # n
 from framework.state_machine import WorkflowState, WorkflowStateMachine, role_matrix  # noqa: E402
 from framework.transcript import sanitize  # noqa: E402
 from framework.types import ExecutionContext  # noqa: E402
+import runner as hux_runner  # noqa: E402
 
 
 class ExtractorTests(unittest.TestCase):
@@ -79,6 +83,18 @@ class SanitizeTests(unittest.TestCase):
         self.assertNotIn(compact, env_out)
         self.assertIn("/i/<REDACTED>", url_out)
         self.assertIn("FRP_BOOTSTRAP_TICKET", env_out)
+
+
+class RunnerSelectionTests(unittest.TestCase):
+    def test_empty_filter_selection_fails_without_running_or_reviewing(self):
+        stderr = StringIO()
+        with patch.object(hux_runner, "all_scenarios", return_value=[]), \
+             patch.object(hux_runner, "prepare_review_artifact") as prepare, \
+             redirect_stderr(stderr):
+            rc = hux_runner.main(["--scenario", "NO-SUCH-SCENARIO"])
+        self.assertEqual(rc, 2)
+        self.assertIn("no Human UX scenarios matched", stderr.getvalue())
+        prepare.assert_not_called()
 
 
 if __name__ == "__main__":
