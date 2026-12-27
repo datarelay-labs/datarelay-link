@@ -83,6 +83,8 @@ def network_objects(plane):
 
 
 def network_object(plane, name, references=None):
+    if references not in (None, "references"):
+        raise TypeError("unexpected positional argument")
     view = plane._object_view(_found(plane.get_object(name), "Network Object", name))
     return _references(plane.object_references(name)) if references else _network_object(plane, view)
 
@@ -102,6 +104,8 @@ def _names(plane, table):
 
 
 def network_group(plane, name, references=None):
+    if references not in (None, "references"):
+        raise TypeError("unexpected positional argument")
     row = _found(plane.get_object_group(name), "Network Group", name)
     if references:
         return _references(_v24().network_group_references(plane, name))
@@ -109,6 +113,8 @@ def network_group(plane, name, references=None):
 
 
 def service_object(plane, name, references=None):
+    if references not in (None, "references"):
+        raise TypeError("unexpected positional argument")
     row = _found(_v24().get_service_object(plane, name), "Service Object", name)
     if references:
         return _references(_v24().service_object_references(plane, name))
@@ -116,6 +122,8 @@ def service_object(plane, name, references=None):
 
 
 def service_group(plane, name, references=None):
+    if references not in (None, "references"):
+        raise TypeError("unexpected positional argument")
     row = _found(_v24().get_service_group(plane, name), "Service Group", name)
     if references:
         return _references(_v24().service_group_references(plane, name))
@@ -257,6 +265,8 @@ def _agent_service(plane, name):
 
 def _policy(family):
     def show(plane, name=None, *_impact):
+        if _impact:
+            raise TypeError("unexpected positional argument")
         policy = _v24().get_access_policy(plane, family)
         rules = _ai_rules(plane) if family == "ai" else [
             {**{key: rule[key] for key in ("name", "sources", "destinations", "services", "enabled", "expires_at")},

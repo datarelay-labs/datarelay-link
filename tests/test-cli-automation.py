@@ -110,6 +110,14 @@ class Server(Publications, unittest.TestCase):
                 self.assertEqual((reply["error"]["code"], reply["exit_code"], reply["data"]), (kind, code, None))
         self.assertIsNotNone(self.plane.get_object("src"))
 
+    def test_json_rejects_trailing_operands_the_text_command_rejects(self):
+        for words in (("show", "remote-access", "allow", "bogus"),
+                      ("show", "network-object", "src", "bogus"),
+                      ("show", "service-object", "web", "bogus")):
+            with self.subTest(words=words):
+                reply = self.in_json(*words)
+                self.assertEqual((reply["error"]["code"], reply["exit_code"]), ("USAGE", 2))
+
     def test_yes_answers_the_question_and_nothing_else_does(self):
         with self.change():
             self.insert("objects", id="old", name="old", type="network")
