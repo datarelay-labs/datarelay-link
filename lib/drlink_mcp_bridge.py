@@ -263,7 +263,7 @@ TOOL_DEFS = (
     (
         "get_host",
         "Get Managed Host",
-        "Get one Managed Host by exact returned name or full Client ID (not a prefix)",
+        "Get one Managed Host by exact returned name or full Client ID (not a prefix), including the execution accounts this AI Identity may use under current AI Access Rules",
         {"endpoint": "string"},
         {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False, "idempotentHint": True},
     ),
@@ -288,11 +288,14 @@ TOOL_DEFS = (
         "Start long job",
         "Start a long-running command on a Managed Host as a durable background job and return its job_id. "
         "Read output with job_poll. More than 1 MiB on one output stream ends the job (OUTPUT_LIMIT). "
+        "Use get_host to see authorized execution accounts; optional run_as selects one and is checked again at admission and execution. "
         "Requires an Agent that supports the job API; plain exec is unchanged.",
         {"type": "object", "additionalProperties": False, "required": ["endpoint", "command"],
          "properties": {
              "endpoint": {"type": "string", "description": "Exact name or full client_id returned by list_hosts; no ID prefixes."},
              "command": {"type": "string"},
+             "run_as": {"type": "string", "minLength": 1,
+                        "description": "Optional authorized execution account. Omit to use the default account."},
              "execution_timeout": {"type": "integer", "minimum": 1, "maximum": 86400,
                                    "description": "Execution deadline in seconds (default 3600). Requests above the Server, Agent, or matched Rule cap are denied."}}},
         {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
@@ -1336,12 +1339,17 @@ class MCPBridge:
                 return _text_result("DENY: ambiguous Managed Host selector",is_error=True)
             client=self.plane.client_for_endpoint(target['id'])
             if client is not None and client['ai_execution_version']!=0:
-                if set(arguments)-{'endpoint','command','execution_timeout'}:
+                if set(arguments)-{'endpoint','command','execution_timeout','run_as'}:
                     return self._refuse_job(principal,target['name'],'invalid job_start arguments',command)
+                requested = arguments.get('run_as')
+                if requested is not None and (not isinstance(requested, str) or not requested):
+                    return self._refuse_job(principal,target['name'],'invalid execution account',command)
                 if timeout>server_cap:
                     return self._refuse_job(principal,target['name'],
                         'execution_timeout %d exceeds effective cap %d seconds (source: server)' % (timeout,server_cap),command)
-                return self._uei_managed_job_start(principal,target,client,command,timeout)
+                return self._uei_managed_job_start(principal,target,client,command,timeout,run_as=requested)
+        if arguments.get("run_as") is not None:
+            return self._refuse_job(principal, endpoint, "run_as requires an account-bound Managed Host job API", command)
         caps_result = self.call_tool(
             principal, "exec",
             {"endpoint": endpoint, "op": "job_capabilities"},
@@ -1399,11 +1407,13 @@ class MCPBridge:
             return None
         return profile['accounts'][grant['account']]['identity']['uid']
 
-    def _uei_managed_job_start(self,principal,target,client,command,timeout):
+    def _uei_managed_job_start(self,principal,target,client,command,timeout,run_as=None):
         # The durable ai_jobs row is the original attempt; the existing public
         # mhj key is just its opaque handle and existing quota reservation.
         job_id='mhj_'+uuid.uuid4().hex
         args={'endpoint':target['name'],'command':command,'execution_timeout':timeout,'job_key':job_id}
+        if run_as is not None:
+            args['run_as'] = run_as
         correlation_id=_new_correlation_id()
         try:
             with self._dispatch_slot('exec'):
@@ -1964,11 +1974,27 @@ class MCPBridge:
             )
             return _text_result("Authorization: ALLOW\nDelivery: endpoint unavailable", is_error=True)
         if name == "get_host":
+            execution_accounts = []
+            if client is not None and client["ai_execution_version"] == 1 and client["ai_execution_profile_json"]:
+                try:
+                    profile = v24.normalize_approved_execution_profile(
+                        json.loads(client["ai_execution_profile_json"]))
+                    accounts = sorted(profile["accounts"])
+                    for account in accounts:
+                        grant = v24.resolve_ai_execution_grant(
+                            self.plane, identity=principal["name"], principal_id=str(principal["id"]),
+                            destination=ep["name"], capability="exec", run_as=account,
+                            local_accounts=accounts, approved_profile=profile)
+                        if grant.get("action") == "ALLOW":
+                            execution_accounts.append(account)
+                except (ControlPlaneError, TypeError, ValueError, KeyError):
+                    execution_accounts = []
             view = {
                 "name": ep["name"],
                 "status": ep["status"],
                 "type": ep["type"],
                 "origin": ep["origin"],
+                "execution_accounts": execution_accounts,
             }
             self.plane.record_ai_activity(
                 principal=principal["name"],

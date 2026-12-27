@@ -100,6 +100,21 @@ class _JobFixture(DispatchFixture):
         self.assertFalse(is_error, payload)
         return payload
 
+    def test_get_host_exposes_execution_accounts_and_job_start_schema_accepts_run_as(self):
+        v24.set_permission_object(self.plane, "host-info", permissions=["host-info"], oneshot=True)
+        v24.set_ai_access_rule(self.plane, "ops-host-info", mode="whitelist", source="ops",
+                               destination=HOST, permission="host-info", enabled=True, oneshot=True)
+        is_error, host = self.call("get_host", endpoint=HOST)
+        self.assertFalse(is_error, host)
+        self.assertEqual(host["execution_accounts"], [])
+        descriptor = next(item for item in TOOL_DEFS if item[0] == "job_start")
+        self.assertIn("run_as", descriptor[3]["properties"])
+
+    def test_legacy_job_start_refuses_run_as_without_protocol_support(self):
+        is_error, result = self.call("job_start", endpoint=HOST, command="true", run_as="nobody")
+        self.assertTrue(is_error)
+        self.assertIn("run_as requires an account-bound", result["text"])
+
     def test_job_timeout_cap_uses_min_server_agent_rule_and_audits_deny(self):
         self.supervisor.max_execution_seconds = 12
         config = Path(self.tmp, "etc/drlink/config.json")
