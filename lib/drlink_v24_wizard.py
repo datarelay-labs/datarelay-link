@@ -2334,7 +2334,7 @@ def _move_publication_to_port(plane, io, client, name):
     return 0
 
 
-def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
+def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None, new_objects=()):
     """One shared FQDN review/edit flow. No runtime write before Apply."""
     from frp_hostname import normalize_requested_hostname, WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS, normalize_web_origin_fields
     import drlink_mgmt_sync as mgmt
@@ -2345,6 +2345,11 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
         current = v24.pending_web_managed_record(plane,client["id"],name)
         epoch = v24.current_server_epoch(plane)
         catalog = mgmt.build_catalog_payload(plane,machine_id=client["id"])
+        for draft in new_objects:
+            if draft.get("kind") == "service-object":
+                catalog.setdefault("serviceObjects", []).append({"name": draft["name"], "type": draft["type"],
+                    "port": draft["port"], "application": draft.get("application"), "generation": 1,
+                    "id": "draft:" + draft["name"]})
     else:
         catalog = mgmt.fetch_server_catalog(root=plane.root)
         epoch,records = mgmt.pending_web_catalog_records(catalog)
@@ -2487,9 +2492,10 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
         if current is None or any(values[k]!=original[k] for k in ("public_hostname","hostname_intent")):
             fields["hostname"] = values["public_hostname"]
         try:
-            selector = mgmt.pending_web_selector_review(catalog,values["destination"],values["service"])
+            selector = None if new_objects else mgmt.pending_web_selector_review(catalog,values["destination"],values["service"])
             if managed:
-                result = v24.change_pending_web_managed(plane,client["id"],name,fields,reviewed=reviewed,selector_review=selector)
+                result = v24.change_pending_web_managed(plane,client["id"],name,fields,reviewed=reviewed,
+                    selector_review=selector, new_objects=new_objects)
             else:
                 result = v24.change_pending_web_agent(plane,name,fields,reviewed=reviewed,selector_review=selector)
         except ControlPlaneError as exc:
