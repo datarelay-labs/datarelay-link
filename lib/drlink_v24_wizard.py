@@ -2546,6 +2546,11 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None, new_obje
         return 0
 
 
+def _remote_service_words(destination, service, enabled, hostname) -> dict:
+    """A Remote Service as Before and After of both Wizards (Agent and Server) show it."""
+    return {"Destination": destination, "Service": service, "Enabled": "YES" if enabled else "NO", "Public Hostname": hostname or "-"}
+
+
 def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
     io = _io()
     if v24.resolve_agent_pending_web_for_edit(plane,name):
@@ -2565,12 +2570,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
         name,
         "edit" if existing else "create",
         before=(
-            {
-                "Destination": existing["destination"],
-                "Service": existing["service_object"],
-                "Enabled": "YES" if existing["enabled"] else "NO",
-                "Public Hostname": existing["public_hostname"] or "-",
-            }
+            _remote_service_words(existing["destination"], existing["service_object"], existing["enabled"], existing["public_hostname"])
             if existing
             else {}
         ),
@@ -2666,8 +2666,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                 "destination": dest, "service": service, "public_hostname": hostname,
                 "enabled": enabled,
             }
-            shown = {"Destination": dest, "Service": service, "Public Hostname": hostname or "-",
-                     "Enabled": "YES" if enabled else "NO"}
+            shown = _remote_service_words(dest, service, enabled, hostname)
             hostname_review = "Public Hostname: %s" % (hostname or "-")
             if not hostname_prompted:
                 hostname_review += " (optional; select Edit to set)"
@@ -2757,10 +2756,8 @@ def _managed_remote_service(plane: ControlPlane, host: str, name: str, io: Wizar
         except (WizardCancelled,KeyboardInterrupt,EOFError):
             sys.stdout.write(_cancel_message())
             return 0
-    before = dict(existing or {})
-    if existing is not None:
-        before.setdefault("public_hostname", "")
-    session = WizardSession("remote-service", name, "edit" if existing else "create", before=before)
+    session = WizardSession("remote-service", name, "edit" if existing else "create", before=_remote_service_words(
+        existing["destination"], existing["service"], existing["enabled"], existing.get("public_hostname")) if existing else {})
     revision = plane.current_revision()
     requests = plane.conn.execute("SELECT COUNT(*) FROM managed_remote_service_requests").fetchone()[0]
     try:
@@ -2834,7 +2831,8 @@ def _managed_remote_service(plane: ControlPlane, host: str, name: str, io: Wizar
                 "Apply        : queued for owning Agent; no access policy change",
                 *(v24.remote_service_retarget_notice(plane, name, destination=destination, service=service,
                                                      client_id=client["id"]) or "").splitlines(),
-            ], offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=False) in ("tcp","http","https"))
+            ], draft=_remote_service_words(destination, service, enabled, hostname),
+                offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=False) in ("tcp","http","https"))
             if action == "web":
                 return _reviewed_web_wizard(plane,io,name,client=client,initial=session.draft)
             if action == "cancel":

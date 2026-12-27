@@ -76,6 +76,10 @@ class CompletionInventoryTests(unittest.TestCase):
             result = GRAMMAR.match(GRAMMAR.tokenize(line), "server")
             self.assertIn("<VALUE>", result["message"], line)
             self.assertNotIn("Usage:\n  set managed-host-group <GROUP>\n", result["message"], line)
+        for line, action in (('set managed-host-group edge description ""', "set_group"),
+                             ("set managed-host-group edge name far", "set_group"),
+                             ("set managed-host-group edge --description lab", "create_group")):
+            self.assertEqual(GRAMMAR.match(GRAMMAR.tokenize(line), "server").get("action"), action, line)
 
     def test_yes_confirmation_text_matches_public_command_support(self):
         for path in (("unset", "mcp-server", "purge"), ("unset", "remote-service")):

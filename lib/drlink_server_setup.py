@@ -1003,9 +1003,8 @@ def _add_service(plane, io, client, chosen) -> None:
         if action != "apply":
             raise WizardCancelled()
         settle(io)
-        result = plane._mutate("set managed-host remote-service request", "Queue Managed Host Remote Service",
-                               lambda: v24.queue_managed_remote_service(plane, client["id"], service["name"], destination=target,
-                                                                        service=name, enabled=True, new_objects=drafts))
+        result = v24.queue_managed_remote_service(plane, client["id"], service["name"], destination=target,
+                                                  service=name, enabled=True, new_objects=drafts)
     _await_request(plane, io, client, result)
     _show_one(plane, io, client, service["name"])
 

@@ -2118,8 +2118,12 @@ def match(tokens, role, names=None, clients=None):
     # Keep pre-resolve tokens so to_internal can preserve create vs edit-info
     # (both alias to set acl) and similar distinct safety semantics.
     raw_tokens = [str(t) for t in tokens]
-    if raw_tokens[:2] == ["set", "managed-host-group"] and len(raw_tokens) >= 4:
-        return _match_set(raw_tokens, role, names)
+    if (raw_tokens[:2] == ["set", "managed-host-group"] and len(raw_tokens) >= 4
+            and not raw_tokens[3].startswith("--")):
+        # Only the usage errors come from here; a complete command keeps its own route.
+        checked = _match_set(raw_tokens, role, names)
+        if checked.get("status") != "ok":
+            return checked
     client, server = _role_parts(role)
     guesses = {
         ("show", "hosts"): "show managed-hosts" if server else "show agent",

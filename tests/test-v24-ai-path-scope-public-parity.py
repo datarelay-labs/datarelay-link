@@ -115,9 +115,9 @@ class AiPathScopePublicParity(unittest.TestCase):
     def test_native_rule_wizard_reviews_default_and_additional_accounts(self):
         from unittest.mock import patch
         v24.set_permission_object(self.plane, "ops", permissions=["host-info","command-exec","file-read"], oneshot=True)
-        # The approved default first; Edit chooses the account, a second one and the directories.
+        # Two approved accounts: the wizard asks for the account and the second one; Edit chooses the directories.
         script = ScriptedIO(["bot", "server:self", "custom", "ops",
-                             "2", "Run As", "aella", "y", "2", "File access", "2", self.vendor_glob, "1"])
+                             "aella", "y", "2", "File access", "2", self.vendor_glob, "1"])
         set_wizard_io(script)
         with patch.object(self.plane, "native_mcp_local_accounts", return_value=["aella","root"]):
             rc, out, err = self._run("set","ai-access","native-wizard")

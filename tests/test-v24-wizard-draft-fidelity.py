@@ -301,8 +301,10 @@ class WizardDraftFidelity(unittest.TestCase):
              redirect_stdout(out):
             rc = wizard._managed_remote_service(self.plane, "remote-host", "ssh", answers)
         self.assertEqual(rc, 0, out.getvalue())
-        self.assertNotIn("public_hostname :", out.getvalue())
-        self.assertNotIn("Hostname :", out.getvalue().split("After\n-----", 1)[-1])
+        shown = "".join(answers.out)
+        self.assertIn("Review", shown)
+        self.assertNotIn("public_hostname", shown)
+        self.assertIn("Before\n------\nDestination : this-host\nService : ssh\nEnabled : YES\nPublic Hostname : -\n\nAfter\n-----\n\n1) Apply", shown)
 
 
 if __name__ == "__main__":
