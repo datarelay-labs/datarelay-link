@@ -25,9 +25,11 @@ class PublicationDomainTests(unittest.TestCase):
         self.assertEqual({k:v for k,v in cfg.items() if k != "publication_domain"},prior)
         self.assertEqual(config.set_publication_domain(cfg,""),"web.example.com")
         self.assertEqual(cfg,prior)
-        for bad in ("https://example.com","*.example.com","192.0.2.8","localhost","host.local"):
-            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+        for bad in ("https://example.com","*.example.com","192.0.2.8","localhost","host.local", "bad_domain"):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError) as caught:
                 config.set_publication_domain(cfg,bad)
+            self.assertIn("publication domain", str(caught.exception))
+            self.assertNotIn("public hostname", str(caught.exception))
         self.assertEqual(cfg,prior)
         result=grammar.match(["set","server","publication-domain","web.example.com"],"server")
         self.assertEqual(result["action"],"set_server_publication_domain")

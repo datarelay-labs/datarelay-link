@@ -31,10 +31,7 @@ class Records(unittest.TestCase):
         self.plane.upsert_client(HOST, label="Web01", hostname="web01")
         self.plane.set_ai_principal("Claude", enabled=True)
         columns = {row[1] for row in self.plane.conn.execute("PRAGMA table_info(ai_activity)")}
-        for name, kind in (("execution_state", "TEXT"), ("exit_code", "INTEGER")):
-            if name not in columns:  # drlink_control_db adds them
-                self.plane.conn.execute("ALTER TABLE ai_activity ADD COLUMN %s %s" % (name, kind))
-        self.plane.conn.commit()
+        self.assertTrue({"execution_state", "exit_code"}.issubset(columns))
 
     def record(self, **kw):
         self.plane.record_ai_activity(**dict(
