@@ -442,6 +442,32 @@ function Stop-FrpClient {
     return $true
 }
 
+function Set-FrpAutostartIntent {
+    param([Parameter(Mandatory=$true)][ValidateSet('enabled','disabled')][string]$Intent)
+    Initialize-FrpDirectories
+    $path = Join-Path (Get-FrpStateDir) 'autostart-intent.json'
+    $tmp = "$path.$PID.tmp"
+    try {
+        [System.IO.File]::WriteAllText($tmp, ((@{intent=$Intent} | ConvertTo-Json -Compress) + "`n"))
+        Restrict-FrpFileAcl -Path $tmp
+        Move-FrpFileIntoPlace -Source $tmp -Destination $path
+        Restrict-FrpFileAcl -Path $path
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    }
+}
+
+function Get-FrpAutostartIntent {
+    try {
+        $path = Join-Path (Get-FrpStateDir) 'autostart-intent.json'
+        if (Test-Path -LiteralPath $path) {
+            $saved = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+            if ($saved.intent -is [string] -and $saved.intent -cin @('enabled','disabled')) { return $saved.intent }
+        }
+    } catch { }
+    return 'unknown'
+}
+
 function Set-FrpClientRuntimeIntent {
     param([Parameter(Mandatory=$true)][ValidateSet('active','paused')][string]$Intent)
     Initialize-FrpDirectories
@@ -505,7 +531,7 @@ function Get-FrpClientStatus {
         elseif ($intent -eq 'active') { 'Critical' }
         else { 'Warning' }
     # A registered task can be disabled, and the worker behind the lifecycle task can have ended.
-    $autostart = (Test-FrpAutostartTaskExists) -and (Get-FrpTaskState -TaskName (Get-FrpAutostartTaskName)) -ne 1
+    $autostart = (Get-FrpAutostartIntent) -ne 'disabled' -and (Test-FrpAutostartTaskExists) -and (Get-FrpTaskState -TaskName (Get-FrpAutostartTaskName)) -ne 1
     $lifecycleName = Get-FrpLifecycleTaskName
     $lifecycleState = Get-FrpTaskState -TaskName $lifecycleName
     $lifecycle = (Test-FrpAutostartTaskExists -TaskName $lifecycleName) -and $lifecycleState -ne 1
@@ -566,11 +592,11 @@ function Invoke-FrpAgentSupervisionStep {
         $st = Get-FrpClientStatus
         if (-not $st.Enrolled) { return 'SUPERVISION_NOT_ENROLLED' }
         if ($st.Running) { return 'SUPERVISION_RUNNING' }
-        if ($st.RuntimeIntent -ne 'active' -or -not $st.RelayRequired) { return 'SUPERVISION_IDLE' }
+        if ((Get-FrpAutostartIntent) -eq 'disabled' -or $st.RuntimeIntent -ne 'active' -or -not $st.RelayRequired) { return 'SUPERVISION_IDLE' }
         $result = Invoke-FrpWithClientLock {
             $again = Get-FrpClientStatus
             if ($again.Running) { return 'SUPERVISION_RUNNING' }
-            if ($again.RuntimeIntent -ne 'active' -or -not $again.RelayRequired) { return 'SUPERVISION_IDLE' }
+            if ((Get-FrpAutostartIntent) -eq 'disabled' -or $again.RuntimeIntent -ne 'active' -or -not $again.RelayRequired) { return 'SUPERVISION_IDLE' }
             Start-FrpClient | Out-Null
             return 'SUPERVISION_RESTARTED'
         }

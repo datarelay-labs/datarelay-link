@@ -1557,6 +1557,7 @@ function Invoke-FrpClientAutostart {
     if ($Disable) {
         try {
             Uninstall-FrpAutostartTask -TaskName $taskName | Out-Null
+            Set-FrpAutostartIntent -Intent disabled
         } catch {
             Write-Host $_.Exception.Message
             return 1
@@ -1568,6 +1569,7 @@ function Invoke-FrpClientAutostart {
     if ($Enable) {
         try {
             Install-FrpAutostartTask -TaskName $taskName | Out-Null
+            Set-FrpAutostartIntent -Intent enabled
         } catch {
             Write-Host $_.Exception.Message
             return 1
@@ -1709,6 +1711,7 @@ switch ($Command) {
             # re-registering a healthy task would terminate the resume itself before frpc starts.
             $autoHealthy = $autoOn -and (Test-FrpAutostartHealthy)
             if ($st.Running -and $autoOn -and $lifecycleOn) {
+                Set-FrpAutostartIntent -Intent enabled
                 Set-FrpClientRuntimeIntent -Intent active
                 try {
                     if (-not $autoHealthy) { Install-FrpAutostartTask | Out-Null }
@@ -1721,6 +1724,7 @@ switch ($Command) {
                 exit 0
             }
             try {
+                Set-FrpAutostartIntent -Intent enabled
                 if (-not $autoHealthy) { Install-FrpAutostartTask | Out-Null }
                 Repair-FrpLifecycleTask
             } catch {

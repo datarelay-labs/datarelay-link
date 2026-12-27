@@ -30,6 +30,11 @@ try {
     }
     $script:Status = New-Status -Relay $false
     Assert-FrpEqual 'SUPERVISION_IDLE' (Invoke-FrpAgentSupervisionStep) 'no enabled relay service is left alone'
+    $script:Status = New-Status
+    Set-FrpAutostartIntent -Intent disabled
+    Assert-FrpEqual 'SUPERVISION_IDLE' (Invoke-FrpAgentSupervisionStep) 'disabled system autostart prevents boot worker from restarting frpc'
+    Assert-FrpEqual 0 $script:Starts 'disabled system autostart keeps the runtime stopped'
+    Set-FrpAutostartIntent -Intent enabled
     Assert-FrpEqual 0 $script:Starts 'no restart for paused/unknown/no-relay/not-enrolled/running'
 
     $script:Status = New-Status
@@ -45,8 +50,10 @@ try {
 
     # Static guard: the worker loop runs the step on its own clock with a bounded backoff.
     $worker = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'windows/tools/FrpLifecycleWorker.ps1') -Raw
+    $runtime = Get-Content -LiteralPath (Join-Path $script:WindowsLib 'FrpV24.ps1') -Raw
     Assert-FrpTrue ($worker -match 'Invoke-FrpAgentSupervisionStep') 'worker calls the supervision step'
     Assert-FrpTrue ($worker -match 'nextSupervise') 'worker keeps an independent supervision clock'
     Assert-FrpTrue ($worker -match '\[Math\]::Min\(120, \$superviseBackoff \* 2\)') 'failed restarts back off to 120s'
+    Assert-FrpTrue ($runtime -match "Get-FrpAutostartIntent\) -ne 'disabled'") 'runtime sync preserves an explicit autostart disable'
     Write-FrpTestPass 'agent-supervision'
 } finally { Remove-FrpWindowsTestRoot }

@@ -1134,7 +1134,7 @@ function Update-FrpV24Runtime {
     $running = (Get-FrpClientStatus).Running
     if ($runtimeEnabledAny) {
         Set-FrpInstallStatus -Status 'installed'
-        if ($env:FRP_WINDOWS_SKIP_AUTOSTART -ne '1') {
+        if ($env:FRP_WINDOWS_SKIP_AUTOSTART -ne '1' -and (Get-FrpAutostartIntent) -ne 'disabled') {
             Install-FrpAutostartTask | Out-Null
         }
         # Changed bindings already stopped the stale runtime before commit.
