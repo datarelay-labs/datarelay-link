@@ -568,12 +568,7 @@ def test_v240_stable_requires_protected_owner_review() -> None:
 
 
 def test_release_qualification_evidence_binding() -> None:
-    head_result = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
-                                 check=False, capture_output=True, text=True)
-    if head_result.returncode != 0:
-        print("SKIP QUALIFICATION_EVIDENCE_FULL_FIXTURE (test tree has no Git metadata)")
-        return
-    head = head_result.stdout.strip()
+    head = git(ROOT, "rev-parse", "HEAD")
     spec = importlib.util.spec_from_file_location("qualification", QUALIFICATION_SCRIPT)
     qualification = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(qualification)
@@ -684,8 +679,7 @@ def test_release_qualification_evidence_binding() -> None:
         if ok.returncode != 0 or "QUALIFICATION_EVIDENCE=PASS" not in ok.stdout:
             fail("valid qualification evidence rejected: %s" % ok.stderr)
 
-        for gate in ("MCP_REAL_E2E", "FUNCTIONAL_FULL_MATRIX", "SERVER_REBOOT_RECOVERY",
-                     "ACCESS_FAIL_CLOSED", "BACKUP_RESTORE_REAL_FLEET"):
+        for gate in LIVE_GATES:
             missing_gate = json.loads(json.dumps(evidence))
             missing_gate["pass1_summary"]["gates"].pop(gate)
             missing_gate["pass1_summary_sha256"] = digest(missing_gate["pass1_summary"])
@@ -767,6 +761,10 @@ def test_release_qualification_evidence_binding() -> None:
     print("PASS RELEASE_QUALIFICATION_EVIDENCE_BINDING")
 
 
+LIVE_GATES = ("MCP_REAL_E2E", "FUNCTIONAL_FULL_MATRIX", "SERVER_REBOOT_RECOVERY",
+              "ACCESS_FAIL_CLOSED", "BACKUP_RESTORE_REAL_FLEET")
+
+
 def test_qualification_requires_every_live_gate() -> None:
     spec = importlib.util.spec_from_file_location("qualification_gate_contract", QUALIFICATION_SCRIPT)
     qualification = importlib.util.module_from_spec(spec)
@@ -779,10 +777,10 @@ def test_qualification_requires_every_live_gate() -> None:
                "gates": gates, "evidence_paths": {"summary.txt": True, "matrix.log": True}}
     errors = qualification.validate_summary(summary, "PASS1", head,
                                             "https://drlink.example.com/mcp", ROOT)
-    for gate in qualification.REQUIRED_PASS_GATES:
+    for gate in LIVE_GATES:
         if not any("gate %s must be PASS" % gate in error for error in errors):
             fail("missing mandatory gate %s was accepted" % gate)
-    summary["gates"].update({gate: "PASS" for gate in qualification.REQUIRED_PASS_GATES})
+    summary["gates"].update({gate: "PASS" for gate in LIVE_GATES})
     summary["gates"]["MCP_REAL_E2E"] = "SKIPPED"
     errors = qualification.validate_summary(summary, "PASS1", head,
                                             "https://drlink.example.com/mcp", ROOT)
