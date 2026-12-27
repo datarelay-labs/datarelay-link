@@ -123,6 +123,8 @@ set -e
 grep -q 'PERF_BASELINE_FIXED_TCP_METRICS=FAIL' "$WORKDIR/tcp-null.out" \
   || { cat "$WORKDIR/tcp-null.out"; fail "missing Fixed TCP metrics FAIL"; }
 pass "null Fixed TCP metrics fail when TCP qual PASS"
+grep -q 'PERF_BASELINE_REMOTE_ACCESS_METRICS=FAIL' "$WORKDIR/tcp-null.out" || fail "unmeasured Remote Access did not fail"
+pass "null Remote Access metrics fail"
 
 # Case 4: complete metrics → PASS
 python3 - "$baseline_out" <<'PY'
@@ -130,6 +132,8 @@ import json, sys
 from pathlib import Path
 p = Path(sys.argv[1])
 d = json.loads(p.read_text(encoding="utf-8"))
+d["remote_access"].update({"attempt_count": 3, "success_count": 3, "failure_count": 0, "failure_rate": 0.0})
+d["remote_access"]["latency"] = {"sample_count": 3, "p50": 1.0, "p95": 2.0, "p99": 3.0}
 d["fixed_tcp_remote_service"].update({
   "sample_count": 4, "attempt_count": 4, "success_count": 4,
   "failure_count": 0, "failure_rate": 0.0,

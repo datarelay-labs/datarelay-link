@@ -94,7 +94,12 @@ class E2EProcedureGuard(unittest.TestCase):
         # runtime/test-environment names out of the tree.
         for doc in (self.canonical, self.procedure, cli, method, release, agents):
             self.assertIn("native", doc.lower())
-            self.assertIn("no virtual machines", doc.lower())
+            self.assertRegex(doc.lower(), r"no (?:new )?virtual machines|(?:do not|never) create (?:new )?(?:vms|virtual machines)")
+        # Owner decision 2026-12-27: KVM guests that the owner already registered are test hosts; containers are not.
+        for doc in (self.canonical, self.procedure, cli, method):
+            self.assertIn("existing owner-assigned kvm guests", doc.lower())
+        for doc in (self.canonical, self.procedure, cli):
+            self.assertRegex(doc.lower(), r"do not create (?:new )?vms\b[^.]*\bcontainers as test hosts")
         for readme in ("README.md", "README.ko.md"):
             content = (ROOT / readme).read_text(encoding="utf-8")
             self.assertIn("native", content.lower())

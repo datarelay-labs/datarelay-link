@@ -23,7 +23,7 @@ enr-1 pending
 (none)
 EOF
 grep -qx 'enr-1' "$PROD_QUAL_SUMMARY"
-! grep -q '^(' "$PROD_QUAL_SUMMARY"
+if grep -q '^(' "$PROD_QUAL_SUMMARY"; then echo "FAIL: a raw tuple in the summary" >&2; exit 1; fi
 
 before="$PROD_QUAL_SUMMARY.before"
 after="$PROD_QUAL_SUMMARY.after"
