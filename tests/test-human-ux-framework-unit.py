@@ -21,6 +21,8 @@ from framework.state_machine import WorkflowState, WorkflowStateMachine, role_ma
 from framework.transcript import sanitize  # noqa: E402
 from framework.types import ExecutionContext  # noqa: E402
 import runner as hux_runner  # noqa: E402
+from scenarios.ai_access import _expect_effective_result  # noqa: E402
+from framework.assertions import ScenarioFailure  # noqa: E402
 
 
 class ExtractorTests(unittest.TestCase):
@@ -95,6 +97,13 @@ class RunnerSelectionTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("no Human UX scenarios matched", stderr.getvalue())
         prepare.assert_not_called()
+
+
+class ScenarioGateTests(unittest.TestCase):
+    def test_ai_access_allow_gate_checks_effective_result_not_rule_name(self):
+        _expect_effective_result("Effective Result: ALLOW\nMatched Rules: allow-exec", "ALLOW")
+        with self.assertRaises(ScenarioFailure):
+            _expect_effective_result("Effective Result: DENY\nMatched Rules: allow-exec", "ALLOW")
 
 
 if __name__ == "__main__":
