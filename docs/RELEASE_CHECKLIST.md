@@ -100,7 +100,13 @@ DB_CORRUPTION_FAIL_CLOSED=
 
 ## 5. Endpoint inventory
 
-The current Agent does not report its local address inventory. The Server records the connection source address it observes and Network membership uses that address. Do not require local-address, interface-metadata, or local-inventory filtering evidence for this release.
+**NOT MET in the current product; whether 2.4 needs it is the owner's decision (CA-310).** The design (CONTROL_PLANE_ARCHITECTURE section 14) has the Agent report its local addresses. No Agent does so today: the Server stores the connection source address that it observes, and Network membership is decided with that address. Do not tick these items on the observed address.
+
+- [ ] Client reports eligible local addresses.
+- [ ] Active/inactive state tracked.
+- [ ] Interface metadata retained where supported.
+- [ ] loopback/link-local/multicast/special addresses excluded appropriately.
+- [ ] Network membership uses local inventory rather than NAT/public observed source.
 
 ## 6. Remote Services
 

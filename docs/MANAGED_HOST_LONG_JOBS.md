@@ -110,7 +110,7 @@ larger difference nothing runs, and the answer names the clock.
   window (disabled principal, revoked or changed rule, command no longer matched) and queues a
   grant-free `job_stop` once. For authorized jobs, it makes a zero-wait state poll with cursors at
   the Agent output-spool ceiling. This observes terminal state without consuming caller output and
-  releases server quota even when the caller no longer polls. The Server-side sweeper is started by `drlink_mcp_control.py` and periodically runs this reconciliation; it is not tied to a worker-0 or multi-worker bridge topology.
+  releases server quota even when the caller no longer polls. The Server-side sweeper is started by `drlink_mcp_control.py` and runs this reconciliation every 30 s (`DRLINK_MCP_JOB_SWEEP_SECONDS`, 0 turns it off); it is not tied to a worker-0 or multi-worker bridge topology.
 - If the Agent link drops, a failed `job_start` still returns the server-assigned `job_id` with
   `retryable: false` and a hint to `job_poll` instead of resubmitting; lost `job_poll`/`job_stop`
   results are `retryable: true`, lost `job_input` is `retryable: false`.

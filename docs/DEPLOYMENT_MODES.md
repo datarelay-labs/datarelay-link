@@ -74,7 +74,9 @@ FRP_DEPLOYMENT_MODE=direct \
 sudo bash install-server.sh
 ```
 
-Public inbound: TCP/443, TCP/6099, TCP/6000-6098. TCP/22 is optional for
+Public inbound: TCP/443, TCP/6099, TCP/6000-6098 (Remote Services), TCP/6200-6299 (Fixed TCP), and TCP/80 when
+hostname publishing is used (HTTP names, redirect, HTTP-01). TCP/6102 only for hosts that use Internet Access
+through this Server. TCP/22 is optional for
 server administration.
 
 ## Enterprise single-443 mode
@@ -96,7 +98,7 @@ allocator HTTPS                  FRP control over WSS
                           TCP/6000-6098 services
 ```
 
-Public inbound: **TCP/443** (allocator HTTPS + FRP control over WSS), **TCP/80** (hostname publishing / HTTP-01), **TCP/6000-6098** (Remote Services), and **TCP/6200-6299** (Fixed TCP). TCP/6102 is needed only by hosts using Internet Access through this Server. The allocator backend (default 6099) and FRP control backend (default 7000) must not be published.
+Public inbound: **TCP/443** (allocator HTTPS + FRP control over WSS), **TCP/80** when hostname publishing is used (HTTP names, redirect, HTTP-01), **TCP/6000-6098** (Remote Services), and **TCP/6200-6299** (Fixed TCP). TCP/6102 is needed only by hosts using Internet Access through this Server. The allocator backend (default 6099) and FRP control backend (default 7000) must not be published.
 
 For AI Access, the single443 frontend also routes the configured public MCP TLS hostname to the MCP Server on loopback; see [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Direct mode cannot expose public MCP through its FRP control listener. The source-integrated Rust-native MCP service changes the loopback backend only, not public hostname, certificate lifecycle, FRP/WSS, allocator or unrelated virtual hosts; installed and four-client qualification remain open. Verify those paths and certificate selection together during UMCP upgrade and rollback.
 
@@ -271,7 +273,7 @@ The installer does **not** change OCI Security Lists, AWS security groups,
 UFW, firewalld, or host iptables.
 
 Direct mode public inbound: **TCP/443**, **TCP/6099**, **TCP/6000-6098** (Remote Services), **TCP/6200-6299** (Fixed TCP).
-Single-443 public inbound: **TCP/443**, **TCP/6000-6098**, **TCP/6200-6299**. In both modes **TCP/6102** is needed only by
+Single-443 public inbound: **TCP/443**, **TCP/6000-6098**, **TCP/6200-6299**. In both modes **TCP/80** is needed when hostname publishing is used (HTTP names, redirect, HTTP-01 certificates), and **TCP/6102** is needed only by
 hosts that use Internet Access through this Server; permit it from their addresses only. Do not publish the allocator
 backend of single-443 (default 6099) or the FRP control backend (default 7000).
 

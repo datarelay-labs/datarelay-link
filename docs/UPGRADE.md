@@ -98,7 +98,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\bootstrap-client.ps1 -
 if ($LASTEXITCODE -ne 0) { throw 'Agent software upgrade failed.' }
 ```
 
-This path verifies the outer bootstrap with the existing Server before updating management files and records its qualified Source HEAD. It accepts no new Bootstrap Ticket and does not update `frpc.exe` or recreate identity. Source verification remains an operator prerequisite; the selector alone does not authenticate the package. Preserve identity, enrollment trust, desired configuration and reserved ports. Check `drlink system version`, `drlink show status` and `drlink system diagnostics`; preserve any provenance mismatch instead of claiming qualification.
+This path verifies the outer bootstrap with the existing Server before updating management files and records its qualified Source HEAD. It accepts no new Bootstrap Ticket and does not update `frpc.exe` or recreate identity. Source verification remains an operator prerequisite; the selector alone does not authenticate the package. The refresh preserves the existing Agent identity, enrollment trust, desired configuration and reserved ports. Start a new PowerShell session to load the refreshed modules, then check `drlink system version`, `drlink show status` and `drlink system diagnostics`; preserve any provenance mismatch instead of claiming qualification.
 If no verified source package is available, the update fails without applying
 changes. Obtain and verify the package before retrying. Do not uninstall or
 re-enroll to repair a software update: the first-time installer rejects an

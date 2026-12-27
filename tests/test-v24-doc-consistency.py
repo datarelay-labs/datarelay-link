@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+import json
 import re
 from pathlib import Path
 
@@ -207,22 +208,32 @@ class DocConsistencyV24(unittest.TestCase):
         validation = doc("RELEASE_VALIDATION.md")
         package = doc("PACKAGE_DISTRIBUTION.md")
         upgrade = doc("UPGRADE.md")
+        catalog = json.loads((ROOT / "lib/frp_cli_final_commands.json").read_text(encoding="utf-8"))
+        catalog_text = "\n".join(row["detail"] for row in catalog)
+        direct = deployment.split("Public inbound: TCP/443, TCP/6099", 1)[1].split("## ", 1)[0]
+        single = deployment.split("Public inbound: **TCP/443**", 1)[1].split("\n", 1)[0]
+        firewall = deployment.split("Direct mode public inbound:", 1)[1].split("\n\n", 1)[0]
+        grammar = re.sub(r"[ `]+", " ", re.sub(r"<[^>]*>|\[[^\]]*\]", "", master))
+        for row in catalog:
+            if not row["hidden"]:
+                with self.subTest(finding="CA-155", command=" ".join(row["path"])):
+                    self.assertIn(" ".join(word for word in row["path"] if not word.startswith("<")), grammar)
         checks = (
             ("CA-140", lambda: (has(readme_ko, "Server의 `set managed-host <HOST> remote-service"), has(changelog, "Remote Services can be changed"))),
             ("CA-141", lambda: (has(doc("CLI_ONLY_E2E_SCENARIOS.md"), "source implemented; no prior PASS"), has(readme_ko, "Rust Native MCP Server는 현재 공개 listener로 소스에 통합", "MCP Bridge는 v2.4.0 제품 범위"), has(changelog, "UEI P0 — source integrated"), lacks(doc("CLI_EXHAUSTIVE_AUDIT.md"), "after implementing the owner-approved proxy-selected exception"))),
-            ("CA-142", lambda: (has(permission_doc, *(profile for profile, _p, _b, _d in drlink_ai_access_setup.PROFILES)), lacks(permission_doc, "Read-only, Full management, and Custom choices"))),
+            ("CA-142", lambda: (has(permission_doc, *(profile for profile, _p, _b, _d in drlink_ai_access_setup.PROFILES)), lacks(permission_doc, "Full management"))),
             ("CA-143", lambda: (lacks(github, "git init", "raw.githubusercontent.com"), has(github, "set enrollment zero-touch"))),
             ("CA-145", lambda: (lacks(fcs, "unset mcp-server purge` and `unset managed-host-group` interactive-only"), has(cli, "controlled automation may use the documented `--yes` option"))),
-            ("CA-148", lambda: (has(cli, "Managed Host Group", "can be selected by AI Access Rules"), has(master, "membership is resolved for each access evaluation"))),
+            ("CA-148", lambda: (has(cli, "Managed Host Group", "can be selected by AI Access Rules"), has(master, "membership is resolved for each access evaluation"), lacks(catalog_text, "inventory membership only"), has(catalog_text, "An AI Access Rule can have a Managed Host Group as its destination"), lacks(doc("FULL_USER_E2E_SCENARIOS.md"), "changes inventory membership only"))),
             ("CA-149", lambda: has(cli, "show managed-hosts --json", "show managed-services --json", "| 130 | Interrupted by the operator (SIGINT) |", "system restore <PATH> withdraw-execution")),
             ("CA-150", lambda: (has(egress, "management HTTPS response provides a short-lived session secret", "installation grants do not change Internet Access policy"), lacks(egress, "response carries the Server's existing Egress listener endpoint"))),
-            ("CA-151", lambda: has(architecture, "withdraws authorization from a running Managed Host job", "If compilation fails before commit, the transaction rolls back", "If activation or active-revision verification fails after commit")),
-            ("CA-154", lambda: has(master, "goes to the previous step when one exists", "at the first step it cancels the Wizard")),
+            ("CA-151", lambda: has(architecture, "withdraws authorization from a running Managed Host job", "If compilation fails before commit, the transaction rolls back", "If activation or active-revision verification fails after commit", "A Managed Host job that loses its grant is asked to stop", "INITIAL_NO_POLICY_AI_ACCESS_DENY")),
+            ("CA-154", lambda: (has(master, "goes to the previous step when one exists", "at the first step it cancels the Wizard"), has(doc("FULL_USER_E2E_SCENARIOS.md"), "go one step back in a Wizard and cancel it at its first step"), has(doc("CLI_ONLY_E2E_SCENARIOS.md"), "go one step back in a Wizard and cancel it at its first step"))),
             ("CA-155", lambda: has(master, "show managed-services", "set server publication-domain <FQDN>", "set server web-publishing enabled", "move start publication port", "show managed-host <HOST> remote-services moves", "system certificate remote-service import-origin-trust", "system certificate remote-service wildcard set", "system restore <FILE> withdraw-execution", "set proxy <URL|none>", "system execution configure|status|withdraw", "system autostart")),
             ("CA-156", lambda: has(master, "hostname-published HTTPS Service is reached by its FQDN on TCP/443")),
-            ("CA-157", lambda: lacks(master, ":6101", ":6102")),
+            ("CA-157", lambda: (lacks(master, ":6101", ":6102", "-p 6101"), has(master, "ZT-P0-CONTRACT-20261026"))),
             ("CA-158", lambda: (has(index, "NRA-5A/4B as CLOSED/RETAIN", "`PACKAGE_DISTRIBUTION.md`", "`RELEASE_SIGNING.md`", "`MANAGED_HOST_LONG_JOBS.md`"), has(changelog, "selected Egress setup, Management API, Agent communication"), lacks(index, "NRA-1A/2A/2B/4A/3A are outstanding implementation items"))),
-            ("CA-159", lambda: has(deployment, "TCP/80", "TCP/6200-6299", "TCP/6102", "terminates TLS on the Server by default")),
+            ("CA-159", lambda: (has(deployment, "terminates TLS on the Server by default"), [has(block, "TCP/80", "TCP/6200-6299", "TCP/6102") for block in (direct, single, firewall)])),
             ("CA-160", lambda: has(doc("DATA_RELAY_ROADMAP.md"), "Server (`server:self`)", "Managed Host Group", "managed-hosts:trusted")),
             ("CA-162", lambda: has(doc("FRP_UPGRADE.md"), "Agent-facing state for paused Remote Services is `PAUSED`")),
             ("CA-173", lambda: (lacks(history, "Nothing described here is in the product"), has(history, "publication-domain and Remote Service certificate commands remain available"))),
@@ -230,9 +241,9 @@ class DocConsistencyV24(unittest.TestCase):
             ("CA-175", lambda: has(macos, "sudo drlink unset managed-host <HOST>")),
             ("CA-176", lambda: has(installation, "does not support AI command execution on macOS Agent Hosts")),
             ("CA-177", lambda: has(doc("PRODUCT_MASTER.md"), "source implemented; qualification open", "source implementation is integrated")),
-            ("CA-179", lambda: (lacks(remote, "A published TCP or UDP port"), has(remote, "INGRESS_READY", "UNVERIFIED", "PENDING_INGRESS", "PAUSED"), has(installation, "request the change from the Server with"))),
+            ("CA-179", lambda: (lacks(remote, "A published TCP or UDP port"), has(remote, "INGRESS_READY", "UNVERIFIED", "PENDING_INGRESS", "PAUSED", "open connections to a hostname-published or Fixed TCP service that lost it are ended"), has(doc("PRODUCT_MASTER.md"), "PENDING_INGRESS"), has(installation, "request the change from the Server with"))),
             ("CA-180", lambda: (self.assertLess(upgrade.index("### Offline source refresh"), upgrade.index("For a prior-stable installation")), self.assertLess(upgrade.index("For a prior-stable installation"), upgrade.index("For Server-qualified exact-candidate validation")))),
-            ("CA-310", lambda: (lacks(release, "Client reports eligible local addresses"), has(validation, "does not ingest local Agent address inventories"))),
+            ("CA-310", lambda: (has(release, "**NOT MET in the current product", "Client reports eligible local addresses"), has(validation, "**NOT MET today:** the Server decides Network membership"))),
             ("CA-333", lambda: (has((ROOT / ".github/workflows/package-r2-test.yml").read_text(encoding="utf-8"), "workflow_dispatch"), has(package, "Run the `Package distribution R2 test namespace` workflow manually"), lacks(package, "runs on pushes to the structural-hardening branch"))),
         )
         for finding, check in checks:

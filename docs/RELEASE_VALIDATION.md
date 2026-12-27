@@ -102,7 +102,7 @@ Managed Host references do not silently rebind to a different Agent identity
 
 ## 5. Endpoint address tests
 
-The current product does not ingest local Agent address inventories; verify membership against the Server-observed connection address and record local-inventory ingestion as unsupported for this release.
+Prove local inventory ingestion and membership calculation. **NOT MET today:** the Server decides Network membership with the connection address that it observes; no Agent sends its local addresses. Whether 2.4 needs this is the owner's decision (CA-310).
 
 Reject/inactivate inappropriate loopback/link-local/multicast/special addresses from policy membership where required.
 

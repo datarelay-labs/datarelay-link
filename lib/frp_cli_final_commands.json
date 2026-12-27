@@ -546,7 +546,7 @@
     "roles": "server",
     "category": "Inventory",
     "summary": "Delete a Managed Host Group",
-    "detail": "Delete a Managed Host Group after interactive y/N confirmation. Membership references are removed; Managed Host identity, Remote Services, and public ports are unchanged. Managed Host Groups are inventory groupings and are distinct from Network Groups used by policy selectors.",
+    "detail": "Delete a Managed Host Group after interactive y/N confirmation. Membership references are removed; Managed Host identity, Remote Services, and public ports are unchanged. Managed Host Groups are distinct from Network Groups. An AI Access Rule can have a Managed Host Group as its destination; other policies cannot.",
     "examples": [
       "unset managed-host-group edge"
     ],
@@ -3603,7 +3603,7 @@
     "roles": "server",
     "category": "Managed Hosts",
     "summary": "Manage one Managed Host: Remote Services, Groups, Port and hostname",
-    "detail": "With a host only: guided. Add, change or delete a Remote Service, move a web service from its Port to a hostname and back, and manage Groups, all chosen from lists. The longer forms do one step in one line. The group form adds one existing Managed Host to a Managed Host Group. This changes inventory membership only; it does not create a Network Group, alter policy selectors, remove identity, change Remote Services, or reallocate public ports. The remote-service form queues a typed request for the owning Agent; it does not grant Remote Access policy permissions. Inspect application status with show managed-host <HOST> remote-services. The move form publishes a Port service by hostname as well, and releases the Port when you finish.",
+    "detail": "With a host only: guided. Add, change or delete a Remote Service, move a web service from its Port to a hostname and back, and manage Groups, all chosen from lists. The longer forms do one step in one line. The group form adds one existing Managed Host to a Managed Host Group. It does not create a Network Group, remove identity, change Remote Services, or reallocate public ports. When an AI Access Rule has the group as its destination, a membership change changes the hosts that this Rule reaches. The remote-service form queues a typed request for the owning Agent; it does not grant Remote Access policy permissions. Inspect application status with show managed-host <HOST> remote-services. The move form publishes a Port service by hostname as well, and releases the Port when you finish.",
     "examples": [
       "set managed-host",
       "set managed-host ubuntu-prod",
@@ -3740,7 +3740,7 @@
     "roles": "server",
     "category": "Managed Hosts",
     "summary": "Remove a Managed Host or remove its Managed Host Group membership",
-    "detail": "Bare unset managed-host <HOST> performs reference-safe Managed Host retirement. unset managed-host <HOST> group <GROUP> removes only that Managed Host Group membership; identity, Remote Services, and public ports are unchanged. Managed Host Groups are distinct from Network Groups. Before confirmation, retirement checks policy references and refuses with no change while references remain. Inspect show managed-host <HOST> and its references first. Retirement removes Server trust and inventory plus owned Agent Remote Service endpoint reservations; it is irreversible. Re-enrollment establishes new trust rather than undoing retirement. Group membership removal uses the separate group form. The remote-service form queues deletion of exactly one owned Remote Service, with confirmation; it never retires the Managed Host.",
+    "detail": "Bare unset managed-host <HOST> performs reference-safe Managed Host retirement. unset managed-host <HOST> group <GROUP> removes only that Managed Host Group membership; identity, Remote Services, and public ports are unchanged. Managed Host Groups are distinct from Network Groups. When an AI Access Rule has the group as its destination, a membership change changes the hosts that this Rule reaches. Before confirmation, retirement checks policy references and refuses with no change while references remain. Inspect show managed-host <HOST> and its references first. Retirement removes Server trust and inventory plus owned Agent Remote Service endpoint reservations; it is irreversible. Re-enrollment establishes new trust rather than undoing retirement. Group membership removal uses the separate group form. The remote-service form queues deletion of exactly one owned Remote Service, with confirmation; it never retires the Managed Host.",
     "examples": [
       "unset managed-host ubuntu-prod",
       "unset managed-host ubuntu-prod group edge",

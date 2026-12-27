@@ -347,7 +347,7 @@ Static IP, CIDR and FQDN Objects use the current public schema; Managed Host Net
 
 ## 10. Groups
 
-Network, Service and Permission Groups are flat typed collections. References are immutable, invalid members are not silently pruned, and referenced resources are protected from deletion. Managed Host Groups are separate inventory membership, not policy groups.
+Network, Service and Permission Groups are flat typed collections. References are immutable, invalid members are not silently pruned, and referenced resources are protected from deletion. Managed Host Groups are separate inventory membership: Remote and Internet Access Rules do not select them, but an AI Access Rule may, and then a membership change changes the Hosts that Rule reaches.
 
 ## 11. Context validation
 
@@ -1101,7 +1101,7 @@ Canonical rule:
 
 > **Policy changes apply immediately to new operations.**
 
-A long-running operation is not terminated solely because an unrelated policy edit occurs. Tracked native Server jobs must be cancelled upon loss of effective grant/account eligibility under [SERVER_NATIVE_MCP.md](SERVER_NATIVE_MCP.md); subsequent calls reauthorize. Managed Host operations retain their existing cancellation/lifecycle contract. This is an authorization boundary, not a general OS process sandbox.
+A long-running operation is not terminated solely because an unrelated policy edit occurs. Tracked native Server jobs must be cancelled upon loss of effective grant/account eligibility under [SERVER_NATIVE_MCP.md](SERVER_NATIVE_MCP.md); subsequent calls reauthorize. A Managed Host job that loses its grant is asked to stop as well (see [MANAGED_HOST_LONG_JOBS.md](MANAGED_HOST_LONG_JOBS.md): the Server queues one `job_stop` for the Agent); jobs whose grant still holds continue. This is an authorization boundary, not a general OS process sandbox.
 
 ## 42. AI audit
 
@@ -1190,7 +1190,7 @@ OAuth             Data Relay Link is both the built-in OAuth 2.1
 `client_id` plus the AI Identity's Static Bearer as `client_secret` and receive a
 short-lived resource-bound `drauth_` access token. That access token is not the
 Static Bearer token. Existing separately scoped automation authentication is not an additional interactive client-support claim.
-ChatGPT Web, Claude Web, Claude Code and Codex are the planned interactive clients using authorization_code+PKCE,
+ChatGPT Web, Claude Web, Claude Code and Codex are the target interactive clients using authorization_code+PKCE,
 with DCR or CIMD for client registration and refresh tokens for persistent
 sessions; verify each actual client. Each DCR/CIMD authorization transaction remains unbound until explicit operator approval against a concrete AI Identity, including reconnect. The application registry is independent of AI Identity ownership. Legacy application aliases never select the principal of a new request. Pending approval, authorization codes and token grants carry the principal ID; existing grants and policies are retained. Static named Identity clients are unchanged. Legacy already-bound unapproved dynamic requests require fresh consent, not reassignment. For the target beginner UX, use the single approval lifecycle in `AI_ACCESS_MCP.md`.
 
@@ -1338,7 +1338,9 @@ AI_ACCESS_POLICY=PASS
 BLACKLIST_WHITELIST_SEMANTICS=PASS
 NO_RULE_ORDERING=PASS
 NO_PER_RULE_ACTION=PASS
-INITIAL_NO_POLICY_ALLOW=PASS
+INITIAL_NO_POLICY_REMOTE_ACCESS_ALLOW=PASS
+INITIAL_NO_POLICY_INTERNET_ACCESS_DENY=PASS
+INITIAL_NO_POLICY_AI_ACCESS_DENY=PASS
 
 POLICY_IMPACT_ANALYSIS=PASS
 REFERENCE_PROTECTION=PASS

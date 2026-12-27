@@ -299,7 +299,10 @@ States:
 HEALTHY
 DEGRADED
 DISABLED
+PAUSED
 ```
+
+A hostname-published service shows `INGRESS_READY`, `UNVERIFIED` or `PENDING_INGRESS` instead of `HEALTHY`; see [Remote Access](REMOTE_ACCESS.md).
 
 Valid configuration plus temporary reachability/runtime failure results in `DEGRADED`, not deletion or configuration failure.
 

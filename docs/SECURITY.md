@@ -272,7 +272,7 @@ Do not reuse an upstream FRP token as a general management or MCP credential.
 
 ## 16. MCP Bridge trust boundary
 
-The approved next architecture is the [Rust Native Universal MCP Bridge & Server](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) for ChatGPT Web, Claude Web, Claude Code and Codex. Use one authorization/state authority; no direct alternate DB writer, duplicate policy engine, trusted client-name shortcut, automatic consent or permission widening. Native loopback flexibility is restricted to port changes for an otherwise matching callback at authorization; bind token exchange to the actual authorized URI. Validate issuer/resource, PKCE, client metadata and SSRF defenses. Existing grants, revocation and audit remain authoritative. This planned migration does not establish runtime compliance.
+The public MCP listener is the [Rust Native Universal MCP Bridge & Server](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) for ChatGPT Web, Claude Web, Claude Code and Codex. Use one authorization/state authority; no direct alternate DB writer, duplicate policy engine, trusted client-name shortcut, automatic consent or permission widening. Native loopback flexibility is restricted to port changes for an otherwise matching callback at authorization; bind token exchange to the actual authorized URI. Validate issuer/resource, PKCE, client metadata and SSRF defenses. Existing grants, revocation and audit remain authoritative. The listener is integrated in the source; that alone does not establish installed runtime compliance.
 
 MCP is included in the v2.4.0 target.
 
