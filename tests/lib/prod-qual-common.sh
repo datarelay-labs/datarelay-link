@@ -194,6 +194,18 @@ for unit, old in units_before.items():
 PY
 }
 
+# Remote script helper used by upgrade qualification; each unit is checked on
+# its own because systemctl is-active with several names is any-active.
+pq_runtime_health_check() {
+  local unit prefix="${1:-/tmp/drlink-runtime}"
+  drlink system diagnostics >"${prefix}-diagnostics.txt" 2>&1 || return 1
+  drlink show status >"${prefix}-status.txt" 2>&1 || return 1
+  for unit in drlink-server drlink-allocator drlink-access drlink-egress; do
+    systemctl is-active --quiet "$unit" || return 1
+  done
+  return 0
+}
+
 pq_record_head_unchanged() {
   local expected="$1" actual="$2"
   if [[ -n "$expected" && "$expected" == "$actual" ]]; then

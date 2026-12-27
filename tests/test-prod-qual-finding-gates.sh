@@ -42,5 +42,26 @@ if pq_check_resource_bounds "$before" "$after"; then
   exit 1
 fi
 
+BIN="$PROD_QUAL_SUMMARY.bin"
+mkdir -p "$BIN"
+cat >"$BIN/drlink" <<'STUB'
+#!/usr/bin/env bash
+[[ "${DRLINK_FAIL_COMMAND:-}" != "$1 $2" ]]
+STUB
+cat >"$BIN/systemctl" <<'STUB'
+#!/usr/bin/env bash
+[[ "${SYSTEMCTL_FAIL_UNIT:-}" != "${3:-}" ]]
+STUB
+chmod +x "$BIN/drlink" "$BIN/systemctl"
+PATH="$BIN:$PATH" pq_runtime_health_check "$PROD_QUAL_SUMMARY.runtime"
+if PATH="$BIN:$PATH" SYSTEMCTL_FAIL_UNIT=drlink-access pq_runtime_health_check "$PROD_QUAL_SUMMARY.runtime"; then
+  echo 'stopped access unit was accepted' >&2
+  exit 1
+fi
+if PATH="$BIN:$PATH" DRLINK_FAIL_COMMAND='system diagnostics' pq_runtime_health_check "$PROD_QUAL_SUMMARY.runtime"; then
+  echo 'failed diagnostics were accepted' >&2
+  exit 1
+fi
+
 bash -n "$ROOT/tests/run-prod-qual-extended.sh"
 echo 'PASS extended qualification child gates and enrollment parser'
