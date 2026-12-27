@@ -197,7 +197,7 @@ def guest_script(server_ip, server_host, server_port, command_text, proxy_url, r
 test -x /usr/local/lib/drlink/uninstall-client.sh
 /usr/local/lib/drlink/uninstall-client.sh
 test ! -e /etc/frp/client-state.json
-printf '%%s' "$BOOTSTRAP_COMMAND" > /run/drlink-ieap-bootstrap.sh
+printf '%s' "$BOOTSTRAP_COMMAND" > /run/drlink-ieap-bootstrap.sh
 chmod 0600 /run/drlink-ieap-bootstrap.sh
 bash /run/drlink-ieap-bootstrap.sh >/run/drlink-ieap-install.log 2>&1
 if grep -qi 'already installed' /run/drlink-ieap-install.log; then echo 'FRESH_INSTALL_FAILED already-installed response' >&2; exit 52; fi
@@ -238,7 +238,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 systemd-run --quiet --unit="$FAILSAFE" --on-active=45min /bin/bash -c 'nft delete table inet drlink_ieap 2>/dev/null || true; sed -i "\\|# drlink-ieap-run$|d" /etc/hosts'
-printf '%%s\\n' %s >> /etc/hosts
+printf '%%s\n' %s >> /etc/hosts
 nft add table inet drlink_ieap
 nft 'add chain inet drlink_ieap output { type filter hook output priority 0; policy drop; }'
 nft add rule inet drlink_ieap output oifname lo accept
@@ -264,8 +264,8 @@ python3 -c 'import json; d=json.load(open("/etc/frp/client-state.json")); print(
 %s
 if [ %s = yes ]; then
 mkdir -p /run/drlink-ieap-http
-printf '%%s\\n' %s > /run/drlink-ieap-http/index.html
-nohup python3 -m http.server 18080 --bind 127.0.0.1 --directory /run/drlink-ieap-http \\
+printf '%%s\n' %s > /run/drlink-ieap-http/index.html
+nohup python3 -m http.server 18080 --bind 127.0.0.1 --directory /run/drlink-ieap-http \
   >/run/drlink-ieap-http.log 2>&1 </dev/null &
 echo $! > /run/drlink-ieap-http.pid
 for attempt in 1 2 3 4 5; do
@@ -275,7 +275,7 @@ done
 curl -fsS http://127.0.0.1:18080/ | grep -Fq %s
 drlink system synchronize
 drlink set remote-service %s destination this-host service %s enabled
-endpoint=$(drlink show remote-service %s | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1)
+endpoint=$(drlink show remote-service %s | sed -n 's/^Endpoint[[:space:]]*: .*:\([0-9][0-9]*\)$/\1/p' | tail -n1)
 case "$endpoint" in ''|*[!0-9]*) echo 'REMOTE_SERVICE_ENDPOINT_MISSING' >&2; exit 41;; esac
 echo "IEAP_REMOTE_ENDPOINT=$endpoint"
 fi
