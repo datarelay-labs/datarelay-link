@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `30cf6c8aeb732671c2088934ab9826caa24fae67eebfc62321e8cbb796c0ab86`
+> **Canonical Full User E2E SHA256:** `e1fcdc9966992e2efc8dd5a7f3e1b8d98b118761599bf538871941f2e5c54704`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **2026-12-24 execution revision:** [Runbook](FULL_USER_E2E_RUNBOOK.md) and [complete execution matrix](CLI_E2E_EXECUTION_MATRIX.md) govern new runs; 359 criterion groups retain all 102 original IDs. For all CLI features, complete the companion ledger as well. Keep actual AI/MCP acceptance separate.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
@@ -490,7 +490,7 @@ When a public DNS hostname is configured, verify entirely through the public CLI
 
 - Enrollment HTTPS output uses the configured public hostname;
 - Zero-Touch bootstrap output uses the configured public hostname;
-- the generated command uses the canonical OS-native downloader, HTTPS Server authority, eight-character root-path Bootstrap filename and OS execution wrapper; verify its embedded script SHA-256 and Server public-key pin before execution, and refuse mismatched bytes or key; public/private HTTPS use the same fields;
+- the generated command uses the canonical OS-native downloader, download options, HTTPS protocol, Server authority, eight-character root-path Bootstrap filename and OS execution wrapper; verify its embedded script SHA-256 and Server public-key pin before execution, and refuse mismatched bytes or key; public/private HTTPS use the same fields;
 - public IP is shown only as the supported fallback/alternative, not as an unexplained replacement for the configured hostname;
 - Remote Service endpoint presentation uses the configured public hostname where the current product contract says it should;
 - clearing an optional hostname returns to the documented default/fallback behavior.
