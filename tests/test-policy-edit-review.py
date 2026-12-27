@@ -172,6 +172,31 @@ class AiEdits(Base):
                                          "path", "/etc/hosts"])
         self.assertIn("use /private/etc/hosts.", out.getvalue())
 
+    def test_ai_access_test_accepts_every_name_a_rule_accepts(self):
+        self.plane.upsert_client("a" * 32, label="box", hostname="box")
+        v24.set_permission_object(self.plane, "look-only", permissions=["host-info"], oneshot=True)
+        v24.set_permission_group(self.plane, "look-group", members=["look-only"], oneshot=True)
+        v24.set_network_group(self.plane, "boxes", members=["box"], oneshot=True)
+        for destination in ("server:self", "box", "boxes"):
+            for permission in ("host-info", "look-only", "look-group"):
+                with self.subTest(destination=destination, permission=permission):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        self.assertEqual(cli.handle_test(self.plane, [
+                            "ai-access", "source", "bot", "destination", destination, "permission", permission]), 0)
+                    self.assertIn("Result:", out.getvalue())
+        import frp_ctl_grammar as grammar
+        import re
+        for destination, permission in (("no-such-host", "host-info"), ("box", "no-such-permission")):
+            with self.subTest(destination=destination, permission=permission):
+                with self.assertRaisesRegex(Exception, "was not found") as caught:
+                    cli.handle_test(self.plane, ["ai-access", "source", "bot", "destination", destination,
+                                                 "permission", permission])
+                named = re.findall(r"show ([a-z-]+)", str(caught.exception))
+                self.assertTrue(named)
+                for resource in named:
+                    self.assertEqual(grammar.match(["show", resource], "server").get("status"), "ok", resource)
+
     def test_an_object_is_allowed_with_all_its_permissions(self):
         self.allow("look")
         test = lambda permission: v24.test_ai_access_v24(

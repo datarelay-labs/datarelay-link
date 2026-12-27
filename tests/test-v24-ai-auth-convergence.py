@@ -109,13 +109,17 @@ class AiAuthConvergence(unittest.TestCase):
     def test_verified_client_credential_remains_authenticatable(self):
         secret = "fixture-client-secret"
         self.plane.conn.execute(
-            "UPDATE ai_principals SET credential_status='verified',credential_hash=? WHERE name='bot'",
+            "UPDATE ai_principals SET credential_status='verified',oauth_subject=name,credential_hash=? WHERE name='bot'",
             (hashlib.sha256(secret.encode("utf-8")).hexdigest(),),
         )
         self.plane.conn.commit()
         row = self.plane.authenticate_static_bearer(secret)
         self.assertIsNotNone(row)
         self.assertEqual(row["name"], "bot")
+        self.plane.conn.execute("UPDATE ai_principals SET oauth_subject='a-person' WHERE name='bot'")
+        self.plane.conn.commit()
+        self.assertIsNone(self.plane.authenticate_static_bearer(secret),
+                          "an identity verified by a person's login must not accept its old secret")
 
     def tearDown(self):
         self.bridge.close()
