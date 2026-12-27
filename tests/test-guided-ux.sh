@@ -4,8 +4,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
-frp_reset_test_input() { rm -f "$(frp_test_input_path)"; }
-trap 'frp_reset_test_input; rm -rf "$WORKDIR"' EXIT
+reset_test_input_fixture() { rm -f "$(frp_test_input_path)"; }
+trap 'reset_test_input_fixture; rm -rf "$WORKDIR"' EXIT
 
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
@@ -60,13 +60,13 @@ pass "guided field explanations"
 # --- Defaults: SSH / HTTP / HTTPS ------------------------------------------
 run_preset() {
   local input="$1" outfile="$2"
-  frp_reset_test_input
+  reset_test_input_fixture
   export FRP_CLIENT_TEST_INPUT="$input"
   local payload=""
   frp_ux_prompt_new_service payload >"$WORKDIR/preset.out" 2>"$WORKDIR/preset.err"
   printf '%s\n' "$payload" >"$outfile"
   unset FRP_CLIENT_TEST_INPUT
-  frp_reset_test_input
+  reset_test_input_fixture
 }
 
 run_preset $'1\n\n\n\n\n' "$WORKDIR/ssh.json"
@@ -128,7 +128,7 @@ pass "Custom TCP prompt"
 # --- Initial onboarding requires at least one service --------------------
 SERVICES_FILE="$WORKDIR/services.json"
 services_init
-frp_reset_test_input
+reset_test_input_fixture
 export FRP_CLIENT_TEST_INPUT=$'3\n'
 if collect_services_interactive >"$WORKDIR/mgmt.out" 2>"$WORKDIR/mgmt.err"; then
   fail "empty-menu cancel should exit non-zero"
@@ -137,25 +137,25 @@ fi
   || fail "management-only install option must be removed"
 grep -qi 'Cancelled' "$WORKDIR/mgmt.out" "$WORKDIR/mgmt.err" || fail "cancel message missing"
 unset FRP_CLIENT_TEST_INPUT
-frp_reset_test_input
+reset_test_input_fixture
 pass "management-only initial onboarding removed"
 
 # --- Cancel from empty menu -----------------------------------------------
 SERVICES_FILE="$WORKDIR/services.json"
 services_init
-frp_reset_test_input
+reset_test_input_fixture
 export FRP_CLIENT_TEST_INPUT=$'3\n'
 if collect_services_interactive >"$WORKDIR/cancel.out" 2>"$WORKDIR/cancel.err"; then
   fail "cancel should exit non-zero"
 fi
 grep -qi 'Cancelled' "$WORKDIR/cancel.out" "$WORKDIR/cancel.err" || fail "cancel message missing"
 unset FRP_CLIENT_TEST_INPUT
-frp_reset_test_input
+reset_test_input_fixture
 pass "empty-menu cancel"
 # --- Install confirmation: No returns to menu ------------------------------
 SERVICES_FILE="$WORKDIR/services.json"
 services_init
-frp_reset_test_input
+reset_test_input_fixture
 # empty menu -> default add; SSH with defaults; Install; No; Cancel
 export FRP_CLIENT_TEST_INPUT=$'\n1\n\n\n\n\n3\nn\n4\n'
 if collect_services_interactive >"$WORKDIR/noconfirm.out" 2>"$WORKDIR/noconfirm.err"; then
@@ -166,13 +166,13 @@ grep -q 'assigned automatically' "$WORKDIR/noconfirm.out" || fail "auto port on 
 grep -q 'Returning to the service configuration menu' "$WORKDIR/noconfirm.out" || fail "No did not return to menu"
 [[ "$(services_count)" == "1" ]] || fail "No should keep configured services"
 unset FRP_CLIENT_TEST_INPUT
-frp_reset_test_input
+reset_test_input_fixture
 pass "install confirmation No returns to menu"
 
 # --- Install confirmation Yes proceeds -------------------------------------
 SERVICES_FILE="$WORKDIR/services.json"
 services_init
-frp_reset_test_input
+reset_test_input_fixture
 export FRP_CLIENT_TEST_INPUT=$'\n1\n\n\n\n\n3\nY\n'
 if ! collect_services_interactive >"$WORKDIR/yes.out" 2>"$WORKDIR/yes.err"; then
   fail "Yes should complete collect_services_interactive"
@@ -189,7 +189,7 @@ assert data[0]['local_ip']=='127.0.0.1'
 assert int(data[0]['local_port'])==22
 PY
 unset FRP_CLIENT_TEST_INPUT
-frp_reset_test_input
+reset_test_input_fixture
 pass "install confirmation Yes proceeds"
 
 # --- Completion screen -----------------------------------------------------

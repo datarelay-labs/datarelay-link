@@ -558,6 +558,16 @@ class ShellFunctions(unittest.TestCase):
                 missing.append("%s: %s" % (script.relative_to(ROOT), name))
         return missing
 
+    def test_removed_test_only_helpers_are_not_shipped(self):
+        sources = [*(ROOT / "lib").glob("*.sh"), *ROOT.glob("*.sh"),
+                   *(ROOT / "tools").iterdir()]
+        defined = {name for path in sources if path.is_file()
+                   for name in self.DEFINED.findall(path.read_text(errors="replace"))}
+        for name in ("frp_client_install_class", "frp_reset_test_input",
+                     "frp_ux_defaults_help", "frp_env_prefer"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, defined)
+
     def test_every_function_that_is_called_exists(self):
         tools = [path for path in (ROOT / "tools").iterdir()
                  if path.is_file() and path.read_bytes()[:40].startswith((b"#!/usr/bin/env bash", b"#!/bin/bash"))]

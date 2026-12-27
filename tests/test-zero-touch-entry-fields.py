@@ -22,6 +22,9 @@ DIGEST = "0" * 64
 
 
 class EntryFields(unittest.TestCase):
+    def test_unused_bootstrap_hostname_helper_is_absent(self):
+        self.assertFalse(hasattr(zt, "bootstrap_hostname"))
+
     def test_templates(self):
         pin = "A" * 42 + "8="
         for authority in ("remote.xdr.ooo", "192.0.2.20", "192.0.2.20:6099", "private.example:8443"):
