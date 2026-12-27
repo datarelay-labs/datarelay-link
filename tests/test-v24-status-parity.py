@@ -2100,6 +2100,10 @@ class StaleEndpointTruthTests(unittest.TestCase):
         # Status sync must not mint a replacement while the destination is invalid.
         self.assertIsNone(self._server_row("e2e-net")["public_port"])
         self.assertEqual(before_ports, {6001})
+        # The reservation itself is given back, or the port stays unusable for every later service.
+        reservation = self.server.conn.execute(
+            "SELECT released FROM port_reservations WHERE public_port = 6001").fetchone()
+        self.assertEqual(reservation["released"], 1)
 
     def test_VALID_ENDPOINT_AGENT_PRESERVE(self):
         created = mgmt.upsert_remote_service_on_server(

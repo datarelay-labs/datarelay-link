@@ -168,15 +168,23 @@ class InstallTransport(unittest.TestCase):
                     transport.validate_config(bad)
 
     def test_customer_proxy_must_be_complete_and_credential_pairs_match(self):
+        ca = tempfile.NamedTemporaryFile(suffix=".pem")
+        self.addCleanup(ca.close)
         base = {"server_host": "management.example.test", "server_port": 443,
-                "server_ca": "/unused", "grant_id": "ig_0123456789abcdef",
+                "server_ca": ca.name, "grant_id": "ig_0123456789abcdef",
                 "session_secret": "one-time-session-secret"}
-        for proxy in (
-            {"host": "proxy.example.test", "port": 8080, "username": "u"},
-            {"host": "", "port": 8080},
-            {"host": "proxy.example.test", "port": 0},
+        good = {"host": "proxy.example.test", "port": 8080}
+        # These pass, so each refusal below is about the one field that it changes.
+        for proxy in (good, dict(good, username="u", password="p"), dict(good, host="2001:db8::1")):
+            transport.validate_config(dict(base, customer_proxy=proxy))
+        endpoint, credentials = "proxy endpoint is invalid", "proxy credentials are incomplete"
+        for proxy, message in (
+            (dict(good, username="u"), credentials), (dict(good, password="p"), credentials),
+            (dict(good, host=""), endpoint), (dict(good, host="u:p@proxy.example.test"), endpoint),
+            (dict(good, host="http://proxy.example.test"), endpoint),
+            (dict(good, port=0), endpoint), (dict(good, port=65536), endpoint), (dict(good, port="x"), endpoint),
         ):
-            with self.subTest(proxy=proxy), self.assertRaises(transport.TransportError):
+            with self.subTest(proxy=proxy), self.assertRaisesRegex(transport.TransportError, message):
                 transport.validate_config(dict(base, customer_proxy=proxy))
 
     def test_management_connect_uses_grant_authenticated_upgrade_tunnel(self):

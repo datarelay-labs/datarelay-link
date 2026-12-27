@@ -192,10 +192,22 @@ class EgressPolicyTests(unittest.TestCase):
         self.assertEqual(host, "api.example.com")
         self.assertEqual(mode, "exact")
 
+    def _load(self, change):
+        """What the shipped reader says about a stored policy after `change(profile, document)`."""
+        pid = EG.PROFILE_ID_PREFIX + "a" * 12
+        profile = {"id": pid, "name": "vendor", "enabled": True, "description": "",
+                   "sources": [{"id": EG.SOURCE_ID_PREFIX + "b" * 12, "cidr": "10.0.0.0/8"}],
+                   "destinations": [{"id": EG.DEST_ID_PREFIX + "c" * 12, "host": "api.example.com", "port": 443,
+                                     "protocol": "https", "match": "exact"}]}
+        document = {"schema_version": 3, "egress_profiles": {pid: profile}, "tcp_relays": {}}
+        change(profile, document)
+        self.state_path.write_text(json.dumps(document), encoding="utf-8")
+        return EG.load_egress_state(cfg=self.cfg)
+
     def test_invalid_cidr_reject(self):
-        pid, _ = self._profile()
-        with self.assertRaises(EG.EgressError):
-            EG.mutate_egress_state(lambda s: EG.add_source(s, pid, "not-a-cidr"), cfg=self.cfg)
+        self.assertEqual(len(self._load(lambda profile, document: None)["egress_profiles"]), 1)
+        with self.assertRaisesRegex(EG.EgressError, "(?i)cidr"):
+            self._load(lambda profile, document: profile["sources"][0].update(cidr="not-a-cidr"))
 
     def test_corrupt_and_missing_fail_closed(self):
         self.state_path.write_text("{not json", encoding="utf-8")
@@ -206,10 +218,8 @@ class EgressPolicyTests(unittest.TestCase):
             EG.load_egress_state(cfg=self.cfg)
 
     def test_ip_literal_denied(self):
-        pid, _ = self._profile()
-        EG.mutate_egress_state(lambda s: EG.add_source(s, pid, "0.0.0.0/0"), cfg=self.cfg)
-        with self.assertRaises(EG.EgressError):
-            EG.mutate_egress_state(lambda s: EG.add_destination(s, pid, "1.2.3.4", 443, protocol="https"), cfg=self.cfg)
+        with self.assertRaisesRegex(EG.EgressError, "IP literal destinations are not allowed"):
+            self._load(lambda profile, document: profile["destinations"][0].update(host="1.2.3.4"))
         # Legacy egress-profile destinations still reject IP literals; authority
         # parsing itself accepts them for canonical Internet Access runtime.
         host, port = EG.parse_authority_host_port("1.2.3.4:443")
@@ -267,10 +277,13 @@ class EgressPolicyTests(unittest.TestCase):
         host, port = EG.parse_authority_host_port("[::1]:443")
         self.assertEqual((host, port), ("::1", 443))
 
-    def test_duplicate_create(self):
-        self._profile("dup")
-        with self.assertRaises(EG.EgressError):
-            self._profile("dup")
+    def test_two_profiles_cannot_share_a_name(self):
+        def twin(profile, document):
+            pid = EG.PROFILE_ID_PREFIX + "d" * 12
+            document["egress_profiles"][pid] = dict(profile, id=pid, name="VENDOR")
+
+        with self.assertRaisesRegex(EG.EgressError, "duplicate egress profile name"):
+            self._load(twin)
 
 
 class _RecordingOrigin:

@@ -87,6 +87,11 @@ class Origin:
                     conn.sendall(b"z" * 65536)
                     time.sleep(0.02)
                 return
+            if head.startswith(b"GET /login"):
+                seen = b"&".join(l for l in head.split(b"\r\n") if l.lower().startswith((b"host:", b"cookie:")))
+                conn.sendall(b"HTTP/1.1 200 OK\r\nSet-Cookie: session=%s; Path=/; Secure; HttpOnly\r\n"
+                             b"Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (self.tag.encode(), len(seen), seen))
+                return
             body = self.tag.encode() + b"|" + b"&".join(l for l in head.split(b"\r\n") if l.lower().startswith(b"x-drlink"))
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
         except OSError:
@@ -552,6 +557,25 @@ webServer.password="local-only-admin"
         redirect = self.plain_get("as.apps.test")
         self.assertIn(b"308", redirect.split(b"\r\n")[0])
         self.assertIn(b"location: https://as.apps.test/x?y=1\r\n", redirect.lower())
+
+    def test_811_each_service_keeps_its_own_host_and_cookie(self):
+        """What a browser needs to keep two logins apart: the names arrive and leave as they are."""
+        for host, tag in (("a1.apps.test", b"a1"), ("b1.apps.test", b"b1")):
+            with self.subTest(host=host), self.connect(host) as s:
+                s.sendall(b"GET /login HTTP/1.1\r\nHost: %s\r\nCookie: session=mine-%s\r\nConnection: close\r\n\r\n"
+                          % (host.encode(), tag))
+                data = bytearray()
+                while True:
+                    part = s.recv(65536)
+                    if not part:
+                        break
+                    data += part
+                head, _, body = bytes(data).partition(b"\r\n\r\n")
+                cookies = [line for line in head.split(b"\r\n") if line.lower().startswith(b"set-cookie:")]
+                self.assertEqual([c.split(b":", 1)[1].strip() for c in cookies],
+                                 [b"session=" + tag + b"; Path=/; Secure; HttpOnly"])
+                seen = sorted(line.split(b":", 1)[1].strip() for line in body.split(b"&"))
+                self.assertEqual(seen, sorted([host.encode(), b"session=mine-" + tag]))
 
     def test_82_no_admission_without_current_authority(self):
         """Existing streams stay; nothing new is admitted, whatever way the authority fails."""

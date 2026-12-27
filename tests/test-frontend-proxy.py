@@ -952,24 +952,35 @@ def test_external_vhosts_live_and_validation():
             else:
                 fail('wrong certificate SAN accepted during same-version check')
             write(doc)
-            for patch in (
-                {'hostname': host}, {'hostname': 'published.example.test'},
-                {'hostname': 'bootstrap.example.test'}, {'hostname': '*.example.test'},
-                {'hostname': 'bad.example.test;'}, {'backend_port': 6103},
-                {'backend_port': 6004}, {'backend_port': 6201},
-                {'certificate': '/tmp/evil;include'}, {'default_server': True},
+            def certified(name):
+                """The name with its own valid certificate: nothing but the name can be refused."""
+                own = frp_pki.ensure_pki(str(base / 'own-pki' / name), name)
+                return {'hostname': name, 'certificate': own['server_crt'], 'private_key': own['server_key']}
+            invalid = copy.deepcopy(doc)
+            invalid['vhosts'][0].update(certified('free.example.test'))
+            write(invalid)
+            assert 'server_name free.example.test;' in render()
+            reserved, port = 'conflicts with DRLink/another vhost', 'backend port conflicts with DRLink'
+            for patch, message in (
+                (certified(host), reserved), (certified('published.example.test'), reserved),
+                (certified('bootstrap.example.test'), reserved), ({'hostname': '*.example.test'}, reserved),
+                ({'hostname': 'bad.example.test;'}, reserved), ({'backend_port': 6103}, port),
+                ({'backend_port': 6004}, port), ({'backend_port': 6201}, port),
+                ({'certificate': '/tmp/evil;include'}, 'TLS path invalid'),
+                ({'default_server': True}, 'requires hostname, certificate, private_key, backend_port only'),
                 # nginx -t alone accepts the wrong hostname on a valid leaf.
-                {'hostname': 'wrong.example.test'},
-                {'certificate': pki['server_crt']},
-                {'private_key': pki['server_key']},
+                ({'hostname': 'wrong.example.test'}, 'DNS SAN does not match'),
+                ({'certificate': pki['server_crt']}, ''),
+                ({'private_key': pki['server_key']}, ''),
             ):
                 invalid = copy.deepcopy(doc)
                 invalid['vhosts'][0].update(patch)
                 write(invalid)
                 try:
                     render()
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    if message not in str(exc):
+                        fail('external vhost refused for another reason', (patch, exc))
                 else:
                     fail('invalid external vhost accepted', patch)
             write({'schema_version': 1, 'vhosts': [entry, entry]})
@@ -1137,12 +1148,14 @@ def test_native_include_migration_and_live_sni():
         assert candidate==frp_frontend.render_nginx_conf(**options)
         # No unsafe/global include, conflict, writable source or ambiguous name.
         before=Path(paths[0]).read_text()
-        for bad in ('map $host $unexpected { default 1; }',
-                    before.replace(hosts[0],control),
-                    before.replace('ssl;', 'ssl default_server;',1),
-                    before.replace('listen %s'%port,'listen 127.0.0.1:%s'%port)):
+        for bad,message in (('map $host $unexpected { default 1; }','must contain server blocks'),
+                    (before.replace('server_name '+hosts[0],'server_name '+control)
+                     .replace(external[hosts[0]]['server_crt'],pki['server_crt'])
+                     .replace(external[hosts[0]]['server_key'],pki['server_key']),'conflicts with product authority'),
+                    (before.replace('ssl;', 'ssl default_server;',1),'listener'),
+                    (before.replace('listen %s'%port,'listen 127.0.0.1:%s'%port),'must use shared IPv4 wildcard')):
             Path(paths[0]).write_text(bad)
-            with unittest.TestCase().assertRaises(ValueError):
+            with unittest.TestCase().assertRaisesRegex(ValueError,message):
                 frp_frontend.render_nginx_conf(**options)
         Path(paths[0]).write_text(before)
         Path(paths[0]).chmod(0o666)

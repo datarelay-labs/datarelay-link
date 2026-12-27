@@ -252,6 +252,19 @@ class PackageDistributionTests(unittest.TestCase):
         tampered.write_bytes(self.payload + b"x")
         with self.assertRaisesRegex(pkg.PackageError, "size mismatch"):
             pkg.verify_file(tampered, self.manifest["objects"][0])
+        # The same size with one other byte: only the digest can tell.
+        tampered.write_bytes(self.payload[:-1] + bytes([self.payload[-1] ^ 1]))
+        with self.assertRaisesRegex(pkg.PackageError, "SHA-256 mismatch"):
+            pkg.verify_file(tampered, self.manifest["objects"][0])
+
+    def test_a_download_of_the_right_size_with_another_content_is_refused(self):
+        other = hashlib.sha256(self.payload[:-1] + b"?").hexdigest()
+        pinned = dict(self.manifest, objects=[dict(self.manifest["objects"][0], sha256=other)])
+        dest = self.root / "same-size.bin"
+        with self.assertRaisesRegex(pkg.PackageError, "SHA-256 mismatch"):
+            pkg.download_verified(self.base, pinned, "dist/client.bin", dest, ssl_context=self.test_tls)
+        self.assertFalse(dest.exists())
+        self.assertFalse(dest.with_name(dest.name + ".part").exists())
 
     def test_uploader_writes_only_test_prefix_and_refuses_overwrite(self):
         class MissingKey(Exception):

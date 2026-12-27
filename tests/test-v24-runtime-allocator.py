@@ -1255,23 +1255,28 @@ class AllocatorAuthorityTests(unittest.TestCase):
         self.plane.close()
         os.environ.pop("FRP_DEPLOY_TEST_ROOT", None)
 
-    def test_ALLOCATOR_SEES_LEGACY_SERVICE_PORTS(self):
-        port = v24.allocate_endpoint_port(self.plane, "agent1", "new-svc", "normal")
-        self.assertNotEqual(port, 6002)
-        self.assertGreaterEqual(port, 6000)
-
-    def test_ALLOCATOR_SEES_PROTECTED_PORTS(self):
-        # Force only protected-adjacent free ports by marking everything used except 6099-ish
-        # Protected includes 6099/443/6102/6101 — ensure allocator never returns them.
-        for p in range(6000, 6099):
-            if p in (6099, 443, 6101, 6102):
-                continue
+    def _reserve(self, *ports):
+        for p in ports:
             self.plane.conn.execute(
                 "INSERT OR REPLACE INTO port_reservations(public_port, client_id, service_id, service_name, released, created_at) "
                 "VALUES (?,?,?,?,0,?)",
                 (p, "agent1", "", "hold-%s" % p, v24.utc_now_iso()),
             )
         self.plane.conn.commit()
+
+    def test_ALLOCATOR_SEES_LEGACY_SERVICE_PORTS(self):
+        # Only the inventory file knows 6002, and it is the next candidate.
+        self._reserve(6000, 6001)
+        self.assertEqual(v24.allocate_endpoint_port(self.plane, "agent1", "new-svc", "normal"), 6003)
+
+    def test_ALLOCATOR_SEES_PROTECTED_PORTS(self):
+        # The Server's own ports, here inside the service range and first in line. Nothing listens on
+        # them in this test, so only the protection can keep them out.
+        path = Path(self.tmp, "etc/drlink/config.json")
+        config = json.loads(path.read_text(encoding="utf-8"))
+        _write_json(path, dict(config, egress_listen_port=6000, access_plugin_addr="127.0.0.1:6001"))
+        self.assertEqual(v24.allocate_endpoint_port(self.plane, "agent1", "beside", "normal"), 6003)
+        self._reserve(*range(6004, 6099))
         with self.assertRaises(v24.ControlPlaneError):
             v24.allocate_endpoint_port(self.plane, "agent1", "overflow", "normal")
 
@@ -1297,9 +1302,12 @@ class AllocatorAuthorityTests(unittest.TestCase):
             sock.close()
 
     def test_ALLOCATOR_USES_EXISTING_REGISTRY(self):
-        # Registry owns 6002; sqlite empty → must not pick 6002
-        port = v24.allocate_endpoint_port(self.plane, "agent1", "reg-aware", "normal")
-        self.assertNotEqual(port, 6002)
+        # The registry file and its reserved list count too, not only the projected inventory.
+        Path(self.tmp, "var/lib/drlink/runtime/client-inventory.json").unlink()
+        _write_json(Path(self.tmp, "var/lib/drlink/registry.json"), {
+            "schema_version": 2, "reserved": [6000],
+            "clients": {"b" * 32: {"hostname": "other", "services": {"ssh": {"remote_port": 6001}}}}})
+        self.assertEqual(v24.allocate_endpoint_port(self.plane, "agent1", "reg-aware", "normal"), 6002)
 
     def test_ALLOCATOR_CONCURRENT_UNIQUE_PORTS(self):
         results = []
@@ -1376,7 +1384,8 @@ class OfflineRuntimeReconcileTests(unittest.TestCase):
             root=self.tmp,
             server_reachable=False,
         )
-        runtime.apply_agent_runtime(self.plane, root=self.tmp)
+        applied = runtime.apply_agent_runtime(self.plane, root=self.tmp)
+        self.assertTrue(applied.get("ok"), applied)
         text = Path(self.tmp, "etc/frp/frpc.toml").read_text(encoding="utf-8")
         self.assertNotIn("rs-offline-new", text)
 
@@ -1402,9 +1411,16 @@ class OfflineRuntimeReconcileTests(unittest.TestCase):
             "v24_remote_service": True,
         }
         _write_json(Path(self.tmp, "etc/frp/client-state.json"), state)
-        runtime.apply_agent_runtime(self.plane, root=self.tmp)
-        text = Path(self.tmp, "etc/frp/frpc.toml").read_text(encoding="utf-8")
-        self.assertNotIn("rs-stale", text)
+        toml = Path(self.tmp, "etc/frp/frpc.toml")
+        with toml.open("a", encoding="utf-8") as stream:
+            stream.write('\n[[proxies]]\nname = "agent-1-aabbccdd-rs-stale"\ntype = "tcp"\n'
+                         'localIP = "127.0.0.1"\nlocalPort = 80\nremotePort = 6011\n')
+        applied = runtime.apply_agent_runtime(self.plane, root=self.tmp)
+        self.assertTrue(applied.get("ok"), applied)
+        self.assertNotIn("rs-stale", toml.read_text(encoding="utf-8"))
+        self.assertNotIn("6011", toml.read_text(encoding="utf-8"))
+        self.assertNotIn("rs-stale", json.loads(
+            Path(self.tmp, "etc/frp/client-state.json").read_text(encoding="utf-8"))["services"])
 
     def test_REMOTE_SERVICE_DELETE_CLOSES_RUNTIME_PROXY(self):
         now = v24.utc_now_iso()

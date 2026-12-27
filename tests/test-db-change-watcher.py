@@ -129,12 +129,19 @@ class DbChangeWatcherTests(unittest.TestCase):
         self.assertFalse(self.watcher.running)
 
     def test_watcher_never_writes_to_the_database(self):
-        before = self.db.stat().st_mtime_ns
-        time.sleep(0.2)
-        conn = sqlite3.connect(str(self.db))
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM t").fetchone()[0], 0)
-        conn.close()
-        self.assertEqual(self.db.stat().st_mtime_ns, before)
+        # In WAL mode a write stays out of the main file, so its time says nothing. data_version
+        # moves when any other connection commits, also in a table that this test does not know.
+        conn = sqlite3.connect(str(self.db), isolation_level=None)
+        self.addCleanup(conn.close)
+        def state():
+            return conn.execute("PRAGMA data_version").fetchone()[0], list(conn.iterdump())
+        before, checks = state(), self.watcher.stats["data_version_checks"]
+        self.watcher.wait(self.watcher.generation, timeout=0.3)
+        time.sleep(0.3)
+        self.assertGreater(self.watcher.stats["data_version_checks"], checks)
+        self.assertEqual(state(), before)
+        self._commit_later(0.0).join()
+        self.assertNotEqual(state(), before, "this check must see a write of another connection")
 
 
     def test_idle_backoff_and_active_subscription_interval(self):

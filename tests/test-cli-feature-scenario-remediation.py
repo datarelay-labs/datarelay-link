@@ -1913,23 +1913,43 @@ while True:
         ):
             self.assertIn(required, text, required)
 
-    def test_canonical_handler_failure_exit_code_is_preserved(self):
-        root = Path(tempfile.mkdtemp(prefix="drlink-cli-no-install-"))
-        (root / "etc/drlink").mkdir(parents=True, exist_ok=True)
+    def _public_cli(self, root, *words):
         env = os.environ.copy()
         env["FRP_CTL_TEST_ROOT"] = str(root)
         env["FRP_DEPLOY_TEST_ROOT"] = str(root)
-        proc = subprocess.run(
-            [str(ROOT / "tools/frpctl"), "show", "status"],
+        return subprocess.run(
+            [str(ROOT / "tools/frpctl"), *words],
             cwd=ROOT,
             env=env,
+            stdin=subprocess.DEVNULL,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
         )
-        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_a_host_without_an_installation_fails(self):
+        root = Path(tempfile.mkdtemp(prefix="drlink-cli-no-install-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "etc/drlink").mkdir(parents=True, exist_ok=True)
+        proc = self._public_cli(root, "show", "status")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("ERROR:", proc.stderr)
+
+    def test_canonical_handler_failure_exit_code_is_preserved(self):
+        root = Path(tempfile.mkdtemp(prefix="drlink-cli-handler-rc-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "etc/drlink").mkdir(parents=True, exist_ok=True)
+        (root / "etc/drlink/config.json").write_text('{"role":"server"}\n', encoding="utf-8")
+        # The handler is reached: it answers a command that works, and names the item it lacks.
+        proc = self._public_cli(root, "show", "network-objects")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for words, code in ((("show", "network-object", "nobody"), 1), (("unset", "network-object", "nobody"), 1),
+                            (("set", "network-object", "bad", "type", "ip", "value", "not-an-address"), 1)):
+            with self.subTest(words=words):
+                proc = self._public_cli(root, *words)
+                self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                self.assertRegex(proc.stderr, "nobody|not-an-address")
 
 
     def test_agent_root_discovers_configuration_test(self):

@@ -150,12 +150,64 @@ class RecordLoadTests(Base):
 
 
 class RealReaderTests(unittest.TestCase):
-    def test_world_writable_config_is_refused(self):
-        tmp = Path(tempfile.mkdtemp(prefix="frp-approval-real."))
-        self.addCleanup(shutil.rmtree, tmp, True)
-        write(tmp / "etc/drlink/config.json", "{}\n", 0o666)
-        with self.assertRaises(cfg.ConfigError):
-            cfg._read_server_execution_config(tmp)
+    """The real reader. The files of this account are shown to it as files of root, and the folders
+    above the temporary root as safe ones: otherwise it refuses every case for the first of those
+    two reasons, and no case says anything about the file."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="frp-approval-real."))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "etc/drlink").mkdir(parents=True)
+        for directory in (self.tmp, self.tmp / "etc", self.tmp / "etc/drlink"):
+            directory.chmod(0o755)
+        self.config = self.tmp / "etc/drlink/config.json"
+        real_lstat, real_fstat = Path.lstat, os.fstat
+
+        def as_root(info, above=False):
+            fields = list(info)
+            if info.st_uid == os.geteuid():
+                fields[4] = 0
+            if above:
+                fields[0], fields[4] = info.st_mode & ~0o022, 0
+            extra = {"st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns}
+            return os.stat_result(fields, extra)
+
+        for target, replacement in (
+                ("pathlib.Path.lstat", lambda path: as_root(real_lstat(path), path in self.tmp.parents)),
+                ("os.fstat", lambda fd: as_root(real_fstat(fd)))):
+            patcher = mock.patch(target, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def read(self):
+        return cfg._read_server_execution_config(self.tmp)[1]
+
+    def test_a_config_that_another_account_can_write_is_refused(self):
+        write(self.config, '{"a": 1}\n', 0o600)
+        self.assertEqual(self.read(), {"a": 1})
+        for mode in (0o666, 0o620, 0o602):
+            with self.subTest(mode=oct(mode)):
+                self.config.chmod(mode)
+                with self.assertRaisesRegex(cfg.ConfigError, "Unsafe Server execution config$"):
+                    self.read()
+
+    def test_a_config_of_another_owner_or_with_a_second_name_is_refused(self):
+        write(self.config, "{}\n", 0o600)
+        os.link(self.config, self.tmp / "second-name")
+        with self.assertRaisesRegex(cfg.ConfigError, "Unsafe Server execution config$"):
+            self.read()
+        (self.tmp / "second-name").unlink()
+        self.assertEqual(self.read(), {})
+        real = os.fstat
+        with mock.patch("os.fstat", lambda fd: os.stat_result([*real(fd)[:4], 1000, *real(fd)[5:]])), \
+                self.assertRaisesRegex(cfg.ConfigError, "Unsafe Server execution config$"):
+            self.read()
+
+    def test_a_folder_that_another_account_can_write_is_refused(self):
+        write(self.config, "{}\n", 0o600)
+        self.config.parent.chmod(0o777)
+        with self.assertRaisesRegex(cfg.ConfigError, "Unsafe Server execution config directory"):
+            self.read()
 
 
 class PayloadFloorTests(Base):

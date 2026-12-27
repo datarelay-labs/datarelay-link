@@ -200,11 +200,22 @@ def test_wrong_san_fails():
             # Wait using IP SAN 127.0.0.1 which is always included.
             wait_https(f'https://127.0.0.1:{port}/healthz', pki['ca_crt'])
             ctx = ssl.create_default_context(cafile=pki['ca_crt'])
-            try:
-                urllib.request.urlopen(f'https://203.0.113.10:{port}/healthz', context=ctx, timeout=2)
-                fail('wrong SAN should fail')
-            except Exception:
-                pass
+
+            def handshake(name):
+                # The listener is on 127.0.0.1; only the name to verify changes.
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as raw:
+                    with ctx.wrap_socket(raw, server_hostname=name):
+                        pass
+
+            handshake('192.0.2.50')
+            for name in ('203.0.113.10', 'other.example.test'):
+                try:
+                    handshake(name)
+                except ssl.SSLCertVerificationError as exc:
+                    if exc.verify_code not in (62, 64):  # host name / IP address mismatch
+                        fail('wrong SAN', exc)
+                else:
+                    fail('wrong SAN should fail', name)
             pass_('wrong SAN fails')
         finally:
             stop_allocator(proc)

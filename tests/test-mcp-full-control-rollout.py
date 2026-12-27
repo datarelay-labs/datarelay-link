@@ -11,6 +11,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,6 +156,107 @@ class RolloutTests(unittest.TestCase):
             self.assertEqual(rollout.prepare_default_executor()["status"], "existing explicit profile preserved")
             account.assert_not_called()
             execute.assert_not_called()
+
+    def prepare(self, *, exists=None, group=None, members=None, imports=(True,), workspace=None):
+        """Run the real preparation on this account's own files; returns (result or error, commands, ACL calls).
+
+        `exists` are the fields of an account that is there already. Only the account database, useradd
+        and the ACL of the installed folder are stood in for: the folder and its rights are real."""
+        uid, gid = (os.geteuid() or 34567), (os.getegid() or 34567)
+        folder = self.root / "drlink-mcp"
+        if workspace is not None:
+            workspace(folder)
+        entry = SimpleNamespace(**{"pw_name": "drlink-mcp", "pw_uid": uid, "pw_gid": gid, "pw_dir": str(folder),
+                                   "pw_shell": "/usr/sbin/nologin", **(exists or {})})
+        state = {"account": entry if exists is not None else None}
+        commands, imports = [], list(imports)
+
+        def getpwnam(name):
+            if state["account"] is None:
+                raise KeyError(name)
+            return state["account"]
+
+        def getgrnam(name):
+            if group is None:
+                raise KeyError(name)
+            return SimpleNamespace(gr_name=name)
+
+        def run(command, **options):
+            commands.append(command)
+            if command[0] == "useradd":
+                self.assertTrue(options.get("check"))
+                state["account"] = entry
+                return SimpleNamespace(returncode=0)
+            self.assertEqual((options["user"], options["group"], options["extra_groups"]), (uid, gid, []))
+            return SimpleNamespace(returncode=0 if imports.pop(0) else 1)
+
+        with patch.object(rollout, "require_root"), patch.object(rollout, "state", return_value=None), \
+                patch.object(rollout, "safe_path"), patch.object(rollout, "DEFAULT_WORKSPACE", folder), \
+                patch.object(rollout.pwd, "getpwnam", getpwnam), patch.object(rollout.grp, "getgrnam", getgrnam), \
+                patch.object(rollout.grp, "getgrgid", return_value=SimpleNamespace(gr_name=group or "drlink-mcp")), \
+                patch.object(rollout.os, "getgrouplist", return_value=[gid, *(members or ())]), \
+                patch.object(rollout.shutil, "which", return_value="/usr/sbin/nologin"), \
+                patch.object(rollout.subprocess, "run", run), \
+                patch.object(rollout, "grant_executor_code_access") as grant:
+            try:
+                result = rollout.prepare_default_executor()
+            except (rollout.RolloutError, OSError) as error:
+                result = error
+        return result, commands, grant.call_args_list, folder
+
+    def test_a_new_account_is_isolated(self):
+        result, commands, grants, folder = self.prepare()
+        self.assertEqual(result["status"], "prepared")
+        self.assertEqual(commands[0], ["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", str(folder),
+                                       "--shell", "/usr/sbin/nologin", "drlink-mcp"])
+        info = folder.stat()
+        self.assertEqual((info.st_uid, info.st_gid, info.st_mode & 0o7777),
+                         ((os.geteuid() or 34567), (os.getegid() or 34567), 0o700))
+        self.assertEqual(grants, [])
+        # A second run, as an update makes it, finds everything and creates nothing.
+        result, commands, _, _ = self.prepare(exists={})
+        self.assertEqual((result["status"], len(commands)), ("prepared", 1))
+
+    def test_a_group_without_its_account_is_refused(self):
+        result, commands, _, folder = self.prepare(group="drlink-mcp")
+        self.assertIsInstance(result, rollout.RolloutError)
+        self.assertIn("group already exists without its account", str(result))
+        self.assertEqual((commands, folder.exists()), ([], False))
+
+    def test_an_account_that_is_not_isolated_is_refused(self):
+        cases = {"root": ({"pw_uid": 0}, {}), "root group": ({"pw_gid": 0}, {}), "home": ({"pw_dir": "/root"}, {}),
+                 "shell": ({"pw_shell": "/bin/bash"}, {}), "shared group": ({}, {"group": "users"}),
+                 "more groups": ({}, {"members": [27]})}
+        for name, (fields, more) in cases.items():
+            with self.subTest(name=name):
+                result, commands, _, folder = self.prepare(exists=fields, **more)
+                self.assertIsInstance(result, rollout.RolloutError)
+                self.assertIn("does not match the isolated profile", str(result))
+                self.assertEqual((commands, folder.exists()), ([], False))
+
+    def test_a_foreign_workspace_is_left_as_it_is(self):
+        def open_to_all(folder):
+            folder.mkdir()
+            folder.chmod(0o755)
+
+        result, commands, _, folder = self.prepare(exists={}, workspace=open_to_all)
+        self.assertIsInstance(result, rollout.RolloutError)
+        self.assertIn("ownership/mode is unsafe", str(result))
+        self.assertEqual((commands, folder.stat().st_mode & 0o777), ([], 0o755))
+        folder.rmdir()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        result, commands, _, folder = self.prepare(exists={}, workspace=lambda path: path.symlink_to(elsewhere))
+        self.assertIsInstance(result, OSError)
+        self.assertEqual(commands, [])
+
+    def test_the_account_gets_the_right_to_read_the_programs_only_when_it_needs_it(self):
+        result, _, grants, _ = self.prepare(exists={}, imports=(False, True))
+        self.assertEqual(result["status"], "prepared")
+        self.assertEqual([call.args for call in grants], [(Path("/usr/local/lib/drlink"), os.geteuid() or 34567)])
+        result, _, grants, _ = self.prepare(exists={}, imports=(False, False))
+        self.assertIsInstance(result, rollout.RolloutError)
+        self.assertIn("cannot load installed software", str(result))
 
     def test_only_the_preparation_can_be_asked_for(self):
         for arguments in ([], ["--apply"], ["--configure-installed"], ["--prepare-default", "--head", "a" * 40]):

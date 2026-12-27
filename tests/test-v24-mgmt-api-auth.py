@@ -74,6 +74,45 @@ def _signed_headers(key, machine_id, body, op, method, path, ts=None, nonce=None
     }, ts, nonce, signature
 
 
+class AllocatorIdentities(mgmt.AllocatorMgmtVerifier):
+    """The verifier of the Server: the real Allocator, with the identities in its registry file.
+
+    A verifier written for the tests would only prove itself: signature, time window, revocation and
+    replay are checked by the Allocator's own code.
+    """
+
+    def __init__(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("allocator_identities_test", ROOT / "server/frp-port-allocator.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.tmp = tempfile.TemporaryDirectory(prefix="drlink-identities-")
+        root = Path(self.tmp.name)
+        self.registry = root / "registry.json"
+        self.mod.atomic_write_json(self.registry, self.mod.empty_registry())
+        config = root / "config.json"
+        config.write_text(json.dumps({
+            "control_plane_root": str(root), "registry_file": str(self.registry),
+            "enrollments_dir": str(root / "enrollments"), "token_file": str(root / "test-token")}))
+        super().__init__(self.mod.Allocator(str(config)))
+
+    def close(self):
+        self.allocator.close()
+        self.tmp.cleanup()
+
+    def _change(self, machine_id, **fields):
+        state = json.loads(self.registry.read_text(encoding="utf-8"))
+        state["clients"].setdefault(machine_id, {"services": {}}).update(fields)
+        self.mod.atomic_write_json(self.registry, state)
+
+    def enroll(self, machine_id, pub_pem, mac_key="", hostname=""):
+        self._change(machine_id, mgmt_pubkey=pub_pem, mgmt_status="enrolled", mgmt_mac_key=mac_key, hostname=hostname)
+
+    def revoke(self, machine_id):
+        self._change(machine_id, mgmt_status="revoked")
+
+
 class AllocatorAiClaimAdmissionTests(unittest.TestCase):
     """Allocator AI admission shares its nonce transaction with the registry lock."""
 
@@ -989,7 +1028,8 @@ class MgmtApiAuthTests(unittest.TestCase):
             Path(self.agent_tmp), MACHINE_A, "agent-a"
         )
         self.server.upsert_client(MACHINE_A, label="agent-a", hostname="agent-a")
-        self.verifier = mgmt.InMemoryMgmtVerifier()
+        self.verifier = AllocatorIdentities()
+        self.addCleanup(self.verifier.close)
         self.verifier.enroll(MACHINE_A, self.pub_a, mac_key=self.mac_a, hostname="agent-a")
         self.httpd, self.base, _ = mgmt.start_mgmt_server(
             self.server, verifier=self.verifier
@@ -3169,7 +3209,8 @@ class MgmtTlsTests(unittest.TestCase):
         v24.ensure_v2_schema(self.server.conn)
         v24.set_service_object(self.server, "ssh", type="tcp", port=22, oneshot=True)
         self.server.upsert_client(self.machine_id, label="tls-agent", hostname="tls-agent")
-        self.verifier = mgmt.InMemoryMgmtVerifier()
+        self.verifier = AllocatorIdentities()
+        self.addCleanup(self.verifier.close)
         self.verifier.enroll(self.machine_id, self.pub, mac_key=self.mac, hostname="tls-agent")
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(self.pki["server_crt"], self.pki["server_key"])
@@ -3253,7 +3294,8 @@ class MgmtApiErrorClassificationTests(unittest.TestCase):
             Path(self.agent_tmp), MACHINE_A, "agent-a"
         )
         self.server.upsert_client(MACHINE_A, label="agent-a", hostname="agent-a")
-        self.verifier = mgmt.InMemoryMgmtVerifier()
+        self.verifier = AllocatorIdentities()
+        self.addCleanup(self.verifier.close)
         self.verifier.enroll(MACHINE_A, self.pub, mac_key=self.mac, hostname="agent-a")
         self.httpd, self.base, _ = mgmt.start_mgmt_server(
             self.server, verifier=self.verifier

@@ -28,7 +28,7 @@ def pem(cert):
     return cert.public_bytes(serialization.Encoding.PEM)
 
 
-def issue(key, cn, issuer_key, issuer_name, *, names=(), ca=False, expired=False):
+def issue(key, cn, issuer_key, issuer_name, *, names=(), ca=False, expired=False, signs=None):
     now = datetime.now(timezone.utc)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     builder = (x509.CertificateBuilder().subject_name(subject)
@@ -37,6 +37,10 @@ def issue(key, cn, issuer_key, issuer_name, *, names=(), ca=False, expired=False
         .not_valid_before(now-timedelta(days=10))
         .not_valid_after(now+timedelta(days=-1 if expired else 90))
         .add_extension(x509.BasicConstraints(ca=ca,path_length=None),critical=True))
+    if signs is not None:
+        builder = builder.add_extension(x509.KeyUsage(
+            digital_signature=True,content_commitment=False,key_encipherment=False,data_encipherment=False,
+            key_agreement=False,key_cert_sign=signs,crl_sign=False,encipher_only=False,decipher_only=False),critical=True)
     if names:
         builder = builder.add_extension(x509.SubjectAlternativeName(
             [x509.DNSName(n) for n in names]),critical=False)
@@ -113,7 +117,7 @@ class ScopeTests(unittest.TestCase):
                                     ("renew",["portal.example.com","a"*64,"auto-renew"])):
                         cmd=["system","certificate","remote-service",op,*args]
                         self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
-                        self.assertNotEqual(grammar.match(cmd,"agent")["status"],"ok")
+                        self.assertEqual(grammar.match(cmd,"client")["status"],"role")
                         review={"hostname":"portal.example.com"}
                         with patch.object(tls,"review_remote_service_acme",return_value=review) as checked, \
                                 patch.object(tls,"issue_reviewed_remote_service_acme",return_value={"activation":"NOT_ACTIVE"}) as issue:
@@ -219,7 +223,7 @@ class ScopeTests(unittest.TestCase):
                                                        chain_path=chain_path)
             cmd=["system","certificate","remote-service","revoke",first["scope_id"],first["revision"]]
             self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
-            self.assertNotEqual(grammar.match(cmd,"agent")["status"],"ok")
+            self.assertEqual(grammar.match(cmd,"client")["status"],"role")
             with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
                 plane=ControlPlane(tmp)
                 try:
@@ -360,7 +364,7 @@ class ScopeTests(unittest.TestCase):
                 try:
                     cmd=["system","certificate","remote-service","import-origin-trust","private-origin",str(ca_path)]
                     self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
-                    self.assertNotEqual(grammar.match(cmd,"agent")["status"],"ok")
+                    self.assertEqual(grammar.match(cmd,"client")["status"],"role")
                     output=io.StringIO()
                     with redirect_stdout(output):
                         self.assertEqual(dispatch(cmd,plane=plane),0)
@@ -373,10 +377,17 @@ class ScopeTests(unittest.TestCase):
                     _,view=tls._read_reviewed_origin_trust(root,"private-origin",expected_sha256=first["sha256"])
                     self.assertEqual(first,view)
                     self.assertEqual(tls.stage_remote_service_origin_trust(root,reference="private-origin",ca_path=ca_path),first)
-                    leaf=root/"leaf.pem"
-                    leaf.write_bytes(pem(self.cert) if hasattr(self,"cert") else b"not a certificate")
-                    with self.assertRaises(tls.McpTlsError):
-                        tls.stage_remote_service_origin_trust(root,reference="other",ca_path=leaf)
+                    refused=root/"refused.pem"
+                    for name,data in (("text",b"not a certificate"),
+                                      ("server certificate",self.material(("portal.example.com",))[0]),
+                                      ("CA that may not sign certificates",
+                                       pem(issue(self.other_key,"No signing",None,None,ca=True,signs=False)))):
+                        with self.subTest(refused=name):
+                            refused.write_bytes(data)
+                            with self.assertRaises(tls.McpTlsError) as error:
+                                tls.stage_remote_service_origin_trust(root,reference="other",ca_path=refused)
+                            if name!="text":
+                                self.assertEqual(error.exception.failure_class,"INVALID_TRUST_CA")
                     self.assertEqual(len(tls.remote_service_origin_trust_status(root)),1)
                 finally:
                     plane.close()
@@ -399,7 +410,7 @@ class ScopeTests(unittest.TestCase):
                 try:
                     cmd=["system","certificate","remote-service","import",str(cert_path),str(key_path),str(chain_path)]
                     self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
-                    self.assertNotEqual(grammar.match(cmd,"agent")["status"],"ok")
+                    self.assertEqual(grammar.match(cmd,"client")["status"],"role")
                     output=io.StringIO()
                     with redirect_stdout(output):
                         self.assertEqual(dispatch(cmd,plane=plane),0)

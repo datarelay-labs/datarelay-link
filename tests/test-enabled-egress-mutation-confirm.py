@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Enabled egress profile mutation requires confirmation (section 13)."""
+"""Changing or removing an enabled Internet Access Rule asks first (section 13).
+
+Runs the public program without a terminal, as another program would: no answer means no change,
+and --yes is the only thing that gives one.
+"""
 from __future__ import annotations
 
-import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,86 +14,66 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+import drlink_v24 as v24  # noqa: E402
+from drlink_control_plane import ControlPlane  # noqa: E402
 
 
-class EnabledEgressMutationConfirmTests(unittest.TestCase):
+class EnabledRuleMutationConfirmTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        os.environ["FRP_DEPLOY_TEST_ROOT"] = str(self.root)
-        self.env = os.environ.copy()
-        self.env["FRP_DEPLOY_TEST_ROOT"] = str(self.root)
-        lib = self.root / "usr/local/lib/drlink"
-        lib.mkdir(parents=True, exist_ok=True)
-        for name in ("frp_egress_control.py", "frp_control_locks.py", "frp_audit.py"):
-            shutil.copy2(ROOT / "lib" / name, lib / name)
-        sbin = self.root / "usr/local/sbin"
-        sbin.mkdir(parents=True, exist_ok=True)
-        dest = sbin / "frp-egress"
-        raise unittest.SkipTest("PRIOR_RELEASE_MIGRATION_TEST: tools/frp-egress removed")
-        dest.chmod(0o755)
-        self.tool = dest
-        (self.root / "etc/drlink").mkdir(parents=True, exist_ok=True)
-        (self.root / "var/lib/drlink").mkdir(parents=True, exist_ok=True)
-        (self.root / "etc/drlink/config.json").write_text(
-            json.dumps({"egress_control_file": "/var/lib/drlink/egress-control.json"}) + "\n",
-            encoding="utf-8",
-        )
-        # Create + complete + enable via library.
-        sys.path.insert(0, str(ROOT / "lib"))
-        import egress_state
-        import frp_egress_control as EG  # noqa: E402
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        config = Path(self.root, "etc/drlink/config.json")
+        config.parent.mkdir(parents=True)
+        config.write_text('{"role":"server"}\n', encoding="utf-8")
+        plane = ControlPlane(self.root)
+        try:
+            for name, value in (("office", "10.0.0.0/24"), ("lab", "10.1.0.0/16")):
+                v24.set_network_object(plane, name, type="cidr", value=value, oneshot=True)
+            v24.set_network_object(plane, "vendor", type="fqdn", value="api.example.com", oneshot=True)
+            v24.set_service_object(plane, "https", type="tcp", port=443, oneshot=True)
+            for name, enabled in (("live", True), ("off", False)):
+                v24.set_access_rule(plane, "internet", name, mode="whitelist", source="office",
+                                    destination="vendor", service="https", enabled=enabled, oneshot=True, confirm=True)
+        finally:
+            plane.close()
 
-        egress_state.attach(EG)
+    def rule(self, name):
+        """(source, enabled) as stored, or None."""
+        plane = ControlPlane(self.root, read_only=True)
+        try:
+            found = [rule for rule in plane.list_rules("internet") if rule["name"] == name]
+            return (found[0]["sources"], bool(found[0]["enabled"])) if found else None
+        finally:
+            plane.close()
 
-        self.EG = EG
-        self.cfg = {"egress_control_file": "/var/lib/drlink/egress-control.json"}
-        EG.save_egress_state(EG.empty_egress_state(), path=self.root / "var/lib/drlink/egress-control.json")
+    def run_cli(self, *words, **env):
+        env = {**os.environ, "FRP_CTL_TEST_ROOT": self.root, "FRP_DEPLOY_TEST_ROOT": self.root,
+               "FRP_SKIP_SYSTEMD": "1", "FRP_CTL_BIN_DIR": str(ROOT / "tools"), **env}
+        return subprocess.run([str(ROOT / "tools/drlink"), *words], env=env, stdin=subprocess.DEVNULL,
+                              text=True, capture_output=True, timeout=120)
 
-        def create(state):
-            return EG.create_profile(state, "vendor-api", enabled=False)
+    def test_without_an_answer_an_enabled_rule_stays(self):
+        for words in (("unset", "internet-access", "live"),
+                      ("set", "internet-access", "live", "source", "lab"),
+                      ("set", "internet-access", "live", "disabled")):
+            for env in ({}, {"DRLINK_CONFIRM": "yes"}):
+                with self.subTest(words=words, env=env):
+                    done = self.run_cli(*words, **env)
+                    self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertIn("No changes were applied.", done.stdout + done.stderr)
+                    self.assertEqual(self.rule("live"), (["office"], True))
 
-        pid, _ = EG.mutate_egress_state(create, cfg=self.cfg)
-        EG.mutate_egress_state(lambda s: EG.add_source(s, pid, "10.0.0.0/24"), cfg=self.cfg)
-        EG.mutate_egress_state(
-            lambda s: EG.add_destination(s, pid, "api.example.com", 443, protocol="https"),
-            cfg=self.cfg,
-        )
-        EG.mutate_egress_state(lambda s: EG.set_profile_enabled(s, pid, True), cfg=self.cfg)
-        self.pid = pid
-
-    def tearDown(self):
-        self.tmp.cleanup()
-        os.environ.pop("FRP_DEPLOY_TEST_ROOT", None)
-
-    def _run(self, args, *, input_text=None):
-        return subprocess.run(
-            [sys.executable, "-u", str(self.tool), *args],
-            env=self.env,
-            text=True,
-            capture_output=True,
-            input=input_text,
-        )
-
-    def test_enabled_noninteractive_without_yes_fails(self):
-        proc = self._run(["remove-source", "vendor-api", "10.0.0.0/24"])
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("ENABLED", (proc.stdout + proc.stderr))
-        self.assertIn("--yes", (proc.stdout + proc.stderr))
-
-    def test_enabled_with_yes_succeeds(self):
-        proc = self._run(["remove-source", "vendor-api", "10.0.0.0/24", "--yes"])
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        state = self.EG.load_egress_state(cfg=self.cfg)
-        profile = state["egress_profiles"][self.pid]
-        self.assertEqual(profile.get("sources") or [], [])
-
-    def test_disabled_mutates_without_yes(self):
-        self.EG.mutate_egress_state(
-            lambda s: self.EG.set_profile_enabled(s, self.pid, False), cfg=self.cfg
-        )
-        proc = self._run(["remove-source", "vendor-api", "10.0.0.0/24"])
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+    def test_yes_changes_and_removes_an_enabled_rule(self):
+        done = self.run_cli("set", "internet-access", "live", "source", "lab", "--yes")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self.rule("live"), (["lab"], True))
+        done = self.run_cli("unset", "internet-access", "live", "--yes")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIsNone(self.rule("live"))
+        self.assertEqual(self.rule("off"), (["office"], False))
 
 
 if __name__ == "__main__":

@@ -122,6 +122,11 @@ def _artifact_digests(root):
     return manifest, out
 
 
+def _tree(root):
+    return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "folder"
+            for path in Path(root).rglob("*")}
+
+
 def test_atomic_stale_repair_and_rollback():
     agent_linux = ROOT / "dist" / "bootstrap-client.sh"
     agent_win = ROOT / "dist" / "bootstrap-client.ps1"
@@ -155,21 +160,25 @@ def test_atomic_stale_repair_and_rollback():
         except qa.ArtifactError:
             pass
 
+        # An installer that is neither the present nor the stale one, so that a swap shows.
+        other_linux = Path(tmp) / "other-bootstrap-client.sh"
+        other_linux.write_bytes(old_body + b"\n# never-published-marker\n")
+        before_fail = _tree(dest)
         os.environ["DRLINK_ARTIFACT_INSTALL_FAIL"] = "before-swap"
         try:
-            qa.install_artifacts(str(ROOT), str(dest), str(stale_linux), str(agent_win))
+            qa.install_artifacts(str(ROOT), str(dest), str(other_linux), str(agent_win))
             fail("failed update succeeded")
         except qa.ArtifactError as exc:
             if "No changes were applied" not in exc.public_message:
                 fail("failed update public error", exc.public_message)
         finally:
             os.environ.pop("DRLINK_ARTIFACT_INSTALL_FAIL", None)
-        after_fail = (dest / linux_rel).read_bytes()
-        if after_fail != stale_linux.read_bytes() and after_fail != old_body:
-            fail("failed update mixed dest")
+        after_fail = _tree(dest)
+        if after_fail != before_fail:
+            fail("failed update changed the published set", sorted(
+                name for name in set(before_fail) | set(after_fail) if before_fail.get(name) != after_fail.get(name)))
         # Staging leftovers must not remain as a completed tree.
-        leftovers = list(dest.parent.glob(".artifacts.staging.*"))
-        leftovers += list(dest.parent.glob(".artifacts.prev.*"))
+        leftovers = [path for path in dest.parent.glob("*artifacts*") if path != dest]
         if leftovers:
             fail("staging leftover", str(leftovers))
 

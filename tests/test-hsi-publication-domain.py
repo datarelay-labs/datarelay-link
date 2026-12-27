@@ -33,7 +33,7 @@ class PublicationDomainTests(unittest.TestCase):
         self.assertEqual(result["action"],"set_server_publication_domain")
         self.assertEqual(grammar.match(["unset","server","publication-domain"],"server")["action"],
                          "unset_server_publication_domain")
-        self.assertNotEqual(grammar.match(["set","server","publication-domain","web.example.com"],"agent")["status"],"ok")
+        self.assertEqual(grammar.match(["set","server","publication-domain","web.example.com"],"client")["status"],"role")
         self.assertIn("publication-domain",grammar.completion_candidates("set server ","server",[],[],[]))
 
     def test_tool_uses_existing_config_and_does_not_change_authorities(self):
