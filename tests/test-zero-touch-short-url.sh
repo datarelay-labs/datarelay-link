@@ -149,7 +149,7 @@ OUT_MULTI="$WORKDIR/multi.out"
 issue --services-file "$SERVICES" --client-name short-multi >"$OUT_MULTI"
 for f in "$OUT_MGMT" "$OUT_SSH" "$OUT_MULTI"; do
   python3 "$ROOT/tests/lib/entry_command.py" "$f" --authority bootstrap.example.com --platform linux >/dev/null
-  ! grep -Eq 'bt1\.|zt1\.|/i/' "$f"
+  ! grep -Eq 'bt1\.|zt1\.|/i/' "$f" || fail "retired bootstrap form in $f"
 done
 pass "MANAGEMENT_ONLY_SHORT_URL"
 pass "SSH_ONLY_SHORT_URL"
@@ -157,7 +157,7 @@ pass "MULTI_SERVICE_SHORT_URL"
 OUT_WINDOWS="$WORKDIR/windows.out"
 issue --platform windows --rdp --client-name short-rdp >"$OUT_WINDOWS"
 python3 "$ROOT/tests/lib/entry_command.py" "$OUT_WINDOWS" --authority bootstrap.example.com --platform windows >/dev/null
-! grep -Eq 'bt1\.|zt1\.|/i/' "$OUT_WINDOWS"
+! grep -Eq 'bt1\.|zt1\.|/i/' "$OUT_WINDOWS" || fail "retired bootstrap form in the Windows command"
 WIN_LOCATOR="$(entry_locator "$OUT_WINDOWS")"
 pass "WINDOWS_ONE_LINE"
 TICKET="$(entry_locator "$OUT_SSH")"
@@ -204,11 +204,11 @@ curl -fsSk -A 'WindowsPowerShell/5.1' "$ORIGIN/$TICKET" -o "$WORKDIR/script2.sh"
 cmp "$SCRIPT1" "$WORKDIR/script2.sh"
 grep -q '^#!/bin/bash' "$SCRIPT1"
 grep -q 'FRP_BOOTSTRAP_LOCATOR=' "$SCRIPT1"
-! grep -Eq '^FRP_BOOTSTRAP_TICKET=|bt1\.|PACKAGE=|curl -k|curl --insecure' "$SCRIPT1"
+! grep -Eq '^FRP_BOOTSTRAP_TICKET=|bt1\.|PACKAGE=|curl -k|curl --insecure' "$SCRIPT1" || fail "Linux entry script carries a ticket or skips TLS verification"
 curl -fsSk "$ORIGIN/$WIN_LOCATOR" -o "$WORKDIR/windows.ps1"
 grep -q 'Get-FileHash -Algorithm SHA256' "$WORKDIR/windows.ps1"
 grep -q 'FRP_BOOTSTRAP_LOCATOR' "$WORKDIR/windows.ps1"
-! grep -Eq 'bt1\.|--insecure' "$WORKDIR/windows.ps1"
+! grep -Eq 'bt1\.|--insecure' "$WORKDIR/windows.ps1" || fail "Windows entry script carries a ticket or skips TLS verification"
 curl -sSk -o /dev/null -w '%{http_code}' "$ORIGIN/$TICKET?platform=windows" | grep -qx 404
 pass "WINDOWS_AND_LINUX_DISPATCH"
 python3 - "$TICKET_FILE" <<'PYSTATE'
@@ -225,10 +225,10 @@ done
 pass "GET_NO_CONSUME"
 curl -sSk -o "$WORKDIR/bad.txt" -w '%{http_code}' "$ORIGIN/ZT000000" | grep -qx 404
 grep -qx 'bootstrap unavailable' "$WORKDIR/bad.txt"
-! grep -qiE 'secret|token|private|traceback|/var/lib' "$WORKDIR/bad.txt"
+! grep -qiE 'secret|token|private|traceback|/var/lib' "$WORKDIR/bad.txt" || fail "the answer to an unknown locator shows internals"
 pass "GET_INVALID_SAFE"
 sleep 0.2
-! grep -F "$TICKET" "$ALLOC_LOG"
+! grep -F "$TICKET" "$ALLOC_LOG" || fail "the locator is in the allocator log"
 grep -q 'GET /<redacted>' "$ALLOC_LOG"
 pass "URL_LOG_REDACTION"
 # Public locator is never a credential; direct legacy redemption must fail.
@@ -272,7 +272,7 @@ p=Path(sys.argv[1]);d=json.loads(p.read_text());d['client_installer_url']=sys.ar
 PYCFG
 issue --client-name reload-test >"$WORKDIR/reload.out"
 curl -fsSk "$ORIGIN/$(entry_locator "$WORKDIR/reload.out")" -o "$WORKDIR/reload.sh"
-! grep -Fq "$NEW_INSTALLER" "$WORKDIR/reload.sh"
+! grep -Fq "$NEW_INSTALLER" "$WORKDIR/reload.sh" || fail "the entry script uses the legacy installer override"
 grep -Fq "/artifacts/agent/bootstrap-client.sh" "$WORKDIR/reload.sh"
 pass "LEGACY_INSTALLER_OVERRIDE_IGNORED_WITHOUT_RESTART"
 PYTHONPATH="$ROOT/lib" python3 - "$TICKET" <<'PYREDACT'

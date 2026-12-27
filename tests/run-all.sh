@@ -42,6 +42,7 @@ python3 -m py_compile tests/test-allocator.py tests/test-chatgpt-owner-acceptanc
 # forgotten; preserve fail-closed orphan detection while failing fast.
 echo "=== test registration completeness ==="
 ./tests/test-orphan-suite-coverage.sh
+python3 tests/test-shell-negation-guard.py
 python3 tests/test-worktree-audit.py
 python3 tests/test-worktree-audit-process-visibility.py
 python3 tests/test-schema-migration-transaction-boundaries.py
