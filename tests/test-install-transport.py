@@ -46,7 +46,7 @@ class InstallTransport(unittest.TestCase):
             with mock.patch.object(transport.socket, "create_connection", return_value=sock), \
                     mock.patch.object(transport, "_read_headers", return_value=b"HTTP/1.1 200 OK\r\n\r\n"):
                 transport._management_tunnel_connect(proxied, target)
-            self.assertIn(b"\r\nHost: [2001:db8::1]:6099\r\n", sent[0].replace(b"DB8:0::1", b"db8::1"))
+            self.assertIn(b"\r\nHost: [2001:db8::1]:6099\r\n", sent[0].replace(b"db8:0::1", b"db8::1"))
 
     def test_only_bounded_bodyless_connect_requests_are_accepted(self):
         request = (b"CONNECT repo.example.test:443 HTTP/1.1\r\n"

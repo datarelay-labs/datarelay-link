@@ -204,6 +204,7 @@ assert members() == {A}, 'another host than the reviewed one was added: %s' % me
 conn.execute('DROP TABLE ai_policy_rules')
 conn.commit()
 PY
+rm -f "$TREE/var/lib/drlink/drlink.db"     # only the stand-in of this case
 
 python3 - "$REG" "$GID" <<'PY'
 import json, sys
