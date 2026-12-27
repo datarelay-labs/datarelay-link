@@ -134,15 +134,14 @@ function Get-FrpWindowsRoot {
                   (Test-Path -LiteralPath $plainKey -PathType Leaf))) { $complete = $false }
         if ($complete) {
             try {
-                $owner = (Get-Acl -LiteralPath $candidate -ErrorAction Stop).GetOwner(
-                    [System.Security.Principal.SecurityIdentifier]).Value
+                $owner = Get-FrpDirectoryOwnerSid -Path $candidate
             } catch {
                 if ([string]::Equals($candidate, $canonical, [StringComparison]::OrdinalIgnoreCase)) {
                     throw 'ERROR: cannot verify ownership of the canonical Windows product root.'
                 }
                 continue
             }
-            if (-not (Test-FrpTrustedWindowsRootOwnerSid -Sid $owner)) {
+            if (-not (Test-FrpDirectoryOwnerTrusted -Sid $owner)) {
                 if ([string]::Equals($candidate, $canonical, [StringComparison]::OrdinalIgnoreCase)) {
                     throw 'ERROR: canonical Windows product root is not owned by a trusted account.'
                 }
@@ -319,4 +318,30 @@ the required qualified artifacts.
 
 No changes were applied.
 "@
+}
+
+function Get-FrpDirectoryOwnerSid {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-FrpIsWindowsHost)) { return 'S-1-5-18' }
+    return (Get-Acl -LiteralPath $Path -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+}
+
+function Get-FrpAdministratorSids {
+    <# The account that runs this, and the administrators of this PC. #>
+    [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    try {
+        Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value }
+    } catch { }
+}
+
+function Test-FrpDirectoryOwnerTrusted {
+    <#
+    .SYNOPSIS
+      SYSTEM, Administrators, TrustedInstaller, or an administrator of this PC. The choice of the
+      product root and the installation ask the same question, so that no enrolled Agent is lost.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Sid)
+    if (Test-FrpTrustedWindowsRootOwnerSid -Sid $Sid) { return $true }
+    if (-not (Test-FrpIsWindowsHost)) { return $false }
+    return (@(Get-FrpAdministratorSids) -contains $Sid)
 }

@@ -28,23 +28,6 @@ function Get-FrpTrustedAccounts {
     foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) { New-Object System.Security.Principal.SecurityIdentifier($sid) }
 }
 
-function Get-FrpDirectoryOwnerSid {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-FrpIsWindowsHost)) { return 'S-1-5-18' }
-    return (Get-Acl -LiteralPath $Path -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-}
-
-function Test-FrpDirectoryOwnerTrusted {
-    <# SYSTEM, Administrators, TrustedInstaller, or an administrator of this PC. #>
-    param([Parameter(Mandatory = $true)][string]$Sid)
-    if (Test-FrpTrustedWindowsRootOwnerSid -Sid $Sid) { return $true }
-    if (-not (Test-FrpIsWindowsHost)) { return $false }
-    if ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq $Sid) { return $true }
-    try {
-        return (@(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value }) -contains $Sid)
-    } catch { return $false }
-}
-
 function Confirm-FrpDirectoryOwner {
     <#
     .SYNOPSIS
