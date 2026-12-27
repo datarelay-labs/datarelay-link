@@ -739,6 +739,11 @@ class PublicCliDispatch(unittest.TestCase):
             result = drlink_cli.answer(None, {"status": "ok", "action": "context_help", "message": "Commands"})
         self.assertEqual(result, 0)
         self.assertIn("Commands", output.getvalue())
+        for tokens in (["show", "status"], ["system", "version"], ["menu"]):
+            with redirect_stdout(io.StringIO()) as output:
+                result = drlink_cli.answer(None, {"status": "role", "tokens": tokens})
+            self.assertEqual(result, 0)
+            self.assertIn("no completed DRLink installation", output.getvalue())
 
     def test_certificate_revoke_resolves_hostname_before_change(self):
         scope = "a" * 64

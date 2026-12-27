@@ -261,6 +261,7 @@ def main(argv):
         return in_json(tokens[:-1], role, root)
     approved = tokens[-1:] == ["--yes"]
     result = match(tokens[:-1] if approved else tokens, role, root)
+    result["tokens"] = tokens[:-1] if approved else tokens
     if approved:
         import frp_cli_catalog as catalog
 
