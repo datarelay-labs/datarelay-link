@@ -475,14 +475,13 @@ function Invoke-FrpHttpsJson {
         }
     }
 
-    # .NET path with request-local validation callback (restored afterwards).
+    # Keep pinning on this request; ServicePointManager is process-global.
     $expectedHost = $null
     try { $expectedHost = ([Uri]$Url).Host } catch { }
     $pin = New-FrpPinnedServerCertificateValidator -CaPath $CaPath -ExpectedHost $expectedHost
-    $previous = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
     try {
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $pin.Callback
         $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.ServerCertificateValidationCallback = $pin.Callback
         Set-FrpRequestCustomerProxy -Request $req
         $req.Method = $Method.ToUpperInvariant()
         $req.ContentType = 'application/json'
@@ -527,7 +526,6 @@ function Invoke-FrpHttpsJson {
         }
         throw ('ERROR: allocator request failed: ' + $ex.Message)
     } finally {
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $previous
         if ($pin.Ca) { $pin.Ca.Dispose() }
     }
 }
@@ -553,10 +551,9 @@ function Invoke-FrpHttpsDownload {
     $expectedHost = $null
     try { $expectedHost = ([Uri]$Url).Host } catch { }
     $pin = New-FrpPinnedServerCertificateValidator -CaPath $CaPath -ExpectedHost $expectedHost
-    $previous = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
     try {
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $pin.Callback
         $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.ServerCertificateValidationCallback = $pin.Callback
         Set-FrpRequestCustomerProxy -Request $req
         $req.Method = 'GET'
         $req.Timeout = $TimeoutSec * 1000
@@ -580,7 +577,6 @@ function Invoke-FrpHttpsDownload {
         }
         throw ('ERROR: FRP download failed: ' + $detail)
     } finally {
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $previous
         if ($pin.Ca) { $pin.Ca.Dispose() }
     }
 }
