@@ -48,16 +48,21 @@ required_mcp = {"lib/drlink_mcp_bridge.py", "lib/drlink_mcp_server_executor.py",
                 "lib/drlink_mcp_full_control.py"}
 if not required_mcp <= native_mcp:
     raise SystemExit("Native MCP modules missing from canonical manifest")
-missing_mcp = sorted(native_mcp - set(bundle_files))
-if missing_mcp:
-    raise SystemExit("Native MCP server bundle missing %s" % missing_mcp)
-print("NATIVE_MCP_BUNDLE_MANIFEST_PARITY=PASS")
+# Every file that the installer takes from the bundle must be in the bundle.
+from_source = {entry.source for entry in frp_project_files.load_entries()
+               if entry.cls in ("project", "unit", "unit-single443")}
+if len(from_source) < 100:
+    raise SystemExit("canonical manifest was not read: %d sources" % len(from_source))
+not_bundled = sorted(from_source - set(bundle_files))
+if not_bundled:
+    raise SystemExit("Server bundle misses manifest files %s" % not_bundled)
+print("SERVER_BUNDLE_MANIFEST_PARITY=PASS")
 worker_sources = {"lib/drlink_egress_" + suffix + ".py" for suffix in ("worker", "broker", "handoff")}
 worker_sources.update("lib/native/" + target + "/drlink-egress-worker"
                       for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"))
 entries = {entry.source: entry for entry in frp_project_files.load_entries() if entry.cls == "project"}
-if not worker_sources <= set(entries) or not worker_sources <= set(bundle_files):
-    raise SystemExit("Native Egress Worker manifest/bundle drift")
+if not worker_sources <= set(entries):
+    raise SystemExit("Native Egress Worker missing from canonical manifest")
 for name in worker_sources:
     if name.endswith("/drlink-egress-worker") and entries[name].mode != "0755":
         raise SystemExit("Native Egress Worker missing executable mode")

@@ -123,7 +123,8 @@ for tokens, needle in (
 # Lifecycle confirmation / risk metadata on Managed Host removal.
 unset_host = catalog.find(["unset", "managed-host"])
 assert unset_host is not None
-assert unset_host.get("destructive") or unset_host.get("confirmation") in ("y_n", "typed_token", "none")
+assert unset_host["destructive"] is True
+assert unset_host["confirmation"] == "y_n", unset_host["confirmation"]
 
 # Canonical internet/remote test surfaces remain present when catalogued.
 ra = catalog.find(["test", "remote-access"], include_aliases=True)
@@ -134,116 +135,6 @@ PY
 pass "CLI_CATALOG_PARITY"
 pass "CLI_MENU_CATALOG_PARITY"
 pass "CLI_STRICT_AND_METADATA"
-
-python3 - <<'PY' || fail "backend catalog reverse parity"
-"""ARCH-AUDIT-001: backend public argparse surfaces ⊆ catalog (or exempt)."""
-import argparse
-import ast
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path("lib").resolve()))
-import frp_cli_catalog as catalog
-
-ROOT = Path(".").resolve()
-
-def catalog_flags_for(path):
-    cmd = catalog.find(list(path), include_aliases=True)
-    if cmd is None:
-        return None
-    return {f["name"] for f in cmd["flags"]} | {
-        f["name"] for f in cmd["flags"] if True
-    }
-
-# Map backend (tool, subcommand) → catalog path.
-# Obsolete frp-access/frp-egress/frp-profile tools are no longer current
-# public catalog surfaces. Reverse parity tracks remaining current tools only.
-SURFACES = {}
-
-def parse_tool_flags(tool_path, subcommand):
-    """Best-effort: collect add_argument('--…') under a subparser or root."""
-    text = Path(tool_path).read_text(encoding="utf-8")
-    flags = set()
-    if subcommand is None:
-        for line in text.splitlines():
-            if "add_argument(" not in line:
-                continue
-            for quote in ("'", '"'):
-                parts = line.split(quote)
-                for part in parts:
-                    if part.startswith("--"):
-                        flags.add(part.split()[0].split("=")[0])
-        return flags
-    # Match add_parser("name" or add_parser(\n        "name"
-    patterns = (
-        'add_parser("%s"' % subcommand,
-        "add_parser('%s'" % subcommand,
-        'add_parser(\n        "%s"' % subcommand,
-        "add_parser(\n        '%s'" % subcommand,
-    )
-    start = -1
-    for pat in patterns:
-        start = text.find(pat)
-        if start >= 0:
-            break
-    if start < 0:
-        # Fallback: search for quoted subcommand near add_parser
-        idx = 0
-        while True:
-            hit = text.find('"%s"' % subcommand, idx)
-            if hit < 0:
-                hit = text.find("'%s'" % subcommand, idx)
-            if hit < 0:
-                break
-            window = text[max(0, hit - 40):hit]
-            if "add_parser" in window:
-                start = hit
-                break
-            idx = hit + 1
-    if start < 0:
-        raise SystemExit("missing subparser %s in %s" % (subcommand, tool_path))
-    rest = text[start:]
-    nxt = rest.find("add_parser(", 10)
-    block = rest if nxt < 0 else rest[:nxt]
-    for line in block.splitlines():
-        if "add_argument(" not in line:
-            continue
-        for quote in ("'", '"'):
-            parts = line.split(quote)
-            for part in parts:
-                if part.startswith("--"):
-                    flags.add(part.split()[0].split("=")[0])
-    return flags
-
-missing = []
-for (tool, sub), path in SURFACES.items():
-    tool_path = ROOT / "tools" / tool
-    flags = parse_tool_flags(tool_path, sub)
-    cmd = catalog.find(list(path), include_aliases=True)
-    if cmd is None:
-        missing.append("%s %s → catalog %s missing" % (tool, sub, path))
-        continue
-    if cmd.get("surface") in ("legacy_only", "internal_only", "hidden_compat"):
-        continue
-    cat_flags = {f["name"] for f in cmd["flags"]}
-    for flag in sorted(flags):
-        key = (tool, sub or "*", flag)
-        if key in catalog.BACKEND_SURFACE_EXEMPT:
-            continue
-        if flag.startswith("-") and not flag.startswith("--"):
-            # short options may be exempt / unadvertised
-            if (tool, sub or "*", flag) in catalog.BACKEND_SURFACE_EXEMPT:
-                continue
-            continue
-        if flag not in cat_flags and flag not in ("--help",):
-            # release/revoke --force must be present; others too
-            missing.append("%s %s flag %s not in catalog %s" % (tool, sub, flag, " ".join(path)))
-
-if missing:
-    raise SystemExit("reverse parity gaps:\n  " + "\n  ".join(missing))
-print("BACKEND_CATALOG_REVERSE_PARITY=PASS")
-PY
-pass "BACKEND_CATALOG_REVERSE_PARITY"
 
 python3 - <<'PY' || fail "packaging parity"
 from pathlib import Path

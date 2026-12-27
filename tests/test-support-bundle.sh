@@ -234,7 +234,20 @@ snapshot_tree "$SERVER" "$WORKDIR/server.before"
 OUT_SERVER="$WORKDIR/out-server"
 mkdir -p "$OUT_SERVER"
 ARCHIVE_SERVER="$OUT_SERVER/bundle.tar.gz"
-FRP_DEPLOY_TEST_ROOT="$SERVER" python3 "$LIB" --output "$ARCHIVE_SERVER" \
+# A host where every service of the Server and the Agent runs, as ps shows it: the command, not the unit name.
+mkdir -p "$WORKDIR/ps-bin"
+{
+  echo 'USER PID COMMAND'
+  sed -n 's/^ExecStart=/root 100 /p' "$ROOT"/server/*.service
+  for agent in drlink_ai_agent.py drlink_frpc_supervisor.py 'drlink_agent_lifecycle.py worker'; do
+    echo "root 101 /usr/bin/python3 /usr/local/lib/drlink/$agent"
+  done
+  echo 'root 102 /usr/local/bin/frpc -c /etc/frp/frpc.toml'
+  echo 'root 103 /usr/sbin/unrelated-daemon --token should-not-be-listed'
+} >"$WORKDIR/ps.txt"
+printf '#!/bin/sh\ncat "%s"\n' "$WORKDIR/ps.txt" >"$WORKDIR/ps-bin/ps"
+chmod 0755 "$WORKDIR/ps-bin/ps"
+PATH="$WORKDIR/ps-bin:$PATH" FRP_DEPLOY_TEST_ROOT="$SERVER" python3 "$LIB" --output "$ARCHIVE_SERVER" \
   >"$WORKDIR/server.out" 2>"$WORKDIR/server.err" || {
   cat "$WORKDIR/server.out" "$WORKDIR/server.err" >&2
   fail "server support-bundle failed"
@@ -305,13 +318,15 @@ tar -xOzf "$ARCHIVE_SERVER" logs/egress/connections.jsonl | grep -q "$ENROLL" \
   && fail "enrollment secret leaked in egress-conn log"
 tar -xOzf "$ARCHIVE_SERVER" egress-control-summary.json | grep -q 'security.ubuntu.com' \
   || fail "egress summary missing recent conn events"
-python3 - "$ARCHIVE_SERVER" <<'PY' || fail "process filter omitted drlink-egress pattern"
-import tarfile, sys
-from pathlib import Path
-# The process-info member is always present; with FRP_SKIP_SYSTEMD the live ps
-# filter may be empty, but the collector must still be wired for drlink-egress.
-# Presence of egress connections log + egress summary is the runtime evidence contract.
-print("ok")
+python3 - "$ARCHIVE_SERVER" "$WORKDIR/ps.txt" <<'PY' || fail "process list of the bundle"
+import sys, tarfile
+with tarfile.open(sys.argv[1]) as archive:
+    shown = archive.extractfile("process-info.txt").read().decode()
+running = open(sys.argv[2]).read().splitlines()[1:]
+assert len(running) > 10, running
+missing = [line for line in running if "unrelated-daemon" not in line and line not in shown]
+assert not missing, "product processes left out: %s" % missing
+assert "unrelated-daemon" not in shown, "a process of another product is listed"
 PY
 pass "EGRESS_RUNTIME_EVIDENCE_PRESENT"
 

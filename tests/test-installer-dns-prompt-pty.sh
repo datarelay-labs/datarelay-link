@@ -45,68 +45,66 @@ if pid == 0:
     os.execvp("bash", ["bash", "-c", script])
 
 os.close(slave)
-time.sleep(0.2)
+PROMPT = "Public DNS hostname [optional]:"
+raw = b""
 
-def drain(timeout=0.35):
-    data = b""
-    end = time.time() + timeout
-    while time.time() < end:
-        r, _, _ = select.select([master], [], [], max(0.0, end - time.time()))
-        if not r:
-            continue
+def read_until(ready, what):
+    """Read until `ready(screen rows)` holds; the terminal shows nothing before readline has taken over."""
+    global raw
+    end = time.time() + 20
+    while not ready(screen(raw.decode("utf-8", "replace"))):
+        if time.time() > end or not select.select([master], [], [], max(0.0, end - time.time()))[0]:
+            raise SystemExit("%s: %r" % (what, screen(raw.decode("utf-8", "replace"))))
         try:
             chunk = os.read(master, 8192)
         except OSError:
-            break
+            chunk = b""
         if not chunk:
-            break
-        data += chunk
-        end = time.time() + 0.15
-    return data
+            raise SystemExit("%s: closed: %r" % (what, raw))
+        raw += chunk
 
+def screen(text):
+    """The rows that a terminal shows after `text`."""
+    rows, row, col = [[]], 0, 0
+    for match in re.finditer(r"\x1b\[([0-9;?]*)([@-~])|(.)", text, re.S):
+        argument, final, char = match.groups()
+        line = rows[row]
+        if final:
+            count = int(argument) if argument.isdigit() else 1
+            if final == "K" and argument in ("", "0"):
+                del line[col:]
+            elif final == "P":
+                del line[col:col + count]
+            elif final == "C":
+                col += count
+            elif final == "D":
+                col = max(0, col - count)
+            elif final not in ("h", "l", "m"):
+                raise SystemExit("unknown terminal control %r" % match.group(0))
+        elif char == "\n":
+            rows.append([])
+            row += 1
+        elif char == "\r":
+            col = 0
+        elif char == "\x08":
+            col = max(0, col - 1)
+        elif char >= " ":
+            line.extend(" " * (col + 1 - len(line)))
+            line[col] = char
+            col += 1
+    return ["".join(item).rstrip() for item in rows]
+
+read_until(lambda rows: rows[-1] == PROMPT, "the prompt did not appear")
 os.write(master, b"remote.xdr.ooo")
-time.sleep(0.05)
+read_until(lambda rows: rows[-1] == PROMPT + " remote.xdr.ooo", "the typed name is not shown after the prompt")
 os.write(master, b"\x7f" * 20)
-time.sleep(0.05)
+read_until(lambda rows: rows[-1] == PROMPT, "Backspace did not leave exactly the prompt")
 os.write(master, b"\n")
-out = drain(1.0)
+read_until(lambda rows: "RESULT=[not configured]" in rows, "empty input did not resolve cleanly")
+rows = screen(raw.decode("utf-8", "replace"))
+if rows[0] != PROMPT:
+    raise SystemExit("prompt changed after Enter: %r" % rows)
 os.waitpid(pid, 0)
-text = out.decode("utf-8", "replace")
-
-vis = []
-i = 0
-while i < len(text):
-    if text.startswith("\x08 \x08", i):
-        if vis:
-            vis.pop()
-        i += 3
-        continue
-    ch = text[i]
-    if ch in ("\x08", "\x7f"):
-        if vis:
-            vis.pop()
-        i += 1
-        continue
-    if ch == "\x07":
-        i += 1
-        continue
-    if ch == "\r":
-        i += 1
-        continue
-    vis.append(ch)
-    i += 1
-visual = "".join(vis)
-
-if "Public DNS hostname [optional]:" not in visual and "Public DNS hostname [optional]:" not in text:
-    raise SystemExit("prompt prefix missing: %r" % visual)
-if "RESULT=[not configured]" not in text and "RESULT=[not configured]" not in visual:
-    raise SystemExit("empty input did not resolve cleanly: %r" % text)
-# Ensure backspace did not eat the colon from the prompt region
-prompt_region = visual.split("RESULT=", 1)[0]
-if "Public DNS hostname [optional]:" not in prompt_region:
-    # Some terminals redraw; accept if RESULT is correct and colon appears earlier.
-    if "Public DNS hostname [optional]:" not in text:
-        raise SystemExit("colon not preserved: %r" % visual)
 print("VISUAL_OK")
 print("EMPTY_RESOLVED")
 PY

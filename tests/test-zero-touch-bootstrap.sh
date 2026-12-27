@@ -238,12 +238,9 @@ nontty_rc=$?
 set -e
 [[ "$nontty_rc" -eq 0 ]] || fail "non-TTY --one-line --ssh without --ssh-user should succeed"
 python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/nontty.out" >/dev/null || fail "non-TTY missing install command"
-if grep -qE 'SSH user[[:space:]]*:[[:space:]]*(ubuntu|root|stellar)\b' "$WORKDIR/nontty.out"; then
-  fail "non-TTY invented an SSH username"
+if grep -qi 'SSH user' "$WORKDIR/nontty.out"; then
+  fail "non-TTY shows an SSH username that nobody gave"
 fi
-grep -qE '<username>|SSH user[[:space:]]*:[[:space:]]*-' "$WORKDIR/nontty.out" \
-  || grep -q 'optional connection-example' "$WORKDIR/nontty.out" \
-  || true
 [[ "$(ticket_count)" -gt "$BEFORE_TICKETS" ]] || fail "non-TTY did not create a ticket"
 if grep -q 'ubuntu' "$WORKDIR/nontty.out" "$WORKDIR/nontty.err"; then
   fail "non-TTY guessed ubuntu"
@@ -832,9 +829,6 @@ pass "BOOTSTRAP_TICKET_NOT_PERSISTED_CLIENT"
 if grep -F "$LIVE_TICKET" "$WORKDIR/alloc.log"; then
   fail "ticket logged"
 fi
-if grep -F "$TSECRET" "$WORKDIR/alloc.log" 2>/dev/null; then
-  :
-fi
 SECRET_PART="${LIVE_TICKET##*.}"
 if grep -F "$SECRET_PART" "$WORKDIR/alloc.log"; then
   fail "ticket secret in allocator log"
@@ -1186,19 +1180,24 @@ pass "COMMAND_AFTER_EXPIRY"
 
 # The static re-enrollment hint belongs only to the generic INVALID client
 # branch. The Server intentionally maps expired/used/bound causes to INVALID.
-python3 - "$ROOT/lib/frp-client-common.sh" <<'PY' || fail "ticket hint branch scope"
-from pathlib import Path
-import sys
-text = Path(sys.argv[1]).read_text(encoding='utf-8')
-start = text.index('    case "$error_class" in', text.index('frp_redeem_bootstrap_locator()'))
-end = text.index('    esac', start)
-case = text[start:end]
-invalid = case.split('      BOOTSTRAP_TICKET_INVALID)', 1)[1]
-assert 'unset managed-host' in invalid, case
-for other in ('BOOTSTRAP_TICKET_EXPIRED', 'BOOTSTRAP_TICKET_USED', 'BOOTSTRAP_TICKET_BOUND'):
-    branch = case.split('      ' + other + ')', 1)[1].split('      ', 1)[0]
-    assert 'unset managed-host' not in branch, (other, branch)
-PY
+redeem_answer() (
+  frp_entry_registration_response() { printf '{"error":"refused","error_class":"%s"}\n' "$answer_class"; }
+  answer_class="$1"
+  FRP_BOOTSTRAP_LOCATOR=AbCd1234
+  frp_redeem_bootstrap_locator "$FRP_ALLOCATOR_URL" machine-a host-a "$WORKDIR/hint-services.json" hint_id hint_secret
+)
+for answer_class in BOOTSTRAP_TICKET_INVALID BOOTSTRAP_TICKET_EXPIRED BOOTSTRAP_TICKET_USED BOOTSTRAP_TICKET_BOUND; do
+  if redeem_answer "$answer_class" >"$WORKDIR/hint.out" 2>&1; then
+    fail "$answer_class was taken as success"
+  fi
+  # The second line is the explanation of this class; without it nothing was compared.
+  [[ "$(grep -ci 'setup command' "$WORKDIR/hint.out")" -ge 1 ]] || { cat "$WORKDIR/hint.out" >&2; fail "$answer_class is not explained"; }
+  if grep -q 'unset managed-host' "$WORKDIR/hint.out"; then
+    [[ "$answer_class" == BOOTSTRAP_TICKET_INVALID ]] || fail "$answer_class tells to remove a valid Managed Host"
+  else
+    [[ "$answer_class" != BOOTSTRAP_TICKET_INVALID ]] || fail "$answer_class does not say how to enroll again"
+  fi
+done
 pass "INVALID_TICKET_HINT_BRANCH_SCOPE"
 
 # Redeem uses verified HTTPS: source review.

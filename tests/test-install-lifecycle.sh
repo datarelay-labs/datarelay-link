@@ -397,6 +397,9 @@ PY
 
 # Reinstall must preserve CA/token/registry and skip unnecessary restart.
 cp "$WORKDIR/fresh-server.out" "$WORKDIR/before-reinstall.out"
+frps_starts() { grep -c '^restart drlink-server$' "$SRV/var/lib/drlink/install-actions.log" || true; }
+STARTS_BEFORE="$(frps_starts)"
+[[ "$STARTS_BEFORE" == 1 ]] || fail "fresh install started frps $STARTS_BEFORE times"
 if ! frp_server_main >"$WORKDIR/reinstall-server.out" 2>"$WORKDIR/reinstall-server.err"; then
   cat "$WORKDIR/reinstall-server.out" "$WORKDIR/reinstall-server.err" >&2
   fail "server reinstall"
@@ -431,11 +434,7 @@ finally:
     plane.close()
 PY
 grep -q 'Existing allocator CA preserved' "$WORKDIR/reinstall-server.out" || fail "CA preserved message"
-if grep -q 'restart drlink-server' "$SRV/var/lib/drlink/install-actions.log"; then
-  # first install records restart; reinstall of same binary/config should not add another after the last success
-  restart_n="$(grep -c 'restart drlink-server' "$SRV/var/lib/drlink/install-actions.log" || true)"
-  [[ "$restart_n" -le 2 ]] || fail "too many frps restarts: $restart_n"
-fi
+[[ "$(frps_starts)" == "$STARTS_BEFORE" ]] || fail "reinstall of the same software and settings restarted frps"
 # frp_server_main must hand its TLS maintenance lock back when it returns. A
 # lock fd left open by this call would block every later server operation that
 # runs in the same shell (here: the interrupted-install retry further down).
@@ -904,7 +903,17 @@ unset FRP_INSTALL_HOOK_CHECKSUM_FAIL
 grep -q 'FAILURE_CLASS=INTEGRITY_FAILED' "$WORKDIR/sum-fail.out" "$WORKDIR/sum-fail.err" || fail "checksum class"
 pass "CHECKSUM_FAILURE_SAFE"
 
-grep -q 'DEPENDENCY_INSTALL_FAILED' "$ROOT/install-server.sh" || fail "dep failure class missing"
+if (
+  frp_server_test_mode() { return 1; }
+  frp_require_systemd() { :; }
+  ensure_dependencies() { echo "package manager failed" >&2; return 1; }
+  frp_server_prepare_host
+  echo "went on"
+) >"$WORKDIR/dep-fail.out" 2>"$WORKDIR/dep-fail.err"; then
+  fail "a failed package installation should stop the install"
+fi
+grep -q 'FAILURE_CLASS=DEPENDENCY_INSTALL_FAILED' "$WORKDIR/dep-fail.out" "$WORKDIR/dep-fail.err" || fail "dependency failure class"
+! grep -q 'went on' "$WORKDIR/dep-fail.out" || fail "the install went on without its packages"
 pass "DEPENDENCY_INSTALL_FAILURE"
 
 # Interrupted install: marker present, retry succeeds.
@@ -1429,10 +1438,6 @@ unset FRP_ROLE_TEST_ROOT
 
 bash "$ROOT/tests/test-single-role-preflight.sh" || fail "SINGLE_ROLE_PREFLIGHT"
 pass "SINGLE_ROLE_PREFLIGHT"
-
-# systemd unit update uses atomic install helpers
-grep -q 'frp_write_compatible_systemd_unit' "$ROOT/install-server.sh" || fail "unit writer"
-pass "SYSTEMD_UNIT_UPDATE_SAFE"
 
 echo
 echo "P2_10_INSTALL_UPDATE_UNINSTALL_HARDENING=PASS"

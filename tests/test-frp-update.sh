@@ -599,10 +599,11 @@ if env \
   FRP_UPDATE_ROOT="$E" \
   FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
   FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-e" \
-  FRP_UPDATE_HOOK_VERIFY_FAIL=1 \
   "$UPDATE" >"$WORKDIR/case-e.out" 2>"$WORKDIR/case-e.err"; then
   fail "CASE E should fail"
 fi
+grep -q 'configuration is not valid for the target FRP version' "$WORKDIR/case-e.err" || fail "CASE E reason"
+grep -q 'FAILURE_CLASS=STAGING_FAILED' "$WORKDIR/case-e.out" "$WORKDIR/case-e.err" || fail "CASE E failure class"
 bytes_equal "$WORKDIR/case-e.frps.before" "$E/usr/local/bin/frps" || fail "CASE E binary activated"
 [[ "$(frp_parse_binary_version "$E/usr/local/bin/frps")" == "0.70.0" ]] || fail "CASE E old version"
 pass "CASE E config validation failure"
@@ -763,11 +764,25 @@ grep -q "Update      : available" "$WORKDIR/case-check.out" || fail "--check ava
 bytes_equal "$WORKDIR/case-check.frps.before" "$CHK/usr/local/bin/frps" || fail "--check modified binary"
 pass "dry-run --check"
 
-# Test hooks ignored without marker
-if env FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_HOOK_DOWNLOAD_FAIL=1 "$UPDATE" --help >/dev/null; then
-  true
-else
-  fail "help should work without harness marker"
+# Test hooks are ignored without the marker file that this test writes.
+printf 'something else' >"$WORKDIR/other.marker"
+for other in "" "$WORKDIR/missing.marker" "$WORKDIR/other.marker"; do
+  if FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_TEST_MARKER="$other" frp_test_harness_enabled; then
+    fail "test harness enabled by marker '$other'"
+  fi
+done
+FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_TEST_MARKER="$MARKER" frp_test_harness_enabled || fail "test harness marker refused"
+# Root would update this very machine here: without the harness the test root is ignored as well.
+if [[ ${EUID} -ne 0 ]]; then
+  HOOKED="$WORKDIR/hooks-without-marker"
+  setup_tree "$HOOKED" "0.70.0"
+  if env FRP_UPDATE_TEST_HARNESS=1 FRP_DEPLOY_TEST_ROOT="$HOOKED" FRP_UPDATE_ROOT="$HOOKED" \
+    FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-d" \
+    "$UPDATE" >"$WORKDIR/hooks.out" 2>&1; then
+    fail "an update without marker used the test hooks"
+  fi
+  grep -q 'run with sudo' "$WORKDIR/hooks.out" || { cat "$WORKDIR/hooks.out" >&2; fail "an update without marker used the test root"; }
+  [[ "$(frp_parse_binary_version "$HOOKED/usr/local/bin/frps")" == 0.70.0 ]] || fail "an update without marker replaced the engine"
 fi
 pass "test hooks require harness marker"
 

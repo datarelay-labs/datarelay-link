@@ -46,7 +46,9 @@ assert_no_leak() {
   local log="$1"
   shift
   local needle
+  [[ $# -gt 0 ]] || fail "assert_no_leak was given no secret to look for"
   for needle in "$@"; do
+    [[ -n "$needle" ]] || fail "assert_no_leak was given an empty secret"
     if grep -F -- "$needle" "$log" >/dev/null 2>&1; then
       fail "secret fixture leaked to command output"
     fi
@@ -62,11 +64,11 @@ parse_kv() {
 A="$WORKDIR/case-a"
 mkdir -p "$A"
 A_OUT="$WORKDIR/case-a.out"
-"${MIGRATE[@]}" ensure --etc-dir "$A" --backup >"$A_OUT"
-assert_no_leak "$A_OUT"
+"${MIGRATE[@]}" ensure --etc-dir "$A" --backup >"$A_OUT" 2>&1
 [[ "$(parse_kv TOKEN_ACTION "$A_OUT")" == "generated" ]] || fail "CASE A action"
 [[ "$(parse_kv TOKEN_PRESERVED "$A_OUT")" == "N/A" ]] || fail "CASE A preserved"
 [[ -s "$A/server_token" ]] || fail "CASE A token missing"
+assert_no_leak "$A_OUT" "$(cat "$A/server_token")"
 assert_mode "$A/server_token" "0o600"
 python3 - "$A/server_token" <<'PY'
 import sys
@@ -133,7 +135,7 @@ mkdir -p "$D"
 D_REG="$D/registry.json"
 D_OUT1="$WORKDIR/case-d.1.out"
 D_OUT2="$WORKDIR/case-d.2.out"
-"${MIGRATE[@]}" ensure --etc-dir "$D" --backup >"$D_OUT1"
+"${MIGRATE[@]}" ensure --etc-dir "$D" --backup >"$D_OUT1" 2>&1
 cp "$D/server_token" "$WORKDIR/case-d.token1"
 "${MIGRATE[@]}" init-registry --registry "$D_REG" --ports '6000,6001' >"$WORKDIR/case-d.reg1.out"
 cp "$D_REG" "$WORKDIR/case-d.registry1"
@@ -160,10 +162,10 @@ state['clients']={'machine-d': {
 Path(sys.argv[1]).write_text(json.dumps(state, indent=2, sort_keys=True)+'\n')
 PY
 cp "$D_REG" "$WORKDIR/case-d.registry-with-client"
-"${MIGRATE[@]}" ensure --etc-dir "$D" --backup >"$D_OUT2"
+"${MIGRATE[@]}" ensure --etc-dir "$D" --backup >"$D_OUT2" 2>&1
 "${MIGRATE[@]}" init-registry --registry "$D_REG" --ports '6002,6003' >"$WORKDIR/case-d.reg2.out"
-assert_no_leak "$D_OUT1"
-assert_no_leak "$D_OUT2"
+assert_no_leak "$D_OUT1" "$(cat "$D/server_token")"
+assert_no_leak "$D_OUT2" "$(cat "$D/server_token")"
 [[ "$(parse_kv TOKEN_ACTION "$D_OUT2")" == "reused_server_token" ]] || fail "CASE D rerun action"
 [[ "$(parse_kv TOKEN_PRESERVED "$D_OUT2")" == "PASS" ]] || fail "CASE D rerun preserved"
 bytes_equal "$WORKDIR/case-d.token1" "$D/server_token" || fail "CASE D token changed on rerun"
