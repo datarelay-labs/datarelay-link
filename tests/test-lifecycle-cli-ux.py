@@ -160,6 +160,14 @@ class LifecycleCliUx(unittest.TestCase):
         self.assertIn("unset managed-host <HOST>", text)
         self.assertNotIn("unset client <CLIENT>", text)
 
+    def test_lifecycle_interrupts_exit_without_python_tracebacks(self):
+        client = (ROOT / "tools/frp-client").read_text(encoding="utf-8")
+        common = (ROOT / "lib/frp-client-common.sh").read_text(encoding="utf-8")
+        self.assertIn("trap 'exit 130' INT", client)
+        lifecycle = common[common.index("frp_client_set_lifecycle_intent() {"):]
+        self.assertGreaterEqual(lifecycle.count("except KeyboardInterrupt:"), 3)
+        self.assertIn("The Agent is paused. Run: sudo drlink system resume", lifecycle)
+
     def test_lifecycle_helpers_under_test_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = os.environ.copy()

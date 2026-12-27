@@ -2,6 +2,7 @@
 # What 'drlink' runs on an Agent Host for the update, the lifecycle and the
 # proxy of this Agent. Remote Services are managed with 'sudo drlink' only.
 set -euo pipefail
+trap 'exit 130' INT
 export PYTHONDONTWRITEBYTECODE=1
 
 frp_client_source_lib() {

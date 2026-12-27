@@ -2527,8 +2527,9 @@ by the explicit local command invocation, with no additional confirmation
 prompt. They may interrupt connections; name-only Remote Service edits retain
 their reviewed wizard. Autostart disable changes future startup only and does
 not stop the current runtime. Autostart enable reverses that setting; resume
-enables automatic startup and starts the Agent. Inspect `show status` after a
-runtime change.
+enables automatic startup and starts the Agent. An interrupted `system pause`
+leaves the Agent paused; run `system resume` to start it again. Inspect `show
+status` after a runtime change.
 
 Agent Host local commands:
 

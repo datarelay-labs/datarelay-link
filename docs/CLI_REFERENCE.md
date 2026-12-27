@@ -637,7 +637,9 @@ these operations can interrupt connections and use no additional confirmation
 prompt. The name-only Remote Service form still reviews its wizard draft before
 apply. `system autostart disable` leaves the current runtime alone but prevents
 automatic startup after the next boot; `system autostart enable` reverses that
-setting. `system resume` restores automatic startup and starts the Agent.
+setting. `system resume` restores automatic startup and starts the Agent. An
+interrupted `system pause` leaves the Agent paused; run `system resume` to start
+it again.
 
 `set proxy <URL>` routes this Agent's Server connections through a customer
 HTTP CONNECT proxy, for example `set proxy http://10.10.10.100:8080`. It applies
