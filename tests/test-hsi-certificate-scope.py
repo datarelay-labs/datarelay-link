@@ -414,7 +414,10 @@ class ScopeTests(unittest.TestCase):
                     output=io.StringIO()
                     with redirect_stdout(output):
                         self.assertEqual(dispatch(cmd,plane=plane),0)
-                    self.assertIn("existing connections stay",output.getvalue())
+                    # Import only stores the certificate and asks for a sync; it must not claim it is in use.
+                    self.assertIn("Stored. Web publishing sync requested; check status to confirm activation.",output.getvalue())
+                    self.assertNotIn("from now on",output.getvalue())
+                    self.assertIn('"activation": "NOT_ACTIVE"',output.getvalue())
                     self.assertNotIn("PRIVATE KEY",output.getvalue())
                     status_cmd=["system","certificate","remote-service","status"]
                     self.assertTrue(_public_command_is_read_only(status_cmd))

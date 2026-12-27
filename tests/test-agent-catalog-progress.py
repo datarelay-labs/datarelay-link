@@ -37,13 +37,21 @@ class CatalogProgressTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), '')
 
 
+SERVICE_DEFINITION = {"destination": "this-host", "destination_client_id": None, "service_object": "http",
+                      "enabled": 0, "public_hostname": None, "delete_pending": 0}
+
+
 def legacy_service_plane():
     plane = mock.Mock(root='/fixture')
     def execute(sql, *args):
         if "FROM agent_object_catalog" in sql:
             return iter(())
         if "FROM agent_remote_services" in sql:
-            return mock.Mock(fetchone=mock.Mock(return_value=None if "delete_pending=0" in sql else (1,)))
+            if sql.startswith("SELECT destination, destination_client_id"):
+                row = dict(SERVICE_DEFINITION)
+            else:
+                row = None if "delete_pending=0" in sql else (1,)
+            return mock.Mock(fetchone=mock.Mock(return_value=row))
         raise AssertionError("Unexpected fixture SQL: %s" % sql)
     plane.conn.execute.side_effect = execute
     return plane
@@ -129,7 +137,8 @@ class RemoteServiceProgressTests(unittest.TestCase):
              mock.patch.object(cli.v24, 'unset_remote_service_agent') as remove, \
              mock.patch.object(cli.sys, 'stderr', output), mock.patch.object(cli.sys, 'stdout', io.StringIO()):
             self.assertEqual(cli.handle_unset(plane, ['remote-service', 'web']), 0)
-        remove.assert_called_once_with(plane, 'web', root='/fixture', server_reachable=False)
+        remove.assert_called_once_with(plane, 'web', root='/fixture', server_reachable=False,
+                                       expected_definition=SERVICE_DEFINITION)  # what the question showed
 
     def test_nonterminal_set_preserves_normal_result_output(self):
         import drlink_v24_cli as cli
