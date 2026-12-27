@@ -175,6 +175,14 @@ class IdentityTests(unittest.TestCase):
         for part in ("agent-a", "agent-b", "203.0.113.5", "Network Object", "No changes were applied"):
             self.assertIn(part, str(caught.exception))
 
+    def test_saving_one_host_from_a_shared_address_is_refused(self):
+        self.hosts(b="203.0.113.5")
+        v24.set_network_object(self.plane, "target", type="ip", value="10.0.0.9", oneshot=True)
+        with self.assertRaises(ControlPlaneError) as caught:
+            self.from_host("agent-a")
+        self.assertIn("cannot be the source", str(caught.exception))
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM rule_sources").fetchone()[0], 0)
+
     def test_a_blacklist_closes_the_shared_address(self):
         self.hosts(b="203.0.113.5")
         v24.set_network_object(self.plane, "target", type="ip", value="10.0.0.9", oneshot=True)
