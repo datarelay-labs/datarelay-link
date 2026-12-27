@@ -497,7 +497,7 @@ def _ask_several(io: WizardIO, title: str, options: list[str], *, chosen=(), non
             _settled(io, "\n".join(chosen))
             return chosen
         words = [w.strip() for w in raw.split("\n" if "\n" in raw else ",")]
-        found = [options[int(w) - 1] if w.isdigit() and 0 < int(w) <= len(options) else
+        found = [options[int(w) - 1] if w.isascii() and w.isdigit() and 0 < int(w) <= len(options) else
                  next((opt for opt in options if opt.casefold() == w.casefold()), None) for w in words]
         if raw and None not in found:
             picked = [opt for opt in options if opt in found]
@@ -875,7 +875,7 @@ def _inline_service_object(
         "Port",
         validate=lambda p: (
             None
-            if p.isdigit() and 1 <= int(p) <= 65535
+            if p.isascii() and p.isdigit() and 1 <= int(p) <= 65535
             else "Enter a port between 1 and 65535."
         ),
     )
@@ -1222,7 +1222,7 @@ def run_service_object_wizard(plane: ControlPlane, name: str) -> int:
                 sys.stdout.write(_cancel_message())
                 return 0
             choice = None
-            if raw.isdigit() and 1 <= int(raw) <= len(presets):
+            if raw.isascii() and raw.isdigit() and 1 <= int(raw) <= len(presets):
                 choice = presets[int(raw) - 1]
             else:
                 for preset in presets:
@@ -1240,7 +1240,7 @@ def run_service_object_wizard(plane: ControlPlane, name: str) -> int:
                     default=session.draft.get("port") or session.before.get("port"),
                     validate=lambda p: (
                         None
-                        if p.isdigit() and 1 <= int(p) <= 65535
+                        if p.isascii() and p.isdigit() and 1 <= int(p) <= 65535
                         else "Enter a port between 1 and 65535."
                     ),
                 )

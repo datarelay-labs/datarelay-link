@@ -121,6 +121,15 @@ class Guided(unittest.TestCase):
         self.assertIn("keeps retrying", shown.getvalue())
         self.assertNotIn("did not apply it", shown.getvalue())
 
+    def test_existing_proxy_and_description_prompts_explain_keep_and_clear(self):
+        shown = StringIO()
+        io = wizard.ScriptedIO(["", "none"], out=[])
+        io.out = _Joined(shown)
+        self.assertEqual(setup._proxy_step(io, "http://proxy.example:8080"), "http://proxy.example:8080")
+        self.assertEqual(setup._note_step(io, "old note"), "")
+        self.assertIn("Enter keeps it; none = direct connection", shown.getvalue())
+        self.assertIn("none clears it", shown.getvalue())
+
 
 class _Joined:
     def __init__(self, target):

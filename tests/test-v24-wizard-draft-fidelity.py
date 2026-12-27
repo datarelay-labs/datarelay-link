@@ -234,6 +234,13 @@ class WizardDraftFidelity(unittest.TestCase):
         self.plane.upsert_client("d" * 32, label="managed-lab", hostname="managed-lab")
         self.assertNotIn("managed-lab", wizard._stored_names(self.plane, "network-object"))
 
+    def test_non_ascii_digit_service_port_is_reprompted(self):
+        io = ScriptedIO(["unicode-port", "tcp", "²", "8080"])
+        session = wizard.WizardSession("service-object", "unicode-port", "create")
+        self.assertEqual(wizard._inline_service_object(io, session, plane=self.plane), "unicode-port")
+        self.assertIn("Enter a port between 1 and 65535.", "".join(io.out))
+        self.assertEqual(session.inline[0].fields["port"], 8080)
+
     def test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit(self):
         rc, text = self._wizard("svc-draft", ["this-host", "ssh", "none", "n", "Edit",
                                               "this-host", "ssh", "", "", "Cancel"], family="remote-service")

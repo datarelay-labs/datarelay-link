@@ -537,8 +537,10 @@ def _host_name_step(io, default=None):
 
 
 def _note_step(io, default=""):
-    return _ask_text(io, "Description (optional)", default=default, validate=lambda value: None if len(value) <= 1024
-                     and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value) else "At most 1024 printable characters.")
+    value = _ask_text(io, "Description (optional; none clears it)" if default else "Description (optional)",
+                      default=default, validate=lambda text: None if len(text) <= 1024
+                      and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text) else "At most 1024 printable characters.")
+    return "" if value.casefold() == "none" else value
 
 
 def _proxy_step(io, default=""):
@@ -550,7 +552,9 @@ def _proxy_step(io, default=""):
         except ValueError as exc:
             return str(exc)
         return None
-    value = _ask_text(io, "Customer proxy URL (optional; Enter for a direct connection)", default=default, validate=valid,
+    prompt = ("Customer proxy URL (Enter keeps it; none = direct connection)" if default else
+              "Customer proxy URL (optional; Enter for a direct connection)")
+    value = _ask_text(io, prompt, default=default, validate=valid,
                       help_text="Only when the host reaches this Server through an HTTP proxy: http://host:port, without a password.")
     return "" if value.casefold() == "none" else frp_zero_touch.entry_proxy(value)
 

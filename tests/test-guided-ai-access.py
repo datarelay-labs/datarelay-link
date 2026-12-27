@@ -102,6 +102,22 @@ class Setup(unittest.TestCase):
 
 
 class Flow(Setup):
+    def test_failed_new_group_apply_keeps_draft_for_same_review_retry(self):
+        values = {"name": "retry-rule", "target": {"kind": access.TARGET_GROUP,
+                  "label": "Managed Host Group retry-group (new)", "destination": None, "ref": None,
+                  "new_group": {"name": "retry-group", "members": []}},
+                  "permission": {"new": False, "name": "profile-read-only", "capabilities": readiness.READ_ONLY},
+                  "paths": [], "execution": None, "job_timeout": None, "enabled": True, "expires": ""}
+        with mock.patch.object(access, "_create_group", side_effect=["gid-1", "gid-2"]), \
+                mock.patch.object(access.wizard, "_wizard_mutate",
+                                  side_effect=[ControlPlaneError("injected apply failure"), None]), \
+                mock.patch.object(access, "_group_tool"):
+            with self.assertRaises(ControlPlaneError):
+                access._apply(self.plane, wizard.ScriptedIO([]), values, None, None)
+            self.assertIsNotNone(values["target"]["new_group"])
+            access._apply(self.plane, wizard.ScriptedIO([]), values, None, None)
+        self.assertIsNone(values["target"]["new_group"])
+
     def test_individual_host_with_two_questions_and_a_rule_name_of_its_own(self):
         self.host(A, "test01", profile(account("dev", 1000)))
         self.host(B, "test02", profile(account("ops", 1001)))
@@ -287,7 +303,7 @@ class Readiness(Setup):
         self.assertRegex(readiness.show_rule_readiness(self.plane, row), r"Last real operation .*\n  test01: none yet")
         self.plane.record_ai_activity(principal="codex", endpoint="test01", capability="exec", result="DISPATCHING")
         self.plane.record_ai_activity(principal="codex", endpoint="test01", capability="exec", result="ALLOW")
-        self.assertRegex(readiness.show_rule_readiness(self.plane, row), r"  test01: \S+ exec succeeded")
+        self.assertRegex(readiness.show_rule_readiness(self.plane, row), r"  test01: \S+ exec allowed \(result not recorded\)")
         # What `system diagnostics mcp` really prints
         import frp_doctor
         self.plane.conn.commit()
