@@ -98,6 +98,10 @@ class Base(unittest.TestCase):
 
 
 class UpgradeTests(Base):
+    def test_approve_accepts_unique_short_host_id(self):
+        result = self.approve(host="aaaaaaaa")
+        self.assertEqual(result["host"], "old-host")
+
     def test_nothing_runs_unapproved_after_the_upgrade(self):
         self.assertTrue(self.enqueue())  # the older release's way, until the cutover
         waiting = self.enqueue()
