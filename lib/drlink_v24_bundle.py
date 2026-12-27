@@ -2571,6 +2571,10 @@ def apply_v24_plan(
                     "ConfigurationBundle with dependency-aware delete ordering."
                 ) from exc
             raise ControlPlaneError("No changes were applied. %s" % exc) from exc
+        except BaseException:
+            plane._rollback_precommit_runtime(runtime_checkpoint)
+            plane._rollback_open_transaction()
+            raise
 
         if is_agent and any(c["kind"] == "remote-service" for c in fresh.mutating_changes):
             _finalize_agent_bundle_runtime(plane, fresh, checkpoint)
