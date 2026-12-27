@@ -30,6 +30,17 @@ manifest = json.loads(Path('release-manifest.json').read_text(encoding='utf-8'))
 artifacts = manifest.get('artifacts') or {}
 errors = []
 checked = 0
+required_artifacts = {
+    'bootstrap-client.sh', 'bootstrap-client.ps1', 'bootstrap-server.sh',
+    'uninstall-client.sh', 'uninstall-server.sh', 'bootstrap-server-online.sh',
+    'bootstrap-server-core.tar',
+}
+missing = sorted(required_artifacts - set(artifacts))
+unexpected = sorted(set(artifacts) - required_artifacts)
+if missing:
+    errors.append('missing required release artifacts: %s' % ', '.join(missing))
+if unexpected:
+    errors.append('unexpected release artifacts: %s' % ', '.join(unexpected))
 for name, meta in artifacts.items():
     if not isinstance(meta, dict):
         continue
