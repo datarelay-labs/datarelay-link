@@ -342,7 +342,7 @@ def _restore(root: Path, archive: Path) -> subprocess.CompletedProcess:
     env["FRP_DEPLOY_TEST_ROOT"] = str(root)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return subprocess.run(
-        [sys.executable, str(ROOT / "tools" / "frp-restore"), str(archive)],
+        [sys.executable, str(ROOT / "tools" / "frp-restore"), str(archive), "--yes"],
         cwd=str(ROOT),
         env=env,
         capture_output=True,

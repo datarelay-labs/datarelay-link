@@ -1395,8 +1395,8 @@ class OfflineRuntimeReconcileTests(unittest.TestCase):
             "INSERT OR REPLACE INTO agent_remote_services"
             "(name, destination, service_object, enabled, status, endpoint_host, endpoint_port, "
             "pending_allocation, delete_pending, pool_class, reason, updated_at) "
-            "VALUES ('stale','agent-1','http',1,'DEGRADED','drlink.local',6011,0,0,'normal',"
-            "'Required Service Object ''http'' is missing or invalid after reconnect.',?)",
+            "VALUES ('stale','agent-1','http-gone',1,'DEGRADED','drlink.local',6011,0,0,'normal',"
+            "'Required Service Object ''http-gone'' is missing or invalid after reconnect.',?)",
             (now,),
         )
         self.plane.conn.commit()

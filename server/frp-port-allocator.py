@@ -2320,6 +2320,11 @@ class Allocator:
                 remote_port = self.allocate_port(alloc_used, start=start, end=end)
                 used.add(remote_port)
 
+            # The service left the port it had (moved on the Server, or a substitute):
+            # reserved[] must not keep that port blocked for ever.
+            if displaced_port is None:
+                displaced_port = coerce_port(previous.get('remote_port'))
+
             stored = {
                 'name': str(service_name),
                 'protocol': 'tcp',

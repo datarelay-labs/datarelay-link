@@ -467,12 +467,12 @@ def validate_frpc_toml_text(text: str) -> None:
         raise ControlPlaneError("Generated frpc configuration has proxies without remotePort")
 
 
-def dependency_problem(plane_db, row, *, root: Optional[str] = None) -> Optional[str]:
+def dependency_problem(plane_db, row, *, root: Optional[str] = None, identity: Optional[dict] = None) -> Optional[str]:
     """Why this Remote Service leads nowhere, or to another device than the one that is meant; None when it does not."""
     import drlink_v24 as v24
 
     return v24._service_dependency_status(plane_db, row["service_object"]) or v24._destination_dependency_status(
-        plane_db, row["destination"], root=root, destination_client_id=row["destination_client_id"])
+        plane_db, row["destination"], root=root, destination_client_id=row["destination_client_id"], identity=identity)
 
 
 def build_desired_runtime_services(
@@ -515,6 +515,8 @@ def build_desired_runtime_services(
         services[sid_s] = dict(rec)
         services[sid_s]["id"] = services[sid_s].get("id") or sid_s
 
+    import drlink_v24 as v24
+
     # Operation-local only: never retain identity across lifecycle/CLI calls.
     identity = None
     for row in rows:
@@ -533,15 +535,15 @@ def build_desired_runtime_services(
             continue
         if endpoint_port is None or int(row["pending_allocation"] or 0):
             continue
-        if dependency_problem(plane_db, row, root=root):
+        if identity is None:
+            identity = v24.load_agent_identity(root)
+        if dependency_problem(plane_db, row, root=root, identity=identity):
             continue
         # Resolve local target from desired row fields stored at set time via catalog.
         target_host = "127.0.0.1"
         target_port = None
         sobj = None
         try:
-            import drlink_v24 as v24
-
             cat = plane_db.conn.execute(
                 "SELECT payload FROM agent_object_catalog WHERE kind='service-object' AND name=? COLLATE NOCASE",
                 (row["service_object"],),
@@ -550,8 +552,6 @@ def build_desired_runtime_services(
             if sobj is not None:
                 target_port = int(sobj["port"] if not isinstance(sobj, dict) else sobj.get("port"))
             dest = str(row["destination"] or "")
-            if identity is None:
-                identity = v24.load_agent_identity(root)
             host_name = identity.get("hostname") or identity.get("label") or ""
             self_machine_id = str(identity.get("machine_id") or "").strip()
             bound_client_id = str(row["destination_client_id"] or "").strip()

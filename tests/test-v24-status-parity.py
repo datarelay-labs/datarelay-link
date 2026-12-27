@@ -1515,8 +1515,8 @@ class StatusParityTests(unittest.TestCase):
                         nonlocal armed
                         result = real_dependency(plane, svc)
                         if svc == service and not proving:
-                            armed = True  # synchronize has already snapshotted DISABLED
-                            if phase == 0:
+                            first, armed = not armed, True  # synchronize has already snapshotted DISABLED
+                            if phase == 0 and first:  # the edit itself asks for dependencies too
                                 reenable()
                         return result
 

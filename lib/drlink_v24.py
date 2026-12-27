@@ -7357,9 +7357,11 @@ def _destination_dependency_status(
     *,
     root: Optional[str] = None,
     destination_client_id: Optional[str] = None,
+    identity: Optional[dict] = None,
 ) -> Optional[str]:
     """Return a DEGRADED reason if destination dependency is missing/changed; else None."""
-    identity = load_agent_identity(root or getattr(plane_db, "root", None))
+    if identity is None:
+        identity = load_agent_identity(root or getattr(plane_db, "root", None))
     self_id = str(identity.get("machine_id") or "").strip()
     bound = str(destination_client_id or "").strip()
     if bound:

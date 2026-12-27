@@ -94,7 +94,8 @@ class AllocatorIdentities(mgmt.AllocatorMgmtVerifier):
         config = root / "config.json"
         config.write_text(json.dumps({
             "control_plane_root": str(root), "registry_file": str(self.registry),
-            "enrollments_dir": str(root / "enrollments"), "token_file": str(root / "test-token")}))
+            "enrollments_dir": str(root / "enrollments"), "token_file": str(root / "test-token"),
+            "port_start": 6000, "port_end": 6999}))
         super().__init__(self.mod.Allocator(str(config)))
 
     def close(self):
