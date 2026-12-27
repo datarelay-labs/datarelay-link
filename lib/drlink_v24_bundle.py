@@ -950,11 +950,11 @@ def _rule_matches_desired(plane: ControlPlane, family: str, existing, desired: d
         return False
     if "enabled" in desired and bool(view["enabled"]) != bool(desired["enabled"]):
         return False
-    src = (view.get("sources") or [None])[0]
-    dst = (view.get("destinations") or [None])[0]
-    if str(src or "").lower() != str(desired.get("source") or "").lower():
+    sources = [str(value or "").lower() for value in (view.get("sources") or [])]
+    destinations = [str(value or "").lower() for value in (view.get("destinations") or [])]
+    if sources != [str(desired.get("source") or "").lower()]:
         return False
-    if str(dst or "").lower() != str(desired.get("destination") or "").lower():
+    if destinations != [str(desired.get("destination") or "").lower()]:
         return False
     # service object name
     ref = plane.conn.execute(
@@ -1064,6 +1064,27 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
                 )
         # whitelist → zero enabled rules after merge with authoritative state
         want_mode = section.get("mode") or pol.get("mode")
+        if (want_mode == "whitelist" and pol.get("mode") in (None, "allow")
+                and str(section.get("enforcement") or "enabled").lower() != "disabled"):
+            enabled_before = v24._count_blocking_rules(plane, family)
+            enabled_after = enabled_before
+            rules = section.get("rules") or []
+            for rule in rules:
+                name = str(rule.get("name") or "").strip()
+                if not name:
+                    continue
+                if rule.get("state") == "absent" or rule.get("enabled") is False:
+                    enabled_after -= 1
+                else:
+                    row = (plane.conn.execute(
+                        "SELECT enabled FROM ai_policy_rules WHERE name = ? COLLATE NOCASE", (name,)
+                    ).fetchone() if family == "ai" else plane._get_rule(family, name))
+                    if not row or not bool(row["enabled"]):
+                        enabled_after += 1
+            add(
+                "WARNING: This change narrows %s by changing the default ALLOW policy to WHITELIST; %d Rule(s) will allow access and other traffic will be denied."
+                % (title, max(0, enabled_after)), narrow=True,
+            )
         if want_mode == "whitelist":
             rules = section.get("rules")
             if rules is not None:

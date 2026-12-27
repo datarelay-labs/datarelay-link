@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -482,6 +483,32 @@ class BundleOmittedEnabledPreservation(unittest.TestCase):
 """,
         )
         self.assertTrue(no_change.no_change)
+
+    def test_bundle_narrows_legacy_multi_source_rule(self):
+        from drlink_v24_bundle import _rule_matches_desired
+        plane = mock.Mock()
+        plane._rule_view.return_value = {
+            "sources": ["src1", "any4"], "destinations": ["dst"],
+            "enabled": True, "expires_at": None,
+        }
+        plane.conn.execute.return_value.fetchone.return_value = None
+        self.assertFalse(_rule_matches_desired(
+            plane, "remote", {"id": "r1"},
+            {"source": "src1", "destination": "dst", "service": ""},
+        ))
+
+    def test_bundle_default_allow_to_whitelist_reports_narrowing(self):
+        plan = prepare_v24_plan(
+            self.plane,
+            """configurationBundle:
+  context: server
+  remoteAccess:
+    mode: whitelist
+""",
+        )
+        self.assertTrue(any(x.get("requires_confirmation") and x.get("access_narrowed")
+                            for x in plan.structured_security_impact))
+        self.assertTrue(any("default allow" in line.lower() for line in plan.security_impact))
 
         with self.assertRaises(BundleError):
             prepare_v24_plan(
