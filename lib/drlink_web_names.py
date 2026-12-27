@@ -26,6 +26,16 @@ class WebNameError(ValueError):
     """A name that cannot be used, explained for the operator."""
 
 
+class WebNameTaken(WebNameError):
+    """The automatic name that a person agreed to went to another request. ``hostname`` is the one that is free now."""
+
+    TEXT = "The hostname %s was taken meanwhile. This service would get %s now. Review it again"
+
+    def __init__(self, reviewed, hostname):
+        super().__init__(self.TEXT % (reviewed, hostname))
+        self.hostname = hostname
+
+
 def _part(text, fallback):
     return re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-") or fallback
 
@@ -112,6 +122,7 @@ class Review:
 
     def __init__(self, verdicts=None, wildcard=None, checked=True):
         self.verdicts, self.wildcard, self.checked = {} if verdicts is None else verdicts, wildcard, checked
+        self.expected = None    # the automatic name that a person was shown; no other one is given without asking
 
     def verdict(self, name):
         from drlink_dns import NOT_CHECKED
@@ -193,6 +204,8 @@ def choose(plane, owner_id, name, *, config, hostname=None, existing=None, exclu
         if verdict["state"] in UNKNOWN - {NOT_CHECKED}:
             raise WebNameError("It cannot be checked whether %s is in use elsewhere: %s. Run the command again, "
                              "or choose the name yourself with hostname <NAME>" % (candidate, verdict["detail"]))
+        if reviewed.expected not in (None, candidate):
+            raise WebNameTaken(reviewed.expected, candidate)
         return candidate, "auto"
     raise WebNameError("No automatic name is left for this service. Choose one with hostname <NAME>")
 

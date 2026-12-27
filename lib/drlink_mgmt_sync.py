@@ -1189,14 +1189,15 @@ def _pending_web_base(root, expected_epoch, *, require_assigned_hostname=False, 
 def reserve_pending_web_on_server(*, root=None, name, destination, service, enabled,
                                   expected_publication_version, expected_server_epoch, application=None,
                                   hostname=None, public_scheme=None, tls_mode=None, assigned_hostname=None, expected_selector=None,
-                                  expected_prior_selector=None, origin_fields=None, origin_contract=False):
+                                  expected_prior_selector=None, origin_fields=None, origin_contract=False,
+                                  expected_hostname=None):
     expected = _parse_expected_publication_version(expected_publication_version)
     body = {"protocol_version":1,"name":name,"destination":destination,"service":service,
             "enabled":enabled,"expected_publication_version":expected,
             "expected_server_epoch":expected_server_epoch}
     for key,value in (("application",application),("hostname",hostname),
                       ("public_scheme",public_scheme),("tls_mode",tls_mode),
-                      ("assigned_hostname",assigned_hostname)):
+                      ("assigned_hostname",assigned_hostname),("expected_hostname",expected_hostname)):
         if value is not None:
             body[key] = value
     if expected_selector is not None:
@@ -2069,8 +2070,10 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
             from frp_server_config import load_config, publication_domain
             payload["pendingWebDomain"] = publication_domain(
                 load_config(Path(plane.root or "/") / "etc/drlink/config.json"))
+        payload["pendingWebExpectedName"] = 1
         from drlink_web_names import names
-        renamed, outside = names(plane), external(plane)
+        from drlink_web_publication import opening
+        renamed, outside, opened = names(plane), external(plane), opening(plane)
         # The same resolver used by the write transaction supplies the exact
         # effective binding; clients never infer it from display-only addresses.
         # This helper also serves internal owner-filtered projections for
@@ -2110,6 +2113,7 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
                 "LEFT JOIN service_objects o ON o.id=m.service_object_id "
                 "WHERE p.client_id=? AND p.released=0 AND p.publication_mode='fqdn' ORDER BY p.name",
                 (machine_id,))
+            if row["id"] not in opened      # the Agent is asked for its Port, so the name is not in its way
         ]
         # Read-only projection of this authenticated host's existing bindings.
         # Include unresolved rows too, so an Agent cannot guess a replacement
@@ -2545,19 +2549,23 @@ def server_reserve_pending_web(plane, auth, body):
     from drlink_v24 import validate_public_name
     required = ("name","destination","service","enabled")
     optional = ("application","hostname","public_scheme","tls_mode","assigned_hostname")
-    expected = _pending_web_wire_version(body, required=required, optional=optional+("expected_selector","expected_prior_selector","origin_fields","origin_contract"))
+    expected = _pending_web_wire_version(body, required=required, optional=optional+("expected_selector","expected_prior_selector","origin_fields","origin_contract","expected_hostname"))
     origin_contract = _pending_web_origin_contract(body)
     prior_selector = validate_pending_web_selector_review(body["expected_prior_selector"]) if "expected_prior_selector" in body else None
     selector = validate_pending_web_selector_review(body["expected_selector"]) if "expected_selector" in body else None
     if any(not isinstance(body[key], str) or not body[key].strip()
            for key in ("name","destination","service")) or type(body["enabled"]) is not bool:
         raise MgmtSyncError("Invalid pending web publication definition")
-    if any(key in body and not isinstance(body[key],str) for key in optional):
+    if any(key in body and not isinstance(body[key],str) for key in optional+("expected_hostname",)):
         raise MgmtSyncError("Invalid pending web publication field type")
     _require_managed_host(plane,auth.machine_id)
     name = validate_public_name(body["name"],"Remote Service name")
+    from drlink_web_publication import assert_not_moving
+    assert_not_moving(plane,owner_id=auth.machine_id,name=name)
     # DNS is asked before the registry lock: a slow answer must not hold up any other Agent.
     review = None if "assigned_hostname" in body else plane.review_web_name(auth.machine_id,name,body.get("hostname"))
+    if review is not None:
+        review.expected = body.get("expected_hostname")
     guard = getattr(auth.allocator,"remote_service_transaction",None)
     with guard() if callable(guard) else nullcontext():
         _assert_pending_web_registry_clear(auth,name)
@@ -2592,6 +2600,8 @@ def server_cancel_pending_web(plane,auth,name,body):
     prior_selector = validate_pending_web_selector_review(body["expected_prior_selector"]) if "expected_prior_selector" in body else None
     name = validate_public_name(name,"Remote Service name")
     _require_managed_host(plane,auth.machine_id)
+    from drlink_web_publication import assert_not_moving
+    assert_not_moving(plane,owner_id=auth.machine_id,name=name)
     guard = getattr(auth.allocator,"remote_service_transaction",None)
     with guard() if callable(guard) else nullcontext():
         _assert_pending_web_registry_clear(auth,name)
@@ -2671,6 +2681,26 @@ def conflicting_remote_service_binding(plane, *, owner_id, name, destination, se
     return None
 
 
+def _only_publication(plane, client_id: str, name: str):
+    """The published service of this name, under the write lock.
+
+    An earlier release stored a second row when the name came in another letter case. Both had one Port and
+    one connection name, so neither was served. The first row keeps the service; the other one goes.
+    """
+    rows = plane.conn.execute(
+        "SELECT * FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0 "
+        "ORDER BY created_at, rowid", (client_id, name)).fetchall()
+    for extra in rows[1:]:
+        _LOG.warning("Remote Service %s of %s was stored twice; %s is removed", rows[0]["name"], client_id, extra["name"])
+        plane.conn.execute("UPDATE port_reservations SET service_id=?, service_name=? WHERE service_id=? AND released=0 "
+                           "AND public_port=?", (rows[0]["id"], rows[0]["name"], extra["id"], rows[0]["public_port"]))
+        plane.conn.execute("UPDATE port_reservations SET released=1 WHERE service_id=? AND released=0", (extra["id"],))
+        plane.conn.execute("DELETE FROM remote_service_meta WHERE service_id=?", (extra["id"],))
+        plane.conn.execute("UPDATE published_services SET released=1, enabled=0, row_version=row_version+1, updated_at=? "
+                           "WHERE id=?", (utc_now_iso(), extra["id"]))
+    return rows[0] if rows else None
+
+
 def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> dict:
     machine_id = auth.machine_id
     if set(body) & {"application", "publication", "publication_mode", "hostname_intent",
@@ -2706,13 +2736,14 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
     host_label = client["label"] or client["hostname"] or machine_id
 
     existing = plane.conn.execute(
-        "SELECT s.id, s.public_port, s.publication_mode, m.pool_class, m.status, m.destination_client_id FROM published_services s "
+        "SELECT s.id, s.name, s.public_port, s.publication_mode, m.pool_class, m.status, m.destination_client_id FROM published_services s "
         "LEFT JOIN remote_service_meta m ON m.service_id = s.id "
-        "WHERE s.client_id = ? AND s.name = ? COLLATE NOCASE AND s.released = 0",
+        "WHERE s.client_id = ? AND s.name = ? COLLATE NOCASE AND s.released = 0 ORDER BY s.created_at, s.rowid",
         (client["id"], name),
     ).fetchone()
-    if existing is not None and existing["publication_mode"] == "fqdn":
-        raise MgmtSyncError("Pending FQDN publication requires the web publication protocol")
+    if existing is not None:
+        # Names that differ only in letter case are the same name: the stored one stays.
+        name = existing["name"]
     agent_supplied_client_id = destination_client_id
     prior_client_id = None
     if existing is not None:
@@ -2821,13 +2852,16 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
             raise MgmtSyncError("Destination and Service binding already uses Remote Service %s. No changes were applied." % duplicate)
         # Serialize publication and local allocator bookkeeping together. No
         # Agent network I/O runs while this Server write transaction is held.
-        existing = plane.conn.execute(
-            "SELECT s.id, s.public_port, s.public_hostname, s.publication_mode FROM published_services s "
-            "WHERE s.client_id=? AND s.name=? COLLATE NOCASE AND s.released=0",
-            (client["id"], name),
-        ).fetchone()
-        if existing is not None and existing["publication_mode"] == "fqdn":
-            raise MgmtSyncError("Pending FQDN publication requires the web publication protocol")
+        existing = _only_publication(plane, client["id"], name)
+        if existing is not None and existing["name"] != name:
+            raise MgmtSyncError("Remote Service changed during publication. Synchronize and retry. No changes were applied.")
+        from drlink_web_publication import assert_port_may_open, moving, open_port, opening
+        opens = existing is not None and existing["publication_mode"] == "fqdn"
+        if opens:
+            assert_port_may_open(plane, existing, destination=destination, destination_client_id=destination_client_id,
+                                 service_object_id=sobj["id"])
+        elif managed_id is not None and any(record["request"] == managed_id for record in opening(plane).values()):
+            raise MgmtSyncError("The Remote Service that was to get this Port no longer exists. No changes were applied.")
         if existing is None:
             from drlink_runtime_policy import service_sharing_connection_name
             other = service_sharing_connection_name(plane, client["id"], name)
@@ -2838,11 +2872,11 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         from frp_hostname import normalize_public_hostname_change
         hostname_input = (
             body.get("public_hostname") if "public_hostname" in body
-            else (existing["public_hostname"] if existing is not None else None)
+            else (existing["public_hostname"] if existing is not None and not opens else None)
         )
         try:
             desired_hostname = normalize_public_hostname_change(
-                existing["public_hostname"] if existing is not None else None,
+                existing["public_hostname"] if existing is not None and not opens else None,
                 hostname_input,
             )
         except ValueError as exc:
@@ -2859,11 +2893,10 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
             raise MgmtSyncError("PUBLICATION_CONFLICT: existing endpoint differs from exact restore port")
         # An ordinary Agent synchronization may refresh or disable the old
         # endpoint, but must never allocate a different Port mid-migration.
-        from drlink_web_publication import moving
         retained = existing is not None and existing["id"] in moving(plane)
         retained_port = existing["public_port"] if retained else None
         if retained and endpoint_port != retained_port:
-            raise MgmtSyncError("This Remote Service is being moved to a hostname; its Port cannot change until the move is finished or cancelled")
+            raise MgmtSyncError("This Remote Service is being moved; its Port cannot change until the move is finished or cancelled")
 
         allocator = getattr(auth, "allocator", None)
         if allocator is not None:
@@ -2921,7 +2954,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         if strict_port and endpoint_port != preserve:
             raise MgmtSyncError("PUBLICATION_CONFLICT: exact endpoint restoration not acknowledged")
         if retained and endpoint_port != retained_port:
-            raise MgmtSyncError("This Remote Service is being moved to a hostname; its Port was not kept")
+            raise MgmtSyncError("This Remote Service is being moved; its Port was not kept")
         if enabled and runtime_verified and endpoint_port is not None:
             try:
                 from drlink_upgrade_reconcile import server_destination_reason
@@ -2993,6 +3026,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
             "FROM published_services p LEFT JOIN remote_service_meta m ON m.service_id=p.id "
             "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0", (client["id"],name)).fetchone()
         with plane.batch():
+            if opens:
+                open_port(plane, existing["id"], endpoint_port)
             plane.set_published_service(
                 client["id"],
                 name,
@@ -3118,10 +3153,7 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
             _check_pending_web_epoch(plane, expected_epoch)
         managed_id = _validate_managed_publication(plane, client["id"], name, "delete", managed_request)
         # Compare under the same write lock used by upsert/allocator changes.
-        pub = plane.conn.execute(
-            "SELECT * FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
-            (client["id"], name),
-        ).fetchone()
+        pub = _only_publication(plane, client["id"], name)
         # Epoch-bound operations must not mistake another operator's deletion
         # for their own acknowledged mutation. Legacy idempotency is retained.
         if expected_epoch is not None:
@@ -3130,14 +3162,17 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
         # replacement must never be deleted with a stale offline receipt.
         if pub is None:
             raise PublicationChanged()
+        from drlink_web_publication import assert_not_moving, moving, opening
         if pub["publication_mode"] == "fqdn":
+            if pub["id"] in opening(plane):
+                raise PublicationChanged()      # its Port, which is what the Agent takes back, is absent already
             raise MgmtSyncError("Pending FQDN publication requires explicit web lifecycle handling")
         _check_expected_publication_version(expected_version, pub)
         if expected_publication is not None and _publication_receipt(pub) != expected_publication:
             outcome["status"] = "SUPERSEDED"
             raise PublicationChanged()
-        from drlink_web_publication import assert_not_moving
-        assert_not_moving(plane,owner_id=client["id"],publication_id=pub["id"])
+        if (moving(plane).get(pub["id"]) or {}).get("to") != "port":    # there the hostname still serves without the Port
+            assert_not_moving(plane,owner_id=client["id"],publication_id=pub["id"])
         allocator = getattr(auth, "allocator", None)
         if allocator is not None:
             try:

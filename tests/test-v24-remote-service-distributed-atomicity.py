@@ -123,7 +123,7 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
         self.assertIn("epoch protection not guaranteed", out.getvalue())
         modern = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
         self.assertEqual(set(modern["remote_service_negotiated"]),
-                         {"ack_v1", "cancel_v1", "epoch_v1", "hostname_v1"})
+                         {"ack_v1", "cancel_v1", "epoch_v1", "hostname_v1", "move_v1"})
         self.assertEqual(modern["server_epoch"], v24.current_server_epoch(self.server))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -745,6 +745,132 @@ class RemoteServiceDistributedAtomicity(unittest.TestCase):
             root=self.agent_tmp,
             server_reachable=True,
         )
+
+    def _hostname_service(self):
+        """portal, published by hostname only, on a Server that knows what this Agent can do."""
+        Path(self.server_tmp, "etc/drlink/config.json").write_text(json.dumps({
+            "role": "server", "control_plane_root": self.server_tmp, "public_ip": "192.0.2.8",
+            "publication_domain": "web.example.com", "web_publishing": True}), encoding="utf-8")
+        for plane in (self.server, self.agent):
+            v24.set_service_object(plane, "web", type="tcp", port=443, application="http", oneshot=True)
+        self.server.reserve_pending_web_publication(
+            MACHINE, "portal", destination="this-host", service="web", enabled=True, hostname="portal.example.com")
+        mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        v24.sync_agent_catalog_from_server(self.agent, root=self.agent_tmp)
+        self.assertEqual(v24.pending_web_agent_record(self.agent, "portal")["public_hostname"], "portal.example.com")
+
+    def _agent_answers(self):
+        requests = mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)["remote_service_requests"]
+        return v24.apply_managed_remote_service_requests(self.agent, requests, root=self.agent_tmp)["results"]
+
+    def test_a_hostname_service_moves_to_a_port_and_back_with_its_agent(self):
+        import drlink_web_publication as publication
+
+        self._hostname_service()
+        sid = self.server.conn.execute("SELECT id FROM published_services WHERE name='portal'").fetchone()[0]
+        publication.start_move_to_port(self.server, MACHINE, "portal")
+        self.assertEqual([r["status"] for r in self._agent_answers()], ["APPLIED"])
+        state = publication.move_state(self.server, MACHINE, "portal")
+        self.assertEqual((state["id"], state["state"], state["hostname"]), (sid, "BOTH", "portal.example.com"))
+        row = self.agent.conn.execute("SELECT endpoint_port,status FROM agent_remote_services WHERE name='portal'").fetchone()
+        self.assertEqual((row["endpoint_port"], row["status"]), (state["port"], "HEALTHY"))
+        publication.cancel_move(self.server, MACHINE, "portal")
+        self.assertEqual([r["status"] for r in self._agent_answers()], ["APPLIED"])
+        self.assertEqual(v24.managed_remote_service_requests(self.server, MACHINE)[0]["status"], "APPLIED")
+        row = self.server.conn.execute("SELECT * FROM published_services WHERE name='portal'").fetchone()
+        self.assertEqual((row["id"], row["publication_mode"], row["public_hostname"], row["public_port"]),
+                         (sid, "fqdn", "portal.example.com", None))
+        self.assertIsNone(self.agent.conn.execute("SELECT 1 FROM agent_remote_services WHERE name='portal'").fetchone())
+
+    def test_a_port_that_does_not_come_up_leaves_the_hostname_alone_on_both_sides(self):
+        import drlink_v24_runtime as runtime
+        import drlink_web_publication as publication
+
+        self._hostname_service()
+        publication.start_move_to_port(self.server, MACHINE, "portal")
+        with mock.patch.object(runtime, "apply_agent_runtime", side_effect=[{"ok": False, "error": "frpc did not start"}, {"ok": True}, {"ok": True}]):
+            (result,) = self._agent_answers()
+        self.assertEqual((result["status"], result["reason"]), ("FAILED", "APPLY_FAILED"))
+        self.assertIsNone(self.agent.conn.execute("SELECT 1 FROM agent_remote_services WHERE name='portal'").fetchone())
+        row = self.server.conn.execute("SELECT * FROM published_services WHERE name='portal'").fetchone()
+        self.assertEqual((row["publication_mode"], row["public_hostname"], row["released"]), ("fqdn", "portal.example.com", 0))
+        self.assertEqual(publication.move_state(self.server, MACHINE, "portal")["state"], "OPENING")
+        publication.start_move_to_port(self.server, MACHINE, "portal")
+        self.assertEqual([r["status"] for r in self._agent_answers()], ["APPLIED"])
+        self.assertEqual(publication.move_state(self.server, MACHINE, "portal")["state"], "BOTH")
+
+    def _rows(self, name):
+        return [tuple(r) for plane, table in ((self.server, "published_services WHERE released=0 AND"), (self.agent, "agent_remote_services WHERE"))
+                for r in plane.conn.execute("SELECT name FROM %s name=? COLLATE NOCASE" % table, (name,))]
+
+    def test_another_letter_case_is_the_same_service_on_both_sides(self):
+        port = self._create("shell")["view"]["endpoint_port"]
+        mgmt.report_agent_lifecycle_on_server(root=self.agent_tmp)
+        v24.queue_managed_remote_service(self.server, MACHINE, "SHELL", enabled=False)
+        self.assertEqual([r["status"] for r in self._agent_answers()], ["APPLIED"])
+        self.assertEqual(self._rows("shell"), [("shell",), ("shell",)])
+        mgmt.server_upsert_remote_service(self.server, mock.Mock(machine_id=MACHINE, allocator=None), {
+            "name": "Shell", "destination": HOST, "destination_client_id": MACHINE, "service": "ssh", "enabled": True})
+        self.assertEqual(self._rows("shell")[0], ("shell",))
+        self.assertEqual((self._server_pub("shell")["public_port"], self._server_pub("shell")["enabled"]), (port, 1))
+
+    def test_a_second_row_of_an_earlier_release_goes_with_the_next_change(self):
+        port = self._create("shell")["view"]["endpoint_port"]
+        for conn, table, key in ((self.server.conn, "published_services", "id"), (self.agent.conn, "agent_remote_services", None)):
+            row = dict(conn.execute("SELECT * FROM %s WHERE name='shell'" % table).fetchone(), name="SHELL")
+            if key:
+                row[key] = "svc_twin"
+            conn.execute("INSERT INTO %s(%s) VALUES(%s)" % (table, ",".join(row), ",".join("?" * len(row))), tuple(row.values()))
+            conn.commit()
+        self.assertEqual(len(self._rows("shell")), 4)
+        self._create("shell")
+        self.assertEqual(self._rows("shell"), [("shell",), ("shell",)])
+        self.assertEqual(self._server_pub("shell")["public_port"], port)
+        self.assertEqual([tuple(r) for r in self.server.conn.execute(
+            "SELECT service_name FROM port_reservations WHERE public_port=? AND released=0", (port,))], [("shell",)])
+
+    def test_a_request_for_a_service_that_waited_for_its_port_is_applied(self):
+        self._create("waits")
+        self.server.conn.execute("UPDATE port_reservations SET released=1 WHERE service_name='waits'")
+        self.server.conn.execute("UPDATE published_services SET public_port=NULL WHERE name='waits'")
+        self.server.conn.commit()
+        self.agent.conn.execute("UPDATE agent_remote_services SET endpoint_port=NULL, pending_allocation=1 WHERE name='waits'")
+        self.agent.conn.commit()
+        v24.queue_managed_remote_service(self.server, MACHINE, "waits", service="https")
+        self.assertEqual([r["status"] for r in self._agent_answers()], ["APPLIED"])
+        history = v24.managed_remote_service_requests(self.server, MACHINE)
+        self.assertEqual((history[0]["status"], history[0]["reason"] or ""), ("APPLIED", ""))
+
+    def test_new_objects_are_stored_with_the_service_or_not_at_all(self):
+        new = [{"kind": "service-object", "name": "metrics", "type": "tcp", "port": 443}]
+        create = lambda: v24.set_remote_service_agent(
+            self.agent, "metrics-rs", destination="this-host", service="metrics", enabled=True, oneshot=True,
+            root=self.agent_tmp, server_reachable=True, new_objects=new)
+        with self.assertRaises(ControlPlaneError):
+            create()        # the Server has no such Service Object
+        self.assertIsNone(v24.get_service_object(self.agent, "metrics"))
+        with mock.patch.dict(os.environ, {"DRLINK_SYNCHRONIZE_LOCK_TIMEOUT": "0.1"}):
+            import drlink_v24_runtime as runtime
+            from frp_control_locks import ExclusiveFileLock
+            with ExclusiveFileLock(runtime._client_state_path(self.agent_tmp).with_name("client-synchronize.lock"), timeout=1):
+                with self.assertRaisesRegex(ControlPlaneError, "already in progress"):
+                    create()
+        self.assertIsNone(v24.get_service_object(self.agent, "metrics"))
+        v24.set_service_object(self.server, "metrics", type="tcp", port=443, oneshot=True)
+        create()
+        self.assertIsNotNone(v24.get_service_object(self.agent, "metrics"))
+        with self.assertRaisesRegex(ControlPlaneError, "exists meanwhile"):
+            create()
+
+    def test_an_answer_about_an_earlier_definition_is_refused(self):
+        self._create("svc")
+        reviewed = v24.agent_service_definition(self.agent, "svc")
+        self._create("svc", service="https")
+        for change in (lambda: v24.unset_remote_service_agent(self.agent, "svc", root=self.agent_tmp, expected_definition=reviewed),
+                       lambda: v24.set_remote_service_agent(self.agent, "svc", enabled=False, root=self.agent_tmp, expected_definition=reviewed)):
+            with self.assertRaisesRegex(ControlPlaneError, "since you reviewed it"):
+                change()
+        self.assertEqual(v24.agent_service_definition(self.agent, "svc")["enabled"], 1)
 
     def test_direct_create_activation_failure_no_orphan_server(self):
         os.environ.pop("DRLINK_SKIP_ACTIVATION", None)

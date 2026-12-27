@@ -18,6 +18,8 @@ CONTROL_PORT = 64999
 # Private to one Agent's loopback address, so every Agent has all of them.
 SERVICE_PORTS = range(65000, 65536)
 MIGRATION_KEY = "web_move:"
+# Not below MIGRATION_KEY: an earlier release that reads the records there does not know this state.
+OPENING_KEY = "web_open_port:"
 _INTENT = {"application", "public_scheme", "tls_mode", "hostname_intent", "desired_enabled"}
 
 
@@ -55,7 +57,11 @@ def _intent(text):
 
 
 def moving(plane) -> dict:
-    """Port services that are also published by name until the operator finishes or cancels the move."""
+    """Services with a Port and a name until the operator finishes or cancels the move.
+
+    ``to`` is "port" when the service came from its name. Finishing that move gives up the name,
+    cancelling it gives up the Port, which is what finishing the move to a name does.
+    """
     found = {}
     for row in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?", (MIGRATION_KEY + "*",)):
         record = json.loads(row["value"])
@@ -65,19 +71,282 @@ def moving(plane) -> dict:
     return found
 
 
+def opening(plane) -> dict:
+    """Services with a name whose Agent was asked for a Port. Only the name works until the Agent has opened it."""
+    found = {}
+    for row in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?", (OPENING_KEY + "*",)):
+        record = json.loads(row["value"])
+        if not isinstance(record, dict) or not isinstance(record.get("request"), str):
+            raise ValueError("a stored move from hostname to Port is invalid")
+        found[row["key"][len(OPENING_KEY):]] = record
+    return found
+
+
+def move_states(plane, client_id) -> list:
+    """Every move of a Managed Host, for people: what works now, what comes next and what went wrong."""
+    from drlink_v24 import managed_remote_service_failure_explanation, managed_remote_service_requests
+
+    result, requests = [], None
+    for sid, record in {**opening(plane), **moving(plane)}.items():
+        row = plane.conn.execute("SELECT * FROM published_services WHERE id=? AND client_id=? AND released=0",
+                                 (sid, client_id)).fetchone()
+        if row is None:
+            continue
+        state, to_port = record.get("state", "OPENING"), "request" in record or record.get("to") == "port"
+        problem = None
+        if state != "BOTH" and _pending_request(plane, row) is None:
+            requests = managed_remote_service_requests(plane, client_id) if requests is None else requests
+            last = next((r for r in requests if r["name"].casefold() == row["name"].casefold()), None)
+            problem = (managed_remote_service_failure_explanation(plane, client_id, last) if last else None) or (
+                "The Agent has not done its part yet")
+        result.append({"id": sid, "name": row["name"], "to": "port" if to_port else "hostname", "state": state,
+                       "cancelling": to_port and state == "FINISHING", "hostname": record.get("hostname") or row["public_hostname"],
+                       "port": row["public_port"], "since": record.get("since", 0), "problem": problem})
+    return result
+
+
+def move_state(plane, client_id, name):
+    """The move of one Remote Service as in ``move_states``; None when it is not being moved."""
+    return next((s for s in move_states(plane, client_id) if s["name"].casefold() == str(name).casefold()), None)
+
+
+def _reviewed_move(plane, client_id, name, reviewed=None) -> dict:
+    """The present state, which has to be the one that a question was about."""
+    from drlink_control_db import ControlPlaneError
+    from drlink_control_plane import CHANGED_SINCE_REVIEW, ConcurrencyError
+
+    state = move_state(plane, client_id, name)
+    if reviewed is not None and (state is None or any(
+            state[key] != reviewed[key] for key in ("id", "to", "state", "hostname", "port", "since"))):
+        raise ConcurrencyError(CHANGED_SINCE_REVIEW)
+    if state is None:
+        raise ControlPlaneError("Remote Service %s is not being moved" % name)
+    return state
+
+
 def assert_not_moving(plane, *, owner_id=None, publication_id=None, name=None):
-    """The Port of a service being moved stays until the move is finished."""
+    """Both addresses of a service being moved stay until the move is finished or cancelled."""
     from drlink_control_db import ControlPlaneError
 
-    for sid, record in moving(plane).items():
-        if record["state"] == "FINISHING":
+    for sid, record in {**opening(plane), **moving(plane)}.items():
+        if record.get("state") == "FINISHING":
             continue
-        row = plane.conn.execute("SELECT client_id,name FROM published_services WHERE id=? AND released=0", (sid,)).fetchone()
+        row = plane.conn.execute("SELECT client_id,name,public_hostname FROM published_services WHERE id=? AND released=0",
+                                 (sid,)).fetchone()
         if (row is not None and (publication_id is None or publication_id == sid)
                 and (owner_id is None or owner_id == row["client_id"])
                 and (name is None or str(name).casefold() == row["name"].casefold())):
-            raise ControlPlaneError("Remote Service %s is being moved from its Port to %s. Finish or cancel the move first."
-                                    % (row["name"], record["hostname"]))
+            to_port, hostname = "request" in record or record.get("to") == "port", record.get("hostname") or row["public_hostname"]
+            raise ControlPlaneError("Remote Service %s is being moved from %s. Finish or cancel the move first."
+                                    % (row["name"], "%s to a Port" % hostname if to_port else "its Port to %s" % hostname))
+
+
+def _meta(plane, key, record):
+    if record is None:
+        plane.conn.execute("DELETE FROM system_meta WHERE key=?", (key,))
+    else:
+        plane.conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)", (key, json.dumps(record, sort_keys=True)))
+
+
+def start_move_to_port(plane, client_id, name) -> dict:
+    """Ask the Agent for a Port as well. The hostname keeps working until the operator finishes the move.
+
+    When the Agent refused or could not do it, the same command asks again.
+    """
+    from drlink_control_db import ControlPlaneError
+    from drlink_v24 import managed_request_capabilities, queue_managed_remote_service
+
+    result = {}
+    if "move_v1" not in managed_request_capabilities(plane, client_id):
+        raise ControlPlaneError("The Agent of this Managed Host cannot do this yet. Update it, let it connect once and try again.\n\n"
+                                "No changes were applied.")
+
+    def write():
+        row = plane.conn.execute(
+            "SELECT p.*, m.destination_name, o.name AS service_name FROM published_services p "
+            "LEFT JOIN remote_service_meta m ON m.service_id=p.id LEFT JOIN service_objects o ON o.id=m.service_object_id "
+            "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0 AND p.publication_mode='fqdn'",
+            (client_id, name)).fetchone()
+        if row is None or not json.loads(row["publication_intent_json"])["desired_enabled"]:
+            raise ControlPlaneError("Only an enabled Remote Service with a hostname can be moved to a Port")
+        if not row["destination_name"] or not row["service_name"]:
+            raise ControlPlaneError("Remote Service %s has no valid destination and service" % row["name"])
+        if row["id"] in opening(plane) and _pending_request(plane, row) is not None:
+            raise ControlPlaneError("Remote Service %s is already being moved" % row["name"])
+        request = queue_managed_remote_service(plane, client_id, row["name"], destination=row["destination_name"],
+                                               service=row["service_name"], enabled=True, _to_port=True)
+        _meta(plane, OPENING_KEY + row["id"], {"request": request["id"], "since": int(time.time())})
+        result.update(id=row["id"], name=row["name"], hostname=row["public_hostname"], port=None, state="OPENING")
+        return {"entity": {"type": "published-service", "id": row["id"], "name": row["name"]},
+                "operation": "move-start", "after": "%s; the Agent opens a Port" % row["public_hostname"]}
+
+    plane._mutate("move remote-service %s to a Port" % name, "publish a hostname service on a Port as well", write)
+    return result
+
+
+def assert_port_may_open(plane, row, *, destination, destination_client_id, service_object_id):
+    """The Agent brings the Port of a service that has a hostname: only when the operator asked for exactly that."""
+    from drlink_control_db import ControlPlaneError
+
+    meta = plane.conn.execute("SELECT service_object_id,destination_name,destination_client_id FROM remote_service_meta "
+                              "WHERE service_id=?", (row["id"],)).fetchone()
+    if (row["id"] not in opening(plane) or meta is None or meta["service_object_id"] != service_object_id
+            or (meta["destination_client_id"] or None) != (destination_client_id or None)
+            or not destination_client_id and str(meta["destination_name"]).casefold() != destination.casefold()):
+        raise ControlPlaneError("Remote Service %s is published by hostname. Change it with its hostname, or move it on the Server"
+                                % row["name"])
+
+
+def open_port(plane, sid, port) -> None:
+    """Inside the transaction that publishes the Port: the same service has both addresses from now on."""
+    from drlink_control_db import ControlPlaneError
+
+    row = plane.conn.execute("SELECT public_hostname,publication_intent_json FROM published_services WHERE id=?", (sid,)).fetchone()
+    record = opening(plane)[sid]
+    if plane.conn.execute(
+            "UPDATE published_services SET publication_mode='port', public_port=?, public_hostname=NULL, "
+            "publication_intent_json=NULL, row_version=row_version+1 WHERE id=? AND released=0 AND publication_mode='fqdn'",
+            (port, sid)).rowcount != 1:
+        raise ControlPlaneError("Remote Service changed while its Port was being opened")
+    _meta(plane, OPENING_KEY + sid, None)
+    _meta(plane, MIGRATION_KEY + sid, {
+        "state": "BOTH", "to": "port", "hostname": row["public_hostname"], "since": int(time.time()),
+        "opened_by": record["request"], "intent": json.loads(row["publication_intent_json"])})
+
+
+def verify_port(plane, state) -> dict:
+    """Does the Port lead to the service? Checked like a hostname: by a visit of this Server, or, where the policy
+    does not let this Server in, by a visitor that it has just let in."""
+    import drlink_web_check as check
+    from frp_server_config import load_config, resolve_public_endpoint_host
+
+    meta = plane.conn.execute("SELECT status,runtime_verified,reason FROM remote_service_meta WHERE service_id=?",
+                              (state["id"],)).fetchone()
+    if meta is None or meta["status"] != "HEALTHY" or not meta["runtime_verified"]:
+        return {"state": check.NOT_READY, "detail": (meta["reason"] if meta else "") or "The Agent has not confirmed the Port yet"}
+    config = load_config(Path(plane.root or "/") / "etc/drlink/config.json")
+    secure = moving(plane)[state["id"]]["intent"]["application"] == "https"
+    host, began = resolve_public_endpoint_host(config, fallback="127.0.0.1"), time.time()
+    seen = _visit_port(host, state["port"], secure)
+    if seen["state"] == check.UNREACHABLE:
+        # Many routers do not lead a host back to its own public address.
+        seen = _visit_port("127.0.0.1", state["port"], secure)
+    if seen["state"] == check.SERVICE_FAILED:
+        refused, admitted = _port_visits(config, state["port"], since=max(state["since"], began - check.STALE), refused_since=began - 1)
+        if admitted and refused:
+            return {"state": check.VERIFIED, "detail": "An allowed visitor has just used the Port; this Server itself may not visit it"}
+        if refused:
+            seen = {"state": check.NOT_ALLOWED, "detail": "Remote Access policy does not allow this Server itself as a visitor",
+                    "advice": "Open %s://%s:%s once from an address that the policy allows, then finish within %d minutes" % (
+                        "https" if secure else "http", host, state["port"], check.STALE // 60)}
+    return seen
+
+
+def _visit_port(host, port, secure) -> dict:
+    import socket
+    import ssl
+
+    import drlink_web_check as check
+
+    try:
+        sock = socket.create_connection((host, port), check.TIMEOUT)
+    except OSError as exc:
+        return {"state": check.UNREACHABLE, "detail": "%s port %s does not answer (%s)" % (host, port, exc.strerror or exc)}
+    with sock:
+        try:
+            sock.settimeout(check.TIMEOUT)
+            if secure:      # the certificate is the target's own, for the names that it is used with
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+                with context.wrap_socket(sock, server_hostname=host) as inner:
+                    answer = check._exchange(inner, host)
+            else:
+                answer = check._exchange(sock, host)
+        except (OSError, ValueError) as exc:
+            answer = check.SERVICE_FAILED, "The service did not answer (%s)" % exc
+    return {"state": answer[0], "detail": answer[1]}
+
+
+def _port_visits(config, port, *, since, refused_since) -> tuple:
+    """(refused, admitted): what the access log says about this Port. Its writer needs a moment."""
+    from datetime import datetime
+
+    import drlink_web_check as check
+    from frp_access_control import conn_log_path
+
+    for _ in range(10):
+        refused = admitted = False
+        for line in check._lines(conn_log_path(config), since):
+            row = check._decision(line)
+            try:
+                when = datetime.fromisoformat(str(row.get("timestamp")).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            if row.get("public_port") == port and when >= since:
+                admitted = admitted or str(row.get("decision")).upper() == "ALLOW"
+                refused = refused or (str(row.get("decision")).upper() == "DENY" and when >= refused_since)
+        if refused:
+            break
+        time.sleep(0.1)
+    return refused, admitted
+
+
+def _finish_on_port(plane, client_id, state, verify) -> dict:
+    """Give up the hostname. The Port has been open since the Agent brought it, so this is done at once."""
+    import drlink_web_check
+    from drlink_control_db import ControlPlaneError
+    from drlink_web_names import forget
+
+    if state["state"] == "OPENING":
+        raise ControlPlaneError("%s stays, because the Agent has not opened the Port yet.\n%s\n\nNo changes were applied." % (
+            state["hostname"], state["problem"] or "It does so when it is connected."))
+    if state["state"] != "BOTH":
+        raise ControlPlaneError("The move of Remote Service %s to a Port is being cancelled; the Agent is removing the Port" % state["name"])
+    seen = (verify or verify_port)(plane, state)
+    if seen["state"] != drlink_web_check.VERIFIED:
+        raise ControlPlaneError("https://%s stays, because Port %s is not verified yet.\n%s%s\n\nNo changes were applied." % (
+            state["hostname"], state["port"], seen["detail"], "\n" + seen["advice"] if seen.get("advice") else ""))
+
+    def write():
+        _reviewed_move(plane, client_id, state["name"], state)
+        _meta(plane, MIGRATION_KEY + state["id"], None)
+        forget(plane.conn, state["id"])
+        return {"entity": {"type": "published-service", "id": state["id"], "name": state["name"]},
+                "operation": "move-finish", "after": "Port %s only; %s is withdrawn" % (state["port"], state["hostname"])}
+
+    plane._mutate("finish move of remote-service %s" % state["name"], "keep the Port, withdraw the hostname", write)
+    return {**state, "state": "DONE"}
+
+
+def _cancel_port(plane, client_id, state) -> dict:
+    """The hostname stays. A Port that is open already is removed by the Agent, as when a move to a hostname ends."""
+    import drlink_transitions
+    from drlink_control_db import ControlPlaneError
+    from drlink_v24 import queue_managed_remote_service
+
+    result = {**state, "state": "CANCELLED"}
+
+    def write():
+        _reviewed_move(plane, client_id, state["name"], state)
+        row = {"client_id": client_id, "name": state["name"]}
+        request = _pending_request(plane, row)
+        if state["state"] == "OPENING":
+            if request is not None:
+                if request["delivered_at"] is not None:
+                    raise ControlPlaneError("The Agent is opening the Port now. Cancel the move when it has answered")
+                drlink_transitions.transition(plane.conn, "managed_remote_service_requests", request["id"],
+                                              frm="PENDING", to="FAILED", reason="CANCELLED")
+            _meta(plane, OPENING_KEY + state["id"], None)
+        else:
+            result["state"] = "FINISHING"
+            _meta(plane, MIGRATION_KEY + state["id"], {**moving(plane)[state["id"]], "state": "FINISHING"})
+            if request is None:         # one that the Agent refused is asked for again
+                queue_managed_remote_service(plane, client_id, state["name"], delete=True)
+        return {"entity": {"type": "published-service", "id": state["id"], "name": state["name"]},
+                "operation": "move-cancel", "after": "%s only" % state["hostname"]}
+
+    plane._mutate("cancel move of remote-service %s" % state["name"], "keep the hostname, give up the Port", write)
+    return result
 
 
 def start_move(plane, client_id, name, *, hostname="auto", origin=None) -> dict:
@@ -129,14 +398,19 @@ def start_move(plane, client_id, name, *, hostname="auto", origin=None) -> dict:
     return result
 
 
-def cancel_move(plane, client_id, name) -> dict:
+def cancel_move(plane, client_id, name, *, reviewed=None) -> dict:
+    """Keep the old address and give up the new one."""
     from drlink_control_db import ControlPlaneError
 
+    state = _reviewed_move(plane, client_id, name, reviewed)
+    if state["to"] == "port":
+        return _cancel_port(plane, client_id, state)
     result = {}
 
     def write():
+        _reviewed_move(plane, client_id, name, state)
         row = _moving_row(plane, client_id, name)
-        request = _release_pending(plane, row)
+        request = _pending_request(plane, row)
         if moving(plane)[row["id"]]["state"] == "FINISHING" and request is not None:
             if request["delivered_at"] is not None:
                 raise ControlPlaneError("The Agent is releasing the Port now, so the move can no longer be cancelled")
@@ -152,25 +426,28 @@ def cancel_move(plane, client_id, name) -> dict:
     return result
 
 
-def _release_pending(plane, row):
+def _pending_request(plane, row):
     return plane.conn.execute("SELECT id, delivered_at FROM managed_remote_service_requests WHERE client_id=? "
                               "AND name=? COLLATE NOCASE AND status='PENDING'", (row["client_id"], row["name"])).fetchone()
 
 
-def finish_move(plane, client_id, name, *, verify=None) -> dict:
-    """Give up the Port. The Agent removes it; the name keeps serving throughout.
+def finish_move(plane, client_id, name, *, verify=None, reviewed=None) -> dict:
+    """Give up the old address, once the new one is verified: it may be the only one that works.
 
-    The name is verified first, from DNS to the answer of the service. Without
-    that the Port stays, because it may be the only address that works.
+    A Port is removed by the Agent, and the name keeps serving throughout; a name is withdrawn here.
+    The name is verified from DNS to the answer of the service.
     """
     import drlink_web_check
     from drlink_control_db import ControlPlaneError
     from drlink_v24 import queue_managed_remote_service
 
+    state = _reviewed_move(plane, client_id, name, reviewed)
+    if state["to"] == "port":
+        return _finish_on_port(plane, client_id, state, verify)
     row = _moving_row(plane, client_id, name)
     record = moving(plane)[row["id"]]
     # A release that the Agent refused, or that was cancelled, is asked for again.
-    if record["state"] == "BOTH" or not _release_pending(plane, row):
+    if record["state"] == "BOTH" or not _pending_request(plane, row):
         seen = (verify or drlink_web_check.verify)(plane, record["hostname"], since=record.get("since", 0))
         if not drlink_web_check.current(seen):
             if seen["state"] == drlink_web_check.VERIFIED:
@@ -185,11 +462,10 @@ def finish_move(plane, client_id, name, *, verify=None) -> dict:
                                         "No changes were applied." % (row["name"], record["hostname"]))
             plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?", (
                 json.dumps({**record, "state": "FINISHING"}, sort_keys=True), MIGRATION_KEY + row["id"]))
+            queue_managed_remote_service(plane, client_id, row["name"], delete=True)
             return {"entity": {"type": "published-service", "id": row["id"], "name": row["name"]},
                     "operation": "move-finish", "after": "%s only" % record["hostname"]}
-        with plane.batch():
-            plane._mutate("finish move of remote-service %s" % name, "release the Port of a service published by hostname", write)
-            queue_managed_remote_service(plane, client_id, row["name"], delete=True)
+        plane._mutate("finish move of remote-service %s" % name, "release the Port of a service published by hostname", write)
     return {"id": row["id"], "name": row["name"], "port": row["public_port"], "hostname": record["hostname"], "state": "FINISHING"}
 
 
@@ -209,12 +485,15 @@ def complete_move(plane, sid) -> bool:
     from drlink_control_plane import published_service_port_to_hostname
 
     record = moving(plane).get(sid)
-    if record is None or record["state"] != "FINISHING":
+    if record is None or record["state"] != "FINISHING" and record.get("to") != "port":
         return False
     enabled = bool(plane.conn.execute("SELECT enabled FROM published_services WHERE id=?", (sid,)).fetchone()[0])
     published_service_port_to_hostname(
         plane.conn, sid, hostname=record["hostname"], move_key=MIGRATION_KEY + sid,
         intent=json.dumps({**record["intent"], "desired_enabled": enabled}, sort_keys=True, separators=(",", ":")))
+    if record["state"] != "FINISHING":
+        # The Agent could not use the Port that it had opened. The hostname serves alone again, and the move is still wanted.
+        _meta(plane, OPENING_KEY + sid, {"request": record["opened_by"], "since": record["since"]})
     return True
 
 
@@ -344,7 +623,12 @@ def _rows(plane):
     for sid, moved in moving(plane).items():
         row = plane.conn.execute(select + "AND p.publication_mode='port' AND p.id=?", (sid,)).fetchone()
         if row is not None:
-            yield row, moved["hostname"], {**moved["intent"], "desired_enabled": bool(row["enabled"])}, True, sid, False
+            settings = {**moved["intent"], "desired_enabled": bool(row["enabled"])}
+            # A name that has replaced another keeps its own connections while the service gets a Port.
+            record = renamed.get(sid) or {"key": sid, "previous": ()}
+            yield row, moved["hostname"], settings, True, record["key"], False
+            for old in record["previous"]:
+                yield row, old["hostname"], settings, True, old["key"], True
 
 
 def publications(plane) -> list:

@@ -117,6 +117,21 @@ def propose(plane, label, services, *, config) -> list:
     return result
 
 
+def refuse_taken_names(root, config, services, owner) -> None:
+    """Call it inside the lock that stores the enrollment: the reviewed names are promised to nobody else meanwhile."""
+    import drlink_web_names as names
+    from drlink_control_plane import ControlPlane
+
+    if not services:
+        return
+    plane = ControlPlane(str(root) if root else None, read_only=True)
+    try:
+        for service in services:
+            names.choose(plane, None, service["name"], config=config, hostname=service["hostname"], owner=owner)
+    finally:
+        plane.close()
+
+
 def publish(plane, client_id, services, *, config, enrollment_id="") -> list:
     """Inside the transaction that stores the enrolled host: one result for each service.
 

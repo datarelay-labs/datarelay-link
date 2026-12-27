@@ -760,7 +760,7 @@ After reconnect, DRLink synchronizes, allocates/activates, and transitions to `H
 
 `system certificate remote-service import <CERT> <KEY> [CHAIN]` validates one DNS SAN set and serves it. An exact name is preferred over a wildcard; an expired, withdrawn or damaged exact match is an error and does not fall back. `status` lists public certificate metadata, `rollback <SCOPE> <REVISION>` serves the previous certificate again, and `revoke <SCOPE> <REVISION>` stops using one here. Existing connections stay in all three cases. `import-origin-trust <NAME> <CA>` stores the CA that verifies an HTTPS target.
 
-`set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]` publishes a Port service by hostname as well; `move finish` releases the Port once the hostname is verified from outside, and `move cancel` withdraws the hostname. `show managed-host <HOST> remote-services moves` lists unfinished moves.
+`set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]` publishes a Port service by hostname as well; `move finish` releases the Port once the hostname is verified from outside, and `move cancel` withdraws the hostname. `move start publication port` goes the other way: the Agent opens a Port, the hostname keeps working, `move finish` withdraws it once the Port is verified, and `move cancel` gives the Port up again. `show managed-host <HOST> remote-services moves` lists unfinished moves.
 
 Every certificate command for published names, in full:
 

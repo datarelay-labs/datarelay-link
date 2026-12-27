@@ -79,6 +79,8 @@ class Isolation(unittest.TestCase):
             bad=dict(snap);bad[key]=value;private_write(status,json.dumps(bad))
             if key=='updated':os.utime(status,(value,value))
             self.assertIsNone(live_status(self.config,'a'*32))
+        # The clock was ahead at the last change and is right again: the file is renewed every second.
+        private_write(status,json.dumps(dict(snap,updated=time.time()+3600)));self.assertIsNotNone(live_status(self.config,'a'*32))
         private_write(status,json.dumps(snap));status.chmod(0o644)
         self.assertIsNone(live_status(self.config,'a'*32));status.chmod(0o600)
         c.process.terminate();c.process.wait(timeout=3)

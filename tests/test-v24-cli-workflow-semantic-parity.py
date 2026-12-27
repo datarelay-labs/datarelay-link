@@ -303,9 +303,10 @@ class MissingNetworkSelectorRecovery(_Base):
     def _policy_test_objects(self):
         v24.set_network_object(self.plane, "office", type="ip", value="198.51.100.10", oneshot=True)
         v24.set_network_object(self.plane, "target", type="ip", value="198.51.100.20", oneshot=True)
-        v24.set_network_group(self.plane, "empty-net", members=[], oneshot=True)
+        with self.plane.batch():  # one-line commands refuse an empty list; a Bundle may hold one
+            v24.set_network_group(self.plane, "empty-net", members=[], oneshot=True)
+            v24.set_service_group(self.plane, "empty-services", members=[], oneshot=True)
         v24.set_service_object(self.plane, "dns-udp", type="udp", port=53, oneshot=True)
-        v24.set_service_group(self.plane, "empty-services", members=[], oneshot=True)
         v24.set_service_group(self.plane, "udp-services", members=["dns-udp"], oneshot=True)
         v24.set_service_group(self.plane, "mixed-services", members=["https", "dns-udp"], oneshot=True)
         self.plane.upsert_client("a" * 32, label="managed-target", hostname="managed-target", addresses=[{"address": "198.51.100.21", "family": "ipv4"}])
