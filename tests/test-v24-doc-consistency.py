@@ -209,7 +209,7 @@ class DocConsistencyV24(unittest.TestCase):
         upgrade = doc("UPGRADE.md")
         checks = (
             ("CA-140", lambda: (has(readme_ko, "Server의 `set managed-host <HOST> remote-service"), has(changelog, "Remote Services can be changed"))),
-            ("CA-141", lambda: (has(doc("CLI_ONLY_E2E_SCENARIOS.md"), "source implemented; installed qualification required"), lacks(doc("CLI_EXHAUSTIVE_AUDIT.md"), "after implementing the owner-approved proxy-selected exception"))),
+            ("CA-141", lambda: (has(doc("CLI_ONLY_E2E_SCENARIOS.md"), "source implemented; no prior PASS"), lacks(doc("CLI_EXHAUSTIVE_AUDIT.md"), "after implementing the owner-approved proxy-selected exception"))),
             ("CA-142", lambda: (has(permission_doc, *(profile for profile, _p, _b, _d in drlink_ai_access_setup.PROFILES)), lacks(permission_doc, "Read-only, Full management, and Custom choices"))),
             ("CA-143", lambda: (lacks(github, "git init", "raw.githubusercontent.com"), has(github, "set enrollment zero-touch"))),
             ("CA-145", lambda: (lacks(fcs, "unset mcp-server purge` and `unset managed-host-group` interactive-only"), has(cli, "controlled automation may use the documented `--yes` option"))),
