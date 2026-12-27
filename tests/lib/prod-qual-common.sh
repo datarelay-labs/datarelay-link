@@ -146,6 +146,27 @@ pq_failed_gates() {
   grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$PROD_QUAL_GATES" || true
 }
 
+# Convert child-process completion and immutable-source checks into the same
+# gate ledger consumed by the terminal qualification decision.
+pq_gate_from_rc() {
+  local gate="$1" rc="$2"
+  if [[ "$rc" == "0" ]]; then
+    pq_gate "$gate" PASS
+  else
+    pq_gate "$gate" FAIL
+  fi
+}
+
+pq_record_head_unchanged() {
+  local expected="$1" actual="$2"
+  if [[ -n "$expected" && "$expected" == "$actual" ]]; then
+    pq_gate HEAD_UNCHANGED PASS
+    return 0
+  fi
+  pq_gate HEAD_UNCHANGED FAIL
+  return 1
+}
+
 pq_precheck_hosts() {
   local fails=0
   local stale

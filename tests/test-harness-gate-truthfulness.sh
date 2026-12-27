@@ -111,6 +111,24 @@ fail_lines="$(grep -E '=(FAIL|BLOCKED)$' "$PROD_QUAL_GATES" | wc -l | tr -d ' ')
 [[ "$PROD_QUAL_FAILS" == "2" ]] || fail "expected PROD_QUAL_FAILS=2, got $PROD_QUAL_FAILS"
 pass "fail line count"
 
+# The real orchestrator records child exit status and exact HEAD identity in
+# the gate ledger that pq_failed_gates consumes.
+: >"$PROD_QUAL_GATES"
+pq_gate_from_rc FUNCTIONAL_MATRIX_SCRIPT 23
+grep -qx 'FUNCTIONAL_MATRIX_SCRIPT=FAIL' "$PROD_QUAL_GATES" || fail "failed matrix child was not gated"
+if pq_gate_from_rc EXTENDED_QUALIFICATION_SCRIPT 0; then :; fi
+grep -qx 'EXTENDED_QUALIFICATION_SCRIPT=PASS' "$PROD_QUAL_GATES" || fail "successful extended child did not pass"
+if pq_record_head_unchanged frozen changed; then fail "changed HEAD accepted"; fi
+grep -qx 'HEAD_UNCHANGED=FAIL' "$PROD_QUAL_GATES" || fail "changed HEAD missing from failure ledger"
+fail_count="$(pq_failed_gates | wc -l | tr -d ' ')"
+[[ "$fail_count" == "2" ]] || fail "child and HEAD failures not consumed by final gate"
+: >"$PROD_QUAL_GATES"
+pq_gate_from_rc FUNCTIONAL_MATRIX_SCRIPT 0
+pq_gate_from_rc EXTENDED_QUALIFICATION_SCRIPT 0
+pq_record_head_unchanged frozen frozen
+[[ "$(pq_failed_gates | wc -l | tr -d ' ')" == "0" ]] || fail "good child results / unchanged HEAD blocked"
+pass "child exit status and HEAD identity use production gate ledger"
+
 # --- Missing gate must not be inferred as PASS ---
 if grep -q '^MISSING_GATE=PASS$' "$PROD_QUAL_GATES"; then
   fail "unexpected PASS for missing gate"
@@ -222,20 +240,19 @@ grep -q 'PERF_BASELINE_HTTP_METRICS' "$ROOT/tests/run-prod-qual-extended.sh" \
   || grep -q 'sample_count' "$ROOT/tests/run-prod-qual-extended.sh"
 pass "perf baseline fail path present"
 
-# --- HEAD_UNCHANGED=NO must be treated as failure signal in orchestrator ---
-grep -q 'HEAD_UNCHANGED=NO' "$ROOT/tests/run-production-realistic-qualification.sh"
-python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' || fail "HEAD_UNCHANGED=NO not failing closed"
+# --- Orchestrator routes exact HEAD result through production helper ---
+grep -q 'pq_record_head_unchanged "$FROZEN_HEAD" "$END_HEAD"' "$ROOT/tests/run-production-realistic-qualification.sh"
+grep -q 'pq_gate_from_rc FUNCTIONAL_MATRIX_SCRIPT' "$ROOT/tests/run-production-realistic-qualification.sh"
+grep -q 'pq_gate_from_rc EXTENDED_QUALIFICATION_SCRIPT' "$ROOT/tests/run-production-realistic-qualification.sh"
+python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' || fail "orchestrator child/HEAD gate wiring missing"
 from pathlib import Path
 import sys
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
-assert "HEAD_UNCHANGED=NO" in text
-# Must not treat NO as success in the same branch that writes YES success.
-idx = text.find('HEAD_UNCHANGED=NO')
-window = text[max(0, idx - 200): idx + 200]
-assert "FINAL=PASS" not in window.split("HEAD_UNCHANGED=NO")[0][-80:]
+assert text.index('pq_gate_from_rc FUNCTIONAL_MATRIX_SCRIPT') < text.index('pq_gate_from_rc EXTENDED_QUALIFICATION_SCRIPT')
+assert text.rfind('pq_record_head_unchanged "$FROZEN_HEAD" "$END_HEAD"') > text.index('END_HEAD=')
 print("ok")
 PY
-pass "HEAD_UNCHANGED=NO present"
+pass "matrix, extended and immutable HEAD gates wired"
 
 # --- Child non-zero / simultaneous mutation must capture RCs (not wait || true alone) ---
 python3 - "$ROOT/tests/run-prod-qual-extended.sh" <<'PY' || fail "simultaneous still swallows child RCs"

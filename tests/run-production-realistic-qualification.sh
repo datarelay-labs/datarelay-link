@@ -99,6 +99,7 @@ env \
 MATRIX_RC=$?
 set -uo pipefail
 pq_note "MATRIX_RC=$MATRIX_RC"
+pq_gate_from_rc FUNCTIONAL_MATRIX_SCRIPT "$MATRIX_RC"
 
 # Always parse matrix.tsv — MATRIX_RC=0 can still include BLOCKED macOS rows.
 if pq_matrix_platform_gate "$MATRIX_OUT/matrix.tsv"; then
@@ -266,6 +267,7 @@ PROD_QUAL_OUT="$OUT" PROD_QUAL_PHASE="$PASS_NAME" \
 EXT_RC=$?
 set -uo pipefail
 pq_note "EXTENDED_RC=$EXT_RC"
+pq_gate_from_rc EXTENDED_QUALIFICATION_SCRIPT "$EXT_RC"
 # Merge extended gates
 if [[ -f "$OUT/gates.env" ]]; then
   sort -u "$OUT/gates.env" -o "$OUT/gates.env"
@@ -415,6 +417,7 @@ if [[ "$END_HEAD" == "$FROZEN_HEAD" ]]; then
 else
   echo "HEAD_UNCHANGED=NO" >>"$PROD_QUAL_GATES"
 fi
+pq_record_head_unchanged "$FROZEN_HEAD" "$END_HEAD"
 
 # Determine pass result. Existing SSH failures remain independent blocking gates.
 # Mandatory FAIL, BLOCKED and NOT_RUN gates all prevent qualification.
