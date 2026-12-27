@@ -39,7 +39,8 @@ def _is_ip_literal(value):
 MAX_HEADER = 16 * 1024
 CONNECT_TIMEOUT = 10.0
 RELAY_IDLE_TIMEOUT = 120.0
-_AUTHORITY_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):([0-9]{1,5})$")
+_AUTHORITY_RE = re.compile(
+    r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\]):([0-9]{1,5})$")
 _PROXY_HOST_RE = re.compile(
     r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
     r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
@@ -48,6 +49,24 @@ _PROXY_HOST_RE = re.compile(
 
 class TransportError(Exception):
     pass
+
+
+def _is_ipv6(host):
+    try:
+        return ipaddress.ip_address(host).version == 6
+    except ValueError:
+        return False
+
+
+def _url_host(host):
+    return "[%s]" % host if _is_ipv6(host) else host
+
+
+def _same_host(one, other):
+    def plain(host):
+        host = str(host).lower().rstrip(".")
+        return str(ipaddress.ip_address(host)) if _is_ip_literal(host) else host
+    return plain(one) == plain(other)
 
 
 class ProxyConfigError(ValueError):
@@ -148,6 +167,10 @@ def parse_authority(value, allow_ip=False):
     port = int(match.group(2))
     if port < 1 or port > 65535 or ".." in host or host.endswith("."):
         raise TransportError("package manager requested an invalid CONNECT target")
+    if host.startswith("["):
+        host = host[1:-1]
+        if not _is_ipv6(host):
+            raise TransportError("package manager requested an invalid CONNECT target")
     if not allow_ip:
         if _is_ip_literal(host):
             raise TransportError("package manager CONNECT target must be an approved FQDN")
@@ -246,7 +269,7 @@ def validate_config(config):
     if not isinstance(config, dict):
         raise TransportError("install transport configuration is invalid")
     host = str(config.get("server_host") or "").strip().lower()
-    if not host or any(c in host for c in "/:@?# \t\r\n"):
+    if not host or not _is_ipv6(host) and any(c in host for c in "/:@?# \t\r\n"):
         raise TransportError("DRLink management host is invalid")
     try:
         port = int(config.get("server_port"))
@@ -271,11 +294,8 @@ def validate_config(config):
             proxy_port = int(proxy.get("port"))
         except (TypeError, ValueError):
             proxy_port = 0
-        try:
-            ipv6 = ipaddress.ip_address(proxy_host).version == 6
-        except ValueError:
-            ipv6 = False
-        if not proxy_host or not ipv6 and any(c in proxy_host for c in "/:@?# \t\r\n") or not 1 <= proxy_port <= 65535:
+        if not proxy_host or not _is_ipv6(proxy_host) and any(c in proxy_host for c in "/:@?# \t\r\n") or \
+                not 1 <= proxy_port <= 65535:
             raise TransportError("customer proxy endpoint is invalid")
         if ("username" in proxy) != ("password" in proxy):
             raise TransportError("customer proxy credentials are incomplete")
@@ -288,7 +308,7 @@ def _connect_management(config):
         sock = socket.create_connection(
             (proxy["host"], int(proxy["port"])), timeout=CONNECT_TIMEOUT
         )
-        authority = "%s:%d" % (config["server_host"], int(config["server_port"]))
+        authority = "%s:%d" % (_url_host(config["server_host"]), int(config["server_port"]))
         request = [
             "CONNECT %s HTTP/1.1" % authority,
             "Host: %s" % authority,
@@ -328,7 +348,7 @@ def _server_connect(config, target):
         "X-DRLink-Install-Target: %s\r\n"
         "Proxy-Authorization: Basic %s\r\n"
         "Connection: Upgrade\r\nUpgrade: drlink-install/1\r\n\r\n"
-        % (config["server_host"], authority, credential)
+        % (_url_host(config["server_host"]), authority, credential)
     )
     try:
         tls.sendall(request.encode("ascii"))
@@ -348,8 +368,7 @@ def _server_connect(config, target):
 
 def _management_tunnel_connect(config, target):
     host, port = target
-    if host.lower().rstrip(".") != str(config["server_host"]).lower().rstrip(".") or \
-            int(port) != int(config["server_port"]):
+    if not _same_host(host, config["server_host"]) or int(port) != int(config["server_port"]):
         raise TransportError("management-only transport refused a non-Server destination")
     proxy = config.get("customer_proxy")
     if not proxy:
@@ -357,7 +376,7 @@ def _management_tunnel_connect(config, target):
     sock = socket.create_connection(
         (proxy["host"], int(proxy["port"])), timeout=CONNECT_TIMEOUT
     )
-    authority = "%s:%d" % (host, port)
+    authority = "%s:%d" % (_url_host(host), port)
     request = [
         "CONNECT %s HTTP/1.1" % authority,
         "Host: %s" % authority,

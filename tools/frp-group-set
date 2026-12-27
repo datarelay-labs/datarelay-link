@@ -220,17 +220,20 @@ def refuse_used_group(gid, name):
 
 
 def confirm_group_member(selector, group_selector, yes=False):
-    """Adding a host to a group that AI rules use gives these rules one more host."""
+    """Adding a host to a group that AI rules use gives these rules one more host.
+
+    Returns what was reviewed, by id: the change is made on exactly that.
+    """
     state = read_registry()
     mid, client = CREG.resolve_client_or_exit(state, selector)
     gid, group = CREG.resolve_manual_group_or_exit(state, group_selector)
     rules = [] if gid in (client.get('group_ids') or []) else [rule for rule, enabled in ai_rules_for(gid) if enabled]
     if not rules:
-        return
+        return mid, gid, rules
     print('AI Access Rules that will also cover this Managed Host: %s' % ', '.join(rules))
     print('Their AI Identities get the permissions of these rules on it.')
     if yes:
-        return
+        return mid, gid, rules
     if not sys.stdin.isatty():
         fail('this widens AI access and needs a confirmation: answer in a terminal or add --yes. No changes were applied.')
     try:
@@ -240,6 +243,7 @@ def confirm_group_member(selector, group_selector, yes=False):
         answer = ''
     if answer not in ('y', 'yes'):
         raise SystemExit('Cancelled. No changes were applied.')
+    return mid, gid, rules
 
 
 def confirm_group_delete(selector, yes=False):
@@ -321,12 +325,21 @@ def cmd_delete(args):
 
 
 def change_membership(args, adding):
-    if adding:
-        confirm_group_member(args.client, args.group, yes=args.yes)
+    reviewed = confirm_group_member(args.client, args.group, yes=args.yes) if adding else None
 
     def change(state):
-        mid, client = CREG.resolve_client_or_exit(state, args.client)
-        gid, group = CREG.resolve_manual_group_or_exit(state, args.group)
+        if reviewed:
+            mid, gid, rules = reviewed
+            client, group = state['clients'].get(mid), state['groups'].get(gid)
+            if not isinstance(client, dict) or not isinstance(group, dict):
+                fail('the Managed Host or the group was removed while waiting for confirmation; re-run the command')
+            if gid not in (client.get('group_ids') or []) and {
+                    rule for rule, enabled in ai_rules_for(gid) if enabled} - set(rules):
+                fail('AI Access Rules of the group changed while waiting for confirmation; re-run the command. '
+                     'No changes were applied.')
+        else:
+            mid, client = CREG.resolve_client_or_exit(state, args.client)
+            gid, group = CREG.resolve_manual_group_or_exit(state, args.group)
         try:
             ids = CREG.normalize_group_ids(client.get('group_ids'))
         except ValueError as exc:

@@ -25,6 +25,29 @@ class InstallTransport(unittest.TestCase):
             with self.subTest(value=bad), self.assertRaises(transport.TransportError):
                 transport.parse_authority(bad)
 
+    def test_a_server_with_an_ipv6_address_is_reached(self):
+        with tempfile.NamedTemporaryFile() as ca:
+            config = {"management_only": True, "server_host": "2001:db8::1", "server_port": 6099, "server_ca": ca.name}
+            transport.validate_config(config)
+            target = transport.parse_authority("[2001:DB8:0::1]:6099", allow_ip=True)
+            with mock.patch.object(transport.socket, "create_connection", return_value="socket") as dial:
+                self.assertEqual(transport._management_tunnel_connect(config, target), "socket")
+                self.assertEqual(dial.call_args[0][0][1], 6099)
+            with self.assertRaises(transport.TransportError):
+                transport._management_tunnel_connect(config, ("2001:db8::2", 6099))
+            for bad in ("[2001:db8::1]", "[::1", "[abc]:443", "2001:db8::1:443"):
+                with self.subTest(bad), self.assertRaises(transport.TransportError):
+                    transport.parse_authority(bad, allow_ip=True)
+            with self.assertRaises(transport.TransportError):  # a repository is always a name
+                transport.parse_authority("[2001:db8::1]:443")
+            sent = []
+            proxied = dict(config, customer_proxy={"host": "proxy.example", "port": 3128})
+            sock = mock.Mock(sendall=sent.append)
+            with mock.patch.object(transport.socket, "create_connection", return_value=sock), \
+                    mock.patch.object(transport, "_read_headers", return_value=b"HTTP/1.1 200 OK\r\n\r\n"):
+                transport._management_tunnel_connect(proxied, target)
+            self.assertIn(b"\r\nHost: [2001:db8::1]:6099\r\n", sent[0].replace(b"DB8:0::1", b"db8::1"))
+
     def test_only_bounded_bodyless_connect_requests_are_accepted(self):
         request = (b"CONNECT repo.example.test:443 HTTP/1.1\r\n"
                    b"Host: repo.example.test:443\r\n\r\n")

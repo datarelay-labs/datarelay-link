@@ -491,6 +491,14 @@ frp_nginx_snapshot_state() {
   if [[ "$FRP_NGINX_SERVICE_WAS_ACTIVE$FRP_NGINX_SERVICE_WAS_ENABLED" != "00" ]] || frp_distro_nginx_unit_exists; then
     FRP_NGINX_PACKAGE_WAS_INSTALLED=1
   fi
+  # An installation that was cut off between adding the package and disabling its
+  # autostart left this record: that nginx.service is still ours to clean up.
+  local record
+  record="$(frp_nginx_ownership_path)"
+  if [[ "$(frp_read_kv_file "$record" NGINX_PACKAGE_INSTALLED_BY_PROJECT)" == 1 &&
+        "$(frp_read_kv_file "$record" NGINX_DISTRO_DISABLED_BY_PROJECT)" == 0 ]]; then
+    FRP_NGINX_PACKAGE_WAS_INSTALLED=0
+  fi
 }
 
 frp_nginx_emit_preexisting_conflict() {
@@ -506,7 +514,7 @@ frp_nginx_preflight() {
   frp_mode_is_single443 || return 0
   frp_nginx_snapshot_state
   # Reinstall of project-owned single-443: distro nginx.service is not
-  # drlink-frontend.service. Leftover package autostart is cleaned up later.
+  # drlink-frontend.service and does not stand in its way.
   if frp_nginx_is_single443_reinstall; then
     return 0
   fi
@@ -519,6 +527,7 @@ frp_nginx_preflight() {
 }
 
 frp_nginx_stop_disable_distro() {
+  echo "nginx.service came with the nginx package that this installation added; it is stopped and disabled."
   if frp_server_skip_systemd; then
     frp_server_record_action "stop nginx.service"
     frp_server_record_action "disable nginx.service"
@@ -526,22 +535,24 @@ frp_nginx_stop_disable_distro() {
   fi
   frp_server_systemctl stop nginx.service >/dev/null 2>&1 || true
   frp_server_systemctl disable nginx.service >/dev/null 2>&1 || true
+  if frp_distro_nginx_is_active || frp_distro_nginx_is_enabled; then
+    echo "ERROR: nginx.service could not be stopped and disabled." >&2
+    return 1
+  fi
 }
 
 frp_nginx_write_ownership() {
   local path installed_by=0 disabled_by=0
   path="$(frp_nginx_ownership_path)"
-  mkdir -p "$(dirname "$path")"
   installed_by="${FRP_NGINX_PACKAGE_INSTALLED_BY_PROJECT:-0}"
   disabled_by="${FRP_NGINX_DISTRO_DISABLED_BY_PROJECT:-0}"
-  cat >"$path" <<EOF
+  frp_atomic_write "$path" 0600 <<EOF
 NGINX_PACKAGE_PREEXISTING=${FRP_NGINX_PACKAGE_WAS_INSTALLED:-0}
 NGINX_SERVICE_WAS_ACTIVE=${FRP_NGINX_SERVICE_WAS_ACTIVE:-0}
 NGINX_SERVICE_WAS_ENABLED=${FRP_NGINX_SERVICE_WAS_ENABLED:-0}
 NGINX_PACKAGE_INSTALLED_BY_PROJECT=${installed_by}
 NGINX_DISTRO_DISABLED_BY_PROJECT=${disabled_by}
 EOF
-  chmod 600 "$path"
 }
 
 frp_nginx_reconcile_distro_unit() {
@@ -551,16 +562,16 @@ frp_nginx_reconcile_distro_unit() {
   if [[ "${FRP_NGINX_PACKAGE_WAS_INSTALLED:-0}" != "1" ]]; then
     # Case A: this install brought in the nginx package. Distro nginx.service
     # often auto-starts on TCP/80; stop and disable it. Use drlink-frontend only.
-    frp_nginx_stop_disable_distro
+    frp_nginx_stop_disable_distro || return 1
     FRP_NGINX_PACKAGE_INSTALLED_BY_PROJECT=1
     FRP_NGINX_DISTRO_DISABLED_BY_PROJECT=1
   elif frp_nginx_is_single443_reinstall; then
-    # Case D: leftover distro nginx.service from a previous package autostart
-    # must not keep TCP/80. Do not confuse this unit with drlink-frontend.service.
+    # Case D: the first installation left nginx.service off, so one that is on
+    # now belongs to the operator. The record of the first installation stays.
     if frp_distro_nginx_is_active || frp_distro_nginx_is_enabled; then
-      frp_nginx_stop_disable_distro
-      FRP_NGINX_DISTRO_DISABLED_BY_PROJECT=1
+      echo "NOTE: nginx.service of this host is not part of Data Relay Link (it uses drlink-frontend.service) and stays as it is."
     fi
+    [[ ! -f "$(frp_nginx_ownership_path)" ]] || return 0
   fi
   # Case B: package already installed and nginx.service was inactive/disabled.
   # Leave it that way. Do not enable or start distro nginx.service.
@@ -646,6 +657,12 @@ frp_ensure_nginx() {
     return 1
   fi
   frp_packages_for_missing "$PACKAGE_MANAGER"
+  if [[ "${FRP_NGINX_PACKAGE_WAS_INSTALLED:-0}" != 1 ]]; then
+    # The package starts nginx.service at once. Written first, so that a run
+    # after an interruption knows whose service that is.
+    FRP_NGINX_PACKAGE_INSTALLED_BY_PROJECT=1 FRP_NGINX_DISTRO_DISABLED_BY_PROJECT=0 \
+      frp_nginx_write_ownership || return 1
+  fi
   case "$PACKAGE_MANAGER" in
     apt) install_dependencies_apt "${PACKAGES[@]}" ;;
     dnf)
@@ -1477,7 +1494,20 @@ PY
     echo "ERROR: missing frp_infrastructure_ports.py for Fixed TCP pool validation" >&2
     exit 1
   }
-  FRP_TCP_RELAY_PORTS="$(python3 - "$_infra_ports" "$FRP_PORT_START" "$FRP_PORT_END" "$(frp_server_config_path)" "$FRP_EGRESS_LISTEN_PORT" <<'PY'
+  local _frontend_port=""
+  if frp_mode_is_single443; then
+    _frontend_port="$FRP_CONTROL_PUBLIC_PORT"
+    if (( 10#$FRP_CONTROL_LISTEN_PORT == 10#$FRP_CONTROL_PUBLIC_PORT )); then
+      echo "ERROR: Relay Engine control backend port cannot be the public frontend port ${FRP_CONTROL_PUBLIC_PORT}" >&2
+      exit 1
+    fi
+    if (( 10#$FRP_ALLOCATOR_LISTEN_PORT == 10#$FRP_ALLOCATOR_PUBLIC_PORT )); then
+      echo "ERROR: allocator backend port cannot be the public frontend port ${FRP_ALLOCATOR_PUBLIC_PORT}" >&2
+      exit 1
+    fi
+  fi
+  FRP_TCP_RELAY_PORTS="$(python3 - "$_infra_ports" "$FRP_PORT_START" "$FRP_PORT_END" "$(frp_server_config_path)" \
+    "$FRP_EGRESS_LISTEN_PORT" "$FRP_CONTROL_LISTEN_PORT" "$FRP_ALLOCATOR_LISTEN_PORT" "$_frontend_port" <<'PY'
 import importlib.util, json, sys
 from pathlib import Path
 
@@ -1503,11 +1533,19 @@ spec.loader.exec_module(mod)
 try:
     mod.assert_service_range_not_overlapping_tcp_relay_pool(cfg)
     first, last = mod.tcp_relay_port_range(cfg)
-    egress = int(sys.argv[5])
-    if first <= egress <= last:
-        raise RuntimeError("Internet Access listen port %d is in the Fixed TCP range %d-%d" % (egress, first, last))
-    if egress in (mod.cfg_access_plugin_port(cfg), mod.MCP_BRIDGE_PORT):
-        raise RuntimeError("Internet Access listen port %d is used by another service of this product" % egress)
+    taken = {mod.cfg_access_plugin_port(cfg): "the access check", mod.MCP_BRIDGE_PORT: "the MCP bridge"}
+    names = ("Internet Access listen port", "FRP control listen port", "allocator listen port", "public frontend port")
+    for name, raw in zip(names, sys.argv[5:9]):
+        if not raw:
+            continue
+        port = int(raw)
+        if first <= port <= last:
+            raise RuntimeError("%s %d is in the Fixed TCP range %d-%d" % (name, port, first, last))
+        if start <= port <= end:
+            raise RuntimeError("%s %d must be outside the FRP service port range %d-%d" % (name, port, start, end))
+        if port in taken:
+            raise RuntimeError("%s %d is used by another service of this product: %s" % (name, port, taken[port]))
+        taken[port] = "the " + name
 except Exception as exc:
     sys.stderr.write("ERROR: %s\n" % exc)
     raise SystemExit(1)
@@ -1516,16 +1554,7 @@ PY
 )" || exit 1
   FRP_TCP_RELAY_PORT_START="${FRP_TCP_RELAY_PORTS% *}"
   FRP_TCP_RELAY_PORT_END="${FRP_TCP_RELAY_PORTS#* }"
-  if frp_mode_is_single443; then
-    if (( 10#$FRP_CONTROL_LISTEN_PORT == 10#$FRP_CONTROL_PUBLIC_PORT )); then
-      echo "ERROR: Relay Engine control backend port cannot be the public frontend port ${FRP_CONTROL_PUBLIC_PORT}" >&2
-      exit 1
-    fi
-    if (( 10#$FRP_ALLOCATOR_LISTEN_PORT == 10#$FRP_ALLOCATOR_PUBLIC_PORT )); then
-      echo "ERROR: allocator backend port cannot be the public frontend port ${FRP_ALLOCATOR_PUBLIC_PORT}" >&2
-      exit 1
-    fi
-  elif [[ "$FRP_CONTROL_PUBLIC_PORT" == "$FRP_ALLOCATOR_PUBLIC_PORT" ]]; then
+  if ! frp_mode_is_single443 && [[ "$FRP_CONTROL_PUBLIC_PORT" == "$FRP_ALLOCATOR_PUBLIC_PORT" ]]; then
     echo "WARNING: FRP control and allocator public ports are both ${FRP_CONTROL_PUBLIC_PORT}." >&2
     echo "WARNING: two distinct raw TCP services cannot normally share the same public IP:port without an external proxy." >&2
   fi
@@ -2491,6 +2520,11 @@ frp_server_mcp_runtime_digest() {
   } | sha256sum
 }
 
+frp_server_unit_is_down() {
+  frp_server_skip_systemd && return 1
+  ! frp_server_systemctl is-active --quiet "$1"
+}
+
 frp_server_restart_unit() {
   local unit="$1"
   if frp_server_skip_systemd; then
@@ -2672,6 +2706,22 @@ frp_server_install_frp_binary() {
   }
 }
 
+frp_server_require_inventory() {
+  # Only this file holds the management identity of each Agent. An empty one in
+  # its place would settle the loss as normal and free the ports of the Hosts.
+  python3 - "$BASE_DIR/lib" "$(frp_server_fs /)" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import drlink_upgrade_reconcile as ur
+root = Path(sys.argv[2])
+current = root / "var/lib/drlink/runtime/client-inventory.json"
+if not current.exists() and ur._has_clients(root / "var/lib/drlink/drlink.db"):
+    sys.exit("ERROR: %s is missing, but this Server has Managed Hosts. Nothing was changed.\n%s"
+             % (current, ur.INVENTORY_RECOVERY))
+PY
+}
+
 frp_server_main() {
   if [[ ${EUID} -ne 0 ]] && ! frp_server_test_mode; then
     echo "ERROR: run with sudo" >&2
@@ -2703,13 +2753,21 @@ frp_server_main() {
   # Identity migration for upgrades from pre-rename legacy product installs.
   frp_migrate_legacy_product_paths || return 1
 
-  frp_server_prepare_host
+  # 'set -e' does not act in here: every caller tests the result. So each step
+  # that changes something is checked by hand.
+  frp_server_prepare_host || return 1
 
   DETECTED_PUBLIC_IP="${DETECTED_PUBLIC_IP:-}"
   DETECTED_INTERNAL_IP="$(frp_detect_internal_ip)"
 
-  load_existing_server_config
-  resolve_server_settings
+  if ! frp_server_require_inventory; then
+    frp_emit_failure_class RECOVERY_REQUIRED
+    return 1
+  fi
+  if ! load_existing_server_config || ! resolve_server_settings; then
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
+    return 1
+  fi
   if ! frp_server_check_endpoint_tls_roles; then
     frp_emit_failure_class ENDPOINT_TLS_ROLE_CONFLICT
     return 1
@@ -2724,8 +2782,7 @@ frp_server_main() {
       frp_emit_failure_class DEPENDENCY_INSTALL_FAILED
       return 1
     fi
-    frp_nginx_reconcile_distro_unit
-    if ! frp_frontend_port_preflight; then
+    if ! frp_nginx_reconcile_distro_unit || ! frp_frontend_port_preflight; then
       frp_emit_failure_class INSTALL_PRECHECK_FAILED
       return 1
     fi
@@ -2763,6 +2820,12 @@ frp_server_main() {
   local existing_install=0
   if [[ -f "$(frp_server_config_path)" || -s "$token_file" || -f "$registry_file" || -f "$legacy_registry" || -f "$control_db_file" ]]; then
     existing_install=1
+  fi
+  # The record of an installation or update that did not finish: its files may be
+  # in place without a restart, so a comparison of files says nothing.
+  local unfinished_run=0
+  if [[ -f "$(frp_txn_marker_path server)" || -f "$(frp_txn_legacy_marker_path)" ]]; then
+    unfinished_run=1
   fi
   local previous_project
   previous_project="$(frp_read_kv_file "$version_file" PROJECT_VERSION)"
@@ -2836,7 +2899,7 @@ frp_server_main() {
   FRP_INSTALL_SNAPSHOT="${backups_dir}/pre-install-snapshot"
   frp_server_create_snapshot "$FRP_INSTALL_SNAPSHOT" || return 1
 
-  frp_server_begin_tmp
+  frp_server_begin_tmp || return 1
   local external_baseline=""
   if frp_mode_is_single443 && ! frp_server_skip_systemd; then
     external_baseline="$FRP_INSTALL_SNAPSHOT/external-ingress-before.json"
@@ -2858,18 +2921,25 @@ frp_server_main() {
     return 1
   fi
 
-  mkdir -p "${var_lib}/enrollments" "${var_lib}/bootstrap" "${var_lib}/runtime" "$backups_dir" "$lib_dir" "$sbin_dir" "$bin_dir" \
-    "$(dirname "$unit_frps")"
-  frp_server_ensure_sandbox_dirs
-  chmod 700 "$etc_frp" "$etc_proj" "$var_lib" "${var_lib}/enrollments" "${var_lib}/bootstrap" "${var_lib}/runtime" "$backups_dir"
-  if [[ ${EUID} -eq 0 ]]; then
-    chown root:root "$etc_frp" "$etc_proj" "$var_lib" "$(frp_server_fs /var/log/drlink)" 2>/dev/null || true
+  # On a Server in service the shared directories keep the group access that its
+  # services without root need; closing them here refused new connections.
+  local private_dirs=("$etc_frp" "${var_lib}/enrollments" "${var_lib}/bootstrap" "$backups_dir")
+  [[ "$existing_install" == 1 ]] || private_dirs+=("$etc_proj" "$var_lib" "${var_lib}/runtime")
+  if ! mkdir -p "$lib_dir" "$sbin_dir" "$bin_dir" "$(dirname "$unit_frps")" "$etc_proj" ||
+      ! mkdir -p -m 0700 "${var_lib}/runtime" "${private_dirs[@]}" ||
+      ! chmod 700 "${private_dirs[@]}" ||
+      ! frp_server_ensure_sandbox_dirs; then
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "the directories and accounts of the Server could not be prepared; the reason is above."
+    return 1
   fi
 
   TOKEN_ACTION=""
   TOKEN_PRESERVED="N/A"
   TOKEN_BACKUP=""
-  migrate_out="$(python3 "$BASE_DIR/server/migrate_token.py" ensure --etc-dir "$etc_frp" --backup)"
+  if ! migrate_out="$(python3 "$BASE_DIR/server/migrate_token.py" ensure --etc-dir "$etc_frp" --backup)"; then
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "the FRP server token could not be kept or created; the reason is above."
+    return 1
+  fi
   while IFS= read -r line; do
     case "$line" in
       TOKEN_ACTION=*|TOKEN_PRESERVED=*|TOKEN_BACKUP=*)
@@ -2877,17 +2947,24 @@ frp_server_main() {
         ;;
     esac
   done <<< "$migrate_out"
-  [[ -s "$token_file" ]] || { frp_server_fail_after_mutation FILE_COMMIT_FAILED "FRP server token is missing after migration"; return 1; }
-  chmod 600 "$token_file"
+  if [[ ! -s "$token_file" ]] || ! chmod 600 "$token_file"; then
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "FRP server token is missing after migration"
+    return 1
+  fi
 
   toml_backup=""
   if [[ -f "$frps_toml" ]]; then
     toml_backup="${backups_dir}/frps.toml.pre-install"
-    cp "$frps_toml" "$toml_backup"
-    chmod 600 "$toml_backup"
+    if ! install -m 0600 "$frps_toml" "$toml_backup" || ! cmp -s "$frps_toml" "$toml_backup"; then
+      frp_server_fail_after_mutation FILE_COMMIT_FAILED "frps.toml could not be backed up"
+      return 1
+    fi
   fi
 
-  write_frps_toml "$frps_toml"
+  if ! write_frps_toml "$frps_toml"; then
+    frp_server_fail_after_mutation STAGING_FAILED "frps.toml could not be written"
+    return 1
+  fi
   "$(frp_server_fs /usr/local/bin/frps)" verify -c "$frps_toml" || {
     frp_server_fail_after_mutation STAGING_FAILED "generated frps.toml failed verification"
     return 1
@@ -2897,7 +2974,10 @@ frp_server_main() {
     frp_server_fail_after_mutation STAGING_FAILED "the Server configuration cannot be taken over; the reason is above"
     return 1
   }
-  pki_out="$(frp_ensure_server_pki)"
+  if ! pki_out="$(frp_ensure_server_pki)"; then
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "the certificates of the Server could not be prepared; the reason is above."
+    return 1
+  fi
   CA_FINGERPRINT=""
   PKI_ACTION=""
   while IFS= read -r line; do
@@ -2912,18 +2992,27 @@ frp_server_main() {
   REGISTRY_ACTION=""
   MIGRATED_CLIENTS="0"
   PRESERVED_PORTS="0"
-  # Prefer new derived inventory path; migrate literal registry.json once when present.
-  if [[ ! -f "$registry_file" && -f "$legacy_registry" ]]; then
-    mkdir -p "$(dirname "$registry_file")"
-    cp -a "$legacy_registry" "$registry_file"
-    chmod 600 "$registry_file"
+  # The registry.json of 2.3 becomes the inventory once, by the rule of the update path.
+  if ! python3 - "$BASE_DIR/lib" "$(frp_server_fs /)" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from drlink_upgrade_reconcile import take_over_legacy_inventory
+take_over_legacy_inventory(sys.argv[2])
+PY
+  then
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "registry.json of the previous version could not be taken over"
+    return 1
   fi
-  registry_out="$(python3 "$BASE_DIR/server/migrate_token.py" init-registry \
+  if ! registry_out="$(python3 "$BASE_DIR/server/migrate_token.py" init-registry \
     --registry "$registry_file" \
     --ports "$ACTIVE_PORTS" \
     --port-start "$FRP_PORT_START" \
     --port-end "$FRP_PORT_END" \
-    --allocator-port "$FRP_ALLOCATOR_PORT")"
+    --allocator-port "$FRP_ALLOCATOR_PORT")"; then
+    echo "ERROR: ${registry_file} cannot be used. Restore it from a backup: sudo drlink system restore <PATH>" >&2
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "the inventory of the Managed Hosts could not be read or created"
+    return 1
+  fi
   while IFS= read -r line; do
     case "$line" in
       REGISTRY_ACTION=*|MIGRATED_CLIENTS=*|PRESERVED_PORTS=*)
@@ -2931,8 +3020,10 @@ frp_server_main() {
         ;;
     esac
   done <<< "$registry_out"
-  [[ -f "$registry_file" ]] || { frp_server_fail_after_mutation FILE_COMMIT_FAILED "client-inventory.json is missing"; return 1; }
-  chmod 600 "$registry_file"
+  if [[ ! -f "$registry_file" ]] || ! chmod 600 "$registry_file"; then
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "client-inventory.json is missing"
+    return 1
+  fi
 
   # Initialize SQLite control plane (authoritative). Obsolete JSON policy stores
   # are not created on fresh installs.
@@ -3006,8 +3097,7 @@ PY
 
   # Ensure Controlled Egress listen keys exist on upgrades without reintroducing
   # obsolete egress-control.json authority paths.
-  if [[ -f "$(frp_server_fs /etc/drlink/config.json)" ]]; then
-    python3 - "$(frp_server_fs /etc/drlink/config.json)" <<'PY' || true
+  if [[ -f "$(frp_server_fs /etc/drlink/config.json)" ]] && ! python3 - "$(frp_server_fs /etc/drlink/config.json)" <<'PY'
 import json, sys, tempfile, os
 from pathlib import Path
 path = Path(sys.argv[1])
@@ -3053,6 +3143,9 @@ if changed:
             except OSError:
                 pass
 PY
+  then
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "config.json could not be brought to this version"
+    return 1
   fi
 
   # Obsolete access-control / service-profiles / egress-control JSON stores are
@@ -3090,11 +3183,14 @@ PY
       frp_server_fail_after_mutation SERVICE_START_FAILED "drlink-frontend still runs and keeps its port; the previous configuration was restored."
       return 1
     fi
-    rm -f "$unit_frontend" "$frontend_conf"
+    if ! rm -f "$unit_frontend" "$frontend_conf"; then
+      frp_server_fail_after_mutation FILE_COMMIT_FAILED "the files of drlink-frontend could not be removed"
+      return 1
+    fi
   fi
 
   local need_frps_restart=0 need_alloc_restart=0 need_access_restart=0 need_egress_restart=0 need_tcp_egress_restart=0 need_frontend_restart=0
-  if [[ "$existing_install" != "1" ]]; then
+  if [[ "$existing_install" != "1" || "$unfinished_run" == "1" ]]; then
     need_frps_restart=1
     need_alloc_restart=1
     need_access_restart=1
@@ -3199,9 +3295,21 @@ PY
         need_frontend_restart=1
       fi
     fi
+    # A complete installation has its services running, whatever stopped them.
+    ! frp_server_unit_is_down drlink-server || need_frps_restart=1
+    ! frp_server_unit_is_down drlink-allocator || need_alloc_restart=1
+    ! frp_server_unit_is_down drlink-access || need_access_restart=1
+    ! frp_server_unit_is_down drlink-egress || need_egress_restart=1
+    ! frp_server_unit_is_down drlink-tcp-egress || need_tcp_egress_restart=1
+    if frp_mode_is_single443 && frp_server_unit_is_down drlink-frontend; then
+      need_frontend_restart=1
+    fi
   fi
 
-  frp_server_ensure_sandbox_dirs
+  if ! frp_server_ensure_sandbox_dirs; then
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "the directories and accounts of the services could not be prepared; the reason is above."
+    return 1
+  fi
   frp_server_prepare_mcp_executor
   if ! frp_server_skip_systemd; then
     systemctl daemon-reload || {
@@ -3266,9 +3374,9 @@ PY
       return 1
     fi
   fi
-  if [[ "$existing_install" != "1" || "${FRP_MODE_SWITCH:-0}" == "1" ||
+  if [[ "$existing_install" != "1" || "$unfinished_run" == "1" || "${FRP_MODE_SWITCH:-0}" == "1" ||
         "$(frp_server_mcp_runtime_digest "$lib_dir")" != "$mcp_runtime_before" ]] ||
-      { ! frp_server_skip_systemd && ! frp_server_systemctl is-active --quiet drlink-mcp-bridge; }; then
+      frp_server_unit_is_down drlink-mcp-bridge; then
     need_mcp_restart=1
   fi
   if [[ "$need_mcp_restart" == "1" ]] && ! frp_server_restart_unit drlink-mcp-bridge; then
@@ -3276,35 +3384,26 @@ PY
     return 1
   fi
 
-  if [[ "$need_frps_restart" == "1" ]] || [[ "$existing_install" != "1" ]]; then
-    if ! frp_server_health_frps; then
-      frp_server_fail_after_mutation HEALTH_CHECK_FAILED "frps health check failed; previous semantic configuration restored."
-      return 1
-    fi
+  # "Installation complete" is said of running services, restarted here or not.
+  if ! frp_server_health_frps; then
+    frp_server_fail_after_mutation HEALTH_CHECK_FAILED "frps health check failed; previous semantic configuration restored."
+    return 1
   fi
-  if [[ "$need_alloc_restart" == "1" ]] || [[ "$existing_install" != "1" ]]; then
-    if ! frp_server_health_allocator "$FRP_ALLOCATOR_LISTEN_PORT"; then
-      frp_server_fail_after_mutation HEALTH_CHECK_FAILED "allocator health check failed; previous semantic configuration restored."
-      return 1
-    fi
+  if ! frp_server_health_allocator "$FRP_ALLOCATOR_LISTEN_PORT"; then
+    frp_server_fail_after_mutation HEALTH_CHECK_FAILED "allocator health check failed; previous semantic configuration restored."
+    return 1
   fi
-  if [[ "$need_access_restart" == "1" ]] || [[ "$existing_install" != "1" ]] || [[ "$need_frps_restart" == "1" ]]; then
-    if ! frp_server_health_access; then
-      frp_server_fail_after_mutation HEALTH_CHECK_FAILED "access plugin health check failed; previous semantic configuration restored."
-      return 1
-    fi
+  if ! frp_server_health_access; then
+    frp_server_fail_after_mutation HEALTH_CHECK_FAILED "access plugin health check failed; previous semantic configuration restored."
+    return 1
   fi
-  if [[ "$need_egress_restart" == "1" ]] || [[ "$existing_install" != "1" ]]; then
-    if ! frp_server_health_egress; then
-      frp_server_fail_after_mutation HEALTH_CHECK_FAILED "egress gateway health check failed; previous semantic configuration restored."
-      return 1
-    fi
+  if ! frp_server_health_egress; then
+    frp_server_fail_after_mutation HEALTH_CHECK_FAILED "egress gateway health check failed; previous semantic configuration restored."
+    return 1
   fi
-  if [[ "$need_tcp_egress_restart" == "1" ]] || [[ "$existing_install" != "1" ]]; then
-    if ! frp_server_health_tcp_egress; then
-      frp_server_fail_after_mutation HEALTH_CHECK_FAILED "Fixed TCP relay health check failed; previous semantic configuration restored."
-      return 1
-    fi
+  if ! frp_server_health_tcp_egress; then
+    frp_server_fail_after_mutation HEALTH_CHECK_FAILED "Fixed TCP relay health check failed; previous semantic configuration restored."
+    return 1
   fi
   if frp_mode_is_single443; then
     if ! frp_server_health_frontend; then
@@ -3329,9 +3428,17 @@ PY
   frp_infer_expected_source_ref
   frp_infer_expected_source_ref_from_git_source "$BASE_DIR"
   frp_infer_expected_source_from_release_manifest "$BASE_DIR"
-  frp_write_version_file "$(frp_server_fs /etc/drlink/version)"
-  frp_txn_clear server
-  frp_prune_backup_dirs "$backups_dir" "$FRP_BACKUP_KEEP"
+  if ! frp_write_version_file "$(frp_server_fs /etc/drlink/version)"; then
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "the installed version could not be recorded"
+    return 1
+  fi
+  if ! frp_txn_clear server; then
+    echo "ERROR: the installation record could not be closed; run the installer again." >&2
+    frp_emit_failure_class RECOVERY_REQUIRED
+    frp_server_end_tmp
+    return 1
+  fi
+  frp_prune_backup_dirs "$backups_dir" "$FRP_BACKUP_KEEP" || true
   frp_server_end_tmp
   FRP_INSTALL_SNAPSHOT=""
 

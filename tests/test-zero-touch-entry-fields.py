@@ -241,6 +241,43 @@ esac''')
             choices = run('entry_linux_python_package rocky 8; printf " "; entry_linux_python_package rocky 9')
             self.assertEqual(choices.stdout, 'python39 python3')
 
+    def test_macos_runtime_of_an_earlier_release_is_replaced(self):
+        """A higher pin replaces the runtime this product installed, and nothing else."""
+        new_python = '#!/bin/bash\n[[ "$*" != *os.rename* ]] || { [[ ! -e "${@: -1}" ]] && exec mv "${@: -2:1}" "${@: -1}"; }\n'
+        for record, replaced in (('ab' * 32, True), ('tampered', False), (zt.MACOS_RUNTIME_SHA256, False)):
+            with self.subTest(record=record), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp) / 'state'
+                runtime = base / 'runtime/python'
+                (runtime / 'bin').mkdir(parents=True)
+                (runtime / 'bin/python3.11').write_text('#!/bin/sh\nexit 1\n')
+                (runtime / 'bin/python3.11').chmod(0o755)
+                (runtime / 'bin/python3').symlink_to('python3.11')
+                (runtime / '.drlink-runtime-sha256').write_text(record + '\n')
+                for path in (base, base / 'runtime', runtime, runtime / 'bin'):
+                    path.chmod(0o755)
+                fresh = Path(temp) / 'fresh/python/bin'
+                fresh.mkdir(parents=True)
+                (fresh / 'python3.11').write_text(new_python)
+                (fresh / 'python3.11').chmod(0o755)
+                (fresh / 'python3').symlink_to('python3.11')
+                script = zt._entry_posix_runtime_setup() + r'''
+entry_os=Darwin
+uname() { [[ "$1" != -m ]] || echo arm64; }
+stat() { command stat -c '%u %a' "${@: -1}"; }
+shasum() { echo "''' + zt.MACOS_RUNTIME_SHA256 + r'''  archive"; }
+curl() { :; }
+tar() { cp -R "$TEST_ROOT/fresh/python" "${@: -1}/"; }
+entry_macos_install_python "$TEST_ROOT/state" "$TEST_ROOT"
+'''
+                run = subprocess.run(['bash', '-c', script], env=dict(os.environ, TEST_ROOT=temp),
+                                     capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode == 0, replaced, run.stderr)
+                self.assertEqual('refusing replacement' in run.stderr, not replaced)
+                self.assertEqual((runtime / 'bin/python3.11').read_text() == new_python, replaced)
+                self.assertEqual((runtime / '.drlink-runtime-sha256').read_text().strip(),
+                                 zt.MACOS_RUNTIME_SHA256 if replaced else record)
+                self.assertEqual([path.name for path in (base / 'runtime').iterdir()], ['python'])
+
     @unittest.skipUnless(sys.platform == 'darwin' and __import__('platform').machine() == 'arm64',
                          'native Apple Silicon runtime qualification')
     def test_native_macos_managed_runtime(self):

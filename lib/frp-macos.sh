@@ -247,7 +247,7 @@ PY
 # when no compatible interpreter is available. Use it for every installed
 # execution surface without changing the system Python or shell startup files.
 frp_macos_managed_python() {
-  local root runtime bin marker dir meta owner mode expected_uid=0
+  local root runtime bin marker dir meta owner mode real expected_uid=0
   root="$(frp_macos_fs /etc/frp)"
   runtime="$root/runtime/python"
   bin="$runtime/bin/python3"
@@ -256,8 +256,9 @@ frp_macos_managed_python() {
     expected_uid="$(id -u)"
   fi
   [[ -f "$marker" && -x "$bin" && -L "$bin" ]] || return 1
-  [[ "$(readlink "$bin")" == python3.11 ]] || return 1
-  for dir in "$root" "$root/runtime" "$runtime" "$runtime/bin" "$runtime/bin/python3.11" "$marker"; do
+  real="$(readlink "$bin")"
+  [[ "$real" =~ ^python3\.[0-9]+$ ]] || return 1
+  for dir in "$root" "$root/runtime" "$runtime" "$runtime/bin" "$runtime/bin/$real" "$marker"; do
     [[ -e "$dir" && ! -L "$dir" ]] || return 1
     meta="$(stat -c '%u %a' "$dir" 2>/dev/null)" ||
       meta="$(stat -f '%u %Lp' "$dir" 2>/dev/null)" || return 1
@@ -265,8 +266,10 @@ frp_macos_managed_python() {
     [[ "$owner" == "$expected_uid" && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
     (( (8#$mode & 022) == 0 )) || return 1
   done
-  [[ "$(cat "$marker")" == e1b27b6f634cf9c01722ebae87be0b08c98a21e5b123edbdf3a0e7bf4b57e0ee ]] || return 1
-  "$bin" -I -c 'import sys,ssl,sqlite3,hashlib; sys.exit(0 if sys.version_info[:3] == (3,11,18) else 1)' >/dev/null 2>&1 || return 1
+  # Any release of this product: the archive was checked when it was installed,
+  # and an update keeps the runtime of the release before it.
+  [[ "$(cat "$marker")" =~ ^[0-9a-f]{64}$ ]] || return 1
+  "$bin" -I -c 'import sys,ssl,sqlite3,hashlib; sys.exit(0 if sys.version_info >= (3,7) else 1)' >/dev/null 2>&1 || return 1
   printf '%s' "$bin"
 }
 
@@ -452,8 +455,29 @@ frp_macos_launchd_bootstrap() {
 }
 
 frp_macos_launchd_kickstart() {
+  local said
   frp_macos_rotate_logs
-  frp_invoke launchctl kickstart -k "system/${FRP_MACOS_LAUNCHD_LABEL}" >/dev/null 2>&1
+  said="$(frp_invoke launchctl kickstart -k "system/${FRP_MACOS_LAUNCHD_LABEL}" 2>&1)" && return 0
+  echo "ERROR: launchd did not restart the Agent (${FRP_MACOS_LAUNCHD_LABEL}): ${said:-no reason given}" >&2
+  echo "Run: sudo drlink system diagnostics" >&2
+  return 1
+}
+
+# A changed job definition is read only when the job is registered again.
+frp_macos_launchd_reregister() {
+  local i
+  frp_macos_launchd_bootout
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    frp_macos_launchd_running || break
+    sleep 0.2
+  done
+  frp_macos_launchd_bootstrap || return 1
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    ! frp_macos_launchd_running || return 0
+    sleep 0.5
+  done
+  echo "ERROR: launchd registered the Agent again, but it does not run." >&2
+  return 1
 }
 
 frp_macos_launchd_pid() {

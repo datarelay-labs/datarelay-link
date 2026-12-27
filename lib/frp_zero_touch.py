@@ -247,13 +247,6 @@ def shell_quote(value):
     return quoted
 
 
-def bootstrap_hostname(cfg):
-    """Optional Zero-Touch HTTPS entry authority (not public_hostname)."""
-    if not isinstance(cfg, dict):
-        return ''
-    return str(cfg.get('bootstrap_hostname') or cfg.get('public_hostname') or '').strip().lower()
-
-
 
 
 
@@ -418,6 +411,15 @@ entry_macos_python_path() {
   "$bin" -I -c 'import sys,ssl,sqlite3,hashlib; sys.exit(0 if sys.version_info[:3] == (3,11,18) else 1)' >/dev/null 2>&1 || return 1
   printf '%s' "$bin"
 }
+entry_macos_earlier_python() {
+  # The runtime that an earlier release of this product installed: its own
+  # directories and record, only another archive than the one of today.
+  local base="$1" runtime="$1/runtime/python" marker="$1/runtime/python/.drlink-runtime-sha256" sha
+  entry_owned_directory "$base" && entry_owned_directory "$base/runtime" &&
+    entry_owned_directory "$runtime" && [[ -f "$marker" ]] && entry_owned_path "$marker" || return 1
+  sha="$(cat "$marker")"
+  [[ "$sha" =~ ^[0-9a-f]{64}$ && "$sha" != @MACOS_SHA@ ]]
+}
 entry_macos_install_python() (
   local base="$1" scratch="$2" runtime="$1/runtime/python" stage="" archive got runtime_url test_runtime=0
   [[ "$entry_os" == Darwin && "$(uname -m)" == arm64 ]] || {
@@ -431,8 +433,10 @@ entry_macos_install_python() (
   }
   if [[ -e "$runtime" || -L "$runtime" ]]; then
     entry_macos_python_path "$base" >/dev/null && return 0
-    echo "ERROR: existing managed Python runtime is invalid; refusing replacement" >&2
-    return 1
+    entry_macos_earlier_python "$base" || {
+      echo "ERROR: existing managed Python runtime is invalid; refusing replacement" >&2
+      return 1
+    }
   fi
   stage="$(mktemp -d "$base/runtime/.python-install.XXXXXX")" || return 1
   trap 'rm -rf "$stage"' EXIT
@@ -462,8 +466,14 @@ entry_macos_install_python() (
   "$stage/python/bin/python3" -I -c 'import sys,ssl,sqlite3,hashlib; sys.exit(0 if sys.version_info[:3] == (3,11,18) else 1)' || return 1
   printf '%s\n' @MACOS_SHA@ >"$stage/python/.drlink-runtime-sha256" || return 1
   # rename never merges into an existing directory. A concurrent successful
-  # install can be reused, but no partial or unknown runtime is executed.
+  # install can be reused, but no partial or unknown runtime is executed. An
+  # earlier runtime steps aside only now, and comes back if the new one cannot
+  # take its place.
+  if entry_macos_earlier_python "$base"; then
+    mv "$runtime" "$stage/earlier" || return 1
+  fi
   if ! "$stage/python/bin/python3" -I -c 'import os,sys; os.rename(sys.argv[1],sys.argv[2])' "$stage/python" "$runtime"; then
+    [[ ! -d "$stage/earlier" || -e "$runtime" ]] || mv "$stage/earlier" "$runtime"
     entry_macos_python_path "$base" >/dev/null || return 1
   fi
   entry_macos_python_path "$base" >/dev/null || return 1

@@ -190,6 +190,10 @@ def _validate_zero_touch_pair(ticket_rec, enroll_rec, ticket_path, enroll_path, 
     if len(duplicates) > 1:
         return 'enrollment is paired to multiple bootstrap tickets'
     if enroll_rec is None:
+        # A finished ticket needs nothing of its record any more; it is what an
+        # interrupted deletion of an earlier version left.
+        if normalize_state(ticket_rec, int(time.time())) in TERMINAL_STATES:
+            return None
         return 'bootstrap ticket points to missing enrollment record'
     if not isinstance(enroll_rec, dict):
         return 'paired enrollment record is malformed'
@@ -413,29 +417,44 @@ def _delete_targets(row):
     _commit_staged_deletes(staged)
 
 
+def _tombstones(enrollments_dir, bootstrap_dir):
+    folders = [Path(enrollments_dir)] if enrollments_dir else []
+    if bootstrap_dir:
+        folders += [Path(bootstrap_dir), Path(bootstrap_dir) / 'handles', Path(bootstrap_dir) / 'entry-locators']
+    return [path for folder in folders if folder.is_dir() for path in folder.glob('*.json.purging')]
+
+
+def _rest_of_interrupted_delete(tombstone, bootstrap_dir):
+    """Live records of the same enrollment, when a deletion ended between its renames."""
+    original = tombstone.with_suffix('')
+    if original.exists() or not bootstrap_dir:
+        return []
+    rec = _load_json(tombstone)
+    if tombstone.parent == Path(bootstrap_dir):
+        tickets = [(None, rec)]
+    else:
+        eid = original.stem.lower()
+        tickets = [(path, ticket) for path in Path(bootstrap_dir).glob('*.json')
+                   for ticket in (_load_json(path),)
+                   if isinstance(ticket, dict) and str(ticket.get('enrollment_id') or '').strip().lower() == eid]
+    rest = []
+    for path, ticket in tickets:
+        rest += [routing_index_for_record(bootstrap_dir, ticket if isinstance(ticket, dict) else None), path]
+    return [path for path in rest if path is not None]
+
+
 def reconcile_stale_tombstones(enrollments_dir, bootstrap_dir):
-    """Unlink leftover *.json.purging tombstones from prior GC failures."""
+    """Finish deletions that ended early: the rest of the pair first, its tombstone last."""
     removed = 0
-    for base in (enrollments_dir, bootstrap_dir):
-        base = Path(base) if base else None
-        if base is None or not base.is_dir():
-            continue
-        for path in base.glob('*.json.purging'):
-            try:
-                if path.exists():
-                    path.unlink()
-                    removed += 1
-            except OSError:
-                pass
-        handles = base / 'handles'
-        if handles.is_dir():
-            for path in handles.glob('*.json.purging'):
-                try:
-                    if path.exists():
-                        path.unlink()
-                        removed += 1
-                except OSError:
-                    pass
+    for tombstone in _tombstones(enrollments_dir, bootstrap_dir):
+        try:
+            if tombstone.parent.name not in ('handles', 'entry-locators'):
+                for path in _rest_of_interrupted_delete(tombstone, bootstrap_dir):
+                    path.unlink(missing_ok=True)
+            tombstone.unlink()
+            removed += 1
+        except OSError:
+            pass
     return removed
 
 
@@ -645,11 +664,7 @@ def run_retention_cleanup(
     if not needs_lock:
         # Still need the lock briefly if tombstones may exist; cheap path:
         # attempt tombstone GC under the lock only when any .purging is present.
-        for base in (enrollments_dir, bootstrap_dir):
-            base = Path(base) if base else None
-            if base is not None and base.is_dir() and any(base.glob('*.json.purging')):
-                needs_lock = True
-                break
+        needs_lock = bool(_tombstones(enrollments_dir, bootstrap_dir))
     if not needs_lock:
         return {'purged': 0, 'skipped_pairs': 0}
     lock_fd = _registry_lock(registry_file)
