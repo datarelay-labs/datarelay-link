@@ -142,9 +142,12 @@ def reconcile_once(root: Optional[str] = None) -> dict:
         # A crashed Apply has released its process lock, but its transaction
         # may still own an unresolved Server generation. Do not let the worker
         # restart or reproject it before explicit authenticated recovery.
-        for name, reason in (("apply-pending.json", "pending Apply recovery"),
-                             ("enroll-pending.json", "pending enrollment recovery")):
+        for name, reason, recovery in (
+                ("apply-pending.json", "pending Apply recovery", "sudo drlink system synchronize"),
+                ("enroll-pending.json", "pending enrollment recovery", "the same installation command as before")):
             if os.path.lexists(lock.with_name(name)):
+                _say("the Agent waits and shows as disconnected on the Server: %s (%s). Complete it with: %s"
+                     % (reason, lock.with_name(name), recovery))
                 return {"status": "DEFERRED", "updated": 0, "reason": reason}
         return _reconcile_once(root)
 

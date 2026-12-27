@@ -2,6 +2,42 @@
 set -euo pipefail
 
 _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# A software rollback that was cut off (power failure, kill) comes before anything else, and before any
+# library is loaded: the installed files may be of two releases. Its record names the complete copy of the
+# release that ran before it, and the recovery runs from that copy.
+_rollback_record="${FRP_SERVER_TEST_ROOT:-}/var/lib/drlink/server-update-pending.json"
+if [[ -r "$_rollback_record" ]]; then
+  _rollback_copy="$(python3 - "$_rollback_record" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        record = json.load(stream)
+except (OSError, ValueError):
+    raise SystemExit(0)  # an unreadable record is refused by the ordinary check below
+if isinstance(record, dict) and record.get("operation") == "software-rollback":
+    print(record.get("snapshot_path") or "unknown")
+PY
+)"
+  if [[ -n "$_rollback_copy" && " $* " != *" --help "* && " $* " != *" -h "* ]]; then
+    if [[ " $* " != *" --rollback "* ]]; then
+      echo "ERROR: RECOVERY_REQUIRED: a software rollback was interrupted. Run: drlink system update rollback" >&2
+      echo "It returns to the release that ran before the rollback. Nothing was changed now." >&2
+      exit 1
+    fi
+    [[ ${EUID} -eq 0 || -n "${FRP_SERVER_TEST_ROOT:-}" ]] || { echo "ERROR: run with sudo" >&2; exit 1; }
+    _rollback_module="$_rollback_copy/files/usr/local/lib/drlink/frp_software_rollback.py"
+    if [[ ! -f "$_rollback_module" ]]; then
+      echo "ERROR: RECOVERY_REQUIRED: the stored release of the interrupted rollback is missing: $_rollback_copy" >&2
+      echo "Create a support bundle with: drlink system support-bundle" >&2
+      exit 1
+    fi
+    if [[ " $* " == *" --check "* || " $* " == *" --dry-run "* ]]; then
+      exec python3 "$_rollback_module" --check
+    fi
+    exec python3 "$_rollback_module"
+  fi
+fi
 if [[ -f "${_SCRIPT_DIR}/../lib/frp-common.sh" ]]; then
   # shellcheck source=../lib/frp-common.sh
   . "${_SCRIPT_DIR}/../lib/frp-common.sh"
@@ -160,12 +196,24 @@ for url in "$sums_url" "$bundle_url"; do
   esac
 done
 
-echo "Downloading release checksum metadata..."
-curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 -o "$sums" "$sums_url" || {
-  echo "ERROR: release checksum metadata is unavailable for channel ${FRP_RESOLVED_RELEASE_CHANNEL}, source ${FRP_RESOLVED_SOURCE_REF}." >&2
-  echo "No update changes were applied. Retry drlink system update product after verified artifacts for this release are available." >&2
-  exit 1
+# The limits of an installation: a slow connection may take an hour, one that stands still ends after a minute.
+frp_update_download() {
+  local dest="$1" url="$2" what="$3" rc=0
+  curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 \
+    --max-time 3600 --speed-limit 1024 --speed-time 60 -o "$dest" "$url" || rc=$?
+  [[ "$rc" != 0 ]] || return 0
+  if [[ "$rc" == 28 ]]; then
+    echo "ERROR: the download of the ${what} did not finish: the connection is too slow or stands still." >&2
+    echo "No update changes were applied. Check the connection to ${url%%/*}//$(printf '%s' "${url#*//}" | cut -d/ -f1), then run drlink system update product again." >&2
+  else
+    echo "ERROR: the ${what} is unavailable for channel ${FRP_RESOLVED_RELEASE_CHANNEL}, source ${FRP_RESOLVED_SOURCE_REF}." >&2
+    echo "No update changes were applied. Retry drlink system update product after verified artifacts for this release are available." >&2
+  fi
+  return 1
 }
+
+echo "Downloading release checksum metadata..."
+frp_update_download "$sums" "$sums_url" "release checksum metadata" || exit 1
 frp_verify_release_signature "$sums" "${sums_url}.sig" "$tmp" || exit 1
 expected="$(frp_sha256sum_entry "$sums" dist/bootstrap-server.sh 2>/dev/null || true)"
 if [[ -z "$expected" ]]; then
@@ -174,11 +222,7 @@ if [[ -z "$expected" ]]; then
 fi
 
 echo "Downloading server project update bundle..."
-curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 -o "$bundle" "$bundle_url" || {
-  echo "ERROR: the verified product update artifact is unavailable for channel ${FRP_RESOLVED_RELEASE_CHANNEL}, source ${FRP_RESOLVED_SOURCE_REF}." >&2
-  echo "No update changes were applied. Retry drlink system update product after verified artifacts for this release are available." >&2
-  exit 1
-}
+frp_update_download "$bundle" "$bundle_url" "verified product update artifact" || exit 1
 frp_verify_sha256 "$expected" "$bundle" >/dev/null || {
   echo "ERROR: downloaded server project update failed SHA256 verification" >&2
   exit 1

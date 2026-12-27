@@ -544,7 +544,11 @@ has `Get-History` and `Clear-Host`.
 Software rollback (Server only) returns a host to the release it ran before its
 last successful `system update product`. `system update check-rollback` is read-only
 and prints the running release, the return release, the snapshot, the services that
-would restart, and the configuration and state scope. `system update rollback`
+would restart, and the configuration and state scope. Settings that you changed after
+the update stay (`SETTINGS_KEPT`), because the control database that refers to them
+stays; only what the update itself wrote returns (`SETTINGS_RETURNED`). The returned
+release writes its frontend configuration anew for the certificates and published
+names of now. `system update rollback`
 prints the same pre-check, then asks `y/N`; anything other than `y`, including EOF,
 changes nothing. Before any service is stopped it confirms the snapshot integrity,
 host identity, the execution security floor, configuration and state compatibility,
@@ -552,7 +556,11 @@ and the live approval generation; if any of them cannot be confirmed it refuses 
 changes nothing. Approvals, withdrawals, enrollments and other runtime state are
 never restored, so an older snapshot cannot revive a withdrawn permission. If the
 return fails the running release is recovered and the command reports FAIL (exit 3);
-if recovery also fails it reports the actual state and exits 4. The rollback point is
+if recovery also fails it reports the actual state and exits 4. Ctrl-C, a lost session
+or a stop request during the change counts as a failure: the running release is
+recovered. After a power failure in that moment, diagnostics report an interrupted
+software rollback and updates and restores are refused; `system update rollback`
+then returns to the release that ran before it. The rollback point is
 single-use and covers only the immediately preceding successful update: it is not an
 arbitrary-version or archive recovery, it does not change `system restore`, and it is
 different from `system rollback <REVISION>`, which rolls back configuration.
@@ -565,6 +573,11 @@ passphrase (AES-256; a changed file is refused before anything is read from it).
 Validate and restore ask for the passphrase; nobody can open the file without it.
 A scheduled backup names a file that only root can read in
 `DRLINK_BACKUP_PASSPHRASE_FILE`.
+The review names access that a restore gives back: Managed Hosts that were removed or
+revoked since the backup, enrollment codes that were used, revoked or deleted, and
+policy that becomes wider. When that changes while the question is open, the restore
+stops without a change. The audit and connection records of this Server stay as they
+are; only a Server without records takes those of the backup.
 After restore inspect `show status` and `system diagnostics`. Preserve the archive
 and error evidence if restore or rollback fails before attempting further recovery.
 After replacement, backup-time host presence and proxy health require fresh

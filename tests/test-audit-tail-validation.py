@@ -50,5 +50,17 @@ class AuditTailValidation(unittest.TestCase):
         self.assertIn('fixture.event', result.stdout)
 
 
+    def test_a_result_is_shown_only_when_the_record_has_one(self):
+        source = (ROOT / 'tools/frpctl').read_text()
+        body = 'def _result(rec):' + source.split('def _result(rec):', 1)[1].split('\nif not filtered:', 1)[0]
+        names = {}
+        exec(body, names)
+        for record, expected in (({'event': 'enrollment.bulk_failed', 'details': {'created': 3}}, 'failure'),
+                                 ({'event': 'restore.failed'}, 'failure'), ({'event': 'x', 'error': 'no'}, 'error'),
+                                 ({'event': 'fixture.event'}, '-'), ({'event': 'x', 'result': 'success'}, 'success')):
+            with self.subTest(record=record):
+                self.assertEqual(names['_result'](record), expected)
+
+
 if __name__ == '__main__':
     unittest.main()

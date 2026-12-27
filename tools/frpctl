@@ -344,23 +344,44 @@ frpctl_find_cmd() {
 
 frpctl_sanitize_backend_stream() {
   # Rewrite backend argparse / frp-* tool leaks into product-owned wording, line by line as they come.
+  # Only the names of real tools: a Managed Host or a group may be called frp-gw1.
   local line
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" =~ [Ff][Rr][Pp]-[A-Za-z0-9_-] || "$line" =~ ^[[:space:]]*\[?--[A-Za-z0-9_-] ]]; then
       line="$(python3 -c '
-import re, sys
+import os, re, sys
 line = sys.argv[1]
+tools = {name.partition(".")[0] for folder in sys.argv[2:] if os.path.isdir(folder)
+         for name in os.listdir(folder) if name.startswith("frp-")}
 if (re.match(r"(?i)^\s*usage:\s*frp-", line)
         or re.search(r"(?i)\bfrp-[a-z0-9_-]+\b.*\berror:\s*argument\b", line)):
     print("Command failed. Run help for Data Relay Link usage.")
 elif not re.match(r"(?i)^\s*(\[--[a-z0-9_-]+|--[a-z0-9_-]+\s)", line):  # an argparse option remnant is dropped
-    line = re.sub(r"(?i)\bfrp-[a-z0-9_-]+\b", "backend tool", line)
+    line = re.sub(r"(?i)(?<![\w-])frp-[a-z0-9_-]+(?![\w-])",
+                  lambda m: "backend tool" if m.group(0).lower() in tools else m.group(0), line)
     print(re.sub(r"(?i)usage:\s*backend tool", "usage: drlink", line))
-' "$line")"
+' "$line" "${_FRPCTL_DIR}" "${FRP_CTL_BIN_DIR:-}")"
       [[ -n "$line" ]] || continue
     fi
     printf '%s\n' "$line"
   done
+}
+
+# An empty name (an unset variable in a script) is not the command without a name, which lists everything.
+frpctl_require_name() {
+  [[ -z "${2//[[:space:]]/}" ]] || return 0
+  echo "ERROR: the $1 name or ID is empty. No changes were applied." >&2
+  _FRP_CTL_RC=2
+  return 1
+}
+
+frpctl_interrupted() {
+  # Backends that say themselves what Ctrl-C left behind need no second message.
+  if [[ "${_FRPCTL_SAYS_INTERRUPT:-0}" != "1" ]]; then
+    printf '\nInterrupted. The command may have done a part of its work. See the current state: %s show status\n' \
+      "$FRP_CTL_CMD_NAME" >&2
+  fi
+  exit 130
 }
 
 frpctl_run() {
@@ -924,16 +945,20 @@ frpctl_nav_workflow() {
       [[ -n "$value" ]] || return 0
       frpctl_dispatch system diff "$id" "$value"
       ;;
-    revoke_enrollment)
-      id="$(frpctl_nav_prompt_id "Enrollment ID: ")" || return 1
-      frpctl_dispatch unset enrollment "$id" || true
-      ;;
-    delete_enrollment)
-      id="$(frpctl_nav_prompt_id "Enrollment ID: ")" || return 1
+    revoke_enrollment | delete_enrollment)
+      id="$(frpctl_nav_prompt_id "Enrollment ID (? help, 0 cancels): " true)" || return 1
+      if [[ -z "$id" ]]; then
+        echo "Cancelled. No changes were applied."
+        return 0
+      fi
       frpctl_dispatch unset enrollment "$id" || true
       ;;
     restore_backup)
       path="$(frpctl_select_backup_archive)" || return 1
+      if [[ -z "$path" ]]; then
+        echo "Cancelled. No changes were applied."
+        return 0
+      fi
       frpctl_dispatch system restore "$path" || true
       ;;
     help) frpctl_menu_commands ;;
@@ -1636,7 +1661,8 @@ frpctl_restore_backup_dir() {
   fi
 }
 
-# Read-only preflight for system restore. Prints operator summary.
+# Read-only preflight for system restore. Prints operator summary, and the digest of
+# the access impact it showed to file descriptor 3.
 # Exit 0 = ok to confirm/continue, 2 = version mismatch / refuse, 1 = other error.
 frpctl_restore_preflight() {
   local archive="$1" withdraw="${2:-0}"
@@ -1755,6 +1781,7 @@ if restore_mod is None:
 if restore_mod is not None:
     tmp = None
     try:
+        restore_mod.end_on_signal()
         tmp, extracted = restore_mod.validate_to_temp(archive, require_semantic=True)
         withdraw=sys.argv[4]=="1"
         if restore_mod.assert_execution_restore_floor(root,extracted,withdraw=withdraw):
@@ -1780,6 +1807,14 @@ if restore_mod is not None:
         else:
             print("Access security impact: no broadening or DENY ALL outage detected.")
             print()
+        try:
+            os.write(3, restore_mod.impact_digest(impact).encode("ascii"))
+        except OSError:
+            print("The review could not be recorded.", file=sys.stderr)
+            raise SystemExit(1)
+    except KeyboardInterrupt:
+        print("\nInterrupted. No changes were applied.", file=sys.stderr)
+        raise SystemExit(130)
     except Exception as exc:
         print("ERROR: restore preflight failed: %s" % exc, file=sys.stderr)
         print("No changes were applied.", file=sys.stderr)
@@ -1790,14 +1825,13 @@ if restore_mod is not None:
 PY
 }
 
+# Prints the chosen path, or nothing after a cancel. The list goes to the terminal, not into the answer.
 frpctl_select_backup_archive() {
   local backup_dir choice path idx=0
   local -a archives=()
   local -a labels=()
   backup_dir="$(frpctl_restore_backup_dir)"
-  echo
-  echo "Available backups"
-  echo
+  { echo; echo "Available backups"; echo; } >&2
   if [[ -d "$backup_dir" ]]; then
     while IFS= read -r path; do
       [[ -n "$path" ]] || continue
@@ -1843,7 +1877,7 @@ PY
   if ((${#labels[@]} > 0)); then
     for path in ${labels[@]+"${labels[@]}"}; do
       idx=$((idx + 1))
-      python3 - "$idx" "$path" <<'PY'
+      python3 - "$idx" "$path" >&2 <<'PY'
 import sys
 idx, row = sys.argv[1], sys.argv[2]
 parts = row.split("\t")
@@ -1860,29 +1894,20 @@ print()
 PY
     done
   else
-    echo "(no backups found in ${backup_dir})"
-    echo
+    { echo "(no backups found in ${backup_dir})"; echo; } >&2
   fi
   local enter_idx=$((idx + 1))
   local back_idx=$((idx + 2))
-  echo "${enter_idx}) Enter another path"
-  echo "${back_idx}) Back"
-  echo
+  { echo "${enter_idx}) Enter another path"; echo "${back_idx}) Back"; echo; } >&2
   choice="$(frpctl_read_menu "$back_idx" Back "Select backup: " "")" || return 1
-  if [[ "$choice" == "$back_idx" || "$choice" == "q" || "$choice" == "Q" ]]; then
-    return 1
-  fi
   if [[ "$choice" == "$enter_idx" ]]; then
-    path="$(frpctl_nav_prompt_id "Backup path: ")" || return 1
-    printf '%s' "$path"
-    return 0
+    frpctl_nav_prompt_id "Backup path (? help, 0 cancels): " true
+    return $?
   fi
   if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= idx )); then
     printf '%s' "${archives[$((choice - 1))]}"
-    return 0
   fi
-  echo "Cancelled."
-  return 1
+  return 0
 }
 
 frpctl_confirm_restore() {
@@ -1894,10 +1919,10 @@ frpctl_confirm_restore() {
     echo "No changes were applied." >&2
     return 1
   fi
-  frpctl_restore_preflight "$archive" "$withdraw"
-  local rc=$?
-  if [[ "$rc" -eq 2 ]]; then
-    return 2
+  local rc=0
+  { _FRPCTL_RESTORE_REVIEWED="$(frpctl_restore_preflight "$archive" "$withdraw" 3>&1 >&4)" || rc=$?; } 4>&1
+  if [[ "$rc" -eq 2 || "$rc" -eq 130 ]]; then
+    return "$rc"
   fi
   if [[ "$rc" -ne 0 ]]; then
     return 1
@@ -2203,9 +2228,9 @@ def _result(rec):
             return str(val)
     if rec.get("error"):
         return "error"
-    if details.get("error") or str(rec.get("event") or "").endswith(".failed"):
+    if details.get("error") or str(rec.get("event") or "").endswith((".failed", "_failed")):
         return "failure"
-    return "success"
+    return "-"  # the record does not say
 
 if not filtered:
     print("(no matching audit events)" if available_feeds else "(no audit log)")
@@ -2519,6 +2544,7 @@ frpctl_dispatch_canonical() {
     show_groups) frpctl_require_server || return 1; frpctl_invoke frp-groups ;;
     show_group)
       frpctl_require_server || return 1
+      frpctl_require_name "Managed Host Group" "$(frpctl_json_get "$result" group)" || return 0
       frpctl_invoke frp-groups "$(frpctl_json_get "$result" group)"
       ;;
     context_help)
@@ -2527,7 +2553,11 @@ frpctl_dispatch_canonical() {
       echo
       ;;
     show_enrollments) frpctl_require_server || return 1; frpctl_invoke frp-enrollments ;;
-    show_enrollment) frpctl_require_server || return 1; frpctl_invoke frp-enrollments "$(frpctl_json_get "$result" id)" ;;
+    show_enrollment)
+      frpctl_require_server || return 1
+      frpctl_require_name "Enrollment" "$(frpctl_json_get "$result" id)" || return 0
+      frpctl_invoke frp-enrollments "$(frpctl_json_get "$result" id)"
+      ;;
     show_audit)
       frpctl_require_server || return 1
       frpctl_load_passthrough "$result"
@@ -2754,11 +2784,12 @@ frpctl_dispatch_canonical() {
       fi
       # Product-owned interactive confirmation already completed. Pass --yes so
       # frp-restore's authoritative security-impact gate does not double-prompt;
-      # it still recalculates against live state immediately before cutover.
+      # it still recalculates against live state immediately before cutover, and
+      # refuses when that is no longer what was reviewed here.
       if [[ "$_restore_withdraw" == "1" ]]; then
-        frpctl_run frp-restore --yes --withdraw-execution "$_restore_path" || _restore_rc=$?
+        frpctl_run frp-restore --yes "--reviewed-impact=${_FRPCTL_RESTORE_REVIEWED}" --withdraw-execution "$_restore_path" || _restore_rc=$?
       else
-        frpctl_run frp-restore --yes "$_restore_path" || _restore_rc=$?
+        frpctl_run frp-restore --yes "--reviewed-impact=${_FRPCTL_RESTORE_REVIEWED}" "$_restore_path" || _restore_rc=$?
       fi
       [[ -z "$_restore_private" ]] || { rm -rf -- "$_restore_private"; trap - EXIT; }
       return "$_restore_rc"
@@ -3262,6 +3293,10 @@ frpctl_main() {
       [[ "$1" != "--approved" ]] || _FRPCTL_APPROVED=1
       _FRPCTL_ROLE="$2"
       _FRPCTL_MATCHED=("${@:3:3}")
+      case "$4" in
+        control_plane | doctor | support_bundle | restore_backup | update_rollback) _FRPCTL_SAYS_INTERRUPT=1 ;;
+      esac
+      trap frpctl_interrupted INT
       shift 5
       frpctl_dispatch "$@"
       ;;

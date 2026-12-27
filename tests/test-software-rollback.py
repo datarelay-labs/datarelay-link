@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -66,7 +67,7 @@ def digest(root):
 class Fixture:
     """A host whose current state is the result of a successful upgrade."""
 
-    def __init__(self, floor_in_snapshot=2, identity=GEN1):
+    def __init__(self, floor_in_snapshot=2, identity=GEN1, before_update=lambda fx: None):
         self.tmp = Path(tempfile.mkdtemp(prefix="frp-sw-rollback."))
         self.root = self.tmp / "root"
         self.backups = self.root / "var/lib/drlink/backups"
@@ -85,6 +86,7 @@ class Fixture:
         conn.close()
         write(self.root / "var/lib/drlink/access-control.json", '{"rules":["kept"]}\n', 0o600)
         write(self.root / "var/lib/drlink/registry.json", '{"clients":{}}\n', 0o600)
+        before_update(self)
         self.snap = self.backups / "project-update-20261221T000000Z"
         self.snap.mkdir()
         frp_install_txn.snapshot(self.root, self.snap)
@@ -141,7 +143,9 @@ class SoftwareRollbackTest(unittest.TestCase):
         self.assertEqual(plan["return_ref"], OLD_HEAD)
         self.assertTrue(plan["snapshot"].endswith("project-update-20261221T000000Z"))
         self.assertIn("drlink-mcp-bridge.service", plan["services"])
-        self.assertIn("etc/drlink/config.json", plan["config_scope"])
+        # The configuration is not replaced as a file: its settings are named one by one.
+        self.assertNotIn("etc/drlink/config.json", plan["config_scope"])
+        self.assertEqual((plan["settings_kept"], plan["settings_returned"]), ([], []))
         self.assertIn("var/lib/drlink/drlink.db", plan["state_preserved"])
         self.assertEqual(digest(self.fx.root), before)
 
@@ -466,6 +470,217 @@ class SoftwareRollbackTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DRLINK_HOST_ROLE_LOCK_FILE": str(lock)}):
             result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True)
         self.assertEqual(result["status"], "ROLLED_BACK")
+
+
+RENDERER = '''
+from pathlib import Path
+def _render_current_frontend_config(base):
+    cert = sorted((base / "var/lib/drlink/web/certs").glob("*.pem"))[-1]
+    return "# %s\\nssl_certificate %%s;\\n" %% cert, 443
+def _validate_frontend_candidate(path, rendered):
+    pass
+def _write_public_file(path, data, mode):
+    Path(path).write_bytes(data)
+'''
+
+
+class RollbackTransactionTest(unittest.TestCase):
+    """One transaction: what stays is reviewed, and a stop at any point leaves one whole release."""
+
+    def setUp(self):
+        patcher = mock.patch.object(frp_server_config, "_read_server_execution_config", _fake_read_config)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fixture(self, before_update=lambda fx: None):
+        self.fx = Fixture(before_update=before_update)
+        self.addCleanup(self.fx.cleanup)
+        return self.fx
+
+    def config(self):
+        return json.loads((self.fx.root / "etc/drlink/config.json").read_text())
+
+    def set_config(self, **changes):
+        write(self.fx.root / "etc/drlink/config.json", json.dumps(dict(self.config(), **changes)))
+
+    def apply(self):
+        return rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
+
+    def assert_current_release(self):
+        self.assertEqual((self.fx.root / SW_REL).read_text(), "current release\n")
+        self.assertIn(NEW_HEAD, (self.fx.root / "etc/drlink/version").read_text())
+        self.assertFalse((self.fx.root / rb.PENDING_REL).exists())
+        self.assertEqual(list(self.fx.backups.glob("rollback-pre-*")), [])
+
+    def test_a_signal_during_the_switch_returns_to_the_current_release(self):
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=number):
+                self.fixture().record()
+                before, calls = signal.getsignal(number), []
+
+                def interrupted(*_args, **_kwargs):
+                    calls.append((self.fx.root / rb.PENDING_REL).is_file())
+                    if len(calls) == 1:
+                        os.kill(os.getpid(), number)
+                    return True
+
+                with mock.patch.object(frp_install_txn, "apply_service_states", interrupted):
+                    result = self.apply()
+                self.assertEqual(result["status"], "RECOVERED")
+                self.assertIn(signal.Signals(number).name, result["failure"])
+                self.assertEqual(calls, [True, True], "the record exists while files or services change")
+                self.assert_current_release()
+                self.assertEqual(signal.getsignal(number), before)
+                self.assertEqual(rb.rollback_plan(self.fx.root, self.fx.backups)["return_ref"], OLD_HEAD)
+
+    def killed(self, where):
+        """The process ends without a chance to clean up, as in a power failure."""
+        pid = os.fork()
+        if not pid:
+            try:
+                with mock.patch.object(*where, side_effect=lambda *_a, **_k: os._exit(9)):
+                    self.apply()
+            finally:
+                os._exit(1)
+        self.assertEqual(os.WEXITSTATUS(os.waitpid(pid, 0)[1]), 9)
+
+    def test_after_a_kill_the_next_rollback_returns_to_the_current_release(self):
+        def whole_release(fx):
+            for name in ("tools/frp-project-update", *("lib/" + p.name for p in (ROOT / "lib").glob("*.py")),
+                         "lib/server-project-files.manifest"):
+                shutil.copy2(ROOT / name, fx.root / LIB / Path(name).name)
+        self.fixture(whole_release)
+        whole_release(self.fx)
+        self.fx._payload(2)
+        self.fx.record()
+        self.killed((frp_install_txn, "apply_service_states"))
+        self.assertEqual((self.fx.root / SW_REL).read_text(), "previous release\n")
+        record = json.loads((self.fx.root / rb.PENDING_REL).read_text())
+        self.assertEqual((record["operation"], record["phase"]), ("software-rollback", "commit"))
+        env = dict(os.environ, FRP_SERVER_TEST_ROOT=str(self.fx.root), PYTHONDONTWRITEBYTECODE="1")
+
+        def driver(*args):
+            return subprocess.run(["bash", str(self.fx.root / LIB / "frp-project-update"), *args], env=env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        update = driver()
+        self.assertEqual(update.returncode, 1)
+        self.assertIn("drlink system update rollback", update.stderr)
+        check = driver("--rollback", "--check")
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("SOFTWARE_ROLLBACK_INTERRUPTED=YES", check.stdout)
+        self.assertEqual((self.fx.root / SW_REL).read_text(), "previous release\n")
+        # The stored release runs with its own reader of the configuration, which needs root ownership.
+        copy = Path(record["snapshot_path"]) / "files" / LIB / "frp_server_config.py"
+        copy.write_text(copy.read_text().replace("info.st_uid!=0", "False").replace("info.st_mode&0o022", "False"))
+        done = driver("--rollback")
+        self.assertIn("RECOVERED_TO_CURRENT=YES", done.stdout, done.stdout + done.stderr)
+        self.assertEqual(done.returncode, rb.EXIT_FAILED_RECOVERED)
+        self.assert_current_release()
+
+    def test_after_the_switch_an_interruption_only_goes_forward(self):
+        self.fixture().record()
+        dest = self.fx.root / rb.packages.INSTALLED_ARTIFACT_ROOT.lstrip("/")
+        write(dest / "manifest.json", "new")
+        write(rb.packages.previous_dir(dest, self.fx.snap) / "manifest.json", "old")
+        self.killed((rb, "_clear_journal"))
+        result = rb.resume(self.fx.root, skip_services=True)
+        self.assertEqual(result["status"], "ROLLED_BACK")
+        self.assertNotIn("packages_warning", result)
+        self.assertEqual((dest / "manifest.json").read_text(), "old")
+        self.assertEqual((self.fx.root / SW_REL).read_text(), "previous release\n")
+        self.assertFalse((self.fx.root / rb.PENDING_REL).exists())
+        self.assertEqual(json.loads((self.fx.snap / rb.POINT_NAME).read_text())["state"], "consumed")
+
+    def test_settings_changed_after_the_update_stay_and_are_reviewed(self):
+        self.fixture()
+        self.set_config(egress_listen_port=6102)            # written by the update itself
+        self.fx.record()
+        self.set_config(publication_domain="apps.example.com", public_host="new.example")
+        frps = self.fx.root / "etc/frp/frps.toml"
+        write(frps, "allowPorts = 'changed after the update'\n")
+        plan = rb.rollback_plan(self.fx.root, self.fx.backups)
+        self.assertEqual(plan["settings_kept"], ["public_host", "publication_domain"])
+        self.assertEqual(plan["settings_returned"], ["egress_listen_port"])
+        self.assertEqual(self.apply()["status"], "ROLLED_BACK")
+        config = self.config()
+        self.assertEqual((config["publication_domain"], config["public_host"]), ("apps.example.com", "new.example"))
+        self.assertNotIn("egress_listen_port", config)
+        self.assertEqual(config["server_execution_identity"]["generation"], GEN1)
+        self.assertIn("changed after the update", frps.read_text())
+
+    def test_a_setting_changed_after_the_review_refuses(self):
+        self.fixture().record()
+        plan = rb.rollback_plan(self.fx.root, self.fx.backups)
+        self.set_config(publication_domain="apps.example.com")
+        before = digest(self.fx.root)
+        result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True, reviewed=plan)
+        self.assertEqual(result["status"], "REFUSED")
+        self.assertIn("review the rollback again", result["reason"])
+        self.assertEqual(digest(self.fx.root), before)
+
+    def test_the_approval_that_the_update_carried_over_returns_with_it_and_survives_a_failure(self):
+        def no_record(fx):
+            write(fx.root / "etc/drlink/config.json", json.dumps({"public_host": "h.example"}))
+        owns = mock.patch.object(frp_server_config, "snapshot_owns_execution_migration",
+                                 lambda _root, snapshot: "project-update" in str(snapshot))
+        owns.start()
+        self.addCleanup(owns.stop)
+        self.fixture(no_record)
+        self.fx._config(GEN1)
+        self.fx.record()
+        with mock.patch.dict(os.environ, {"FRP_SOFTWARE_ROLLBACK_HOOK_FAIL": "apply"}):
+            result = self.apply()
+        self.assertEqual(result["status"], "RECOVERED", result)
+        self.assertEqual(self.fx.live_identity()["generation"], GEN1)
+        self.assertEqual(self.apply()["status"], "ROLLED_BACK")
+        self.assertNotIn("server_execution_identity", self.config())
+
+    def with_frontend(self, renderer):
+        certs = "var/lib/drlink/web/certs"
+
+        def published(fx):
+            write(fx.root / certs / "a-old.pem", "old")
+            write(fx.root / rb.txn.FRONTEND_REL, "ssl_certificate %s;\n" % (fx.root / certs / "a-old.pem"), 0o600)
+            write(fx.root / LIB / "drlink_mcp_tls.py", renderer)
+        self.fixture(published)
+        write(self.fx.root / LIB / "drlink_mcp_tls.py", "# newer release\n" + RENDERER % "newer")
+        self.fx.record()
+        # The certificate is renewed: its file has a new name and the old one is deleted.
+        (self.fx.root / certs / "a-old.pem").unlink()
+        write(self.fx.root / certs / "b-new.pem", "new")
+        write(self.fx.root / rb.txn.FRONTEND_REL, "ssl_certificate %s;\n" % (self.fx.root / certs / "b-new.pem"), 0o600)
+
+    def test_the_frontend_is_written_for_the_present_certificate_before_it_restarts(self):
+        self.with_frontend(RENDERER % "returned release")
+        seen = []
+        with mock.patch.object(frp_install_txn, "apply_service_states", lambda *_a, **_k: seen.append(
+                (self.fx.root / rb.txn.FRONTEND_REL).read_text()) or True):
+            self.assertEqual(self.apply()["status"], "ROLLED_BACK")
+        self.assertIn("b-new.pem", seen[0])
+        self.assertIn("# returned release", seen[0])
+
+    def test_a_release_that_cannot_write_its_frontend_is_refused_when_files_are_gone(self):
+        self.with_frontend("# an early release\n")
+        before = digest(self.fx.root)
+        result = self.apply()
+        self.assertEqual(result["status"], "REFUSED")
+        self.assertIn("a-old.pem", result["reason"])
+        self.assertEqual(digest(self.fx.root), before)
+
+    def test_services_stay_as_the_operator_has_them_now(self):
+        def unit(name, enabled, active, existed=True):
+            return {"unit": name, "enabled": enabled, "active": active, "existed": existed}
+        stored = {"units": [unit("bridge", "disabled", "inactive"), unit("relay", "enabled", "active"),
+                            unit("broken", "enabled", "active"), unit("new", None, "inactive", False)],
+                  "nginx": unit("nginx.service", "enabled", "active")}
+        live = {"units": [unit("bridge", "enabled", "active"), unit("relay", "disabled", "inactive"),
+                          unit("broken", "enabled", "failed"), unit("new", "enabled", "active")],
+                "nginx": unit("nginx.service", "disabled", "inactive")}
+        got = rb._service_states(stored, live)
+        self.assertEqual([(u["unit"], u["enabled"], u["active"]) for u in got["units"]], [
+            ("bridge", "enabled", "active"), ("relay", "disabled", "inactive"),
+            ("broken", "enabled", "active"), ("new", None, "inactive")])
+        self.assertEqual(got["nginx"]["active"], "inactive")
 
 
 class OlderReleaseStateTests(unittest.TestCase):

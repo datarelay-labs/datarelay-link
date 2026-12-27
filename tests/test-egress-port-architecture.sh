@@ -36,7 +36,9 @@ assert 6102 in protected
 assert 6101 in protected
 assert 6099 in protected
 assert 443 in protected
+assert 6103 in protected, "the MCP service"
 assert not infra.infrastructure_ports_in_service_range(cfg)
+assert 6103 in infra.infrastructure_ports_in_service_range(dict(cfg, port_end=6199))
 
 # Custom egress inside pool is detected as colliding.
 cfg2 = dict(cfg)

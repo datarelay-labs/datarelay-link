@@ -12,7 +12,9 @@ import argparse
 import errno
 import json
 import os
+import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -89,6 +91,41 @@ LEGACY_CLI_NAMES = (
 
 class ServiceStateQueryError(RuntimeError):
     """The pre-mutation systemd snapshot could not be read reliably."""
+
+
+class Interrupted(RuntimeError):
+    """The operator or the system asked this program to stop."""
+
+
+class Interruption:
+    """Ctrl-C, a lost terminal or a stop request while files change is a failure like any other: the earlier state returns."""
+
+    SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def __init__(self):
+        self._previous = {}
+
+    def start(self):
+        for number in self.SIGNALS:
+            self._previous[number] = signal.signal(number, self._interrupt)
+
+    def _interrupt(self, number, _frame):
+        self.ignore()
+        if number == signal.SIGHUP:  # writing to a terminal that is gone would end the return
+            with open(os.devnull, 'r+b') as null:
+                for stream in (0, 1, 2):
+                    os.dup2(null.fileno(), stream)
+        raise Interrupted('interrupted (%s)' % signal.Signals(number).name)
+
+    def ignore(self):
+        if self._previous:
+            for number in self.SIGNALS:
+                signal.signal(number, signal.SIG_IGN)
+
+    def stop(self):
+        for number, handler in self._previous.items():
+            signal.signal(number, handler)
+        self._previous = {}
 
 
 def legacy_recovery_rels():
@@ -311,11 +348,12 @@ def snapshot(root, dest, extra=None):
     return meta
 
 
-def assert_restore_authority(root, dest, meta):
+def assert_restore_authority(root, dest, meta, config=None):
     """Fail-closed execution-floor and approval-generation checks for a restore.
 
     Shared by the ordinary restore and the read-only rollback pre-check so the
     pre-check can never accept a snapshot that the restore would refuse.
+    ``config`` is the configuration that will be in force when it is not the snapshot's.
     """
     root = Path(root)
     dest = Path(dest)
@@ -341,7 +379,7 @@ def assert_restore_authority(root, dest, meta):
         if config_items and snapshot_config.is_file():
             if snapshot_config.is_symlink():
                 raise ConfigError("Unsafe software rollback config")
-            archived=json.loads(snapshot_config.read_text(encoding="utf-8"))
+            archived=json.loads(snapshot_config.read_text(encoding="utf-8")) if config is None else config
         if owned and (len(config_items)!=1 or not isinstance(archived,dict)
                 or "server_execution_identity" in archived or config_rel in (meta.get("absent") or [])):
             raise ConfigError("UEI_SECURITY_FLOOR: migrated approval snapshot is not a pre-migration configuration")
@@ -373,7 +411,94 @@ def _restore_owner(tmp, item, target):
             raise
 
 
-def restore(root, dest):
+FRONTEND_REL = 'etc/drlink/frontend.conf'
+_RENDERER = 'def _render_current_frontend_config'
+# Runs in a process of its own: the release on disk, not the one this program was started from, writes its frontend.
+_RENDER_FRONTEND = '''
+import sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+import drlink_mcp_tls as tls
+base = Path(sys.argv[2]).resolve()
+path = base / sys.argv[3]
+if base == Path('/'):
+    import frp_frontend
+    getattr(frp_frontend, 'prepare_runtime', lambda: None)()
+rendered, _port = tls._render_current_frontend_config(base)
+tls._validate_frontend_candidate(path, rendered)
+tls._write_public_file(path, rendered.encode('utf-8'), 0o600)
+'''
+
+
+def can_render_frontend(tree):
+    """Whether the release under ``tree`` can write its frontend configuration on its own."""
+    try:
+        return _RENDERER in (Path(tree) / 'usr/local/lib/drlink/drlink_mcp_tls.py').read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def render_frontend(root):
+    """Write frontend.conf anew with the installed release, for the certificates and names of now.
+
+    The file names certificate files that a renewal replaces and deletes. A stored copy can
+    therefore name files that are gone, and the frontend would not start with it.
+    """
+    root = Path(root)
+    try:
+        done = subprocess.run(
+            [sys.executable, '-I', '-B', '-c', _RENDER_FRONTEND, str(root / 'usr/local/lib/drlink'), str(root), FRONTEND_REL],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120, check=False)
+    except subprocess.SubprocessError as exc:
+        raise RuntimeError('the frontend configuration could not be written anew: %s' % type(exc).__name__) from exc
+    if done.returncode:
+        lines = done.stderr.decode('utf-8', 'replace').strip().splitlines()
+        raise RuntimeError('the frontend configuration could not be written anew: %s'
+                           % (lines[-1][:300] if lines else 'exit %d' % done.returncode))
+
+
+def missing_frontend_files(root, text):
+    """Certificate files that a frontend configuration names and that do not exist."""
+    named = re.findall(r'^\s*ssl_certificate(?:_key)?\s+([^;\s]+);', text, re.M)
+    return sorted({name for name in named if not Path(name).is_file()
+                   and not (Path(root) / name.lstrip('/')).is_file()})
+
+
+def put_back(root, files_dir, item):
+    """Replace one live file by its stored copy, with the recorded mode and owner."""
+    rel = str(item.get('path') or '')
+    src = Path(files_dir) / rel
+    if not src.is_file():
+        return
+    target = Path(root) / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + '.restore.tmp')
+    shutil.copy2(str(src), str(tmp))
+    mode = int(item.get('mode') or _mode(src))
+    _restore_owner(tmp, item, target)
+    os.chmod(tmp, mode)
+    tmp.replace(target)
+
+
+def replace_content(root, rel, data):
+    """Write a live file anew. Services without root read it through its group or an access list: both stay."""
+    target = Path(root) / rel
+    tmp = target.with_name(target.name + '.restore.tmp')
+    tmp.unlink(missing_ok=True)
+    tmp.touch(0o600)
+    tmp.write_bytes(data)
+    shutil.copystat(str(target), str(tmp))
+    _restore_owner(tmp, {}, target)
+    tmp.replace(target)
+
+
+def restore(root, dest, settings=None):
+    """Bring the files of a snapshot back.
+
+    ``settings`` names files that do not simply return: None leaves the file as it is,
+    bytes are written in place of the snapshot's copy.
+    """
+    settings = settings or {}
     root = Path(root)
     dest = Path(dest)
     meta_path = dest / 'metadata.json'
@@ -386,30 +511,27 @@ def restore(root, dest):
     import frp_control_locks  # noqa: F401
     from frp_frontend import return_external_intent
     from frp_server_config import undo_unused_execution_cutover
-    assert_restore_authority(root, dest, meta)
+    config_rel = 'etc/drlink/config.json'
+    config = None
+    if config_rel in settings:
+        config = json.loads(settings[config_rel] or (root / config_rel).read_bytes())
+    assert_restore_authority(root, dest, meta, config)
     files_dir = dest / 'files'
     for item in meta.get('present') or []:
         rel = str(item.get('path') or '')
-        if not rel or _is_protected(rel):
+        if not rel or _is_protected(rel) or rel in settings:
             continue
-        src = files_dir / rel
-        if not src.is_file():
-            continue
-        target = root / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + '.restore.tmp')
-        shutil.copy2(str(src), str(tmp))
-        mode = int(item.get('mode') or _mode(src))
-        _restore_owner(tmp, item, target)
-        os.chmod(tmp, mode)
-        tmp.replace(target)
+        put_back(root, files_dir, item)
     for rel in meta.get('absent') or []:
         rel = str(rel or '')
-        if not rel or _is_protected(rel):
+        if not rel or _is_protected(rel) or rel in settings:
             continue
         target = root / rel
         if target.is_file() or target.is_symlink():
             target.unlink()
+    for rel, data in settings.items():
+        if data is not None:
+            replace_content(root, rel, data)
     try:
         return_external_intent(root, files_dir)
     except (OSError, ValueError) as exc:
@@ -698,6 +820,10 @@ def main(argv=None):
     if meta is None:
         sys.stderr.write('ERROR: install snapshot metadata is missing\n')
         return 1
+    frontend = Path(args.root) / FRONTEND_REL
+    if (frontend.is_file() and can_render_frontend(args.root) and missing_frontend_files(
+            args.root, frontend.read_text(encoding='utf-8', errors='replace'))):
+        render_frontend(args.root)
     skip = bool(os.environ.get('FRP_SERVER_TEST_ROOT')) and not os.environ.get(
         'FRP_INSTALL_TXN_HOOK_SYSTEMCTL'
     )

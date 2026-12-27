@@ -327,6 +327,9 @@ def read_cert_sans(cert_path):
     return dns, ips
 
 
+SERVER_RENEW_DAYS = 30  # diagnostics warn from the same day on
+
+
 def cert_names_its_authority(cert_path):
     text = _run([openssl_bin(), 'x509', '-in', str(cert_path), '-noout', '-text']).stdout
     return 'Authority Key Identifier' in text
@@ -392,17 +395,34 @@ def issue_server_cert(paths, dns, ips, workdir):
         '-extfile', str(cfg),
         '-extensions', 'v3_issued',
     ]
-    if paths['serial'].is_file():
-        cmd.extend(['-CAserial', str(paths['serial'])])
-    else:
+    # openssl rewrites this file in place. A cut-off write left an empty one, and nothing was issued any more.
+    serial = Path(workdir) / 'ca.srl'
+    try:
+        stored = paths['serial'].read_text(encoding='ascii').strip()
+        int(stored, 16)
+        serial.write_text(stored + '\n', encoding='ascii')
+    except (OSError, ValueError):
         cmd.append('-CAcreateserial')
-        cmd.extend(['-CAserial', str(paths['serial'])])
+    cmd.extend(['-CAserial', str(serial)])
     _run(cmd)
+    _write_mode(paths['serial'], serial.read_bytes(), 0o600)
     _write_mode(paths['server_crt'], fresh.read_bytes(), 0o644)
     os.chmod(str(paths['server_key']), 0o600)
 
 
+def server_cert_is_current(paths):
+    """False for a certificate that expired, expires soon or was signed by another CA: the CA issues it anew."""
+    try:
+        verify_cert_signed_by_ca(paths['ca_crt'], paths['server_crt'])
+        _run([openssl_bin(), 'x509', '-in', str(paths['server_crt']), '-noout',
+              '-checkend', str(SERVER_RENEW_DAYS * 86400)])
+    except PkiError:
+        return False
+    return True
+
+
 def validate_existing_materials(paths):
+    """Refuse a damaged pair. Whether the Server certificate has to be issued anew is another question."""
     openssl = openssl_bin()
     try:
         _run([openssl, 'x509', '-in', str(paths['ca_crt']), '-noout'])
@@ -415,7 +435,6 @@ def validate_existing_materials(paths):
             'Restore the existing files under %s or remove all of them to generate a new CA.'
             % paths['dir']
         ) from exc
-    verify_cert_signed_by_ca(paths['ca_crt'], paths['server_crt'])
     # Independently valid files are not enough: the stored private key must
     # belong to the certificate beside it, otherwise the TLS stack rejects the
     # pair (KEY_VALUES_MISMATCH) after ensure/restore already reported success.
@@ -467,7 +486,8 @@ def ensure_pki(pki_dir, public_host, extra_hosts=None):
             action = 'reissued-server'
         else:
             validate_existing_materials(paths)
-            if cert_covers_identities(paths['server_crt'], dns, ips) and cert_names_its_authority(paths['server_crt']):
+            if (server_cert_is_current(paths) and cert_covers_identities(paths['server_crt'], dns, ips)
+                    and cert_names_its_authority(paths['server_crt'])):
                 action = 'reused'
             else:
                 issue_server_cert(paths, dns, ips, workdir)
@@ -487,13 +507,14 @@ def ensure_pki(pki_dir, public_host, extra_hosts=None):
 
 
 def renew_incomplete_server_cert(pki_dir):
-    """Issue the Server certificate again, for the same names, when it does not name its CA.
+    """Issue the Server certificate again, for the same names, when it does not name its CA or ends soon.
 
-    Python 3.13 and later refuse such a certificate. A product update calls this;
-    the CA and the key stay, so no Agent notices.
+    Python 3.13 and later refuse a certificate without the name of its CA. A product
+    update calls this; the CA and the key stay, so no Agent notices.
     """
     paths = pki_paths(pki_dir)
-    if classify_pki_state(paths) != 'complete' or cert_names_its_authority(paths['server_crt']):
+    if classify_pki_state(paths) != 'complete' or (
+            cert_names_its_authority(paths['server_crt']) and server_cert_is_current(paths)):
         return False
     validate_existing_materials(paths)
     dns, ips = read_cert_sans(paths['server_crt'])
@@ -501,6 +522,7 @@ def renew_incomplete_server_cert(pki_dir):
     try:
         issue_server_cert(paths, sorted(dns), sorted(ips), workdir)
         validate_existing_materials(paths)
+        verify_cert_signed_by_ca(paths['ca_crt'], paths['server_crt'])
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     return True

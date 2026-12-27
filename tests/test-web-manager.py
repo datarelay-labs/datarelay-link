@@ -75,6 +75,31 @@ class Base(Publications, unittest.TestCase):
                                                     key_path=directory / "key.pem", chain_path=directory / "ca.pem")
 
 
+class Serve(unittest.TestCase):
+    def test_a_state_that_cannot_be_applied_is_tried_again_after_a_pause_not_every_second(self):
+        import socket
+        now, tried = [100.0], []
+        watcher = mock.Mock(generation=1)
+
+        class Failing:
+            def tick(self, force):
+                tried.append((now[0] - 100, watcher.generation))
+                raise OSError("no")
+
+        def stop():
+            now[0] += 1
+            if now[0] == 104:
+                watcher.generation = 2  # a new change does not wait
+            return now[0] > 109
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(tmp + "/s")
+            listener.listen(1)
+            with mock.patch.object(manager_module.time, "monotonic", lambda: now[0]), \
+                    mock.patch.object(manager_module, "CHECK_SECONDS", 0), self.assertLogs(level="ERROR"):
+                manager_module.serve(Failing(), listener, stop, watcher)
+        self.assertEqual(tried, [(1.0, 1), (4.0, 2), (9.0, 2)])
+
+
 class Manager(Base):
     def test_a_running_unit_is_not_enabled_again(self):
         # "systemctl enable" makes systemd read every unit of the host again.
@@ -91,6 +116,25 @@ class Manager(Base):
         self.assertEqual([c[0] for c in calls], ["show"])
         manager.keep_running(list(states))
         self.assertEqual(calls[-1], ("enable", "--now", "b.service", "c.service"))
+
+    def test_a_frontend_that_starts_from_restored_state_finds_its_certificates(self):
+        self.leaf("wild", "*.example.com")
+        self.manager.reconcile()
+        settings = self.base / "frontend.json"
+        served = json.loads(settings.read_text())["scopes"]
+        self.assertTrue(served)
+        for path in (self.base / "certs").iterdir():
+            path.unlink()                       # as after a renewal, or on another machine
+        settings.write_text(json.dumps({"schema": 1, "scopes": [{"names": ["x"], "file": "/gone.pem"}]}))
+        self.steps.clear()
+        self.manager.prepare_frontend()
+        self.assertEqual(json.loads(settings.read_text())["scopes"], served)
+        self.assertTrue(all(Path(scope["file"]).is_file() for scope in served))
+        self.assertEqual(self.steps, [])        # nothing was started or applied
+        self.configure(web_publishing=False)
+        settings.unlink()
+        self.manager.prepare_frontend()
+        self.assertFalse(settings.exists())
 
     def test_each_agent_gets_an_identity_nobody_else_can_use(self):
         self.manager.reconcile()

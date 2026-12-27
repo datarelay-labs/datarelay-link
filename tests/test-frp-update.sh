@@ -503,7 +503,8 @@ fi
 assert_no_leak "$B_OUT" "test-update-token-do-not-use"
 grep -q "FRP update completed successfully" "$B_OUT" || fail "CASE B success message"
 grep -q "TOKEN_PRESERVED=PASS" "$B_OUT" || fail "CASE B TOKEN_PRESERVED"
-grep -q "REGISTRY_PRESERVED=PASS" "$B_OUT" || fail "CASE B REGISTRY_PRESERVED"
+# The engine update never touches the inventory, and registry.json is not the one in use: it claims nothing about it.
+! grep -q "REGISTRY_PRESERVED" "$B_OUT" || fail "CASE B claims an unchecked REGISTRY_PRESERVED"
 [[ "$(frp_parse_binary_version "$B/usr/local/bin/frps")" == "0.71.0" ]] || fail "CASE B installed version"
 bytes_equal "$WORKDIR/case-b.token.before" "$B/etc/frp/server_token" || fail "CASE B token changed"
 bytes_equal "$WORKDIR/case-b.registry.before" "$B/var/lib/drlink/registry.json" || fail "CASE B registry changed"
@@ -1325,4 +1326,4 @@ pass "PAUSED_AGENT_ENGINE_UPDATE_PRESERVES_INTENT"
 echo
 echo "UPDATE_REGRESSION_TESTS=PASS"
 echo "TOKEN_PRESERVED=PASS"
-echo "REGISTRY_PRESERVED=PASS"
+

@@ -85,7 +85,7 @@ FRPS_CONFIG="$(frp_path /etc/frp/frps.toml)"
 FRPC_CONFIG="$(frp_path /etc/frp/frpc.toml)"
 CLIENT_STATE="$(frp_path /etc/frp/client-state.json)"
 TOKEN_FILE="$(frp_path /etc/frp/server_token)"
-REGISTRY_FILE="$(frp_path /var/lib/drlink/registry.json)"
+
 BACKUP_ROOT="$(frp_path /var/lib/drlink/backups)"
 VERSION_FILE="$(frp_path /etc/drlink/version)"
 SKIP_SYSTEMD=0
@@ -96,7 +96,7 @@ fi
 TARGET_VERSION="${FRP_VERSION}"
 PREVIOUS_VERSION="unknown"
 TOKEN_BEFORE=""
-REGISTRY_BEFORE=""
+
 BACKUP_DIR=""
 BACKUP_RECEIPT_SHA=""
 CLIENT_RUNTIME_RESTART=1
@@ -151,22 +151,15 @@ token_preservation_fingerprint() {
 
 snapshot_preservation() {
   TOKEN_BEFORE="$(token_preservation_fingerprint)"
-  REGISTRY_BEFORE="$(frp_registry_identity "$REGISTRY_FILE")"
 }
 
 report_preservation() {
-  local token_after registry_after
+  local token_after
   token_after="$(token_preservation_fingerprint)"
-  registry_after="$(frp_registry_identity "$REGISTRY_FILE")"
   if [[ -n "$TOKEN_BEFORE" && "$token_after" == "$TOKEN_BEFORE" ]]; then
     echo "TOKEN_PRESERVED=PASS"
   else
     echo "TOKEN_PRESERVED=FAIL"
-  fi
-  if [[ "$registry_after" == "$REGISTRY_BEFORE" ]]; then
-    echo "REGISTRY_PRESERVED=PASS"
-  else
-    echo "REGISTRY_PRESERVED=FAIL"
   fi
 }
 
@@ -742,7 +735,7 @@ prepare_new_binary() {
       _FRP_SERVER_ARTIFACT_ORIGIN="$origin" _FRP_SERVER_ARTIFACT_CA="$ca" \
         frp_client_server_artifact_curl --fail --silent --show-error \
         --proto '=https' --proto-redir '=https' \
-        --cacert "$ca" --connect-timeout 10 --max-time 120 -o "$sums_file" "$sums_url" || {
+        --cacert "$ca" --connect-timeout 10 --max-time 3600 --speed-limit 1024 --speed-time 60 -o "$sums_file" "$sums_url" || {
         echo "ERROR: paired Server integrity metadata is unavailable; no external download was attempted." >&2
         UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
         return 1
@@ -773,7 +766,7 @@ PY
       _FRP_SERVER_ARTIFACT_ORIGIN="$origin" _FRP_SERVER_ARTIFACT_CA="$ca" \
         frp_client_server_artifact_curl --fail --silent --show-error \
         --proto '=https' --proto-redir '=https' --retry 3 \
-        --cacert "$ca" --connect-timeout 10 --max-time 120 -o "$archive" "$url" || {
+        --cacert "$ca" --connect-timeout 10 --max-time 3600 --speed-limit 1024 --speed-time 60 -o "$archive" "$url" || {
         echo "ERROR: failed to download qualified FRP archive from the DRLink Server; no external download was attempted." >&2
         UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
         return 1
@@ -788,7 +781,7 @@ PY
   elif [[ "${FRP_UPDATE_ALLOW_GITHUB_FALLBACK:-}" == "1" ]]; then
     local upstream_url
     upstream_url="$(frp_release_url "$TARGET_VERSION" "$FRP_ARCH")"
-    curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 \
+    curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 3600 --speed-limit 1024 --speed-time 60 \
       -o "$archive" "$upstream_url" || {
       echo "ERROR: failed to download FRP archive" >&2
       UPDATE_FAIL_CLASS=DOWNLOAD_FAILED

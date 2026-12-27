@@ -146,6 +146,8 @@ def _recovery_for_operation(operation, role):
     extra = '\n%s' % MARKER_NOTE
     if op == 'project-update':
         return 'sudo drlink system update product' + extra
+    if op == 'software-rollback':
+        return 'sudo drlink system update rollback (it returns to the release that ran before the rollback)' + extra
     if op in ('frp-update', 'client-frp-update'):
         return 'sudo drlink system update engine' + extra
     if op in ('client-update',):
@@ -229,10 +231,8 @@ def run_cmd(args, timeout=10, input_bytes=None):
             input=input_bytes,
             check=False,
         )
-    except FileNotFoundError:
-        return None
-    except subprocess.TimeoutExpired:
-        return None
+    except (OSError, subprocess.TimeoutExpired):
+        return None  # missing, damaged, or made for another architecture
 
 
 def openssl_bin():
@@ -1637,7 +1637,8 @@ def check_versions(report, paths, facts):
     elif ver != pinned:
         report.add(
             'frp_version', FAIL,
-            'installed FRP version is not the pinned release',
+            'FRP binary cannot be run on this host: it is damaged or made for another architecture'
+            if ver == 'unknown' else 'installed FRP version is not the pinned release',
             'installed=%s pinned=%s' % (ver, pinned),
             _recovery_for_role(role, 'frp'),
             'installation',
@@ -1665,6 +1666,8 @@ def check_pending(report, paths):
         if kind == 'server':
             if op == 'project-update':
                 return 'interrupted project update is pending'
+            if op == 'software-rollback':
+                return 'interrupted software rollback is pending; the installed files may be of two releases'
             if op in ('frp-update', 'client-frp-update'):
                 return 'interrupted FRP binary update is pending'
             if op == 'install':
@@ -2312,6 +2315,32 @@ def _egress_sqlite_revision(paths, cfg):
         _sys.dont_write_bytecode = prev_bytecode
 
 
+POLICY_APPLY_SECONDS = 6  # the gateways look for a new policy every 1 to 2 seconds
+
+
+def _read_effective(paths, rel, revision):
+    """The state a gateway publishes, and why it is not the current policy ('' when it is).
+
+    A change made a moment ago gets the time a gateway needs to take it over.
+    """
+    until = time.monotonic() + POLICY_APPLY_SECONDS
+    while True:
+        try:
+            effective = json.loads(paths.p(rel).read_text(encoding='utf-8'))
+        except ValueError:
+            if time.monotonic() >= until:
+                raise
+            effective = None  # being written now
+        if effective is not None:
+            applied = effective.get('policy_generation')
+            if revision is None or type(applied) is not int or applied >= revision:
+                return effective, ''
+            if time.monotonic() >= until:
+                return effective, 'applied=%s current=%s written_at=%s' % (
+                    applied, revision, effective.get('written_at') or 'unknown')
+        time.sleep(0.5)
+
+
 def fixed_tcp_ports(paths):
     """(name, port) of the enabled Fixed TCP Service Objects, or None without a readable control database."""
     import sqlite3
@@ -2375,6 +2404,7 @@ def check_egress_control(report, paths, facts, cfg, inventory=None):
         )
         return
 
+    revision = None
     try:
         revision = _egress_sqlite_revision(paths, cfg)
         report.add(
@@ -2664,10 +2694,17 @@ def check_egress_control(report, paths, facts, cfg, inventory=None):
     tcp_effective = '/run/drlink/tcp-egress/effective.json'
     if paths.is_file(tcp_effective):
         try:
-            effective_tcp = json.loads(paths.p(tcp_effective).read_text(encoding='utf-8'))
+            effective_tcp, stale = _read_effective(paths, tcp_effective, revision)
             healthy_tcp = bool(effective_tcp.get('healthy'))
             failed_tcp = effective_tcp.get('failed') or []
-            if healthy_tcp and failed_tcp:
+            if stale and healthy_tcp:
+                report.add(
+                    'EGRESS_TCP_EFFECTIVE', FAIL,
+                    'Fixed TCP relays still apply an earlier policy; the last changes are not in force',
+                    stale, 'inspect journalctl -u drlink-tcp-egress; sudo systemctl restart drlink-tcp-egress',
+                    'runtime',
+                )
+            elif healthy_tcp and failed_tcp:
                 report.add(
                     'EGRESS_TCP_EFFECTIVE', FAIL,
                     'Fixed TCP relays without their port: %d' % len(failed_tcp),
@@ -2755,10 +2792,18 @@ def check_egress_control(report, paths, facts, cfg, inventory=None):
     effective_rel = next((p for p in effective_candidates if paths.is_file(p)), None)
     if effective_rel:
         try:
-            effective = json.loads(paths.p(effective_rel).read_text(encoding='utf-8'))
+            effective, stale = _read_effective(paths, effective_rel, revision)
             healthy = bool(effective.get('policy_healthy'))
             generation = effective.get('policy_generation')
-            if healthy:
+            if stale and healthy:
+                report.add(
+                    'EGRESS_EFFECTIVE_CONFIG', FAIL,
+                    'Internet Access still applies an earlier policy; the last changes are not in force',
+                    '%s path=%s' % (stale, effective_rel),
+                    'inspect journalctl -u drlink-egress; sudo systemctl restart drlink-egress',
+                    'runtime',
+                )
+            elif healthy:
                 report.add(
                     'EGRESS_EFFECTIVE_CONFIG', PASS,
                     'egress effective policy is healthy',
@@ -2967,14 +3012,12 @@ def check_server(report, paths, facts, skip_network):
         registry_path = str(cfg.get('registry_file') or registry_path)
         if not registry_path.startswith('/'):
             registry_path = '/var/lib/drlink/runtime/client-inventory.json'
-    # Prefer derived inventory; fall back to legacy filename only for diagnostics.
     state, err = load_json_path(paths, registry_path)
-    if err and registry_path.endswith('/client-inventory.json'):
-        legacy = '/var/lib/drlink/registry.json'
-        state2, err2 = load_json_path(paths, legacy)
-        if not err2:
-            state, err = state2, None
-            registry_path = legacy
+    old_registry = '/var/lib/drlink/registry.json'
+    if registry_path != old_registry and paths.is_file(old_registry):
+        report.add('obsolete_state_file', INFO, 'registry.json is from an older release and not used', old_registry,
+                   'The inventory in use is %s. The file can be deleted when you do not need it.' % registry_path,
+                   'state')
     control_db = '/var/lib/drlink/drlink.db'
     if cfg and str(cfg.get('control_db_file') or '').startswith('/'):
         control_db = str(cfg.get('control_db_file'))
@@ -2994,10 +3037,10 @@ def check_server(report, paths, facts, skip_network):
         )
     if err:
         report.add(
-            'server_registry', INFO if paths.is_file(control_db) else FAIL,
+            'server_registry', WARN if err == 'missing' and paths.is_file(control_db) else FAIL,
             'derived Managed Host inventory is %s' % err,
             registry_path,
-            'rebuild from SQLite or restore backup; inventory is not policy authority',
+            'restore a verified Server backup, or run the server installer again; the inventory is not policy authority',
             'state',
         )
     else:
@@ -3037,7 +3080,9 @@ def check_server(report, paths, facts, skip_network):
         if cid == 'allocator_server_cert' and info.get('status') == FAIL and 'SAN' not in (info.get('message') or ''):
             rec = 're-run the server installer to reissue the allocator server certificate under the existing CA'
         elif info.get('status') == WARN:
-            rec = 'plan a server-certificate reissue before expiry; doctor does not auto-renew'
+            rec = ('re-run the server installer before it expires; it issues the certificate again under the '
+                   'existing CA' if cid == 'allocator_server_cert' else
+                   'plan the replacement of the CA before expiry; doctor does not auto-renew')
         msg = '%s — %s' % (label, info.get('message'))
         detail = ''
         if facts.get('verbose'):
@@ -3103,6 +3148,8 @@ def check_server(report, paths, facts, skip_network):
     check_web_publishing(report, paths, cfg or {})
     frps_state = check_unit(report, facts, 'frps', 'frps_service', 'drlink-server.service')
     alloc_state = check_unit(report, facts, 'drlink-allocator', 'allocator_service', 'drlink-allocator.service')
+    if paths.is_file('/etc/systemd/system/drlink-mcp-bridge.service'):
+        check_unit(report, facts, 'drlink-mcp-bridge', 'mcp_bridge_service', 'drlink-mcp-bridge.service')
     if cfg:
         ports = server_config_ports(cfg)
         check_port_collision(report, facts, ports.get('frp_listen'), frps_state, 'frps_listen_port', 'frps')
@@ -3158,19 +3205,17 @@ def check_server(report, paths, facts, skip_network):
     elif net.get('ok'):
         report.add('allocator_health', PASS, 'allocator GET /healthz succeeded', net.get('detail') or '', '', 'network')
     else:
+        # The Server asks itself over loopback: no network in between can be the reason.
         cls = net.get('error_class') or 'unreachable'
-        status = FAIL if cls in ('UNKNOWN_CA', 'HOSTNAME_MISMATCH', 'EXPIRED_CERT', 'HTTP_500', 'HTTP_404') else WARN
         rec = 'inspect drlink-allocator.service; doctor does not restart it'
         if cls in ('UNKNOWN_CA', 'HOSTNAME_MISMATCH', 'EXPIRED_CERT'):
             rec = 're-run the server installer to reissue the allocator certificate under the existing CA'
-            status = FAIL
         elif cls == 'TLS_RESET':
             rec = (
                 'TCP connected but TLS was reset. Some enterprise firewalls reset TLS on '
                 'non-standard ports. Use Enterprise single-443 mode; do not downgrade to HTTP.'
             )
-            status = FAIL
-        report.add('allocator_health', status, 'allocator HTTPS health check failed (%s)' % cls, net.get('detail') or '', rec, 'network')
+        report.add('allocator_health', FAIL, 'allocator HTTPS health check failed (%s)' % cls, net.get('detail') or '', rec, 'network')
 
     if cfg and server_config_ports(cfg).get('deployment_mode') == 'single443':
         ports = server_config_ports(cfg)
@@ -3886,6 +3931,31 @@ def check_client(report, paths, facts, skip_network):
         )
 
 
+def check_mcp_endpoint(report, plane):
+    """Would an AI client get an answer now? The service itself and its route through the shared port."""
+    endpoint = plane.mcp_endpoint_status()
+    if endpoint['backend'] == 'Not configured':
+        report.add('mcp_endpoint', INFO, 'No AI client is configured', '', '', 'runtime')
+        return
+    problem = endpoint['backend'] if plane._mcp_service_problem(endpoint) else ''
+    if endpoint['backend'] == plane.MCP_UNCHECKED:
+        report.add('mcp_endpoint', NOT_TESTED, 'the MCP service was not tested', 'not the running system', '', 'runtime')
+    else:
+        report.add('mcp_endpoint', FAIL if problem else PASS,
+                   'the MCP service does not serve: no AI client can connect' if problem else 'the MCP service answers',
+                   '%s at %s' % (endpoint['backend'], endpoint['bind']),
+                   'inspect: systemctl status drlink-mcp-bridge; journalctl -u drlink-mcp-bridge' if problem else '',
+                   'runtime')
+    if endpoint['deployment_mode'] == 'direct':
+        report.add('mcp_route', WARN, 'direct mode has no public address for AI clients', '',
+                   'Re-run the Server installer in single443 mode to serve MCP', 'network')
+    elif not endpoint['frontend_routed']:
+        report.add('mcp_route', FAIL, '/mcp is not routed by the HTTPS frontend: no AI client can connect',
+                   '/etc/drlink/frontend.conf', 're-run the server installer', 'network')
+    else:
+        report.add('mcp_route', PASS, '/mcp is routed by the HTTPS frontend', endpoint['public_url'], '', 'network')
+
+
 def check_mcp_tls(report, paths):
     """Read-only MCP public TLS checks for Server and Agent diagnostics."""
     try:
@@ -3914,6 +3984,7 @@ def check_mcp_tls(report, paths):
         if plane is not None:
             try:
                 if report.role in ('server', 'partial_server', 'conflict'):
+                    check_mcp_endpoint(report, plane)
                     native = plane.native_mcp_runtime_status()
                     severity = {'Configured': INFO, 'Disabled': WARN, 'Not ready': WARN,
                                 'Unknown': NOT_TESTED}.get(native['readiness'], NOT_TESTED)
@@ -3992,15 +4063,17 @@ def public_scope_keeps(check, scope):
     if not scope:
         return True
     cid = str(check.get('id') or '')
-    if cid == 'doctor_internal':
+    if cid == 'doctor_internal' or (cid == 'host_role' and check.get('status') == FAIL):
         return True
     section = str(check.get('section') or '')
+    # What decides whether AI operations run: endpoint, TLS, approvals, permissions, the service on an Agent.
+    ai = cid.startswith(('mcp', 'ai_'))
     if scope == 'mcp':
-        return cid.startswith('mcp')
+        return ai
     if scope == 'runtime':
         return section in ('runtime', 'network')
     if scope == 'control-plane':
-        return section in ('state', 'security', 'installation', 'config') and not cid.startswith('mcp')
+        return section in ('state', 'security', 'installation', 'config') and not ai
     return True
 
 
@@ -4356,6 +4429,9 @@ def main(argv=None):
         if args.verbose:
             traceback.print_exc()
         return 2
+    except KeyboardInterrupt:
+        sys.stderr.write('\nInterrupted. Diagnostics only read; nothing was changed.\n')
+        return 130
     sys.stdout.write(text)
     return code
 
