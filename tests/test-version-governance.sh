@@ -14,6 +14,45 @@ trap 'rm -rf "$WORKDIR"' EXIT
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
+# Refusal after validation must not leave VERSION partially bumped. This runs
+# before repository-history checks so the fixture also works in proof archives.
+python3 - "$ROOT" <<'PY' || fail "FRP bump validation is non-mutating"
+import json, os, pathlib, shutil, subprocess, sys, tempfile
+source = pathlib.Path(sys.argv[1])
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    (root / "scripts").mkdir()
+    (root / "lib").mkdir()
+    (root / "windows/lib").mkdir(parents=True)
+    shutil.copy(source / "scripts/bump-frp-version.sh", root / "scripts/")
+    shutil.copy(source / "VERSION", root / "VERSION")
+    shutil.copy(source / "lib/frp-common.sh", root / "lib/frp-common.sh")
+    shutil.copy(source / "windows/lib/FrpPaths.ps1", root / "windows/lib/FrpPaths.ps1")
+    before = (root / "VERSION").read_bytes()
+    paths = root / "windows/lib/FrpPaths.ps1"
+    text = paths.read_text()
+    common = (root / "lib/frp-common.sh").read_text()
+    old_value = __import__("re").search(r'FRP_VERSION="\$\{FRP_VERSION:-([^}]+)\}"', common).group(1)
+    old_version = "return '" + old_value + "'"
+    paths.write_text(text.replace(old_version, "return 'broken-test-version'", 1))
+    report = root / "report.json"
+    digests = {"amd64": "a" * 64, "arm64": "b" * 64}
+    report.write_text(json.dumps({"result": "PASS", "target_frp_version": "0.72.0",
+        "artifacts": [{"architecture": key, "result": "PASS", "expected_sha256": value,
+                       "actual_sha256": value} for key, value in digests.items()]}))
+    env = dict(os.environ, FRP_COMPAT_REPORT=str(report), FRP_NEW_SHA256_DARWIN_ARM64="c" * 64,
+               FRP_NEW_SHA256_WINDOWS_AMD64="d" * 64)
+    run = subprocess.run(["bash", str(root / "scripts/bump-frp-version.sh"), "0.72.0", "--apply"],
+                         env=env, capture_output=True, text=True, timeout=20)
+    assert run.returncode != 0, "mismatched Windows version was accepted: " + run.stdout + run.stderr
+    assert (root / "VERSION").read_bytes() == before, "failed validation modified VERSION"
+PY
+pass "FRP_BUMP_VALIDATION_NONMUTATING"
+
+if ! git rev-parse HEAD >/dev/null 2>&1; then
+  echo "SKIP VERSION_GOVERNANCE_REPOSITORY_CHECKS (test tree has no Git metadata)"
+  exit 0
+fi
 HEAD="$(git rev-parse HEAD)"
 SHORT="$(printf '%s' "$HEAD" | cut -c1-7)"
 # Isolate output from concurrent worktrees and avoid shared sticky /tmp files.
