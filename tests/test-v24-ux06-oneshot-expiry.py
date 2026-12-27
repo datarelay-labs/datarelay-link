@@ -80,12 +80,18 @@ class RemoteInternetOneShot(OneShotExpiryBase):
         self.assertIsNone(self._row("policy_rules", "grant")["expires_at"])
 
     def test_blacklist_rule_cannot_expire(self):
-        with self.assertRaises((ValueError, ControlPlaneError)):
-            v24.set_access_rule(
-                self.plane, "internet", "blk", mode="blacklist", source="office", destination="pub",
-                service="ssh", enabled=True, expires="1h", oneshot=True,
-            )
+        # Remote Access only: Internet Access refuses every BLACKLIST, with or without an expiry.
+        def block(name, **expiry):
+            v24.set_access_rule(self.plane, "remote", name, mode="blacklist", source="office",
+                                destination="lan", service="ssh", enabled=True, oneshot=True, **expiry)
+
+        with self.assertRaisesRegex(ControlPlaneError, "Only a WHITELIST allow Rule can expire"):
+            block("blk", expires="1h")
         self.assertIsNone(self._row("policy_rules", "blk"))
+        block("blk")
+        with self.assertRaisesRegex(ControlPlaneError, "Only a WHITELIST allow Rule can expire"):
+            v24.set_access_rule(self.plane, "remote", "blk", expires="1h", oneshot=True)
+        self.assertIsNone(self._row("policy_rules", "blk")["expires_at"])
 
     def test_remote_expiry_denies_at_boundary_and_never_falls_back_to_allow(self):
         with mock.patch.object(rx, "utcnow", return_value=T0):

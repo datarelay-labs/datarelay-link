@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "tests")]
 import drlink_cli_json as output  # noqa: E402
 import frp_cli_catalog as catalog  # noqa: E402
+from drlink_control_plane import ControlPlane  # noqa: E402
 from web_publishing_fixture import Publications  # noqa: E402
 
 GROUP = "grp_" + "a" * 8
@@ -125,7 +126,9 @@ class Server(Publications, unittest.TestCase):
         done = self.run_cli("unset", "managed-host-group", "edge")
         self.assertNotEqual(done.returncode, 0)
         done = self.run_cli("unset", "enrollment", "b" * 16, "--yes")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("Approved with --yes.", done.stdout, done.stderr)
+        self.assertFalse((self.root / "var/lib/drlink/enrollments" / ("b" * 16 + ".json")).exists())
 
     def test_yes_is_refused_where_only_a_person_may_answer(self):
         for words in (("system", "uninstall"), ("system", "restore", "/nowhere"), ("show", "status")):
@@ -165,12 +168,37 @@ class Server(Publications, unittest.TestCase):
             self.assertLessEqual(len(log.read_text().splitlines()), most, words)
 
 
-class Agent(unittest.TestCase):
+class Agent(Publications, unittest.TestCase):
+    run_cli, in_json = Server.run_cli, Server.in_json
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name) / "root"
+        (self.root / "etc/frp").mkdir(parents=True)
+        (self.root / "etc/frp/client-state.json").write_text(json.dumps(
+            {"machine_id": "m1", "hostname": "agent1", "label": "agent1", "server_host": "192.0.2.1", "services": {}}))
+        self.plane = ControlPlane(self.root)
+        self.addCleanup(self.plane.close)
+        self.conn = self.plane.conn
+        with self.change():
+            self.insert("agent_remote_services", name="portal", destination="self", service_object="ssh",
+                        enabled=1, delete_pending=0)
+
     def test_every_show_command_of_an_agent_answers_in_json(self):
         for command in catalog.COMMANDS:
             path = tuple(command["path"])
-            if path[0] == "show" and command["roles"] == "client":
+            if path[0] != "show" or command["roles"] not in ("client", "any"):
+                continue
+            with self.subTest(command=path):
                 self.assertIn(path, output.BUILDERS)
+                reply = self.in_json(*path, *(["portal"] if path == ("show", "remote-service") else []))
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["role"], "agent")
+        rows = self.in_json("show", "remote-services")["data"]
+        self.assertEqual([(row["name"], row["service"]) for row in rows], [("portal", "ssh")])
+        self.assertEqual(self.in_json("show", "remote-service", "portal")["data"], rows[0])
+        self.assertEqual(self.in_json("show", "remote-service", "nobody")["error"]["code"], "NOT_FOUND")
 
 
 if __name__ == "__main__":

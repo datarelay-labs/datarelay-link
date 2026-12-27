@@ -46,7 +46,9 @@ class CompletionInventoryTests(unittest.TestCase):
             with self.subTest(line=line):
                 hits = GRAMMAR.completion_candidates(line, "server", [], {}, [])
                 self.assertEqual(hits, expected)
-                self.assertEqual(GRAMMAR.completion_candidates(line, "agent", [], {}, []), [])
+                self.assertEqual(GRAMMAR.completion_candidates(line, "client", [], {}, []), [])
+        # The Agent role does complete its own commands, so the empty lists above say something.
+        self.assertIn("remote-service", GRAMMAR.completion_candidates("set ", "client", [], {}, []))
 
     def test_named_field_help_and_partial_values(self):
         for resource, field in (("network-object", "value"), ("service-object", "port"), ("remote-access", "source")):

@@ -309,32 +309,19 @@ class InternetRuntimeParityTests(unittest.TestCase):
         self.assertEqual(decision["decision"], RP.DECISION_ALLOW)
         self.assertEqual(decision["authorized_candidates"], [PUBLIC_A, PUBLIC_B])
 
-    def test_09_no_reresolve_uses_injected_candidates(self):
+    def test_09_gateway_never_asks_the_name_again_after_the_decision(self):
         self._whitelist_rule("allow-cidr", "cidr-block")
-        calls = {"n": 0}
+        self.plane.compile_runtime()
+        asked: list[str] = []
 
-        def resolve(host: str) -> list[str]:
-            calls["n"] += 1
-            if calls["n"] == 1:
-                return [PUBLIC_A]
-            return [PUBLIC_OUTSIDE]
+        def rebinding(host: str) -> list[str]:
+            asked.append(host)
+            return [PUBLIC_A] if len(asked) == 1 else [PUBLIC_OUTSIDE]
 
-        # Runtime authorize consumes the provided candidate list once; a second
-        # resolve must not change the authorized set.
-        first = list(resolve("api.example"))
-        decision = RP.authorize_internet(
-            self.plane,
-            source_ip=SRC,
-            hostname="api.example",
-            port=443,
-            protocol="https",
-            candidate_ips=first,
-        )
-        self.assertEqual(decision["authorized_candidates"], [PUBLIC_A])
-        second = list(resolve("api.example"))
-        self.assertEqual(second, [PUBLIC_OUTSIDE])
-        self.assertEqual(decision["authorized_candidates"], [PUBLIC_A])
-        self.assertEqual(calls["n"], 2)
+        decision, attempted = self._connect_through_gateway(rebinding)
+        self.assertEqual(decision.get("decision"), EG.DECISION_ALLOW)
+        self.assertEqual(asked, ["api.example"])
+        self.assertEqual(attempted, [PUBLIC_A])
 
     def test_10_udp_direct_rule_rejected(self):
         rev = self.plane.current_revision()
@@ -458,19 +445,18 @@ class InternetRuntimeParityTests(unittest.TestCase):
     def test_14_gateway_connects_only_authorized_candidates(self):
         self._whitelist_rule("allow-cidr", "cidr-block")
         self.plane.compile_runtime()
+        decision, attempted = self._connect_through_gateway(lambda host: [PUBLIC_A, PUBLIC_OUTSIDE])
+        self.assertEqual(decision.get("decision"), EG.DECISION_ALLOW)
+        self.assertEqual(decision.get("authorized_candidates"), [PUBLIC_A])
+        self.assertEqual(attempted, [PUBLIC_A])
 
+    def _connect_through_gateway(self, resolve):
+        """One CONNECT to api.example in the real gateway code: its decision and the dialed addresses."""
         attempted: list[str] = []
-        connected = {"ip": None}
-
-        def resolve(host: str) -> list[str]:
-            return [PUBLIC_A, PUBLIC_OUTSIDE]
 
         def connect_fn(ip, port, hostname, timeout):
-            del hostname, timeout
+            del port, hostname, timeout
             attempted.append(ip)
-            if ip != PUBLIC_A:
-                raise OSError("should not connect unauthorized candidate")
-            connected["ip"] = ip
             return socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 
         if "frp_egress_gateway" in sys.modules:
@@ -509,11 +495,8 @@ class InternetRuntimeParityTests(unittest.TestCase):
                 protocol="https",
             )
             self.assertIsNotNone(sock)
-            self.assertEqual(decision.get("decision"), EG.DECISION_ALLOW)
-            self.assertEqual(decision.get("authorized_candidates"), [PUBLIC_A])
-            self.assertEqual(attempted, [PUBLIC_A])
-            self.assertEqual(connected["ip"], PUBLIC_A)
             sock.close()
+            return decision, attempted
         finally:
             GW.EG.validate_resolved_addresses = orig_validate
 

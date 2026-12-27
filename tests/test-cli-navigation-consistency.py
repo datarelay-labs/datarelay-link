@@ -95,14 +95,13 @@ class DestructiveLabel(unittest.TestCase):
             impacts.add(m.group(1))
         self.assertGreaterEqual(len(impacts), 3)
 
-    def test_root_help_destructive_list_only_lists_real_destructive(self):
-        text = catalog.root_help("server")
-        m = re.search(r"Destructive:\n((?:  .*\n)+)", text)
-        if not m:
-            return
-        body = m.group(1)
-        self.assertNotIn("set network-object", body)
-        self.assertNotIn("set remote-access", body)
+    def test_root_help_leaves_the_destructive_label_to_each_command(self):
+        # The list that was here named commands that only change a setting. It is gone; the help of
+        # each command says it (the tests above).
+        for role in ("server", "client"):
+            text = catalog.root_help(role)
+            self.assertIn("unset", text)
+            self.assertNotRegex(text, r"(?i)destructive")
 
 
 class NavigationSemantics(unittest.TestCase):

@@ -216,12 +216,10 @@ class BoundedZeroTouchTests(unittest.TestCase):
         t2.start()
         t1.join()
         t2.join()
-        active = self.alloc.count_active_unused_bootstrap_tickets(self.boot)
-        self.assertLessEqual(active, 10)
-        self.assertTrue(errors or sum(issued_counts) <= 10)
-        # At least one capacity error expected when both try for 6.
-        if sum(issued_counts) > 10:
-            self.fail("capacity race issued more than 10: %s" % issued_counts)
+        # Both ask for 6 of the 10: one gets them, the other is told that there is no room.
+        self.assertEqual(issued_counts, [6], errors)
+        self.assertEqual([type(error) for error in errors], [self.alloc.ZeroTouchCapacityError], errors)
+        self.assertEqual(self.alloc.count_active_unused_bootstrap_tickets(self.boot), 6)
 
     def test_max_per_issue(self):
         with self.assertRaises(self.alloc.ZeroTouchCapacityError):

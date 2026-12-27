@@ -31,9 +31,9 @@ FORBIDDEN_DOC_PATTERNS = [
     r"(?i)use\s+`?help legacy`?",
     r"(?i)(?<!rejects top-level )(?<!rejects )\bdrlink access\b",
     r"(?i)(?<!rejects top-level )(?<!rejects )\bdrlink egress\b",
-    r"(?i)^\s*set service-profile\s*$",
-    r"(?i)^\s*set internet-profile\s*$",
-    r"(?i)^\s*set acl\b",
+    r"(?im)^[ \t]*(?:sudo +)?(?:drlink +)?set service-profile\b",
+    r"(?im)^[ \t]*(?:sudo +)?(?:drlink +)?set internet-profile\b",
+    r"(?im)^[ \t]*(?:sudo +)?(?:drlink +)?set acl\b",
     r"(?i)\bshow version\b",
     r"(?i)\bshow info\b",
     r"(?i)\bshow audit\b",
@@ -331,6 +331,15 @@ class LegacyReintroductionGate(unittest.TestCase):
             result = grammar.match(tokens, role="server")
             self.assertEqual(result.get("status"), "ok", tokens)
             self.assertEqual(result.get("action"), "control_plane", tokens)
+
+    def test_every_forbidden_pattern_finds_its_command_inside_a_document(self):
+        commands = ["help legacy", "use `help legacy`", "sudo drlink access", "sudo drlink egress",
+                    "  set service-profile", "set internet-profile", "sudo drlink set acl office",
+                    "show version", "show info", "show audit", "show upstream", "show backups"]
+        self.assertEqual(len(commands), len(FORBIDDEN_DOC_PATTERNS))
+        for pat, command in zip(FORBIDDEN_DOC_PATTERNS, commands):
+            with self.subTest(pattern=pat):
+                self.assertRegex("# Title\n\n```bash\n%s\n```\nmore\n" % command, pat)
 
     def test_normative_docs_have_no_legacy_instructions(self):
         failures = []

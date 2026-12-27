@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """HSI-3 real Chromium check for independent HTTPS service cookie sessions.
 
-The disposable apps share a loopback HTTPS listener and cookie name. Browser
-host-resolver rules provide two service FQDNs; no DNS, hosts file, nginx
-service, or product configuration is changed. Cookie values stay in memory.
+Two disposable apps with the same cookie name stand behind the frontend of the product: the nginx
+configuration that frp_frontend renders for two HTTPS names on its one public port. Each app answers
+only for its own name. Browser host-resolver rules provide the two service FQDNs; no DNS, hosts file
+or installed nginx service is changed. Cookie values stay in memory. The relay behind which web
+services of Agents stand is checked for the same in tests/test-web-relay-dataplane.py.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
-import ssl
+import socket
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 from http.cookies import SimpleCookie
@@ -20,6 +25,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import frp_frontend  # noqa: E402
+import frp_pki  # noqa: E402
 
 ALPHA = "alpha.hsi.test"
 BETA = "beta.hsi.test"
@@ -45,82 +53,41 @@ def _chromium() -> str | None:
     return shutil.which("chromium") or shutil.which("chromium-browser")
 
 
-def self_signed(tmp, cn="alpha.hsi.test"):
-    cert = Path(tmp, "loopback.pem")
-    key = Path(tmp, "loopback.key")
-    openssl = shutil.which("openssl")
-    subprocess.run(
-        [
-            openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-            "-subj", "/CN=" + cn, "-addext", "subjectAltName=DNS:%s,DNS:%s" % (ALPHA, BETA),
-            "-keyout", str(key), "-out", str(cert),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return cert, key
+def _nginx() -> str | None:
+    for candidate in (os.environ.get("FRP_NGINX_BIN"), "/usr/sbin/nginx", shutil.which("nginx")):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
-def tls_listener(server, cert, key, lazy_handshake=True):
-    """Wrap a ThreadingHTTPServer socket in TLS.
-
-    With the default eager handshake, ``accept()`` runs the TLS handshake in the
-    single serve_forever thread, so one idle connection (Chromium opens
-    speculative preconnects) stalls every other client. The lazy handshake
-    moves it into the per-request thread.
-    """
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(str(cert), str(key))
-    server.socket = context.wrap_socket(
-        server.socket, server_side=True, do_handshake_on_connect=not lazy_handshake
-    )
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
-class TlsListenerIdleConnection(unittest.TestCase):
-    def _probe(self, lazy):
-        import socket
-
-        class Quiet(BaseHTTPRequestHandler):
-            def do_GET(self):  # noqa: N802
-                body = b"ok"
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                return
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
-        with tempfile.TemporaryDirectory(prefix="drlink-hsi-tls-") as tmp:
-            cert, key = self_signed(tmp)
-            tls_listener(server, cert, key, lazy_handshake=lazy)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            idle = socket.create_connection(("127.0.0.1", server.server_port))
-            try:
-                client = ssl.create_default_context()
-                client.check_hostname = False
-                client.verify_mode = ssl.CERT_NONE
-                try:
-                    with socket.create_connection(("127.0.0.1", server.server_port), timeout=4) as raw:
-                        with client.wrap_socket(raw, server_hostname=ALPHA) as tls:
-                            tls.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
-                            return b"200" in tls.recv(64)
-                except OSError:
-                    return False
-            finally:
-                idle.close()
-                server.shutdown()
-                thread.join(timeout=5)
-                server.server_close()
-
-    def test_eager_handshake_is_stalled_by_an_idle_connection(self):
-        self.assertFalse(self._probe(lazy=False))
-
-    def test_lazy_handshake_serves_clients_despite_an_idle_connection(self):
-        self.assertTrue(self._probe(lazy=True))
+def product_frontend(base: Path, port: int, apps: dict[str, int]) -> Path:
+    """The configuration of the product for these HTTPS names on one public port."""
+    control = "control.hsi.test"
+    pki = frp_pki.ensure_pki(str(base / "etc/drlink/pki"), control)
+    entries = []
+    for name, backend in apps.items():
+        own = frp_pki.ensure_pki(str(base / name), name)
+        entries.append({"hostname": name, "certificate": own["server_crt"],
+                        "private_key": own["server_key"], "backend_port": backend})
+    manifest = base / frp_frontend.EXTERNAL_VHOST_REL
+    manifest.write_text(json.dumps({"schema_version": 1, "vhosts": entries}))
+    manifest.chmod(0o600)
+    temp = base / "var/lib/drlink/nginx"
+    for name in ("body", "proxy", "fastcgi", "uwsgi", "scgi"):
+        (temp / name).mkdir(parents=True)
+    (base / "run/drlink/frontend").mkdir(parents=True)
+    config = base / "etc/drlink/frontend.conf"
+    config.write_text(frp_frontend.render_nginx_conf(
+        public_host=control, frontend_port=port, allocator_listen_port=6099, control_listen_port=7000,
+        ca_cert=pki["ca_crt"], server_cert=pki["server_crt"], server_key=pki["server_key"],
+        pid_path=str(base / "run/drlink/frontend/nginx.pid"), temp_root=str(temp), external_root=base))
+    return config
 
 
 class HsiBrowserIsolation(unittest.TestCase):
@@ -128,12 +95,12 @@ class HsiBrowserIsolation(unittest.TestCase):
         chrome = _chromium()
         if not chrome:
             self.skipTest("Chromium unavailable: set CHROMIUM_BIN or install Chromium")
-        openssl = shutil.which("openssl")
-        if not openssl:
-            self.skipTest("OpenSSL unavailable: required to make a loopback-only test certificate")
+        nginx = _nginx()
+        if not nginx:
+            self.skipTest("nginx unavailable: the frontend of the product needs it")
 
         sessions: dict[str, str] = {}
-        allowed_hosts: set[str] = set()
+        port = _free_port()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, _format, *_args):
@@ -145,7 +112,7 @@ class HsiBrowserIsolation(unittest.TestCase):
                 self.send_header("Content-Type", content_type)
                 self.send_header("Cache-Control", "no-store")
                 origin = self.headers.get("Origin")
-                if origin == "https://%s:%d" % (ALPHA, server.server_port):
+                if origin == "https://%s:%d" % (ALPHA, port):
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Access-Control-Allow-Credentials", "true")
                     self.send_header("Vary", "Origin")
@@ -166,7 +133,7 @@ class HsiBrowserIsolation(unittest.TestCase):
 
             def do_GET(self):
                 host = self._host()
-                if host not in allowed_hosts:
+                if host != self.server.own_host:
                     self._write(421, b"misdirected request", "text/plain")
                     return
                 path = urlsplit(self.path).path
@@ -238,27 +205,24 @@ class HsiBrowserIsolation(unittest.TestCase):
                     return
                 self._write(404, b"not found", "text/plain")
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        port = server.server_port
-        allowed_hosts.update((ALPHA, BETA))
+        servers = {}
+        for name in (ALPHA, BETA):
+            servers[name] = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            servers[name].own_host = name
+            threading.Thread(target=servers[name].serve_forever, daemon=True).start()
         with tempfile.TemporaryDirectory(prefix="drlink-hsi-chromium-") as tmp:
-            cert = Path(tmp, "loopback.pem")
-            key = Path(tmp, "loopback.key")
-            subprocess.run(
-                [
-                    openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", "/CN=alpha.hsi.test", "-addext",
-                    "subjectAltName=DNS:alpha.hsi.test,DNS:beta.hsi.test",
-                    "-keyout", str(key), "-out", str(cert),
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            tls_listener(server, cert, key)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
+            config = product_frontend(Path(tmp), port, {name: server.server_port for name, server in servers.items()})
+            frontend = subprocess.Popen([nginx, "-c", str(config)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
+                deadline = time.monotonic() + 20
+                while True:
+                    self.assertIsNone(frontend.poll(), "the frontend ended")
+                    try:
+                        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                        break
+                    except OSError:
+                        self.assertLess(time.monotonic(), deadline, "the frontend does not answer")
+                        time.sleep(0.05)
                 result = subprocess.run(
                     [
                         chrome,
@@ -283,9 +247,11 @@ class HsiBrowserIsolation(unittest.TestCase):
                     check=False,
                 )
             finally:
-                server.shutdown()
-                thread.join(timeout=2)
-                server.server_close()
+                frontend.terminate()
+                frontend.wait(timeout=10)
+                for server in servers.values():
+                    server.shutdown()
+                    server.server_close()
 
         if result.returncode:
             self.fail("Chromium exited %d; stdout/stderr omitted to protect session data" % result.returncode)

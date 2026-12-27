@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import time
@@ -363,7 +364,11 @@ class InstallGrantApi(unittest.TestCase):
         code, payload = self.call(OPEN_PATH, {"repositories": REPOS, "lifetime_sec": 60},
                                   op=MGMT.MGMT_OP_INSTALL_GRANT_OPEN)
         self.assertEqual(code, 200, payload)
-        self.assertEqual(self.decide("security.ubuntu.com", 443), "DENY")
+        relay, peer = socket.socketpair()
+        self.addCleanup(relay.close)
+        self.addCleanup(peer.close)
+        self.assertTrue(IG.register_relay_session(
+            payload["grant_id"], payload["session_secret"], "relay-1", relay, store_path=self.store))
         record = json.loads(self.store.read_text(encoding="utf-8"))
         for grant in record["grants"].values():
             grant["expires_at"] = int(time.time()) - 5
@@ -375,8 +380,10 @@ class InstallGrantApi(unittest.TestCase):
             self.plane, "GET", "/v1/catalog", headers, b"",
             verifier=self.verifier, peer_host="203.0.113.77")
         self.assertEqual(code, 200)
-        self.assertEqual(self.profiles(), [])
-        self.assertEqual(self.decide("security.ubuntu.com", 443), "DENY")
+        stored = json.loads(self.store.read_text(encoding="utf-8"))["grants"][payload["grant_id"]]
+        self.assertEqual(stored["status"], "expired")
+        peer.settimeout(5)
+        self.assertEqual(peer.recv(1), b"", "the open relay of the grant must be closed")
 
 
 if __name__ == "__main__":

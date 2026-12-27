@@ -350,12 +350,33 @@ class GrantLifecycle(PolicyCase):
         self.assertTrue(grant["id"])
         self.assertEqual([r for r in other.conn.execute("SELECT name FROM policy_rules")], [])
 
-    def test_close_removes_the_rules_and_is_idempotent(self):
+    def old_rule(self, name, description="", *, host="security.ubuntu.com"):
+        """An allow rule like the ones that a grant made before it had its own relay."""
+        plane = self.plane
+        plane.set_object_type(name + "-src", "host")
+        plane.set_object_value(name + "-src", SOURCE)
+        plane.set_object_type(name + "-dst", "fqdn")
+        plane.set_object_value(name + "-dst", host)
+        plane.set_rule("internet", name)
+        plane.set_rule_source("internet", name, name + "-src")
+        plane.set_rule_destination("internet", name, name + "-dst")
+        plane.set_rule_service("internet", name, "tcp", 443)
+        plane.set_rule_action("internet", name, "allow")
+        plane.set_rule_enabled("internet", name, True, confirm=True)
+        plane.conn.execute("UPDATE policy_rules SET description = ? WHERE name = ?", (description, name))
+        plane.conn.commit()
+
+    def test_close_removes_the_old_rules_and_is_idempotent(self):
         grant = self.open()
+        rule = IG.RULE_PREFIX + "old"
+        self.old_rule(rule, "%s%d" % (IG.EXPIRY_MARKER, NOW + 600))
+        record = json.loads(self.store.read_text(encoding="utf-8"))
+        record["grants"][grant["id"]]["rules"] = [rule]
+        self.store.write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "ALLOW")
         self.assertTrue(IG.close_grant(grant["id"], plane=self.plane,
                                        store_path=self.store, now=NOW + 10))
-        self.assertEqual([r for r in self.rules() if r.startswith(IG.RULE_PREFIX)], [])
-        self.assertEqual([o for o in self.objects() if o.startswith(IG.OBJECT_PREFIX)], [])
+        self.assertEqual(self.rules(), [])
         self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY")
         self.assertIsNone(IG.active_grant(grant["id"], store_path=self.store, now=NOW + 10))
         self.assertFalse(IG.close_grant(grant["id"], plane=self.plane,
@@ -368,8 +389,7 @@ class GrantLifecycle(PolicyCase):
         self.assertEqual(
             IG.purge_expired_grants(plane=self.plane, store_path=self.store, now=later),
             [grant["id"]])
-        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY")
-        self.assertEqual([r for r in self.rules() if r.startswith(IG.RULE_PREFIX)], [])
+        self.assertEqual(IG.read_store(self.store)["grants"][grant["id"]]["status"], "expired")
 
     def test_expired_grant_denies_new_access_without_waiting_for_a_purge(self):
         """Expiry is enforced where access is decided, not by a later cleanup."""
@@ -378,29 +398,27 @@ class GrantLifecycle(PolicyCase):
         self.assertTrue(IG.active_grant(grant["id"], store_path=self.store, now=NOW + 59))
         for at in (NOW + 60, NOW + 61, NOW + 75):
             self.assertIsNone(IG.active_grant(grant["id"], store_path=self.store, now=at), at)
-            self.assertEqual(decide(self.plane, "security.ubuntu.com", 443, at=at), "DENY")
 
     def test_expired_grant_rule_never_hides_another_allow_rule(self):
         """An expired grant is ignored, not turned into a blanket deny."""
-        self.open(lifetime_sec=60)
-        plane = self.plane
-        plane.set_object_type("keep-src", "host")
-        plane.set_object_value("keep-src", SOURCE)
-        plane.set_object_type("keep-dst", "fqdn")
-        plane.set_object_value("keep-dst", "security.ubuntu.com")
-        plane.set_rule("internet", "keep-rule")
-        plane.set_rule_source("internet", "keep-rule", "keep-src")
-        plane.set_rule_destination("internet", "keep-rule", "keep-dst")
-        plane.set_rule_service("internet", "keep-rule", "tcp", 443)
-        plane.set_rule_action("internet", "keep-rule", "allow")
-        plane.set_rule_enabled("internet", "keep-rule", True, confirm=True)
-        self.assertEqual(decide(plane, "security.ubuntu.com", 443, at=NOW + 600), "ALLOW")
-        self.assertEqual(decide(plane, "archive.ubuntu.com", 80, at=NOW + 600), "DENY")
+        self.old_rule(IG.RULE_PREFIX + "old", "%s%d" % (IG.EXPIRY_MARKER, NOW + 60))
+        self.old_rule("keep-rule")
+        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443, at=NOW + 600), "ALLOW")
+        self.assertEqual(decide(self.plane, "archive.ubuntu.com", 443, at=NOW + 600), "DENY")
+
+    def test_an_old_grant_rule_allows_only_until_its_own_expiry(self):
+        """The decision itself reads the expiry: no purge runs here and no grant file exists."""
+        self.old_rule(IG.RULE_PREFIX + "old", "%s%d" % (IG.EXPIRY_MARKER, NOW + 60))
+        for at, decision in ((NOW, "ALLOW"), (NOW + 59, "ALLOW"), (NOW + 60, "DENY"), (NOW + 600, "DENY")):
+            self.assertEqual(decide(self.plane, "security.ubuntu.com", 443, at=at), decision, at)
+        self.assertFalse(self.store.exists())
 
     def test_a_grant_rule_without_a_valid_expiry_is_never_honoured(self):
-        grant = self.open()
-        self.assertEqual(grant["rules"], [])
+        for number, description in enumerate(("", IG.EXPIRY_MARKER, IG.EXPIRY_MARKER + "soon", "made by hand")):
+            self.old_rule("%sbad-%d" % (IG.RULE_PREFIX, number), description)
         self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY")
+        self.old_rule("ordinary")
+        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "ALLOW")
 
     def test_only_an_allow_grant_rule_can_expire_a_deny_is_never_skipped(self):
         """Skipping a deny rule would widen access, so only allow rules lapse."""
@@ -424,8 +442,10 @@ class GrantLifecycle(PolicyCase):
                     marker + "-%d" % (NOW + 99), marker + "0x10"):
             self.assertFalse(live("igrant-x", bad, NOW), repr(bad))
 
-    def test_the_gateway_reads_the_expiry_from_the_policy_not_a_private_file(self):
+    def test_a_grant_whose_stored_record_is_gone_authenticates_nobody(self):
         grant = self.open()
+        self.assertTrue(IG.authenticate_relay(
+            grant["id"], grant["session_secret"], store_path=self.store, now=NOW))
         self.store.unlink()
         self.assertIsNone(IG.authenticate_relay(
             grant["id"], grant["session_secret"], store_path=self.store, now=NOW))
@@ -468,7 +488,6 @@ class GrantLifecycle(PolicyCase):
         IG.revoke_grants_for_holder("enrollment", "enr-1234567890", plane=self.plane,
                                     store_path=self.store, now=NOW + 1)
         self.assertIsNone(IG.active_grant(grant["id"], store_path=self.store, now=NOW + 1))
-        self.assertEqual(decide(self.plane, "security.ubuntu.com", 443), "DENY")
 
     def test_store_is_owner_only_and_holds_no_plaintext_holder_id(self):
         self.open()

@@ -54,9 +54,9 @@ class PolicyHotPath(unittest.TestCase):
             os.environ["FRP_DEPLOY_TEST_ROOT"] = self.saved_env
         self.tmp.cleanup()
 
-    def _deny(self):
+    def _deny(self, hostname="denied.test"):
         return self.cache.authorize(
-            source_ip="127.0.0.1", hostname="denied.test", port=443,
+            source_ip="127.0.0.1", hostname=hostname, port=443,
             protocol="https", candidate_ips=["93.184.215.14"],
         )
 
@@ -96,7 +96,12 @@ class PolicyHotPath(unittest.TestCase):
         self.assertTrue(result["reason"] in ("GENERATION_MISMATCH", "DB_UNAVAILABLE"),
                         result["reason"])
 
-    def test_generation_mismatch_and_missing_db_fail_closed(self):
+    def _ask_allowed(self):
+        return self._deny("allowed.test")
+
+    def test_generation_mismatch_fails_closed(self):
+        # Only a request that is allowed until then says what the mismatch does.
+        self.assertEqual(self._ask_allowed()["decision"], "ALLOW")
         # Simulate unexpected current-policy generation drift on the native DB.
         plane = ControlPlane(str(self.root))
         try:
@@ -105,13 +110,20 @@ class PolicyHotPath(unittest.TestCase):
             )
         finally:
             plane.close()
-        with mock.patch.object(ControlPlane, "decision_status", wraps=ControlPlane.decision_status) as check:
-            decision = self._deny()
-            self.assertEqual(decision["decision"], "DENY")
-            self.assertGreater(check.call_count, 0, "mutation must recheck integrity")
-        # Missing canonical policy DB must never reuse the last ALLOW snapshot.
+        original, calls = ControlPlane.decision_status, []
+        def counting(plane):
+            calls.append(1)
+            return original(plane)
+        with mock.patch.object(ControlPlane, "decision_status", counting):
+            decision = self._ask_allowed()
+        self.assertEqual(decision["decision"], "DENY")
+        self.assertIn(decision["reason"], ("GENERATION_MISMATCH", "POLICY_UNHEALTHY"))
+        self.assertGreater(len(calls), 0, "mutation must recheck integrity")
+
+    def test_missing_db_never_reuses_the_last_allow(self):
+        self.assertEqual(self._ask_allowed()["decision"], "ALLOW")
         (self.root / "var/lib/drlink/drlink.db").unlink()
-        self.assertEqual(self._deny()["decision"], "DENY")
+        self.assertEqual(self._ask_allowed()["decision"], "DENY")
 
     def test_same_revision_sqlite_write_invalidates_verified_cache(self):
         original = ControlPlane.decision_status

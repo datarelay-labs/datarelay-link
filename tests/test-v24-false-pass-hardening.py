@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -222,7 +223,9 @@ class CatalogDestinationRevalidate(unittest.TestCase):
         for k in ("DRLINK_CONFIRM", "DRLINK_SKIP_ACTIVATION", "DRLINK_SERVER_REACHABLE"):
             os.environ.pop(k, None)
 
-    def test_destination_missing_after_reconnect_degraded(self):
+    @mock.patch.object(v24, "_probe_tcp", return_value=True)
+    def test_destination_missing_after_reconnect_degraded(self, _reachable):
+        # The destination answers, so only that it is gone can make the service DEGRADED.
         v24.set_remote_service_agent(
             self.plane,
             "db",
@@ -233,6 +236,9 @@ class CatalogDestinationRevalidate(unittest.TestCase):
             root=self.tmp,
             server_reachable=True,
         )
+        row = self.plane.conn.execute("SELECT * FROM agent_remote_services WHERE name='db'").fetchone()
+        self.assertNotIn("destination", (row["reason"] or "").lower())
+        self.assertNotEqual(row["status"], "DEGRADED", row["reason"])
         os.environ["DRLINK_SERVER_REACHABLE"] = "0"
         obj = self.plane.get_object("db-prod")
         self.plane.conn.execute("DELETE FROM objects WHERE id = ?", (obj["id"],))
@@ -246,7 +252,7 @@ class CatalogDestinationRevalidate(unittest.TestCase):
         ).fetchone()
         self.assertIsNotNone(row)
         self.assertEqual(row["status"], "DEGRADED")
-        self.assertIn("destination", (row["reason"] or "").lower())
+        self.assertIn("destination 'db-prod' is missing or invalid after reconnect", row["reason"] or "")
 
 
 class LifecycleConformanceHardening(unittest.TestCase):
