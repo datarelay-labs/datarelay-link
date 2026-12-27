@@ -497,7 +497,7 @@ def _ask_several(io: WizardIO, title: str, options: list[str], *, chosen=(), non
             _settled(io, "\n".join(chosen))
             return chosen
         words = [w.strip() for w in raw.split("\n" if "\n" in raw else ",")]
-        found = [options[int(w) - 1] if w.isdigit() and 0 < int(w) <= len(options) else
+        found = [options[int(w) - 1] if w.isascii() and w.isdigit() and 0 < int(w) <= len(options) else
                  next((opt for opt in options if opt.casefold() == w.casefold()), None) for w in words]
         if raw and None not in found:
             picked = [opt for opt in options if opt in found]
@@ -567,7 +567,17 @@ def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Ca
     draft the operator abandoned in Review/Edit is never committed.
     """
     with plane.batch(isolated=True):
-        for draft in (session.inline if roots is None else _reachable_drafts(session, roots)):
+        drafts = session.inline if roots is None else _reachable_drafts(session, roots)
+        ordinary = []
+        for draft in drafts:
+            if draft.kind in ("network-object", "network-group", "service-object", "service-group",
+                              "permission-object", "permission-group"):
+                ordinary.append({"kind": draft.kind, "name": draft.name, **draft.fields})
+        v24.create_new_objects(plane, ordinary)
+        for draft in drafts:
+            if draft.kind in ("network-object", "network-group", "service-object", "service-group",
+                              "permission-object", "permission-group"):
+                continue
             if draft.kind == "network-object":
                 v24.set_network_object(
                     plane,
@@ -602,21 +612,6 @@ def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Ca
                     raise ControlPlaneError("Built-in profile name conflicts with a group.")
                 else:
                     v24.set_permission_object(plane, draft.name, permissions=sorted(expected), oneshot=True)
-            elif draft.kind in ("permission-object", "permission-group") and (
-                    v24.get_permission_object(plane, draft.name) or v24.get_permission_group(plane, draft.name)):
-                raise ControlPlaneError("'%s' exists meanwhile; a new permission definition does not replace it. "
-                                        "No changes were applied." % draft.name)
-            elif draft.kind == "permission-object":
-                v24.set_permission_object(
-                    plane,
-                    draft.name,
-                    permissions=list(draft.fields.get("permissions") or []),
-                    oneshot=True,
-                )
-            elif draft.kind == "permission-group":
-                v24.set_permission_group(
-                    plane, draft.name, members=list(draft.fields.get("members") or []), oneshot=True
-                )
         return apply_fn()
 
 
@@ -633,7 +628,8 @@ def _with_drafts(names: list[str], session: WizardSession) -> list[str]:
 
 
 def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: WizardSession,
-                   apply_fn: Callable[[], Any], roots=None, *, io: WizardIO, reviewed=None, shown: bool = False) -> Any:
+                   apply_fn: Callable[[], Any], roots=None, *, io: WizardIO, reviewed=None,
+                   reviewed_definitions=None, shown: bool = False) -> Any:
     """One atomic Change Plan for a Wizard Apply; an unchanged Apply writes no revision (F-09).
 
     The inline drafts and the primary write share one transaction. When no draft is applied
@@ -651,6 +647,8 @@ def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: Wiz
         if reviewed is not None and _reviewed(plane, *reviewed[:2]) != reviewed:
             raise ConcurrencyError("It was changed while this Wizard was open.\nNo changes were applied.\n"
                                    "Review the current state and try again.")
+        if reviewed_definitions is not None:
+            v24.refuse_changed_definitions(plane, reviewed_definitions)
         plane._reviewed_impacts = impacts = []
         try:
             result = _apply_inline_then(plane, session, apply_fn, roots=roots)
@@ -877,7 +875,7 @@ def _inline_service_object(
         "Port",
         validate=lambda p: (
             None
-            if p.isdigit() and 1 <= int(p) <= 65535
+            if p.isascii() and p.isdigit() and 1 <= int(p) <= 65535
             else "Enter a port between 1 and 65535."
         ),
     )
@@ -970,7 +968,7 @@ def _inline_permission_group(io: WizardIO, plane: ControlPlane, session: WizardS
 
 
 def _review_menu(io: WizardIO, session: WizardSession, lines: list[str], *, offer_web=False,
-                 draft: Optional[dict] = None) -> str:
+                 offer_move=False, draft: Optional[dict] = None) -> str:
     _emit(io, "")
     _emit(io, "Review")
     _emit(io, "======")
@@ -994,6 +992,8 @@ def _review_menu(io: WizardIO, session: WizardSession, lines: list[str], *, offe
     _emit(io, "3) Cancel")
     if offer_web:
         _emit(io, "4) Publish by hostname instead (web)")
+    if offer_move:
+        _emit(io, "%d) Move to a Port" % (5 if offer_web else 4))
     _emit(io, "0) Back" if _can_go_back(io) else "0) Cancel (same as 3)")
     _emit(io, "? Help")
     while True:
@@ -1007,11 +1007,14 @@ def _review_menu(io: WizardIO, session: WizardSession, lines: list[str], *, offe
                     "  1  Apply the change shown above.",
                     "  2  Edit the values again.",
                     "  3  Cancel without applying.",
-                ] + (["  4  Review publication by hostname instead of a Port."] if offer_web else []),
+                ] + (["  4  Review publication by hostname instead of a Port."] if offer_web else [])
+                  + (["  %d  Move the published hostname to a Port." % (5 if offer_web else 4)] if offer_move else []),
             )
             continue
         if offer_web and raw == "4":
             return "web"
+        if offer_move and raw == ("5" if offer_web else "4"):
+            return "move-port"
         if raw in ("1", "apply"):
             return "apply"
         if raw in ("2", "edit"):
@@ -1033,7 +1036,8 @@ def _review_menu(io: WizardIO, session: WizardSession, lines: list[str], *, offe
             )
             continue
         _emit(io, "ERROR: Invalid selection. Type %s, ? for help, or 0 to %s." %
-              ("1, 2, 3, 4" if offer_web else "1, 2, 3", "go back" if _can_go_back(io) else "cancel"))
+              ("1, 2, 3" + (", 4" if offer_web or offer_move else "") + (", 5" if offer_web and offer_move else ""),
+               "go back" if _can_go_back(io) else "cancel"))
 
 
 def _cancel_message() -> str:
@@ -1218,7 +1222,7 @@ def run_service_object_wizard(plane: ControlPlane, name: str) -> int:
                 sys.stdout.write(_cancel_message())
                 return 0
             choice = None
-            if raw.isdigit() and 1 <= int(raw) <= len(presets):
+            if raw.isascii() and raw.isdigit() and 1 <= int(raw) <= len(presets):
                 choice = presets[int(raw) - 1]
             else:
                 for preset in presets:
@@ -1236,7 +1240,7 @@ def run_service_object_wizard(plane: ControlPlane, name: str) -> int:
                     default=session.draft.get("port") or session.before.get("port"),
                     validate=lambda p: (
                         None
-                        if p.isdigit() and 1 <= int(p) <= 65535
+                        if p.isascii() and p.isdigit() and 1 <= int(p) <= 65535
                         else "Enter a port between 1 and 65535."
                     ),
                 )
@@ -1425,6 +1429,8 @@ def _select_network_selector(
     for g in plane.conn.execute("SELECT name FROM object_groups ORDER BY name"):
         if g["name"] not in options:
             options.append(g["name"])
+    if title == "Source":
+        _emit(io, "Choosing a Managed Host address selects every Host at that address. Choose an IP/CIDR Network Object to select an address range.")
     while True:
         choice = _ask_choice(
             io,
@@ -1449,6 +1455,13 @@ def _select_network_selector(
                     "Stay on this step.",
                 )
                 continue
+        if title == "Source":
+            obj = plane.get_object(choice)
+            if obj and obj["type"] == "managed_endpoint":
+                problem = plane.unprovable_source(obj["id"])
+                if problem:
+                    _emit(io, problem + " Choose all Hosts at this address, or an IP/CIDR Network Object.")
+                    continue
         return choice
 
 
@@ -1614,11 +1627,20 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
                 "Enabled": "YES" if enabled else "NO",
                 "Mode": (mode or "").upper(),
             }
-            effect = (
-                "Matching access will be BLOCKED.\n  All other access remains ALLOWED."
-                if (mode or "").lower() == "blacklist"
-                else "Matching access will be ALLOWED.\n  All other access remains DENIED."
-            )
+            reviewed_definitions = v24.review_definitions(plane, [
+                ("network", source), ("network", destination), ("service", service)])
+            enforcement = pol.get("enforcement", True)
+            if enforcement is False or str(enforcement).strip().lower() in ("disabled", "off", "0", "false"):
+                effect = "Current enforcement is off; effective access is %s regardless of this Rule." % (
+                    v24.effective_policy_result(mode, enforcement, enabled, plane=plane_key))
+            elif not enabled:
+                effect = "This Rule is disabled; it has no effect. Current policy applies."
+            else:
+                effect = (
+                    "Matching access will be BLOCKED.\n  All other access remains ALLOWED."
+                    if (mode or "").lower() == "blacklist"
+                    else "Matching access will be ALLOWED.\n  All other access remains DENIED."
+                )
             action = _review_menu(
                 io,
                 session,
@@ -1659,7 +1681,8 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
                 )
 
             _wizard_mutate(plane, "set %s %s" % (family, name), "wizard access rule", session, apply_fn,
-                           roots=(source, destination, service), io=io, reviewed=reviewed)
+                           roots=(source, destination, service), io=io, reviewed=reviewed,
+                           reviewed_definitions=reviewed_definitions)
             from drlink_v24_cli import _access_rule_activation_result
             return _access_rule_activation_result(plane, family, name)
     except WizardCancelled:
@@ -2272,6 +2295,45 @@ def _web_readiness_lines(plane, name, values, hostname, managed):
     return lines
 
 
+def _move_publication_to_port(plane, io, client, name):
+    import drlink_web_publication as publication
+    from drlink_v24_cli import _sync_web
+    if client is None:
+        _emit(io, "The Server manages this move. On the Server: sudo drlink set managed-host <HOST> remote-service %s move start publication port" % name)
+        return 0
+    state = publication.move_state(plane, client["id"], name)
+    if state is None:
+        state = publication.start_move_to_port(plane, client["id"], name)
+    while state:
+        if state.get("state") == "BOTH":
+            _emit(io, "Both the hostname and Port are verified and answering. Choose which address to keep.")
+            choice = _ask_choice(io, "Move to a Port", ["Finish: keep the Port and release the hostname",
+                                                         "Cancel: keep the hostname and remove the Port"])
+            reviewed = dict(state)
+            result = (publication.finish_move(plane, client["id"], name, reviewed=reviewed)
+                      if choice.startswith("Finish") else
+                      publication.cancel_move(plane, client["id"], name, reviewed=reviewed))
+            _sync_web(plane)
+            _emit(io, "Move complete: %s" % result.get("state", result.get("hostname", "updated")))
+            return 0
+        _emit(io, "The hostname stays available while the Agent opens the Port. %s" % (state.get("problem") or ""))
+        choice = _ask_choice(io, "Publication move", ["Check status", "Retry opening the Port", "Cancel move; keep hostname"])
+        reviewed = dict(state)
+        if choice == "Cancel move; keep hostname":
+            result = publication.cancel_move(plane, client["id"], name, reviewed=reviewed)
+            _sync_web(plane)
+            _emit(io, "Move cancelled. The hostname remains the published address.")
+            return 0
+        if choice == "Retry opening the Port":
+            state = publication.start_move_to_port(plane, client["id"], name)
+        else:
+            state = publication.move_state(plane, client["id"], name)
+        if state is None:
+            _emit(io, "No move is pending; the existing hostname remains in place.")
+            return 0
+    return 0
+
+
 def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
     """One shared FQDN review/edit flow. No runtime write before Apply."""
     from frp_hostname import normalize_requested_hostname, WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS, normalize_web_origin_fields
@@ -2355,10 +2417,12 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
             "Enabled     : %s" % ("YES" if values["desired_enabled"] else "NO"),
             *["%s: %s" % (WEB_ORIGIN_CLI_FIELDS[k],values[k]) for k in WEB_ORIGIN_FIELDS if values.get(k)],
             *_web_readiness_lines(plane, name, values, expected.get("hostname") or values["public_hostname"], managed),
-        ])
+        ], offer_move=bool(current))
         if action == "cancel":
             sys.stdout.write(_cancel_message())
             return 0
+        if action == "move-port":
+            return _move_publication_to_port(plane, io, client, name)
         if action == "edit":
             field = _ask_choice(io,"Change field",["Enabled","Destination","Service Object",
                                 "Hostname","Application","Public Scheme","TLS Mode",
@@ -2599,12 +2663,6 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                 hostname_prompted = True
                 continue
             reachable = v24.detect_server_reachable(plane)
-            # The new objects in a short transaction of their own. The service then takes
-            # the synchronization lock, talks to the Server and starts the connection, as
-            # the one-line command does; inside a batch it would only be stored.
-            if _reachable_drafts(session, (dest, service)):
-                _apply_inline_then(plane, session, lambda: None, roots=(dest, service))
-                session.inline.clear()
             result = v24.set_remote_service_agent(
                 plane,
                 name,
@@ -2615,6 +2673,8 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                 oneshot=True,
                 root=plane.root,
                 server_reachable=reachable,
+                new_objects=[{"kind": draft.kind, "name": draft.name, **draft.fields}
+                             for draft in _reachable_drafts(session, (dest, service))],
             )
             sys.stdout.write(
                 v24.format_remote_service_view(
@@ -2740,16 +2800,10 @@ def _managed_remote_service(plane: ControlPlane, host: str, name: str, io: Wizar
                     kwargs["public_hostname"] = hostname
                 return v24.queue_managed_remote_service(
                     plane, client["id"], name, destination=destination, service=service,
-                    enabled=enabled, expected_definition=existing, **kwargs)
+                    enabled=enabled, expected_definition=existing,
+                    new_objects=[{"kind": d.kind, "name": d.name, **d.fields} for d in session.inline], **kwargs)
 
-            if session.inline:
-                # One Change Plan: the draft Service Object(s) and the queued request commit
-                # together or not at all (a refused request never leaves a stray object).
-                result = plane._mutate(
-                    "set managed-host remote-service request", "Queue Managed Host Remote Service",
-                    lambda: _apply_inline_then(plane, session, queue))
-            else:
-                result = queue()
+            result = queue()
             sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n" % result["id"])
             return 0
     except (WizardCancelled, KeyboardInterrupt, EOFError):
@@ -2786,7 +2840,8 @@ def _stored_names(plane, resource: str) -> list:
     """Names of this kind, without the ones that the product keeps itself."""
     _label, table, scope = v24.NAME_TABLES[resource]
     if resource == "network-object":
-        return [row["name"] for row in v24.list_network_objects(plane)]
+        return [row["name"] for row in v24.list_network_objects(plane)
+                if row.get("origin") not in ("managed", "managed_endpoint")]
     sql = "SELECT name FROM %s WHERE 1=1%s" % (table, scope)
     if resource == "remote-service":
         sql = ("SELECT name FROM agent_remote_services WHERE delete_pending = 0 UNION "

@@ -340,6 +340,7 @@ _MUTATING_SYSTEM_PREFIXES = (
 def _should_refresh_inventory(tokens):
     if not tokens:
         return False
+    tokens = [str(token).lower() for token in tokens]
     root = tokens[0]
     if root == "menu":
         return True
@@ -565,7 +566,7 @@ def run_repl(frpctl_bin, payload):
         # before any deleted backend can be invoked again.
         if proc.returncode == 75:
             return 0
-        if proc.returncode == 0 and _should_refresh_inventory(tokens):
+        if _should_refresh_inventory(tokens) and (proc.returncode == 0 or reported):
             if not _refresh_editor_inventory(editor, frpctl_bin):
                 sys.stderr.write(
                     "WARNING: completion inventory may be stale because it could "

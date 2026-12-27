@@ -111,19 +111,6 @@ ROOTS = (
 )
 
 
-# Surfaces intentionally absent from the public catalog (ARCH-AUDIT-001).
-# Format: ("tool", "subcommand", "flag-or-*")
-BACKEND_SURFACE_EXEMPT = frozenset(
-    {
-        # Compat / hidden create path; public create is always disabled.
-        ("frp-egress", "create", "--enable"),
-        ("frp-egress", "create", "--disabled"),
-        # Short -o stays accepted by the backend; catalog advertises --output.
-        ("frp-egress", "export", "-o"),
-    }
-)
-
-
 def _normalize_flags(flags):
     """Accept ``_flag(...)`` dicts or legacy bare ``"--name"`` strings."""
     out = []

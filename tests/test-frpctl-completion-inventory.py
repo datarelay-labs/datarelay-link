@@ -8,8 +8,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
 
 
 def load(name, rel):
@@ -24,6 +26,25 @@ GRAMMAR = load("frp_ctl_grammar", "lib/frp_ctl_grammar.py")
 
 
 class CompletionInventoryTests(unittest.TestCase):
+    def test_yes_confirmation_text_matches_public_command_support(self):
+        for path in (("unset", "mcp-server", "purge"), ("unset", "remote-service")):
+            command = GRAMMAR.CATALOG.find(path)
+            help_text = GRAMMAR.CATALOG.command_help(command)
+            self.assertIn("Without --yes", help_text)
+            self.assertIn("non-interactive use fails closed", help_text)
+
+    def test_removed_backend_exemption_constant_has_no_consumer(self):
+        import frp_cli_catalog
+        self.assertFalse(hasattr(frp_cli_catalog, "BACKEND_SURFACE_EXEMPT"))
+
+    def test_removed_enrollment_commands_point_to_current_public_entry(self):
+        for words, replacement in ((["create", "enrollment", "--yes"], "set enrollment zero-touch"),
+                                   (["delete", "enrollment", "abc", "--yes"], "unset enrollment <ENROLLMENT-ID>"),
+                                   (["zero-touch", "create", "--yes"], "set enrollment zero-touch")):
+            with self.subTest(words=words):
+                result = GRAMMAR.public_option_rejection(words)
+                self.assertIn(replacement, result["message"])
+
     def test_named_object_and_rule_fields(self):
         cases = {
             "set network-object office ": ["type", "value"],
@@ -170,6 +191,20 @@ class CompletionInventoryTests(unittest.TestCase):
 
 
 class GrammarPayloadInventoryTests(unittest.TestCase):
+    def test_cross_name_collision_is_not_offered_for_wrong_host(self):
+        from drlink_control_plane import ControlPlane
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        plane = ControlPlane(tmp.name)
+        self.addCleanup(plane.close)
+        a, b = "a" * 32, "b" * 32
+        plane.upsert_client(a, label="alpha", hostname="node-a")
+        plane.upsert_client(b, label="beta", hostname="alpha")
+        inventory = GRAMMAR.read_only_completion_inventory("server", root=tmp.name)
+        self.assertNotIn("alpha", inventory["clients"][0]["selectors"])
+        self.assertNotIn("alpha", inventory["clients"][1]["selectors"])
+        self.assertNotIn("alpha", inventory["services"])
+
     def test_payload_loads_state_inventory(self):
         tmp = tempfile.TemporaryDirectory()
         tree = Path(tmp.name) / "root"

@@ -54,10 +54,18 @@ def _menu(plane, io, title, entries, *, lines=()) -> int:
         if choice == DONE:
             return 0
         action = next(run for label, run in actions if label == choice)
+        before_settings = publishing_state(plane)
         try:
             rewindable(io, action, separate=True)
         except WizardCancelled:
-            _emit(io, "Back to the menu. That step changed nothing.")
+            after_settings = publishing_state(plane)
+            changed = ["%s: %s" % (label, after_settings[key]) for key, label in
+                       (("domain", "publication domain"), ("enabled", "web publishing"))
+                       if before_settings[key] != after_settings[key]]
+            if changed:
+                _emit(io, "Back to the menu. Server settings already changed: %s." % "; ".join(changed))
+            else:
+                _emit(io, "Back to the menu. That step changed nothing.")
         except (ControlPlaneError, ValueError) as exc:
             text = str(exc).strip()
             _emit(io, text if text.startswith("ERROR") else "ERROR: " + text)
@@ -174,10 +182,19 @@ _bootstrap_name = _hostname_step("bootstrap-hostname", "Bootstrap hostname", "bo
 
 def prepare_publishing(plane, io) -> None:
     """Domain and switch in one go, for a Wizard that needs hostnames now. The switch itself says what DNS and certificates need."""
+    before = publishing_state(plane)
     if not publishing_state(plane)["domain"]:
         _domain_step(plane, io, quiet=not publishing_state(plane)["enabled"])
     if not publishing_state(plane)["enabled"]:
         _publishing_switch_step(plane, io)
+    after = publishing_state(plane)
+    changed = []
+    for key, label in (("domain", "publication domain"), ("enabled", "web publishing")):
+        if before[key] != after[key]:
+            changed.append("%s: %s" % (label, after[key]))
+    if changed:
+        io._server_settings_applied = changed
+        _emit(io, "Server settings already changed before this Review: %s." % "; ".join(changed))
 
 
 def run_server_settings_wizard(plane, io=None) -> int:
@@ -520,8 +537,10 @@ def _host_name_step(io, default=None):
 
 
 def _note_step(io, default=""):
-    return _ask_text(io, "Description (optional)", default=default, validate=lambda value: None if len(value) <= 1024
-                     and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value) else "At most 1024 printable characters.")
+    value = _ask_text(io, "Description (optional; none clears it)" if default else "Description (optional)",
+                      default=default, validate=lambda text: None if len(text) <= 1024
+                      and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text) else "At most 1024 printable characters.")
+    return "" if value.casefold() == "none" else value
 
 
 def _proxy_step(io, default=""):
@@ -533,7 +552,9 @@ def _proxy_step(io, default=""):
         except ValueError as exc:
             return str(exc)
         return None
-    value = _ask_text(io, "Customer proxy URL (optional; Enter for a direct connection)", default=default, validate=valid,
+    prompt = ("Customer proxy URL (Enter keeps it; none = direct connection)" if default else
+              "Customer proxy URL (optional; Enter for a direct connection)")
+    value = _ask_text(io, prompt, default=default, validate=valid,
                       help_text="Only when the host reaches this Server through an HTTP proxy: http://host:port, without a password.")
     return "" if value.casefold() == "none" else frp_zero_touch.entry_proxy(value)
 
@@ -656,8 +677,6 @@ def _enrollment_edit_step(plane, io, draft, chosen) -> None:
         service, change = services[field], "Change it"
         if _ask_choice(io, field, [change, "Remove it"], default=change) == change:
             _service_change_step(plane, io, draft, service, chosen)
-        elif len(draft["services"]) == 1:
-            _emit(io, "ERROR: An enrollment has at least one service. Add another one first, or change this one.")
         else:
             draft["services"].remove(service)
 
@@ -784,6 +803,7 @@ def _issue(plane, draft, answers) -> int:
 def run_enrollment_wizard(plane, io=None) -> int:
     """``set enrollment zero-touch``: platform, host, services, Review, one line for the host."""
     enrollment = _Enrollment(plane)
+    initial_publishing = publishing_state(plane)
 
     def run(io):
         _emit(io, "Connect a Managed Host")
@@ -798,7 +818,8 @@ def run_enrollment_wizard(plane, io=None) -> int:
                  "ttl": _lifetime_step(io), "services": []}
         kinds = _kinds(draft)
         for label in _ask_several(io, "Remote Services of %s" % draft["name"], kinds,
-                                  chosen=["RDP" if platform == "windows" else "SSH"]):
+                                  chosen=["RDP" if platform == "windows" else "SSH"],
+                                  none="No Remote Service (management and AI only)"):
             draft["services"].append(_new_service(io, label, {s["name"] for s in draft["services"]}))
         _web_readiness_step(plane, io, draft["services"], enrollment.chosen)
         for service in draft["services"]:
@@ -830,7 +851,15 @@ def run_enrollment_wizard(plane, io=None) -> int:
         # Prepared answers on standard input work as well; the end of them cancels.
         draft, code = rewindable(io or (wizard._io() if wizard.wizard_available() else wizard.TtyIO()), run)
     except WizardCancelled:
-        sys.stdout.write("Cancelled. No enrollment was issued.\n" + wizard._cancel_message())
+        current = publishing_state(plane)
+        changed = []
+        for key, label in (("domain", "publication domain"), ("enabled", "web publishing")):
+            if current[key] != initial_publishing[key]:
+                changed.append("%s: %s" % (label, current[key]))
+        message = "Cancelled. No enrollment was issued.\n"
+        message += ("Server settings already changed: " + "; ".join(changed) + ".\n"
+                    if changed else wizard._cancel_message())
+        sys.stdout.write(message)
         if io is not None or wizard.wizard_available():
             return 0
         sys.stderr.write("ERROR: no TTY for interactive menu, and the prepared answers ended before Apply.\n")
@@ -838,8 +867,8 @@ def run_enrollment_wizard(plane, io=None) -> int:
     except _Refused:
         return 1
     if code == 0:
-        sys.stdout.write("Next:\n  1. Run the line above on %s%s.\n  2. On this Server: sudo drlink show managed-host \"%s\" remote-services\n" % (
-            draft["name"], " in an administrator PowerShell" if draft["platform"] == "windows" else "", draft["name"]))
+        sys.stdout.write("Next:\n  1. Run the line above on %s%s.\n  2. After it connects, run show managed-hosts, then sudo drlink show managed-host <HOST ID> remote-services.\n" % (
+            draft["name"], " in an administrator PowerShell" if draft["platform"] == "windows" else ""))
     return code
 
 
@@ -877,13 +906,20 @@ def _await_request(plane, io, client, request, seconds=45) -> None:
             break
         time.sleep(1)
     status = row["status"] if row is not None else "UNKNOWN"
+    selector = plane.host_selector(client["id"])
     if status == "PENDING":
-        _emit(io, "Not applied yet. Look again: sudo drlink show managed-host %s remote-services" % (client["label"] or client["id"]))
+        _emit(io, "Not applied yet. Look again: sudo drlink show managed-host %s remote-services" % selector)
     elif status == "FAILED":
-        _emit(io, "ERROR: the Agent did not apply it (%s). See: sudo drlink show managed-host %s remote-services" % (
-            row["reason"] or "no reason given", client["label"] or client["id"]))
-    else:
+        if row["reason"] == "ACTIVATION_PENDING":
+            explanation = v24.managed_remote_service_failure_explanation(plane, client["id"], dict(row))
+            _emit(io, explanation or "The Agent saved this request but activation is pending; it will retry.")
+        else:
+            _emit(io, "ERROR: the Agent did not apply it (%s). See: sudo drlink show managed-host %s remote-services" % (
+                row["reason"] or "no reason given", selector))
+    elif status == "APPLIED":
         _emit(io, "Applied by the Agent.")
+    else:
+        _emit(io, "The request result is unknown; inspect the current state: sudo drlink show managed-host %s remote-services" % selector)
 
 
 def _tcp_object(plane, service) -> tuple:

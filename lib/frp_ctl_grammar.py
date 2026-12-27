@@ -76,10 +76,11 @@ def read_only_completion_inventory(role, root=""):
                 short = mid[:length]
                 label, hostname = str(host["label"] or ""), str(host["hostname"] or "")
                 selectors = [short]
-                if label and labels[label.casefold()] == 1:
-                    selectors.append(label)
-                if hostname and hostnames[hostname.casefold()] == 1:
-                    selectors.append(hostname)
+                candidates = [value for value in (label, hostname) if value]
+                from frp_hostname import match_hosts
+                all_hosts = [(str(item["id"]), [str(item["label"] or ""), str(item["hostname"] or "")])
+                             for item in hosts]
+                selectors.extend(value for value in candidates if match_hosts(all_hosts, value) == [mid])
                 result["names"].extend(selectors)
                 result["clients"].append({"id": short, "full_id": mid, "label": label,
                                           "hostname": hostname, "selectors": selectors})
@@ -1585,6 +1586,16 @@ def public_option_rejection(tokens):
     if bad is None:
         return None
     focus = [t for t in toks if not t.startswith("-")]
+    guided_focus = focus[1:] if focus[:1] == ["help"] else focus
+    stale_guidance = (
+        (("create", "enrollment"), "set enrollment zero-touch"),
+        (("delete", "enrollment"), "unset enrollment <ENROLLMENT-ID>"),
+        (("zero-touch", "create"), "set enrollment zero-touch"),
+    )
+    for prefix, replacement in stale_guidance:
+        if tuple(guided_focus[:len(prefix)]) == prefix:
+            return {"status": "error", "exit_code": 2,
+                    "message": "This enrollment command is no longer available.\n\nUse the current command:\n  %s" % replacement}
     # ConfigurationBundle stdin path uses a lone "-" (not a GNU option).
     if bad == "-":
         for prefix in (
@@ -1612,7 +1623,6 @@ def public_option_rejection(tokens):
         ("zero-touch", "create"),
         ("egress", "add-destination"),
     )
-    guided_focus = focus[1:] if focus[:1] == ["help"] else focus
     is_guided = False
     for prefix in guided_prefixes:
         if tuple(guided_focus[: len(prefix)]) == prefix:

@@ -2703,7 +2703,7 @@ confirmed, because the rest needs them, and say so: preparing web publishing, an
 
 | Command | Wizard |
 |---|---|
-| `set enrollment zero-touch` | Platform, host name, description, customer proxy, validity, Remote Services, Review |
+| `set enrollment zero-touch` | Platform, host name, description, customer proxy, validity, optional Remote Services, Review |
 | `set managed-host`, `set managed-host <HOST>` | Add, change and delete services; Port to hostname and back; groups; details; retirement |
 | `system certificate` | Certificates of the MCP Server, of all names (wildcard) and of single names; Origin Trust; checks |
 | `set server` | Public hostname, bootstrap hostname, publication domain, web publishing |
@@ -4286,6 +4286,14 @@ or to keep the hostnames for later. The Review shows the address of each service
 Server, whether a certificate covers it and what is still to do. The names are given when the host enrolls. A name that
 is not served yet stays reserved, and `show managed-services` says why and what to run. A command issued by an earlier
 version keeps working.
+
+Choose **No Remote Service (management and AI only)** to enroll a host without
+publishing a service. If the wizard configures publication settings and is
+cancelled before issuing an enrollment, it reports those settings because they
+already took effect. Remote Access source selection explains that a Managed
+Host address selects every Host at that address; choose an IP/CIDR Network
+Object explicitly for a range. Apply refuses changed definitions from the
+Review. Use a complete Host ID for follow-up commands when a name is ambiguous.
 
 **ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, or installer body in the customer command. It carries the SHA-256 of the script that it runs and, with a certificate of the private CA, the public key pin of the Server (revised 2026-12-24). All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
 

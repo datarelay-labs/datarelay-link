@@ -87,6 +87,49 @@ class Guided(unittest.TestCase):
         registry.write_text(json.dumps(data))
         return self.plane.require_client(machine)
 
+    def test_managed_host_menu_cancel_names_publication_settings_already_applied(self):
+        self.configure()
+        def setup_then_cancel(io):
+            setup.prepare_publishing(self.plane, io)
+            raise wizard.WizardCancelled()
+        code, text = self.go(lambda io: setup._menu(self.plane, io, "Host", [("Add", setup_then_cancel)]),
+                             ["1", DOMAIN, "", "0"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("Server settings already changed before this Review", text)
+        self.assertIn("Back to the menu. Server settings already changed", text)
+
+    def test_unknown_remote_service_request_is_not_reported_as_applied(self):
+        client = self.host()
+        shown, io = StringIO(), wizard.ScriptedIO([], out=[])
+        io.out = _Joined(shown)
+        with redirect_stdout(shown):
+            setup._await_request(self.plane, io, client, {"id": "request-was-removed"})
+        self.assertIn("result is unknown", shown.getvalue())
+        self.assertNotIn("Applied by the Agent", shown.getvalue())
+
+    def test_activation_pending_explains_agent_saved_and_is_retrying(self):
+        client = self.host()
+        self.plane.conn.execute(
+            "INSERT INTO managed_remote_service_requests(id,client_id,name,operation,desired_json,expected_json,status,reason,created_at) "
+            "VALUES ('request-pending',?,'ssh','set','{}','{}','FAILED','ACTIVATION_PENDING','now')", (client["id"],))
+        self.plane.conn.commit()
+        shown, io = StringIO(), wizard.ScriptedIO([], out=[])
+        io.out = _Joined(shown)
+        with redirect_stdout(shown):
+            setup._await_request(self.plane, io, client, {"id": "request-pending"})
+        self.assertIn("saved this request but could not activate it yet", shown.getvalue())
+        self.assertIn("keeps retrying", shown.getvalue())
+        self.assertNotIn("did not apply it", shown.getvalue())
+
+    def test_existing_proxy_and_description_prompts_explain_keep_and_clear(self):
+        shown = StringIO()
+        io = wizard.ScriptedIO(["", "none"], out=[])
+        io.out = _Joined(shown)
+        self.assertEqual(setup._proxy_step(io, "http://proxy.example:8080"), "http://proxy.example:8080")
+        self.assertEqual(setup._note_step(io, "old note"), "")
+        self.assertIn("Enter keeps it; none = direct connection", shown.getvalue())
+        self.assertIn("none clears it", shown.getvalue())
+
 
 class _Joined:
     def __init__(self, target):
@@ -109,6 +152,8 @@ class Enrollment(Guided):
         self.assertEqual([command[command.index(f) + 1] for f in ("--platform", "--ttl", "--client-name", "--note")],
                          ["linux", "1h", "test01", "lab machine"])
         self.assertNotIn("--proxy", command)
+        self.assertIn("show managed-host <HOST ID> remote-services", text)
+        self.assertNotIn('show managed-host "test01" remote-services', text)
         self.assertEqual([(s["id"], s["local_port"]) for s in self.files["--services-file"]], [("ssh", 22)])
         web, = self.files["--web-services-file"]
         self.assertEqual((web["name"], web["hostname"], web["hostname_intent"], web["tls_mode"], web["local_port"]),
@@ -209,13 +254,25 @@ class Enrollment(Guided):
         self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["3", "", "2", "1"])
         self.assertEqual(self.files["--web-services-file"][0]["hostname"], "test01-https." + DOMAIN)
 
-    def test_windows_offers_rdp_and_the_last_service_stays(self):
+    def test_windows_offers_rdp_and_management_only_is_supported(self):
         code, _text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), ["2", "win", "", "", "", "", "", "1"])
         self.assertEqual((code, self.files["--services-file"][0]["local_port"]), (0, 3389))
         self.assertIn("windows", self.issue())
-        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["", "", "2", "6", "2", "1"])
-        self.assertIn("at least one service", text)
-        self.assertEqual(len(self.files["--services-file"]), 1)
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["n", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("No Remote Service (management and AI only)", text)
+        self.assertEqual(self.files["--services-file"], [])
+
+    def test_cancel_reports_server_publication_settings_already_changed(self):
+        self.configure()
+        code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io),
+                             self.START + ["3", "", "1", DOMAIN, "", "3"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("No enrollment was issued", text)
+        self.assertIn("Server settings already changed", text)
+        self.assertIn("publication domain: " + DOMAIN, text)
+        self.assertIn("web publishing: True", text)
+        self.assertFalse([c for c in self.calls if c[0] == "frp-create-client" and "--one-line" in c])
 
 
 class PublishOnEnrollment(Guided):

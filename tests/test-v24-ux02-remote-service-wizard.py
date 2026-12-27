@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import drlink_v24 as v24  # noqa: E402
 import frp_cli_catalog as cli_catalog  # noqa: E402
 from frp_ctl_grammar import context_help  # noqa: E402
-from drlink_control_plane import ControlPlane  # noqa: E402
+from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
 from drlink_v24_wizard import ScriptedIO, run_remote_service_wizard, set_wizard_io  # noqa: E402
 
 
@@ -92,6 +92,15 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
             ["this-host", "6", "tmp-http", "1", "9090", "y", "3"],
         )
         self.assertEqual(sorted(self._service_names()), before)
+
+    def test_agent_failure_does_not_commit_inline_service_object(self):
+        with mock.patch.object(v24, "set_remote_service_agent", side_effect=ControlPlaneError("sync lock busy")) as apply:
+            with self.assertRaises(ControlPlaneError):
+                _run(self.plane, ["this-host", "6", "lock-inline", "1", "8080", "none", "y", "1"])
+        self.assertIsNone(v24.get_service_object(self.plane, "lock-inline"))
+        drafts = apply.call_args.kwargs["new_objects"]
+        self.assertEqual([(d["kind"], d["name"], d["port"]) for d in drafts],
+                         [("service-object", "lock-inline", 8080)])
 
     def test_destination_prompt_help_lists_existing_network_objects(self):
         out: list = []
