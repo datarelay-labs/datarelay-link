@@ -83,6 +83,14 @@ pass "matrix optional SKIP remains PASS"
 # Reboot recovery uses the production receipt evaluator, not a copied test-only if.
 : >"$GATES"
 mkdir -p "$MATRIX_OUT"
+: >"$WORKDIR/no-reboot-heading.log"
+if pq_record_matrix_reboot_recovery "$WORKDIR/no-reboot-heading.log" "$MATRIX_OUT"; then
+  fail "missing matrix reboot heading accepted without extra reboot"
+fi
+grep -qx 'SERVER_REBOOT_RECOVERY=NOT_RUN' "$GATES" || fail "missing reboot gate was not NOT_RUN"
+grep -qx 'CLIENT_RESTART_RECOVERY=NOT_RUN' "$GATES" || fail "missing client gate was not NOT_RUN"
+grep -qx 'RECONNECT_STORM=NOT_RUN' "$GATES" || fail "missing reconnect gate was not NOT_RUN"
+: >"$GATES"
 : >"$MATRIX_OUT/fleet-reboot-recovery.env"
 : >"$MATRIX_OUT/fleet-after-reboot.txt"
 if pq_record_reboot_recovery "$MATRIX_OUT"; then fail "missing reboot receipt accepted"; fi
@@ -100,7 +108,7 @@ python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PYTEST' || 
 from pathlib import Path
 import sys
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
-assert 'pq_record_reboot_recovery "$MATRIX_OUT"' in text
+assert 'pq_record_matrix_reboot_recovery "$OUT/matrix.log" "$MATRIX_OUT"' in text
 print("ok")
 PYTEST
 pass "reboot recovery evaluates production receipt helper"
@@ -239,17 +247,67 @@ pass "NOT_RUN and BLOCKED stay non-PASS"
 pq_gate LINT_CI NOT_RUN
 fail_count="$(pq_failed_gates | wc -l | tr -d ' ')"
 [[ "$fail_count" -eq 1 ]] || fail "mandatory NOT_RUN did not count as failure"
-grep -Fq 'FAIL_COUNT="$(pq_failed_gates | wc -l' "$ROOT/tests/run-production-realistic-qualification.sh" \
+grep -Fq 'MANDATORY_GATE_FAILURES="$(pq_mandatory_gate_failures' "$ROOT/tests/run-production-realistic-qualification.sh" \
   || fail "production final gate does not consume mandatory failure helper"
 pass "mandatory NOT_RUN prevents qualification PASS"
 
-# Simulate orchestrator HEAD check semantics
-echo "HEAD_UNCHANGED=NO" >"$WORKDIR/head.env"
-if grep -qx 'HEAD_UNCHANGED=YES' "$WORKDIR/head.env"; then
-  fail "impossible"
+# The complete mandatory-gate ledger passes; a missing or FAIL entry is
+# reported by the same helper used by the production and release runners.
+pq_required_pass_gate_names >"$WORKDIR/required-gates.txt"
+while IFS= read -r gate; do printf '%s=PASS\n' "$gate"; done \
+  <"$WORKDIR/required-gates.txt" >"$WORKDIR/complete-gates.env"
+if ! pq_mandatory_gate_failures "$WORKDIR/complete-gates.env" >"$WORKDIR/complete-check.log"; then
+  fail "complete mandatory ledger did not PASS"
 fi
-grep -qx 'HEAD_UNCHANGED=NO' "$WORKDIR/head.env"
-pass "HEAD_UNCHANGED=NO retained"
+grep -q '^UPGRADE_NATIVE_AGENT_COHORT=PASS$' "$WORKDIR/complete-gates.env" || fail "fixture incomplete"
+grep -v '^ACCESS_FAIL_CLOSED=' "$WORKDIR/complete-gates.env" >"$WORKDIR/missing-gate.env"
+if pq_mandatory_gate_failures "$WORKDIR/missing-gate.env" >"$WORKDIR/missing-check.log"; then
+  fail "missing mandatory gate accepted"
+fi
+grep -qx 'ACCESS_FAIL_CLOSED=MISSING' "$WORKDIR/missing-check.log" || fail "missing gate not reported"
+sed 's/^ACCESS_FAIL_CLOSED=PASS$/ACCESS_FAIL_CLOSED=FAIL/' \
+  "$WORKDIR/complete-gates.env" >"$WORKDIR/fail-gate.env"
+if pq_mandatory_gate_failures "$WORKDIR/fail-gate.env" >"$WORKDIR/fail-check.log"; then
+  fail "FAIL mandatory gate accepted"
+fi
+grep -qx 'ACCESS_FAIL_CLOSED=FAIL' "$WORKDIR/fail-check.log" || fail "FAIL gate not reported"
+pass "mandatory gate helper catches missing and FAIL entries"
+
+# HEAD_UNCHANGED has one YES/NO meaning, consumed by the terminal evidence
+# checker. A changed HEAD also enters the common failed-gate report.
+: >"$GATES"
+pq_record_head_unchanged abc abc || fail "unchanged head rejected"
+[[ "$(grep -c '^HEAD_UNCHANGED=' "$GATES")" == 1 ]] || fail "HEAD_UNCHANGED written more than once"
+grep -qx 'HEAD_UNCHANGED=YES' "$GATES" || fail "unchanged head does not use evidence-checker value"
+pq_record_head_unchanged abc def && fail "changed head accepted"
+[[ "$(grep -c '^HEAD_UNCHANGED=' "$GATES")" == 1 ]] || fail "changed HEAD duplicated ledger entry"
+grep -qx 'HEAD_UNCHANGED=NO' "$GATES" || fail "changed HEAD does not use NO"
+grep -qx 'HEAD_UNCHANGED=NO' <(pq_failed_gates) || fail "changed HEAD does not block final verdict"
+python3 - "$ROOT" "$GATES" <<'PY' || fail "real evidence checker HEAD semantics"
+import importlib.util, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("release_evidence_checker", root / "scripts/check-release-qualification-evidence.py")
+checker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checker)
+head = "a" * 40
+gates = {name: "PASS" for name in checker.mandatory_pass_gate_names(root)}
+gates.update({"FROZEN_HEAD": head, "PASS1_HEAD": head, "END_HEAD": head,
+              "HEAD_UNCHANGED": "YES", "PASS1": "PASS"})
+lines = pathlib.Path(sys.argv[2]).read_text().splitlines()
+gates["HEAD_UNCHANGED"] = next(line.split("=", 1)[1] for line in lines if line.startswith("HEAD_UNCHANGED="))
+doc = {"schema_version": 1, "pass_name": "PASS1", "git_head": head,
+       "final_status": "PASS", "public_mcp_endpoint": "https://qual.example.test/mcp",
+       "gates": gates, "evidence_paths": {"summary.txt": True, "matrix.log": True},
+       "native_agent_upgrade": {},
+       "native_agent_upgrade_sha256": __import__("hashlib").sha256(checker.canonical_json_bytes({})).hexdigest()}
+checker.validate_native_upgrade = lambda *args, **kwargs: []
+errors = checker.validate_summary(doc, "PASS1", head, "https://qual.example.test/mcp", root)
+assert any("HEAD_UNCHANGED" in item and "got NO" in item for item in errors), errors
+doc["gates"]["HEAD_UNCHANGED"] = "YES"
+assert checker.validate_summary(doc, "PASS1", head, "https://qual.example.test/mcp", root) == []
+print("ok")
+PY
+pass "single HEAD_UNCHANGED value is checked by release evidence validator"
 
 # --- Child non-zero must fail simultaneous gates (static + simulated) ---
 : >"$GATES"

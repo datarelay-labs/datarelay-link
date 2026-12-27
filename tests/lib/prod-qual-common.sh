@@ -142,8 +142,68 @@ pq_gate_token() {
   printf '%s' "${token//./_}"
 }
 
+# Gates that every complete, successful production qualification run records.
+# Per-platform matrix rows and the optional macOS retry remain separately
+# represented by FUNCTIONAL_FULL_MATRIX; HEADROOM_LIMIT is intentionally not
+# a PASS status and is accepted only for the documented 250/500 load tiers.
+PROD_QUAL_MANDATORY_PASS_GATES=(
+  UPGRADE_NATIVE_AGENT_COHORT
+  CHATGPT_OWNER_UI_ACCEPTANCE MCP_REAL_E2E CHATGPT_OWNER_UI_USER_AUTH
+  CHATGPT_OWNER_UI_TOOL_DISCOVERY CHATGPT_OWNER_UI_ALLOW_DENY
+  FUNCTIONAL_MATRIX_SCRIPT FUNCTIONAL_FULL_MATRIX ZERO_TOUCH_REAL_E2E
+  SERVICE_LIFECYCLE_REAL_E2E MULTI_HOST_SIMULTANEOUS_OPERATION
+  SERVER_REBOOT_RECOVERY CLIENT_RESTART_RECOVERY RECONNECT_STORM
+  ACCESS_REAL_E2E ACCESS_FAIL_CLOSED ACCESS_POLICY_LIVE_UPDATE
+  BACKUP_RESTORE_REAL_FLEET CORRUPT_CURRENT_RESTORE_CONTRACT
+  SUPPORT_BUNDLE_REAL_E2E SUPPORT_BUNDLE_CONTENT SECRET_REDACTION
+  SHORTURL_REAL_E2E SHORTURL_SERVER_UPGRADE SHORTURL_RELEASE_GATE
+  STATUS_TRUTHFULNESS DOCTOR_TRUTHFULNESS EXTENDED_QUALIFICATION_SCRIPT
+  PROXY_CONFIGURATION_VERIFIED EGRESS_REAL_APPLICATION_ALLOW
+  EGRESS_GIT_POLICY_DENY_RECOVERY EGRESS_APT_POLICY_DENY_RECOVERY
+  PROXY_APPLICATION_PATH MULTI_OS_EGRESS_ALLOW_DENY EGRESS_REAL_E2E
+  CONNECTION_100 MULTI_HOST_CONNECTION_LOAD NOISY_NEIGHBOR_ISOLATION
+  CONNECTION_CHURN POST_FAILURE_RECOVERY SIMULTANEOUS_ADMIN_MUTATION
+  LIVE_POLICY_MUTATION LIVE_BACKUP_CONSISTENCY TRAFFIC_DURING_BACKUP
+  BACKUP_LIVE_OPERATION REMOTE_ACCESS_PERFORMANCE_BASELINE
+  CONTROLLED_EGRESS_PERFORMANCE_BASELINE SERVER_RESOURCE_STABILITY
+  PERFORMANCE_BASELINE POLICY_SCALE_STABILITY SERVER_COMPONENT_RESTART
+  DOCS_FREE_OPERATOR_UX FIXED_TCP_REMOTE_SERVICE_REAL FIXED_TCP_POOL_SEPARATION
+  FIXED_TCP_DISABLE_REENABLE FIXED_TCP_CROSS_POOL_REJECT
+  FIXED_TCP_REMOTE_SERVICE_QUALIFICATION SOAK_TEST EXTENDED_CLEANUP
+  RUN_ALL ORPHAN_TEST_CHECK SHA256SUMS SECRET_SCAN SOURCE_DIST_PARITY
+  RELEASE_MANIFEST_CROSSCHECK PUBLIC_METADATA_SCAN BUNDLE_PARITY TARGETED_TESTS
+  LINT_CI WINDOWS_CI MACOS_CI
+)
+
+pq_required_pass_gate_names() {
+  printf '%s\n' "${PROD_QUAL_MANDATORY_PASS_GATES[@]}"
+}
+
+# Read KEY=VALUE ledger entries from a file or stdin and report every required
+# PASS gate that is absent or has any status other than exactly PASS.
+pq_mandatory_gate_failures() {
+  local ledger="${1:-/dev/stdin}" line key value gate failures=0
+  local -A observed=()
+  while IFS= read -r line; do
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    observed["$key"]="$value"
+  done <"$ledger"
+  for gate in "${PROD_QUAL_MANDATORY_PASS_GATES[@]}"; do
+    value="${observed[$gate]:-}"
+    if [[ "$value" != PASS ]]; then
+      printf '%s\n' "${gate}=${value:-MISSING}"
+      failures=1
+    fi
+  done
+  return "$failures"
+}
+
 pq_failed_gates() {
-  grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$PROD_QUAL_GATES" || true
+  { grep -E '=(FAIL|BLOCKED|NOT_RUN)$' "$PROD_QUAL_GATES" || true
+    grep -E '^HEAD_UNCHANGED=NO$' "$PROD_QUAL_GATES" || true
+  }
 }
 
 # Convert child-process completion and immutable-source checks into the same
@@ -208,11 +268,14 @@ pq_runtime_health_check() {
 
 pq_record_head_unchanged() {
   local expected="$1" actual="$2"
+  awk -F= '$1 != "HEAD_UNCHANGED"' "$PROD_QUAL_GATES" >"${PROD_QUAL_GATES}.tmp"
   if [[ -n "$expected" && "$expected" == "$actual" ]]; then
-    pq_gate HEAD_UNCHANGED PASS
+    printf 'HEAD_UNCHANGED=YES\n' >>"${PROD_QUAL_GATES}.tmp"
+    mv "${PROD_QUAL_GATES}.tmp" "$PROD_QUAL_GATES"
     return 0
   fi
-  pq_gate HEAD_UNCHANGED FAIL
+  printf 'HEAD_UNCHANGED=NO\n' >>"${PROD_QUAL_GATES}.tmp"
+  mv "${PROD_QUAL_GATES}.tmp" "$PROD_QUAL_GATES"
   return 1
 }
 
@@ -233,6 +296,19 @@ pq_record_reboot_recovery() {
   pq_gate SERVER_REBOOT_RECOVERY FAIL
   pq_gate CLIENT_RESTART_RECOVERY FAIL
   pq_gate RECONNECT_STORM FAIL
+  return 1
+}
+
+pq_record_matrix_reboot_recovery() {
+  local matrix_log="$1" evidence_dir="$2"
+  if [[ -f "$matrix_log" ]] && grep -q 'FLEET server reboot' "$matrix_log" 2>/dev/null; then
+    pq_record_reboot_recovery "$evidence_dir"
+    return $?
+  fi
+  pq_note "matrix has no server reboot heading and no additional reboot was run"
+  pq_gate SERVER_REBOOT_RECOVERY NOT_RUN
+  pq_gate CLIENT_RESTART_RECOVERY NOT_RUN
+  pq_gate RECONNECT_STORM NOT_RUN
   return 1
 }
 

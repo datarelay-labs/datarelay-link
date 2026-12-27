@@ -171,8 +171,10 @@ else
   pq_gate MULTI_HOST_SIMULTANEOUS_OPERATION FAIL
 fi
 # Map server reboot recovery from the matrix's structured receipt when extra reboot skipped.
-if [[ "${FRP_E2E_QUAL_SERVER_REBOOT}" != "1" ]] && grep -q 'FLEET server reboot' "$OUT/matrix.log" 2>/dev/null; then
-  if pq_record_reboot_recovery "$MATRIX_OUT"; then :; else :; fi
+# A missing heading is still an explicit NOT_RUN result; it cannot disappear
+# from the terminal gate ledger.
+if [[ "${FRP_E2E_QUAL_SERVER_REBOOT}" != "1" ]]; then
+  if pq_record_matrix_reboot_recovery "$OUT/matrix.log" "$MATRIX_OUT"; then :; else :; fi
 fi
 set -uo pipefail
 
@@ -393,16 +395,13 @@ PY
 # Final HEAD check
 END_HEAD="$(pq_head_sha)"
 echo "END_HEAD=$END_HEAD" >>"$PROD_QUAL_GATES"
-if [[ "$END_HEAD" == "$FROZEN_HEAD" ]]; then
-  echo "HEAD_UNCHANGED=YES" >>"$PROD_QUAL_GATES"
-else
-  echo "HEAD_UNCHANGED=NO" >>"$PROD_QUAL_GATES"
-fi
 pq_record_head_unchanged "$FROZEN_HEAD" "$END_HEAD"
 
 # Determine pass result. Existing SSH failures remain independent blocking gates.
 # Mandatory FAIL, BLOCKED and NOT_RUN gates all prevent qualification.
-FAIL_COUNT="$(pq_failed_gates | wc -l | tr -d ' ')"
+MANDATORY_GATE_FAILURES="$(pq_mandatory_gate_failures "$PROD_QUAL_GATES" || true)"
+OTHER_GATE_FAILURES="$(pq_failed_gates)"
+FAIL_COUNT="$(printf '%s\n%s\n' "$MANDATORY_GATE_FAILURES" "$OTHER_GATE_FAILURES" | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
 FINAL_RC=0
 if [[ "${FAIL_COUNT:-0}" -eq 0 ]]; then
   pq_gate "$PASS_NAME" PASS
@@ -410,7 +409,8 @@ if [[ "${FAIL_COUNT:-0}" -eq 0 ]]; then
 else
   pq_gate "$PASS_NAME" FAIL
   pq_note "FINAL_${PASS_NAME}=FAIL FAIL_COUNT=$FAIL_COUNT"
-  pq_failed_gates | tee "$OUT/failures.txt"
+  { printf '%s\n' "$MANDATORY_GATE_FAILURES"; printf '%s\n' "$OTHER_GATE_FAILURES"; } \
+    | sed '/^$/d' | sort -u | tee "$OUT/failures.txt"
   FINAL_RC=1
 fi
 

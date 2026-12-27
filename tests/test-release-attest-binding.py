@@ -605,25 +605,27 @@ def test_release_qualification_evidence_binding() -> None:
         }
 
     def summary(pass_name: str) -> dict:
+        gates = {
+            "FROZEN_HEAD": head,
+            f"{pass_name}_HEAD": head,
+            "END_HEAD": head,
+            "HEAD_UNCHANGED": "YES",
+            "UPGRADE_NATIVE_AGENT_COHORT": "PASS",
+            "FUNCTIONAL_FULL_MATRIX": "PASS",
+            "MCP_REAL_E2E": "PASS",
+            "SERVER_REBOOT_RECOVERY": "PASS",
+            "ACCESS_FAIL_CLOSED": "PASS",
+            "BACKUP_RESTORE_REAL_FLEET": "PASS",
+            "RUN_ALL": "PASS",
+            pass_name: "PASS",
+        }
+        gates.update({gate: "PASS" for gate in qualification.mandatory_pass_gate_names(ROOT)})
         return {
             "schema_version": 1,
             "pass_name": pass_name,
             "git_head": head,
             "public_mcp_endpoint": "https://drlink.example.com/mcp",
-            "gates": {
-                "FROZEN_HEAD": head,
-                f"{pass_name}_HEAD": head,
-                "END_HEAD": head,
-                "HEAD_UNCHANGED": "YES",
-                "UPGRADE_NATIVE_AGENT_COHORT": "PASS",
-                "FUNCTIONAL_FULL_MATRIX": "PASS",
-                "MCP_REAL_E2E": "PASS",
-                "SERVER_REBOOT_RECOVERY": "PASS",
-                "ACCESS_FAIL_CLOSED": "PASS",
-                "BACKUP_RESTORE_REAL_FLEET": "PASS",
-                "RUN_ALL": "PASS",
-                pass_name: "PASS",
-            },
+            "gates": gates,
             "evidence_paths": {
                 "summary.txt": True,
                 "matrix.log": True,

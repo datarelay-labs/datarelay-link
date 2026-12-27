@@ -119,7 +119,7 @@ grep -qx 'FUNCTIONAL_MATRIX_SCRIPT=FAIL' "$PROD_QUAL_GATES" || fail "failed matr
 if pq_gate_from_rc EXTENDED_QUALIFICATION_SCRIPT 0; then :; fi
 grep -qx 'EXTENDED_QUALIFICATION_SCRIPT=PASS' "$PROD_QUAL_GATES" || fail "successful extended child did not pass"
 if pq_record_head_unchanged frozen changed; then fail "changed HEAD accepted"; fi
-grep -qx 'HEAD_UNCHANGED=FAIL' "$PROD_QUAL_GATES" || fail "changed HEAD missing from failure ledger"
+grep -qx 'HEAD_UNCHANGED=NO' "$PROD_QUAL_GATES" || fail "changed HEAD missing from failure ledger"
 fail_count="$(pq_failed_gates | wc -l | tr -d ' ')"
 [[ "$fail_count" == "2" ]] || fail "child and HEAD failures not consumed by final gate"
 : >"$PROD_QUAL_GATES"

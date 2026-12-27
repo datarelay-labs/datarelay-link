@@ -8,6 +8,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
 frp_require_release_target
+# shellcheck source=lib/prod-qual-common.sh
+source "$ROOT/tests/lib/prod-qual-common.sh"
 PUBLIC_MCP_ENDPOINT="$(frp_mcp_endpoint)"
 
 HEAD="$(git -C "$ROOT" rev-parse HEAD)"
@@ -31,6 +33,16 @@ require_pre_release_exhaustive_gates() {
 
 validate_summary_file() {
   local pass_name="$1" summary="$2" expected_head="$3" expected_endpoint="$4"
+  if ! python3 - "$summary" <<'PY' | pq_mandatory_gate_failures; then
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    doc = json.load(f)
+for key, value in (doc.get("gates") or {}).items():
+    print("%s=%s" % (key, value))
+PY
+    echo "ERROR: summary is missing or has non-PASS mandatory qualification gates" >&2
+    return 1
+  fi
   python3 - "$summary" "$pass_name" "$expected_head" "$expected_endpoint" <<'PY'
 import hashlib
 import json
