@@ -105,6 +105,15 @@ class CLIDerivationContractTest(unittest.TestCase):
         uc_ids=re.findall(r"(?m)^\| (UC-\d{2}) ", source)
         self.assertEqual(len(uc_ids), 18)
         self.assertEqual(len(set(uc_ids)), 18)
+        named=set()
+        for line in source.splitlines():
+            if re.match(r"\| UC-\d{2} ", line):
+                named.update(re.findall(r"\b[UOASCPX]-\d{3}\b", line))
+                for kind,first,last in re.findall(r"\b([UOASCPX])-(\d{3})\.\.\1-(\d{3})\b", line):
+                    named.update("%s-%03d" % (kind,n) for n in range(int(first),int(last)+1))
+        ids=set(re.findall(r"(?m)^#+ ([UOASCPX]-\d{3})\b", source))
+        self.assertEqual(len(ids), 116)
+        self.assertEqual(sorted(ids-named), [], "scenarios that belong to no use case")
         section=source.split("## A-018 —",1)[1].split("## A-019 —",1)[0]
         self.assertIn("script SHA-256", section)
         self.assertIn("Server public-key pin", section)
@@ -115,8 +124,7 @@ class CLIDerivationContractTest(unittest.TestCase):
         draft=(ROOT/"docs/FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md").read_text(encoding="utf-8")
         contract_titles={sid:title.strip() for sid,title in re.findall(r"(?m)^## ((?:U|O|A|S|C|P|X)-\d{3}) — (.+)$",source)}
         draft_titles={sid:title.strip() for sid,title in re.findall(r"(?m)^\| ((?:U|O|A|S|C|P|X)-\d{3}) \| ([^|]+) \|",draft)}
-        for sid in ("A-006","A-016","A-019"):
-            self.assertEqual(draft_titles[sid],contract_titles[sid])
+        self.assertEqual(draft_titles,contract_titles)
         env=source.split("**Owner execution-environment decision",1)[1].split("##",1)[0]
         self.assertIn("KVM guests",env)
         self.assertIn("Do not create new VMs",env)
@@ -124,6 +132,7 @@ class CLIDerivationContractTest(unittest.TestCase):
         self.assertIn("GitHub-provided runners may run pull-request code checks",procedure)
         startup=source.split("# Appendix B — deterministic trigger lookup",1)[1]
         self.assertNotIn("Probe configured hosts in parallel",startup)
+        self.assertIn("Execute the section 5.3 clean-room gate on every assigned host",startup)
         self.assertIn("Begin each independently eligible scenario with its actual configured action",startup)
         section=source.split("## U-012 —",1)[1].split("## U-013 —",1)[0]
         for cmd in ("set proxy <URL>","show proxy","unset proxy"):

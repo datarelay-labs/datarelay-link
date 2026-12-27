@@ -471,7 +471,6 @@ Compare the same resource/state across:
 - Server `show managed-services`;
 - Server Managed Host Remote Services;
 - Agent `show remote-services`;
-- Agent `show remote-services`;
 - `show status`;
 - `system status`;
 - `system diagnostics`.

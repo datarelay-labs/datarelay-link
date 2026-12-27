@@ -1257,7 +1257,7 @@ For unreleased greenfield v2.4, every applicable gap/drift/legacy/duplicate/dead
 
 ## 25. PASS / FAIL
 
-PASS requires (selected profile only; full release PASS additionally requires all 15 FCS and AI/MCP mirrors):
+PASS requires (selected profile only; full release PASS additionally requires all 15 FCS and the retained AI/MCP evidence of FCS-003, FCS-007 and FCS-008):
 
 1. every supported feature has one actionable justified public CLI lifecycle;
 2. every runtime/public command maps to a current feature;

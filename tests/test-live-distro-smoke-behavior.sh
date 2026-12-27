@@ -73,4 +73,17 @@ PATH="$BIN:$PATH" SMOKE_SERVER_STATE=inactive \
   bash "$SMOKE_SCRIPT" >"$stopped" 2>&1
 grep -q '^FAIL drlink-server enabled=enabled active=inactive$' "$stopped" \
   || { cat "$stopped"; echo 'stopped server was not reported as failure' >&2; exit 1; }
+# The collector only reports; the release step is what refuses. Run that very command.
+if [[ "$SMOKE_SCRIPT" == "$ROOT/tests/live-distro-smoke.sh" ]]; then
+  python3 - "$ROOT/.engineering/release.yaml" >"$WORK/release-step.sh" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+print(re.search(r"(?m)^public_smoke_command: (.+(?:\n  .+)*)", text).group(1).replace("\n  ", " "))
+PY
+  (cd "$ROOT" && PATH="$BIN:$PATH" bash "$WORK/release-step.sh") >"$WORK/step.out" 2>&1 \
+    || { cat "$WORK/step.out"; echo 'release step refused a healthy server' >&2; exit 1; }
+  if (cd "$ROOT" && PATH="$BIN:$PATH" SMOKE_SERVER_STATE=inactive bash "$WORK/release-step.sh") >"$WORK/step.out" 2>&1; then
+    echo 'release step accepted a stopped server' >&2; exit 1
+  fi
+fi
 echo 'LIVE_DISTRO_SMOKE_BEHAVIOR_TEST=PASS'
