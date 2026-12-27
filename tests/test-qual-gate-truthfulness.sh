@@ -147,7 +147,6 @@ print('ok')
 PY
 pass "macOS retry preserves sticky gate and matrix"
 
-
 # Missing and empty retry receipts cannot be reported as PASS.
 : >"$GATES"
 missing_retry="$WORKDIR/missing-macos-retry-row.tsv"
