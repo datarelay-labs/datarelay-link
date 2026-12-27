@@ -1,6 +1,12 @@
 # test-partial-resume.ps1 — enrolled_incomplete resumes without re-ticket
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot '_import.ps1')
+# The Server still has this Host.
+function Invoke-FrpHttpsJson {
+    param([string]$Method, [string]$Url, [string]$Body, [hashtable]$Headers, [string]$CaPath, [int]$TimeoutSec = 30)
+    if ($Url -like '*/v1/catalog') { return '{"remoteServices":[]}' }
+    throw "unexpected URL in test mock: $Url"
+}
 try {
     $id = New-FrpEcdsaIdentity
     Save-FrpIdentityKey -PrivatePem $id.PrivatePem | Out-Null

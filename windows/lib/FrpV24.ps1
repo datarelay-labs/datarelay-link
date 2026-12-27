@@ -126,7 +126,9 @@ function Invoke-FrpV24MgmtRequest {
     }
     $data = ConvertFrom-FrpJson -Json $raw
     if ($data.error) {
-        throw ('ERROR: Server management request failed: {0}' -f [string]$data.error)
+        $refusal = New-Object System.InvalidOperationException(('ERROR: Server management request failed: {0}' -f [string]$data.error))
+        $refusal.Data['FrpErrorClass'] = [string]$data.error_class
+        throw $refusal
     }
     $props = @($data.PSObject.Properties.Name)
     $webCatalog = $op -eq 'catalog.read' -and ($props -contains 'pendingWebPublicationCAS' -or
