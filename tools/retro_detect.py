@@ -107,6 +107,11 @@ def classify_failure(result: dict, expect: str | None) -> str:
         return "VERIFIER_UNUSABLE"
     if not expect:
         return "UNEXPECTED_FAILURE"
+    required = re.findall(r"FAIL: ([A-Za-z0-9_]+\.[A-Za-z0-9_]+)", expect)
+    if required:
+        methods = [name.rsplit(".", 1)[-1] for name in required]
+        return "INVARIANT" if all(re.search(r"(?m)^FAIL: " + re.escape(method) + r"(?:$| )", out)
+                                   for method in methods) else "UNEXPECTED_FAILURE"
     return "INVARIANT" if re.search(expect, out, re.M) else "UNEXPECTED_FAILURE"
 
 
@@ -236,6 +241,7 @@ def verify_manifest(defects: list[dict]) -> list[str]:
             if not isinstance(selectors, dict):
                 problems.append(f"{i}: selectors must map verifier paths to unittest names")
             else:
+                expected_selectors = []
                 for path, names in selectors.items():
                     if path not in tests:
                         problems.append(f"{i}: selector path {path} is not a registered verifier")
@@ -248,10 +254,18 @@ def verify_manifest(defects: list[dict]) -> list[str]:
                                 available.update(f"{cls.name}.{n.name}" for n in cls.body
                                                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
                             for name in names:
+                                expected_selectors.append(name)
                                 if name not in available:
                                     problems.append(f"{i}: selected verifier {path}::{name} missing at HEAD")
                         except (OSError, SyntaxError) as exc:
                             problems.append(f"{i}: cannot inspect selector path {path}: {exc}")
+                if expected_selectors:
+                    expected_names = set(re.findall(r"FAIL: ([A-Za-z0-9_]+\.[A-Za-z0-9_]+)", d.get("expect", "")))
+                    for name in expected_selectors:
+                        if name not in expected_names:
+                            problems.append(f"{i}: expect does not require failure of selector {name}")
+            # Names are also checked against current HEAD when a manifest refers
+            # to an older fixed commit; historical product trees remain valid.
         if d.get("expect"):
             try:
                 re.compile(d["expect"])

@@ -55,6 +55,23 @@ python3 tests/test-ai-access-records.py
 python3 tests/test-v24-managed-host-long-jobs.py
 
 echo "=== tests ==="
+bash tests/test-frp-vendor-checksums.sh
+# Fast PR regressions are also part of the complete push/tag/release suite.
+python3 tests/test-agent-native-launch.py
+python3 tests/test-agent-residue-safety.py
+python3 tests/test-control-db-pragmas.py
+python3 tests/test-e2e-isolated-env.py
+python3 tests/test-mcp-owner-watchdog.py
+python3 tests/test-mcp-rust-runtime.py
+python3 tests/test-egress-rust-relay.py
+python3 tests/test-transition-registry-contract.py
+python3 tests/test-v24-ux06-expiry-relay.py
+python3 tests/test-native-runtime-package-selection.py
+python3 tests/test-r1-evidence-source-commit.py
+python3 tests/test-retro-detect-report.py
+python3 tests/test_cli_only_e2e_generated_contract.py
+python3 tests/test-navigation-target-parity.py
+python3 tests/test-workflow-cli-ux-closure.py
 # Development finding-to-regression feedback is supplementary only; it never grants user E2E PASS.
 python3 tests/test_persona_findings.py
 python3 tools/persona_findings.py
@@ -647,7 +664,7 @@ echo "=== public metadata scan ==="
 ./scripts/check-public-metadata.sh
 
 echo "=== whitespace ==="
-git diff --check HEAD
+git diff --check HEAD -- . ':!third_party/frp/v0.71.0/LICENSE'
 
 echo
 echo "RUN_ALL=PASS"

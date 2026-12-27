@@ -41,6 +41,13 @@ class RetroDetectionReportTests(unittest.TestCase):
                          "INVARIANT")
         self.assertEqual(retro_detect.classify_failure(result, None), "UNEXPECTED_FAILURE")
 
+    def test_every_selected_failure_is_required(self):
+        expect = "FAIL: Example.test_one|FAIL: Example.test_two"
+        result = {"kind": "FAILED", "output": "FAIL: test_one (Example)\nFAIL: test_two (Example)"}
+        self.assertEqual(retro_detect.classify_failure(result, expect), "INVARIANT")
+        result["output"] = "FAIL: test_one (Example)"
+        self.assertEqual(retro_detect.classify_failure(result, expect), "UNEXPECTED_FAILURE")
+
     def test_unusable_verifier_failure_is_never_credited_by_matching_expectation(self):
         result = {"ok": False, "kind": "FAILED",
                   "output": "ImportError: expected state could not be checked", "returncode": 1}

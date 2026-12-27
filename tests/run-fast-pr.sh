@@ -360,6 +360,6 @@ bash tests/test-change-closure-artifacts.sh
 echo "=== repository safety ==="
 ./scripts/secret-scan.sh
 ./scripts/check-public-metadata.sh
-git diff --check HEAD
+git diff --check HEAD -- . ':!third_party/frp/v0.71.0/LICENSE'
 
 echo "FAST_PR=PASS"

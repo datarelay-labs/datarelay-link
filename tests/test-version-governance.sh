@@ -17,7 +17,7 @@ fail() { echo "FAIL $1" >&2; exit 1; }
 # Refusal after validation must not leave VERSION partially bumped. This runs
 # before repository-history checks so the fixture also works in proof archives.
 python3 - "$ROOT" <<'PY' || fail "FRP bump validation is non-mutating"
-import json, os, pathlib, shutil, subprocess, sys, tempfile
+import json, os, pathlib, re, shutil, subprocess, sys, tempfile
 import yaml
 source = pathlib.Path(sys.argv[1])
 release = yaml.safe_load((source / ".engineering/release.yaml").read_text())
@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory() as tmp:
     paths = root / "windows/lib/FrpPaths.ps1"
     text = paths.read_text()
     common = (root / "lib/frp-common.sh").read_text()
-    old_value = __import__("re").search(r'FRP_VERSION="\$\{FRP_VERSION:-([^}]+)\}"', common).group(1)
+    old_value = re.search(r'FRP_VERSION="\$\{FRP_VERSION:-([^}]+)\}"', common).group(1)
     old_version = "return '" + old_value + "'"
     paths.write_text(text.replace(old_version, "return 'broken-test-version'", 1))
     report = root / "report.json"
@@ -52,10 +52,6 @@ with tempfile.TemporaryDirectory() as tmp:
 PY
 pass "FRP_BUMP_VALIDATION_NONMUTATING"
 
-if ! git rev-parse HEAD >/dev/null 2>&1; then
-  echo "SKIP VERSION_GOVERNANCE_REPOSITORY_CHECKS (test tree has no Git metadata)"
-  exit 0
-fi
 HEAD="$(git rev-parse HEAD)"
 SHORT="$(printf '%s' "$HEAD" | cut -c1-7)"
 # Isolate output from concurrent worktrees and avoid shared sticky /tmp files.

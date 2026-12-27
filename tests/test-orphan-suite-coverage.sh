@@ -78,7 +78,7 @@ covered_by_glob() {
 
 mapfile -t FOUND < <(
   cd "$ROOT"
-  find tests -maxdepth 1 -type f \( -name 'test-*.sh' -o -name 'test-*.py' \) \
+  find tests -maxdepth 1 -type f \( -name 'test-*.sh' -o -name 'test-*.py' -o -name 'test_*.py' \) \
     | sed 's|^tests/||' | sort
 )
 
@@ -87,8 +87,15 @@ for f in "${FOUND[@]}"; do
   if [[ "$f" == "test-orphan-suite-coverage.sh" ]]; then
     continue
   fi
-  if grep -qE "(^|[[:space:]/\"'])${f//./\\.}" <<<"$run_all_text" \
-    || grep -qE "(^|[[:space:]/\"'])${f//./\\.}" <<<"$run_fast_text"; then
+  in_all=0
+  in_fast=0
+  grep -qE "(^|[[:space:]/\"'])${f//./\\.}" <<<"$run_all_text" && in_all=1 || true
+  grep -qE "(^|[[:space:]/\"'])${f//./\\.}" <<<"$run_fast_text" && in_fast=1 || true
+  if ((in_fast && !in_all)) && ! covered_by_glob "$f" && [[ -z "${allow[$f]:-}" ]]; then
+    missing+=("$f (run-fast-pr only; add to run-all or document exception)")
+    continue
+  fi
+  if ((in_all || in_fast)); then
     continue
   fi
   if covered_by_glob "$f"; then
@@ -98,6 +105,55 @@ for f in "${FOUND[@]}"; do
     continue
   fi
   missing+=("$f")
+done
+
+# Reject test methods and setup methods with unconditional SkipTest raises.
+python3 - "$ROOT/tests" <<'PY'
+import ast
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+bad = []
+for path in sorted(root.glob('test-*.py')) + sorted(root.glob('test_*.py')):
+    try:
+        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+    except (OSError, SyntaxError) as exc:
+        print('FAIL: cannot inspect %s: %s' % (path.name, exc), file=sys.stderr)
+        sys.exit(1)
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not (node.name.startswith('test') or node.name in ('setUp', 'setup_method')):
+            continue
+        for statement in node.body:
+            if isinstance(statement, ast.Raise) and isinstance(statement.exc, ast.Call):
+                fn = statement.exc.func
+                name = fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else ''
+                if name == 'SkipTest':
+                    bad.append('%s:%s:%s' % (path.name, node.lineno, node.name))
+            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+                fn = statement.value.func
+                if isinstance(fn, ast.Attribute) and fn.attr == 'skipTest':
+                    bad.append('%s:%s:%s' % (path.name, node.lineno, node.name))
+if bad:
+    print('FAIL: unconditional SkipTest in test methods/setup: ' + ', '.join(bad), file=sys.stderr)
+    sys.exit(1)
+PY
+privileged_text="$(cat "$ROOT/tests/run-privileged.sh")"
+for root_skip in \
+  'tests/test-install-egress-db-readable.sh:root and drlink-egress user required' \
+  'tests/test-native-egress-library-and-enrollment-help.py:requires native sandbox root execution'; do
+  file="${root_skip%%:*}"
+  reason="${root_skip#*:}"
+  test_name="${file##*/}"
+  test_name="${test_name%.*}"
+  test_name="${test_name#test-}"
+  if grep -qF "$reason" "$ROOT/$file" && ! grep -qF "${file##*/}" <<<"$privileged_text" \
+      && ! grep -qF "$test_name" <<<"$privileged_text"; then
+    echo "FAIL: root-skipping test is not registered in run-privileged.sh: ${file##*/}" >&2
+    exit 1
+  fi
 done
 
 mapfile -t WIN_FOUND < <(

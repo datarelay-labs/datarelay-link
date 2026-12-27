@@ -2069,7 +2069,9 @@ class Allocator:
         self._entry_rate_total = 0
         self._entry_rate_sources = {}
         self.cfg = {}
-        self._apply_config(initial_cfg if initial_cfg is not None else load_json(config_path), force_paths=True)
+        initial_mtime_ns = self._config_mtime_ns()
+        self._apply_config(initial_cfg if initial_cfg is not None else load_json(config_path), force_paths=True,
+                           config_mtime_ns=initial_mtime_ns)
         ensure_secret_dir(self.enrollments_dir, 0o700)
         ensure_secret_dir(self.bootstrap_dir, 0o700)
 
@@ -2096,7 +2098,7 @@ class Allocator:
         except OSError:
             return None
 
-    def _apply_config(self, cfg, force_paths=False):
+    def _apply_config(self, cfg, force_paths=False, config_mtime_ns=None):
         """Apply config dict. Path fields are sticky unless force_paths=True."""
         if not isinstance(cfg, dict):
             raise TypeError('config must be a JSON object')
@@ -2107,7 +2109,7 @@ class Allocator:
             self.token_file = cfg['token_file']
             self.nonce_file = Path(self.registry_file).resolve().parent / 'mgmt-nonces.json'
         self.cfg = cfg
-        self._cfg_mtime_ns = self._config_mtime_ns()
+        self._cfg_mtime_ns = config_mtime_ns
 
     def reload_cfg_if_changed(self):
         """Refresh in-memory config when config.json changes on disk.
@@ -2123,7 +2125,7 @@ class Allocator:
             cfg = load_json(self.config_path)
         except (OSError, json.JSONDecodeError, TypeError):
             return False
-        self._apply_config(cfg, force_paths=False)
+        self._apply_config(cfg, force_paths=False, config_mtime_ns=mtime_ns)
         return True
 
     def registry_lock(self):
@@ -2537,6 +2539,22 @@ class Allocator:
                 record['operation_id'] = operation_id
             else:
                 record.pop('operation_id', None)
+            web_services = record.get('web_services') or []
+            if web_services and not record.get('web_results'):
+                import drlink_web_enrollment
+                plane = None
+                try:
+                    plane = RP.open_plane(self.cfg)
+                    if plane is None:
+                        return 'RECOVERY_REQUIRED: control plane unavailable for web publication recovery; preserve the journal'
+                    record['web_results'] = drlink_web_enrollment.publish(
+                        plane, machine_id, web_services, config=self.cfg,
+                        enrollment_id=enrollment_id)
+                except Exception as exc:
+                    return 'RECOVERY_REQUIRED: web publication recovery failed (%s); preserve the journal' % type(exc).__name__
+                finally:
+                    if plane is not None:
+                        _close_control_plane(plane, 'web enrollment recovery')
             try:
                 self.save_enrollment(record_path, record)
                 self.write_enrollment_transaction(path, dict(journal, phase='record_committed'))
@@ -3173,14 +3191,8 @@ class Allocator:
 
     @staticmethod
     def mgmt_status(client):
-        if not isinstance(client, dict):
-            return 'legacy'
-        status = client.get('mgmt_status')
-        if status in ('enrolled', 'legacy', 'revoked'):
-            return status
-        if client.get('mgmt_pubkey'):
-            return 'enrolled'
-        return 'legacy'
+        import frp_client_registry
+        return frp_client_registry.mgmt_status(client)
 
     def register_mgmt_identity(self, client, payload, enrollment_secret, machine_id):
         raw = payload.get('mgmt_pubkey')

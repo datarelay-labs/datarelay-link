@@ -479,12 +479,12 @@ class DnsResolver:
                 event.set()
 
     def _next_unlocked(self) -> Optional[tuple[str, str]]:
-        """The oldest lookup of the source with the fewest at work. No source gets more than half of the workers."""
+        """The oldest eligible lookup; cap each source at two workers to reserve relay capacity."""
         self._drop_abandoned_unlocked(time.monotonic())
         best = None
         for item in self._queue:
             busy = self._running.get(item[1], 0)
-            if (not item[1] or busy < max(1, self.worker_limit // 2)) and (best is None or busy < best[0]):
+            if (not item[1] or busy < min(2, max(1, self.worker_limit - 1))) and (best is None or busy < best[0]):
                 best = (busy, item)
         if best is None:
             return None

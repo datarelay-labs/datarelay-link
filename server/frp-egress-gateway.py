@@ -2143,8 +2143,6 @@ def _write_effective_config(host: str, port: int, gw: GatewayState) -> None:
                     % type(exc).__name__
                 )
             os.replace(temporary, path)
-        except OSError as exc:
-            raise exc
         finally:
             try:
                 os.unlink(temporary)

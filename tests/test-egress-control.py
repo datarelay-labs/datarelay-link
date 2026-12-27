@@ -2185,6 +2185,32 @@ class EgressHardeningFeatureTests(unittest.TestCase):
             thread.join(5)
         self.assertEqual((dns.pending_count, dns.workers_busy, dns._running), (0, 0, {}))
 
+    def test_two_sources_cannot_hold_every_dns_worker(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        def lookup(host):
+            if host.startswith('stuck'):
+                release.wait(5)
+                return []
+            return ['1.2.3.4']
+        dns = self.GW.DnsResolver(resolve_fn=lookup, worker_limit=8, pending_limit=32, timeout=0.2)
+        def ask(host, source):
+            self._quiet(dns.resolve_validated, host, source)
+        workers = [threading.Thread(target=ask, args=('stuck-a%d.test' % i, '10.0.0.1'), daemon=True)
+                   for i in range(4)]
+        workers += [threading.Thread(target=ask, args=('stuck-b%d.test' % i, '10.0.0.2'), daemon=True)
+                    for i in range(4)]
+        for worker in workers:
+            worker.start()
+        deadline = time.monotonic() + 1
+        while dns.workers_busy < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(dns.resolve_validated('third-source.test', '10.0.0.3'), ['1.2.3.4'])
+        release.set()
+        for worker in workers:
+            worker.join(2)
+        self.assertLessEqual(dns.workers_busy, 8)
+
     @staticmethod
     def _quiet(function, *args):
         try:
