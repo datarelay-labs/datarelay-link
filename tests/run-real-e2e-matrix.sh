@@ -8,6 +8,7 @@ RUN_ID="${FRP_E2E_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT_ROOT="${FRP_E2E_MATRIX_OUT:-$ROOT/e2e-reports/matrix-$RUN_ID}"
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
+source "$ROOT/tests/lib/e2e-restore-verification.sh"
 # Resolve once from the configured owner role before any actual operation.
 frp_resolve_owner_target || exit 2
 # Authorize the orchestrator itself, before any SSH or fleet operation.
@@ -266,7 +267,11 @@ PY
   # The restore of the installed product, not a copy without the modules beside it.
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo python3 /usr/local/lib/drlink/frp-restore --yes --withdraw-execution /var/lib/drlink/backups/matrix-fleet-backup.tar.gz' | tee "$OUT_ROOT/fleet-restore.txt"
   restore_rc=${PIPESTATUS[0]}
-  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" '! sudo /usr/local/bin/drlink show network-object matrix-restore-marker >/dev/null 2>&1; sudo /usr/local/bin/drlink show managed-hosts >/dev/null'
+  restore_verify_function="$(declare -f e2e_verify_restored_state)"
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo bash -s' <<EOF
+$restore_verify_function
+e2e_verify_restored_state matrix-restore-marker ""
+EOF
   post_restore_rc=$?
   set -uo pipefail
   note "FLEET_RESTORE_RC=$restore_rc"

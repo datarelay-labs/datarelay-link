@@ -1026,7 +1026,7 @@ scenario_backup_repeat() {
     run_server "41-mutate-$i" "sudo /usr/local/bin/drlink set network-object '$marker' type ip value 198.51.100.10 && sudo /usr/local/bin/drlink show network-object '$marker'" || { fail_stop; return 1; }
     # The restore of the installed product, not a copy without the modules beside it.
     run_server "42-restore-$i" "sudo python3 /usr/local/lib/drlink/frp-restore --yes --withdraw-execution /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz" || { fail_stop; return 1; }
-    run_server "43-restore-verify-$i" "! sudo /usr/local/bin/drlink show network-object '$marker' >/tmp/restore-marker.txt 2>&1; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; echo ====; sudo /usr/local/bin/drlink system diagnostics; echo ====; sudo test ! -f /var/lib/drlink/server-update-pending.json && sudo test ! -f /var/lib/drlink/client-update-pending.json && echo PENDING_MARKER_CLEARED=YES; echo ====; sudo python3 -c \"import json; c=json.load(open('/etc/drlink/config.json')); print('public_hostname='+str(c.get('public_hostname') or ''))\"" || { fail_stop; return 1; }
+    run_server "43-restore-verify-$i" "set -euo pipefail; marker_rc=0; sudo /usr/local/bin/drlink show network-object '$marker' >/tmp/restore-marker.txt 2>&1 || marker_rc=\$?; test \"\$marker_rc\" -ne 0; grep -Eiq 'not found|does not exist' /tmp/restore-marker.txt; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; sudo /usr/local/bin/drlink system diagnostics; sudo test ! -f /var/lib/drlink/server-update-pending.json; sudo test ! -f /var/lib/drlink/client-update-pending.json; sudo python3 -c \"import json; c=json.load(open('/etc/drlink/config.json')); print('public_hostname='+str(c.get('public_hostname') or ''))\"" || { fail_stop; return 1; }
     wait_external_ssh "44-restore-ssh-$i" || { fail_stop; return 1; }
   done
 }
@@ -1035,7 +1035,7 @@ scenario_uninstall_reinstall() {
   run_server 50-pre-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   run_client 51-pre-uninstall-client "sudo /usr/local/bin/drlink show remote-services; sudo /usr/local/bin/drlink show status" || { fail_stop; return 1; }
   run_local 52-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || { fail_stop; return 1; }
-  run_client 53-post-uninstall-local "echo frpc=\$(systemctl is-active drlink-client 2>/dev/null || echo inactive); ls /etc/frp 2>/dev/null || echo NO_ETC_FRP; ls /usr/local/bin/frp* 2>/dev/null || echo NO_FRP_BIN; test ! -f /etc/frp/client-state.json && echo CLIENT_STATE_GONE=YES || echo CLIENT_STATE_GONE=NO; ps -eo comm= | grep -E '^(frpc|frp-client)\$' || echo NO_FRP_PROCESS" || { fail_stop; return 1; }
+  run_client 53-post-uninstall-local "set -euo pipefail; echo frpc=\$(systemctl is-active drlink-client 2>/dev/null || echo inactive); ls /etc/frp 2>/dev/null || echo NO_ETC_FRP; ls /usr/local/bin/frp* 2>/dev/null || echo NO_FRP_BIN; test ! -f /etc/frp/client-state.json; ps -eo comm= | grep -E '^(frpc|frp-client)\$' || echo NO_FRP_PROCESS" || { fail_stop; return 1; }
   run_server 54-post-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   # Local uninstall leaves the Server registry record bound to the old key; release it
   # (same step as the other scenarios) so zero-touch re-enrollment is not rejected.
