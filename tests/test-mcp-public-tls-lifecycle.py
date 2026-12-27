@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -969,6 +970,13 @@ class McpTlsLifecycleTests(unittest.TestCase):
             mcp_tls.compute_status(state, {"hostname": "old.example.test", "days_remaining": 80}),
             mcp_tls.STATUS_RENEWAL_DUE,
         )
+
+    def test_mode_without_hostname_guides_to_hostname_first(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dispatch(["set", "mcp-server", "mode", "auto-acme"], root=self.tmp)
+        self.assertIn("Next: set mcp-server hostname <FQDN>", out.getvalue())
+        self.assertNotIn("Next: system certificate issue", out.getvalue())
 
     def test_user_certificate_activation_disables_automatic_renewal(self):
         host = "mcp.example.test"
