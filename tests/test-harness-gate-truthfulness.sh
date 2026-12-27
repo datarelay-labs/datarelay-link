@@ -168,13 +168,15 @@ pass "shorturl gating"
 
 # Current v2.4 targeted feature gates must never be satisfied by a historical
 # skip harness or by retired Service Profile / configurable target-health models.
-python3 - "$ROOT/tests/run-access-control-e2e.sh" "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' \
+python3 - "$ROOT/tests/run-access-control-e2e.sh" "$ROOT/tests/run-production-realistic-qualification.sh" \
+  "$ROOT/tests/lib/access-control-e2e.sh" <<'PY' \
   || fail "current targeted E2E gate ownership is not truthful"
 from pathlib import Path
 import sys
 access = Path(sys.argv[1]).read_text(encoding="utf-8")
 qual = Path(sys.argv[2]).read_text(encoding="utf-8")
 head = "\n".join(access.splitlines()[:20]).lower()
+access += Path(sys.argv[3]).read_text(encoding="utf-8")
 assert "historical legacy" not in head
 assert "skip:" not in head
 assert "exit 0" not in head
@@ -182,9 +184,10 @@ for required in (
     "set remote-access",
     "test remote-access",
     "system export configuration",
-    "system apply configuration",
+    "system rollback",
     "show managed-host '$PREFIX'",
-    "RESTORE_FAILED: pre-run ConfigurationBundle remains",
+    "RESTORE_FAILED: could not return to configuration revision",
+    "RESTORE_COMPARISON_FAILED",
     "if ! restore; then",
     "ACCESS_REAL_E2E=PASS",
 ):
