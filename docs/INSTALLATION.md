@@ -258,7 +258,7 @@ The role must be shown as `Agent Host`.
 
 ## 7. Create connectivity
 
-Remote Service creation occurs on the owning Agent Host.
+Create a Remote Service on its owning Agent Host, or request the change from the Server with `set managed-host <HOST> remote-service ...`; the owning Agent applies Server requests.
 
 Example:
 
