@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression for direct-only DRLink 2.4.0 canonical E2E derivation and scope."""
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -83,7 +84,52 @@ class CLIDerivationContractTest(unittest.TestCase):
         subprocess.run([sys.executable, str(ROOT/"tools/generate_cli_e2e_execution_matrix.py"), "--check"], check=True)
         matrix=(ROOT/"docs/CLI_E2E_EXECUTION_MATRIX.md").read_text()
         self.assertIn("116 original IDs, 102 CLI-only retained IDs, 359 criterion groups", matrix)
-        self.assertIn("135 public command paths and 240 catalog example entries", matrix)
+        # A3/A4 finalized the public catalog and added three examples; the
+        # regenerated matrix must report the catalog's current total of 243.
+        self.assertIn("135 public command paths and 243 catalog example entries", matrix)
+
+    def test_every_public_command_path_is_in_both_user_contracts(self):
+        catalog=json.loads((ROOT/"lib/frp_cli_final_commands.json").read_text(encoding="utf-8"))
+        full=SOURCE.read_text(encoding="utf-8")
+        direct=CLI.read_text(encoding="utf-8")
+        missing_full=[" ".join(row["path"]) for row in catalog if " ".join(row["path"]) not in full]
+        m=module()
+        missing_cli=[" ".join(row["path"]) for row in catalog
+                     if not m.AI_ONLY_CLI_COMMAND.match(" ".join(row["path"]))
+                     and " ".join(row["path"]) not in direct]
+        self.assertEqual(missing_full, [])
+        self.assertEqual(missing_cli, [])
+
+    def test_full_contract_has_one_uc_catalog_and_pinned_zero_touch_oracle(self):
+        source=SOURCE.read_text(encoding="utf-8")
+        uc_ids=re.findall(r"(?m)^\| (UC-\d{2}) ", source)
+        self.assertEqual(len(uc_ids), 18)
+        self.assertEqual(len(set(uc_ids)), 18)
+        section=source.split("## A-018 —",1)[1].split("## A-019 —",1)[0]
+        self.assertIn("script SHA-256", section)
+        self.assertIn("Server public-key pin", section)
+        self.assertNotIn("No extra configuration or inline verifier", section)
+
+    def test_e1_contract_corrections_stay_in_parity(self):
+        source=SOURCE.read_text(encoding="utf-8")
+        draft=(ROOT/"docs/FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md").read_text(encoding="utf-8")
+        contract_titles={sid:title.strip() for sid,title in re.findall(r"(?m)^## ((?:U|O|A|S|C|P|X)-\d{3}) — (.+)$",source)}
+        draft_titles={sid:title.strip() for sid,title in re.findall(r"(?m)^\| ((?:U|O|A|S|C|P|X)-\d{3}) \| ([^|]+) \|",draft)}
+        for sid in ("A-006","A-016","A-019"):
+            self.assertEqual(draft_titles[sid],contract_titles[sid])
+        env=source.split("**Owner execution-environment decision",1)[1].split("##",1)[0]
+        self.assertIn("KVM guests",env)
+        self.assertIn("Do not create new VMs",env)
+        procedure=(ROOT/"docs/E2E_EXECUTION_PROCEDURE.md").read_text(encoding="utf-8")
+        self.assertIn("GitHub-provided runners may run pull-request code checks",procedure)
+        startup=source.split("# Appendix B — deterministic trigger lookup",1)[1]
+        self.assertNotIn("Probe configured hosts in parallel",startup)
+        self.assertIn("Begin each independently eligible scenario with its actual configured action",startup)
+        section=source.split("## U-012 —",1)[1].split("## U-013 —",1)[0]
+        for cmd in ("set proxy <URL>","show proxy","unset proxy"):
+            self.assertIn(cmd,section)
+        for name in ("system update check-rollback","system update rollback","wildcard set/status/check/renew/remove"):
+            self.assertIn(name,source)
 
     def test_generated_file_matches_current_full_source_exactly(self):
         m=module()

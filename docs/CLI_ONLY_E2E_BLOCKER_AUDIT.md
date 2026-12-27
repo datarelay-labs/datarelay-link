@@ -8,7 +8,7 @@
 **Generation guard:** `python3 tools/generate_cli_only_e2e_contract.py --check`
 **Repository execution authority:** current explicit user instruction > ACTIVE Work Packet > execution profile > repository rules. Default `CHATGPT_CHAT`.
 **Product scope:** Data Relay Link **v2.4.0 includes MCP Bridge/AI Access**. Their exclusion is limited to this separate CLI-only test, and the original Full User E2E remains mandatory for release.
-**Audit status:** Contract and environment-risk analysis, **not a claim that the 100 live scenarios have run or passed**.
+**Audit status:** Contract and environment-risk analysis, **not a claim that the 102 live scenarios have run or passed**.
 
 ## 1. Critical separation: test start vs scenario result vs release
 
@@ -25,10 +25,10 @@ Classification: **RUNTIME** = current real dependency may block only dependent a
 | ID | Potential blocker and source criteria | Affected scenarios / scope | Decision and execution-safe treatment | Classification |
 |---|---|---|---|---|
 | B01 | Historic Codex-only executor clauses / full independent AI actors | All CLI-only; FCS companion | `CHATGPT_CHAT` is default implementer and may run an independent user workflow. AI actors are **not required** for CLI-only. Do not disturb an existing Codex process, worktree, RUN_ID, test resource or candidate. | NOT_GLOBAL |
-| B02 | Full-product MCP Bridge / OAuth / ChatGPT account and UI availability | Seven core AI-only IDs; nine X IDs; full 116 release | 16 IDs are `EXCLUDED_AI_MCP`. MCP stays a **v2.4.0 product feature** and full release prerequisite; not a CLI-only environment blocker. | SCOPE_EXCLUSION |
-| B03 | FCS 15/15 full Direct+AI, full release pass or full FCS first | CLI-only 100; FCS 13 direct | FCS is separate and **read-only**. `FCS_CLI_ONLY` has 13 direct criteria and 2 AI/MCP exclusions. State-changing CLI functional E2E starts separately without waiting for FCS or AI success. | NOT_GLOBAL |
+| B02 | Full-product MCP Bridge / OAuth / ChatGPT account and UI availability | Five core AI-only IDs; nine X IDs; full 116 release | 14 IDs are `EXCLUDED_AI_MCP`. MCP stays a **v2.4.0 product feature** and full release prerequisite; not a CLI-only environment blocker. | SCOPE_EXCLUSION |
+| B03 | FCS 15/15 full Direct+AI, full release pass or full FCS first | CLI-only 102; FCS 13 direct | FCS is separate and **read-only**. `FCS_CLI_ONLY` has 13 direct criteria and 2 AI/MCP exclusions. State-changing CLI functional E2E starts separately without waiting for FCS or AI success. | NOT_GLOBAL |
 | B04 | `LAB_GO`, `phase-state.json`, all host readiness, full CI, VM certification, mandatory snapshot | All groups | Diagnostic metadata only; never a global admission gate. Test each eligible host/criterion independently. | NOT_GLOBAL |
-| B05 | Source checkout dirty, remote/main branch drift or candidate HEAD differs from installed binary | All 100 PASS qualifications | Record source HEAD, installed Server/Agent HEAD and artifact identity separately. Tests may observe a pinned installed version, but **must not PASS another candidate**. No dirty-source rebuild for qualification. | QUALIFICATION |
+| B05 | Source checkout dirty, remote/main branch drift or candidate HEAD differs from installed binary | All 102 PASS qualifications | Record source HEAD, installed Server/Agent HEAD and artifact identity separately. Tests may observe a pinned installed version, but **must not PASS another candidate**. No dirty-source rebuild for qualification. | QUALIFICATION |
 | B06 | Active shared Codex actor/lock/ports/policies, old RUN_ID, frozen evidence | All mutable scenarios; particularly O/A/C/P | Inventory owners and shared resources once. Use separate worktree/RUN_ID/fixtures. A real conflict blocks only resource-sharing steps. Never kill, steal, rewrite or reset the other actor. | RUNTIME |
 | B07 | Full `clean-room` host-wide uninstall/reset requirement copied from Full User E2E | Install/reinstall-only O-011/A-015/A-019, selective others | Prospective per-RUN_ID cleanup for CLI-only. Preserve other workers, management SSH, frozen ledgers and external data. Fresh-install tests need an *individually authorized disposable host*; absent fixture blocks only that lane. | NOT_GLOBAL |
 | B08 | Historical B014 Functional Server uninstall / old certificate/native denial | A-015; affected native/tls action only | Old denials are **not permanent**. Check current authorization and retry normally on same approved tool/target; a renewed denial must not be rerouted through another actor, host, command, identity or security bypass. Record verbatim error. | DENIAL when current |
@@ -63,16 +63,16 @@ A previous combined Desktop Commander inventory/SSH/sudo request received a plat
 
 **No new functional E2E was executed as part of this documentation-only audit.** Live root cause, installed candidate/OS host readiness and individual platform-denial currency remain **to be established per affected action**. The tests must continue through all independent eligible scenarios without a global gate.
 
-## 4. Remaining legitimate impediments to 100/100 CLI PASS
+## 4. Remaining legitimate impediments to 102/102 CLI PASS
 
 Full unqualified CLI-only PASS may still be prevented by exact candidate mismatch, active worker sharing the same target resources, genuinely unreachable required native hosts, public DNS/bootstrap prerequisites for their particular scenarios, fresh prior-stable upgrade/uninstall state, a presently refused dangerous operation, missing measurement/SLO qualification, a required 3,600-second properly observed soak, unverified parallel resource isolation, or observed product/traffic failures.
 
-These are **scenario-specific evidence/qualification problems**, not reasons to postpone starting the entire 100-scenario test. A clean end state distinguishes `EXECUTABLE_SCOPE_COMPLETE` from `ALL_APPLICABLE_CLI_E2E_PASS` and lists every remaining scenario/subcriterion by ID.
+These are **scenario-specific evidence/qualification problems**, not reasons to postpone starting the entire 102-scenario test. A clean end state distinguishes `EXECUTABLE_SCOPE_COMPLETE` from `ALL_APPLICABLE_CLI_E2E_PASS` and lists every remaining scenario/subcriterion by ID.
 
 ## 5. Mandatory no-regression checks for contract changes
 
 - Parent `FULL_USER_E2E_SCENARIOS.md` stays all **116** original IDs with v2.4.0 AI/MCP coverage; it is not weakened, rewritten as a CLI-only PASS or discarded.
-- Generated direct contract must retain **100** original non-AI/MCP scenario bodies, their negative cases, real lifecycle, concurrency and performance, plus the original platform matrix and non-AI/MCP command variants. It may remove only 16 wholly AI/MCP IDs and narrowly identified mixed substeps.
+- Generated direct contract must retain **102** original non-AI/MCP scenario bodies, their negative cases, real lifecycle, concurrency and performance, plus the original platform matrix and non-AI/MCP command variants. It may remove only 14 wholly AI/MCP IDs and narrowly identified mixed substeps.
 - Candidate v2.4.0 authoritative `PRODUCT_MASTER.md` / `VERSION_POLICY.md` includes MCP Bridge and AI Access. Excluding them from a direct-only run does not redefine supported features.
 - No globally blocking `LAB_GO`, repeated approval, imaginary host, full AI mirror, FCS completion, clean-room reset or release gate is inserted into CLI-only start.
 - Current safety/authorization denial, privacy/secret handling, genuine prerequisites, fail-closed security, 60/300/3600 measurement requirements and honest PASS evidence remain intact.
@@ -101,7 +101,7 @@ The Product Master is explicitly the governing public contract; CONTROLLED_EGRES
 
 ## 7. December 6 finish-first / host-role review
 
-The current 116-parent / 100-CLI / 321 criterion-group inventory was checked for original-ID and catalog coverage. Existing scenario bodies and mandatory repetitions/durations remain unchanged. Historical evidence used for corrective design (not current-candidate qualification): the Nov 25 CLI ledger (702d039: 24 PARTIAL, 1 BLOCKED, 67 NOT_RUN), Nov 28 Full User ledger (0ee814b: 68 PARTIAL, 8 management-path blocked, 35 NOT_RUN), and existing per-scenario/recovery procedures.
+The current 116-parent / 102-CLI / 359 criterion-group inventory was checked for original-ID and catalog coverage. Existing scenario bodies and mandatory repetitions/durations remain unchanged. Historical evidence used for corrective design (not current-candidate qualification): the Nov 25 CLI ledger (702d039: 24 PARTIAL, 1 BLOCKED, 67 NOT_RUN), Nov 28 Full User ledger (0ee814b: 68 PARTIAL, 8 management-path blocked, 35 NOT_RUN), and existing per-scenario/recovery procedures.
 
 | Repeated cause observed in retained receipts | Corrective execution policy |
 |---|---|

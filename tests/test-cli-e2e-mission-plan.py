@@ -32,8 +32,12 @@ def inventory():
 class StaticTest(unittest.TestCase):
     def test_all_original_ids_groups_forms_cells_and_da_preserved(self):
         plan=mission.build()
+        # The joined A3/A4 catalog adds AI Access and Managed Host refusal
+        # variants plus the direct Managed Host selector form; CLI-only drops
+        # the MCP diagnostics invocation. Full form/cell diff:
+        # docs/E1_FORM_AND_CELL_RECONCILIATION.md.
         self.assertEqual(plan["counts"],dict(scenarios=116,cli_scenarios=102,criteria=359,
-                             paths=135,forms=1007,form_cells=1655,da=10,steps=51))
+                             paths=135,forms=1009,form_cells=1654,da=10,steps=51))
         self.assertEqual(set(plan["scenario_owner"]),{s for s in execution.PLAN if not s.startswith("AI-")})
         for name,catalog in (("criteria",plan["criteria"]),("forms",plan["forms"]),("da",plan["da"])):
             assigned=[key for step in plan["steps"].values() for key in step[name]]
@@ -41,6 +45,11 @@ class StaticTest(unittest.TestCase):
             self.assertEqual(set(assigned),set(catalog))
         self.assertEqual(set(plan["full_only"]),life.MCP_ONLY)
         self.assertEqual(set(plan["mixed_ai"]),life.MIXED)
+        self.assertEqual(len(plan["scenario_titles"]), 116)
+        self.assertEqual(len(plan["criteria"]), 359)
+        for cid, criterion in plan["criteria"].items():
+            self.assertIn(criterion["step"], plan["steps"], cid)
+            self.assertTrue(cid.split(".",1)[0] in plan["scenario_owner"], cid)
         self.assertIn("U-006",plan["criteria"]["S-001.02"]["shared_proof_from"])
         self.assertIn("3600",plan["steps"]["J7.09"]["oracle"])
         self.assertEqual(execution.CASE_MIN,execution.WARMUP_MIN+execution.STEADY_MIN)

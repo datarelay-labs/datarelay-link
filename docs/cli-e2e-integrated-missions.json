@@ -1,6 +1,6 @@
 {
  "schema": 2,
- "base_contract_sha256": "9e5a2316e6d2d1d2bb8043df0e66250c49cfd47d839dca7b9961fdd316474551",
+ "base_contract_sha256": "ceddadbc39809263e5539f414f1fdd616a3cbae41c204f8e6fc0df24d575b8ff",
  "scenario_titles": {
   "U-001": "Published SSH service — MANDATORY",
   "U-002": "HTTP, HTTPS, and Custom TCP services — MANDATORY",
