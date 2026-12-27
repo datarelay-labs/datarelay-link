@@ -767,6 +767,14 @@ class FrpctlMenuBehaviour(unittest.TestCase):
                     elif kind == "workflow":
                         self.assertRegex(dispatcher, r"(?m)^\s*(?:\w+ \| )*%s(?: \| \w+)*\)" % re.escape(target))
 
+    def test_ai_access_help_distinguishes_policy_evaluation_from_live_execution(self):
+        impact = catalog._IMPACT_BY_PATH[("system", "execution")]
+        workflow = next(row for row in catalog.WORKFLOWS if row[0] == "AI Access lifecycle")
+        self.assertIn("does not run an OS operation", impact)
+        self.assertIn("system execution configure", workflow[2])
+        self.assertIn("authenticated MCP operation", workflow[2])
+        self.assertIn("Managed Host Group", workflow[2])
+
     def test_text_step_help_names_current_step_and_zero_cancels(self):
         rc, out = _run_repl(self.server, ["menu", "1", "5", "2", "?", "0", "0", "0", "9", "exit"], self.home)
         self.assertIn("Input help", out)

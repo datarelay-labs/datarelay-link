@@ -354,6 +354,20 @@ class Readiness(Setup):
             self.assertIn("READY", out.getvalue(), words)
             self.assertIn("codex-test01-run", out.getvalue(), words)
 
+    def test_managed_host_policy_test_says_live_os_execution_was_not_run(self):
+        self.plane.get_principal = lambda _name: {"name": "codex"}
+        self.plane.get_object = lambda _name: {"name": "managed-hosts:trusted"}
+        output = StringIO()
+        with mock.patch.object(v24, "test_ai_access_v24", return_value={}), \
+                mock.patch.object(v24, "get_permission_object", return_value={"name": "command-exec"}), \
+                mock.patch.object(v24, "format_policy_test", return_value="Effective Result: ALLOW\n"), \
+                mock.patch("drlink_ai_readiness.explain_denial", return_value=""), \
+                redirect_stdout(output):
+            self.assertEqual(cli.handle_test(self.plane, ["ai-access", "source", "codex",
+                "destination", "managed-hosts:trusted", "permission", "command-exec"]), 0)
+        self.assertIn("Live OS execution: NOT TESTED", output.getvalue())
+        self.assertIn("does not run an OS operation", output.getvalue())
+
 
 class LocalApproval(unittest.TestCase):
     ME = pwd.struct_passwd(("installer", "x", 1500, 1500, "", "/home/installer", "/bin/bash"))
@@ -402,7 +416,6 @@ class LocalApproval(unittest.TestCase):
             io = wizard.ScriptedIO([])
             self.assertEqual(wizard._local_execution_review(plane, io, "install"), 0)
             self.assertEqual(io.out, [])
-
 
 if __name__ == "__main__":
     unittest.main()
