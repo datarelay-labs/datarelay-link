@@ -115,6 +115,9 @@ def main(argv: list[str] | None = None) -> int:
             tag_filter=args.tag,
         )
     ]
+    if not selected:
+        print("ERROR: no Human UX scenarios matched the requested filters", file=sys.stderr)
+        return 2
     reports_dir = HUX_DIR / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
 

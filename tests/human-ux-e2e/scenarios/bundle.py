@@ -129,13 +129,25 @@ def hux_bundle_005(env: ScenarioEnv) -> None:
     domain="bundle",
 )
 def hux_bundle_006(env: ScenarioEnv) -> None:
-    from drlink_v24_bundle import prepare_v24_plan
+    import io
+    import sys
 
     h = env.ensure_server()
-    raw = _yaml_bundle()
-    plan = prepare_v24_plan(h.server_plane, raw)
-    env.recorder.note("stdin YAML accepted; plan=%s" % type(plan).__name__)
-    expect_true(plan is not None, "stdin YAML plan failed")
+    s = CliSession(root=h.server_root, context=ExecutionContext.DRLINK_SERVER, recorder=env.recorder,
+                   use_subprocess=False)
+
+    def paste(text: str):
+        old_stdin, sys.stdin = sys.stdin, io.StringIO(text)
+        try:
+            return s.run("test", "configuration", "-")
+        finally:
+            sys.stdin = old_stdin
+
+    good = paste(_yaml_bundle() + ":end\nthis: [is not read\n")
+    expect_true(good.rc == 0, "a pasted Bundle that ends with :end was refused", evidence=good.combined)
+    expect_true("Finish with a line containing only" in good.combined, "no paste instruction shown", evidence=good.combined)
+    bad = paste("this: [is not YAML\n:end\n")
+    expect_true(bad.rc != 0, "a pasted Bundle that is not YAML was accepted", evidence=bad.combined)
 
 
 @scenario(

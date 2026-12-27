@@ -2,7 +2,6 @@
 # Keep this list small. Prefer adding new regressions to run-all.sh.
 #
 # Real E2E / benchmark / destructive / optional infrastructure:
-run-egress-userspace-e2e.sh
 run-egress-benchmark-worker.py
 run-short-url-e2e.sh
 run-v230-to-v240-upgrade-e2e.sh

@@ -2615,10 +2615,17 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 )
         if plane.get_principal(kv["source"]) is None:
             raise ControlPlaneError("AI Identity '%s' was not found. Find one: show ai-identities" % kv["source"])
-        if not plane.get_object(kv["destination"]):
-            raise ControlPlaneError("Destination '%s' was not found. Find one: show destinations" % kv["destination"])
-        if not v24.get_permission_object(plane, kv["permission"]):
-            raise ControlPlaneError("Permission '%s' was not found. Find one: show permission-objects" % kv["permission"])
+        # The same names a Rule accepts: This Server, a Managed Host or Network Object or
+        # Group, and a base permission, Permission Object or Permission Group.
+        if (kv["destination"] != v24.SERVER_SELF_TARGET and not plane.get_object(kv["destination"])
+                and not plane.get_object_group(kv["destination"])):
+            raise ControlPlaneError("Destination '%s' was not found. Find one: show managed-hosts, or show network-objects"
+                                    % kv["destination"])
+        if (kv["permission"].strip().lower() not in v24.PERMISSIONS
+                and not v24.get_permission_object(plane, kv["permission"])
+                and not v24.get_permission_group(plane, kv["permission"])):
+            raise ControlPlaneError("Permission '%s' was not found. Find one: show permission-objects, or show permission-groups"
+                                    % kv["permission"])
         evaluation = v24.test_ai_access_v24(
             plane,
             identity=kv["source"],

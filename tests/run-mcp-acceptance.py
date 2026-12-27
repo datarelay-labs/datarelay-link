@@ -113,6 +113,18 @@ def verdicts(phases, contract=CONTRACT, agents=None):
     return result
 
 
+def acceptance_verdicts(phases, *, tree_clean, soak_requested, samples_count, contract=CONTRACT):
+    """Apply source and soak evidence requirements to the ordinary phase verdicts."""
+    result = verdicts(phases)
+    result["source_clean"] = "PASS" if tree_clean else "FAIL"
+    if soak_requested:
+        soak = phases.get("soak", {})
+        required = contract["soak_seconds"]
+        duration = soak.get("duration_seconds", 0)
+        result["soak_contract"] = ("PASS" if duration >= required and samples_count >= 10 else "FAIL")
+    return result
+
+
 class Fixture:
     def __init__(self, stack, address, agents, report):
         self.run = _runner()
@@ -420,7 +432,9 @@ class Fixture:
 
 def phase(report, fixture, name, calls, began, extra=None):
     before, after = report.setdefault("_marks", {}).get(name), fixture.measure()
-    row = summarize(calls, time.monotonic() - began)
+    duration_seconds = time.monotonic() - began
+    row = summarize(calls, duration_seconds)
+    row["duration_seconds"] = round(duration_seconds, 1)
     if before:
         row["cpu_seconds"] = {k: round(after[k]["cpu_seconds"] - before[k]["cpu_seconds"], 2)
                               for k in after if k != "at"}
@@ -470,7 +484,8 @@ def grew(usage):
 def measure(args, report):
     report.update(contract=CONTRACT, agents=args.agents, phases={},
                   head=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-                  tree_clean=not subprocess.check_output(["git", "status", "--porcelain", "-uno"], cwd=ROOT, text=True).strip(),
+                  tree_clean=not subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip(),
+                  requested_soak_seconds=args.soak, requested_sustained_seconds=args.sustained,
                   host={"cpus": os.cpu_count(), "load_before": os.getloadavg(),
                         "cpu": next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo")
                                      if l.startswith("model name")), "")})
@@ -561,7 +576,8 @@ def measure(args, report):
     report.pop("_marks", None)
     report.pop("_cpu", None)
     report["host"]["load_after"] = os.getloadavg()
-    result = verdicts(report["phases"])
+    result = acceptance_verdicts(report["phases"], tree_clean=report["tree_clean"],
+                                 soak_requested=args.soak, samples_count=len(fixture.samples))
     result["denials"] = ("PASS" if report["denied_during_load"]["calls"]
                          and report["denied_during_load"]["calls"] == report["denied_during_load"]["denied"] else "FAIL")
     result["egress"] = "PASS" if all(r["calls"] and not r["failed"] for r in report["egress"].values()) else "FAIL"

@@ -468,9 +468,8 @@ For successful mutation/delete/revoke, verify the user receives an explicit succ
 
 Compare the same resource/state across:
 
-- Server `show services`;
+- Server `show managed-services`;
 - Server Managed Host Remote Services;
-- Agent `show services`;
 - Agent `show remote-services`;
 - `show status`;
 - `system status`;

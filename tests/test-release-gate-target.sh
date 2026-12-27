@@ -171,11 +171,16 @@ assert by_id["DRLINK-FULL-USER-E2E-RELEASE"]["triggers"] == ["release"]
 def fixture(root):
     (root / "tests/lib").mkdir(parents=True)
     (root / "scripts").mkdir()
+    (root / "tools").mkdir()
     (root / "tests/run-release-qualification-pass.sh").write_bytes(
         (source / "tests/run-release-qualification-pass.sh").read_bytes())
     (root / "tests/lib/require-release-target.sh").write_text(
         'frp_require_release_target() { return 0; }\n'
         'frp_mcp_endpoint() { printf "%s\\n" "https://mcp.example.test/mcp"; }\n')
+    (root / "tests/lib/prod-qual-common.sh").write_bytes(
+        (source / "tests/lib/prod-qual-common.sh").read_bytes())
+    (root / "tools/e2e_host_inventory.py").write_bytes(
+        (source / "tools/e2e_host_inventory.py").read_bytes())
     (root / "scripts/check-pre-release-exhaustive-gates.py").write_text(
         'import os,sys\n'
         'with open(os.environ["MOCK_PREFLIGHT_LOG"],"a") as f: f.write(sys.argv[-1]+"\\n")\n')
@@ -189,7 +194,7 @@ mkdir -p "$FRP_E2E_QUAL_OUT"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 head="$(git -C "$root" rev-parse HEAD)"
 python3 -B - "$FRP_E2E_QUAL_OUT/summary.json" "$1" "$head" <<'PYDOC'
-import json,sys
+import json,os,sys
 path,pass_name,head=sys.argv[1:]
 doc={"schema_version":1,"pass_name":pass_name,"git_head":head,
      "final_status":"PASS","public_mcp_endpoint":"https://mcp.example.test/mcp",
@@ -197,6 +202,10 @@ doc={"schema_version":1,"pass_name":pass_name,"git_head":head,
               "HEAD_UNCHANGED":"YES","UPGRADE_NATIVE_AGENT_COHORT":"PASS",
               pass_name:"PASS"},
      "evidence_paths":{"summary.txt":True,"matrix.log":True}}
+for gate in os.environ["MOCK_MANDATORY_GATES"].split(","):
+    doc["gates"][gate] = "PASS"
+if os.environ.get("MOCK_MISSING_GATE"):
+    doc["gates"].pop(os.environ["MOCK_MISSING_GATE"], None)
 open(path,"w").write(json.dumps(doc))
 PYDOC
 if [[ "${MOCK_CHANGE_HEAD:-0}" == 1 ]]; then
@@ -216,7 +225,11 @@ with tempfile.TemporaryDirectory() as temporary:
     root = Path(temporary) / "candidate"
     root.mkdir()
     fixture(root)
-    env = dict(os.environ, MOCK_PREFLIGHT_LOG=str(root / "preflight.log"))
+    mandatory = subprocess.check_output(
+        ["bash", "-c", 'source "$1"; pq_required_pass_gate_names', "bash",
+         str(source / "tests/lib/prod-qual-common.sh")], text=True).splitlines()
+    env = dict(os.environ, MOCK_PREFLIGHT_LOG=str(root / "preflight.log"),
+               MOCK_MANDATORY_GATES=",".join(mandatory))
     run = lambda **extra: subprocess.run(
         ["bash", str(root / "tests/run-release-qualification-pass.sh")],
         env=dict(env, **extra), capture_output=True, text=True, timeout=20)
@@ -242,7 +255,23 @@ with tempfile.TemporaryDirectory() as temporary:
     root = Path(temporary) / "candidate"
     root.mkdir()
     fixture(root)
-    env = dict(os.environ, MOCK_PREFLIGHT_LOG=str(root / "preflight.log"), MOCK_QUAL_FAIL="1")
+    mandatory = subprocess.check_output(
+        ["bash", "-c", 'source "$1"; pq_required_pass_gate_names', "bash",
+         str(source / "tests/lib/prod-qual-common.sh")], text=True).splitlines()
+    env = dict(os.environ, MOCK_PREFLIGHT_LOG=str(root / "preflight.log"),
+               MOCK_MANDATORY_GATES=",".join(mandatory),
+               MOCK_MISSING_GATE="BACKUP_RESTORE_REAL_FLEET")
+    missing = subprocess.run(["bash", str(root / "tests/run-release-qualification-pass.sh")],
+                             env=env, capture_output=True, text=True, timeout=20)
+    assert missing.returncode != 0 and "mandatory qualification gates" in missing.stderr, missing.stdout + missing.stderr
+    assert not (root / "e2e-reports/release-qualification/state.env").exists()
+
+with tempfile.TemporaryDirectory() as temporary:
+    root = Path(temporary) / "candidate"
+    root.mkdir()
+    fixture(root)
+    env = dict(os.environ, MOCK_PREFLIGHT_LOG=str(root / "preflight.log"), MOCK_QUAL_FAIL="1",
+               MOCK_MANDATORY_GATES=",".join(mandatory))
     failed = subprocess.run(["bash", str(root / "tests/run-release-qualification-pass.sh")],
                             env=env, capture_output=True, text=True, timeout=20)
     assert failed.returncode != 0
@@ -252,7 +281,8 @@ with tempfile.TemporaryDirectory() as temporary:
     root = Path(temporary) / "candidate"
     root.mkdir()
     fixture(root)
-    env = dict(os.environ, MOCK_PREFLIGHT_LOG=str(root / "preflight.log"), MOCK_CHANGE_HEAD="1")
+    env = dict(os.environ, MOCK_PREFLIGHT_LOG=str(root / "preflight.log"), MOCK_CHANGE_HEAD="1",
+               MOCK_MANDATORY_GATES=",".join(mandatory))
     changed = subprocess.run(["bash", str(root / "tests/run-release-qualification-pass.sh")],
                              env=env, capture_output=True, text=True, timeout=20)
     assert changed.returncode != 0 and "PASS1 changed HEAD" in changed.stderr, changed.stdout + changed.stderr
@@ -341,13 +371,13 @@ def assert_comment_disables(source, expression):
 # The retired v2.3.0 lane was replaced by the native Agent cohort evidence gate.
 upgrade_block = qual[qual.index("NATIVE_UPGRADE_EVIDENCE="):qual.index("CHATGPT_OWNER_EVIDENCE=")]
 owner_block = qual[qual.index("CHATGPT_OWNER_EVIDENCE="):qual.index('pq_note "==== REAL E2E MATRIX ====')]
-final_gate_block = qual[qual.index('FAIL_COUNT='):]
+final_gate_block = qual[qual.index('MANDATORY_GATE_FAILURES='):]
 assert command_line(upgrade_block, r"^\s*pq_gate UPGRADE_NATIVE_AGENT_COHORT BLOCKED$")
 assert command_line(owner_block, r"^\s*pq_gate CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED$")
-assert command_line(final_gate_block, r"^\s*pq_failed_gates \| tee \"\$OUT/failures\.txt\"$")
+assert command_line(final_gate_block, r'^\s*MANDATORY_GATE_FAILURES="\$\(pq_mandatory_gate_failures')
 assert_comment_disables(upgrade_block, r"^\s*pq_gate UPGRADE_NATIVE_AGENT_COHORT BLOCKED$")
 assert_comment_disables(owner_block, r"^\s*pq_gate CHATGPT_OWNER_UI_ACCEPTANCE BLOCKED$")
-assert_comment_disables(final_gate_block, r"^\s*pq_failed_gates \| tee \"\$OUT/failures\.txt\"$")
+assert_comment_disables(final_gate_block, r'^\s*MANDATORY_GATE_FAILURES="\$\(pq_mandatory_gate_failures')
 assert "pq_precheck_hosts()" in qual_common
 pass1_block = pass_script[pass_script.index('if [[ ! -f "$STATE" ]]'):pass_script.index('source "$STATE"')]
 pass2_block = pass_script[pass_script.index('if [[ "${QUALIFIED_HEAD:-}"') :]

@@ -212,32 +212,30 @@ class ReleaseRecoveryDualRoleAuditDocsClosure(unittest.TestCase):
         self.assertNotEqual(result.get("action"), "control_plane", result)
 
     def test_show_enrollment_runtime_hides_secret(self):
-        sys.path.insert(0, str(LIB))
-        from drlink_control_plane import ControlPlane, ControlPlaneError
-        import drlink_v24_cli as cli
-
+        """`show enrollment <ID>` runs tools/frp-enrollments (tools/frpctl show_enrollment)."""
+        matched = GRAMMAR.match(["show", "enrollment", "enr_test"], "server")
+        self.assertEqual((matched["status"], matched["action"], matched["id"]), ("ok", "show_enrollment", "enr_test"))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "etc/drlink").mkdir(parents=True)
-            (root / "etc/drlink/config.json").write_text('{"role":"server"}\n', encoding="utf-8")
-            plane = ControlPlane(str(root))
-            plane.conn.execute(
-                "INSERT INTO enrollments(id, kind, status, created_at, expires_at, secret_ref) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                ("enr_test", "manual", "issued", "2026-09-27T00:00:00Z", None, "secret-material"),
-            )
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc = cli.handle_show(plane, ["enrollment", "enr_test"])
-            self.assertEqual(rc, 0)
-            text = buf.getvalue()
-            self.assertIn("Enrollment : enr_test", text)
-            self.assertIn("Kind       : manual", text)
-            self.assertIn("Status     : issued", text)
-            self.assertIn("Expires    : -", text)
-            self.assertNotIn("secret-material", text)
-            with self.assertRaises(ControlPlaneError):
-                cli.handle_show(plane, ["enrollment", "missing"])
+            records = root / "etc/drlink/enrollments"
+            records.mkdir(parents=True)
+            (root / "etc/drlink/config.json").write_text(
+                json.dumps({"role": "server", "enrollments_dir": "/etc/drlink/enrollments"}), encoding="utf-8")
+            record = {"id": "0123456789abcdef", "label": "office", "status": "issued", "created_at": 1790000000,
+                      "expires_at": 4102444800, "secret": "secret-material", "code_hash": "hash-material"}
+            (records / "0123456789abcdef.json").write_text(json.dumps(record), encoding="utf-8")
+            def show(*names):
+                return subprocess.run([sys.executable, str(ROOT / "tools/frp-enrollments"), *names],
+                                      env=dict(os.environ, FRP_DEPLOY_TEST_ROOT=str(root)),
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+            found = show("0123456789abcdef")
+            self.assertEqual(found.returncode, 0, found.stdout)
+            self.assertIn("0123456789abcdef", found.stdout)
+            self.assertIn("office", found.stdout)
+            self.assertNotIn("secret-material", found.stdout)
+            self.assertNotIn("hash-material", found.stdout)
+            missing = show("fedcba9876543210")
+            self.assertNotEqual(missing.returncode, 0, missing.stdout)
 
     def test_restore_requires_confirmation_metadata(self):
         cmd = CATALOG.find(("system", "restore"))

@@ -8,6 +8,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="${FRP_E2E_PROFILE:-baseline-linux}"
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
+source "$ROOT/tests/lib/zero_touch_input.sh"
 frp_require_release_target || exit 1
 SERVER_ALIAS="$FRP_E2E_SERVER_ALIAS"
 CLIENT_ALIAS="${FRP_E2E_CLIENT_ALIAS:-}"
@@ -491,7 +492,7 @@ create_zero_touch() {
   esac
   # Guided create under sudo use_pty cannot consume a pipe. Deliver answers via
   # FRP_CTL_TEST_INPUT using base64 so remote /bin/sh does not mangle newlines.
-  payload="$(printf '%s\n' "$platform_choice" "$CLIENT_LABEL" "$note_text" '' '' '1' '22' '1' | base64 -w0 2>/dev/null || printf '%s\n' "$platform_choice" "$CLIENT_LABEL" "$note_text" '' '' '1' '22' '1' | base64)"
+  payload="$(zero_touch_wizard_payload "$platform_choice" "$CLIENT_LABEL" "$note_text")"
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" \
     "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
     >"$out" 2>&1
@@ -526,7 +527,7 @@ create_zero_touch_windows() {
   start="$(date +%s)"
   set +e
   # Windows Zero-Touch SSH: set enrollment zero-touch → Windows → name → note → customer proxy (blank = Direct) → lifetime → SSH → port → Apply
-  payload="$(printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '' '1' '22' '1' | base64 -w0 2>/dev/null || printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '' '1' '22' '1' | base64)"
+  payload="$(zero_touch_wizard_payload 2 "$CLIENT_LABEL" "$note_text")"
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" \
     "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
     >"$out" 2>&1
@@ -1025,7 +1026,7 @@ scenario_backup_repeat() {
     run_server "41-mutate-$i" "sudo /usr/local/bin/drlink set network-object '$marker' type ip value 198.51.100.10 && sudo /usr/local/bin/drlink show network-object '$marker'" || { fail_stop; return 1; }
     # The restore of the installed product, not a copy without the modules beside it.
     run_server "42-restore-$i" "sudo python3 /usr/local/lib/drlink/frp-restore --yes --withdraw-execution /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz" || { fail_stop; return 1; }
-    run_server "43-restore-verify-$i" "! sudo /usr/local/bin/drlink show network-object '$marker' >/tmp/restore-marker.txt 2>&1; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; echo ====; sudo /usr/local/bin/drlink system diagnostics; echo ====; sudo test ! -f /var/lib/drlink/server-update-pending.json && sudo test ! -f /var/lib/drlink/client-update-pending.json && echo PENDING_MARKER_CLEARED=YES; echo ====; sudo python3 -c \"import json; c=json.load(open('/etc/drlink/config.json')); print('public_hostname='+str(c.get('public_hostname') or ''))\"" || { fail_stop; return 1; }
+    run_server "43-restore-verify-$i" "set -euo pipefail; marker_rc=0; sudo /usr/local/bin/drlink show network-object '$marker' >/tmp/restore-marker.txt 2>&1 || marker_rc=\$?; test \"\$marker_rc\" -ne 0; grep -Eiq 'not found|does not exist' /tmp/restore-marker.txt; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; sudo /usr/local/bin/drlink system diagnostics; sudo test ! -f /var/lib/drlink/server-update-pending.json; sudo test ! -f /var/lib/drlink/client-update-pending.json; sudo python3 -c \"import json; c=json.load(open('/etc/drlink/config.json')); print('public_hostname='+str(c.get('public_hostname') or ''))\"" || { fail_stop; return 1; }
     wait_external_ssh "44-restore-ssh-$i" || { fail_stop; return 1; }
   done
 }
@@ -1034,7 +1035,7 @@ scenario_uninstall_reinstall() {
   run_server 50-pre-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   run_client 51-pre-uninstall-client "sudo /usr/local/bin/drlink show remote-services; sudo /usr/local/bin/drlink show status" || { fail_stop; return 1; }
   run_local 52-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || { fail_stop; return 1; }
-  run_client 53-post-uninstall-local "echo frpc=\$(systemctl is-active drlink-client 2>/dev/null || echo inactive); ls /etc/frp 2>/dev/null || echo NO_ETC_FRP; ls /usr/local/bin/frp* 2>/dev/null || echo NO_FRP_BIN; test ! -f /etc/frp/client-state.json && echo CLIENT_STATE_GONE=YES || echo CLIENT_STATE_GONE=NO; ps -eo comm= | grep -E '^(frpc|frp-client)\$' || echo NO_FRP_PROCESS" || { fail_stop; return 1; }
+  run_client 53-post-uninstall-local "set -euo pipefail; echo frpc=\$(systemctl is-active drlink-client 2>/dev/null || echo inactive); ls /etc/frp 2>/dev/null || echo NO_ETC_FRP; ls /usr/local/bin/frp* 2>/dev/null || echo NO_FRP_BIN; test ! -f /etc/frp/client-state.json; ps -eo comm= | grep -E '^(frpc|frp-client)\$' || echo NO_FRP_PROCESS" || { fail_stop; return 1; }
   run_server 54-post-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   # Local uninstall leaves the Server registry record bound to the old key; release it
   # (same step as the other scenarios) so zero-touch re-enrollment is not rejected.
@@ -1213,8 +1214,8 @@ scenario_coexistence_single443() {
   COEXIST_SNI_HOST="e2e-sni.$PUBLIC_HOSTNAME"
   FRP_E2E_DEPLOYMENT_MODE=single443
   scenario_install || return 1
-  run_server co443-00-mode "sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));print({k:c.get(k) for k in ('deployment_mode','frp_transport','frp_control_public_port','frp_control_listen_port','remote_service_sni_enabled')});assert c['deployment_mode']=='single443'\"; sudo systemctl is-active drlink-frontend drlink-server" || return 1
-  run_server co443-01-web-publishing "yes y | sudo /usr/local/bin/drlink set server web-publishing enabled; sudo systemctl is-active drlink-frontend drlink-server" || return 1
+  run_server co443-00-mode "sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));print({k:c.get(k) for k in ('deployment_mode','frp_transport','frp_control_public_port','frp_control_listen_port','remote_service_sni_enabled')});assert c['deployment_mode']=='single443'\"; systemctl is-active --quiet drlink-frontend && systemctl is-active --quiet drlink-server" || return 1
+  run_server co443-01-web-publishing "yes y | sudo /usr/local/bin/drlink set server web-publishing enabled; systemctl is-active --quiet drlink-frontend && systemctl is-active --quiet drlink-server" || return 1
   coexist_http_fixture || return 1
 
   # TLS service on the Agent: the backend terminates TLS with its own certificate.

@@ -351,6 +351,16 @@ python3 tests/test-port-web-owner-writes.py
 ./tests/test-perf-baseline-evidence-contract.sh
 python3 tests/test-perf-baseline-resource-measurement.py
 ./tests/test-harness-gate-truthfulness.sh
+python3 tests/test-access-control-e2e-gate.py
+python3 tests/test-egress-benchmark-churn-gate.py
+python3 tests/test-hux-behavioral-finding-regressions.py
+python3 tests/test-ieap-generated-guest-behavior.py
+./tests/test-live-distro-smoke-behavior.sh
+python3 tests/test-prod-qual-extended-snippets.py
+./tests/test-prod-qual-finding-gates.sh
+./tests/test-real-e2e-restore-verification.sh
+./tests/test-short-url-safety-gates.sh
+./tests/test-support-bundle-e2e-gate.sh
 python3 tests/test-access-control.py
 python3 tests/test-egress-control.py
 python3 tests/test-fixed-tcp-egress.py

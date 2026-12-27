@@ -332,6 +332,9 @@ ps_folder_type = re.compile(r"-PathType\s+Container\b")
 allow = {
     "AGENTS.md": "owner native-only policy statement",
     "docs/FULL_USER_E2E_SCENARIOS.md": "owner native-only policy statement",
+    "docs/CLI_ONLY_E2E_SCENARIOS.md": "owner native-host policy statement",
+    "docs/E2E_EXECUTION_PROCEDURE.md": "owner native-host policy statement",
+    "tools/generate_cli_only_e2e_contract.py": "owner native-host policy statement in generated contract source",
     "lib/drlink_mcp_server_executor.py": "deny-list of root-equivalent groups (docker, lxd)",
     "tests/test-mcp-server-local-executor.py": "tests that deny-list",
     "tests/test-version-governance.sh": "this guard",

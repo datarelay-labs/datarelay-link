@@ -221,25 +221,16 @@ python3 - "$ROOT" "$TREE" <<'PY' || fail 'allocator response fields'
 import importlib.util, json, sys
 from pathlib import Path
 root, tree = Path(sys.argv[1]), Path(sys.argv[2])
-spec = importlib.util.spec_from_file_location('alloc', root / 'server' / 'frp-port-allocator.py')
-# Loading full allocator pulls many deps; call helpers via exec of snippets.
-ns = {}
-code = (root / 'server' / 'frp-port-allocator.py').read_text(encoding='utf-8')
-# Extract only the helper functions we need by importing frp_server_config style copies.
 sys.path.insert(0, str(root / 'lib'))
-# Replicate allocator helpers lightly
+spec = importlib.util.spec_from_file_location('frp_port_allocator_public_hostname_test', root / 'server' / 'frp-port-allocator.py')
+assert spec and spec.loader
+allocator = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = allocator
+spec.loader.exec_module(allocator)
 cfg = json.loads((tree / 'etc/drlink/config.json').read_text())
-def cfg_public_host(cfg):
-    for key in ('public_ip', 'public_host'):
-        value = cfg.get(key)
-        if value is not None and str(value).strip():
-            return str(value).strip()
-    raise RuntimeError('missing')
-def cfg_public_hostname(cfg):
-    return str(cfg.get('public_hostname') or '').strip()
-assert cfg_public_host(cfg) == '203.0.113.10'
-assert cfg_public_hostname(cfg) == 'frp.example.com'
-print('allocator helpers ok')
+assert allocator.cfg_public_host(cfg) == '203.0.113.10'
+assert allocator.cfg_public_hostname(cfg) == 'frp.example.com'
+print('production allocator public-host helpers ok')
 PY
 pass 'allocator control vs hostname'
 

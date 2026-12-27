@@ -65,6 +65,20 @@ class ApprovedNumbersTests(unittest.TestCase):
 
 
 class NothingIsHiddenTests(unittest.TestCase):
+    def test_short_or_under_sampled_soak_and_dirty_source_fail_contract_gate(self):
+        phase = {"soak": RUN.summarize([call()] * 20)}
+        phase["soak"]["duration_seconds"] = 60
+        self.assertEqual(RUN.acceptance_verdicts(phase, tree_clean=True, soak_requested=60,
+                                                samples_count=5)["soak_contract"], "FAIL")
+        phase["soak"]["duration_seconds"] = 3600
+        self.assertEqual(RUN.acceptance_verdicts(phase, tree_clean=True, soak_requested=3600,
+                                                samples_count=5)["soak_contract"], "FAIL")
+        self.assertEqual(RUN.acceptance_verdicts(phase, tree_clean=False, soak_requested=3600,
+                                                samples_count=10)["source_clean"], "FAIL")
+        self.assertEqual(RUN.acceptance_verdicts(phase, tree_clean=True, soak_requested=3600,
+                                                samples_count=10)["soak_contract"], "PASS")
+
+
     def test_a_call_belongs_to_the_phase_in_which_it_was_sent(self):
         slow_start = call(sent=9.9, ms=30000)
         early, late = RUN.split_phases([call(sent=0), slow_start, call(sent=10.0)], 0.0, 10)

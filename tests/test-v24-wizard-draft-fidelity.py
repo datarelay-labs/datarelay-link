@@ -222,6 +222,31 @@ class WizardDraftFidelity(unittest.TestCase):
         self.assertEqual(set(self.plane._object_values(self.plane.get_object("lab")["id"])),
                          {"198.51.100.20", "198.51.100.99"})
 
+    def test_a_reference_changed_after_the_review_is_not_saved_by_the_wizard(self):
+        """The whole public Wizard: another session changes the Object, the Service or the Group while Apply waits."""
+        self.plane.set_object_type("spare", "host")
+        self.plane.set_object_value("spare", "198.51.100.30")
+        v24.set_network_group(self.plane, "labs", members=["lab"], oneshot=True)
+        changes = {
+            "object": ("lab", lambda: self.plane.set_object_value("lab", "198.51.100.99")),
+            "service": ("lab", lambda: v24.set_service_object(self.plane, "ssh", type="tcp", port=2200, oneshot=True, confirm=True)),
+            "group": ("labs", lambda: v24.set_network_group(self.plane, "labs", members=["lab", "spare"], oneshot=True, confirm=True)),
+        }
+        for kind, (destination, change) in changes.items():
+            class RacingIO(LabelIO):
+                def ask(io_self, *args, **kwargs):
+                    answer = super(RacingIO, io_self).ask(*args, **kwargs)
+                    if io_self._idx == len(io_self.answers):  # the answer Apply
+                        change()
+                    return answer
+            with self.subTest(kind=kind):
+                name = "race-" + kind
+                with mock.patch.dict(globals(), {"LabelIO": RacingIO}):
+                    rc, text = self._wizard(name, ["ubuntu-prod", destination, "ssh", "y", "Apply"])
+                self.assertIn("Review", text)
+                self.assertIsNone(self._saved(name), text)
+                self.assertNotEqual(rc, 0, text)
+
     def test_remote_review_reports_disabled_enforcement_effect(self):
         self.plane.conn.execute("UPDATE access_policies SET mode='whitelist', enforcement='disabled' WHERE plane='remote'")
         self.plane.conn.commit()

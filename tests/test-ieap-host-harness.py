@@ -48,6 +48,7 @@ class HarnessPlanTests(unittest.TestCase):
         self.assertNotIn("drlink system uninstall --yes", script)
         self.assertIn('test "$new_machine_id" != "$old_machine_id"', script)
         self.assertIn("already installed", script)
+        self.assertIn("printf '%s' \"$BOOTSTRAP_COMMAND\"", script)
         checked = subprocess.run(["bash", "-n"], input=script, text=True,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(checked.returncode, 0, checked.stderr)
@@ -136,6 +137,9 @@ class HarnessPlanTests(unittest.TestCase):
         self.assertIn("drlink set remote-service ieap-rs-0123456789abcdef", script)
         self.assertIn("IEAP_REMOTE_ENDPOINT=", script)
         self.assertIn("IEAP-0123456789abcdef", script)
+        self.assertIn("printf '%s\\n'", script)
+        self.assertIn("sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p'", script)
+        self.assertNotIn("\\\\([0-9]", script)
         self.assertNotIn("drlink unset remote-service", script)
 
     def test_server_authority_and_proxy_validation_fail_closed(self):

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """The guided ways of a Server: enrollment with Port and hostname, one Managed Host, certificates, Server names."""
 import json
+import base64
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -166,6 +168,29 @@ class Enrollment(Guided):
 
     def issue(self):
         return next(c for c in self.calls if c[0] == "frp-create-client" and "--one-line" in c)
+
+    def test_shared_zero_touch_answers_run_through_public_wizard_in_order(self):
+        helper = ROOT / "tests/lib/zero_touch_input.sh"
+        encoded = subprocess.check_output(
+            ["bash", "-c", 'source "$1"; zero_touch_wizard_payload 1 test01 short-url-e2e',
+             "bash", str(helper)], text=True).strip()
+        answers = base64.b64decode(encoded).decode("utf-8").splitlines()
+        self.assertEqual(answers, ["1", "test01", "short-url-e2e", "", "", "1", "22", "1"])
+
+        code, text = self.go(
+            lambda io: setup.run_enrollment_wizard(self.plane, io), answers)
+        self.assertEqual(code, 0, text)
+        prompts = (
+            "Platform", "Managed Host name", "Description (optional)",
+            "Customer proxy URL", "The command stays valid for",
+            "Remote Services of test01", "Apply",
+        )
+        positions = [text.index(prompt) for prompt in prompts]
+        self.assertEqual(positions, sorted(positions), text)
+        self.assertEqual(len(answers), 8)
+        self.assertEqual(self.files["--services-file"][0]["preset"], "ssh")
+        command = self.issue()
+        self.assertIn("--one-line", command)
 
     def test_ssh_on_a_port_and_https_by_hostname_as_the_review_says(self):
         # SSH and HTTPS, their ports, TLS of the application passed through, Apply

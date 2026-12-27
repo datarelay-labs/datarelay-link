@@ -29,16 +29,31 @@ MCP_SERVER_ALIAS = "mcp-link"
 # Historical private inventories remain readable; new runs use mcp-link.
 MCP_SERVER_ALIASES = frozenset({MCP_SERVER_ALIAS, "frp-release-server"})
 MCP_FQDN_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+PRODUCT_UNITS = tuple(sorted(
+    path.name
+    for directory in (Path(__file__).resolve().parents[1] / "server",
+                      Path(__file__).resolve().parents[1] / "client")
+    for path in directory.glob("*.service")
+))
 UNIX_READ_ONLY = (
     'printf "HOST="; hostname; '
     'sed -n -E "/^(ID|VERSION_ID)=/p" /etc/os-release; '
     'if command -v drlink >/dev/null 2>&1; then '
     'echo DRLINK_INSTALLED=YES; sudo -n drlink system version; '
     'else echo DRLINK_INSTALLED=NO; fi; '
-    'for p in /etc/frp /etc/drlink /var/lib/frp /var/lib/drlink /opt/frp; do '
-    'if test -e "$p"; then printf "STATE_PATH_PRESENT=%s\\n" "$p"; fi; done; '
-    'for unit in drlink-client.service drlink-server.service; do '
-    'printf "UNIT_%s=" "$unit"; systemctl is-active "$unit" 2>/dev/null || true; done'
+    'root=${DRLINK_E2E_PROBE_ROOT:-}; '
+    'for p in /etc/frp /etc/drlink /var/lib/frp /var/lib/drlink /opt/frp /usr/local/lib/drlink; do '
+    'if test -e "$root$p"; then printf "STATE_PATH_PRESENT=%s\\n" "$p"; fi; done; '
+    'unit_files=$(systemctl list-unit-files --no-legend --no-pager "drlink-*" "frp*" 2>/dev/null) || '
+    '{ echo READ_ONLY_PROBE_ERROR=SYSTEMD_UNIT_FILES_QUERY_FAILED; exit 1; }; '
+    'units=$(systemctl list-units --all --no-legend --no-pager "drlink-*" "frp*" 2>/dev/null) || '
+    '{ echo READ_ONLY_PROBE_ERROR=SYSTEMD_UNITS_QUERY_FAILED; exit 1; }; '
+    'for unit in $(printf "%s\\n%s\\n" "$unit_files" "$units" | awk \'$1 ~ /^(drlink-|frp)/ {print $1}\' | sort -u); do '
+    'printf "UNIT_%s=registered\\n" "$unit"; done; '
+    'for d in "$root/usr/local/sbin" "$root/usr/local/bin"; do '
+    'for wrapper in "$d"/drlink* "$d"/frp*; do '
+    'if test -e "$wrapper" || test -L "$wrapper"; then '
+    'printf "WRAPPER_PRESENT=%s\\n" "${wrapper#"$root"}"; fi; done; done'
 )
 MACOS_READ_ONLY = (
     'printf "HOST="; hostname; echo ID=macos; printf "VERSION_ID="; sw_vers -productVersion; '
@@ -213,6 +228,8 @@ def classify_host(host: dict, result: subprocess.CompletedProcess, expected_sour
             summary["probe_failed"] = True
         elif line.startswith("STATE_PATH_PRESENT="):
             summary["state_paths"].append(line.split("=", 1)[1])
+        elif line.startswith("WRAPPER_PRESENT="):
+            summary["state_paths"].append("wrapper:" + line.split("=", 1)[1])
         elif line.startswith("UNIT_") and "=" in line:
             k, v = line.split("=", 1)
             summary["service_units"][k] = v

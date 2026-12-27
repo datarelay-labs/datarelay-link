@@ -6063,8 +6063,12 @@ class ControlPlane:
 
     def authenticate_static_bearer(self, token: str) -> Optional[sqlite3.Row]:
         digest = hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
+        # Before 2.4 a checked client secret left its identity 'verified', with the identity's
+        # own name as the subject. A person's login also makes one 'verified': that identity
+        # signs in with OAuth and no longer with a secret.
         return self.conn.execute(
-            "SELECT * FROM ai_principals WHERE credential_hash = ? AND lower(credential_status) IN ('active','verified') AND enabled = 1",
+            "SELECT * FROM ai_principals WHERE credential_hash = ? AND enabled = 1 AND (lower(credential_status) = 'active' "
+            "OR (lower(credential_status) = 'verified' AND oauth_subject = name))",
             (digest,),
         ).fetchone()
 

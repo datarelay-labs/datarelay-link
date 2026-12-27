@@ -99,6 +99,7 @@ env \
 MATRIX_RC=$?
 set -uo pipefail
 pq_note "MATRIX_RC=$MATRIX_RC"
+pq_gate_from_rc FUNCTIONAL_MATRIX_SCRIPT "$MATRIX_RC"
 
 # Always parse matrix.tsv — MATRIX_RC=0 can still include BLOCKED macOS rows.
 if pq_matrix_platform_gate "$MATRIX_OUT/matrix.tsv"; then
@@ -169,28 +170,11 @@ else
   pq_note "WARN live fleet online count low: $ONLINE_N"
   pq_gate MULTI_HOST_SIMULTANEOUS_OPERATION FAIL
 fi
-# Map server reboot recovery from matrix evidence when extra reboot skipped.
-# Presence of a log heading alone is NOT evidence of recovery success.
+# Map server reboot recovery from the matrix's structured receipt when extra reboot skipped.
+# A missing heading is still an explicit NOT_RUN result; it cannot disappear
+# from the terminal gate ledger.
 if [[ "${FRP_E2E_QUAL_SERVER_REBOOT}" != "1" ]]; then
-  if [[ -f "$OUT/matrix.log" ]] && grep -q 'FLEET server reboot' "$OUT/matrix.log" 2>/dev/null; then
-    recovery_status=""
-    if [[ -f "$MATRIX_OUT/fleet-reboot-recovery.env" ]]; then
-      # shellcheck disable=SC1090
-      recovery_status="$(grep -E '^FLEET_REBOOT_RECOVERY=' "$MATRIX_OUT/fleet-reboot-recovery.env" | tail -n1 | cut -d= -f2-)"
-    fi
-    if [[ "$recovery_status" == "PASS" ]] \
-      && [[ -f "$MATRIX_OUT/fleet-after-reboot.txt" ]] \
-      && grep -qi ONLINE "$MATRIX_OUT/fleet-after-reboot.txt" 2>/dev/null; then
-      pq_gate SERVER_REBOOT_RECOVERY PASS
-      pq_gate CLIENT_RESTART_RECOVERY PASS
-      pq_gate RECONNECT_STORM PASS
-    else
-      pq_note "matrix reboot heading present but recovery evidence missing/failed (status=${recovery_status:-absent})"
-      pq_gate SERVER_REBOOT_RECOVERY FAIL
-      pq_gate CLIENT_RESTART_RECOVERY FAIL
-      pq_gate RECONNECT_STORM FAIL
-    fi
-  fi
+  if pq_record_matrix_reboot_recovery "$OUT/matrix.log" "$MATRIX_OUT"; then :; else :; fi
 fi
 set -uo pipefail
 
@@ -266,6 +250,7 @@ PROD_QUAL_OUT="$OUT" PROD_QUAL_PHASE="$PASS_NAME" \
 EXT_RC=$?
 set -uo pipefail
 pq_note "EXTENDED_RC=$EXT_RC"
+pq_gate_from_rc EXTENDED_QUALIFICATION_SCRIPT "$EXT_RC"
 # Merge extended gates
 if [[ -f "$OUT/gates.env" ]]; then
   sort -u "$OUT/gates.env" -o "$OUT/gates.env"
@@ -283,7 +268,7 @@ if [[ "${FRP_E2E_QUAL_SERVER_REBOOT:-1}" == "1" ]]; then
     sleep 5
   done
   sleep 20
-  if pq_ssh "$PROD_QUAL_SERVER" 'sudo drlink system diagnostics >/dev/null && sudo systemctl is-active drlink-server drlink-allocator drlink-access drlink-egress drlink-tcp-egress'; then
+  if pq_ssh "$PROD_QUAL_SERVER" 'sudo drlink system diagnostics >/dev/null && for unit in drlink-server drlink-allocator drlink-access drlink-egress drlink-tcp-egress; do systemctl is-active --quiet "$unit" || exit 1; done'; then
     pq_gate SERVER_REBOOT_RECOVERY PASS
   else
     pq_gate SERVER_REBOOT_RECOVERY FAIL
@@ -410,15 +395,13 @@ PY
 # Final HEAD check
 END_HEAD="$(pq_head_sha)"
 echo "END_HEAD=$END_HEAD" >>"$PROD_QUAL_GATES"
-if [[ "$END_HEAD" == "$FROZEN_HEAD" ]]; then
-  echo "HEAD_UNCHANGED=YES" >>"$PROD_QUAL_GATES"
-else
-  echo "HEAD_UNCHANGED=NO" >>"$PROD_QUAL_GATES"
-fi
+pq_record_head_unchanged "$FROZEN_HEAD" "$END_HEAD"
 
 # Determine pass result. Existing SSH failures remain independent blocking gates.
 # Mandatory FAIL, BLOCKED and NOT_RUN gates all prevent qualification.
-FAIL_COUNT="$(pq_failed_gates | wc -l | tr -d ' ')"
+MANDATORY_GATE_FAILURES="$(pq_mandatory_gate_failures "$PROD_QUAL_GATES" || true)"
+OTHER_GATE_FAILURES="$(pq_failed_gates)"
+FAIL_COUNT="$(printf '%s\n%s\n' "$MANDATORY_GATE_FAILURES" "$OTHER_GATE_FAILURES" | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
 FINAL_RC=0
 if [[ "${FAIL_COUNT:-0}" -eq 0 ]]; then
   pq_gate "$PASS_NAME" PASS
@@ -426,7 +409,8 @@ if [[ "${FAIL_COUNT:-0}" -eq 0 ]]; then
 else
   pq_gate "$PASS_NAME" FAIL
   pq_note "FINAL_${PASS_NAME}=FAIL FAIL_COUNT=$FAIL_COUNT"
-  pq_failed_gates | tee "$OUT/failures.txt"
+  { printf '%s\n' "$MANDATORY_GATE_FAILURES"; printf '%s\n' "$OTHER_GATE_FAILURES"; } \
+    | sed '/^$/d' | sort -u | tee "$OUT/failures.txt"
   FINAL_RC=1
 fi
 

@@ -136,9 +136,9 @@ class LifecycleTest(unittest.TestCase):
             for term in ('native','reuse','snapshot','backup'):
                 self.assertIn(term,doc,name)
         full=(ROOT/'docs'/'FULL_USER_E2E_SCENARIOS.md').read_text().lower()
-        self.assertIn('never provision new vms',full)
-        self.assertIn('no virtual machines',full)
-        self.assertIn('prohibited',full)
+        self.assertIn('including existing owner-assigned kvm guests',full)
+        self.assertIn('do not create new vms',full)
+        self.assertIn('as test hosts',full)
         proc=(ROOT/'docs'/'E2E_EXECUTION_PROCEDURE.md').read_text().lower()
         self.assertIn('never touch the protected hosts',proc)
         self.assertIn('is refused for mutating e2e',proc)

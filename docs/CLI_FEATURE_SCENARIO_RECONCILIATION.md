@@ -1257,7 +1257,7 @@ For unreleased greenfield v2.4, every applicable gap/drift/legacy/duplicate/dead
 
 ## 25. PASS / FAIL
 
-PASS requires (selected profile only; full release PASS additionally requires all 15 FCS and AI/MCP mirrors):
+PASS requires (selected profile only; full release PASS additionally requires all 15 FCS and the retained AI/MCP evidence of FCS-003, FCS-007 and FCS-008):
 
 1. every supported feature has one actionable justified public CLI lifecycle;
 2. every runtime/public command maps to a current feature;
@@ -1273,7 +1273,7 @@ PASS requires (selected profile only; full release PASS additionally requires al
 12. active docs/generated guidance are canonical;
 13. `RUNTIME_MUTATION_ATTEMPT_COUNT=0`;
 14. In `FCS_FULL`, Direct Feature/FCS coverage = 100%, and retained AI/MCP feature/FCS coverage is 100% of the applicable inventory (`PERMISSION_OBJECTS`, `AI_IDENTITY_ACCESS`, `MCP_TLS_OAUTH`, FCS-003/007/008); other rows require reason-coded N/A. In `FCS_CLI_ONLY`, Direct coverage = 13/13 applicable and 2/15 `EXCLUDED_AI_MCP`;
-15. In `FCS_FULL` only: `FEATURES_WITHOUT_AI_SUPPORT_COUNT=0`, `FCS_WITHOUT_AI_SUPPORT_COUNT=0`, and all AI guidance drift/leak counters are zero. For `FCS_CLI_ONLY` these counters are `EXCLUDED_BY_SCOPE`, not zero/PASS;
+15. In `FCS_FULL` only: `FEATURES_WITHOUT_RETAINED_AI_MCP_EVIDENCE_COUNT=0`, `FCS_WITHOUT_RETAINED_AI_MCP_EVIDENCE_COUNT=0`, and all AI guidance drift/leak counters are zero. For `FCS_CLI_ONLY` these counters are `EXCLUDED_BY_SCOPE`, not zero/PASS;
 16. `USER_ROLE_EXECUTION=PASS`, `SCRIPTED_USER_SCENARIO_EXECUTION_COUNT=0`, and `AUTOMATED_HARNESS_USER_SUBSTITUTION_COUNT=0`;
 17. audit-owned temporary process/file residue is zero;
 18. `PARALLEL_EXECUTION=MAXIMUM_SAFE`, `SERIAL_IDLE_WITH_RUNNABLE_WORK=NO`, and `AVOIDABLE_SERIAL_WAIT_COUNT=0`;

@@ -45,7 +45,7 @@ Before signing, fill the missing platform/role/topology/Direct+AI applicability,
 | A-003 | Service Objects and Groups — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-004 | Remote Access full policy lifecycle — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-005 | Internet Access full policy lifecycle — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
-| A-006 | AI Identity, permissions, AI Access, MCP TLS, OAuth approval, and logs — MANDATORY for v2.4.0 | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
+| A-006 | MCP Server Settings, permissions, AI Access, MCP TLS, OAuth approval, and logs — MANDATORY for v2.4.0 | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-007 | Reference protection — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-008 | Revisions, diff, audit, and rollback — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-009 | Backup and restore — MANDATORY on disposable environment | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
@@ -55,10 +55,10 @@ Before signing, fill the missing platform/role/topology/Direct+AI applicability,
 | A-013 | Endpoint pools and allocation lifecycle — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-014 | Concurrent/stale administrative change protection — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-015 | Fresh Server install / uninstall / reinstall — MANDATORY on disposable server | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
-| A-016 | AI workflow and CLI traceability audit — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
+| A-016 | Retained AI/MCP workflow and CLI traceability audit — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-017 | Concurrent administrative writers — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-018 | Public hostname/bootstrap/installer configuration lifecycle — MANDATORY | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
-| A-019 | Prior-stable upgrade to candidate — MANDATORY when an upgrade path is claimed | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
+| A-019 | Current-line update to candidate — MANDATORY when an upgrade path is claimed | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | A-020 | Update failure and recovery — MANDATORY on disposable environment | Administrator | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | S-001 | Allow and deny are both proven — MANDATORY | Failure/Recovery | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |
 | S-002 | Invalid configuration is atomic — MANDATORY | Failure/Recovery | REVIEW_REQUIRED (retain current contract) | REVIEW_REQUIRED | PENDING |

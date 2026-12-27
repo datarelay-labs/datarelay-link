@@ -6,7 +6,7 @@
 
 **Current owner priority (2026-10-16):** Execute every independently authorized owner-selected runtime FCS, CLI-only or Full User E2E lane on the assigned accessible test estate while remediating verified product defects. The previous global `LAB_GO` / seven-host readiness/owner phase prerequisite is removed. Missing enrollment, OAuth or native OS support blocks only its dependent criterion. Keep fresh Direct/AI roles, exact Source HEAD, clean test-host ownership, genuine platform denials and complete release evidence. No new full E2E global-start veto applies; the release gate remains separate.
 
-**Current execution environment (owner decision 2026-12-12):** all deployment and test execution, including CI, must use native OS installations on hosts the owner registered; no virtual machines (2026-12-24). No alternative test infrastructure may replace missing native hosts.
+**Current execution environment (owner decision 2026-12-27):** product deployment and E2E use native OS installations on owner-registered hosts, including existing owner-assigned KVM guests. Do not create VMs or use containers as test hosts. GitHub-provided runners may run pull-request code checks and do not replace installed-host E2E.
 
 ## Owner decision — integrated NRA development and qualification (2026-12-13)
 
@@ -72,7 +72,7 @@ Readiness is diagnostic, never a separate launch gate. Run `tools/e2e_lab_readin
 
 ### Execution flow — start immediately, queue only actual dependencies (owner 2026-12-06)
 
-1. Resolve the already configured host/role and exact candidate locally, reuse the current RUN_ID when active, then execute the first real preparation/action. No fleet-wide readiness check or repeated approval. Clean stale disposable product state only when needed for the next scenario; reuse a working exact-candidate enrollment otherwise.
+1. Resolve the already configured host/role and exact candidate locally, reuse the current RUN_ID when active, then execute the first real scenario action. Do not run a separate reachability or SSH preflight. No fleet-wide readiness check or repeated approval. Clean stale disposable product state only when needed for the next scenario; reuse a working exact-candidate enrollment otherwise.
 2. Complete native installation/enrollment and basic user paths as prerequisites for the corresponding Agent. Parallelize independent compatible hosts and namespaced actual actions. A dependency failure stops only the dependent chain; record it, run unaffected criteria, use another eligible host where applicable, and retry the affected chain after correction.
 3. Execute shared global policy, allocator, restart, upgrade, restore and outage windows sequentially. Whole-profile legacy adapters use shared object names/backup-restore and must be queued rather than blindly launched concurrently; parallelize independent traffic checks and scenario workers instead. Keep intentional race and multi-host tests inside their owning scenario.
 4. Complete mandatory measurement and Soak with the actual participating topology; no unnecessary reruns of unaffected passed groups. Record a real observed defect and proceed on independent work. Do not switch the candidate or shorten required measurement to force a PASS.
