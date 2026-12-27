@@ -226,7 +226,7 @@ frp_client_recover_apply_locked() {
     frp_client_recovery_stopped "the Server did not confirm the interrupted change"
     return 1
   fi
-  if [[ "$phase" != local_commit ]] && ! frp_pending_write server_mutation "$operation" "$allocated"; then
+  if [[ "$phase" != local_commit ]] && ! frp_pending_write server_mutation "$operation" ok "$allocated"; then
     frp_client_recovery_stopped "the confirmed change could not be recorded"
     return 1
   fi
@@ -270,7 +270,7 @@ PY
     frp_client_recovery_stopped "the configuration of the change could not be prepared; the local files were not changed"
     return 1
   fi
-  if ! frp_backup_client_files >/dev/null || ! frp_pending_write local_commit "$operation"; then
+  if ! frp_backup_client_files >/dev/null || ! frp_pending_write local_commit "$operation" ok; then
     frp_client_recovery_stopped "the local files could not be saved first; they were not changed"
     return 1
   fi
@@ -301,8 +301,11 @@ frp_client_run_recovered_services() {
     frp_client_stop
     return
   fi
+  if frp_client_is_paused; then
+    echo "This Agent stays paused. The completed change takes effect with: sudo drlink system resume"
+    return 0
+  fi
   frp_client_restart || return 1
-  ! frp_client_is_paused || return 0
   while IFS= read -r name; do
     [[ -n "$name" ]] && names+=("$name")
   done < <(SERVICES_FILE="$enabled" proxy_names_from_services "$host_id")

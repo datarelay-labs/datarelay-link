@@ -1699,7 +1699,8 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertNotIn("HEALTHY",output.getvalue())
         self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
         before=self._snapshot()
-        with self.assertRaisesRegex(ControlPlaneError,"migration"):
+        with self.assertRaisesRegex(ControlPlaneError,
+                r"run on the Server:\n  set managed-host \S+ remote-service portal move start publication port\n[\s\S]*No changes were applied"):
             cli.handle_set(agent,["remote-service","portal","publication","port"])
         self.assertEqual(self._snapshot(),before)
         with redirect_stdout(io.StringIO()):
@@ -1749,7 +1750,8 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(agent.current_revision(),before)
         self.assertFalse(mgmt.cached_pending_web_publications(agent))
         # A legacy Port request cannot reinterpret the newly discovered FQDN.
-        with self.assertRaisesRegex(ControlPlaneError,"migration"):
+        with self.assertRaisesRegex(ControlPlaneError,
+                r"run on the Server:\n  set managed-host \S+ remote-service portal move start publication port\n[\s\S]*No changes were applied"):
             cli.handle_set(agent,["remote-service","portal","publication","port"])
         with redirect_stdout(io.StringIO()):
             self.assertEqual(cli.handle_set(agent,["remote-service","portal","disabled"]),0)

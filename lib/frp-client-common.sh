@@ -4623,6 +4623,15 @@ if candidate and candidate.is_file():
     try:
         data = json.loads(candidate.read_text(encoding='utf-8'))
         service_ids = sorted((data.get('services') or {}).keys())
+        # The approval of AI commands stays what this Host holds now. It is not part
+        # of the interrupted Apply: the journal keeps the intent it began with.
+        if dest.exists() and isinstance(prior.get('original_candidate'), dict) and current.is_file():
+            key, missing = 'execution_identity', object()
+            live = json.loads(current.read_text(encoding='utf-8'))
+            if data.get(key, missing) == live.get(key, missing):
+                data.pop(key, None)
+                if key in prior['original_candidate']:
+                    data[key] = prior['original_candidate'][key]
         for key in ('frp_server', 'frp_server_port', 'frp_transport', 'public_hostname'):
             data.pop(key, None)
         for rec in data['services'].values():
