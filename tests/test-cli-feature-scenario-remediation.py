@@ -2017,9 +2017,9 @@ while True:
         self.assertNotIn("Show local client connection information", surfaces["catalog"])
         self.assertIn("Data Relay Link Agent setup complete", surfaces["installer"])
         self.assertIn("Remote Services", surfaces["installer"])
-        self.assertIn("system synchronize", surfaces["agent"])
+        self.assertIn("system synchronize", surfaces["agent-common"])
         self.assertIn("sudo drlink show internet-access", surfaces["doctor"])
-        self.assertIn("sudo drlink set enrollment manual", surfaces["agent"])
+        self.assertIn("sudo drlink set enrollment manual", surfaces["agent-common"])
         self.assertIn("drlink unset enrollment", surfaces["enrollment-purge"])
         self.assertIn("drlink show enrollments", surfaces["enrollment-revoke"])
 
