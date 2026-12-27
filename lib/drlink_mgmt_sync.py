@@ -2682,7 +2682,7 @@ def conflicting_remote_service_binding(plane, *, owner_id, name, destination, se
 
 
 def _only_publication(plane, client_id: str, name: str):
-    """The published service of this name, under the write lock.
+    """The published service of this name, under the write lock, and how many second rows went.
 
     An earlier release stored a second row when the name came in another letter case. Both had one Port and
     one connection name, so neither was served. The first row keeps the service; the other one goes.
@@ -2698,7 +2698,7 @@ def _only_publication(plane, client_id: str, name: str):
         plane.conn.execute("DELETE FROM remote_service_meta WHERE service_id=?", (extra["id"],))
         plane.conn.execute("UPDATE published_services SET released=1, enabled=0, row_version=row_version+1, updated_at=? "
                            "WHERE id=?", (utc_now_iso(), extra["id"]))
-    return rows[0] if rows else None
+    return (rows[0] if rows else None), len(rows[1:])
 
 
 def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> dict:
@@ -2852,7 +2852,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
             raise MgmtSyncError("Destination and Service binding already uses Remote Service %s. No changes were applied." % duplicate)
         # Serialize publication and local allocator bookkeeping together. No
         # Agent network I/O runs while this Server write transaction is held.
-        existing = _only_publication(plane, client["id"], name)
+        existing, twins = _only_publication(plane, client["id"], name)
         if existing is not None and existing["name"] != name:
             raise MgmtSyncError("Remote Service changed during publication. Synchronize and retry. No changes were applied.")
         from drlink_web_publication import assert_port_may_open, moving, open_port, opening
@@ -3017,7 +3017,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 runtime_verified=runtime_verified,
                 public_hostname=desired_hostname,
             )
-            if stored_state is not None:
+            if stored_state is not None and not twins:     # a no-op would bring the second row back
                 status, reason = stored_state
                 publication = _publication_receipt(current_pub)
                 raise NoOpMutation("Remote Service %s already current" % name)
@@ -3153,7 +3153,7 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
             _check_pending_web_epoch(plane, expected_epoch)
         managed_id = _validate_managed_publication(plane, client["id"], name, "delete", managed_request)
         # Compare under the same write lock used by upsert/allocator changes.
-        pub = _only_publication(plane, client["id"], name)
+        pub, _ = _only_publication(plane, client["id"], name)
         # Epoch-bound operations must not mistake another operator's deletion
         # for their own acknowledged mutation. Legacy idempotency is retained.
         if expected_epoch is not None:
