@@ -87,6 +87,17 @@ class Guided(unittest.TestCase):
         registry.write_text(json.dumps(data))
         return self.plane.require_client(machine)
 
+    def test_managed_host_menu_cancel_names_publication_settings_already_applied(self):
+        self.configure()
+        def setup_then_cancel(io):
+            setup.prepare_publishing(self.plane, io)
+            raise wizard.WizardCancelled()
+        code, text = self.go(lambda io: setup._menu(self.plane, io, "Host", [("Add", setup_then_cancel)]),
+                             ["1", DOMAIN, "", "0"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("Server settings already changed before this Review", text)
+        self.assertIn("Back to the menu. Server settings already changed", text)
+
 
 class _Joined:
     def __init__(self, target):
@@ -109,6 +120,8 @@ class Enrollment(Guided):
         self.assertEqual([command[command.index(f) + 1] for f in ("--platform", "--ttl", "--client-name", "--note")],
                          ["linux", "1h", "test01", "lab machine"])
         self.assertNotIn("--proxy", command)
+        self.assertIn("show managed-host <HOST ID> remote-services", text)
+        self.assertNotIn('show managed-host "test01" remote-services', text)
         self.assertEqual([(s["id"], s["local_port"]) for s in self.files["--services-file"]], [("ssh", 22)])
         web, = self.files["--web-services-file"]
         self.assertEqual((web["name"], web["hostname"], web["hostname_intent"], web["tls_mode"], web["local_port"]),

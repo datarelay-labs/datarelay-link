@@ -54,10 +54,18 @@ def _menu(plane, io, title, entries, *, lines=()) -> int:
         if choice == DONE:
             return 0
         action = next(run for label, run in actions if label == choice)
+        before_settings = publishing_state(plane)
         try:
             rewindable(io, action, separate=True)
         except WizardCancelled:
-            _emit(io, "Back to the menu. That step changed nothing.")
+            after_settings = publishing_state(plane)
+            changed = ["%s: %s" % (label, after_settings[key]) for key, label in
+                       (("domain", "publication domain"), ("enabled", "web publishing"))
+                       if before_settings[key] != after_settings[key]]
+            if changed:
+                _emit(io, "Back to the menu. Server settings already changed: %s." % "; ".join(changed))
+            else:
+                _emit(io, "Back to the menu. That step changed nothing.")
         except (ControlPlaneError, ValueError) as exc:
             text = str(exc).strip()
             _emit(io, text if text.startswith("ERROR") else "ERROR: " + text)
@@ -174,10 +182,19 @@ _bootstrap_name = _hostname_step("bootstrap-hostname", "Bootstrap hostname", "bo
 
 def prepare_publishing(plane, io) -> None:
     """Domain and switch in one go, for a Wizard that needs hostnames now. The switch itself says what DNS and certificates need."""
+    before = publishing_state(plane)
     if not publishing_state(plane)["domain"]:
         _domain_step(plane, io, quiet=not publishing_state(plane)["enabled"])
     if not publishing_state(plane)["enabled"]:
         _publishing_switch_step(plane, io)
+    after = publishing_state(plane)
+    changed = []
+    for key, label in (("domain", "publication domain"), ("enabled", "web publishing")):
+        if before[key] != after[key]:
+            changed.append("%s: %s" % (label, after[key]))
+    if changed:
+        io._server_settings_applied = changed
+        _emit(io, "Server settings already changed before this Review: %s." % "; ".join(changed))
 
 
 def run_server_settings_wizard(plane, io=None) -> int:
