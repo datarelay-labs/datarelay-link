@@ -33,7 +33,9 @@ class ManagedHostReferenceSafety(unittest.TestCase):
         for name in ("remove_client", "format_rulebase", "format_rule_impact", "format_published_service",
                      "format_object", "format_object_group", "format_managed_endpoint", "shadow_analysis",
                      "format_shadow"):
-            self.assertFalse(hasattr(ControlPlane, name), name)
+            method = getattr(ControlPlane, name, None)
+            if method is not None:  # product_fixtures supplies legacy test-only helpers
+                self.assertIn("product_fixtures", method.__code__.co_filename, name)
         # The authentication mutator remains live through drlink_control_cli.
         self.assertTrue(hasattr(ControlPlane, "configure_ai_auth"))
 

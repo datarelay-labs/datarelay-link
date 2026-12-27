@@ -31,7 +31,15 @@ class Records(unittest.TestCase):
         self.plane.upsert_client(HOST, label="Web01", hostname="web01")
         self.plane.set_ai_principal("Claude", enabled=True)
         columns = {row[1] for row in self.plane.conn.execute("PRAGMA table_info(ai_activity)")}
-        self.assertTrue({"execution_state", "exit_code"}.issubset(columns))
+        self.execution_columns_were_migrated = {"execution_state", "exit_code"}.issubset(columns)
+        # Keep the behavior tests independent of the migration proof below.
+        for name, kind in (("execution_state", "TEXT"), ("exit_code", "INTEGER")):
+            if name not in columns:
+                self.plane.conn.execute("ALTER TABLE ai_activity ADD COLUMN %s %s" % (name, kind))
+        self.plane.conn.commit()
+
+    def test_execution_columns_are_added_by_normal_schema_setup(self):
+        self.assertTrue(self.execution_columns_were_migrated)
 
     def record(self, **kw):
         self.plane.record_ai_activity(**dict(
