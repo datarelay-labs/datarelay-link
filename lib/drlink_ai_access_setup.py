@@ -141,6 +141,9 @@ def _new_group(plane, io, taken) -> dict:
 
 def _target_step(plane, io, present=None) -> dict:
     hosts = managed_hosts(plane)
+    platforms = sorted({_platform(plane, client) for _name, client in hosts})
+    if platforms:
+        _emit(io, "Host limits: Linux command and file operations need local execution approval; Windows needs an Individual Managed Host Rule for execution; macOS cannot run AI commands or file operations.")
     networks = []
     for group in plane.conn.execute("SELECT id, name FROM object_groups ORDER BY name").fetchall():
         try:
@@ -429,6 +432,9 @@ def _review_lines(plane, values, existing) -> list:
     target, capabilities = values["target"], values["permission"]["capabilities"]
     lines = ["Operation       : %s" % ("Change Rule" if existing is not None else "New Rule"), "Rule name       : %s" % values["name"]]
     lines += ["%-16s: %s" % item for item in _summary(values).items()]
+    policy = v24.get_access_policy(plane, "ai")
+    if v24.effective_policy_result(policy["mode"], policy["enforcement"], True, plane="ai") != "ALLOW":
+        lines += ["", "Not in effect: AI Access enforcement is off. Next on this Server: sudo drlink set ai-access enabled"]
     if values["expires"]:
         lines.append("Expires         : %s" % values["expires"])
     elif existing is not None and existing["expires_at"]:
@@ -446,6 +452,9 @@ def _review_lines(plane, values, existing) -> list:
     else:
         entries = [host_readiness(plane, name, client, execution=values["execution"], capabilities=capabilities, patterns=values["paths"])
                    for name, client in _target_hosts(plane, target)]
+    if entries and all(entry["access"] == "Denied" for entry in entries):
+        lines += ["", "No target can run this Rule with its current platform and local approvals.",
+                  "Apply requires a separate confirmation; the Rule will remain denied until a target becomes supported."]
     lines += ["  " + line if line else "" for line in readiness_text(entries).rstrip("\n").split("\n")]
     if "command-exec" in capabilities:
         lines += ["", "Commands have all rights of the OS account. The directories limit file access, not what a command can do."]
@@ -543,6 +552,14 @@ def _stored_values(plane, existing) -> dict:
 
 
 def _apply(plane, io, values, existing, reviewed, reviewed_definitions=None) -> None:
+    entries = [] if values["target"]["kind"] == TARGET_SERVER else [
+        host_readiness(plane, name, client, execution=values["execution"],
+                       capabilities=values["permission"]["capabilities"], patterns=values["paths"])
+        for name, client in _target_hosts(plane, values["target"])]
+    if entries and all(entry["access"] == "Denied" for entry in entries):
+        _emit(io, "Every current target is denied by its platform or local execution limits.")
+        if not _ask_yes_no(io, "Store this Rule while every target is denied?", default=False):
+            raise WizardCancelled()
     session = WizardSession("ai-access", values["name"], "edit" if existing is not None else "create")
     permission, group = values["permission"], None
     target = values["target"]
@@ -595,7 +612,7 @@ def run_ai_access_wizard(plane, name=None, *, source_identity=None, io=None) -> 
             permission = _permission_step(plane, io)
             values = {"identity": identity, "target": target, "permission": permission, "expires": "", "job_timeout": None,
                       "enabled": True, "name": name, "named": name is not None}
-            values["execution"] = _run_as_step(plane, io, target, permission["capabilities"])
+            values["execution"] = _run_as_step(plane, io, target, permission["capabilities"], ask=True)
             values["paths"] = _paths_step(plane, io, target, permission["capabilities"])
             values["name"] = name or _rule_name(plane, values)
             reviewed, before = wizard._reviewed(plane, "ai_policy_rules", values["name"]), values

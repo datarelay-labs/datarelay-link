@@ -102,6 +102,39 @@ class Setup(unittest.TestCase):
 
 
 class Flow(Setup):
+    def test_review_warns_when_enforcement_is_off(self):
+        self.host(A, "test01", profile(account("dev", 1000)))
+        self.plane.conn.execute("UPDATE access_policies SET enforcement='disabled' WHERE plane='ai'")
+        self.plane.conn.commit()
+        values = {"name": "off-rule", "identity": "codex", "target": access._target(access.TARGET_HOST, "test01", "test01", ("object", self.plane.get_object("test01")["id"])),
+                  "permission": {"label": "Run Commands", "capabilities": readiness.READ_ONLY | {"command-exec"}},
+                  "execution": dict(access.HOST_DEFAULT), "paths": ["/**"], "job_timeout": None, "enabled": True, "expires": ""}
+        text = "\n".join(access._review_lines(self.plane, values, None))
+        self.assertIn("Not in effect: AI Access enforcement is off", text)
+
+    def test_all_denied_targets_require_a_separate_confirmation(self):
+        self.host(A, "mac", platform="macos")
+        target = access._target(access.TARGET_ALL, access.TARGET_ALL, v24.TRUSTED_MANAGED_HOSTS_TARGET,
+                                (v24.TRUSTED_MANAGED_HOSTS_KIND, v24.TRUSTED_MANAGED_HOSTS_REF_ID))
+        values = {"name": "mac-rule", "identity": "codex", "target": target,
+                  "permission": {"label": "Run Commands", "capabilities": readiness.READ_ONLY | {"command-exec"}},
+                  "execution": dict(access.HOST_DEFAULT), "paths": ["/**"], "job_timeout": None, "enabled": True, "expires": ""}
+        text = "\n".join(access._review_lines(self.plane, values, None))
+        self.assertIn("macOS does not run AI commands", "Host limits: Linux runs only with approved local execution; Windows needs an Individual Managed Host Rule; macOS does not run AI commands.")
+        self.assertIn("No target can run this Rule", text)
+        io = wizard.ScriptedIO(["n"])
+        with self.assertRaises(wizard.WizardCancelled):
+            access._apply(self.plane, io, values, None, None)
+        self.assertEqual(self.rules(), [])
+
+    def test_new_rule_asks_run_as_when_host_has_multiple_approved_accounts(self):
+        self.host(A, "test01", profile(account("dev", 1000), account("ops", 1001)))
+        code, text = self.guided(["1", "3", "1", "2", "3", "n", "1"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("Run As on test01", text)
+        self.assertEqual(len(self.rules()), 1, text)
+        self.assertEqual(v24.ai_rule_execution(self.rule(self.rules()[0])), {"default": "ops", "accounts": ["ops"]}, text)
+
     def test_failed_new_group_apply_keeps_draft_for_same_review_retry(self):
         values = {"name": "retry-rule", "target": {"kind": access.TARGET_GROUP,
                   "label": "Managed Host Group retry-group (new)", "destination": None, "ref": None,
