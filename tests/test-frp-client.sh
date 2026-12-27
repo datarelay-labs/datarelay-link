@@ -248,6 +248,12 @@ fi
 if grep -qx enroll "$HOOK"; then fail "read-only contacted allocator"; fi
 if grep -qx restart "$HOOK"; then fail "read-only restarted frpc"; fi
 grep -q 'sudo drlink' "$WORKDIR/none.out" || fail "frp-client alone does not name the CLI"
+for retired in add-service set-service enable-service disable-service apply sync reconcile; do
+  if "$ROOT/tools/frp-client" "$retired" >"$WORKDIR/retired.out" 2>"$WORKDIR/retired.err"; then
+    fail "legacy $retired command still succeeds"
+  fi
+  grep -q "frp-client has no command '$retired'" "$WORKDIR/retired.err" || fail "legacy $retired guidance"
+done
 grep -q 'Data Relay Link Server: 203.0.113.10' "$WORKDIR/info.out" || fail "info server"
 # Assert the exact user-owned SSH login placeholder and the live, issued
 # public endpoint. On mismatch retain only fixture-local, non-secret render
