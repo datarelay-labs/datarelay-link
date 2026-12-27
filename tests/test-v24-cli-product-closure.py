@@ -755,6 +755,24 @@ class PublicCliDispatch(unittest.TestCase):
         self.assertEqual(result, 0)
         change.assert_called_once_with(self.tmp, scope=scope, revision=revision, operation="revoke")
 
+    def test_mcp_wizard_review_uses_configured_public_port(self):
+        import drlink_mcp_tls as tls
+        from drlink_v24_wizard import ScriptedIO
+        reviewed = []
+        def capture(_io, _session, lines):
+            reviewed.extend(lines)
+            return "cancel"
+        with mock.patch.object(tls, "require_public_frontend"), \
+             mock.patch.object(tls, "status_view", return_value={"frontend_available": False}), \
+             mock.patch.object(tls, "load_state", return_value={}), \
+             mock.patch.object(tls, "mcp_url", return_value="https://mcp.example.com:8443/mcp"), \
+             mock.patch("drlink_v24_wizard._ask_text", return_value="mcp.example.com"), \
+             mock.patch("drlink_v24_wizard._ask_choice", return_value="Automatic public certificate"), \
+             mock.patch("drlink_v24_wizard._review_menu", side_effect=capture):
+            result = cli._guide_mcp_server(self.plane, io=ScriptedIO([]))
+        self.assertEqual(result, 0)
+        self.assertIn("AI clients will use: https://mcp.example.com:8443/mcp", reviewed)
+
     def test_public_dispatch_oneshot_and_wizard(self):
         out = io.StringIO()
         with redirect_stdout(out):
