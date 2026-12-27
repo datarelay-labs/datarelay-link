@@ -765,7 +765,7 @@ class FrpctlMenuBehaviour(unittest.TestCase):
                     if kind == "command":
                         self.assertIsNotNone(catalog.find(target.split(), role), target)
                     elif kind == "workflow":
-                        self.assertRegex(dispatcher, r"(?m)^\s*%s\)" % re.escape(target))
+                        self.assertRegex(dispatcher, r"(?m)^\s*(?:\w+ \| )*%s(?: \| \w+)*\)" % re.escape(target))
 
     def test_text_step_help_names_current_step_and_zero_cancels(self):
         rc, out = _run_repl(self.server, ["menu", "1", "5", "2", "?", "0", "0", "0", "9", "exit"], self.home)

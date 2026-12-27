@@ -186,14 +186,14 @@ def start_move_to_port(plane, client_id, name) -> dict:
 
 def assert_port_may_open(plane, row, *, destination, destination_client_id, service_object_id):
     """The Agent brings the Port of a service that has a hostname: only when the operator asked for exactly that."""
-    from drlink_control_db import ControlPlaneError
+    from drlink_mgmt_sync import MgmtSyncError
 
     meta = plane.conn.execute("SELECT service_object_id,destination_name,destination_client_id FROM remote_service_meta "
                               "WHERE service_id=?", (row["id"],)).fetchone()
     if (row["id"] not in opening(plane) or meta is None or meta["service_object_id"] != service_object_id
             or (meta["destination_client_id"] or None) != (destination_client_id or None)
             or not destination_client_id and str(meta["destination_name"]).casefold() != destination.casefold()):
-        raise ControlPlaneError("Remote Service %s is published by hostname. Change it with its hostname, or move it on the Server"
+        raise MgmtSyncError("Remote Service %s is published by hostname (FQDN). Change it with its hostname, or move it on the Server"
                                 % row["name"])
 
 

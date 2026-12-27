@@ -475,10 +475,10 @@ python3 "$CREATE" --client-name after-backup-cleanup >"$WORK/cleanup-trigger.out
 [[ ! -f "$TREE/var/lib/drlink/enrollments/1616161616161616.json" ]] || fail "BACKUP_CLEANUP old"
 python3 "$BACKUP" "$WORK/after.tar.gz" >/dev/null
 # Restore pre-cleanup backup → old record returns
-python3 "$RESTORE" "$WORK/before.tar.gz" >/dev/null
+python3 "$RESTORE" "$WORK/before.tar.gz" --yes >/dev/null
 [[ -f "$TREE/var/lib/drlink/enrollments/1616161616161616.json" ]] || fail "BACKUP_RESTORE before"
 # Restore post-cleanup backup → old record stays absent
-python3 "$RESTORE" "$WORK/after.tar.gz" >/dev/null
+python3 "$RESTORE" "$WORK/after.tar.gz" --yes >/dev/null
 [[ ! -f "$TREE/var/lib/drlink/enrollments/1616161616161616.json" ]] || fail "BACKUP_RESTORE after absent"
 [[ -f "$TREE/var/lib/drlink/enrollments/1818181818181818.json" ]] || fail "BACKUP_RESTORE recent retained"
 pass "BACKUP_RESTORE"

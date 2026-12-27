@@ -1942,14 +1942,16 @@ while True:
         (root / "etc/drlink").mkdir(parents=True, exist_ok=True)
         (root / "etc/drlink/config.json").write_text('{"role":"server"}\n', encoding="utf-8")
         # The handler is reached: it answers a command that works, and names the item it lacks.
-        proc = self._public_cli(root, "show", "network-objects")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # A read does not create the Control DB, so the first command that works is a write.
+        for words in (("set", "network-object", "office", "type", "ip", "value", "192.0.2.10"), ("show", "network-objects")):
+            proc = self._public_cli(root, *words)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         for words, code in ((("show", "network-object", "nobody"), 1), (("unset", "network-object", "nobody"), 1),
                             (("set", "network-object", "bad", "type", "ip", "value", "not-an-address"), 1)):
             with self.subTest(words=words):
                 proc = self._public_cli(root, *words)
                 self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
-                self.assertRegex(proc.stderr, "nobody|not-an-address")
+                self.assertRegex(proc.stderr, "nobody|Invalid host value")
 
 
     def test_agent_root_discovers_configuration_test(self):
