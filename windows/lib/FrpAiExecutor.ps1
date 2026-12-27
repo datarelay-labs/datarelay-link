@@ -687,8 +687,14 @@ try {
     $line=[Text.Encoding]::ASCII.GetString($bytes,$offset,$bytes.Length-$offset)
     if ($line -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Invalid native input envelope' }
     $command=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))
+    # The wrapper uses Stop for its own protocol errors. Do not inherit that
+    # policy in user commands: Windows PowerShell 5.1 turns redirected native
+    # stderr lines into ErrorRecords, which would otherwise abort the command.
+    $ErrorActionPreference='Continue'
+    $LASTEXITCODE=$null
     & ([scriptblock]::Create($command))
     if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
+    if (-not $?) { exit 1 }
     exit 0
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 '@
