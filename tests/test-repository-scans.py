@@ -50,6 +50,20 @@ class Scans(unittest.TestCase):
         self.git("add", "-A")
         self.assertIn("private key material", self.run_scan("secret-scan.sh")[1])
 
+    def test_the_secret_scan_rejects_agent_keys_control_db_and_inventory(self):
+        self.write("docs/a.md")
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.assertEqual(self.run_scan("secret-scan.sh")[0], 0)
+        for path in ("runtime/client-identity.mac", "runtime/drlink.db", "runtime/client-inventory.json"):
+            with self.subTest(path=path):
+                self.write(path)
+                self.git("add", "-A")
+                code, output = self.run_scan("secret-scan.sh")
+                self.assertNotEqual(code, 0)
+                self.assertIn("runtime secret/config is tracked: " + path, output)
+                self.git("rm", "-qf", path)
+
     def test_the_metadata_scan_reads_every_kind_of_file_it_names(self):
         for path in ("docs/a.md", "README.md", "packaging/a", "dist/a", "tests/a.py", "a.sh", "lib/a.sh", "server/a.service",
                      "tools/a", "client/a", "windows/a.ps1", ".github/workflows/a.yml"):

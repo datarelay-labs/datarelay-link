@@ -23,7 +23,8 @@ tracked="$(git ls-files)"
 [[ -n "$tracked" ]] || fail "git lists no tracked file"
 while IFS= read -r path; do
   case "/$path" in
-    */server_token|*/install_key|*/registry.json|*/access-info.txt|*/frpc.toml|*/frps.toml|*/client-state.json)
+    */server_token|*/install_key|*/registry.json|*/access-info.txt|*/frpc.toml|*/frps.toml|*/client-state.json|\
+    */client-identity.mac|*/drlink.db|*/client-inventory.json)
       fail "runtime secret/config is tracked: $path"
       ;;
   esac
