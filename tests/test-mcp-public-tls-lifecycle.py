@@ -945,6 +945,22 @@ class McpTlsLifecycleTests(unittest.TestCase):
                                        _before_activation=fail_before)
         self.assertEqual(mcp_tls.read_active_material(self.tmp)["fingerprint_sha256"], current)
 
+    def test_remote_certificate_rollback_keeps_acme_renewal_policy(self):
+        host = "web.example.com"
+        cert1, key1 = _synth_leaf(host, days=60)
+        cert2, key2 = _synth_leaf(host, days=90)
+        policy = {"hostname": host, "directory": "https://acme.example.com/directory",
+                  "contact_email": "ops@example.com", "failures": 0, "retry_after": 0}
+        mcp_tls._stage_remote_service_material(self.tmp, cert1, key1, renewal_policy=policy)
+        mcp_tls._stage_remote_service_material(self.tmp, cert2, key2, renewal_policy=policy)
+        scope, _names, _canonical = mcp_tls._remote_service_scope(mcp_tls._pem_first_cert(cert2))
+        record_path = mcp_tls._remote_service_store(self.tmp) / (scope + ".json")
+        record = mcp_tls._read_remote_service_record(record_path)
+        mcp_tls.change_remote_service_certificate(
+            self.tmp, scope=scope, revision=record["revision"], operation="rollback"
+        )
+        self.assertEqual(mcp_tls._read_remote_service_record(record_path)["acme_renewal"], policy)
+
     def test_active_certificate_hostname_mismatch_is_due(self):
         state = mcp_tls.default_state()
         state.update(mode=mcp_tls.MODE_AUTO_ACME, hostname="new.example.test",
