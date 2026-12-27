@@ -2185,31 +2185,33 @@ class EgressHardeningFeatureTests(unittest.TestCase):
             thread.join(5)
         self.assertEqual((dns.pending_count, dns.workers_busy, dns._running), (0, 0, {}))
 
-    def test_two_sources_cannot_hold_every_dns_worker(self):
+    def test_stuck_lookups_of_other_sources_leave_a_worker_for_each_further_source(self):
+        """The OS may keep a lookup for a long time: whoever asks for names that nobody answers holds only its own."""
         release = threading.Event()
         self.addCleanup(release.set)
+
         def lookup(host):
-            if host.startswith('stuck'):
-                release.wait(5)
-                return []
-            return ['1.2.3.4']
-        dns = self.GW.DnsResolver(resolve_fn=lookup, worker_limit=8, pending_limit=32, timeout=0.2)
-        def ask(host, source):
-            self._quiet(dns.resolve_validated, host, source)
-        workers = [threading.Thread(target=ask, args=('stuck-a%d.test' % i, '10.0.0.1'), daemon=True)
-                   for i in range(4)]
-        workers += [threading.Thread(target=ask, args=('stuck-b%d.test' % i, '10.0.0.2'), daemon=True)
-                    for i in range(4)]
-        for worker in workers:
-            worker.start()
-        deadline = time.monotonic() + 1
-        while dns.workers_busy < 4 and time.monotonic() < deadline:
+            if host.startswith("stuck"):
+                release.wait(10)
+            return ["1.2.3.4"]
+
+        dns = self.GW.DnsResolver(resolve_fn=lookup, worker_limit=8, pending_limit=64, timeout=0.5)
+        threads = [threading.Thread(target=self._quiet, args=(dns.resolve_validated, "stuck%d-%d.test" % (source, i), "10.0.0.%d" % source))
+                   for source in range(1, 7) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 5
+        while len(dns._running) < 6 and time.monotonic() < deadline:
             time.sleep(0.01)
-        self.assertEqual(dns.resolve_validated('third-source.test', '10.0.0.3'), ['1.2.3.4'])
+        # The first sources fill the eight workers, and each of the others still gets one.
+        self.assertEqual(len(dns._running), 6)
+        for i in range(3):
+            self.assertEqual(dns.resolve_validated("name%d.test" % i, "10.0.0.9"), ["1.2.3.4"])
+        self.assertLessEqual(max(dns._running.values()), 4)
+        self.assertLessEqual(dns.workers_busy, 8 * self.GW.RT.DNS_RESERVED_FACTOR)
         release.set()
-        for worker in workers:
-            worker.join(2)
-        self.assertLessEqual(dns.workers_busy, 8)
+        for thread in threads:
+            thread.join(5)
 
     @staticmethod
     def _quiet(function, *args):

@@ -262,7 +262,6 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
 
         self.echo_thread = threading.Thread(target=echo_serve, daemon=True)
         self.echo_thread.start()
-
         self.connect_attempts = []
         self.asked = []
         self.rebind = False
@@ -295,38 +294,6 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
         self.listen_port = self.server.server_address[1]
-
-    def test_address_object_rules_reauthorize_resolved_fixed_tcp_candidates(self):
-        import drlink_v24 as v24
-        from drlink_control_plane import ControlPlane
-        plane = ControlPlane(str(self.root))
-        try:
-            v24.set_network_object(
-                plane, "fixed-address-range", type="cidr", value="93.184.216.0/24", oneshot=True
-            )
-            v24.set_access_rule(
-                plane, "internet", "fixed-address-allow", mode="whitelist",
-                source="loopback-source", destination="fixed-address-range",
-                service="fixed-service", enabled=True, oneshot=True,
-            )
-            plane.set_fixed_tcp("fixed-relay", dest_host="different.test", dest_port=443,
-                                listen_port=6210, enabled=True)
-        finally:
-            plane.close()
-        plane = ControlPlane(str(self.root))
-        try:
-            first = TCP.RP.authorize_fixed_tcp(
-                plane, relay_id=self.relay_id, source_ip="127.0.0.1")
-            self.assertTrue(first["address_rules"])
-            self.assertNotEqual(first["decision"], EG.DECISION_ALLOW)
-            resolved = TCP.RP.authorize_fixed_tcp(
-                plane, relay_id=self.relay_id, source_ip="127.0.0.1",
-                candidate_ips=["93.184.216.34"])
-            self.assertEqual(resolved["decision"], EG.DECISION_ALLOW)
-            self.assertEqual(resolved["authorized_candidates"], ["93.184.216.34"])
-        finally:
-            plane.close()
-
 
     def tearDown(self):
         if getattr(self, "server", None):
@@ -603,6 +570,33 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
         self.assertTrue(
             any(row.get("decision") == EG.DECISION_DENY for row in audits), audits
         )
+
+    def test_an_address_rule_decides_after_the_name_is_resolved(self):
+        """The Network of a rule covers a relay whose destination is a name, as in the HTTP gateway."""
+        import drlink_v24 as v24
+        from drlink_control_plane import ControlPlane
+
+        for network, allowed in (("8.8.8.0/24", True), ("9.9.9.0/24", False)):
+            with self.subTest(network=network):
+                plane = ControlPlane(str(self.root))
+                try:
+                    v24.set_network_object(plane, "relay-network", type="cidr", value=network, oneshot=True, confirm=True)
+                    v24.set_access_rule(plane, "internet", "fixed-allow", mode="whitelist", source="loopback-source",
+                                        destination="relay-network", service="fixed-service", enabled=True, oneshot=True, confirm=True)
+                    plane.compile_runtime()
+                finally:
+                    plane.close()
+                self.connect_attempts.clear()
+                with socket.create_connection(("127.0.0.1", self.listen_port), timeout=5) as sock:
+                    sock.settimeout(5)
+                    answer = b""
+                    try:
+                        sock.sendall(b"hello")
+                        answer = sock.recv(5)
+                    except OSError:
+                        pass
+                self.assertEqual(answer, b"hello" if allowed else b"")
+                self.assertEqual(self.connect_attempts, [("8.8.8.8", 443, "fixed.test")] if allowed else [])
 
     def test_sqlite_policy_denies_unmatched_source_before_connect(self):
         client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

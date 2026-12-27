@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,12 +42,34 @@ class RetroDetectionReportTests(unittest.TestCase):
                          "INVARIANT")
         self.assertEqual(retro_detect.classify_failure(result, None), "UNEXPECTED_FAILURE")
 
-    def test_every_selected_failure_is_required(self):
+    def test_every_expected_failure_is_required(self):
         expect = "FAIL: Example.test_one|FAIL: Example.test_two"
         result = {"kind": "FAILED", "output": "FAIL: test_one (Example)\nFAIL: test_two (Example)"}
         self.assertEqual(retro_detect.classify_failure(result, expect), "INVARIANT")
         result["output"] = "FAIL: test_one (Example)"
         self.assertEqual(retro_detect.classify_failure(result, expect), "UNEXPECTED_FAILURE")
+        # An error is no assertion, and the output of a tool that is missing says nothing about the invariant.
+        result["output"] = "FAIL: test_one (Example)\nERROR: test_two (Example)"
+        self.assertEqual(retro_detect.classify_failure(result, expect), "UNEXPECTED_FAILURE")
+        result["output"] = "sh: helper: command not found\nFAIL: test_one (Example)\nFAIL: test_two (Example)"
+        self.assertEqual(retro_detect.classify_failure(result, expect), "INVARIANT")
+
+    def test_the_output_of_every_failed_verifier_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("one", "two"):
+                Path(tmp, name + ".sh").write_text("echo 'FAIL: test_%s (Example)'; exit 1\n" % name)
+            result = retro_detect.run_tests(Path(tmp), ["one.sh", "two.sh"], 60)
+        self.assertEqual(retro_detect.classify_failure(result, "FAIL: Example.test_one|FAIL: Example.test_two"), "INVARIANT")
+
+    def test_manifest_rejects_an_expectation_that_one_failure_satisfies(self):
+        path = "tests/test-retro-detect-report.py"
+        defect = {"id": "LOCAL", "fix": retro_detect.git("rev-parse", "HEAD").strip(), "class": "C3", "tests": [path],
+                  "selectors": {path: ["RetroDetectionReportTests.test_only_invariant_marker_is_credited"]}}
+        for expect, said in (("FAIL: test_a|FAIL: test_b", "written as FAIL: Class.test"),
+                             ("FAIL: RetroDetectionReportTests.test_gone", "is not a selected verifier")):
+            with self.subTest(expect=expect):
+                problems = retro_detect.verify_manifest([dict(defect, expect=expect)])
+                self.assertTrue(any(said in problem for problem in problems), problems)
 
     def test_unusable_verifier_failure_is_never_credited_by_matching_expectation(self):
         result = {"ok": False, "kind": "FAILED",

@@ -59,14 +59,7 @@ def deploy_root() -> str:
 
 
 def _rooted(path: str | Path) -> Path:
-    path = Path(path)
-    root = deploy_root()
-    if not root:
-        return path
-    text = str(path)
-    if text.startswith("/"):
-        return Path(root + text)
-    return Path(root) / path
+    return _locks().rooted(path, deploy_root())
 
 
 def service_profiles_path(cfg: Optional[dict] = None) -> Path:

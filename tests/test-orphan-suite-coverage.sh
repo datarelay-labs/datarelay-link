@@ -107,54 +107,55 @@ for f in "${FOUND[@]}"; do
   missing+=("$f")
 done
 
-# Reject test methods and setup methods with unconditional SkipTest raises.
+# A test that is always skipped is no test. One that is skipped without root must run in the root job.
 python3 - "$ROOT/tests" <<'PY'
-import ast
-import pathlib
-import sys
+import ast, pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
-bad = []
-for path in sorted(root.glob('test-*.py')) + sorted(root.glob('test_*.py')):
-    try:
-        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
-    except (OSError, SyntaxError) as exc:
-        print('FAIL: cannot inspect %s: %s' % (path.name, exc), file=sys.stderr)
-        sys.exit(1)
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if not (node.name.startswith('test') or node.name in ('setUp', 'setup_method')):
-            continue
-        for statement in node.body:
-            if isinstance(statement, ast.Raise) and isinstance(statement.exc, ast.Call):
-                fn = statement.exc.func
-                name = fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else ''
-                if name == 'SkipTest':
-                    bad.append('%s:%s:%s' % (path.name, node.lineno, node.name))
-            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
-                fn = statement.value.func
-                if isinstance(fn, ast.Attribute) and fn.attr == 'skipTest':
-                    bad.append('%s:%s:%s' % (path.name, node.lineno, node.name))
-if bad:
-    print('FAIL: unconditional SkipTest in test methods/setup: ' + ', '.join(bad), file=sys.stderr)
-    sys.exit(1)
+privileged = (root / 'run-privileged.sh').read_text(encoding='utf-8')
+
+
+def called(node):
+    if isinstance(node, ast.Call):
+        node = node.func
+    return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ''
+
+
+def always_skipped(node):
+    if any(called(item) == 'skip' for item in node.decorator_list):
+        return True
+    if isinstance(node, ast.ClassDef) or not (node.name.startswith('test') or node.name in ('setUp', 'setUpClass')):
+        return False
+    return any(isinstance(item, ast.Raise) and called(item.exc) == 'SkipTest'
+               or isinstance(item, ast.Expr) and called(item.value) == 'skipTest' for item in node.body)
+
+
+def needs_root(text, python):
+    if python:
+        reasons = [value.value for node in ast.walk(ast.parse(text)) if isinstance(node, ast.Call)
+                   and called(node) in ('skipUnless', 'skipIf', 'skipTest', 'SkipTest')
+                   for value in ast.walk(node) if isinstance(value, ast.Constant) and isinstance(value.value, str)]
+    else:
+        reasons = re.findall(r'(?m)^.*\bSKIP .*$', text)
+    return any(re.search(r'(?<!non-)\broot\b', reason) for reason in reasons)
+
+
+always, unregistered = [], []
+for path in sorted([*root.glob('test[-_]*.py'), *root.glob('test-*.sh')]):
+    text = path.read_text(encoding='utf-8')
+    python = path.suffix == '.py'
+    if python:
+        always += ['%s:%s:%s' % (path.name, node.lineno, node.name) for node in ast.walk(ast.parse(text))
+                   if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and always_skipped(node)]
+    if path.name != 'test-orphan-suite-coverage.sh' and needs_root(text, python) \
+            and not re.search(r'(?<![\w-])(?:test-)?%s(?![\w-])' % re.escape(path.stem[len('test-'):]), privileged):
+        unregistered.append(path.name)
+if always:
+    print('FAIL: always skipped: ' + ', '.join(always), file=sys.stderr)
+if unregistered:
+    print('FAIL: skipped without root and not in run-privileged.sh: ' + ', '.join(unregistered), file=sys.stderr)
+sys.exit(bool(always or unregistered))
 PY
-privileged_text="$(cat "$ROOT/tests/run-privileged.sh")"
-for root_skip in \
-  'tests/test-install-egress-db-readable.sh:root and drlink-egress user required' \
-  'tests/test-native-egress-library-and-enrollment-help.py:requires native sandbox root execution'; do
-  file="${root_skip%%:*}"
-  reason="${root_skip#*:}"
-  test_name="${file##*/}"
-  test_name="${test_name%.*}"
-  test_name="${test_name#test-}"
-  if grep -qF "$reason" "$ROOT/$file" && ! grep -qF "${file##*/}" <<<"$privileged_text" \
-      && ! grep -qF "$test_name" <<<"$privileged_text"; then
-    echo "FAIL: root-skipping test is not registered in run-privileged.sh: ${file##*/}" >&2
-    exit 1
-  fi
-done
 
 mapfile -t WIN_FOUND < <(
   cd "$ROOT"

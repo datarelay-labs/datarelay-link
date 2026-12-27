@@ -50,8 +50,6 @@ UNUSABLE_MARKERS = re.compile(
     r"(ModuleNotFoundError|ImportError|SyntaxError|IndentationError|No such file or directory|"
     r"can't open file|command not found|Permission denied)")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-# unittest FAIL/AssertionError, and the PowerShell harness form "<name> (expected='x' actual='y')".
-ASSERTION_MARKERS = re.compile(r"(^FAIL: |AssertionError|\(expected=.*actual=.*\))", re.M)
 GENERIC_EXPECTATIONS = {"AssertionError", "FAIL:", "AssertionError|FAIL:"}
 
 
@@ -72,9 +70,10 @@ def fix_tests(fix: str) -> list[str]:
 
 
 def run_tests(tree: Path, tests: list[str], timeout: int, selectors: dict[str, list[str]] | None = None) -> dict:
-    """Run the verifier files in order; stop at the first failure and keep its output."""
+    """Run every verifier file; the result holds the output of all that failed."""
     env = {k: v for k, v in os.environ.items() if k not in CLEAN_ENV_DROP}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    failed: dict = {}
     for t in tests:
         if t.endswith(".sh"):
             cmd = ["bash", t]
@@ -87,10 +86,13 @@ def run_tests(tree: Path, tests: list[str], timeout: int, selectors: dict[str, l
         except subprocess.TimeoutExpired:
             return {"ok": False, "kind": "TIMEOUT", "test": t, "output": "timeout %ss" % timeout}
         if p.returncode != 0:
-            return {"ok": False, "kind": "FAILED", "test": t,
-                    "output": failure_output(p.stderr, p.stdout),
-                    "returncode": p.returncode}
-    return {"ok": True, "kind": "PASS", "output": ""}
+            output = failure_output(p.stderr, p.stdout)
+            if failed:
+                failed["test"] += " " + t
+                failed["output"] += "\n" + output
+            else:
+                failed = {"ok": False, "kind": "FAILED", "test": t, "output": output, "returncode": p.returncode}
+    return failed or {"ok": True, "kind": "PASS", "output": ""}
 
 
 def failure_output(stderr: str | None, stdout: str | None) -> str:
@@ -98,20 +100,27 @@ def failure_output(stderr: str | None, stdout: str | None) -> str:
     return ANSI.sub("", (stderr or "") + (stdout or ""))
 
 
+def expected_failures(expect: str | None) -> list[str]:
+    """The unittest names of an ``expect`` of the form "FAIL: Class.test|FAIL: Class.test"; else none."""
+    parts = [part.partition("FAIL: ") for part in (expect or "").split("|")]
+    names = [name for before, marker, name in parts if not before and marker and re.fullmatch(r"\w+\.\w+", name)]
+    return names if len(names) == len(parts) else []
+
+
 def classify_failure(result: dict, expect: str | None) -> str:
     """INVARIANT when the output shows the expected invariant violated, else why it is not credited."""
     if result["kind"] == "TIMEOUT":
         return "TIMEOUT"
     out = result["output"]
+    names = expected_failures(expect)
+    if names:
+        # unittest says FAIL only for an assertion, ERROR for all else. Each named test must fail.
+        seen = all(re.search(r"^FAIL: %s\b" % re.escape(name.split(".")[1]), out, re.M) for name in names)
+        return "INVARIANT" if seen else "UNEXPECTED_FAILURE"
     if UNUSABLE_MARKERS.search(out):
         return "VERIFIER_UNUSABLE"
     if not expect:
         return "UNEXPECTED_FAILURE"
-    required = re.findall(r"FAIL: ([A-Za-z0-9_]+\.[A-Za-z0-9_]+)", expect)
-    if required:
-        methods = [name.rsplit(".", 1)[-1] for name in required]
-        return "INVARIANT" if all(re.search(r"(?m)^FAIL: " + re.escape(method) + r"(?:$| )", out)
-                                   for method in methods) else "UNEXPECTED_FAILURE"
     return "INVARIANT" if re.search(expect, out, re.M) else "UNEXPECTED_FAILURE"
 
 
@@ -230,6 +239,8 @@ def verify_manifest(defects: list[dict]) -> list[str]:
             elif d.get("expect") in GENERIC_EXPECTATIONS:
                 problems.append(f"{i}: generic assertion marker cannot prove invariant-specific detection")
             else:
+                if "FAIL: test_" in d["expect"]:
+                    problems.append(f"{i}: expected failures are written as FAIL: Class.test")
                 try:
                     re.compile(d["expect"])
                 except re.error as exc:
@@ -241,7 +252,6 @@ def verify_manifest(defects: list[dict]) -> list[str]:
             if not isinstance(selectors, dict):
                 problems.append(f"{i}: selectors must map verifier paths to unittest names")
             else:
-                expected_selectors = []
                 for path, names in selectors.items():
                     if path not in tests:
                         problems.append(f"{i}: selector path {path} is not a registered verifier")
@@ -254,18 +264,14 @@ def verify_manifest(defects: list[dict]) -> list[str]:
                                 available.update(f"{cls.name}.{n.name}" for n in cls.body
                                                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
                             for name in names:
-                                expected_selectors.append(name)
                                 if name not in available:
                                     problems.append(f"{i}: selected verifier {path}::{name} missing at HEAD")
                         except (OSError, SyntaxError) as exc:
                             problems.append(f"{i}: cannot inspect selector path {path}: {exc}")
-                if expected_selectors:
-                    expected_names = set(re.findall(r"FAIL: ([A-Za-z0-9_]+\.[A-Za-z0-9_]+)", d.get("expect", "")))
-                    for name in expected_selectors:
-                        if name not in expected_names:
-                            problems.append(f"{i}: expect does not require failure of selector {name}")
-            # Names are also checked against current HEAD when a manifest refers
-            # to an older fixed commit; historical product trees remain valid.
+                chosen = {name for names in selectors.values() if isinstance(names, list) for name in names}
+                for name in expected_failures(d.get("expect")):
+                    if name not in chosen:
+                        problems.append(f"{i}: expected failure {name} is not a selected verifier")
         if d.get("expect"):
             try:
                 re.compile(d["expect"])

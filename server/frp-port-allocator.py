@@ -2069,9 +2069,10 @@ class Allocator:
         self._entry_rate_total = 0
         self._entry_rate_sources = {}
         self.cfg = {}
-        initial_mtime_ns = self._config_mtime_ns()
+        # A caller read initial_cfg at a time that is not known here: the first request looks at the file again.
+        config_mtime_ns = self._config_mtime_ns() if initial_cfg is None else None
         self._apply_config(initial_cfg if initial_cfg is not None else load_json(config_path), force_paths=True,
-                           config_mtime_ns=initial_mtime_ns)
+                           config_mtime_ns=config_mtime_ns)
         ensure_secret_dir(self.enrollments_dir, 0o700)
         ensure_secret_dir(self.bootstrap_dir, 0o700)
 
@@ -3189,10 +3190,7 @@ class Allocator:
                 active = False
                 checked = None
 
-    @staticmethod
-    def mgmt_status(client):
-        import frp_client_registry
-        return frp_client_registry.mgmt_status(client)
+    mgmt_status = staticmethod(CREG.mgmt_status)
 
     def register_mgmt_identity(self, client, payload, enrollment_secret, machine_id):
         raw = payload.get('mgmt_pubkey')

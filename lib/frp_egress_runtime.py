@@ -39,6 +39,7 @@ DESTINATION_CONNECT_SHARE = 4
 DEFAULT_DNS_PENDING_LIMIT = 128
 SETUP_WORKERS = 128
 DEFAULT_DNS_WORKERS = 8
+DNS_RESERVED_FACTOR = 4  # threads at most, as a multiple of the workers, with one for each further source
 DNS_TIMEOUT = 5.0
 DNS_POSITIVE_TTL = 30.0
 DNS_NEGATIVE_TTL = 10.0
@@ -478,13 +479,18 @@ class DnsResolver:
             if event is not None:
                 event.set()
 
-    def _next_unlocked(self) -> Optional[tuple[str, str]]:
-        """The oldest eligible lookup; cap each source at two workers to reserve relay capacity."""
+    def _next_unlocked(self, reserved: bool = False) -> Optional[tuple[str, str]]:
+        """The oldest lookup of the source with the fewest at work. No source gets more than half of the workers.
+
+        ``reserved``: all workers are busy, so only a source that has none at work gets one more.
+        """
         self._drop_abandoned_unlocked(time.monotonic())
         best = None
         for item in self._queue:
             busy = self._running.get(item[1], 0)
-            if (not item[1] or busy < min(2, max(1, self.worker_limit - 1))) and (best is None or busy < best[0]):
+            if reserved and (not item[1] or busy):
+                continue
+            if (not item[1] or busy < max(1, self.worker_limit // 2)) and (best is None or busy < best[0]):
                 best = (busy, item)
         if best is None:
             return None
@@ -501,8 +507,10 @@ class DnsResolver:
             self._running.pop(source, None)
 
     def _dispatch_unlocked(self) -> None:
-        while self._workers_busy < self.worker_limit:
-            item = self._next_unlocked()
+        # The OS decides when a lookup that nobody answers returns. Such lookups can hold every worker,
+        # so a source that has none at work still gets one, up to a fixed number of threads.
+        while self._workers_busy < self.worker_limit * DNS_RESERVED_FACTOR:
+            item = self._next_unlocked(reserved=self._workers_busy >= self.worker_limit)
             if item is None:
                 return
             host, source = item
