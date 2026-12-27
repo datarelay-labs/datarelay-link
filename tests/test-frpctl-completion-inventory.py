@@ -26,6 +26,17 @@ GRAMMAR = load("frp_ctl_grammar", "lib/frp_ctl_grammar.py")
 
 
 class CompletionInventoryTests(unittest.TestCase):
+    def test_yes_confirmation_text_matches_public_command_support(self):
+        for path in (("unset", "mcp-server", "purge"), ("unset", "remote-service")):
+            command = GRAMMAR.CATALOG.find(path)
+            help_text = GRAMMAR.CATALOG.command_help(command)
+            self.assertIn("Without --yes", help_text)
+            self.assertIn("non-interactive use fails closed", help_text)
+
+    def test_removed_backend_exemption_constant_has_no_consumer(self):
+        import frp_cli_catalog
+        self.assertFalse(hasattr(frp_cli_catalog, "BACKEND_SURFACE_EXEMPT"))
+
     def test_removed_enrollment_commands_point_to_current_public_entry(self):
         for words, replacement in ((["create", "enrollment", "--yes"], "set enrollment zero-touch"),
                                    (["delete", "enrollment", "abc", "--yes"], "unset enrollment <ENROLLMENT-ID>"),
