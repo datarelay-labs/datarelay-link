@@ -999,6 +999,34 @@ class EgressAdversarialTests(EgressProxyFunctionalTests):
             time.sleep(0.25)
         self.assertTrue(self._upstream_saw(hello))
 
+    def test_connect_peer_disappearing_after_200_does_not_send_plaintext_error(self):
+        original_connect = self.gw_state.connect_fn
+
+        class PeerGone:
+            def __init__(self, sock):
+                self.sock = sock
+
+            def getpeername(self):
+                raise OSError("peer reset after CONNECT")
+
+            def __getattr__(self, name):
+                return getattr(self.sock, name)
+
+        self.gw_state.connect_fn = lambda ip, port, hostname, timeout: PeerGone(
+            original_connect(ip, port, hostname, timeout))
+        hello = build_client_hello("allowed.test")
+        req = b"CONNECT allowed.test:443 HTTP/1.1\r\nHost: allowed.test:443\r\n\r\n"
+        with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=5) as sock:
+            sock.sendall(req)
+            response = b""
+            while b"\r\n\r\n" not in response:
+                response += sock.recv(4096)
+            self.assertTrue(response.startswith(b"HTTP/1.1 200"), response[:80])
+            sock.sendall(hello)
+            sock.settimeout(2)
+            after_connect = sock.recv(256)
+        self.assertEqual(after_connect, b"")
+
     def test_connect_sni_mismatch_deny(self):
         hello = build_client_hello("blocked.example.com")
         req = b"CONNECT allowed.test:443 HTTP/1.1\r\nHost: allowed.test:443\r\n\r\n"

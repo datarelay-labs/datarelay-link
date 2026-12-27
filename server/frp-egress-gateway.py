@@ -1631,6 +1631,11 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             upstream.close()
             return
 
+        try:
+            connected_ip = RT.normalize_ip(upstream.getpeername()[0])
+        except OSError:
+            upstream.close()
+            return
         session_id = _new_ids()[1]
         session = {
             "session_id": session_id,
@@ -1644,7 +1649,7 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             "policy_generation": int(decision.get("policy_generation") or 0),
             "candidate_ips": list(decision.get("candidate_ips") or []),
             "authorized_candidates": list(decision.get("authorized_candidates") or []),
-            "connected_ip": RT.normalize_ip(upstream.getpeername()[0]),
+            "connected_ip": connected_ip,
             "start_time": time.time(),
         }
         gw.register_session(session)
