@@ -7,12 +7,12 @@
   "executables": {},
   "libraries": {
     "libdrlink_egress.dylib": "7b2f59cbaab3e4be67d55a72eb631f4007a3d836953b083b785f520e23d81786",
-    "libdrlink_mcp_runtime.dylib": "940ab5aa5a8c07fcae603d34569836f2ec54a84552b722bdda78eea1691276bb"
+    "libdrlink_mcp_runtime.dylib": "7abdac9c309a71d52c01e0d8feb0e2b6570736589fd8054402869234d0209cbb"
   },
   "linker": "cc",
   "linker_version": "Apple clang version 17.0.0 (clang-1700.0.13.5)",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "53ef256dfe2927771f3cfed0c3f4d6586162a7ab",
+  "source_head": "a689f57f48547a34ccc336ab0fcc2cb3e6835d42",
   "target": "aarch64-apple-darwin"
 }
