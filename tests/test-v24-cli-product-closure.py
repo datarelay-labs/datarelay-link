@@ -724,6 +724,15 @@ class PublicCliDispatch(unittest.TestCase):
         for k in ("DRLINK_CONFIRM", "DRLINK_SKIP_ACTIVATION"):
             os.environ.pop(k, None)
 
+    def test_wildcard_remove_without_configured_provider_is_noop(self):
+        with mock.patch.object(cli.mcp_tls, "wildcard_status", return_value={"provider": None}), \
+             mock.patch.object(cli, "_confirm_from_stdin") as confirm, \
+             redirect_stdout(io.StringIO()) as output:
+            result = cli._wildcard_certificate(self.plane, ["remove"])
+        self.assertEqual(result, 0)
+        self.assertIn("No DNS provider is configured", output.getvalue())
+        confirm.assert_not_called()
+
     def test_public_dispatch_oneshot_and_wizard(self):
         out = io.StringIO()
         with redirect_stdout(out):
