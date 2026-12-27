@@ -8,6 +8,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="${FRP_E2E_PROFILE:-baseline-linux}"
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
+source "$ROOT/tests/lib/zero_touch_input.sh"
 frp_require_release_target || exit 1
 SERVER_ALIAS="$FRP_E2E_SERVER_ALIAS"
 CLIENT_ALIAS="${FRP_E2E_CLIENT_ALIAS:-}"
@@ -491,7 +492,7 @@ create_zero_touch() {
   esac
   # Guided create under sudo use_pty cannot consume a pipe. Deliver answers via
   # FRP_CTL_TEST_INPUT using base64 so remote /bin/sh does not mangle newlines.
-  payload="$(printf '%s\n' "$platform_choice" "$CLIENT_LABEL" "$note_text" '' '' '1' '22' '1' | base64 -w0 2>/dev/null || printf '%s\n' "$platform_choice" "$CLIENT_LABEL" "$note_text" '' '' '1' '22' '1' | base64)"
+  payload="$(zero_touch_wizard_payload "$platform_choice" "$CLIENT_LABEL" "$note_text")"
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" \
     "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
     >"$out" 2>&1
@@ -526,7 +527,7 @@ create_zero_touch_windows() {
   start="$(date +%s)"
   set +e
   # Windows Zero-Touch SSH: set enrollment zero-touch → Windows → name → note → customer proxy (blank = Direct) → lifetime → SSH → port → Apply
-  payload="$(printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '' '1' '22' '1' | base64 -w0 2>/dev/null || printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '' '1' '22' '1' | base64)"
+  payload="$(zero_touch_wizard_payload 2 "$CLIENT_LABEL" "$note_text")"
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" \
     "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
     >"$out" 2>&1

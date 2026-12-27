@@ -5,7 +5,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="${FRP_E2E_PROFILE:-baseline-linux}"
-SERVER_ALIAS="${FRP_E2E_SERVER_ALIAS:-frp-e2e-server}"
+SERVER_ALIAS="${FRP_E2E_SERVER_ALIAS:-}"
+# shellcheck source=lib/require-release-target.sh
+source "$ROOT/tests/lib/require-release-target.sh"
+source "$ROOT/tests/lib/zero_touch_input.sh"
+frp_require_release_target || exit 1
+
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5)
 RUN_ID="${FRP_E2E_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT_DIR="${FRP_E2E_OUT_DIR:-$ROOT/e2e-reports/short-url-e2e-$RUN_ID}"
@@ -325,7 +330,7 @@ ssh_client 'sudo bash -s --' <"$ROOT/dist/uninstall-client.sh" >"$OUT_DIR/client
 
 # Create short URL enrollment through the canonical guided Zero-Touch path and capture exact printed command.
 CREATE_OUT="$OUT_DIR/create.out"
-payload="$(printf '%s\\n' '1' "$CLIENT_LABEL" 'short-url-e2e' '' '1' '22' | base64 -w0 2>/dev/null || printf '%s\\n' '1' "$CLIENT_LABEL" 'short-url-e2e' '' '1' '22' | base64)"
+payload="$(zero_touch_wizard_payload 1 "$CLIENT_LABEL" short-url-e2e)"
 ssh_server "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
   >"$CREATE_OUT" 2>&1 || { cat "$CREATE_OUT"; fail "create enrollment"; }
 
@@ -423,7 +428,7 @@ BAD_HOST="untrusted-bootstrap.invalid"
 # still produce an entry command; otherwise fail before ticket issuance.
 ssh_server "sudo /usr/local/bin/drlink unset server bootstrap-hostname" >/dev/null
 DEFAULT_OUT="$OUT_DIR/default-after-unset.out"
-default_payload="$(printf '%s\n' '1' "${CLIENT_LABEL}-default" 'compact-default-check' '' '1' '22' | base64 -w0 2>/dev/null || printf '%s\n' '1' "${CLIENT_LABEL}-default" 'compact-default-check' '' '1' '22' | base64)"
+default_payload="$(zero_touch_wizard_payload 1 "${CLIENT_LABEL}-default" compact-default-check)"
 if ssh_server "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$default_payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" >"$DEFAULT_OUT" 2>&1; then
   python3 "$ROOT/tests/lib/entry_command.py" "$DEFAULT_OUT" --platform linux >/dev/null || fail "default lacks an entry command"
   if grep -q 'zt1\.' "$DEFAULT_OUT"; then

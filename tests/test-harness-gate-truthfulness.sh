@@ -566,3 +566,19 @@ PY
 pass "real-app egress proxy/config/audit/deny-recovery contract"
 
 echo "PASS harness gate truthfulness"
+
+# Canonical Zero-Touch input helper must deliver one answer per current wizard prompt.
+source "$ROOT/tests/lib/zero_touch_input.sh"
+zt_payload="$(zero_touch_wizard_payload 1 gate-client note)"
+zt_answers="$(printf '%s' "$zt_payload" | base64 -d)"
+[[ "$zt_answers" == $'1\ngate-client\nnote\n\n\n1\n22\n1' ]] || fail "Zero-Touch wizard payload answers are not line-delimited/current"
+pass "Zero-Touch wizard input helper is line-delimited and complete"
+
+python3 - "$ROOT/tests/run-short-url-e2e.sh" <<'PY' || fail "short URL target guard missing"
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text()
+assert 'frp_require_release_target || exit 1' in text
+assert 'SERVER_ALIAS="${FRP_E2E_SERVER_ALIAS:-frp-e2e-server}"' not in text
+PY
+pass "short URL E2E requires an explicit owner-assigned target"
