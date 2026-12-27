@@ -1656,6 +1656,8 @@ def _confirmed(question: str) -> bool:
     if _confirm_from_stdin(question):
         return True
     sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+    from drlink_control_cli import _note_reported_outcome
+    _note_reported_outcome()
     return False
 
 

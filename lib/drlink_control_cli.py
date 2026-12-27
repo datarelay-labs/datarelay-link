@@ -303,6 +303,7 @@ def _run(fn, *args, **kwargs):
                 exc.review.revision = read_from
             return fn(*args, **dict(kwargs, confirm=exc.review or True))
         sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+        _note_reported_outcome()
         return {"cancelled": True}
     except (ConcurrencyError, ControlPlaneError):
         # Let dispatch() map these to stderr + rc=1. Converting to SystemExit
@@ -393,8 +394,15 @@ def _note_reported_failure(exc) -> bool:
     Returns True when the note was written; False when there was nothing to note or it could not be
     written (the interactive CLI then simply prints its generic line as before).
     """
+    if not getattr(exc, "failure_reported", False):
+        return False
+    return _note_reported_outcome()
+
+
+def _note_reported_outcome() -> bool:
+    """Tell the interactive CLI that this nonzero result already has a user-facing explanation."""
     path = os.environ.get("FRP_CTL_REPL_FAILURE_NOTE")
-    if not path or not getattr(exc, "failure_reported", False):
+    if not path:
         return False
     try:
         with open(path, "a", encoding="utf-8") as handle:
