@@ -209,7 +209,7 @@ class DocConsistencyV24(unittest.TestCase):
         upgrade = doc("UPGRADE.md")
         checks = (
             ("CA-140", lambda: (has(readme_ko, "Server의 `set managed-host <HOST> remote-service"), has(changelog, "Remote Services can be changed"))),
-            ("CA-141", lambda: (has(doc("CLI_ONLY_E2E_SCENARIOS.md"), "source implemented; no prior PASS"), lacks(doc("CLI_EXHAUSTIVE_AUDIT.md"), "after implementing the owner-approved proxy-selected exception"))),
+            ("CA-141", lambda: (has(doc("CLI_ONLY_E2E_SCENARIOS.md"), "source implemented; no prior PASS"), has(readme_ko, "Rust Native MCP Server는 현재 공개 listener로 소스에 통합", "MCP Bridge는 v2.4.0 제품 범위"), has(changelog, "UEI P0 — source integrated"), lacks(doc("CLI_EXHAUSTIVE_AUDIT.md"), "after implementing the owner-approved proxy-selected exception"))),
             ("CA-142", lambda: (has(permission_doc, *(profile for profile, _p, _b, _d in drlink_ai_access_setup.PROFILES)), lacks(permission_doc, "Read-only, Full management, and Custom choices"))),
             ("CA-143", lambda: (lacks(github, "git init", "raw.githubusercontent.com"), has(github, "set enrollment zero-touch"))),
             ("CA-145", lambda: (lacks(fcs, "unset mcp-server purge` and `unset managed-host-group` interactive-only"), has(cli, "controlled automation may use the documented `--yes` option"))),
@@ -221,7 +221,7 @@ class DocConsistencyV24(unittest.TestCase):
             ("CA-155", lambda: has(master, "show managed-services", "set server publication-domain <FQDN>", "set server web-publishing enabled", "move start publication port", "show managed-host <HOST> remote-services moves", "system certificate remote-service import-origin-trust", "system certificate remote-service wildcard set", "system restore <FILE> withdraw-execution", "set proxy <URL|none>", "system execution configure|status|withdraw", "system autostart")),
             ("CA-156", lambda: has(master, "hostname-published HTTPS Service is reached by its FQDN on TCP/443")),
             ("CA-157", lambda: lacks(master, ":6101", ":6102")),
-            ("CA-158", lambda: (has(index, "NRA-5A/4B as CLOSED/RETAIN", "`PACKAGE_DISTRIBUTION.md`", "`RELEASE_SIGNING.md`", "`MANAGED_HOST_LONG_JOBS.md`"), lacks(index, "NRA-1A/2A/2B/4A/3A are outstanding implementation items"))),
+            ("CA-158", lambda: (has(index, "NRA-5A/4B as CLOSED/RETAIN", "`PACKAGE_DISTRIBUTION.md`", "`RELEASE_SIGNING.md`", "`MANAGED_HOST_LONG_JOBS.md`"), has(changelog, "selected Egress setup, Management API, Agent communication"), lacks(index, "NRA-1A/2A/2B/4A/3A are outstanding implementation items"))),
             ("CA-159", lambda: has(deployment, "TCP/80", "TCP/6200-6299", "TCP/6102", "terminates TLS on the Server by default")),
             ("CA-160", lambda: has(doc("DATA_RELAY_ROADMAP.md"), "Server (`server:self`)", "Managed Host Group", "managed-hosts:trusted")),
             ("CA-162", lambda: has(doc("FRP_UPGRADE.md"), "Agent-facing state for paused Remote Services is `PAUSED`")),

@@ -113,15 +113,15 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 - The Internet Access connection log names the reason when a browser is refused because of Encrypted ClientHello.
 - A Server installation with the shared HTTPS port refuses to take over any running `nginx.service`, whatever its package.
 
-### Planned — UEI P0 (owner 2026-12-16)
+### UEI P0 — source integrated; installed qualification open (owner 2026-12-16)
 
-Unified Execution Identity supersedes the historical Server-self-only account-selection target for future qualified Managed Hosts. UEI-1 design/doc reconciliation is in progress; no runtime changes or new supported capability are claimed. See the roadmap. Existing version and qualification gates are unchanged.
+Unified Execution Identity supersedes the historical Server-self-only account-selection target. Source integration covers the common account and grant path; supported-platform installation, full-surface parity and release qualification remain open. See the roadmap. Existing version and qualification gates are unchanged.
 
-### Native Runtime roadmap expansion (development only)
+### Native Runtime source integration and qualification status
 
 - The first-batch Rust Egress/MCP/POSIX runtime development package `c1414072` is preserved as exact-source evidence.
-- The [NRA roadmap](docs/DATA_RELAY_ROADMAP.md) now includes five outstanding native implementation areas (Egress setup, Management API, Agent communication, File/Process Worker and FRP Access transport); conditional Grant/Windows scope remains bounded. No implementation, deployment or release completion is claimed by this documentation update.
-- Implement the added inventory as one batch before consolidated qualification and tuning; public contracts and single Python authority unchanged.
+- The [NRA roadmap](docs/DATA_RELAY_ROADMAP.md) records the selected Egress setup, Management API, Agent communication, File/Process Worker and FRP Access transport source integrations at their approved hybrid boundaries. NRA-5A and NRA-4B are CLOSED/RETAIN. Packaging, measured performance, installed deployment and release qualification remain open.
+- Python remains the single control authority; public contracts and release gates are unchanged.
 
 ### Implemented (feature branch)
 

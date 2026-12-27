@@ -234,14 +234,14 @@ Fixed TCP through the same authority
 
 기술 능력명: **Controlled Egress**. 일반 CLI/resource 이름: **Internet Access**.
 
-기존 Rust R1–R3 개선은 인터넷 릴레이, MCP 입출력·동시 처리 및 Linux/macOS 프로세스 처리의 제한된 native runtime을 대상으로 합니다. PR [#304](https://github.com/datarelay-labs/datarelay-link/pull/304)는 2026-11-28에 Main에 병합되었습니다. 해당 소스의 성능 측정, 합격·실패 결과, 설치 검증 및 남은 실제 사용자 검증은 [성능 검증 기록](docs/performance/LPERF_20261123.md)과 [Issue #302](https://github.com/datarelay-labs/datarelay-link/issues/302)에서 관리합니다. 이는 신규 Rust MCP Server의 구현 또는 릴리즈 완료를 의미하지 않습니다. Agent와 Internet Access의 기존 runtime 및 업그레이드 계약은 별개로 유지합니다.
+Rust Native MCP Server는 현재 공개 listener로 소스에 통합되어 있고, Python Control Plane adapter는 인증된 로컬 인터페이스로 남아 있습니다. R1–R3의 구현·성능·설치 및 사용자 검증 상태는 [NRA roadmap](docs/DATA_RELAY_ROADMAP.md)과 [성능 검증 기록](docs/performance/LPERF_20261123.md)에 구분해 기록합니다. 소스 통합은 설치 검증 또는 릴리즈 완료를 뜻하지 않습니다. Agent와 Internet Access의 Python 권한·업그레이드 계약은 유지됩니다.
 Rust Native MCP Server가 유일한 공개 MCP listener이며 Python public listener/launcher와 Python transport rollback은 제거되었습니다. Python Control Plane adapter는 Rust 서버의 인증된 로컬 인터페이스로 유지됩니다. `DRLINK_MCP_RUNTIME`은 이 adapter가 사용하는 내부 네이티브 process/output helper 선택이며 공개 서버 전환 설정이 아닙니다.
 
 ### AI Access / MCP
 
-다음 승인된 개발 목표는 Rust 네이티브 Universal MCP Bridge & Server입니다. 지원 목표는 ChatGPT Web, Claude Web, Claude Code, Codex 네 가지로 한정합니다. 기존 Control Plane, Agent, Relay 계약을 유지하며, 실제 클라이언트 동등성 및 상태 보존 업그레이드 검증 후 Python 공개 MCP 서버와 중복 fallback을 제거합니다. [로드맵](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) 참조. 현재 지원 완료를 의미하지 않습니다.
+Rust 네이티브 Universal MCP Bridge & Server 소스는 승인된 하이브리드 경계에서 통합되었으며 ChatGPT Web, Claude Web, Claude Code, Codex 네 클라이언트를 대상으로 합니다. 실제 클라이언트 동등성과 상태 보존 업그레이드 자격 검증은 남아 있습니다. 기존 Control Plane, Agent, Relay 계약은 유지됩니다. [로드맵](docs/DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) 참조.
 
-MCP Bridge는 v2.4.0 **target**에 포함되며, stable release 전에 qualification이 필요합니다. 이미 출시된 stable 기능으로 설명하지 마십시오.
+MCP Bridge는 v2.4.0 제품 범위에 포함되며, stable release 전에 설치와 실제 사용자 자격 검증이 필요합니다. 이미 출시된 stable 기능이라고 설명하지 마십시오.
 
 ```text
 AI Host / tool
