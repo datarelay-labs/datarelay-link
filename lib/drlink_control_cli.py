@@ -583,7 +583,7 @@ def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
             mode = "auto-acme" if values["mode"] == automatic else "user-certificate"
             action = _review_menu(io, WizardSession("mcp-server", values["host"], "create"), [
                 "Review MCP Server: hostname=%s, certificate=%s" % (values["host"], mode),
-                "AI clients will use: https://%s/mcp" % values["host"],
+                "AI clients will use: %s" % mcp_tls.mcp_url(values["host"], plane.root),
                 "Activating a different certificate may interrupt MCP/OAuth connections."])
             if action == "cancel":
                 emit("Cancelled. No changes were applied.\n")
@@ -1105,6 +1105,9 @@ def _wildcard_certificate(plane, rest):
         _print_wildcard(plane)
         return 0
     if op == "remove":
+        if not mcp_tls.wildcard_status(plane.root).get("provider"):
+            sys.stdout.write("No DNS provider is configured. No changes were applied.\n")
+            return 0
         if not _confirm_from_stdin("Remove the DNS provider and its API token from this Server? The present certificate stays in use, "
                                    "but it is not renewed any more. [y/N]"):
             sys.stdout.write("Cancelled. No changes applied.\n")
@@ -1203,6 +1206,16 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             return 0
         if len(rest) == 3 and rest[0] in ("rollback", "revoke"):
             operation, scope, revision = rest
+            if not re.fullmatch(r"[0-9a-f]{64}", scope):
+                try:
+                    hostname = mcp_tls.normalize_hostname(scope)
+                except (ValueError, mcp_tls.McpTlsError):
+                    hostname = ""
+                matches = [record for record in mcp_tls.remote_service_certificate_status(plane.root)
+                           if hostname and hostname in (record.get("sans") or [])]
+                if len(matches) != 1:
+                    raise SystemExit("No unique certificate scope is recorded for %s; run system certificate remote-service status." % scope)
+                scope = matches[0]["scope_id"]
             if not _confirm_from_stdin(
                     "Confirm certificate %s for scope %s revision %s? %s No MCP change. [y/N]"
                     % (operation, scope, revision, "The previous certificate is served again; connections stay." if operation=="rollback"

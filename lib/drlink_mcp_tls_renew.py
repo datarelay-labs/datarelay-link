@@ -28,7 +28,11 @@ def main() -> int:
     root = os.environ.get("DRLINK_TEST_ROOT") or None
     plane = ControlPlane(root)
     try:
-        result = mcp_tls.renew_if_due(plane, root, reload=True)
+        try:
+            result = mcp_tls.renew_if_due(plane, root, reload=True)
+        except (OSError, ValueError, TypeError, mcp_tls.McpTlsError) as exc:
+            result = {"reason": "failed", "failure_class": "INVALID_ACTIVE_MATERIAL", "detail": str(exc)}
+            sys.stdout.write("MCP TLS renewal: failed (invalid active certificate material)\n")
         reason = "renewed" if result.get("renewed") else result.get("reason") or "skipped"
         if result.get("failure_class"):
             reason += " (%s%s)" % (result["failure_class"], ": " + result["detail"] if result.get("detail") else "")

@@ -222,6 +222,14 @@ def _access_rule_activation_result(plane: ControlPlane, resource: str, name: str
     return 0
 
 
+def _verify_referenced_selector_runtime(plane: ControlPlane, references, what: str) -> int:
+    resources = sorted({
+        "remote-access" if ref.get("plane") == "remote" else "internet-access"
+        for ref in references if ref.get("kind") == "policy" and ref.get("plane") in ("remote", "internet")
+    })
+    return policy_change_result(plane, resources, what) if resources else 0
+
+
 def credential_word(principal) -> str:
     status = str(principal["credential_status"] or "")
     if not principal["enabled"] and status.lower() != "revoked":
@@ -1944,7 +1952,8 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             sys.stdout.write("NO CHANGE: Network Object %s already has the requested value.\n" % name)
         else:
             sys.stdout.write("Network Object %s: %s\n" % ({"create":"created","update":"updated"}.get(result["operation"],result["operation"]), name))
-        return 0
+        refs = plane.object_references(name)
+        return _verify_referenced_selector_runtime(plane, refs, "Network Object %s was changed" % name)
     if res == "network-group":
         _require_server(plane, "Network Groups")
         if len(rest) < 2:
@@ -1976,7 +1985,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
         sys.stdout.write("Network Group set: %s\n" % name)
-        return 0
+        return _verify_referenced_selector_runtime(plane, v24.network_group_references(plane, name), "Network Group %s was changed" % name)
     if res == "service-object":
         _require_server(plane, "Service Objects")
         if len(rest) < 2:
@@ -2007,7 +2016,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
         sys.stdout.write("Service Object set: %s\n" % name)
-        return 0
+        return _verify_referenced_selector_runtime(plane, v24.service_object_references(plane, name), "Service Object %s was changed" % name)
     if res == "service-group":
         _require_server(plane, "Service Groups")
         if len(rest) < 2:
@@ -2039,7 +2048,10 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
         sys.stdout.write("Service Group set: %s\n" % name)
-        return 0
+        refs = []
+        for row in plane.conn.execute("SELECT r.plane FROM rule_service_refs x JOIN policy_rules r ON r.id=x.rule_id WHERE x.ref_kind='service_group' AND x.ref_id=(SELECT id FROM service_groups WHERE name=? COLLATE NOCASE)", (name,)):
+            refs.append({"kind": "policy", "plane": row["plane"]})
+        return _verify_referenced_selector_runtime(plane, refs, "Service Group %s was changed" % name)
     if res == "permission-object":
         _require_server(plane, "Permission Objects")
         if len(rest) < 2:
@@ -2188,7 +2200,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         job_timeout_seconds = None
         if "job-timeout" in kv:
             token = str(kv["job-timeout"]).strip().lower()
-            if token not in ("inherit", "none", ""):
+            if token not in ("inherit", "none"):
                 try:
                     job_timeout_seconds = int(token)
                 except ValueError as exc:
@@ -2303,7 +2315,8 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     res = rest[0]
     if _legacy_backend_resource(res):
         return None
-    if len(rest) == 1 and res in v24.NAME_TABLES and _guided_create_available():
+    chooser_resources = set(v24.NAME_TABLES) | {"managed-host", "managed-host-group", "enrollment"}
+    if len(rest) == 1 and res in chooser_resources and _guided_create_available():
         _require_owner(plane, res)
         from drlink_v24_wizard import choose_existing
         chosen = choose_existing(plane, res)
@@ -2452,8 +2465,9 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     sys.stdout.write("Cancelled.\nNo changes were applied.\n")
                     return 1
                 v24.change_pending_web_managed(plane,host["id"],name,{},cancel=True,observed=pending)
+                sync_error = _sync_web(plane)
                 sys.stdout.write("Remote Service deleted: %s\n" % name)
-                return 0
+                return 1 if sync_error else 0
             existing = v24._managed_remote_service_definition(plane, host["id"], name)
             if existing is None:
                 raise ControlPlaneError("Remote Service not found on this Managed Host.")
@@ -2611,6 +2625,12 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     "Usage: test ai-access source <AI_IDENTITY> destination <DESTINATION> "
                     "permission <PERMISSION> [path <PATH>]"
                 )
+        if plane.get_principal(kv["source"]) is None:
+            raise ControlPlaneError("AI Identity '%s' was not found. Find one: show ai-identities" % kv["source"])
+        if not plane.get_object(kv["destination"]):
+            raise ControlPlaneError("Destination '%s' was not found. Find one: show destinations" % kv["destination"])
+        if not v24.get_permission_object(plane, kv["permission"]):
+            raise ControlPlaneError("Permission '%s' was not found. Find one: show permission-objects" % kv["permission"])
         evaluation = v24.test_ai_access_v24(
             plane,
             identity=kv["source"],
