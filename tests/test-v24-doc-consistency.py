@@ -238,7 +238,7 @@ class DocConsistencyV24(unittest.TestCase):
         deployment = doc("DEPLOYMENT_MODES.md")
         for port in ("TCP/80", "TCP/6200-6299", "TCP/6102"):
             self.assertIn(port, deployment)
-        self.assertIn("Server termination by default", deployment)
+        self.assertIn("terminates TLS on the Server by default", deployment)
         self.assertIn("`PAUSED`", doc("FRP_UPGRADE.md"))
         history = doc("HSI_WEB_PUBLISHING_HISTORY.md")
         self.assertNotIn("Nothing described here is in the product", history)
