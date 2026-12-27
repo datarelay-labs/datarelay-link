@@ -773,6 +773,20 @@ class PublicCliDispatch(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIn("AI clients will use: https://mcp.example.com:8443/mcp", reviewed)
 
+    def test_certificate_status_uses_human_view_in_terminal(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        output = Terminal()
+        with mock.patch.object(cli.mcp_tls, "remote_service_certificate_status", return_value=[{"hostname": "web.example.com", "state": "VALID"}]), \
+             mock.patch.object(cli, "_certificates_in_use", side_effect=lambda _p, rows: rows), \
+             mock.patch.object(cli.mcp_tls, "wildcard_status", return_value={"name": None, "state": "not configured", "detail": "", "provider": {}, "certificate": {}}), \
+             mock.patch.object(cli.mcp_tls, "remote_service_origin_trust_status", return_value=[]), \
+             redirect_stdout(output):
+            self.assertEqual(cli._remote_service_certificate(self.plane, ["status"]), 0)
+        self.assertIn("web.example.com", output.getvalue())
+        self.assertNotIn('"purpose"', output.getvalue())
+
     def test_public_dispatch_oneshot_and_wizard(self):
         out = io.StringIO()
         with redirect_stdout(out):
