@@ -104,9 +104,21 @@ class _JobFixture(DispatchFixture):
         v24.set_permission_object(self.plane, "host-info", permissions=["host-info"], oneshot=True)
         v24.set_ai_access_rule(self.plane, "ops-host-info", mode="whitelist", source="ops",
                                destination=HOST, permission="host-info", enabled=True, oneshot=True)
-        is_error, host = self.call("get_host", endpoint=HOST)
+        self.plane.conn.execute(
+            "UPDATE clients SET ai_execution_version=1, ai_execution_profile_json='{}', "
+            "ai_execution_enrollment='fixture' WHERE id=?", (MACHINE,))
+        self.plane.commit_if_autonomous()
+        profile = {"accounts": {"allowed": {}, "denied": {}}}
+        def grant(_plane, *, identity, principal_id, destination, capability, run_as,
+                  local_accounts, approved_profile):
+            self.assertEqual((identity, destination, capability), ("ops", HOST, "exec"))
+            self.assertEqual(local_accounts, ["allowed", "denied"])
+            return {"action": "ALLOW" if run_as == "allowed" else "DENY"}
+        with mock.patch.object(v24, "normalize_approved_execution_profile", return_value=profile), \
+             mock.patch.object(v24, "resolve_ai_execution_grant", side_effect=grant):
+            is_error, host = self.call("get_host", endpoint=HOST)
         self.assertFalse(is_error, host)
-        self.assertEqual(host["execution_accounts"], [])
+        self.assertEqual(host["execution_accounts"], ["allowed"])
         descriptor = next(item for item in TOOL_DEFS if item[0] == "job_start")
         self.assertIn("run_as", descriptor[3]["properties"])
 
@@ -114,6 +126,20 @@ class _JobFixture(DispatchFixture):
         is_error, result = self.call("job_start", endpoint=HOST, command="true", run_as="nobody")
         self.assertTrue(is_error)
         self.assertIn("run_as requires an account-bound", result["text"])
+
+    def test_account_bound_job_start_rechecks_requested_account(self):
+        grant = {"account": "alice", "client": MACHINE,
+                 "identity": {"generation": "fixture"}, "operand": "/"}
+        with mock.patch.object(self.plane, "_uei_job_authority", return_value=grant) as authorize, \
+             mock.patch.object(self.bridge, "_reserve_managed_job", return_value=True), \
+             mock.patch.object(self.bridge, "_granted_uid", return_value=1000), \
+             mock.patch.object(self.plane, "enqueue_uei_job") as enqueue, \
+             mock.patch.object(self.plane, "record_ai_activity"):
+            self.bridge._uei_managed_job_start(self.principal, {"id": "ep", "name": HOST},
+                                               {"id": MACHINE}, "true", 30, run_as="alice")
+        args = authorize.call_args[0][-1]
+        self.assertEqual(args["run_as"], "alice")
+        self.assertEqual(enqueue.call_args.kwargs["arguments"]["run_as"], "alice")
 
     def test_job_timeout_cap_uses_min_server_agent_rule_and_audits_deny(self):
         self.supervisor.max_execution_seconds = 12
