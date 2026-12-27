@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# U-013: legacy Agent menu (tools/frp-client + lib/frp-client-common.sh) uses the
+# U-013: the add-service menu of the installer (lib/frp-client-common.sh) uses the
 # same navigation semantics as the drlink menus:
 #   ?  = context help, stay on the current menu/step
 #   0  = previous menu (submenus) / cancel the current entry (steps)
@@ -8,6 +8,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
+frp_reset_test_input() { rm -f "$(frp_test_input_path)"; }
 trap 'frp_reset_test_input; rm -rf "$WORKDIR"' EXIT
 
 pass() { echo "PASS $1"; }

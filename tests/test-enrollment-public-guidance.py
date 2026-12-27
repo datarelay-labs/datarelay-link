@@ -14,6 +14,15 @@ import frp_ctl_grammar as grammar
 
 
 class EnrollmentPublicGuidance(unittest.TestCase):
+    def test_ticket_web_name_race_reports_the_specific_reason(self):
+        source = (ROOT / "tools/frp-create-client").read_text(encoding="utf-8")
+        start = source.index("alloc_mod.issue_bootstrap_ticket(")
+        handler = source.index("    except ValueError as exc:", start)
+        generic = source.index("    except Exception as exc:", handler)
+        self.assertLess(handler, generic)
+        self.assertIn("fail('%s. No enrollment was issued; run the Wizard again' % exc)",
+                      source[handler:generic])
+
     def test_options_cannot_enter_enrollment_backend_or_guided_flow(self):
         for mode in (None, "manual", "zero-touch", "bulk"):
             path = ["set", "enrollment"] + ([mode] if mode else [])

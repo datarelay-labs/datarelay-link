@@ -229,7 +229,7 @@ python3 - "$ROOT/lib/frp-client-common.sh" <<'PY' || fail "rollback is not shiel
 import re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 body = src[src.index("frp_client_proxy_change() {"):]
-body = body[:body.index("\nfrp_print_state_services()")]
+body = body[:body.index("\n}\n")]
 def validate(text):
     executable = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
     roll = executable.index('python3 "$py" rollback --dir "$dir"')
