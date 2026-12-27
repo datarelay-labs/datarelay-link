@@ -952,20 +952,17 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             )
         if rest[2:4] == ["remote-services", "moves"] and len(rest) == 4:
             owner = plane.require_client(rest[1])["id"]
-            states, found = web_publication.status(plane), False
-            for sid, record in web_publication.moving(plane).items():
-                row = plane.conn.execute("SELECT name,public_port,client_id FROM published_services WHERE id=?", (sid,)).fetchone()
-                if row is None or row["client_id"] != owner:
-                    continue
+            found = False
+            for move in web_publication.move_states(plane, owner):
                 found = True
-                state, detail = states.get(sid, ("PENDING_INGRESS", ""))
                 import drlink_web_check
-                seen = web_publication.external(plane).get(record["hostname"]) or {}
-                sys.stdout.write("%s: Port %s and %s\n  Hostname status: %s. %s\n  From outside: %s\n%s  %s\n" % (
-                    row["name"], row["public_port"], record["hostname"], state, detail, drlink_web_check.describe(seen),
+                seen = web_publication.external(plane).get(move["hostname"]) or {}
+                sys.stdout.write("%s: Port %s and %s (%s)\n  From outside: %s\n%s  %s\n%s\n" % (
+                    move["name"], move["port"], move["hostname"], move["state"], drlink_web_check.describe(seen),
                     "  To do: %s\n" % seen["advice"] if seen.get("advice") else "",
-                    "Finishing: the Agent is removing the Port." if record["state"] == "FINISHING" else
-                    "Both work. Finish or cancel: set managed-host %s remote-service %s move finish|cancel" % (rest[1], row["name"])))
+                    move.get("problem") or "Both work.",
+                    "Finishing: the Agent is removing the Port." if move.get("cancelling") else
+                    "Finish or cancel: set managed-host %s remote-service %s move finish|cancel" % (rest[1], move["name"])))
             if not found:
                 sys.stdout.write("No Remote Service of this host is being moved to a hostname.\n")
             return 0
@@ -1344,21 +1341,11 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
                 eff = "DENY ALL" if family == "internet" else "ALLOW ALL"
             elif pol["mode"] == "whitelist":
                 # With zero rules, whitelist is DENY ALL
-                count = plane.conn.execute(
-                    "SELECT COUNT(*) FROM policy_rules WHERE plane = ?", (family,)
-                ).fetchone()[0]
+                count = v24._count_blocking_rules(plane, family)
                 if int(count or 0) == 0:
                     eff = "DENY ALL"
-                else:
-                    enabled = plane.conn.execute(
-                        "SELECT COUNT(*) FROM policy_rules WHERE plane = ? AND enabled = 1", (family,)
-                    ).fetchone()[0]
-                    if int(enabled or 0) == 0:
-                        eff = "DENY ALL"
             elif pol["mode"] == "blacklist" and family == "remote":
-                count = plane.conn.execute(
-                    "SELECT COUNT(*) FROM policy_rules WHERE plane = ?", (family,)
-                ).fetchone()[0]
+                count = v24._count_blocking_rules(plane, family)
                 if int(count or 0) == 0:
                     eff = "ALLOW ALL"
             sys.stdout.write(
@@ -1450,7 +1437,7 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
             )
             if str(pol["enforcement"]).lower() == "disabled":
                 eff = "DENY ALL"
-            count = plane.conn.execute("SELECT COUNT(*) FROM ai_policy_rules").fetchone()[0]
+            count = v24._count_blocking_rules(plane, "ai")
             if pol["mode"] == "whitelist" and int(count or 0) == 0 and str(pol["enforcement"]).lower() != "disabled":
                 eff = "DENY ALL"
             sys.stdout.write(
@@ -1795,32 +1782,55 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if len(rest) > 4 and rest[4] == "move":
             from frp_hostname import WEB_ORIGIN_CLI_FIELDS
             owner = plane.require_client(host)["id"]
-            fields = v24.parse_kv_tokens(rest[4:], allowed={"move", "hostname", "origin-host", "origin-tls-name", "origin-trust"},
+            fields = v24.parse_kv_tokens(rest[4:], allowed={"move", "publication", "hostname", "origin-host", "origin-tls-name", "origin-trust"},
                 resource="Move to hostname", allowed_hint="move start|finish|cancel [hostname FQDN|auto] [origin-host ... origin-tls-name ... origin-trust ...]")
             operation = fields.pop("move", None)
-            if operation not in ("start", "finish", "cancel") or operation != "start" and fields:
+            publication = fields.pop("publication", "fqdn")
+            if publication not in ("fqdn", "port") or operation not in ("start", "finish", "cancel") or operation != "start" and fields:
                 raise ControlPlaneError("Usage: set managed-host <HOST> remote-service <NAME> move start [hostname <FQDN|auto>] | finish | cancel")
             if operation == "start":
-                result = web_publication.start_move(plane, owner, name, hostname=fields.get("hostname", "auto"),
-                    origin={key: fields[cli] for key, cli in WEB_ORIGIN_CLI_FIELDS.items() if cli in fields})
-                text = "%s is now also published as https://%s. Port %s keeps working.\n" % (
-                    result["name"], result["hostname"], result["port"])
-                if result["dns"]["state"] != "NOT_CHECKED":
-                    text += "DNS: %s\n" % result["dns"]["detail"]
-                if result["advice"]:
-                    text += "To do: %s\n" % result["advice"]
-                text += "Finish or cancel the move later. It can be finished once the hostname is verified from outside.\n"
+                if publication == "port":
+                    result = web_publication.start_move_to_port(plane, owner, name)
+                    text = "%s keeps working at https://%s. The Agent is opening Port %s.\n" % (
+                        result["name"], result["hostname"], result.get("port") or "(pending)")
+                    text += "Check show managed-host %s remote-services moves, then finish or cancel.\n" % host
+                else:
+                    result = web_publication.start_move(plane, owner, name, hostname=fields.get("hostname", "auto"),
+                        origin={key: fields[cli] for key, cli in WEB_ORIGIN_CLI_FIELDS.items() if cli in fields})
+                    text = "%s is now also published as https://%s. Port %s keeps working.\n" % (
+                        result["name"], result["hostname"], result["port"])
+                if publication == "fqdn":
+                    if result["dns"]["state"] != "NOT_CHECKED":
+                        text += "DNS: %s\n" % result["dns"]["detail"]
+                    if result["advice"]:
+                        text += "To do: %s\n" % result["advice"]
+                    text += "Finish or cancel the move later. It can be finished once the hostname is verified from outside.\n"
             elif operation == "cancel":
-                if not _confirmed("Withdraw the hostname of %s and end its connections? The Port stays. [y/N]:" % name):
+                reviewed = web_publication.move_state(plane, owner, name)
+                if reviewed is None:
+                    raise ControlPlaneError("Remote Service %s is not being moved" % name)
+                question = ("Close Port %s again? The hostname stays. [y/N]:" % reviewed["port"]
+                            if reviewed["to"] == "port" else
+                            "Withdraw the hostname of %s and end its connections? The Port stays. [y/N]:" % name)
+                if not _confirmed(question):
                     return 1
-                result = web_publication.cancel_move(plane, owner, name)
+                result = web_publication.cancel_move(plane, owner, name, reviewed=reviewed)
                 text = "%s is published on Port %s only.\n" % (result["name"], result["port"])
             else:
-                if not _confirmed("Release the Port of %s and keep only the hostname? [y/N]:" % name):
+                reviewed = web_publication.move_state(plane, owner, name)
+                if reviewed is None:
+                    raise ControlPlaneError("Remote Service %s is not being moved" % name)
+                question = ("Withdraw the hostname of %s and end its connections? Port %s stays. [y/N]:" %
+                            (name, reviewed["port"]) if reviewed["to"] == "port" else
+                            "Release the Port of %s and keep only the hostname? [y/N]:" % name)
+                if not _confirmed(question):
                     return 1
-                result = web_publication.finish_move(plane, owner, name)
-                text = "%s keeps https://%s. Port %s is released as soon as the Agent has removed it.\n" % (
-                    result["name"], result["hostname"], result["port"])
+                result = web_publication.finish_move(plane, owner, name, reviewed=reviewed)
+                if reviewed["to"] == "port":
+                    text = "%s keeps Port %s. Its hostname is withdrawn.\n" % (result["name"], result["port"])
+                else:
+                    text = "%s keeps https://%s. Port %s is released as soon as the Agent has removed it.\n" % (
+                        result["name"], result["hostname"], result["port"])
             sys.stdout.write(text)
             _sync_web(plane)
             return 0
@@ -1851,10 +1861,12 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         notice = v24.remote_service_retarget_notice(
             plane, name, destination=kv.get("destination"), service=kv.get("service"),
             client_id=plane.require_client(host)["id"])
+        reviewed = v24._managed_remote_service_definition(plane, plane.require_client(host)["id"], name)
         if notice and not _confirmed(notice + "\nChange it? [y/N]:"):
             return 1
         result = v24.queue_managed_remote_service(
             plane, host, name, destination=kv.get("destination"), service=kv.get("service"), enabled=enabled,
+            expected_definition=reviewed,
             **({"public_hostname": hostname_arg} if "hostname" in kv else {}))
         sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n"
                          "Inspect: show managed-host %s remote-services\n" % (result["id"], host))
@@ -2226,7 +2238,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             sys.stdout.write("Publication: FQDN (default for a new Web service; use publication port for legacy Port)\n")
         if pending or kv.get("publication") == "fqdn":
             if kv.get("publication","fqdn") != "fqdn":
-                raise ControlPlaneError("FQDN to port migration is not implemented")
+                raise ControlPlaneError(v24.MOVE_TO_PORT_ON_SERVER % (name, name))
             reviewed=(pending["server_epoch"],pending["id"],pending["generation"]) if pending else None
             result = v24.change_pending_web_agent(plane,name,kv,reviewed=reviewed)
             _connect_pending_web(plane,result)
@@ -2239,6 +2251,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             enabled = str(kv["enabled"]).lower() in ("yes", "true", "1", "enabled")
         notice = v24.remote_service_retarget_notice(
             plane, name, destination=kv.get("destination"), service=kv.get("service"))
+        reviewed = v24.agent_service_definition(plane, name)
         if notice and not _confirmed(notice + "\nChange it? [y/N]:"):
             return 1
         address = v24.managed_host_address_notice(plane, kv.get("destination"))
@@ -2260,6 +2273,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 oneshot=True,
                 root=plane.root,
                 server_reachable=reachable,
+                expected_definition=reviewed,
             )
         sys.stdout.write(v24.format_remote_service_view(result.get("view") or {"name": name, "destination": "-", "service": "-", "status": "HEALTHY", "endpoint": "-"}))
         return 1 if result.get("activation_failed") else 0
@@ -2436,17 +2450,8 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                                                       expected_definition=existing)
             sys.stdout.write("Remote Service deletion request: %s (PENDING Agent application)\n" % result["id"])
             return 0
-        from drlink_control_cli import _confirm_from_stdin
-        from drlink_control_plane import ConfirmationRequired
-
-        try:
-            result = plane.unset_managed_host(rest[1])
-        except ConfirmationRequired as exc:
-            if _confirm_from_stdin(str(exc)):
-                result = plane.unset_managed_host(rest[1], confirm=True)
-            else:
-                sys.stdout.write("Cancelled.\nNo changes were applied.\n")
-                return 1
+        from drlink_control_cli import _run
+        result = _run(plane.unset_managed_host, rest[1])
         host = (result.get("entity") or {}).get("name") or rest[1]
         sys.stdout.write("Managed Host removed: %s\n" % host)
         return 0
@@ -2490,6 +2495,7 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "No changes were applied.\n"
             )
             return 1
+        reviewed = v24.agent_service_definition(plane, name)
         sys.stdout.write(
             "Delete Remote Service\n"
             "=====================\n\n"
@@ -2504,7 +2510,8 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         with _agent_operation_wait_progress("Removing Remote Service"):
             reachable = v24.detect_server_reachable(plane, plane.root)
             v24.unset_remote_service_agent(
-                plane, name, root=plane.root, server_reachable=reachable
+                plane, name, root=plane.root, server_reachable=reachable,
+                expected_definition=reviewed,
             )
         # The Server can answer the first question and not the second: what is stored counts.
         waits = plane.conn.execute(
