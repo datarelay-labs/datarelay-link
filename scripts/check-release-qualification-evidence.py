@@ -15,7 +15,10 @@ from urllib.parse import urlsplit
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-BAD_GATE_VALUES = {"FAIL", "BLOCKED", "NOT_RUN"}
+REQUIRED_PASS_GATES = (
+    "MCP_REAL_E2E", "FUNCTIONAL_FULL_MATRIX", "SERVER_REBOOT_RECOVERY",
+    "ACCESS_FAIL_CLOSED", "BACKUP_RESTORE_REAL_FLEET",
+)
 
 
 def git_head(root: Path) -> str:
@@ -206,14 +209,21 @@ def validate_summary(summary: object, pass_name: str, head: str, public_mcp_endp
         "UPGRADE_NATIVE_AGENT_COHORT": "PASS",
         pass_name: "PASS",
     }
+    required.update({key: "PASS" for key in REQUIRED_PASS_GATES})
     for key, want in required.items():
         got = str(gates.get(key) or "")
         if got.lower() != want.lower():
             errors.append(f"{pass_name} gate {key} must be {want}, got {got or '<missing>'}")
     for key, value in gates.items():
         value_s = str(value)
-        if value_s in BAD_GATE_VALUES:
+        if value_s in {"FAIL", "BLOCKED", "NOT_RUN"}:
             errors.append(f"{pass_name} contains terminal blocking gate {key}={value_s}")
+            continue
+        expected = required.get(key)
+        if expected is None and key not in ("FROZEN_HEAD", f"{pass_name}_HEAD", "END_HEAD", "HEAD_UNCHANGED"):
+            expected = "PASS"
+        if expected is not None and value_s.lower() != expected.lower():
+            errors.append(f"{pass_name} gate {key} must be {expected}, got {value}")
     evidence_paths = summary.get("evidence_paths")
     if not isinstance(evidence_paths, dict):
         errors.append(f"{pass_name} summary evidence_paths must be an object")
