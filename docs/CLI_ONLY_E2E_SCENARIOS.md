@@ -4,8 +4,9 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `1933e779eabaad9747118a8ea9e3283cdcb6e569a17803a77f253ca738f09965`
+> **Canonical Full User E2E SHA256:** `9e5a2316e6d2d1d2bb8043df0e66250c49cfd47d839dca7b9961fdd316474551`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
+> **2026-12-24 execution revision:** [Runbook](FULL_USER_E2E_RUNBOOK.md) and [complete execution matrix](CLI_E2E_EXECUTION_MATRIX.md) govern new runs; 359 criterion groups retain all 102 original IDs. For all CLI features, complete the companion ledger as well. Keep actual AI/MCP acceptance separate.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
 > **Test environment:** Use native OS hosts the owner registered, no virtual machines (owner decisions 2026-12-12 and 2026-12-24); isolated local processes provide supporting evidence only. Only existing native test hosts explicitly mapped from the dev-drlink SSH Config and the private inventory are used; never install a runtime or provision another VM/cloud host for E2E.
@@ -43,6 +44,7 @@
 - **Reuse the existing test estate:** A busy or previously tested host is not missing. Finish its current scenario, clean/reset its disposable product state, reinstall the required native role where needed, then reuse it. Queue conflicting operations; do not ask for another host or create a substitute merely to avoid cleanup. Exhaust mapped compatible alternatives and cleanup/reuse before declaring a concrete host capability unavailable.
 - **Standing destructive test-host authorization:** No separate sandbox, pre-test backup, snapshot, rollback plan, restoration of old disposable test settings/data, or repeated owner approval for designated test machines. Delete stale test data and create the next scenario's required state. Preserve the management path, unrelated/other-actor state and immutable evidence. Backup/restore, rollback, identity-preservation and security assertions remain when they are the product behavior being tested. Actual current platform/tool denials remain binding for the denied effect.
 - **Finish-first execution (owner 2026-12-06):** For each started original ID, complete all applicable criterion groups, negative/recovery steps, native variants and repeats before releasing its resources. Record interim progress as IN_PROGRESS. Do not close as PARTIAL because runnable work was deferred or only an easy substep was tested. A terminal PARTIAL requires actual PASS evidence for completed groups and concrete BLOCKED_* evidence for every remaining affected group; a product assertion failure stays FAIL. If no criterion ran successfully, report its actual blocker, not PARTIAL. Unknown numeric SLO follows the existing separate numeric qualification disposition. Do not re-run a denied effect via another route.
+- **Suspension (2026-12-24):** when a required platform is not available, clean the leased hosts and run `cli_only_e2e_inventory.py suspend` with the next user goal. The scenario stays IN_PROGRESS and its hosts are free. The [runbook](FULL_USER_E2E_RUNBOOK.md) shows the commands.
 - Use `python3 tools/e2e_scenario_lifecycle.py begin --run-root <RUN_ID> --scenario-id <ID> --targets <semicolon-separated canonical aliases> --namespace <unique-name>` before actual actions. Reserve the shared Server plus actual Agent/target resources; independent namespaced lanes may overlap on distinct guests, while shared Server/global policy/restore/outage/load cases reserve an exclusive window. Keep required race/parallel/Soak actors inside their scenario. The short controller-local coordinator tracks conflicting resources across cooperating RUN_IDs, not external actors or real execution. RESOURCE_BUSY is a queue condition; use available to select free candidates and resume the same namespace without extra approval. Check existing owner scopes and preserve frozen evidence.
 - Record each criterion result using the existing `record-criterion` action. Complete all runnable groups; for a genuine dependency failure, record its actual attempted operation/evidence and affected groups. Close the parent after all runnable groups are dispositioned; use the existing action receipt when it contains cleanup, or pass `--cleanup-evidence <relative receipt>` when separate evidence is useful. For cleanup, stop owned processes/traffic/helpers, remove temporary owned publications/objects/files, clear disposable settings/policy/ports/proxy and build the next scenario baseline; preserve/restore old state only when a product assertion, management path or another active lane requires it, and confirm the required post-scenario state with relevant public readback/traffic; preserve deliberate shared fixtures and management infrastructure. Record no-owned-resources with evidence when applicable. A failed cleanup quarantines affected resources; recover with verified receipt using `tools/e2e_scenario_lifecycle.py recover`. Continue other independent lanes, not a blanket global stop. Resume unfinished leases via `status` rather than starting unrelated work on the same resources.
 - Record per action `RUN_ID`, scenario/substep/repeat, actual host and role, Source/Installed HEAD, public exact command, stdout/stderr (redacted), exit code, UTC start/end, observed service/traffic effect, SHA256 of receiver payload if applicable, and run-owned cleanup result.
@@ -176,6 +178,8 @@ Same-run evidence reuse is required when all of the following hold:
 3. same `PRODUCT_SOURCE_HEAD`;
 4. the earlier evidence still describes compatible, unchanged product/test state for the overlapping assertion;
 5. the reused evidence is linked explicitly from the later scenario disposition.
+
+New runs save each action once as a proof receipt (`tools/e2e_proof.py`). The ledger also compares host, platform, time of the lease, Server lock, background load and repeat number before another scenario may use it, and only for the criteria that `tools/e2e_execution_plan.py` names. A difference in any of them needs a new action.
 
 Do **not** repeat equivalent destructive, enrollment, restore, or load work solely to attach a second scenario label. Independent assertions that need distinct mutation, timing, or recovery proof still require their own evidence.
 
@@ -1208,6 +1212,7 @@ Prove:
 - uninstall/preserve behavior matches the documented contract;
 - purge/destructive removal, when supported and explicitly selected, removes only product-owned state according to contract;
 - reinstall creates or restores the correct authoritative state;
+- a Server in Enterprise single-443 mode enrolls Agents and carries real SSH and HTTPS traffic, and returns to Direct mode;
 - real User E2E traffic is revalidated after recovery.
 
 
@@ -1754,6 +1759,8 @@ STEADY_STATE_EACH_CASE=300s
 SOAK=3600s
 ~~~
 
+The three point samples of section 1.3.2 are taken after the warm-up inside this 300 s window, at least one in each third. They are not three separate windows. Each separate load case has its own warm-up and window.
+
 The mandatory soak is a quality gate, but it is **not a serial end-of-run wait**. Start it as soon as a stable representative traffic/topology baseline exists and overlap independent persona, recovery, read-only, isolated-load lanes whenever state isolation permits. Do not leave runnable work idle merely because the soak clock is running.
 
 Preferred test data profiles:
@@ -2249,7 +2256,7 @@ Public DNS and hostname behavior must include U-009/A-018. Enterprise single-443
 
 This section mirrors the public v2.4 CLI Reference. It is a coverage checklist, not a second grammar authority.
 
-CLI_ONLY_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage.
+CLI_ONLY_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage. `tests/test-e2e-execution-plan.py` fails when a public command path is missing here.
 
 ## 14.1 Server show
 
@@ -2257,10 +2264,12 @@ CLI_ONLY_E2E requires every applicable entry below to be executed through the pu
 show status
 
 show managed-hosts
+show managed-services
 show managed-host <HOST>
 show managed-host <HOST> agent
 show managed-host <HOST> addresses
 show managed-host <HOST> remote-services
+show managed-host <HOST> remote-services moves
 
 show managed-host-groups
 show managed-host-group <GROUP>
@@ -2305,9 +2314,15 @@ set enrollment bulk
 
 set server public-hostname <value>
 set server bootstrap-hostname <value>
+set server publication-domain <FQDN>
+set server web-publishing <enabled|disabled> [review]
 
 set managed-host-group <GROUP>
 set managed-host <HOST> group <GROUP>
+set managed-host <HOST> remote-service <NAME>
+set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]
+set managed-host <HOST> remote-service <NAME> move finish
+set managed-host <HOST> remote-service <NAME> move cancel
 
 set network-object <OBJECT>
 set network-group <GROUP>
@@ -2332,10 +2347,12 @@ set internet-access disabled
 ~~~text
 unset managed-host <HOST>
 unset managed-host <HOST> group <GROUP>
+unset managed-host <HOST> remote-service <NAME>
 unset managed-host-group <GROUP>
 unset enrollment <ENROLLMENT>
 unset server public-hostname
 unset server bootstrap-hostname
+unset server publication-domain
 
 unset network-object <OBJECT>
 unset network-group <GROUP>
@@ -2375,18 +2392,36 @@ system diff <REVISION_A> <REVISION_B>
 system rollback <REVISION>
 
 system backup
+system backup [FILE] encrypted
 system backup validate <FILE>
 system restore <FILE>
+system restore <FILE> withdraw-execution
 
 system export configuration <FILE>
 system diff configuration <FILE|->
 system apply configuration <FILE|->
 
 
+system certificate remote-service status
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service issue <FQDN> [auto-renew]
+system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
+system certificate remote-service rollback <SCOPE> <REVISION>
+system certificate remote-service revoke <SCOPE> <REVISION>
+system certificate remote-service import-origin-trust <NAME> <CA>
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+system execution [status|configure|withdraw]
+system execution exception [status|approve <HOST>|withdraw <HOST>]
 
 system update product
 system update engine
 system update check-engine
+system update check-rollback
+system update rollback
 
 
 system support-bundle
@@ -2406,6 +2441,10 @@ show remote-service <NAME>
 
 set remote-service <NAME>
 unset remote-service <NAME>
+set proxy <URL>
+show proxy
+unset proxy
+system execution [status|configure|withdraw]
 
 system info
 system pause

@@ -1,5 +1,7 @@
 # Data Relay Link — Full User E2E Test Method and Evidence Policy
 
+**2026-12-24 finish-first update:** New runs follow the [execution runbook](FULL_USER_E2E_RUNBOOK.md) and [complete matrix](CLI_E2E_EXECUTION_MATRIX.md). They implement scheduling/coverage clarification without narrowing release scope; preserve all original assertions. Earlier proposed applicability exclusions and historical ledgers remain unchanged.
+
 **Status:** Documentation change proposal; applies to new runs only after owner approves the applicable matrix and contract revision. Existing active RUN_IDs, worker assignments, historical ledgers and existing release gates are unchanged.
 **Source of truth:** [FULL_USER_E2E_SCENARIOS.md](FULL_USER_E2E_SCENARIOS.md) (116 canonical scenario IDs); [E2E_EXECUTION_PROCEDURE.md](E2E_EXECUTION_PROCEDURE.md) (execution); [RELEASE_VALIDATION.md](RELEASE_VALIDATION.md) (release).
 **Draft inventory:** [FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md](FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md).
@@ -155,3 +157,5 @@ Track: mandatory requirement coverage; platform-specific mandatory coverage; unv
 ## UEI evidence boundary (target)
 
 Require an actual native OS on a registered test host for each claimed execution platform: account token/UID, groups, environment, ownership, credential isolation fixture, descendant containment, local expiry without Server, restart and mixed-version/restore/rollback floor. Document which test is source/fixture/native/actual-client and never infer one from another. Existing test methods, exact-HEAD, two complete Full User runs and performance/soak gates remain binding.
+
+**2026-12-25 unified Full scheduling:** Two fresh complete same-HEAD Full User E2E passes include Direct CLI/DA/form proof in the same RUN_ID as actual AI/MCP roles. No standalone CLI-only rehearsal is required for release; narrowed diagnostics remain separate and do not replace any Full role. The canonical Full TSV, FCS, thresholds, actual traffic, repetition, soak and existing release validators remain unchanged.

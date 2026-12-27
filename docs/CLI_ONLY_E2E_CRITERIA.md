@@ -1,6 +1,6 @@
 # CLI-only E2E criterion groups
 
-These stable tracking groups cover all 102 original IDs. The complete original scenario bodies, shared repetition counts, native platform requirements, and real public-action evidence remain authoritative. A group PASS means **all** its corresponding original assertions were exercised with exact-candidate receipts, not one representative command. This is a resumable progress index, not a reduced acceptance contract. A newly discovered applicable variant is recorded within its group. Unsupported subcases are documented within the group; missing claimed features are findings, not exclusions. Record subcase receipts before the parent verdict. Do not consult implementation as the acting persona.
+These stable tracking groups cover all 102 original IDs. The 2026-12-24 revision adds 27 checks for current 2.4 functions (359 total); the [runbook](FULL_USER_E2E_RUNBOOK.md) specifies resources, user missions and the mandatory companion Direct AI administration checks for all-CLI campaigns. The complete original scenario bodies, shared repetition counts, native platform requirements, and real public-action evidence remain authoritative. A group PASS means **all** its corresponding original assertions were exercised with exact-candidate receipts, not one representative command. This is a resumable progress index, not a reduced acceptance contract. A newly discovered applicable variant is recorded within its group. Unsupported subcases are documented within the group; missing claimed features are findings, not exclusions. Record subcase receipts before the parent verdict. Do not consult implementation as the acting persona.
 
 Use the owner-configured test host inventory and actual product actions; no standalone connection checks. Reuse compatible same-run evidence across groups. Historical evidence can prioritize retests but cannot qualify a changed HEAD. Record every runnable group before closing the parent. In a new registry-bound run, group PARTIAL is not terminal: record actual PASS, FAIL or a demonstrated BLOCKED_* dependency with evidence; retain completed substeps in the receipt. A parent PARTIAL is allowed only for a mixture of passed and demonstrably blocked groups without an observed product failure. Record verified cleanup and release the scenario lease before reusing its resources.
 
@@ -12,9 +12,11 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | U-002.01 | HTTP and HTTPS real traffic |
 | U-002.02 | Custom TCP bidirectional integrity |
 | U-002.03 | wrong endpoint and supported close behavior |
+| U-002.04 | New HTTP/HTTPS Service Object with application explicit: choose default hostname, explicit port, explicit hostname and public scheme (see finish-first runbook) |
 | U-003.01 | no policy and blacklist |
 | U-003.02 | whitelist and disabled enforcement |
 | U-003.03 | real allowed denied traffic and restoration |
+| U-003.04 | Remote Access Rule expiry: short, permanent, expired, extended, admitted session kept (see finish-first runbook) |
 | U-004.01 | LAN target and source matching |
 | U-004.02 | real relay traffic |
 | U-004.03 | target outage health and recovery |
@@ -25,6 +27,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | U-006.02 | curl wget git and API traffic |
 | U-006.03 | strict package workflow deny recovery |
 | U-006.04 | restore settings |
+| U-006.05 | Restricted native install/package/update workflow through permitted DRLink Server with direct upstream blocked on assigned host, no global OS proxy/repo mutation (see finish-first runbook) |
 | U-008.01 | restart continuity |
 | U-008.02 | policy change and sessions |
 | U-008.03 | identity and endpoints |
@@ -32,6 +35,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | U-009.02 | launcher shape and propagation |
 | U-009.03 | native public private TLS enrollment |
 | U-009.04 | interrupt retry and real service |
+| U-009.05 | Zero-touch single-line from actual Server, trusted first fetch and script integrity (see finish-first runbook) |
 | U-010.01 | complete guided applied journey |
 | U-010.02 | direct CLI parity |
 | U-010.03 | invalid input draft recovery |
@@ -39,6 +43,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | U-012.02 | vendor API and package workflow |
 | U-012.03 | outbound Fixed TCP public-claim applicability and real paired traffic if applicable |
 | U-012.04 | paired real denial and recovery |
+| U-012.05 | Customer CONNECT proxy no proxy/plain/basic-auth supported variants, Direct and single443 where claimed (see finish-first runbook) |
 | U-013.01 | terminology and role surfaces |
 | U-013.02 | navigation and help |
 | U-013.03 | error next steps and impact |
@@ -50,12 +55,15 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | O-002.01 | fresh enrollment and launcher |
 | O-002.02 | real identity and traffic |
 | O-002.03 | invalid reuse retry variants |
+| O-002.04 | Zero-Touch options: SSH account and port, Windows RDP readiness, customer proxy without and with login (see finish-first runbook) |
 | O-003.01 | manual and bulk enrollment |
 | O-003.02 | capacity and unique material |
 | O-003.03 | revoke expiry and recovery |
 | O-004.01 | create edit enable disable delete |
 | O-004.02 | duplicate UDP cross-pool negatives |
 | O-004.03 | target traffic endpoint preservation |
+| O-004.04 | Target listener actually down gives truthful health (see finish-first runbook) |
+| O-004.05 | Remote Service managed from the Server: PENDING, APPLIED, FAILED, conflict and foreign Agent (see finish-first runbook) |
 | O-005.01 | Server outage and local edit |
 | O-005.02 | synchronization and allocation |
 | O-005.03 | recovery traffic |
@@ -85,6 +93,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | O-013.03 | malformed and incomplete input leaves state unchanged |
 | O-013.04 | show/test and real traffic verification |
 | O-013.05 | help and completion do not mutate |
+| O-013.06 | One-shot commands vs wizard/REPL, partial edits vs complete creation (see finish-first runbook) |
 | O-014.01 | Bundle validation and diff before apply |
 | O-014.02 | idempotent reapply and independent B validation |
 | O-014.03 | direct edit from exported Bundle |
@@ -94,9 +103,11 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | O-015.01 | Server wizard cancel invalid input |
 | O-015.02 | Agent wizard back cancel |
 | O-015.03 | atomic cleanup |
+| O-015.04 | Invalid nested choices, cancel/back/EOF/interruption (see finish-first runbook) |
 | A-001.01 | host group membership and identity |
 | A-001.02 | group type and display |
 | A-001.03 | reference-safe removal and confirmation |
+| A-001.04 | Group A/B current membership add/remove/rename (see finish-first runbook) |
 | A-002.01 | network object IP CIDR FQDN |
 | A-002.02 | group membership lifecycle |
 | A-002.03 | duplicates selectors reference protection |
@@ -110,6 +121,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | A-005.02 | NAT source match and mismatch |
 | A-005.03 | no policy disabled blacklist rejection |
 | A-005.04 | traffic failures and recovery |
+| A-005.05 | Internet Access Rule expiry with a real application, expired WHITELIST stays closed (see finish-first runbook) |
 | A-007.01 | Network Object Group references |
 | A-007.02 | Service Object Group references |
 | A-007.03 | Managed Host references |
@@ -121,6 +133,8 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | A-009.02 | invalid restore refusal |
 | A-009.03 | valid restore and fresh runtime verification |
 | A-009.04 | traffic and cleanup |
+| A-009.05 | Encrypted backup, valid validation and TTY restore to disposable test Server (see finish-first runbook) |
+| A-009.06 | Restore with execution authority history: plain restore rejected if withdrawal required (see finish-first runbook) |
 | A-010.01 | export test diff |
 | A-010.02 | direct Bundle parity and apply |
 | A-010.03 | atomic negative final resource |
@@ -128,6 +142,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | A-011.01 | status version diagnostics audit |
 | A-011.02 | history clear support bundle |
 | A-011.03 | product and validated engine update |
+| A-011.04 | `system execution status/configure/withdraw` in actual local administrator PTY on supported Server/Agent (see finish-first runbook) |
 | A-012.01 | issuance capacity and TTL |
 | A-012.02 | unique single use and concurrent redemption |
 | A-012.03 | expiry revoke and raw secret protection |
@@ -141,6 +156,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | A-015.01 | fresh Server install |
 | A-015.02 | uninstall and supported purge |
 | A-015.03 | reinstall and authoritative state |
+| A-015.04 | Enterprise single-443 mode: install, enroll, real traffic, return to Direct mode (see finish-first runbook) |
 | A-016.01 | frozen public command variant catalog |
 | A-016.02 | use-case and scenario mapping |
 | A-016.03 | all applicable direct receipts and last-rule semantics |
@@ -150,13 +166,17 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | A-018.01 | four settings baseline and mutation |
 | A-018.02 | platform installer and launcher propagation |
 | A-018.03 | clear fallback and next-scenario baseline |
+| A-018.04 | `set/unset server publication-domain`, `set server web-publishing enabled/disabled` and review (see finish-first runbook) |
+| A-018.05 | Auto naming host-service sanitized lower-case, collision numeric suffix, label length, manual short/full FQDN, reserved/ambiguous name denial (see finish-first runbook) |
 | A-019.01 | actual current-line nonempty baseline fixture |
 | A-019.02 | supported upgrade each applicable platform |
 | A-019.03 | identity config endpoint and traffic preservation |
+| A-019.04 | Prior installed nonempty Server/Agent, compare actual identities, public ports/DNS, ACLs, approval and traffic before update (see finish-first runbook) |
 | A-020.01 | artifact integrity activation restart failures |
 | A-020.02 | interrupt install update and lock recovery |
 | A-020.03 | atomic old state and supported retry |
 | A-020.04 | downgrade rejection |
+| A-020.05 | Actual check-rollback, supported update then rollback (see finish-first runbook) |
 | S-001.01 | Remote Access real allow deny |
 | S-001.02 | Internet Access real allow deny |
 | S-002.01 | invalid input and references |
@@ -198,6 +218,9 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | S-017.02 | TLS mismatch |
 | S-017.03 | hostname change removal disagreement |
 | S-017.04 | restoration and real connection |
+| S-017.05 | Real Cloudflare DNS-01 scoped token with secure input, staging if appropriate, issue/check/renew/remove (see finish-first runbook) |
+| S-017.06 | Scoped cert import/issue/renew/rollback/revoke, exact outranks wildcard (see finish-first runbook) |
+| S-017.07 | Port-to-FQDN move start, external verification, finish releases only original owned port, cancel keeps original (see finish-first runbook) |
 | S-018.01 | omitted fields explicit lists absent |
 | S-018.02 | invalid absent and mixed context |
 | S-018.03 | same state no change |
@@ -221,6 +244,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | S-024.05 | enrollment credentials hostname TLS failures |
 | S-024.06 | runtime network failures and concurrency |
 | S-024.07 | real corrected traffic and atomicity |
+| S-024.08 | Mixed case collision, malformed path scope (relative, traversal, wildcard except supported patterns), wrong role, stale generation/selector, invalid args/flags, canceled destructive confirmation, truthful actionable next step (see finish-first runbook) |
 | S-025.01 | read-only idle loaded contexts |
 | S-025.02 | object service policy lifecycle repetitions |
 | S-025.03 | enrollment repeated invalid variants |
@@ -239,6 +263,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | C-003.03 | real traffic cleanup |
 | C-004.01 | simultaneous SSH HTTP HTTPS Custom TCP Fixed TCP |
 | C-004.02 | Relay Host paths and payload integrity |
+| C-004.03 | Agent A active long HTTPS/WebSocket/download plus Agent B create/edit/restart/stop (see finish-first runbook) |
 | C-005.01 | multiple protected source applications |
 | C-005.02 | allow deny source isolation |
 | C-007.01 | Remote Access mutation under traffic |
@@ -324,6 +349,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | P-021.01 | saturation ramp and explicit errors |
 | P-021.02 | policy and state integrity |
 | P-021.03 | post-saturation recovery |
+| P-021.04 | Bounded test-only high rate on one approved test port/source (not public attack) (see finish-first runbook) |
 | P-022.01 | mixed control data-plane pressure |
 | P-022.02 | backup and mutation atomicity |
 | P-022.03 | latency and recovery |
@@ -338,10 +364,11 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | P-024.06 | network impairment read control recovery |
 | P-024.07 | mixed protocol invalid input and direct control |
 | P-024.08 | post-collision recovery |
+| P-024.09 | Real continuing independent HTTPS/WSS/download and port traffic during route/cert/Agent changes, own object mutation and controlled update window (see finish-first runbook) |
 
 ## Execute and resume
 
-Use the existing private RUN_ID. New runs initialize both the original 116-row TSV and the frozen 332-group JSON; old runs remain readable and unchanged.
+Use the existing private RUN_ID. New runs initialize both the original 116-row TSV and the frozen 359-group JSON; old runs remain readable and unchanged.
 
 - Initialize once: `python3 tools/cli_only_e2e_inventory.py init --run-root <RUN_ID> --source-head <SHA>`. Add `--extended-soak` only when requested.
 - After real actions, record each group with `record-criterion --criterion-id U-001.01 --result PASS --target <HOST> --installed-head <SHA> --actual-command <REDACTED_COMMAND> --evidence <RELATIVE_RECEIPT>` and the same run root. Receipt must contain every applicable assertion, actual exit code, observed effect and cleanup as required by the canonical contract.

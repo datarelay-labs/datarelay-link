@@ -20,6 +20,14 @@
 > **Current owner execution override (2026-10-16):** The explicit owner-selected runtime executes the test; `CHATGPT_CHAT` is the default repository execution profile. Older Issue #165 Codex-only handoffs do not prohibit ChatGPT from an independent, isolated run. Preserve a **live** Codex actor's own worktree/RUN_ID without interference. Keep distinct Direct and AI/MCP user evidence where a scenario requires real AI/MCP product behavior; O-013 and O-014 are direct CLI/Bundle workflows and have no AI configuration-adviser or mirror substep. Full 116-ID coverage, real traffic and two same-HEAD release PASS runs remain mandatory. For the independent 102-ID CLI-only test, use `docs/CLI_ONLY_E2E_SCENARIOS.md`; full MCP readiness gates cannot block it.
 
 
+## 2026-12-25 — One Full campaign (new runs only)
+
+For release, execute **two complete fresh Full User E2E runs on the same qualified unchanged source/build candidate**, not a separate CLI-only campaign followed by two Full runs. Use [the runbook](FULL_USER_E2E_RUNBOOK.md) and the existing scenario bodies. Within each one RUN_ID the Direct projection retains all 102 IDs, 359 criteria, public forms/platforms and DA-01..10; the Full canonical ledger retains all 116 IDs and actual applicable AI/MCP role proof, split into the [criteria of the AI roles](FULL_E2E_AI_CRITERIA.md). Real Direct work is recorded now, not copied from another RUN_ID. Explicitly narrowed CLI-only diagnostics remain valid within their own scope but do not replace any Full result. The runtime non-destructive CLI Feature/Scenario Reconciliation gate remains separately mandatory. All original assertions, actual actors, required repetitions/load windows, native platforms, cleanup, release validators, and authority constraints remain unchanged.
+
+## 2026-12-24 — Finish-first execution revision (new runs only)
+
+The [runbook](FULL_USER_E2E_RUNBOOK.md) and [complete execution matrix](CLI_E2E_EXECUTION_MATRIX.md) are the scheduling and coverage authority for all new CLI and Full User E2E campaigns. Read these as controller/auditor, not acting persona. The 116 original IDs, all original scenario bodies, required native/real-user acceptance, repetitions, traffic and two same-HEAD release passes remain intact. The CLI-only projection retains 102 IDs and adds 27 mandatory criterion groups (359 total). For a request for **all CLI features**, execute the companion ledger as well: every public command form and the AI administration cells DA-01..DA-10; actual client/OAuth and MCP effects still require the Full User E2E lane, not inferred from CLI results. Freeze the new criterion catalog and variant plan, keep durable checkpoints, schedule oldest runnable continuation before new work, serialize shared mutable state and finish owned cleanup. An unfinished time window is IN_PROGRESS, not terminal PARTIAL. No active run is migrated or reclassified. No production, new VM/container, main/release or 3.0 change is authorized.
+
 ## NRA qualification scheduling
 
 For the planned [NRA-0–6 architecture batch](DATA_RELAY_ROADMAP.md), full User E2E qualification is scheduled after all admitted changes are integrated and the candidate is frozen. This does not change the 116 scenario IDs, persona roles, evidence requirements or separately requested E2E execution. Release still requires two complete Full Real E2E PASS runs on the same exact HEAD.
@@ -579,6 +587,8 @@ Same-run evidence reuse is required when all of the following hold:
 4. the earlier evidence still describes compatible, unchanged product/test state for the overlapping assertion;
 5. the reused evidence is linked explicitly from the later scenario disposition.
 
+New runs save each action once as a proof receipt (`tools/e2e_proof.py`). The ledger also compares host, platform, time of the lease, Server lock, background load and repeat number before another scenario may use it, and only for the criteria that `tools/e2e_execution_plan.py` names. A difference in any of them needs a new action.
+
 Do **not** repeat equivalent destructive, enrollment, restore, or load work solely to attach a second scenario label. Independent assertions that need distinct mutation, timing, or recovery proof still require their own evidence.
 
 Performance and function-under-load stop/continuation rules:
@@ -611,13 +621,15 @@ Concurrency contamination is not a product result. Record `INVALIDATED_BY_CONCUR
 
 ### 1.5.1 Complete each started scenario before reusing its resources
 
+**Suspension (2026-12-24):** when a required platform or a later wave is not available, clean the leased hosts and use the ledger action `suspend` with the next user goal. The scenario stays IN_PROGRESS, its hosts are free, and `e2e_execution_plan.py next` offers it again before new scenarios. Suspension is not a result and never replaces a runnable step.
+
 **Owner directive (2026-12-06): finish-first, parallel independent lanes.** The unit of scheduling is an original scenario ID with its complete applicable assertions, required repeats, native variants and (Full User only) separate Direct/AI receipts. Never move to an easier ID merely because one command worked. Intermediate progress is `IN_PROGRESS`; unfinished work is resumed, not closed as PARTIAL. Before beginning, assign actual hosts, a unique namespace, required target/traffic fixtures and resource ownership from the frozen per-run inventory. Do not fabricate future host availability.
 
 - Run different scenario IDs concurrently only on nonconflicting resources and namespaced shared Server state. Reserve a Server-exclusive window for Server restart, uninstall, restore/rollback, global policy/allocator changes, shared-runtime disruption, and aggregate load/Soak. Keep deliberately concurrent actors and fault windows **inside** their owning scenario, not as uncontrolled interference between scenarios. Do not serialize independent VM lanes; do not count logical clones as independent external networks.
 - For every started scenario, execute all runnable criteria, negative/recovery cases and mandatory repetitions before closing it. An observed product failure is FAIL (or FAIL_PRECONDITION for the affected dependency); record it and still execute unaffected runnable criteria. Correct self-caused setup, recover the owned target, or rerun after contamination instead of labeling it an environment blocker. Freeze actual failures before source changes and retain exact-candidate attribution.
 - A terminal PARTIAL is permitted only when some required criteria passed and a remaining criterion has a demonstrated concrete environment/tool/management/platform dependency that cannot currently be resolved within scope. Record the attempted operation, actual target, exact error, affected criteria and recovery attempted or reason unavailable. Never use PARTIAL for deferred runnable steps, missing bookkeeping, arbitrary time budget, an unfinished actor, optional unselected profile or absent numeric SLO. If no applicable criterion can run, report the attributable BLOCKED result, not PARTIAL. A known product assertion failure remains FAIL, not PARTIAL.
 - Before releasing the scenario's resources, stop and verify termination of owned processes/load/temporary target services, remove owned temporary publications/objects/files as applicable, clear disposable test configuration/policy/hostname/proxy/ports and recreate the next scenario's required baseline; preserve or restore previous values only when the current product assertion or management/another active lane explicitly requires it, and prove the next scenario's required state with the relevant public CLI/traffic observation. Preserve fixtures intentionally shared by an in-flight lane with explicit ownership and baseline receipts; no blanket uninstall between ordinary scenarios. Keep SSH, hypervisor, management routes, other actors and historical evidence intact. Record cleanup receipt even when no resources were created. Cleanup failure is not PASS: quarantine only affected resources until verified recovery, and continue independent lanes.
-- For new runs with a frozen host registry, use `tools/e2e_scenario_lifecycle.py begin` to reserve actual aliases and a unique namespace, `status` to resume active work, and `finish-full` with cleanup and distinct structured Direct/AI criterion disposition receipts. Each receipt includes scenario_id, role (direct/ai), and every applicable original criterion with id, result, actual evidence path and reason for non-PASS. This is auditor-side coordination only; it cannot replace real independent persona receipts or the existing final acceptance validator. `recover` records verified cleanup of an affected resource before reuse. All actors in a run use the same persistent private RUN_ID; the controller-local coordinator checks overlapping resources across cooperating runs. A busy resource is a queue condition, not PARTIAL or a missing-host result. Use available to find reusable alternatives and resume the same namespace without reapproval. Existing external actors remain governed by their actual ownership. No new global LAB_GO, mandatory snapshot, or blanket connectivity preflight is introduced.
+- For new runs with a frozen host registry, use `tools/e2e_scenario_lifecycle.py begin` to reserve actual aliases and a unique namespace, `status` to resume active work, and the closing commands of the [runbook](FULL_USER_E2E_RUNBOOK.md): Direct work and AI client work have separate leases, proofs and results, and the 116 rows are derived from them. Runs started before 2026-12-25 keep `finish-full` with their own Direct/AI receipts. This is auditor-side coordination only; it cannot replace real independent persona receipts or the existing final acceptance validator. `recover` records verified cleanup of an affected resource before reuse. All actors in a run use the same persistent private RUN_ID; the controller-local coordinator checks overlapping resources across cooperating runs. A busy resource is a queue condition, not PARTIAL or a missing-host result. Use available to find reusable alternatives and resume the same namespace without reapproval. Existing external actors remain governed by their actual ownership. No new global LAB_GO, mandatory snapshot, or blanket connectivity preflight is introduced.
 
 
 ## 1.6 Final completion gate
@@ -2521,6 +2533,7 @@ Prove:
 - uninstall/preserve behavior matches the documented contract;
 - purge/destructive removal, when supported and explicitly selected, removes only product-owned state according to contract;
 - reinstall creates or restores the correct authoritative state;
+- a Server in Enterprise single-443 mode enrolls Agents and carries real SSH and HTTPS traffic, and returns to Direct mode;
 - real User E2E traffic is revalidated after recovery.
 
 ## A-016 — Retained AI/MCP workflow and CLI traceability audit — MANDATORY
@@ -3044,6 +3057,8 @@ STEADY_STATE_EACH_CASE=300s
 SOAK=3600s
 ~~~
 
+The three point samples of section 1.3.2 are taken after the warm-up inside this 300 s window, at least one in each third. They are not three separate windows. Each separate load case has its own warm-up and window.
+
 The mandatory soak is a quality gate, but it is **not a serial end-of-run wait**. Start it as soon as a stable representative traffic/topology baseline exists and overlap independent persona, recovery, read-only, applicable retained AI/MCP, and isolated-load lanes whenever state isolation permits. Do not leave runnable work idle merely because the soak clock is running.
 
 Preferred test data profiles:
@@ -3546,7 +3561,7 @@ Public DNS and hostname behavior must include U-009/A-018. Enterprise single-443
 
 This section mirrors the public v2.4 CLI Reference. It is a coverage checklist, not a second grammar authority.
 
-FULL_USER_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage.
+FULL_USER_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage. `tests/test-e2e-execution-plan.py` fails when a public command path is missing here.
 
 ## 14.1 Server show
 
@@ -3554,10 +3569,12 @@ FULL_USER_E2E requires every applicable entry below to be executed through the p
 show status
 
 show managed-hosts
+show managed-services
 show managed-host <HOST>
 show managed-host <HOST> agent
 show managed-host <HOST> addresses
 show managed-host <HOST> remote-services
+show managed-host <HOST> remote-services moves
 
 show managed-host-groups
 show managed-host-group <GROUP>
@@ -3614,6 +3631,8 @@ set enrollment bulk
 
 set server public-hostname <value>
 set server bootstrap-hostname <value>
+set server publication-domain <FQDN>
+set server web-publishing <enabled|disabled> [review]
 set mcp-server hostname <FQDN>
 set mcp-server mode <MODE>
 set mcp-server contact-email <EMAIL>
@@ -3622,6 +3641,10 @@ set mcp-server acme-directory <URL>
 
 set managed-host-group <GROUP>
 set managed-host <HOST> group <GROUP>
+set managed-host <HOST> remote-service <NAME>
+set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]
+set managed-host <HOST> remote-service <NAME> move finish
+set managed-host <HOST> remote-service <NAME> move cancel
 
 set network-object <OBJECT>
 set network-group <GROUP>
@@ -3652,10 +3675,12 @@ set ai-access disabled
 ~~~text
 unset managed-host <HOST>
 unset managed-host <HOST> group <GROUP>
+unset managed-host <HOST> remote-service <NAME>
 unset managed-host-group <GROUP>
 unset enrollment <ENROLLMENT>
 unset server public-hostname
 unset server bootstrap-hostname
+unset server publication-domain
 unset mcp-server
 unset mcp-server purge
 
@@ -3703,8 +3728,10 @@ system diff <REVISION_A> <REVISION_B>
 system rollback <REVISION>
 
 system backup
+system backup [FILE] encrypted
 system backup validate <FILE>
 system restore <FILE>
+system restore <FILE> withdraw-execution
 
 system export configuration <FILE>
 system diff configuration <FILE|->
@@ -3717,10 +3744,26 @@ system certificate preflight
 system certificate issue
 system certificate renew
 system certificate import <CERT> <KEY> [CHAIN]
+system certificate remote-service status
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service issue <FQDN> [auto-renew]
+system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
+system certificate remote-service rollback <SCOPE> <REVISION>
+system certificate remote-service revoke <SCOPE> <REVISION>
+system certificate remote-service import-origin-trust <NAME> <CA>
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+system execution [status|configure|withdraw]
+system execution exception [status|approve <HOST>|withdraw <HOST>]
 
 system update product
 system update engine
 system update check-engine
+system update check-rollback
+system update rollback
 
 set ai-identity <NAME> rotate
 set ai-identity <NAME> revoke
@@ -3746,6 +3789,10 @@ show remote-service <NAME>
 
 set remote-service <NAME>
 unset remote-service <NAME>
+set proxy <URL>
+show proxy
+unset proxy
+system execution [status|configure|withdraw]
 
 system info
 system pause
