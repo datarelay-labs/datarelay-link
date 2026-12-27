@@ -2714,6 +2714,17 @@ def completion_candidates(
         return canonical_verbs(role)
     if tokens[0].startswith("!"):
         return []
+    if tokens[:3] == ["system", "execution", "exception"]:
+        actions = ["status", "approve", "withdraw"]
+        if len(tokens) == 3:
+            return _filter(actions, _current_prefix(tokens, trailing))
+        if len(tokens) == 4 and not trailing:
+            return _filter(actions, tokens[3])
+        if len(tokens) == 4 and trailing and tokens[3] in ("approve", "withdraw"):
+            return _filter(list((inventory or {}).get(CATALOG.C_CLIENT, names or [])), "")
+        if len(tokens) == 5 and tokens[3] in ("approve", "withdraw"):
+            return _filter(list((inventory or {}).get(CATALOG.C_CLIENT, names or [])), tokens[4])
+        return []
     if tokens[:2] in (["test", "remote-access"], ["test", "internet-access"], ["test", "ai-access"]):
         cmd = CATALOG.find(tokens[:2])
         if cmd is not None:

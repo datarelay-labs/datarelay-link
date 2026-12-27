@@ -45,10 +45,10 @@ class CompletionInventoryTests(unittest.TestCase):
                 self.assertEqual(GRAMMAR.complete_line(line, "server", [], {}, [], inventory=inventory), expected)
 
     def test_existing_service_permission_and_nested_access_selectors_complete(self):
-        inv = {"service-object-names": ["tcp-web"], "service-groups": ["web-services"],
+        inv = {"service-object-names": ["tcp-web"], "service-objects": ["tcp-web"], "service-groups": ["web-services"],
                "permission-objects": ["read-files"], "permission-groups": ["safe-ops"],
                "objects": ["office"], "object-groups": ["office-net"],
-               "ai-principals": ["automation-ai"], "ai-access-rules": ["allow-read"]}
+               "ai-principals": ["automation-ai"], "ai-access-rules": ["allow-read"], "clients": ["host-a"]}
         cases = {
             "show service-object tcp": ["tcp-web"],
             "show service-group web": ["web-services"],
@@ -59,6 +59,10 @@ class CompletionInventoryTests(unittest.TestCase):
             "set ai-access allow-read permission read": ["read-files"],
             "test ai-access source ": ["automation-ai"],
             "test ai-access source automation-ai destination office permission ": ["read-files", "safe-ops"],
+            "test remote-access source ": ["office", "office-net"],
+            "test internet-access source office destination office-net service ": ["tcp-web", "web-services"],
+            "system execution exception ": ["status", "approve", "withdraw"],
+            "system execution exception approve ": ["host-a"],
         }
         for line, expected in cases.items():
             with self.subTest(line=line):
