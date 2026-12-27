@@ -51,6 +51,9 @@ KILL_GRACE_SECONDS = 1.0
 NATIVE_OWNER_UNIT = "drlink-ai-agent.service"
 NATIVE_OWNER_WATCHDOG_SECONDS = 6
 NATIVE_OWNER_SWEEP_SECONDS = 2
+NATIVE_QUICK_SECONDS = 0.3  # nearly every unit and its output end within this time
+NATIVE_OUTPUT_SETTLE_SECONDS = 1.0  # for the end of the output after the unit has ended
+NATIVE_STOP_AGAIN_SECONDS = 1.0
 
 
 class SystemdOwnerWatchdog:
@@ -208,8 +211,9 @@ try:
   owner.connect(chr(0)+streams)
   for level,kind,data in owner.recvmsg(1,socket.CMSG_LEN(12))[1]:
    if (level,kind)==(socket.SOL_SOCKET,socket.SCM_RIGHTS): fds.frombytes(data[:12])
+  if len(fds)!=3 or not current(): sys.exit(125)
+  owner.send(b"1")
 except OSError: sys.exit(125)
-if len(fds)!=3 or not current(): sys.exit(125)
 for target,fd in enumerate(fds):
  os.dup2(fd,target);os.close(fd)
 argv=[raw(a) for a in (payload if mode=="argv" else ["/bin/sh","-c",payload])]
@@ -263,6 +267,8 @@ class _NativeStdio:
         self.name = 'drlink-uei-stdio-' + uuid.uuid4().hex
         self._unit, self._uid = unit, uid
         self._cancelled = threading.Event()
+        self.handed = threading.Event()  # nobody asks for the streams any more
+        self.started = False  # the command itself follows; what it exits with is its own
         ends = []
         self._listener = socket.socket(socket.AF_UNIX)
         try:
@@ -307,8 +313,11 @@ class _NativeStdio:
                         peer.settimeout(2)
                         peer.sendmsg([b'\0'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                                                 struct.pack('3i', *self._command_ends))])
+                        with contextlib.suppress(OSError):
+                            self.started = peer.recv(1) == b'1'
                         return
         finally:
+            self.handed.set()
             self._listener.close()
             ends, self._command_ends = self._command_ends, ()
             for fd in ends:
@@ -458,8 +467,11 @@ class _NativeOutputSpool:
         self.timeout=timeout
         self.sizes=[0,0]
         self.overflow=threading.Event()
+        self.cut=threading.Event()
         self.done=threading.Event()
+        self.complete=True
         self.error=None
+        self.storage_error=False
         self.thread=threading.Thread(target=self._run,name='drlink-native-output',daemon=True)
 
     def _append_latest(self,index,data):
@@ -476,44 +488,62 @@ class _NativeOutputSpool:
             self.sizes[index]=total
 
     def _append(self,index,data):
-        if self.keep_latest:
-            self._append_latest(index,data)
-            return
-        available=max(0,self.limit-self.sizes[index])
-        if len(data)>available:
-            self.overflow.set()
-        prefix=memoryview(data)[:available]
-        while prefix:
-            written=os.write(self.fds[index],prefix)
-            if written<=0:raise OSError('Native output write made no progress')
-            self.sizes[index]+=written
-            prefix=prefix[written:]
+        try:
+            if self.keep_latest:
+                self._append_latest(index,data)
+                return
+            available=max(0,self.limit-self.sizes[index])
+            if len(data)>available:
+                self.overflow.set()
+            prefix=memoryview(data)[:available]
+            while prefix:
+                written=os.write(self.fds[index],prefix)
+                if written<=0:raise OSError('Native output write made no progress')
+                self.sizes[index]+=written
+                prefix=prefix[written:]
+        except OSError:
+            self.storage_error=True
+            raise
 
-    def _fallback(self):
+    def _drain(self):
+        """Read to the end of both streams; False when somebody still held them and the rest was given up."""
+        end=time.monotonic()+self.timeout
+        sinks={'on_stdout':lambda data:self._append(0,data),'on_stderr':lambda data:self._append(1,data)}
+        # Only output and the end of the launcher wake this thread while the unit runs.
+        status=drain_process(self.proc,timeout_seconds=self.timeout,**sinks)
+        if status is None:return self._fallback(end)
+        while status:
+            # One more look after the cut: a reader that came late still finds all that was written.
+            last=self.cut.is_set() or time.monotonic()>=end
+            status=drain_process(self.proc,timeout_seconds=.2,wait_for_eof=True,**sinks)
+            if last:break
+        return status==0
+
+    def _fallback(self,end):
         # Select before consuming bytes; never fall back after native I/O.
         streams={self.proc.stdout.fileno():0,self.proc.stderr.fileno():1}
         for fd in streams:os.set_blocking(fd,False)
-        end=time.monotonic()+self.timeout
         while streams:
-            remaining=end-time.monotonic()
-            if remaining<=0:raise OSError('Native output drain deadline')
-            ready,_,_=select.select(list(streams),[],[],min(remaining,.2))
+            last=self.cut.is_set() or time.monotonic()>=end
+            ready,_,_=select.select(list(streams),[],[],.2)
             for fd in ready:
                 try:data=os.read(fd,65536)
                 except BlockingIOError:data=None
                 if data is None:continue  # readiness raced another kernel event
                 if data:self._append(streams[fd],data)
                 else:del streams[fd]
+            if last:break
+        return not streams
 
     def _run(self):
         try:
             if self.stdio is not None:self.stdio.hand_over(self.timeout)
-            status=drain_process(self.proc,on_stdout=lambda data:self._append(0,data),
-                on_stderr=lambda data:self._append(1,data),
-                timeout_seconds=self.timeout,wait_for_eof=True)
-            if status is None:self._fallback()
-            elif status!=0:raise OSError('Native output EOF unconfirmed')
-            for fd in self.fds:os.fsync(fd)
+            self.complete=self._drain()
+            try:
+                for fd in self.fds:os.fsync(fd)
+            except OSError:
+                self.storage_error=True
+                raise
         except BaseException as exc:
             self.error=type(exc).__name__
         finally:
@@ -524,17 +554,30 @@ class _NativeOutputSpool:
                 except OSError:self.error=self.error or 'pipe_close'
             for fd in self.fds:
                 try:os.close(fd)
-                except OSError:self.error=self.error or 'output_close'
+                except OSError:
+                    self.storage_error=True
+                    self.error=self.error or 'output_close'
             self.done.set()
 
     def cancel(self):
         if self.stdio is not None:self.stdio.cancel()
 
-    def finish(self,timeout=3):
-        # The unit has ended: nobody will ask for the streams any more.
+    def settled(self,ended,wait):
+        """The unit has ended, so nobody will ask for the streams any more; True once they are read.
+
+        A process that the command moved out of its unit can hold them open for as long as it runs.
+        Its output does not belong to the job: what was read until now stays, the rest is given up.
+        """
         self.cancel()
-        if not self.done.wait(timeout) or self.error:
-            raise JobError('recovery_required','Native output drain unconfirmed')
+        if not self.done.wait(wait) and time.monotonic()-ended>=NATIVE_OUTPUT_SETTLE_SECONDS:
+            self.cut.set()
+            self.end_launcher()
+        return self.done.is_set()
+
+    def end_launcher(self):
+        # Not Popen.kill(): it would collect the exit status that the reader watches.
+        if self.proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):os.kill(self.proc.pid,signal.SIGKILL)
 
 
 class JobSupervisor:
@@ -566,6 +609,7 @@ class JobSupervisor:
         self._native_input_deadlines = {}
         self._native_submissions = set()
         self._native_output = {}
+        self._native_ending = {}  # job key -> how it ends, until its unit and its output have ended
         self._native_storage_fault = False
         self._native_unconfirmed_receipts = set()
         self._owner_watchdog = None
@@ -817,17 +861,26 @@ class JobSupervisor:
             os.close(out_fd)
             os.close(err_fd)
         started = _now()
-        meta = {
-            "job_key": key, "owner": owner, "host_id": host_id, "state": "RUNNING",
-            "fingerprint": fingerprint, "pid": proc.pid, "pgid": proc.pid,
-            "pid_start_ticks": _pid_start_token(proc.pid), "started_at": started,
-            "deadline_at": started + execution_timeout, "retention_ttl": retention_ttl,
-            "finished_at": None, "exit_status": None, "signal": None, "reason": None,
-            "stop_requested": False, "input_total": 0, "stdin_open": True,
-        }
         self._procs[key] = proc
         self._stdin_open[key] = True
-        self._save(meta)
+        try:
+            meta = {
+                "job_key": key, "owner": owner, "host_id": host_id, "state": "RUNNING",
+                "fingerprint": fingerprint, "pid": proc.pid, "pgid": proc.pid,
+                "pid_start_ticks": _pid_start_token(proc.pid), "started_at": started,
+                "deadline_at": started + execution_timeout, "retention_ttl": retention_ttl,
+                "finished_at": None, "exit_status": None, "signal": None, "reason": None,
+                "stop_requested": False, "input_total": 0, "stdin_open": True,
+            }
+            self._save(meta)
+        except BaseException:
+            # Without a record nobody would supervise it: a start that failed leaves nothing running.
+            _signal_group(proc.pid, signal.SIGKILL)
+            proc.wait()
+            self._procs.pop(key, None)
+            self._stdin_open.pop(key, None)
+            proc.stdin.close()
+            raise
         return self._public(meta)
 
     def _assert_native_root(self):
@@ -902,23 +955,33 @@ class JobSupervisor:
             raise JobError('recovery_required','Native job identity cannot be confirmed')
         return fields
 
-    def _native_stop(self,meta,observed):
+    def _native_stop(self,meta,observed,*,wait=1,ask=True):
+        """Ask for the end of the whole unit; True once it has ended.
+
+        The service manager kills one that ignores the request after a second. The caller looks again later.
+        """
+        def ended(fields):
+            return fields is None or (fields['ActiveState'] in ('inactive','failed') and not fields.get('ControlGroup'))
         if observed is None:
-            return
+            return True
         unit=self._native_unit(meta)
         # Never signal a raw PID or an unrelated unit; compare exact owner
         # nonce and invocation before requesting cgroup-wide stop.
         current=self._native_observe(meta)
-        if current is None:return
-        if current['InvocationID']!=observed['InvocationID']:
+        if current is not None and current['InvocationID']!=observed['InvocationID']:
             raise JobError('recovery_required','Native job invocation changed')
+        if ended(current):return True
+        if not ask:return False
         try:
-            subprocess.run(['/usr/bin/systemctl','stop',unit],check=True,capture_output=True,timeout=5)
+            subprocess.run(['/usr/bin/systemctl','stop',*([] if wait else ['--no-block']),unit],
+                           check=True,capture_output=True,timeout=wait or 3)
+        except subprocess.TimeoutExpired as exc:
+            if not wait:raise JobError('recovery_required','Native cgroup stop unconfirmed') from exc
         except (OSError,subprocess.SubprocessError) as exc:
-            raise JobError('recovery_required','Native cgroup stop unconfirmed') from exc
-        current=self._native_observe(meta)
-        if current is not None and (current['ActiveState'] not in ('inactive','failed') or current.get('ControlGroup')):
-            raise JobError('recovery_required','Native cgroup termination unconfirmed')
+            if not ended(self._native_observe(meta)):  # it can have ended by itself in between
+                raise JobError('recovery_required','Native cgroup stop unconfirmed') from exc
+            return True
+        return bool(wait) and ended(self._native_observe(meta))
 
     def _spawn_native(self,key,workload,owner,host_id,execution_timeout,retention_ttl,fingerprint,
                       account,cwd,authority,authority_deadline,authority_check,launch_deadline,owner_binding,renewable,lease_deadline):
@@ -994,7 +1057,6 @@ class JobSupervisor:
                     stdio.abandon()
                     os.close(out_fd);os.close(err_fd)
                     spool.error='thread_start';spool.done.set()
-                    self._native_storage_failure(key)
                     raise
             # Preserve STARTING until systemd reports an actual invocation.
             meta['stdin_open']=True;self._save(meta)
@@ -1006,25 +1068,53 @@ class JobSupervisor:
             raise
 
     def _native_finish(self,meta,state,*,exit_status=None,sig=None,reason=None,observed=None):
-        self._native_stop(meta,observed)
+        """End a job step by step: its unit, its output, its record. The first cause stays.
+
+        The caller holds the lock under which all jobs are supervised, so this never waits long for
+        one of them: the record comes back unchanged until its unit and its output have ended, and
+        the next look goes on from there.
+        """
         key=meta['job_key'];proc=self._procs.get(key)
-        self._close_stdin(key)
+        ending=self._native_ending.setdefault(key,
+            {'as':(state,exit_status,sig,reason),'asked':None,'ended':None,'slow':False})
+        state,exit_status,sig,reason=ending['as']
+        # Several slow ones at once must not add up to more than the owner watchdog allows.
+        wait=0 if any(other['slow'] for other in self._native_ending.values()) else NATIVE_QUICK_SECONDS
+        if ending['ended'] is None:
+            now=time.monotonic()
+            ask=ending['asked'] is None or now-ending['asked']>=NATIVE_STOP_AGAIN_SECONDS
+            if ask:
+                ending['asked']=now
+            ended=self._native_stop(meta,observed,wait=wait,ask=ask)
+            if self._stdin_open.get(key):self._close_stdin(key)
+            if not ended:
+                ending['slow']=True
+                return meta
+            ending['ended']=time.monotonic()
         spool=self._native_output.get(key)
         # The native drain observes child exit without reaping. Reap only
         # after the reader is finished; otherwise its watch can race wait().
+        if spool is not None and not spool.settled(ending['ended'],wait):
+            ending['slow']=True
+            return meta
+        if proc is not None:
+            try:proc.wait(timeout=NATIVE_QUICK_SECONDS)
+            except subprocess.TimeoutExpired:
+                if spool is not None:spool.end_launcher()  # of a unit that has ended; the command is gone
+                return meta
+        self._close_stdin(key)
         if spool is not None:
-            try:spool.finish()
-            except JobError:
+            if spool.storage_error:
                 self._native_storage_failure(key)
-                if spool.done.is_set() and proc is not None:
-                    try:proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        _LOG.warning('Native job submission still unreaped after spool failure; retained for recovery')
-                    else:self._procs.pop(key,None)
-                raise
-            if spool.overflow.is_set() and state not in ('UNKNOWN','STOPPED','TIMEOUT'):
+                self._procs.pop(key,None)
+                raise JobError('recovery_required','Native output drain unconfirmed')
+            if spool.error:
+                state,sig,reason='UNKNOWN',None,'native_output_unconfirmed'
+            elif spool.overflow.is_set() and state not in ('UNKNOWN','STOPPED','TIMEOUT'):
                 state,reason='OUTPUT_LIMIT','output_limit'
                 exit_status,sig=None,None
+            elif not spool.complete and reason is None:
+                reason='output_incomplete'
         elif (meta['native'].get('output_mode')=='bounded-pipe-v1'
               and meta['native'].get('submission_phase')!='prepared'):
             # A restarted owner cannot prove that all previous pipe bytes
@@ -1032,10 +1122,7 @@ class JobSupervisor:
             state='UNKNOWN'
             if reason!='native_receipt_interrupted':reason='native_owner_restarted'
             exit_status,sig=None,None
-        if proc is not None:
-            try:proc.wait(timeout=3)
-            except subprocess.TimeoutExpired as exc:
-                raise JobError('recovery_required','Native submission outcome unconfirmed') from exc
+        self._native_ending.pop(key,None)
         self._native_output.pop(key,None)
         self._procs.pop(key,None)
         self._native_authorities.pop(key,None)
@@ -1054,6 +1141,18 @@ class JobSupervisor:
         # is durable. Never clear unrelated unit failure state.
         self._cleanup_native_unit(meta)
         return meta
+
+    def _native_settle(self,key,seconds=8):
+        """The final record of a job that is ending. The lock is free meanwhile: supervision goes on."""
+        end=time.monotonic()+seconds
+        while True:
+            meta=self._load(key)
+            if key not in self._native_ending:return meta
+            meta=self._native_finish(meta,'UNKNOWN',observed=self._native_observe(meta))
+            if key not in self._native_ending:return meta
+            if time.monotonic()>=end:
+                raise JobError('recovery_required','Native cgroup termination unconfirmed')
+            self._input_wait.wait(.05)
 
     def _cleanup_native_unit(self,meta):
         # Retention may only remove the receipt after the manager confirms
@@ -1103,6 +1202,8 @@ class JobSupervisor:
             self._recover_prepared_native(meta)
             return self._native_finish(meta,'UNKNOWN',reason='boot_changed')
         observed=self._native_observe(meta,allow_pending=True)
+        if key in self._native_ending:
+            return self._native_finish(meta,'UNKNOWN',observed=observed)
         if native.get('submission_phase')=='prepared' and (observed is not None or proc is not None):
             self._native_storage_failure(key)
             raise JobError('recovery_required','Native prepared intent has unexpected submission evidence')
@@ -1135,10 +1236,10 @@ class JobSupervisor:
             if result=='timeout':return self._native_finish(meta,'TIMEOUT',reason='native_execution_deadline',observed=observed)
             if code=='1' and status is not None and status.isdecimal():
                 # 125 is the selected-account pre-exec guard rejection;
-                # systemd also uses 200+ for setup failures. These overlap
-                # with possible shell exit codes: preserve the actual status
-                # but do not claim the workload executed in ambiguous cases.
-                if int(status)==125 or int(status)>=200:
+                # systemd also uses 200+ for setup failures. A command can
+                # exit with the same numbers (ssh: 255), so they count as its
+                # own only when it is known that the command itself started.
+                if (int(status)==125 or int(status)>=200) and not self._native_started(key):
                     return self._native_finish(meta,'UNKNOWN',exit_status=int(status),reason='native_launch_or_exit_unconfirmed',observed=observed)
                 return self._native_finish(meta,'DONE',exit_status=int(status),observed=observed)
             if code in ('2','3') and status is not None and status.isdecimal():
@@ -1158,6 +1259,13 @@ class JobSupervisor:
                 (self._dir(key)/name).stat().st_size>self.output_limit for name in ('stdout','stderr')):
             return self._native_finish(meta,'OUTPUT_LIMIT',reason='output_limit',observed=observed)
         return meta
+
+    def _native_started(self,key):
+        spool=self._native_output.get(key)
+        if spool is None or spool.stdio is None:return False
+        spool.cancel()
+        spool.stdio.handed.wait(.5)
+        return spool.stdio.started
 
     # ---- state machine -----------------------------------------------
     def _discard_unrecorded(self, key: str) -> None:
@@ -1668,7 +1776,8 @@ class JobSupervisor:
             meta["stop_requested"] = True
             self._save(meta)
             if meta.get("native"):
-                return self._public(self._native_finish(meta,"STOPPED",reason="stop_requested",observed=self._native_observe(meta)))
+                self._native_finish(meta,"STOPPED",reason="stop_requested",observed=self._native_observe(meta))
+                return self._public(self._native_settle(key))
             grace = max(0.0, min(float(grace_seconds), 30.0))
             sig = self._terminate_tree(meta["pgid"], grace)
             self._truncate_outputs(key)
@@ -1688,7 +1797,7 @@ class JobSupervisor:
 
     def recover(self) -> dict:
         """Reconcile jobs left by a previous Agent process; never guess an outcome."""
-        adopted, unknown, completed = [], [], []
+        adopted, unknown, completed, ending = [], [], [], []
         with self._lock:
             # Reconcile interrupted retention only after verifying the
             # already-persisted retirement keys, never infer from absence.
@@ -1718,7 +1827,7 @@ class JobSupervisor:
                     if key in self._procs:
                         raise JobError('recovery_required','Dirty receipt requires a fresh owner')
                     self._native_finish(meta,'UNKNOWN',reason='native_receipt_interrupted',observed=observed)
-                    unknown.append(key)
+                    ending.append(key)
                     continue
                 if meta.get("state") not in ACTIVE_STATES:
                     if (meta.get('native') and self._native_unit(meta) in present
@@ -1728,8 +1837,8 @@ class JobSupervisor:
                     continue
                 key = meta["job_key"]
                 if meta.get("native"):
-                    result=self._refresh_native(meta)
-                    (completed if result["state"]=="DONE" else unknown).append(key)
+                    self._refresh_native(meta)
+                    ending.append(key)
                     continue
                 try:
                     token = _pid_start_token(meta["pid"])
@@ -1751,6 +1860,8 @@ class JobSupervisor:
                     # A process of that number that started later is another program: it gets no signal.
                     self._finalize(meta, "UNKNOWN", reason="agent_restart_unconfirmed", end_group=token is None)
                     unknown.append(key)
+            for key in ending:
+                (completed if self._native_settle(key)["state"]=="DONE" else unknown).append(key)
         return {"adopted": sorted(adopted), "unknown": sorted(unknown), "completed": sorted(completed)}
 
     def _retired_root(self,*,create=False):
@@ -1844,6 +1955,7 @@ class JobSupervisor:
             # Detached fixture capture remains bounded until the old native
             # unit stops; no new owner adopts the old in-memory drain.
             self._native_output.clear()
+            self._native_ending.clear()
 
     def shutdown_children(self) -> None:
         """Kill every still-active job of this root (tests/service shutdown) and stop monitoring."""
@@ -1861,12 +1973,20 @@ class JobSupervisor:
                 # handles still let shutdown clean up children safely.
                 persisted = []
                 _LOG.error("job shutdown could not enumerate persisted metadata")
-            for meta in persisted:
-                if meta.get("state") in ACTIVE_STATES:
-                    if meta.get("native"):
-                        self._native_finish(meta,"UNKNOWN",reason="owner_shutdown",observed=self._native_observe(meta))
-                    else:
+            for step in ("ask","settle"):  # all of them end at the same time, not one after the other
+                for meta in persisted:
+                    if meta.get("state") not in ACTIVE_STATES:
+                        continue
+                    if not meta.get("native"):
                         _signal_group(meta["pgid"], signal.SIGKILL)
+                        continue
+                    try:
+                        if step=="ask":
+                            self._native_finish(meta,"UNKNOWN",reason="owner_shutdown",observed=self._native_observe(meta))
+                        else:
+                            self._native_settle(meta["job_key"])
+                    except JobError as exc:
+                        _LOG.error("job shutdown could not confirm the end of a native unit: %s", exc)
             remaining = {}
             for key, proc in list(self._procs.items()):
                 # The persisted record may be unreadable; the locally created

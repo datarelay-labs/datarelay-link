@@ -997,6 +997,23 @@ else:
             os.killpg(self.sup._procs["j-slow"].pid,signal.SIGKILL)
             self.assertEqual(self.sup.stop("j-slow","p1")["state"],"STOPPED")
 
+    def test_a_start_that_cannot_be_recorded_leaves_nothing_running(self):
+        started = self.root.parent/"pid"
+        def full(_meta):
+            end = time.monotonic()+5
+            while not (started.exists() and started.read_text().strip()) and time.monotonic()<end:
+                time.sleep(.01)
+            raise OSError(errno.ENOSPC,"no space")
+        with mock.patch.object(self.sup,"_save",side_effect=full), self.assertRaises(OSError):
+            self.sup.start("j-full","echo $$ > %s; exec sleep 30"%started,owner="p1",host_id="h1",execution_timeout=3)
+        pid = int(started.read_text())
+        end = time.monotonic()+2
+        while alive(pid) and time.monotonic()<end:
+            time.sleep(.01)
+        self.assertFalse(alive(pid))
+        self.assertFalse((self.root/"j-full").exists())
+        self.assertNotIn("j-full",self.sup._procs)
+
     def test_a_folder_without_a_record_does_not_stop_the_service(self):
         self.sup.shutdown_children()
         for name, files in (("j-empty",()),("j-begun",("receipt.pending","meta.tmp"))):

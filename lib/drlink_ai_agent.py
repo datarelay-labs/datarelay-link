@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import binascii
+import collections
 import errno
 import itertools
 import json
@@ -74,6 +75,10 @@ class LocalFileNotFound(ControlPlaneError):
     """An already-authorized local file operand is absent, not denied."""
 
 
+class LocalFileRefused(ControlPlaneError):
+    """Why the file system kept an authorized operation from being done; never names a path."""
+
+
 def _regular_file_stat(path: Path):
     # Call only after path authorization. Never classify permission errors,
     # directories, special files or symlinks as absent.
@@ -136,7 +141,29 @@ def prepare_native_file_path(action, path, patterns):
     return resolved
 
 
-FILE_OWNER_ERROR = "the file belongs to another account or group, and this account cannot keep that; nothing was written"
+FILE_OWNER_ERROR = ("this account cannot keep the owner, group, access list, security label or attributes of the file; "
+                    "nothing was written")
+
+
+def _keep_attribute(old, attribute, new_fd):
+    try:
+        value = os.getxattr(old, attribute, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno in (errno.ENODATA, errno.ENOTSUP):
+            return
+        raise ControlPlaneError(FILE_OWNER_ERROR) from None
+    try:
+        if value != _own_attribute(new_fd, attribute):
+            os.setxattr(new_fd, attribute, value)
+    except OSError:
+        raise ControlPlaneError(FILE_OWNER_ERROR) from None
+
+
+def _own_attribute(fd, attribute):
+    try:
+        return os.getxattr(fd, attribute)
+    except OSError:
+        return None
 
 
 def keep_acl(dir_fd, name, new_fd):
@@ -145,19 +172,28 @@ def keep_acl(dir_fd, name, new_fd):
     Without it the group bits, which are the mask of a list, would become what the
     owning group may do, and everybody named in the list would lose access.
     """
-    attribute = "system.posix_acl_access"
+    if sys.platform.startswith("linux"):
+        _keep_attribute("/proc/self/fd/%d/%s" % (dir_fd, name), "system.posix_acl_access", new_fd)
+
+
+def keep_label(dir_fd, name, new_fd):
+    """Give the new file the SELinux label and the user attributes of the old one, while it still belongs to this account.
+
+    Without the label the service that reads the file may no longer do so.
+    """
     if not sys.platform.startswith("linux"):
         return
+    old = "/proc/self/fd/%d/%s" % (dir_fd, name)
     try:
-        acl = os.getxattr("/proc/self/fd/%d/%s" % (dir_fd, name), attribute, follow_symlinks=False)
+        names = [item for item in os.listxattr(old, follow_symlinks=False) if item.startswith("user.")]
     except OSError as exc:
-        if exc.errno in (errno.ENODATA, errno.ENOTSUP):
-            return
-        raise ControlPlaneError(FILE_OWNER_ERROR) from None
-    try:
-        os.setxattr(new_fd, attribute, acl)
-    except OSError:
-        raise ControlPlaneError(FILE_OWNER_ERROR) from None
+        if exc.errno != errno.ENOTSUP:
+            raise ControlPlaneError(FILE_OWNER_ERROR) from None
+        names = []
+    if os.path.exists("/sys/fs/selinux/enforce"):  # a label has a meaning, and can be set, only there
+        names.append("security.selinux")
+    for attribute in names:
+        _keep_attribute(old, attribute, new_fd)
 
 
 def native_file_result(action, path, payload, status, data, truncated):
@@ -171,7 +207,7 @@ def native_file_result(action, path, payload, status, data, truncated):
                   -10:"the file system is read-only",-11:"the file name is too long",
                   -12:"the disk reported an input/output error"}.get(
                       status,"file cannot be opened safely")
-        raise ControlPlaneError(reason)
+        raise LocalFileRefused(reason)
     if action in ("read_file","download_file"):
         return {"path":str(path),"bytes":len(data),"truncated":truncated,"content_b64":_b64(data)}
     if action in ("write_file","upload_file"):
@@ -265,6 +301,7 @@ def write_file(path: str, content: bytes, patterns: list[str]) -> dict:
                 os.fsync(fd)
                 if existing is not None:
                     # Same file for everybody else: its owner, group and permissions stay.
+                    keep_label(dir_fd, raw.name, fd)
                     own = os.fstat(fd)
                     if (own.st_uid, own.st_gid) != (existing.st_uid, existing.st_gid):
                         try:
@@ -544,6 +581,84 @@ def _renewable_worker_name(job_id):
     return 'drlink-renewable-attempt:%s' % job_id
 
 
+#: What the signed management exchange tolerates between the clocks of both sides.
+MAX_CLOCK_DIFFERENCE_SECONDS = 300
+
+
+class _ClaimTime:
+    """When a claimed job was granted, on the clocks of this host.
+
+    A grant carries the time of the Server, and two machines never have the same time: compared
+    with the local clock, every operation was refused on a host that was one second behind. The
+    answer to a claim belongs to exactly one signed request, so the grant was made between sending
+    that request and receiving its answer. From there only the monotonic clock counts.
+    """
+    def __init__(self, sent=None, sent_wall=None):
+        self.received=time.monotonic()
+        self.received_wall=datetime.now(timezone.utc)
+        self.sent=self.received if sent is None else sent
+        self.sent_wall=self.received_wall if sent_wall is None else sent_wall
+
+    def local(self, issued, moment):
+        """A time of the Server on the clock of this host."""
+        return self.received_wall+(moment-issued)
+
+    def deadline(self, issued, end, *, renewed):
+        """Monotonic end of the authority; never later than on the Server.
+
+        A command is held to the Server's own time by its renewals. For anything else the whole
+        exchange counts as used, and one second more because `issued_at` has no fractions.
+        """
+        ahead=max(0,(self.sent_wall-issued).total_seconds()-1)
+        behind=max(0,(issued-self.received_wall).total_seconds())
+        if max(ahead,behind)>MAX_CLOCK_DIFFERENCE_SECONDS:
+            raise ControlPlaneError('The clock of this Managed Host is %d minutes %s the DRLink Server. Set its time (NTP), '
+                                    'then repeat the operation; nothing was started'
+                                    % (max(ahead,behind)//60,'ahead of' if ahead else 'behind'))
+        return (self.received if renewed else self.sent-1)+(end-issued).total_seconds()
+
+
+def _server_moment(value):
+    if not isinstance(value,str):raise ControlPlaneError('Invalid execution deadline')
+    try:parsed=datetime.fromisoformat(value.replace('Z','+00:00'))
+    except ValueError:raise ControlPlaneError('Invalid execution deadline') from None
+    if parsed.tzinfo is None:raise ControlPlaneError('Invalid execution deadline')
+    return parsed
+
+
+def _authority_deadline(job, grant, allowed, *, renewed=False):
+    """Until when, on the monotonic clock, a claimed grant may be used."""
+    issued=_server_moment(grant.get('issued_at'))
+    end=min(_server_moment(job['deadline_at']),issued+timedelta(seconds=allowed))
+    if grant.get('rule_expiry') is not None:end=min(end,_server_moment(grant['rule_expiry']))
+    deadline=(job.get('claim_time') or _ClaimTime()).deadline(issued,end,renewed=renewed)
+    if time.monotonic()>=deadline:
+        raise ControlPlaneError('Execution authority expired')
+    return deadline
+
+
+def _local_deadline(job):
+    """`deadline_at` of a job as this host's clock shows it; unchanged for a job without a granted time."""
+    grant=job.get('execution')
+    try:
+        return job['claim_time'].local(_server_moment(grant['issued_at']),_server_moment(job['deadline_at'])).isoformat()
+    except (KeyError,TypeError,AttributeError,ControlPlaneError):
+        return job.get('deadline_at')
+
+
+#: Why a command that was started has no ordinary end.
+END_REASONS = {
+    'output_limit':'The command was ended: it wrote more than 1 MiB to one output stream. Send large output to a file.',
+    'authority_revoked':'The command was ended while it ran: its permission or approval was withdrawn or could not be renewed.',
+    'authority_expired':'The command was ended at its time limit. Use job_start for a longer one.',
+    'native_execution_deadline':'The command was ended at its time limit. Use job_start for a longer one.',
+    'stop_requested':'The command was stopped on request.',
+    'output_incomplete':'The command ended, but a process it started elsewhere still held its output. Output after that point is missing.',
+    'native_launch_or_exit_unconfirmed':'It is not certain that the command ran: the launcher reported its exit status.',
+}
+END_UNCONFIRMED = 'The end of the command could not be confirmed. It may have run: check before you repeat it.'
+
+
 class _RunningExecutionLease:
     """Process-local lease; no persisted monotonic timestamp survives restart.
 
@@ -647,6 +762,8 @@ class AgentLoop:
         self._renewable_workers = set()
         self._short_workers = set()
         self._short_idle = 0
+        self._short_ordinary = 0  # places in use by anything but reading, feeding and stopping jobs
+        self._short_waiting = collections.deque()  # claimed, without a place yet
         self._short_jobs = queue.SimpleQueue()
         self._short_lock = threading.Lock()
         self.base_url = (base_url or "").rstrip("/")
@@ -712,6 +829,7 @@ class AgentLoop:
                     and time.monotonic() - reported < UEI_UNAPPROVED_REPORT_SECONDS):
                 self._unapproved_reported = reported
                 return []
+            sent,sent_wall=time.monotonic(),datetime.now(timezone.utc)
             payload = mgmt.claim_ai_jobs_on_server(
                 root=self.agent_root, limit=1, wait_ms=self._claim_hold_ms,
                 execution={'version':1,'profile':profile,'worker':worker},
@@ -725,7 +843,8 @@ class AgentLoop:
                 raise ControlPlaneError('Account-bound execution is not ready')
             if profile is None:
                 self._unapproved_reported = time.monotonic()
-            return payload['jobs']
+            claim_time=_ClaimTime(sent,sent_wall)
+            return [dict(job,claim_time=claim_time) for job in payload['jobs']]
         body = {"limit": 4}
         timeout = 10
         if self.wait_ms:
@@ -875,10 +994,13 @@ class AgentLoop:
         if 'job_action' in args:
             raise ControlPlaneError('Missing native job continuation')
         duration=grant.get('execution_timeout',30)
+        if (renewable and self._job_supervisor is not None and type(duration) is int
+                and duration>self._job_supervisor.max_execution_seconds):
+            raise ControlPlaneError('execution_timeout %d exceeds the limit of this Managed Host (%d seconds)'
+                                    % (duration,self._job_supervisor.max_execution_seconds))
         if (renewable and (not command or type(duration) is not int or not 1<=duration<=86400
                            or args.get('execution_timeout')!=duration or job.get('timeout')!=duration
-                           or self._job_supervisor is None or duration>self._job_supervisor.max_execution_seconds
-                           or not self._job_supervisor.owner_watchdog_ready())
+                           or self._job_supervisor is None or not self._job_supervisor.owner_watchdog_ready())
                 or (not renewable and 'execution_timeout' in args)):
             raise ControlPlaneError('Account-bound renewable execution not ready or duration changed')
         if job['capability']!='list_processes' and grant.get('operand')!=args.get('cwd' if command else 'path'):
@@ -912,20 +1034,8 @@ class AgentLoop:
                 raise ControlPlaneError('Execution path outside approved account roots')
             # The original immutable hard deadline is distinct from the
             # renewable short authority lease. Neither can extend the other.
-            now=datetime.now(timezone.utc)
-            def moment(value):
-                if not isinstance(value,str):raise ControlPlaneError('Invalid execution deadline')
-                parsed=datetime.fromisoformat(value.replace('Z','+00:00'))
-                if parsed.tzinfo is None:raise ControlPlaneError('Invalid execution deadline')
-                return parsed
-            issued=moment(grant.get('issued_at'))
             allowed=duration+(UEI_JOB_OVERHEAD_SECONDS if renewable else 0)
-            end=min(moment(job['deadline_at']),issued+timedelta(seconds=allowed))
-            if grant.get('rule_expiry') is not None:end=min(end,moment(grant['rule_expiry']))
-            remaining=(end-now).total_seconds()
-            if issued>now or remaining<=0:
-                raise ControlPlaneError('Execution authority expired')
-            deadline=time.monotonic()+min(allowed,remaining)
+            deadline=_authority_deadline(job,grant,allowed,renewed=command)
             def approved():
                 _,current_state,current_machine=runtime._read_protected_execution_state(self.agent_root)
                 current_profile=runtime._approved_profile_from_state(current_state,current_machine)
@@ -951,7 +1061,7 @@ class AgentLoop:
                     renewable=renewable,lease_deadline=lease.input_deadline)
         if not command:
             with self._file_turn(job['capability'],str(args.get('path') or ''),deadline):
-                return full.execute_account_file_action(account,job['capability'],args,patterns,timeout=min(30,remaining),
+                return full.execute_account_file_action(account,job['capability'],args,patterns,timeout=min(30,max(.001,deadline-time.monotonic())),
                     authority_deadline=deadline,authority_check=approved)
         # Only the bounded synchronous command closes stdin immediately.
         # A renewable Job preserves the existing interactive input contract.
@@ -959,7 +1069,7 @@ class AgentLoop:
             try:supervisor.input(job['id'],grant['principal'],eof=True)
             except JobError as exc:
                 if exc.code!='closed':raise
-        output={'stdout':bytearray(),'stderr':bytearray()};cursors={'stdout':0,'stderr':0}
+        output={'stdout':bytearray(),'stderr':bytearray()};cursors={'stdout':0,'stderr':0};confirmed=True
         try:
             while True:
                 if self.stop_event.is_set():lease.revoke()
@@ -971,17 +1081,24 @@ class AgentLoop:
                     page=receipt[stream];output[stream].extend(base64.b64decode(page['data_b64'],validate=True));cursors[stream]=page['next_cursor']
                 if receipt['state'] not in ('STARTING','RUNNING') and all(not receipt[s]['data_b64'] for s in output):break
                 if time.monotonic()>deadline+6:
-                    raise ControlPlaneError('Native command terminal receipt unconfirmed')
+                    confirmed=False
+                    break
         finally:
             lease.revoke()
         out,out_truncated=_bound(bytes(output['stdout']),MAX_STDOUT_BYTES)
         err,err_truncated=_bound(bytes(output['stderr']),MAX_STDERR_BYTES)
-        state=receipt['state'];code=receipt['exit_status']
+        state=receipt['state'] if confirmed else 'UNKNOWN'
+        reason=receipt.get('reason') if confirmed else 'native_exit_unconfirmed'
+        code=receipt['exit_status']
         if code is None and receipt.get('signal') is not None:code=-receipt['signal']
-        return {'result':'ALLOW' if state=='DONE' else 'TIMEOUT' if state=='TIMEOUT' else 'DENY' if state=='STOPPED' else 'ERROR',
-            'exit_status':code,'stdout':out.decode('utf-8','replace'),'stderr':err.decode('utf-8','replace'),
+        result={'result':'ALLOW' if state=='DONE' else 'TIMEOUT' if state=='TIMEOUT' else 'DENY' if state=='STOPPED' else 'ERROR',
+            'state':state,'exit_status':code,'stdout':out.decode('utf-8','replace'),'stderr':err.decode('utf-8','replace'),
             'stdout_truncated':out_truncated or state=='OUTPUT_LIMIT','stderr_truncated':err_truncated or state=='OUTPUT_LIMIT',
-            'duration_ms':int((receipt['finished_at']-receipt['started_at'])*1000),'fingerprint':_fingerprint(args['command'])}
+            'duration_ms':int(((receipt['finished_at'] or time.time())-receipt['started_at'])*1000),
+            'fingerprint':_fingerprint(args['command'])}
+        if reason or state!='DONE':
+            result.update(reason=reason,**{'error' if state!='DONE' else 'notice':END_REASONS.get(reason,END_UNCONFIRMED)})
+        return result
 
     def _execute_native_continuation(self,job,grant,args):
         import drlink_v24_runtime as runtime
@@ -1008,18 +1125,7 @@ class AgentLoop:
             account=full.approved_execution_account(profile,name)
         # The original live authority predicate is checked by the supervisor
         # on every refresh. No new lease or command is launched here.
-        now=datetime.now(timezone.utc)
-        def moment(value):
-            if not isinstance(value,str):raise ControlPlaneError('Invalid continuation deadline')
-            parsed=datetime.fromisoformat(value.replace('Z','+00:00'))
-            if parsed.tzinfo is None:raise ControlPlaneError('Invalid continuation deadline')
-            return parsed
-        issued=moment(grant['issued_at'])
-        end=min(moment(job['deadline_at']),issued+timedelta(seconds=30))
-        if grant['rule_expiry'] is not None:end=min(end,moment(grant['rule_expiry']))
-        if not issued<=now<end:
-            raise ControlPlaneError('Native continuation authority expired')
-        deadline=time.monotonic()+(end-now).total_seconds()
+        deadline=_authority_deadline(job,grant,30)
         self._await_renewable_launch(binding['job_id'],args.get('job_action'),deadline)
         result=self._job_supervisor.continue_native(binding,grant['principal'],machine,name,
             account.approved_identity,args,deadline=deadline)
@@ -1049,7 +1155,7 @@ class AgentLoop:
                 self._execute_claim(job)
         except Exception:
             self._complete_with_retry(job['id'],{'result':'ERROR','error':'Attempt transport unavailable'},
-                claim_token=job.get('claim_token'),attempt_id=job.get('attempt_id'),deadline_at=job.get('deadline_at'))
+                claim_token=job.get('claim_token'),attempt_id=job.get('attempt_id'),deadline_at=_local_deadline(job))
 
     def run_once(self) -> int:
         self._renewable_workers={worker for worker in self._renewable_workers if worker.is_alive()}
@@ -1061,27 +1167,34 @@ class AgentLoop:
                 if (supervisor is None or not supervisor.owner_watchdog_ready()
                         or len(self._renewable_workers)>=supervisor.max_concurrent):
                     self._complete_with_retry(job['id'],{'result':'DENY','error':'Renewable executor capacity unavailable'},
-                        claim_token=job.get('claim_token'),attempt_id=job.get('attempt_id'),deadline_at=job.get('deadline_at'))
+                        claim_token=job.get('claim_token'),attempt_id=job.get('attempt_id'),deadline_at=_local_deadline(job))
                     continue
                 worker=threading.Thread(target=self._run_attempt,args=(job,),
                                         name=_renewable_worker_name(job['id']),daemon=True)
                 worker.start()
                 self._renewable_workers.add(worker)
-            elif not (self._concurrent and self._account_bound_execution and self._hand_to_short_worker(job)):
+            elif self._concurrent and self._account_bound_execution:
+                self._hand_to_short_worker(job)
+            else:
                 self._execute_claim(job)
         return len(jobs)
 
-    def _hand_to_short_worker(self,job):
-        """False when all places are taken; the claim loop then does the work itself.
-
-        The last places are for reading, feeding and stopping jobs.
-        """
+    @staticmethod
+    def _is_follow_up(job):
         grant=job.get('execution')
-        follow_up=isinstance(grant,dict) and 'continuation' in grant
+        return isinstance(grant,dict) and 'continuation' in grant
+
+    def _hand_to_short_worker(self,job):
+        """Start the attempt, or keep it until a place is free: the claim loop must go on, since only it
+        receives the request that reads or stops a job."""
         with self._short_lock:
+            self._short_waiting.append(job)
             self._short_workers={worker for worker in self._short_workers if worker.is_alive()}
-            if len(self._short_workers)-self._short_idle>=SHORT_WORKERS-(0 if follow_up else SHORT_WORKERS_FOR_FOLLOW_UPS):
-                return False
+            if len(self._short_workers)-self._short_idle>=SHORT_WORKERS:
+                return
+            job=self._next_short_attempt()
+            if job is None:
+                return
             if self._short_idle:
                 self._short_idle-=1
                 self._short_jobs.put(job)
@@ -1089,7 +1202,23 @@ class AgentLoop:
                 worker=threading.Thread(target=self._run_short_attempts,args=(job,),name='drlink-short-attempts',daemon=True)
                 worker.start()
                 self._short_workers.add(worker)
-        return True
+
+    def _next_short_attempt(self):
+        """The waiting attempt that may use a free place, or None. The caller holds the lock.
+
+        The last places are for reading, feeding and stopping jobs, and those come first.
+        """
+        if self.stop_event.is_set():
+            return None
+        for follow_up in (True,False):
+            if not follow_up and self._short_ordinary>=SHORT_WORKERS-SHORT_WORKERS_FOR_FOLLOW_UPS:
+                break
+            job=next((job for job in self._short_waiting if self._is_follow_up(job)==follow_up),None)
+            if job is not None:
+                self._short_waiting.remove(job)
+                self._short_ordinary+=not follow_up
+                return job
+        return None
 
     def _run_short_attempts(self,job):
         """One attempt after the other over one connection, until there is nothing to do for a moment."""
@@ -1100,7 +1229,12 @@ class AgentLoop:
                 except Exception:
                     # The attempt ends at its deadline on the Server; the next one is unaffected.
                     logging.getLogger("drlink.agent").warning("an attempt could not be reported")
-                with self._short_lock:self._short_idle+=1
+                with self._short_lock:
+                    self._short_ordinary-=not self._is_follow_up(job)
+                    job=self._next_short_attempt()
+                    if job is not None:
+                        continue
+                    self._short_idle+=1
                 try:job=self._short_jobs.get(timeout=SHORT_WORKER_IDLE_SECONDS)
                 except queue.Empty:
                     with self._short_lock:
@@ -1114,14 +1248,15 @@ class AgentLoop:
         job_id = job.get("id")
         claim_token = job.get("claim_token")
         attempt_id = job.get("attempt_id")
-        if _deadline_passed(job.get("deadline_at")):
+        deadline_at = _local_deadline(job)
+        if _deadline_passed(deadline_at):
             result = {
                 "result": "DENY",
                 "error": "job deadline expired before execution",
             }
             self._complete_with_retry(
                 job_id, result, claim_token=claim_token,
-                attempt_id=attempt_id, deadline_at=job.get("deadline_at"),
+                attempt_id=attempt_id, deadline_at=deadline_at,
             )
             return
         try:
@@ -1139,7 +1274,7 @@ class AgentLoop:
             result = {"result": "ERROR", "error": str(exc)}
         self._complete_with_retry(
             job_id, result, claim_token=claim_token,
-            attempt_id=attempt_id, deadline_at=job.get("deadline_at"),
+            attempt_id=attempt_id, deadline_at=deadline_at,
         )
 
     def run(self) -> None:

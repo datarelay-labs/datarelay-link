@@ -93,7 +93,9 @@ The owner of a host records the approval there with `sudo drlink system executio
 - `timeout_seconds`: 1–86,400; default 3,600.
 - `wait_ms`: 0–5,000; default 1,000 on starts and 0 on polls.
 - Starts return `job_id`, running/completed state, execution account, cwd,
-  bounded stdout/stderr, exit status, timeout and duration.
+  bounded stdout/stderr, exit status, timeout and duration. `reason` says why a
+  job had no ordinary end. With `output_incomplete` it ended, but a process that it
+  moved elsewhere still held its output; `output_complete` is false then.
 - At most 32 live/retained entries exist. Completed entries expire after ten
   minutes or are reclaimed oldest-first to admit another command. Running
   jobs are never reclaimed to bypass the concurrency limit.
@@ -200,7 +202,7 @@ What the current source does on a Managed Host differs from the table:
 
 - `get_host` returns no account names. An AI cannot look up there which accounts it may use.
 - `job_start` takes only `endpoint`, `command` and `execution_timeout`. It refuses `run_as` and `cwd`; the job runs as the default account of the Rule.
-- `exec`, the file tools and `list_processes` pass `run_as` on to a Managed Host with approved accounts, but their tool descriptions still say that `run_as` works for `server:self` only.
+- `exec`, the file tools and `list_processes` pass `run_as` on to a Managed Host with approved accounts, and the tool descriptions say so. The name must be one that the Rule allows.
 
 So an additional account in a Rule for a Managed Host has an effect only when the AI is told the account name.
 

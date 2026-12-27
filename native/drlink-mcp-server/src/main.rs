@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 mod control_transport;
 mod owner_watchdog;
@@ -43,6 +43,27 @@ struct AppState {
     control: ControlTransport,
     public_base: String,
     rates: Arc<Mutex<Rates>>,
+    metadata: PublicReply,
+    health: PublicReply,
+}
+
+/// One answer for everybody who asks without a token. At most one question at a time, and one a
+/// second, reaches the control plane: these requests must not take the places of the callers with one.
+#[derive(Clone, Default)]
+struct PublicReply(Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>);
+
+impl PublicReply {
+    async fn get(&self, control: &ControlTransport, op: &str) -> Result<Value, String> {
+        let mut last = self.0.lock().await;
+        if let Some((at, reply)) = last.as_ref() {
+            if at.elapsed() < Duration::from_secs(1) {
+                return Ok(reply.clone());
+            }
+        }
+        let reply = control.call(json!({"op":op})).await?;
+        *last = (reply.get("ok") == Some(&Value::Bool(true))).then(|| (Instant::now(), reply.clone()));
+        Ok(reply)
+    }
 }
 
 fn rpc_error(id: &Value, code: i64, message: &str, data: Option<Value>) -> Value {
@@ -413,7 +434,7 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
 }
 
 async fn health(State(state): State<AppState>) -> Response {
-    match control_call(&state, json!({"op":"health"})).await {
+    match state.health.get(&state.control, "health").await {
         Ok(reply) if reply.get("ok") == Some(&Value::Bool(true)) => {
             let status = reply.get("status").cloned().unwrap_or(json!({}));
             (StatusCode::OK, Json(json!({"status":if status.get("mcp_configured")==Some(&Value::Bool(true)) {"Healthy"} else {"Not configured"},"revision":status.get("revision"),"service":"drlink-mcp-server"}))).into_response()
@@ -548,6 +569,11 @@ fn cors(response: &mut Response) {
             "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
         ),
     );
+    // Without this a page sees that it is refused, but not where to authorize or when to come again.
+    h.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("WWW-Authenticate, Retry-After"),
+    );
     h.insert(
         header::ACCESS_CONTROL_MAX_AGE,
         HeaderValue::from_static("600"),
@@ -557,12 +583,8 @@ fn cors(response: &mut Response) {
 async fn oauth_metadata(
     State(state): State<AppState>,
     uri: Uri,
-    headers: HeaderMap,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Response {
-    let request = json!({"op":"oauth_metadata"});
-    let op = control_call(&state, request).await;
-    let Ok(reply) = op else {
+    let Ok(reply) = state.metadata.get(&state.control, "oauth_metadata").await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"temporarily_unavailable"})),
@@ -1151,6 +1173,13 @@ async fn mcp(
         )
             .into_response();
     }
+    // The preflight lets a page of an allowed origin call; it must be able to read every answer too.
+    let mut response = mcp_answer(state, headers, peer, body).await;
+    cors(&mut response);
+    response
+}
+
+async fn mcp_answer(state: AppState, headers: HeaderMap, peer: SocketAddr, body: Bytes) -> Response {
     let source = client_source(peer, &headers);
     if rate_limited(&state, "post", &source, 120, 60) {
         return (
@@ -1385,29 +1414,6 @@ fn unauthorized_response(state: &AppState, id: &Value) -> Response {
     response
 }
 
-async fn options() -> Response {
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
-    );
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static(
-            "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
-        ),
-    );
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_MAX_AGE,
-        HeaderValue::from_static("600"),
-    );
-    response
-}
-
 async fn options_cors() -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
     cors(&mut response);
@@ -1513,6 +1519,8 @@ async fn run_server() {
         control: ControlTransport::new(socket.clone()),
         public_base: String::new(),
         rates: Arc::new(Mutex::new(HashMap::new())),
+        metadata: PublicReply::default(),
+        health: PublicReply::default(),
     };
     let public_base = match control_call(&bootstrap, json!({"op":"oauth_metadata"})).await {
         Ok(reply) if reply.get("ok") == Some(&Value::Bool(true)) => reply
@@ -1623,6 +1631,8 @@ async fn serve(listener: TcpListener, socket: PathBuf, public_base: String) -> R
         control: ControlTransport::new(socket),
         public_base,
         rates: Arc::new(Mutex::new(HashMap::new())),
+        metadata: PublicReply::default(),
+        health: PublicReply::default(),
     };
     let app = Router::new()
         .route("/healthz", get(health))
@@ -1655,7 +1665,7 @@ async fn serve(listener: TcpListener, socket: PathBuf, public_base: String) -> R
         .route("/agent/v1/complete", post(agent_complete))
         .route(
             "/mcp",
-            post(mcp).options(options).delete(|| async {
+            post(mcp).options(options_cors).delete(|| async {
                 (
                     StatusCode::METHOD_NOT_ALLOWED,
                     [(header::ALLOW, "GET, POST")],
@@ -1866,7 +1876,42 @@ mod tests {
             control: ControlTransport::new(PathBuf::from("/nonexistent")),
             public_base: String::new(),
             rates: Arc::new(Mutex::new(HashMap::new())),
+            metadata: PublicReply::default(),
+            health: PublicReply::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn requests_without_a_token_ask_the_control_plane_once() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = env::temp_dir().join(format!("drlink-public-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                sleep(Duration::from_millis(50)).await;
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).await.unwrap();
+                stream.write_all(b"{\"ok\":true}\n").await.unwrap();
+            }
+        });
+        let control = ControlTransport::new(path.clone());
+        let public = PublicReply::default();
+        let calls: Vec<_> = (0..100)
+            .map(|_| {
+                let (control, public) = (control.clone(), public.clone());
+                tokio::spawn(async move { public.get(&control, "health").await })
+            })
+            .collect();
+        for call in calls {
+            assert!(call.await.unwrap().is_ok());
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        std::fs::remove_file(&path).unwrap();
     }
 
     fn unix_now() -> u64 {

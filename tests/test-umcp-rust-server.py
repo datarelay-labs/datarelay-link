@@ -234,6 +234,73 @@ class RustNativeMcpE2E(unittest.TestCase):
             self.assertIn("startup failed", result.stderr)
             self.assertFalse(control.exists())
 
+    def test_requests_without_a_token_leave_room_and_a_page_can_read_every_answer(self):
+        """Forty requests for the public metadata made authenticated callers "busy"."""
+        binary = Path(os.environ.get(
+            "DRLINK_MCP_SERVER_BINARY",
+            str(ROOT / "native/drlink-mcp-server/target/release/drlink-mcp-server"),
+        ))
+        self.assertTrue(binary.is_file(), "build the pinned Rust server before this test")
+        with tempfile.TemporaryDirectory(prefix="drlink-umcp-public-") as directory:
+            program = Path(directory) / "control.py"
+            program.write_text(
+                "import json, socketserver, sys, time\n"
+                "asked = []\n"
+                "class Answer(socketserver.StreamRequestHandler):\n"
+                "    def handle(self):\n"
+                "        op = json.loads(self.rfile.readline())['op']\n"
+                "        if op == 'oauth_metadata':\n"
+                "            asked.append(op)\n"
+                "            time.sleep(0 if len(asked) == 1 else 1.5)\n"
+                "        reply = {'ok': op != 'authenticate', 'base': 'https://public.example.invalid', 'resource': {},\n"
+                "                 'authorization_server': {}, 'status': {}}\n"
+                "        self.wfile.write(json.dumps(reply).encode() + b'\\n')\n"
+                "class Server(socketserver.ThreadingUnixStreamServer):\n"
+                "    daemon_threads, request_queue_size = True, 128\n"
+                "Server(sys.argv[sys.argv.index('--socket') + 1], Answer).serve_forever()\n", encoding="utf-8")
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            process = subprocess.Popen([str(binary)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env={
+                "PATH": os.environ["PATH"], "DRLINK_MCP_LISTEN": "127.0.0.1", "DRLINK_MCP_PORT": str(port),
+                "DRLINK_PYTHON": sys.executable, "DRLINK_MCP_CONTROL_PROGRAM": str(program),
+                "DRLINK_MCP_CONTROL_SOCKET": str(Path(directory) / "control.sock")})
+
+            def ask(path, method="GET", **headers):
+                body = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}' if method == "POST" else None
+                request = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=body, method=method,
+                                                 headers={name.replace("_", "-"): value for name, value in headers.items()})
+                try:
+                    with urllib.request.urlopen(request, timeout=30) as answer:
+                        return answer.status, answer.headers, answer.read()
+                except urllib.error.HTTPError as exc:
+                    return exc.code, exc.headers, exc.read()
+
+            try:
+                for _ in range(100):
+                    try:
+                        self.assertEqual(ask("/healthz")[0], 200)
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                page = {"Origin": "https://app.example", "Host": "public.example.invalid", "Content_Type": "application/json"}
+                with ThreadPoolExecutor(40) as pool:
+                    public = [pool.submit(ask, "/.well-known/oauth-protected-resource") for _ in range(40)]
+                    time.sleep(0.5)
+                    status, headers, body = ask("/mcp", "POST", Authorization="Bearer unknown", **page)
+                    self.assertEqual({answer.result()[0] for answer in public}, {200})
+                self.assertEqual(status, 401, body)
+                self.assertEqual(headers["Access-Control-Allow-Origin"], "*")
+                self.assertIn("WWW-Authenticate", headers["Access-Control-Expose-Headers"])
+                self.assertIn("resource_metadata", headers["WWW-Authenticate"])
+                status, headers, _body = ask("/mcp", "OPTIONS", **page)
+                self.assertEqual((status, headers["Access-Control-Allow-Origin"]), (204, "*"))
+                status, headers, _body = ask("/mcp", "POST", **dict(page, Origin="http://other.example"))
+                self.assertEqual((status, headers["Access-Control-Allow-Origin"]), (403, None))
+            finally:
+                process.terminate()
+                process.wait(10)
+
     def test_streamable_http_oauth_and_current_ai_access(self):
         binary = Path(os.environ.get(
             "DRLINK_MCP_SERVER_BINARY",

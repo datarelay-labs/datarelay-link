@@ -9,6 +9,7 @@ pair the launcher used. The command therefore collects its streams from the owne
 import os
 import pwd
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ import threading
 import time
 import types
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -237,6 +239,199 @@ class FollowUpDuringLaunchTests(unittest.TestCase):
         self.launch((0.3, "RUNNING"))
         self.assertLess(self.wait("job_poll", "other"), 0.2)
         self.assertIsNone(self.supervisor.launch_state("other"))
+
+
+class ServiceManager:
+    """What a job needs of systemd: units that are process groups, asked through systemd-run and systemctl."""
+
+    def __init__(self):
+        self.units, self.lock = {}, threading.Lock()
+        self.popen, self.run = subprocess.Popen, subprocess.run
+
+    def start(self, line, **kwargs):
+        if line[0] != "/usr/bin/systemd-run":
+            return self.popen(line, **kwargs)
+        option = dict(part.split("=", 1) for part in line[:line.index("/usr/bin/python3")] if "=" in part)
+        command = child(line)
+        command[0] = sys.executable
+        process = self.popen(command, cwd=option["--working-directory"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        # As with --wait: the launcher ends together with its unit.
+        launcher = self.popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=kwargs["stderr"])
+        self.units[option["--unit"]] = {"process": process, "hold": launcher.stdin, "ending": None,
+                                        "description": option["--description"], "invocation": uuid.uuid4().hex}
+        return launcher
+
+    def systemctl(self, line, **kwargs):
+        if line[0] != "/usr/bin/systemctl":
+            return self.run(line, **kwargs)
+        name = next(part for part in line if part.startswith("drlink-uei-job-"))
+        with self.lock:
+            unit = self.units.get(name)
+            if line[1] == "stop" and unit and unit["ending"] is None:
+                unit["ending"] = threading.Thread(target=self.end, args=(name, unit), daemon=True)
+                unit["ending"].start()
+        if line[1] == "show":
+            return subprocess.CompletedProcess(line, 0, self.show(unit), "")
+        if line[1] == "reset-failed":
+            self.units.pop(name, None)
+        if line[1] == "stop" and unit and "--no-block" not in line:
+            unit["ending"].join(kwargs["timeout"])
+            if unit["ending"].is_alive():
+                raise subprocess.TimeoutExpired(line, kwargs["timeout"])
+        return subprocess.CompletedProcess(line, 0, b"", b"")
+
+    @staticmethod
+    def signal(unit, number):
+        try:
+            os.killpg(unit["process"].pid, number)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def end(self, name, unit):
+        self.signal(unit, signal.SIGTERM)
+        end = time.monotonic() + 1  # TimeoutStopSec
+        while time.monotonic() < end and self.signal(unit, 0):
+            unit["process"].poll()
+            time.sleep(.01)
+        self.signal(unit, signal.SIGKILL)
+        unit["process"].wait()
+        self.units.pop(name, None)
+        unit["hold"].close()
+
+    def show(self, unit):
+        fields = {"LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead", "InvocationID": "", "ControlGroup": ""}
+        if unit:
+            code = unit["process"].poll()
+            fields = {"LoadState": "loaded", "ActiveState": "active", "SubState": "running" if code is None else "exited",
+                      "Description": unit["description"], "InvocationID": unit["invocation"], "ControlGroup": "/unit",
+                      "Result": "success", "ExecMainCode": "0" if code is None else "1" if code >= 0 else "2",
+                      "ExecMainStatus": str(abs(code or 0))}
+            if code:  # it failed: the rest of the unit is killed at once
+                self.signal(unit, signal.SIGKILL)
+                unit["hold"].close()
+                fields.update(ActiveState="failed", SubState="failed", ControlGroup="", Result="exit-code")
+        return "".join("%s=%s\n" % item for item in fields.items())
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux systemd launcher")
+class NativeEndTests(unittest.TestCase):
+    """The end of one job concerns that job. The watchdog restarts the service, with the jobs of
+    everybody, when the supervision of all of them pauses for six seconds."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="native-end-")
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(os.path.realpath(tmp.name))
+        manager = ServiceManager()
+        for target, name, value in ((subprocess, "Popen", manager.start), (subprocess, "run", manager.systemctl),
+                                    (jobs._NativeStdio, "_is_command", lambda _stdio, _peer: True)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.sup = jobs.JobSupervisor(str(self.cwd / "jobs"), monitor_interval=.05)
+        self.addCleanup(self.sup.shutdown_children)
+        self.sweeps = [time.monotonic()]
+        self.sup._owner_watchdog = mock.Mock(completed_sweep=self.swept)
+
+    def swept(self, started):
+        if time.monotonic() - started <= jobs.NATIVE_OWNER_SWEEP_SECONDS:
+            self.sweeps.append(time.monotonic())
+
+    def longest_pause(self):
+        return max(after - before for before, after in zip(self.sweeps, self.sweeps[1:] + [time.monotonic()]))
+
+    def start(self, key, command, *, check=lambda: True, groups=()):
+        who = account()
+        who.approved_identity = "me"
+        who.launch_options = lambda: {"extra_groups": [*os.getgroups(), *groups]}
+        now = time.monotonic()
+        with self.sup._lock:
+            os.mkdir(self.sup._dir(key), 0o700)
+            return self.sup._spawn_native(key, ("shell", command), "p1", "h1", 25, 600, "f", who, str(self.cwd),
+                                          {"attempt": key}, now + 30, check, now + 8, None, False, None)
+
+    def wait_for(self, key, *states, seconds=8):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            result = self.sup.poll(key, "p1", wait_ms=50)
+            if result["state"] in states:
+                return result
+        self.fail("%s is %s" % (key, result["state"]))
+
+    def output(self, key):
+        return (self.sup._dir(key) / "stdout").read_bytes()
+
+    def test_output_held_by_a_process_outside_the_unit_costs_only_its_own_job(self):
+        self.start("other", "sleep 20")
+        for code in (0, 3):
+            key, holder = "su-%d" % code, self.cwd / ("holder-%d" % code)
+            # As "su - user -c 'app &'" does: the application gets a session, and its own cgroup.
+            self.start(key, "setsid sh -c 'echo $$ > %s; exec sleep 30' & while [ ! -s %s ]; do sleep .02; done; "
+                            "printf done; exit %d" % (holder, holder, code))
+            result = self.wait_for(key, *jobs.TERMINAL_STATES)
+            pid = int(holder.read_text())
+            self.addCleanup(lambda pid=pid: os.kill(pid, signal.SIGKILL))
+            os.kill(pid, 0)  # it does run on
+            self.assertEqual((result["state"], result["exit_status"], result["reason"]), ("DONE", code, "output_incomplete"))
+            self.assertEqual(self.output(key), b"done")
+        self.assertFalse(self.sup._native_storage_fault)
+        self.assertEqual(self.sup.poll("other", "p1")["state"], "RUNNING")
+        self.assertLess(self.longest_pause(), 2)
+
+    def test_many_jobs_that_ignore_the_request_to_end_do_not_stop_the_supervision(self):
+        allowed = [True]
+        self.start("other", "sleep 20")
+        names = ["deaf-%d" % index for index in range(7)]
+        for name in names:
+            self.start(name, "trap '' TERM; echo ready; while :; do sleep .05; done", check=lambda: allowed[0])
+        for name in names:
+            self.wait_for(name, "RUNNING")
+            while not self.output(name):
+                time.sleep(.01)
+        allowed[0] = False
+        for name in names:
+            result = self.wait_for(name, *jobs.TERMINAL_STATES)
+            self.assertEqual((result["state"], result["reason"]), ("STOPPED", "authority_revoked"))
+        self.assertLess(self.longest_pause(), 2)
+        self.assertEqual(self.sup.poll("other", "p1")["state"], "RUNNING")
+
+    def test_a_stop_waits_for_its_own_job_only(self):
+        self.start("other", "sleep 20")
+        self.start("deaf", "trap '' TERM; echo ready; while :; do sleep .05; done")
+        while not self.output("deaf"):
+            time.sleep(.01)
+        self.wait_for("deaf", "RUNNING")
+        stopped = []
+        stopper = threading.Thread(target=lambda: stopped.append(self.sup.stop("deaf", "p1")))
+        stopper.start()
+        longest = 0
+        while stopper.is_alive():
+            began = time.monotonic()
+            self.assertEqual(self.sup.poll("other", "p1")["state"], "RUNNING")
+            longest = max(longest, time.monotonic() - began)
+        self.assertEqual((stopped[0]["state"], stopped[0]["reason"]), ("STOPPED", "stop_requested"))
+        self.assertLess(longest, .7)
+
+    def test_an_exit_status_of_the_command_is_not_taken_for_a_failed_launch(self):
+        for code in (125, 200, 255):  # ssh reports 255
+            self.start("own-%d" % code, "printf ran; exit %d" % code)
+            result = self.wait_for("own-%d" % code, *jobs.TERMINAL_STATES)
+            self.assertEqual((result["state"], result["exit_status"], result["reason"]), ("DONE", code, None))
+            self.assertEqual(self.output("own-%d" % code), b"ran")
+        self.start("refused", "printf ran", groups=[2 ** 31 - 2])
+        result = self.wait_for("refused", *jobs.TERMINAL_STATES)
+        self.assertEqual((result["state"], result["exit_status"]), ("UNKNOWN", 125))
+        self.assertEqual(self.output("refused"), b"")
+
+    def test_an_ordinary_command_ends_at_once_with_all_its_output(self):
+        began = time.monotonic()
+        self.start("plain", "head -c 300000 /dev/zero; echo err >&2")
+        result = self.wait_for("plain", *jobs.TERMINAL_STATES)
+        self.assertEqual((result["state"], result["exit_status"], result["reason"]), ("DONE", 0, None))
+        self.assertEqual(len(self.output("plain")), 300000)
+        self.assertLess(time.monotonic() - began, 3)
 
 
 if __name__ == "__main__":
