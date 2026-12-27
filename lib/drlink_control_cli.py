@@ -660,6 +660,8 @@ def _set_mcp_tls(plane: ControlPlane, rest):
     sys.stdout.write("MCP TLS intent updated.\n")
     sys.stdout.write("Mode: %s\n" % (state.get("mode") or "(unset)"))
     sys.stdout.write("Hostname: %s\n" % (state.get("hostname") or "(unset)"))
+    if prop in ("acme-directory", "acme-directory-url"):
+        sys.stdout.write("ACME directory: %s\n" % (state.get("acme_directory_url") or "(default)"))
     if not state.get("hostname"):
         sys.stdout.write("Next: set mcp-server hostname <FQDN>\n")
     elif state.get("mode") == mcp_tls.MODE_AUTO_ACME:

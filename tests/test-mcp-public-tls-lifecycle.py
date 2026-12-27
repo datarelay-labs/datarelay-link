@@ -1005,6 +1005,15 @@ class McpTlsLifecycleTests(unittest.TestCase):
         self.assertIn("The present certificate stays in use.", out.getvalue())
         self.assertNotIn("There is no valid certificate now.", out.getvalue())
 
+    def test_acme_directory_setting_rejects_non_url(self):
+        with self.assertRaisesRegex(mcp_tls.McpTlsError, "ACME directory must be an HTTPS URL") as error:
+            mcp_tls.configure_intent(self.plane, acme_directory_url="not-a-url")
+        self.assertEqual(error.exception.failure_class, "ACME_DIRECTORY_INVALID")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dispatch(["set", "mcp-server", "acme-directory", "https://acme.example.com/directory"], root=self.tmp)
+        self.assertIn("ACME directory: https://acme.example.com/directory", out.getvalue())
+
     def test_user_certificate_activation_disables_automatic_renewal(self):
         host = "mcp.example.test"
         mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)

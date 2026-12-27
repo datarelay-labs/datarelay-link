@@ -3180,7 +3180,14 @@ def _configure_intent(
             raise McpTlsError("acme environment must be STAGING or PRODUCTION", failure_class="ACME_ENV_INVALID")
         state["acme_environment"] = env
     if acme_directory_url is not None:
-        state["acme_directory_url"] = str(acme_directory_url).strip()
+        directory = str(acme_directory_url).strip()
+        from urllib.parse import urlsplit
+        parsed = urlsplit(directory)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.fragment or any(ch.isspace() for ch in directory)):
+            raise McpTlsError("ACME directory must be an HTTPS URL without credentials or a fragment",
+                              failure_class="ACME_DIRECTORY_INVALID")
+        state["acme_directory_url"] = directory
     state["cloud_compatible"] = cloud_compatible_for_mode(state["mode"]) if state.get("mode") else None
     state["private_ca_warning"] = state.get("mode") == MODE_PRIVATE_CA
     if state.get("mode") == MODE_AUTO_ACME:
