@@ -50,6 +50,21 @@ paths:
       - "public-surface"
     invalidates:
       - "DRLINK-PUBLIC-SURFACE-PARITY-001"
+  "lib/drlink_*wizard.py":
+    domains:
+      - "public-surface"
+    invalidates:
+      - "DRLINK-PUBLIC-SURFACE-PARITY-001"
+  "lib/drlink_*setup.py":
+    domains:
+      - "public-surface"
+    invalidates:
+      - "DRLINK-PUBLIC-SURFACE-PARITY-001"
+  "lib/drlink_ai_readiness.py":
+    domains:
+      - "public-surface"
+    invalidates:
+      - "DRLINK-PUBLIC-SURFACE-PARITY-001"
   "install-*.sh":
     domains:
       - "public-surface"
