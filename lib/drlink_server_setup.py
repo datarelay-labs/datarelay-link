@@ -902,13 +902,20 @@ def _await_request(plane, io, client, request, seconds=45) -> None:
             break
         time.sleep(1)
     status = row["status"] if row is not None else "UNKNOWN"
+    selector = plane.host_selector(client["id"])
     if status == "PENDING":
-        _emit(io, "Not applied yet. Look again: sudo drlink show managed-host %s remote-services" % (client["label"] or client["id"]))
+        _emit(io, "Not applied yet. Look again: sudo drlink show managed-host %s remote-services" % selector)
     elif status == "FAILED":
-        _emit(io, "ERROR: the Agent did not apply it (%s). See: sudo drlink show managed-host %s remote-services" % (
-            row["reason"] or "no reason given", client["label"] or client["id"]))
-    else:
+        if row["reason"] == "ACTIVATION_PENDING":
+            explanation = v24.managed_remote_service_failure_explanation(plane, client["id"], dict(row))
+            _emit(io, explanation or "The Agent saved this request but activation is pending; it will retry.")
+        else:
+            _emit(io, "ERROR: the Agent did not apply it (%s). See: sudo drlink show managed-host %s remote-services" % (
+                row["reason"] or "no reason given", selector))
+    elif status == "APPLIED":
         _emit(io, "Applied by the Agent.")
+    else:
+        _emit(io, "The request result is unknown; inspect the current state: sudo drlink show managed-host %s remote-services" % selector)
 
 
 def _tcp_object(plane, service) -> tuple:

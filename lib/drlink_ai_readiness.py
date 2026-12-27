@@ -217,6 +217,8 @@ def show_rule_readiness(plane, row) -> str:
     obstacle = rule_obstacle(plane, row)
     text = "\nReadiness (stored approvals and the last Agent reports; no command was run):\n"
     entries = rule_readiness(plane, row)
+    if obstacle:
+        entries = [{**entry, "access": "Denied"} for entry in entries]
     owner = plane.conn.execute("SELECT name FROM ai_principals WHERE id=?", (row["source_identity_id"],)).fetchone()
     runs = "".join("  %s: %s\n" % (e["host"], _last_run(plane, owner["name"] if owner else "", e["host"])) for e in entries)
     return text + ("Not in effect: %s\n" % obstacle if obstacle else "") + readiness_text(entries) + (

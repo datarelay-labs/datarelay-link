@@ -42,6 +42,9 @@ class ReplLiveInventoryTests(unittest.TestCase):
         }
         self.editor = REPL.LineEditor(self.payload)
 
+    def test_mutating_command_refresh_matches_case_insensitive_dispatch(self):
+        self.assertTrue(REPL._should_refresh_inventory(["SET", "network-object", "new-host", "type", "ip"]))
+
     def test_secret_classifier_failure_keeps_input_out_of_history(self):
         class BrokenGrammar:
             def looks_secret(self, _line):

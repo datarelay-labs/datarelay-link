@@ -26,6 +26,14 @@ GRAMMAR = load("frp_ctl_grammar", "lib/frp_ctl_grammar.py")
 
 
 class CompletionInventoryTests(unittest.TestCase):
+    def test_removed_enrollment_commands_point_to_current_public_entry(self):
+        for words, replacement in ((["create", "enrollment", "--yes"], "set enrollment zero-touch"),
+                                   (["delete", "enrollment", "abc", "--yes"], "unset enrollment <ENROLLMENT-ID>"),
+                                   (["zero-touch", "create", "--yes"], "set enrollment zero-touch")):
+            with self.subTest(words=words):
+                result = GRAMMAR.public_option_rejection(words)
+                self.assertIn(replacement, result["message"])
+
     def test_named_object_and_rule_fields(self):
         cases = {
             "set network-object office ": ["type", "value"],

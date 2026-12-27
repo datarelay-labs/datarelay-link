@@ -98,6 +98,29 @@ class Guided(unittest.TestCase):
         self.assertIn("Server settings already changed before this Review", text)
         self.assertIn("Back to the menu. Server settings already changed", text)
 
+    def test_unknown_remote_service_request_is_not_reported_as_applied(self):
+        client = self.host()
+        shown, io = StringIO(), wizard.ScriptedIO([], out=[])
+        io.out = _Joined(shown)
+        with redirect_stdout(shown):
+            setup._await_request(self.plane, io, client, {"id": "request-was-removed"})
+        self.assertIn("result is unknown", shown.getvalue())
+        self.assertNotIn("Applied by the Agent", shown.getvalue())
+
+    def test_activation_pending_explains_agent_saved_and_is_retrying(self):
+        client = self.host()
+        self.plane.conn.execute(
+            "INSERT INTO managed_remote_service_requests(id,client_id,name,operation,desired_json,expected_json,status,reason,created_at) "
+            "VALUES ('request-pending',?,'ssh','set','{}','{}','FAILED','ACTIVATION_PENDING','now')", (client["id"],))
+        self.plane.conn.commit()
+        shown, io = StringIO(), wizard.ScriptedIO([], out=[])
+        io.out = _Joined(shown)
+        with redirect_stdout(shown):
+            setup._await_request(self.plane, io, client, {"id": "request-pending"})
+        self.assertIn("saved this request but could not activate it yet", shown.getvalue())
+        self.assertIn("keeps retrying", shown.getvalue())
+        self.assertNotIn("did not apply it", shown.getvalue())
+
 
 class _Joined:
     def __init__(self, target):

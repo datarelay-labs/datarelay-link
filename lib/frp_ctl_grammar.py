@@ -1586,6 +1586,16 @@ def public_option_rejection(tokens):
     if bad is None:
         return None
     focus = [t for t in toks if not t.startswith("-")]
+    guided_focus = focus[1:] if focus[:1] == ["help"] else focus
+    stale_guidance = (
+        (("create", "enrollment"), "set enrollment zero-touch"),
+        (("delete", "enrollment"), "unset enrollment <ENROLLMENT-ID>"),
+        (("zero-touch", "create"), "set enrollment zero-touch"),
+    )
+    for prefix, replacement in stale_guidance:
+        if tuple(guided_focus[:len(prefix)]) == prefix:
+            return {"status": "error", "exit_code": 2,
+                    "message": "This enrollment command is no longer available.\n\nUse the current command:\n  %s" % replacement}
     # ConfigurationBundle stdin path uses a lone "-" (not a GNU option).
     if bad == "-":
         for prefix in (
@@ -1613,7 +1623,6 @@ def public_option_rejection(tokens):
         ("zero-touch", "create"),
         ("egress", "add-destination"),
     )
-    guided_focus = focus[1:] if focus[:1] == ["help"] else focus
     is_guided = False
     for prefix in guided_prefixes:
         if tuple(guided_focus[: len(prefix)]) == prefix:

@@ -2251,7 +2251,7 @@
   },
   {
     "roles": "server",
-    "detail": "Permanently remove DRLink-owned MCP TLS certificate and ACME account material and clear MCP TLS intent. Requires an interactive TTY y/N confirmation; non-interactive use fails closed.",
+    "detail": "Permanently remove DRLink-owned MCP TLS certificate and ACME account material and clear MCP TLS intent. Without --yes, interactive use requires y/N confirmation and non-interactive use fails closed.",
     "aliases": [],
     "destructive": true,
     "hidden": false,
@@ -4166,7 +4166,7 @@
     "roles": "client",
     "category": "Remote Services",
     "summary": "Delete a Remote Service",
-    "detail": "Delete an Agent Remote Service after interactive y/N confirmation. Non-interactive deletion fails closed. When the Server is reachable, its publication is removed and the endpoint is released; when offline, deletion is queued for synchronization.",
+    "detail": "Delete an Agent Remote Service after confirmation. Without --yes, interactive use requires y/N confirmation and non-interactive use fails closed. When the Server is reachable, its publication is removed and the endpoint is released; when offline, deletion is queued for synchronization.",
     "examples": [
       "unset remote-service <NAME>"
     ],
