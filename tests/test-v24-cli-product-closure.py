@@ -740,6 +740,21 @@ class PublicCliDispatch(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIn("Commands", output.getvalue())
 
+    def test_certificate_revoke_resolves_hostname_before_change(self):
+        scope = "a" * 64
+        revision = "b" * 64
+        record = {"scope_id": scope, "sans": ["web.example.com"], "revision": revision,
+                  "fingerprint_sha256": "fixture", "state": "active"}
+        with mock.patch.object(cli.mcp_tls, "remote_service_certificate_status", return_value=[record]), \
+             mock.patch.object(cli.mcp_tls, "change_remote_service_certificate", return_value=record) as change, \
+             mock.patch.object(cli, "_confirm_from_stdin", return_value=True), \
+             mock.patch.object(cli, "_serve_certificates"), \
+             mock.patch.object(cli.mcp_tls, "_audit"), \
+             redirect_stdout(io.StringIO()):
+            result = cli._remote_service_certificate(self.plane, ["revoke", "web.example.com", revision])
+        self.assertEqual(result, 0)
+        change.assert_called_once_with(self.tmp, scope=scope, revision=revision, operation="revoke")
+
     def test_public_dispatch_oneshot_and_wizard(self):
         out = io.StringIO()
         with redirect_stdout(out):
