@@ -46,21 +46,72 @@ class HumanUxBehavioralFindingRegressions(unittest.TestCase):
         with patch.object(bundle, "read_bundle_stdin_with_end", side_effect=RuntimeError("reader failed")):
             self.assertEqual(run_scenario("HUX-BUNDLE-006").status.value, "FAIL")
 
-    def test_internet_access_requires_allow_for_enabled_whitelist(self):
+    def test_access_scenarios_fail_when_the_product_ignores_enabled(self):
+        """The product answers `set ... enabled|disabled` with success and changes nothing."""
+        from framework.session import CliSession, CommandResult
+
+        scenarios = ("HUX-IA-004", "HUX-IA-005", "HUX-RA-003", "HUX-RA-004", "HUX-RA-005")
+        for scenario in scenarios:
+            self.assertEqual(run_scenario(scenario).status.value, "PASS", scenario)
+        original = CliSession.run
+
+        def ignore_switch(session, *args, **kwargs):
+            if args[0] == "set" and len(args) == 4 and args[-1] in ("enabled", "disabled"):
+                return CommandResult(0, "Rule %s: allow-exec DENY ALLOW\n" % args[-1], "", session.context, " ".join(args))
+            return original(session, *args, **kwargs)
+
+        with patch.object(CliSession, "run", ignore_switch):
+            for scenario in scenarios:
+                self.assertEqual(run_scenario(scenario).status.value, "FAIL", scenario)
+
+    def test_an_access_test_that_denies_the_enabled_rule_is_reported(self):
         from framework.session import CliSession
+        from scenarios import remote_access
 
         self.assertEqual(run_scenario("HUX-IA-003").status.value, "PASS")
-        original_run = CliSession.run
+        original = CliSession.run
 
-        def deny_test(self, *args, **kwargs):
-            result = original_run(self, *args, **kwargs)
-            if args[:2] == ("test", "internet-access"):
-                result.combined = "DENY\n"
-                result.rc = 0
+        def stored_disabled(session, *args, **kwargs):
+            if args[:2] == ("set", "internet-access") and args[-1] == "enabled":
+                args = args[:-1] + ("disabled",)
+            return original(session, *args, **kwargs)
+
+        with patch.object(CliSession, "run", stored_disabled):
+            self.assertEqual(run_scenario("HUX-IA-003").status.value, "FAIL")
+
+        self.assertEqual(run_scenario("HUX-RA-002").status.value, "PASS")
+        create = remote_access._create_rule
+        with patch.object(remote_access, "_create_rule", lambda plane, name="office-ssh", enabled=True: create(plane, name, False)):
+            self.assertEqual(run_scenario("HUX-RA-002").status.value, "FAIL")
+
+    def test_fixed_tcp_stored_as_tcp_is_reported(self):
+        import drlink_v24_wizard as wizard
+
+        self.assertEqual(run_scenario("HUX-SVC-006").status.value, "PASS")
+        original = wizard.v24.set_service_object
+
+        def as_tcp(plane, name, **kwargs):
+            return original(plane, name, **dict(kwargs, type="tcp"))
+
+        with patch.object(wizard.v24, "set_service_object", side_effect=as_tcp):
+            self.assertEqual(run_scenario("HUX-SVC-006").status.value, "FAIL")
+
+    def test_a_healthy_claim_beside_failed_diagnostics_is_reported(self):
+        from framework.session import CliSession
+
+        self.assertEqual(run_scenario("HUX-CONS-005").status.value, "PASS")
+        original = CliSession.run
+
+        def contradicting(session, *args, **kwargs):
+            result = original(session, *args, **kwargs)
+            if args[:2] == ("show", "status"):
+                result.rc, result.stdout = 0, "Agent Runtime   : Healthy\nServer          : Connected\n"
+            if args[:2] == ("system", "diagnostics"):
+                result.rc, result.stdout = 1, "FAIL configuration drift\n"
             return result
 
-        with patch.object(CliSession, "run", deny_test):
-            self.assertEqual(run_scenario("HUX-IA-003").status.value, "FAIL")
+        with patch.object(CliSession, "run", contradicting):
+            self.assertEqual(run_scenario("HUX-CONS-005").status.value, "FAIL")
 
 
 if __name__ == "__main__":

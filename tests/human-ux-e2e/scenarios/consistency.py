@@ -1,6 +1,8 @@
 """Consistency scenarios HUX-CONS-001..008."""
 from __future__ import annotations
 
+import re
+
 from framework.assertions import expect_contains, expect_true
 from framework.command_validator import validate_output_guidance, validate_remediation_block
 from framework.consistency import (
@@ -159,11 +161,12 @@ def hux_cons_005(env: ScenarioEnv) -> None:
     s = CliSession(root=h.agent_root, context=ExecutionContext.AGENT_HOST, recorder=env.recorder)
     status = s.run("show", "status")
     diag = s.run("system", "diagnostics")
-    overall = "FAIL" if "FAIL" in diag.combined.split("overall", 1)[-1][:80] else "PASS"
-    if "healthy" in status.combined.lower() and "setup complete" in status.combined.lower():
-        raise_if_findings(
-            assert_success_compatible_with_doctor(status.combined, diag.combined, doctor_overall=overall)
-        )
+    # Exit code 1 of system diagnostics is its FAIL.
+    overall = "PASS" if diag.rc == 0 else "FAIL"
+    claims = [line for line in status.combined.splitlines()
+              if re.match(r"\s*(Agent Runtime|Server)\s*:\s*(Healthy|Running|Active|Connected)\b", line, re.I)]
+    env.recorder.note("diagnostics=%s; status claims=%s" % (overall, claims))
+    raise_if_findings(assert_success_compatible_with_doctor("\n".join(claims), diag.combined, doctor_overall=overall))
 
 
 @scenario(

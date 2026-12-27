@@ -1214,8 +1214,8 @@ scenario_coexistence_single443() {
   COEXIST_SNI_HOST="e2e-sni.$PUBLIC_HOSTNAME"
   FRP_E2E_DEPLOYMENT_MODE=single443
   scenario_install || return 1
-  run_server co443-00-mode "sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));print({k:c.get(k) for k in ('deployment_mode','frp_transport','frp_control_public_port','frp_control_listen_port','remote_service_sni_enabled')});assert c['deployment_mode']=='single443'\"; sudo systemctl is-active drlink-frontend drlink-server" || return 1
-  run_server co443-01-web-publishing "yes y | sudo /usr/local/bin/drlink set server web-publishing enabled; sudo systemctl is-active drlink-frontend drlink-server" || return 1
+  run_server co443-00-mode "sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));print({k:c.get(k) for k in ('deployment_mode','frp_transport','frp_control_public_port','frp_control_listen_port','remote_service_sni_enabled')});assert c['deployment_mode']=='single443'\"; systemctl is-active --quiet drlink-frontend && systemctl is-active --quiet drlink-server" || return 1
+  run_server co443-01-web-publishing "yes y | sudo /usr/local/bin/drlink set server web-publishing enabled; systemctl is-active --quiet drlink-frontend && systemctl is-active --quiet drlink-server" || return 1
   coexist_http_fixture || return 1
 
   # TLS service on the Agent: the backend terminates TLS with its own certificate.

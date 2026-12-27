@@ -1,7 +1,7 @@
 """Internet Access scenarios HUX-IA-001..006."""
 from __future__ import annotations
 
-from framework.assertions import expect_any, expect_true, expect_no_mutation_claim
+from framework.assertions import expect_any, expect_effective_result, expect_true, expect_no_mutation_claim
 from framework.scenario_api import ScenarioEnv, scenario
 from framework.session import CliSession
 from framework.types import ExecutionContext, InteractionMode, Layer
@@ -96,7 +96,7 @@ def hux_ia_003(env: ScenarioEnv) -> None:
         "https",
     )
     expect_true(r.rc == 0, "test internet-access failed", evidence=r.combined)
-    expect_true("ALLOW" in r.combined.upper(), "matching enabled Internet Access rule did not ALLOW", evidence=r.combined)
+    expect_effective_result(r.combined, "ALLOW")
 
 
 @scenario(
@@ -128,8 +128,8 @@ def hux_ia_004(env: ScenarioEnv) -> None:
     r = s.run("set", "internet-access", "ia-dis", "disabled", confirm=True)
     expect_true(r.rc == 0, "disable failed", evidence=r.combined)
     checked = s.run("test", "internet-access", "source", "corp-users", "destination", "example-fqdn", "service", "https")
-    expect_true(checked.rc == 0 and "DENY" in checked.combined.upper(),
-                "disabled Internet Access rule did not DENY", evidence=checked.combined)
+    expect_true(checked.rc == 0, "test internet-access failed", evidence=checked.combined)
+    expect_effective_result(checked.combined, "DENY")
 
 
 @scenario(
@@ -161,8 +161,8 @@ def hux_ia_005(env: ScenarioEnv) -> None:
     r = s.run("set", "internet-access", "ia-en", "enabled", confirm=True)
     expect_true(r.rc == 0, "enable failed", evidence=r.combined)
     checked = s.run("test", "internet-access", "source", "corp-users", "destination", "example-fqdn", "service", "https")
-    expect_true(checked.rc == 0 and "ALLOW" in checked.combined.upper(),
-                "enabled Internet Access rule did not ALLOW", evidence=checked.combined)
+    expect_true(checked.rc == 0, "test internet-access failed", evidence=checked.combined)
+    expect_effective_result(checked.combined, "ALLOW")
 
 
 @scenario(

@@ -243,7 +243,7 @@ cleanup() {
   systemctl stop "$FAILSAFE.timer" "$FAILSAFE.service" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
-systemd-run --quiet --unit="$FAILSAFE" --on-active=45min /bin/bash -c 'nft delete table inet drlink_ieap 2>/dev/null || true; sed -i "\\|# drlink-ieap-run$|d" "$IEAP_HOSTS_FILE"'
+systemd-run --quiet --unit="$FAILSAFE" --setenv=IEAP_HOSTS_FILE="$IEAP_HOSTS_FILE" --on-active=45min /bin/bash -c 'nft delete table inet drlink_ieap 2>/dev/null || true; sed -i "\\|# drlink-ieap-run$|d" "$IEAP_HOSTS_FILE"'
 printf '%%s\n' %s >> "$IEAP_HOSTS_FILE"
 nft add table inet drlink_ieap
 nft 'add chain inet drlink_ieap output { type filter hook output priority 0; policy drop; }'
@@ -290,7 +290,7 @@ echo 'IEAP_COUNTERS_BEGIN'
 cat "$IEAP_RUN_DIR/drlink-ieap-counters"
 rm -f "$IEAP_RUN_DIR/drlink-ieap-counters"
 echo 'IEAP_GUEST_SCENARIOS_COMPLETE'
-    ''' % (shlex.quote(MARKER), shlex.quote(hosts_row),
+''' % (shlex.quote(MARKER), shlex.quote(hosts_row),
        server_rule_line.rstrip(), proxy_rule_line, proxy_export, host, server_port,
        repo_test, proxy_export, cmd_q, install_block, proxy_agent_block,
        lifecycle_block,

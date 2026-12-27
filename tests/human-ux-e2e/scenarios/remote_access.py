@@ -1,7 +1,7 @@
 """Remote Access scenarios HUX-RA-001..008."""
 from __future__ import annotations
 
-from framework.assertions import expect_any, expect_contains, expect_true, expect_no_mutation_claim
+from framework.assertions import expect_any, expect_contains, expect_effective_result, expect_true, expect_no_mutation_claim
 from framework.scenario_api import ScenarioEnv, scenario
 from framework.session import CliSession
 from framework.types import ExecutionContext, InteractionMode, Layer
@@ -30,6 +30,12 @@ def _create_rule(plane, name="office-ssh", enabled=True):
         enabled=enabled,
         oneshot=True,
     )
+
+
+def _expect_rule_result(session, expected: str) -> None:
+    r = session.run("test", "remote-access", "source", "office-admin", "destination", "lab-host", "service", "ssh")
+    expect_true(r.rc == 0, "test remote-access failed", evidence=r.combined)
+    expect_effective_result(r.combined, expected)
 
 
 @scenario(
@@ -87,7 +93,7 @@ def hux_ra_002(env: ScenarioEnv) -> None:
         "ssh",
     )
     expect_true(r.rc == 0, "test remote-access failed", evidence=r.combined)
-    expect_contains(r.combined, "ALLOW")
+    expect_effective_result(r.combined, "ALLOW")
 
 
 @scenario(
@@ -102,8 +108,10 @@ def hux_ra_003(env: ScenarioEnv) -> None:
     h = env.ensure_server()
     _create_rule(h.server_plane, "ra-dis")
     s = CliSession(root=h.server_root, context=ExecutionContext.DRLINK_SERVER, recorder=env.recorder)
+    _expect_rule_result(s, "ALLOW")
     r = s.run("set", "remote-access", "ra-dis", "disabled", confirm=True)
     expect_true(r.rc == 0, "disable failed", evidence=r.combined)
+    _expect_rule_result(s, "DENY")
 
 
 @scenario(
@@ -131,12 +139,7 @@ def hux_ra_004(env: ScenarioEnv) -> None:
         "ssh",
     )
     expect_true(r.rc == 0, "test failed", evidence=r.combined)
-    # Whitelist with disabled matching rule → DENY (or no allow)
-    expect_any(r.combined, ("DENY", "deny", "No matching", "no matching", "ALLOW"))
-    # If still ALLOW, ensure it's explained (default allow modes) — whitelist disabled should DENY
-    if "ALLOW" in r.combined and "DENY" not in r.combined:
-        # Whitelist with no enabled rule typically DENY — treat unexpected ALLOW as failure
-        expect_true(False, "Whitelist disabled rule still ALLOW without explanation", evidence=r.combined)
+    expect_effective_result(r.combined, "DENY")
 
 
 @scenario(
@@ -151,8 +154,10 @@ def hux_ra_005(env: ScenarioEnv) -> None:
     h = env.ensure_server()
     _create_rule(h.server_plane, "ra-en", enabled=False)
     s = CliSession(root=h.server_root, context=ExecutionContext.DRLINK_SERVER, recorder=env.recorder)
+    _expect_rule_result(s, "DENY")
     r = s.run("set", "remote-access", "ra-en", "enabled", confirm=True)
     expect_true(r.rc == 0, "enable failed", evidence=r.combined)
+    _expect_rule_result(s, "ALLOW")
 
 
 @scenario(

@@ -2,19 +2,10 @@
 """AI Access Human UX scenarios HUX-AI-001..006."""
 from __future__ import annotations
 
-from framework.assertions import expect_contains, expect_re, expect_true
+from framework.assertions import expect_contains, expect_effective_result, expect_true
 from framework.scenario_api import ScenarioEnv, scenario
 from framework.session import CliSession
 from framework.types import ExecutionContext, InteractionMode, Layer
-
-
-
-def _expect_effective_result(output: str, expected: str) -> None:
-    expect_re(
-        output,
-        r"(?im)^\s*Effective Result:\s*%s\s*$" % expected,
-        "AI Access effective result was not %s" % expected,
-    )
 
 
 def _verify(plane, name: str) -> None:
@@ -137,7 +128,7 @@ def hux_ai_004(env: ScenarioEnv) -> None:
         "command-exec",
     )
     expect_true(r.rc == 0, "AI Access test failed", evidence=r.combined)
-    _expect_effective_result(r.combined, "ALLOW")
+    expect_effective_result(r.combined, "ALLOW")
 
 
 @scenario(

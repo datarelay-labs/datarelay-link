@@ -29,6 +29,13 @@ grep -q 'frp_support_bundle.py' "$ROOT/lib/frp-client-common.sh" || fail "client
 grep -q 'frp-support-bundle' "$ROOT/lib/server-project-files.manifest" || fail "server manifest missing tool"
 pass "PORTABILITY_COMMAND_SURFACE"
 
+if ! sshx "$SERVER" 'echo ok' >/dev/null 2>&1; then
+  blocker "server unreachable ($SERVER); local suite already passed"
+fi
+if ! sshx "$CLIENT" 'echo ok' >/dev/null 2>&1; then
+  blocker "client unreachable ($CLIENT); local suite already passed"
+fi
+
 REMOTE_BUNDLE_HOSTS=()
 REMOTE_BUNDLE_PATHS=()
 cleanup_remote_bundles() {

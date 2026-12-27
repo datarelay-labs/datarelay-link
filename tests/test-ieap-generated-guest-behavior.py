@@ -100,7 +100,9 @@ echo "unexpected python3 $*" >&2; exit 92''')
             http_invocation = (evidence / "http-server.txt").read_text()
             self.assertIn("-m http.server 18080 --bind 127.0.0.1", http_invocation)
             self.assertIn(str(run_dir / "drlink-ieap-http"), http_invocation)
-            self.assertIn('"$IEAP_HOSTS_FILE"', (evidence / "systemd-run.txt").read_text())
+            # A unit of systemd does not inherit the variables of this shell: without the file name
+            # the failsafe would leave the test row in the hosts file.
+            self.assertIn("--setenv=IEAP_HOSTS_FILE=%s " % hosts, (evidence / "systemd-run.txt").read_text())
 
             (bindir / "systemctl").write_text(
                 "#!/bin/sh\n[ \"$1\" != is-active ]\n")

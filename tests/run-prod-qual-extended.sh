@@ -1084,9 +1084,13 @@ EOF
   if [[ -n "$ssh_port" && "$ssh_port" != "0" ]]; then
     local i lat
     for i in 1 2 3 4 5; do
-      lat="$( (time -p ssh "${PROD_QUAL_SSH_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o IdentitiesOnly=yes -i "$SSH_KEY" -p "$ssh_port" "aella@$SERVER_IP" 'true') 2>&1 | awk '/^real /{print $2}' )"
-      echo "SSH_LAT_$i=$lat" >>"$tmp/ssh-lat.txt"
+      # A refused or failed login is no latency sample; it is a failed attempt.
+      if lat="$( (time -p ssh "${PROD_QUAL_SSH_OPTS[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o IdentitiesOnly=yes -i "$SSH_KEY" -p "$ssh_port" "aella@$SERVER_IP" 'true') 2>&1 )"; then
+        echo "SSH_LAT_$i=$(awk '/^real /{print $2}' <<<"$lat")" >>"$tmp/ssh-lat.txt"
+      else
+        echo "SSH_FAIL_$i" >>"$tmp/ssh-lat.txt"
+      fi
     done
   fi
   # Aggregate canonical perf/baseline.json (atomic write; required for PASS).
@@ -1130,6 +1134,7 @@ http_attempt = 0
 http_success = 0
 http_failure = 0
 ssh_lat = []
+ssh_failure = 0
 connect_attempt = 0
 connect_success = 0
 connect_failure = 0
@@ -1143,10 +1148,6 @@ re_connect_line = re.compile(
     r"CONNECT_p50=([0-9.]+).*p95=([0-9.]+).*p99=([0-9.]+)", re.I
 )
 re_connect_sample = re.compile(r"CONNECT_SAMPLE(?:_MS)?[=_]([0-9.]+)|CONNECT_(?:LAT|MS)[_=]([0-9.]+)", re.I)
-re_http = re.compile(
-    r"(?:DRLINK|DIRECT)_HTTP\S*.*?\bcode=(\d+)\b.*?\b(?:ttfb|total)=([0-9.]+)",
-    re.I,
-)
 re_http_total = re.compile(r"\btotal=([0-9.]+)", re.I)
 re_ssh = re.compile(r"SSH_LAT_\d+=([0-9.]+)")
 re_fixed = re.compile(
@@ -1190,8 +1191,9 @@ for name, blob in hosts.items():
                 egress_connect.append(v)
                 connect_attempt += 1
                 connect_success += 1
-        m = re_http.search(s) if "DRLINK_HTTP" in s.upper() else None
-        if m or ("_HTTP_" in s.upper() and "code=" in s):
+        if s.upper().startswith("DIRECT_HTTP"):
+            continue  # not through DRLink: it is the comparison, never a sample of the product
+        if "DRLINK_HTTP" in s.upper():
             http_attempt += 1
             code = None
             total = None
@@ -1206,6 +1208,9 @@ for name, blob in hosts.items():
                 http_lat.append(total * 1000.0 if total < 100 else total)
             else:
                 http_failure += 1
+            continue
+        if s.startswith("SSH_FAIL_"):
+            ssh_failure += 1
             continue
         m = re_ssh.search(s)
         if m or (name.startswith("ssh") and "=" in s):
@@ -1298,10 +1303,10 @@ doc = {
             "p95": _pct(ssh_lat, 95),
             "p99": _pct(ssh_lat, 99),
         },
-        "attempt_count": len(ssh_lat),
+        "attempt_count": len(ssh_lat) + ssh_failure,
         "success_count": len(ssh_lat),
-        "failure_count": 0,
-        "failure_rate": 0.0 if ssh_lat else None,
+        "failure_count": ssh_failure,
+        "failure_rate": ssh_failure / (len(ssh_lat) + ssh_failure) if ssh_lat or ssh_failure else None,
     },
     "controlled_egress": {
         "concurrency": None,
@@ -1455,6 +1460,13 @@ def _require_metrics(label, obj, p50_key="p50", p95_key="p95", p99_key="p99"):
     else:
         print("%s=PASS sample_count=%s attempt_count=%s success_count=%s failure_count=%s failure_rate=%s p50=%s p95=%s p99=%s" % (
             label, sc, ac, succ, failc, fr, p50, p95, p99))
+
+ra = d.get("remote_access") or {}
+_ra_latency = ra.get("latency") or {}
+_require_metrics("PERF_BASELINE_REMOTE_ACCESS_METRICS", dict(ra, **_ra_latency))
+if ra.get("failure_count"):
+    print("PERF_BASELINE_REMOTE_ACCESS_FAILURES=FAIL count=%s" % ra.get("failure_count"))
+    ok = False
 
 ce = d.get("controlled_egress") or {}
 _require_metrics(
@@ -1660,7 +1672,7 @@ phase_component_restart() {
     pq_note "restart $unit"
     pq_ssh "$SERVER" "sudo systemctl restart $unit" || fails=$((fails + 1))
     sleep 3
-    pq_ssh "$SERVER" "systemctl is-active $unit" | grep -q active || fails=$((fails + 1))
+    pq_ssh "$SERVER" "systemctl is-active --quiet $unit" || fails=$((fails + 1))
   done
   sleep 5
   if pq_ssh "$SERVER" 'sudo drlink system diagnostics >/dev/null' && pq_ssh "$SERVER" 'sudo drlink show status >/dev/null'; then
@@ -1690,16 +1702,17 @@ IPT=iptables
 sleep 10
 \$IPT -D OUTPUT -d ${SERVER_IP} -p tcp --dport 443 -j DROP || true
 sleep 15
-# client agent must reconnect; at least one supported unit must be active.
-systemctl is-active --quiet drlink-client || systemctl is-active --quiet drlink-agent
+systemctl is-active --quiet drlink-client
 echo FLAP_DONE
 EOF
   local frc=$?
   set -uo pipefail
   sleep 10
-  # identity preserved?
-  local host_rc=0
-  pq_ssh "$SERVER" 'sudo drlink show managed-hosts' | tee "$OUT/extended/after-flap-clients.txt" | grep -q . || host_rc=$?
+  # Reconnected with the same identity: the Server shows this very host online. A running unit is not enough.
+  local host_rc=0 host_id
+  host_id="$(pq_ssh "$client" 'sudo cat /etc/frp/client-state.json' | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("client_id") or d.get("machine_id") or "")')"
+  pq_ssh "$SERVER" "sudo drlink show managed-host '$host_id'" >"$OUT/extended/after-flap-clients.txt" 2>&1 || host_rc=$?
+  pq_managed_host_is_online "$host_id" "$OUT/extended/after-flap-clients.txt" || host_rc=1
   pq_gate_from_all_rcs NETWORK_FLAP_RECOVERY "$frc" "$host_rc"
 }
 

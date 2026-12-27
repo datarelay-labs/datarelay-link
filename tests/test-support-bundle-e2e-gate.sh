@@ -27,6 +27,9 @@ if SUPPORT_FAIL_STEP=mode support_bundle_remote_roundtrip server public /tmp/pub
   echo 'non-private bundle mode was accepted' >&2
   exit 1
 fi
-! rg -q 'chmod a\+r|/usr/local/(sbin|bin)/(frp-support-bundle|frpctl|drlink)' "$SSH_STUB_LOG"
+if grep -Eq 'chmod a\+r|/usr/local/(sbin|bin)/(frp-support-bundle|frpctl|drlink)' "$SSH_STUB_LOG"; then
+  echo 'the bundle was made public or a tool was installed on the host' >&2
+  exit 1
+fi
 grep -q 'test.*stat -c %a' "$SSH_STUB_LOG"
 echo 'PASS support bundle creation, privacy, and failure propagation controls'
