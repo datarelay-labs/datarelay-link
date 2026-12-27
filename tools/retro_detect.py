@@ -103,6 +103,8 @@ def classify_failure(result: dict, expect: str | None) -> str:
     if result["kind"] == "TIMEOUT":
         return "TIMEOUT"
     out = result["output"]
+    if UNUSABLE_MARKERS.search(out):
+        return "VERIFIER_UNUSABLE"
     if not expect:
         return "UNEXPECTED_FAILURE"
     return "INVARIANT" if re.search(expect, out, re.M) else "UNEXPECTED_FAILURE"

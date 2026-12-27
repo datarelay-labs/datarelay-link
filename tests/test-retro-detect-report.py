@@ -41,6 +41,11 @@ class RetroDetectionReportTests(unittest.TestCase):
                          "INVARIANT")
         self.assertEqual(retro_detect.classify_failure(result, None), "UNEXPECTED_FAILURE")
 
+    def test_unusable_verifier_failure_is_never_credited_by_matching_expectation(self):
+        result = {"ok": False, "kind": "FAILED",
+                  "output": "ImportError: expected state could not be checked", "returncode": 1}
+        self.assertEqual(retro_detect.classify_failure(result, "expected state"), "VERIFIER_UNUSABLE")
+
     def test_committed_manifest_selectors_exist(self):
         defects = json.loads((ROOT / ".engineering" / "retro-detection.json").read_text())["defects"]
         self.assertEqual(retro_detect.verify_manifest(defects), [])
