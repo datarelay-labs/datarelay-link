@@ -733,6 +733,13 @@ class PublicCliDispatch(unittest.TestCase):
         self.assertIn("No DNS provider is configured", output.getvalue())
         confirm.assert_not_called()
 
+    def test_uninstalled_host_answers_context_help_locally(self):
+        import drlink_cli
+        with redirect_stdout(io.StringIO()) as output:
+            result = drlink_cli.answer(None, {"status": "ok", "action": "context_help", "message": "Commands"})
+        self.assertEqual(result, 0)
+        self.assertIn("Commands", output.getvalue())
+
     def test_public_dispatch_oneshot_and_wizard(self):
         out = io.StringIO()
         with redirect_stdout(out):
