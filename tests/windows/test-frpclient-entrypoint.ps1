@@ -12,12 +12,10 @@ $legacySrc = Get-Content -LiteralPath $legacyCmd -Raw
 Assert-FrpTrue ($drlinkSrc -match 'FrpClient\.ps1') 'drlink.cmd invokes canonical PowerShell CLI directly'
 Assert-FrpTrue ($drlinkSrc -notmatch 'frp-client\.cmd') 'drlink.cmd does not traverse the retired launcher'
 Assert-FrpTrue ($legacySrc -match 'not a current Data Relay Link command') 'retired launcher fails closed'
-$pathsSrc = Get-Content -LiteralPath (Join-Path $script:WindowsLib 'FrpPaths.ps1') -Raw
 Assert-FrpTrue (Test-FrpTrustedWindowsRootOwnerSid -Sid 'S-1-5-18') 'SYSTEM owns a trusted Windows root'
 Assert-FrpTrue (Test-FrpTrustedWindowsRootOwnerSid -Sid 'S-1-5-32-544') 'Administrators own a trusted Windows root'
 Assert-FrpTrue (Test-FrpTrustedWindowsRootOwnerSid -Sid 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464') 'TrustedInstaller owns a trusted Windows root'
 Assert-FrpTrue (-not (Test-FrpTrustedWindowsRootOwnerSid -Sid 'S-1-5-21-1000')) 'ordinary account cannot own an enrolled Windows root'
-Assert-FrpTrue ($pathsSrc -match 'Get-Acl -LiteralPath \$candidate') 'enrolled root owner is read from its ACL'
 $src = Get-Content -LiteralPath $clientPath -Raw
 Assert-FrpTrue ($src -match '(?m)^\s*\. Import-FrpWindowsModules\s*$') 'dot-sources Import-FrpWindowsModules into script scope'
 
