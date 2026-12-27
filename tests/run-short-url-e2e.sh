@@ -9,6 +9,8 @@ SERVER_ALIAS="${FRP_E2E_SERVER_ALIAS:-}"
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
 source "$ROOT/tests/lib/zero_touch_input.sh"
+source "$ROOT/tests/lib/short-url-tunnel.sh"
+source "$ROOT/tests/lib/short-url-reboot.sh"
 frp_require_release_target || exit 1
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5)
@@ -66,6 +68,17 @@ case "$PROFILE" in
   *) fail "unknown profile $PROFILE" ;;
 esac
 
+# Use the owner-assigned client for this profile; never fall back to a baked-in
+# lab alias when the inventory is unavailable or the explicit alias conflicts.
+INVENTORY_ROW="$(python3 "$ROOT/tools/e2e_host_inventory.py" profile "$PROFILE")" \
+  || fail "profile is not assigned in the E2E host inventory"
+IFS=$'\t' read -r ASSIGNED_PROFILE ASSIGNED_CLIENT _EXPECTED_HOST _TUNNEL_USER _PLATFORM_KIND <<<"$INVENTORY_ROW"
+if [[ -n "${FRP_E2E_CLIENT_ALIAS:-}" && "$FRP_E2E_CLIENT_ALIAS" != "$ASSIGNED_CLIENT" ]]; then
+  fail "client alias conflicts with assigned profile $ASSIGNED_PROFILE"
+fi
+CLIENT_ALIAS="$ASSIGNED_CLIENT"
+TUNNEL_SSH_USER="${FRP_E2E_TUNNEL_SSH_USER:-$_TUNNEL_USER}"
+
 note "PROFILE=$PROFILE"
 note "HEAD_SHA=$HEAD_SHA"
 note "INSTALLER_SHA=$INSTALLER_SHA"
@@ -74,17 +87,17 @@ note "CLIENT_ALIAS=$CLIENT_ALIAS"
 
 ssh_server() { ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "$@"; }
 ssh_client() { ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" "$@"; }
+TUNNEL_PID=""
 
 # Verify installer URL is publicly fetchable (stock TLS).
 curl -fsSL --proto '=https' --tlsv1.2 -o /dev/null -w '%{http_code}\n' "$INSTALLER_URL" \
   | grep -qx '200' || fail "installer URL not publicly fetchable with stock TLS"
 pass "INSTALLER_PUBLIC_TLS"
 
-# Ensure cloudflared exists on the server.
-ssh_server 'command -v cloudflared >/dev/null || (
-  curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared &&
-  chmod +x /tmp/cloudflared && sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
-)' || fail "install cloudflared on server"
+# The operator supplies one remote binary and its expected digest. No download
+# or mutable "latest" channel is allowed in the qualification script.
+short_url_require_cloudflared || fail "operator-provided cloudflared path/hash invalid"
+CLOUDFLARED_PATH="$FRP_E2E_CLOUDFLARED_PATH"
 
 # Refresh server project tools from this branch via stdin bootstrap upgrade.
 # Match FRP_RELEASE_CHANNEL to the tree's embedded release-manifest channel
@@ -111,7 +124,7 @@ pass "SERVER_UPGRADE"
 # Start a tiny allowlisted HTTP→HTTPS proxy on the server (operator reverse proxy),
 # then expose it with cloudflared (publicly trusted TLS).
 # Avoid `pkill -f <scriptname>` matching this remote shell command line.
-ssh_server 'sudo pkill -x cloudflared >/dev/null 2>&1 || true; sudo pkill -f "[f]rp-short-url-proxy.py" >/dev/null 2>&1 || true; sleep 1' || true
+ssh_server 'sudo pkill -f "[f]rp-short-url-proxy.py" >/dev/null 2>&1 || true; sleep 1' || true
 PROXY_PORT=18080
 ssh_server 'rm -f /tmp/frp-short-url-proxy.py; cat > /tmp/frp-short-url-proxy.py' <<'PY' || fail "write allowlist proxy"
 #!/usr/bin/env python3
@@ -179,8 +192,10 @@ ThreadingHTTPServer(('127.0.0.1', int(__import__('os').environ.get('PORT', '1808
 PY
 ssh_server "PORT=$PROXY_PORT nohup python3 /tmp/frp-short-url-proxy.py > /tmp/frp-short-url-proxy.log 2>&1 & echo \$!" \
   >"$OUT_DIR/proxy.pid" || fail "start allowlist proxy"
-ssh_server "rm -f /tmp/frp-short-url-tunnel.log; nohup cloudflared tunnel --url http://127.0.0.1:$PROXY_PORT > /tmp/frp-short-url-tunnel.log 2>&1 < /dev/null & echo \$!" \
-  >"$OUT_DIR/tunnel.pid" || fail "start tunnel"
+TUNNEL_PID="$(ssh_server "rm -f /tmp/frp-short-url-tunnel.log; nohup '$CLOUDFLARED_PATH' tunnel --url http://127.0.0.1:$PROXY_PORT > /tmp/frp-short-url-tunnel.log 2>&1 < /dev/null & echo \$!")" \
+  || fail "start tunnel"
+[[ "$TUNNEL_PID" =~ ^[0-9]+$ ]] || fail "tunnel start did not return its PID"
+printf '%s\n' "$TUNNEL_PID" >"$OUT_DIR/tunnel.pid"
 BOOTSTRAP_HOST=""
 for _ in $(seq 1 30); do
   BOOTSTRAP_HOST="$(ssh_server 'grep -oE "[a-zA-Z0-9-]+\\.trycloudflare\\.com" /tmp/frp-short-url-tunnel.log 2>/dev/null | head -1' || true)"
@@ -268,7 +283,8 @@ cleanup_all() {
   set +e
   restore_client_hosts
   restore_server_settings || cleanup_rc=1
-  ssh_server 'sudo pkill -x cloudflared 2>/dev/null || true; sudo pkill -f "[f]rp-short-url-proxy.py" 2>/dev/null || true' >/dev/null 2>&1 || true
+  short_url_stop_owned_tunnel "$TUNNEL_PID" >/dev/null 2>&1 || cleanup_rc=1
+  ssh_server 'sudo pkill -f "[f]rp-short-url-proxy.py" 2>/dev/null || true' >/dev/null 2>&1 || true
   trap - EXIT
   if [[ "$original_rc" == "0" && "$cleanup_rc" != "0" ]]; then
     exit 1
@@ -389,70 +405,55 @@ ssh_client 'sudo test -f /etc/frp/client-identity.key && sudo test -f /etc/frp/c
   >"$OUT_DIR/mgmt-identity.log" 2>&1 || fail "management identity missing"
 pass "MANAGEMENT_IDENTITY"
 
-# Reboot/reconnect check (client).
-# Wait for SSH to drop after reboot is issued, then wait for it to return.
-ssh_client 'sudo nohup bash -c "sleep 1; reboot" >/dev/null 2>&1 &' >/dev/null 2>&1 || true
-down=0
-for _ in $(seq 1 60); do
-  if ! ssh_client 'true' >/dev/null 2>&1; then
-    down=1
-    break
-  fi
-  sleep 2
-done
-[[ "$down" == "1" ]] || note "WARN: SSH did not drop after reboot request"
-up=0
-for _ in $(seq 1 90); do
-  if ssh_client 'true' >/dev/null 2>&1; then
-    up=1
-    break
-  fi
-  sleep 5
-done
-[[ "$up" == "1" ]] || fail "client SSH did not return after reboot"
-# Give frpc a moment after sshd is back.
-for _ in $(seq 1 24); do
-  if ssh_client 'systemctl is-active drlink-client' >/dev/null 2>&1; then
-    break
-  fi
-  sleep 5
-done
-ssh_client 'systemctl is-active drlink-client' >"$OUT_DIR/frpc-active.log" 2>&1 \
-  || { cat "$OUT_DIR/frpc-active.log"; fail "frpc inactive after reboot"; }
+# Reboot/reconnect check: the boot ID must change and the Agent unit must
+# become active after that new boot. A unit already active before reboot cannot
+# substitute for either receipt.
+short_url_reboot_and_wait >"$OUT_DIR/reboot-reconnect.log" 2>&1 \
+  || { cat "$OUT_DIR/reboot-reconnect.log"; fail "client reboot did not change boot ID and recover drlink-client"; }
 pass "REBOOT_RECONNECT"
 
-# Cert failure fails closed: untrusted host must not enroll.
-BAD_HOST="untrusted-bootstrap.invalid"
-# Removing an explicit bootstrap host must never silently revert to the
-# historical multi-kilobyte zt1 launcher. A verified public TLS endpoint may
-# still produce an entry command; otherwise fail before ticket issuance.
+# Removing an explicit bootstrap host must not silently revert to the
+# historical long zt1 launcher. A verified public endpoint may emit an entry
+# command; otherwise ticket issuance must fail with the TLS reason.
 ssh_server "sudo /usr/local/bin/drlink unset server bootstrap-hostname" >/dev/null
 DEFAULT_OUT="$OUT_DIR/default-after-unset.out"
 default_payload="$(zero_touch_wizard_payload 1 "${CLIENT_LABEL}-default" compact-default-check)"
 if ssh_server "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$default_payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" >"$DEFAULT_OUT" 2>&1; then
   python3 "$ROOT/tests/lib/entry_command.py" "$DEFAULT_OUT" --platform linux >/dev/null || fail "default lacks an entry command"
-  if grep -q 'zt1\.' "$DEFAULT_OUT"; then
-    fail "default silently printed a long zt1 package"
-  fi
+  grep -q 'zt1\.' "$DEFAULT_OUT" && fail "default silently printed a long zt1 package"
 else
   grep -q 'No enrollment ticket was issued' "$DEFAULT_OUT" \
     || { cat "$DEFAULT_OUT"; fail "default failure did not explain bootstrap TLS"; }
 fi
 pass "DEFAULT_NO_SILENT_LONG_AFTER_UNSET"
 
-# Demonstrate short URL to bogus host fails under stock trust (no -k).
-if curl -fsSL --proto '=https' --tlsv1.2 "https://${BAD_HOST}/A3xK9mP2" 2>"$OUT_DIR/bad-cert.err"; then
-  fail "untrusted host unexpectedly succeeded"
+# Run the actual product-generated enrollment command with only its authority
+# changed to an untrusted hostname that resolves to the Server IP. This reaches
+# the TLS handshake and must fail on certificate validation before the pipe can
+# execute the Agent installer.
+BAD_HOST="untrusted-${RUN_ID}.invalid"
+if [[ "$SHORTURL_HOSTS_SEEDED" != "1" ]]; then
+  ssh_client 'sudo cp -a /etc/hosts /etc/hosts.frp-shorturl.bak' || fail "backup client hosts for TLS rejection test"
+  SHORTURL_HOSTS_SEEDED=1
 fi
-grep -qiE 'Could not resolve|SSL|certificate|not known' "$OUT_DIR/bad-cert.err" \
-  || note "WARN bad-cert diagnostic: $(head -2 "$OUT_DIR/bad-cert.err")"
+ssh_client "sudo bash -c 'printf \"%s %s\\n\" \"$SERVER_IP\" \"$BAD_HOST\" >> /etc/hosts'" \
+  || fail "map untrusted TLS hostname to the real Server endpoint"
+UNTRUSTED_CMD="${CMD//$BOOTSTRAP_HOST/$BAD_HOST}"
+[[ "$UNTRUSTED_CMD" != "$CMD" ]] || fail "could not substitute TLS mismatch hostname"
+if ssh_client "sudo bash -o pipefail -lc $(printf '%q' "$UNTRUSTED_CMD")" >"$OUT_DIR/bad-cert-installer.log" 2>&1; then
+  fail "Agent installer unexpectedly accepted the untrusted certificate"
+fi
+short_url_assert_tls_rejection "$OUT_DIR/bad-cert-installer.log" \
+  || { cat "$OUT_DIR/bad-cert-installer.log"; fail "Agent installer did not report certificate rejection"; }
+restore_client_hosts || fail "restore client hosts after TLS rejection test"
 pass "CERT_FAILURE_FAILS_CLOSED"
 
 # Cleanup tunnel/proxy, temporary client hosts seed, and every Server setting
 # mutated by this run. Do not print PASS until state restoration succeeds.
 restore_client_hosts
 restore_server_settings || fail "restore server settings"
-ssh_server 'sudo pkill -x cloudflared 2>/dev/null || true; sudo pkill -f "[f]rp-short-url-proxy.py" 2>/dev/null || true' || true
+short_url_stop_owned_tunnel "$TUNNEL_PID" || fail "stop owned cloudflared tunnel"
+ssh_server 'sudo pkill -f "[f]rp-short-url-proxy.py" 2>/dev/null || true' || true
 
 note "SHORT_URL_REAL_E2E=PASS"
 note "OUT_DIR=$OUT_DIR"
