@@ -120,7 +120,7 @@ confirmed, because the rest needs them, and say so: preparing web publishing, an
 
 | Command | Wizard |
 |---|---|
-| `set enrollment zero-touch` | Platform, host name, description, customer proxy, validity, Remote Services, Review |
+| `set enrollment zero-touch` | Platform, host name, description, customer proxy, validity, optional Remote Services, Review |
 | `set managed-host`, `set managed-host <HOST>` | Add, change and delete services; Port to hostname and back; groups; details; retirement |
 | `system certificate` | Certificates of the MCP Server, of all names (wildcard) and of single names; Origin Trust; checks |
 | `set server` | Public hostname, bootstrap hostname, publication domain, web publishing |
@@ -135,6 +135,18 @@ per batch and 10 active unused codes. UTF-8 CSV uses the header
 `label,note`; for example `agent-a,lab`. Label and note may be
 blank; bulk creates management-only enrollments. The default lifetime
 is 1 hour and the maximum is 24 hours. Zero-Touch issuance authorizes automatic first-claim registration. Share the sensitive eight-character command privately. Outstanding six-character links must be reissued; already enrolled Agents are unaffected. See [Zero-Touch Bootstrap](ZERO_TOUCH_REGRESSION_CONTROL.md).
+
+In the Zero-Touch wizard, choose **No Remote Service (management and AI only)**
+to enroll a host without publishing a service. If you configure Server
+publication settings during the wizard and then cancel, it reports those
+settings because they already took effect. After the Agent connects, use
+`show managed-hosts` and its complete Host ID when a name could match more than
+one host.
+
+Remote Access source selection explains when a Managed Host address represents
+multiple hosts. Choose all hosts at that address or explicitly choose an
+IP/CIDR Network Object. Apply rechecks the reviewed object versions and refuses
+to save if a definition changed while the wizard was open.
 
 ```text
 set enrollment zero-touch

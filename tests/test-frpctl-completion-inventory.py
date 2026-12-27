@@ -8,8 +8,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
 
 
 def load(name, rel):
@@ -170,6 +172,20 @@ class CompletionInventoryTests(unittest.TestCase):
 
 
 class GrammarPayloadInventoryTests(unittest.TestCase):
+    def test_cross_name_collision_is_not_offered_for_wrong_host(self):
+        from drlink_control_plane import ControlPlane
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        plane = ControlPlane(tmp.name)
+        self.addCleanup(plane.close)
+        a, b = "a" * 32, "b" * 32
+        plane.upsert_client(a, label="alpha", hostname="node-a")
+        plane.upsert_client(b, label="beta", hostname="alpha")
+        inventory = GRAMMAR.read_only_completion_inventory("server", root=tmp.name)
+        self.assertNotIn("alpha", inventory["clients"][0]["selectors"])
+        self.assertNotIn("alpha", inventory["clients"][1]["selectors"])
+        self.assertNotIn("alpha", inventory["services"])
+
     def test_payload_loads_state_inventory(self):
         tmp = tempfile.TemporaryDirectory()
         tree = Path(tmp.name) / "root"

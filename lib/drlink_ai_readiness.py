@@ -241,11 +241,47 @@ def access_diagnostics(plane) -> tuple:
 
 def _last_run(plane, identity, host) -> str:
     """The latest operation that was really asked for, as the AI Access Log has it. READY alone proves none."""
-    row = plane.conn.execute(
-        "SELECT timestamp, capability, result FROM ai_activity WHERE principal_name=? COLLATE NOCASE AND endpoint_name=? "
-        "COLLATE NOCASE AND result!='DISPATCHING' AND capability NOT IN ('list_hosts','get_host','get_server','get_system_info') "
-        "ORDER BY id DESC LIMIT 1", (identity, v24.SERVER_SELF_TARGET if host == "this Server" else host)).fetchone()
-    return "%s %s %s" % (row["timestamp"], row["capability"], "succeeded" if row["result"] == "ALLOW" else row["result"]) if row else "none yet"
+    rows = plane.conn.execute(
+        "SELECT timestamp, capability, result, execution_state, exit_code, operand_summary FROM ai_activity WHERE principal_name=? COLLATE NOCASE AND endpoint_name=? "
+        "COLLATE NOCASE AND capability NOT IN ('list_hosts','get_host','get_server','get_system_info') "
+        "ORDER BY id DESC LIMIT 100", (identity, v24.SERVER_SELF_TARGET if host == "this Server" else host)).fetchall()
+    row = None
+    for candidate in rows:
+        capability = str(candidate["capability"] or "")
+        operand = str(candidate["operand_summary"] or "")
+        followup = (capability == "exec" and operand.startswith(("job_poll", "job_input", "job_stop"))) or capability in (
+            "server_job_poll", "server_job_input", "server_job_stop")
+        if followup and candidate["execution_state"] in (None, "running"):
+            continue
+        row = candidate
+        break
+    if row is None:
+        return "none yet"
+    result = str(row["result"])
+    state, code = row["execution_state"], row["exit_code"]
+    detail = result
+    if result == "DISPATCHING":
+        detail = "started, result not known yet"
+    elif state == "rejected":
+        detail = "refused by the Managed Host before it started"
+    elif state == "finished":
+        detail = "%s, finished%s" % ("exec allowed" if result == "ALLOW" else result,
+                                      " with exit %s" % code if code is not None else "")
+        if code not in (None, 0):
+            detail += " (FAILED)"
+        elif code == 0:
+            detail += " successfully"
+        elif row["capability"] != "exec":
+            detail = "%s allowed, done" % row["capability"] if result == "ALLOW" else result
+    elif state == "running":
+        detail = "exec allowed, still running" if result == "ALLOW" else result
+    elif state in ("timed_out", "stopped", "output_limit", "unknown"):
+        labels = {"timed_out": "stopped at its time limit", "stopped": "stopped",
+                  "output_limit": "stopped: too much output", "unknown": "end not confirmed"}
+        detail = "%s, %s" % ("exec allowed" if result == "ALLOW" else result, labels[state])
+    elif state is None and result == "ALLOW":
+        detail = "allowed (result not recorded)"
+    return "%s %s %s" % (row["timestamp"], row["capability"], detail)
 
 
 def show_host_access(plane, client) -> str:

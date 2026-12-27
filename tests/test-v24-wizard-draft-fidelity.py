@@ -200,6 +200,40 @@ class WizardDraftFidelity(unittest.TestCase):
         self.assertIn("already exists", text)
         self.assertEqual(dict(self.plane.get_object("lab")), before, text)
 
+    def test_concurrent_inline_network_definition_is_create_only(self):
+        from drlink_control_plane import ConcurrencyError
+        session = wizard.WizardSession("remote-access", "race", "create")
+        session.inline.append(wizard.DraftObject("network-object", "race-src",
+                                                  {"type": "ip", "value": "203.0.113.10"}))
+        self.plane.set_object_type("race-src", "host")
+        self.plane.set_object_value("race-src", "203.0.113.99")
+        with self.assertRaises(ConcurrencyError):
+            wizard._apply_inline_then(self.plane, session, lambda: None, roots=("race-src",))
+        self.assertEqual(self.plane._object_values(self.plane.get_object("race-src")["id"]), ["203.0.113.99"])
+
+    def test_reviewed_reference_change_blocks_apply(self):
+        from drlink_control_plane import ConcurrencyError
+        session = wizard.WizardSession("remote-access", "race-rule", "create")
+        reviewed = v24.review_definitions(self.plane, [("network", "lab")])
+        self.plane.set_object_value("lab", "198.51.100.99")
+        with self.assertRaises(ConcurrencyError):
+            wizard._wizard_mutate(self.plane, "set remote-access race-rule", "wizard access rule", session,
+                                  lambda: None, io=ScriptedIO([]), reviewed_definitions=reviewed)
+        self.assertEqual(set(self.plane._object_values(self.plane.get_object("lab")["id"])),
+                         {"198.51.100.20", "198.51.100.99"})
+
+    def test_remote_review_reports_disabled_enforcement_effect(self):
+        self.plane.conn.execute("UPDATE access_policies SET mode='whitelist', enforcement='disabled' WHERE plane='remote'")
+        self.plane.conn.commit()
+        rc, text = self._wizard("enforcement-off", ["ubuntu-prod", "lab", "ssh", "y", "Apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("enforcement is off", text)
+        self.assertIn("effective access is ALLOW", text)
+
+    def test_managed_endpoint_is_not_an_edit_or_delete_candidate(self):
+        self.plane.upsert_client("d" * 32, label="managed-lab", hostname="managed-lab")
+        self.assertNotIn("managed-lab", wizard._stored_names(self.plane, "network-object"))
+
     def test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit(self):
         rc, text = self._wizard("svc-draft", ["this-host", "ssh", "none", "n", "Edit",
                                               "this-host", "ssh", "", "", "Cancel"], family="remote-service")

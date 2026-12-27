@@ -17,6 +17,7 @@ os.environ["DRLINK_SKIP_ACTIVATION"] = "1"
 import drlink_v24 as v24  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 import product_fixtures  # noqa: E402,F401
+import drlink_ai_readiness as readiness  # noqa: E402
 
 HOST = "a" * 32
 
@@ -60,6 +61,20 @@ class Records(unittest.TestCase):
         row = self.plane.list_ai_activity()[0]
         self.assertEqual((row["execution_state"], row["exit_code"]), (None, None))
         self.assertIn("Execution : -", self.plane.format_ai_activity([row]))
+
+    def test_readiness_separates_permission_from_execution_result(self):
+        self.record(operand="echo ok", execution_state="finished", exit_code=0)
+        self.assertIn("exit 0", readiness._last_run(self.plane, "Claude", "Web01"))
+        self.record(operand="false", execution_state="finished", exit_code=42)
+        failed = readiness._last_run(self.plane, "Claude", "Web01")
+        self.assertIn("exit 42", failed)
+        self.assertIn("FAILED", failed)
+
+    def test_job_start_and_nonterminal_followups_do_not_claim_completion(self):
+        self.record(result="DISPATCHING", operand="job_start: uname", execution_state="running")
+        self.assertIn("started, result not known yet", readiness._last_run(self.plane, "Claude", "Web01"))
+        self.record(operand="job_poll: abc", execution_state="running")
+        self.assertIn("started, result not known yet", readiness._last_run(self.plane, "Claude", "Web01"))
 
     def test_the_filters_know_names_in_any_spelling(self):
         self.record(operand="id")

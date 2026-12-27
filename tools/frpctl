@@ -861,10 +861,46 @@ sys.stdout.write(text if text.endswith("\n") else text + "\n")
 PY
 }
 
+frpctl_nav_test_access() {
+  local plane="$1" source destination detail
+  case "$plane" in
+    remote-access|internet-access)
+      frpctl_dispatch show network-objects || return $?
+      source="$(frpctl_nav_prompt_id "Source Network Object (? help, 0 cancels): ")" || return 1
+      [[ -n "$source" ]] || { echo "Cancelled."; return 0; }
+      frpctl_dispatch show network-objects || return $?
+      destination="$(frpctl_nav_prompt_id "Destination Network Object (? help, 0 cancels): ")" || return 1
+      [[ -n "$destination" ]] || { echo "Cancelled."; return 0; }
+      frpctl_dispatch show service-objects || return $?
+      detail="$(frpctl_nav_prompt_id "Service Object (? help, 0 cancels): ")" || return 1
+      [[ -n "$detail" ]] || { echo "Cancelled."; return 0; }
+      frpctl_dispatch test "$plane" source "$source" destination "$destination" service "$detail"
+      ;;
+    ai-access)
+      frpctl_dispatch show ai-identities || return $?
+      source="$(frpctl_nav_prompt_id "AI Identity (? help, 0 cancels): ")" || return 1
+      [[ -n "$source" ]] || { echo "Cancelled."; return 0; }
+      frpctl_dispatch show managed-hosts || return $?
+      destination="$(frpctl_nav_prompt_id "Destination Managed Host or this-server (? help, 0 cancels): ")" || return 1
+      [[ -n "$destination" ]] || { echo "Cancelled."; return 0; }
+      frpctl_dispatch show permission-objects || return $?
+      detail="$(frpctl_nav_prompt_id "Permission Object or permission (? help, 0 cancels): ")" || return 1
+      [[ -n "$detail" ]] || { echo "Cancelled."; return 0; }
+      frpctl_dispatch test ai-access source "$source" destination "$destination" permission "$detail"
+      ;;
+  esac
+}
+
 frpctl_nav_dispatch_command() {
   local cmd="$1"
   local prompt="" path=""
   local -a toks=()
+  case "$cmd" in
+    "test remote-access"|"test internet-access"|"test ai-access")
+      frpctl_nav_test_access "${cmd#test }"
+      return $?
+      ;;
+  esac
   # shellcheck disable=SC2206
   toks=($cmd)
   case "$cmd" in

@@ -656,8 +656,6 @@ def _enrollment_edit_step(plane, io, draft, chosen) -> None:
         service, change = services[field], "Change it"
         if _ask_choice(io, field, [change, "Remove it"], default=change) == change:
             _service_change_step(plane, io, draft, service, chosen)
-        elif len(draft["services"]) == 1:
-            _emit(io, "ERROR: An enrollment has at least one service. Add another one first, or change this one.")
         else:
             draft["services"].remove(service)
 
@@ -784,6 +782,7 @@ def _issue(plane, draft, answers) -> int:
 def run_enrollment_wizard(plane, io=None) -> int:
     """``set enrollment zero-touch``: platform, host, services, Review, one line for the host."""
     enrollment = _Enrollment(plane)
+    initial_publishing = publishing_state(plane)
 
     def run(io):
         _emit(io, "Connect a Managed Host")
@@ -798,7 +797,8 @@ def run_enrollment_wizard(plane, io=None) -> int:
                  "ttl": _lifetime_step(io), "services": []}
         kinds = _kinds(draft)
         for label in _ask_several(io, "Remote Services of %s" % draft["name"], kinds,
-                                  chosen=["RDP" if platform == "windows" else "SSH"]):
+                                  chosen=["RDP" if platform == "windows" else "SSH"],
+                                  none="No Remote Service (management and AI only)"):
             draft["services"].append(_new_service(io, label, {s["name"] for s in draft["services"]}))
         _web_readiness_step(plane, io, draft["services"], enrollment.chosen)
         for service in draft["services"]:
@@ -830,7 +830,15 @@ def run_enrollment_wizard(plane, io=None) -> int:
         # Prepared answers on standard input work as well; the end of them cancels.
         draft, code = rewindable(io or (wizard._io() if wizard.wizard_available() else wizard.TtyIO()), run)
     except WizardCancelled:
-        sys.stdout.write("Cancelled. No enrollment was issued.\n" + wizard._cancel_message())
+        current = publishing_state(plane)
+        changed = []
+        for key, label in (("domain", "publication domain"), ("enabled", "web publishing")):
+            if current[key] != initial_publishing[key]:
+                changed.append("%s: %s" % (label, current[key]))
+        message = "Cancelled. No enrollment was issued.\n"
+        message += ("Server settings already changed: " + "; ".join(changed) + ".\n"
+                    if changed else wizard._cancel_message())
+        sys.stdout.write(message)
         if io is not None or wizard.wizard_available():
             return 0
         sys.stderr.write("ERROR: no TTY for interactive menu, and the prepared answers ended before Apply.\n")
@@ -838,8 +846,8 @@ def run_enrollment_wizard(plane, io=None) -> int:
     except _Refused:
         return 1
     if code == 0:
-        sys.stdout.write("Next:\n  1. Run the line above on %s%s.\n  2. On this Server: sudo drlink show managed-host \"%s\" remote-services\n" % (
-            draft["name"], " in an administrator PowerShell" if draft["platform"] == "windows" else "", draft["name"]))
+        sys.stdout.write("Next:\n  1. Run the line above on %s%s.\n  2. After it connects, run show managed-hosts, then sudo drlink show managed-host <HOST ID> remote-services.\n" % (
+            draft["name"], " in an administrator PowerShell" if draft["platform"] == "windows" else ""))
     return code
 
 

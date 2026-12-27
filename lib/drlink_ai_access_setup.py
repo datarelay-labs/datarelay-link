@@ -542,7 +542,7 @@ def _stored_values(plane, existing) -> dict:
             "name": existing["name"], "named": True}
 
 
-def _apply(plane, io, values, existing, reviewed) -> None:
+def _apply(plane, io, values, existing, reviewed, reviewed_definitions=None) -> None:
     session = WizardSession("ai-access", values["name"], "edit" if existing is not None else "create")
     permission, group = values["permission"], None
     if permission["new"]:
@@ -563,7 +563,8 @@ def _apply(plane, io, values, existing, reviewed) -> None:
             job_timeout_seconds=values["job_timeout"], enabled=values["enabled"], oneshot=True, expires=values["expires"] or None)
     try:
         wizard._wizard_mutate(plane, "set ai-access %s" % values["name"], "wizard ai access", session, write,
-                              roots=(permission["name"],), io=io, reviewed=reviewed, shown=existing is None)
+                              roots=(permission["name"],), io=io, reviewed=reviewed,
+                              reviewed_definitions=reviewed_definitions, shown=existing is None)
     except BaseException:
         if group is not None:
             _group_tool(plane, "delete", "--yes", group)
@@ -597,6 +598,7 @@ def run_ai_access_wizard(plane, name=None, *, source_identity=None, io=None) -> 
             values["name"] = name or _rule_name(plane, values)
             reviewed, before = wizard._reviewed(plane, "ai_policy_rules", values["name"]), values
         while True:
+            reviewed_definitions = v24.review_definitions(plane, [("permission", values["permission"]["name"])])
             session = WizardSession("ai-access", values["name"], "edit" if existing is not None else "create",
                                     before=_summary(before) if existing is not None else {}, draft=_summary(values))
             action = wizard._review_menu(io, session, _review_lines(plane, values, existing))
@@ -604,7 +606,7 @@ def run_ai_access_wizard(plane, name=None, *, source_identity=None, io=None) -> 
                 raise WizardCancelled()
             if action == "apply":
                 try:
-                    _apply(plane, io, values, existing, reviewed)
+                    _apply(plane, io, values, existing, reviewed, reviewed_definitions)
                     break
                 except ControlPlaneError as exc:
                     if not wizard.is_terminal(io):

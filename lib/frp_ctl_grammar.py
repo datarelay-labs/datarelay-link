@@ -76,10 +76,11 @@ def read_only_completion_inventory(role, root=""):
                 short = mid[:length]
                 label, hostname = str(host["label"] or ""), str(host["hostname"] or "")
                 selectors = [short]
-                if label and labels[label.casefold()] == 1:
-                    selectors.append(label)
-                if hostname and hostnames[hostname.casefold()] == 1:
-                    selectors.append(hostname)
+                candidates = [value for value in (label, hostname) if value]
+                from frp_hostname import match_hosts
+                all_hosts = [(str(item["id"]), [str(item["label"] or ""), str(item["hostname"] or "")])
+                             for item in hosts]
+                selectors.extend(value for value in candidates if match_hosts(all_hosts, value) == [mid])
                 result["names"].extend(selectors)
                 result["clients"].append({"id": short, "full_id": mid, "label": label,
                                           "hostname": hostname, "selectors": selectors})

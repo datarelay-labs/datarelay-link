@@ -567,7 +567,17 @@ def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Ca
     draft the operator abandoned in Review/Edit is never committed.
     """
     with plane.batch(isolated=True):
-        for draft in (session.inline if roots is None else _reachable_drafts(session, roots)):
+        drafts = session.inline if roots is None else _reachable_drafts(session, roots)
+        ordinary = []
+        for draft in drafts:
+            if draft.kind in ("network-object", "network-group", "service-object", "service-group",
+                              "permission-object", "permission-group"):
+                ordinary.append({"kind": draft.kind, "name": draft.name, **draft.fields})
+        v24.create_new_objects(plane, ordinary)
+        for draft in drafts:
+            if draft.kind in ("network-object", "network-group", "service-object", "service-group",
+                              "permission-object", "permission-group"):
+                continue
             if draft.kind == "network-object":
                 v24.set_network_object(
                     plane,
@@ -602,21 +612,6 @@ def _apply_inline_then(plane: ControlPlane, session: WizardSession, apply_fn: Ca
                     raise ControlPlaneError("Built-in profile name conflicts with a group.")
                 else:
                     v24.set_permission_object(plane, draft.name, permissions=sorted(expected), oneshot=True)
-            elif draft.kind in ("permission-object", "permission-group") and (
-                    v24.get_permission_object(plane, draft.name) or v24.get_permission_group(plane, draft.name)):
-                raise ControlPlaneError("'%s' exists meanwhile; a new permission definition does not replace it. "
-                                        "No changes were applied." % draft.name)
-            elif draft.kind == "permission-object":
-                v24.set_permission_object(
-                    plane,
-                    draft.name,
-                    permissions=list(draft.fields.get("permissions") or []),
-                    oneshot=True,
-                )
-            elif draft.kind == "permission-group":
-                v24.set_permission_group(
-                    plane, draft.name, members=list(draft.fields.get("members") or []), oneshot=True
-                )
         return apply_fn()
 
 
@@ -633,7 +628,8 @@ def _with_drafts(names: list[str], session: WizardSession) -> list[str]:
 
 
 def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: WizardSession,
-                   apply_fn: Callable[[], Any], roots=None, *, io: WizardIO, reviewed=None, shown: bool = False) -> Any:
+                   apply_fn: Callable[[], Any], roots=None, *, io: WizardIO, reviewed=None,
+                   reviewed_definitions=None, shown: bool = False) -> Any:
     """One atomic Change Plan for a Wizard Apply; an unchanged Apply writes no revision (F-09).
 
     The inline drafts and the primary write share one transaction. When no draft is applied
@@ -651,6 +647,8 @@ def _wizard_mutate(plane: ControlPlane, command: str, summary: str, session: Wiz
         if reviewed is not None and _reviewed(plane, *reviewed[:2]) != reviewed:
             raise ConcurrencyError("It was changed while this Wizard was open.\nNo changes were applied.\n"
                                    "Review the current state and try again.")
+        if reviewed_definitions is not None:
+            v24.refuse_changed_definitions(plane, reviewed_definitions)
         plane._reviewed_impacts = impacts = []
         try:
             result = _apply_inline_then(plane, session, apply_fn, roots=roots)
@@ -1425,6 +1423,8 @@ def _select_network_selector(
     for g in plane.conn.execute("SELECT name FROM object_groups ORDER BY name"):
         if g["name"] not in options:
             options.append(g["name"])
+    if title == "Source":
+        _emit(io, "Choosing a Managed Host address selects every Host at that address. Choose an IP/CIDR Network Object to select an address range.")
     while True:
         choice = _ask_choice(
             io,
@@ -1449,6 +1449,13 @@ def _select_network_selector(
                     "Stay on this step.",
                 )
                 continue
+        if title == "Source":
+            obj = plane.get_object(choice)
+            if obj and obj["type"] == "managed_endpoint":
+                problem = plane.unprovable_source(obj["id"])
+                if problem:
+                    _emit(io, problem + " Choose all Hosts at this address, or an IP/CIDR Network Object.")
+                    continue
         return choice
 
 
@@ -1614,11 +1621,20 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
                 "Enabled": "YES" if enabled else "NO",
                 "Mode": (mode or "").upper(),
             }
-            effect = (
-                "Matching access will be BLOCKED.\n  All other access remains ALLOWED."
-                if (mode or "").lower() == "blacklist"
-                else "Matching access will be ALLOWED.\n  All other access remains DENIED."
-            )
+            reviewed_definitions = v24.review_definitions(plane, [
+                ("network", source), ("network", destination), ("service", service)])
+            enforcement = pol.get("enforcement", True)
+            if enforcement is False or str(enforcement).strip().lower() in ("disabled", "off", "0", "false"):
+                effect = "Current enforcement is off; effective access is %s regardless of this Rule." % (
+                    v24.effective_policy_result(mode, enforcement, enabled, plane=plane_key))
+            elif not enabled:
+                effect = "This Rule is disabled; it has no effect. Current policy applies."
+            else:
+                effect = (
+                    "Matching access will be BLOCKED.\n  All other access remains ALLOWED."
+                    if (mode or "").lower() == "blacklist"
+                    else "Matching access will be ALLOWED.\n  All other access remains DENIED."
+                )
             action = _review_menu(
                 io,
                 session,
@@ -1659,7 +1675,8 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
                 )
 
             _wizard_mutate(plane, "set %s %s" % (family, name), "wizard access rule", session, apply_fn,
-                           roots=(source, destination, service), io=io, reviewed=reviewed)
+                           roots=(source, destination, service), io=io, reviewed=reviewed,
+                           reviewed_definitions=reviewed_definitions)
             from drlink_v24_cli import _access_rule_activation_result
             return _access_rule_activation_result(plane, family, name)
     except WizardCancelled:
@@ -2599,12 +2616,6 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                 hostname_prompted = True
                 continue
             reachable = v24.detect_server_reachable(plane)
-            # The new objects in a short transaction of their own. The service then takes
-            # the synchronization lock, talks to the Server and starts the connection, as
-            # the one-line command does; inside a batch it would only be stored.
-            if _reachable_drafts(session, (dest, service)):
-                _apply_inline_then(plane, session, lambda: None, roots=(dest, service))
-                session.inline.clear()
             result = v24.set_remote_service_agent(
                 plane,
                 name,
@@ -2615,6 +2626,8 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                 oneshot=True,
                 root=plane.root,
                 server_reachable=reachable,
+                new_objects=[{"kind": draft.kind, "name": draft.name, **draft.fields}
+                             for draft in _reachable_drafts(session, (dest, service))],
             )
             sys.stdout.write(
                 v24.format_remote_service_view(
@@ -2740,16 +2753,10 @@ def _managed_remote_service(plane: ControlPlane, host: str, name: str, io: Wizar
                     kwargs["public_hostname"] = hostname
                 return v24.queue_managed_remote_service(
                     plane, client["id"], name, destination=destination, service=service,
-                    enabled=enabled, expected_definition=existing, **kwargs)
+                    enabled=enabled, expected_definition=existing,
+                    new_objects=[{"kind": d.kind, "name": d.name, **d.fields} for d in session.inline], **kwargs)
 
-            if session.inline:
-                # One Change Plan: the draft Service Object(s) and the queued request commit
-                # together or not at all (a refused request never leaves a stray object).
-                result = plane._mutate(
-                    "set managed-host remote-service request", "Queue Managed Host Remote Service",
-                    lambda: _apply_inline_then(plane, session, queue))
-            else:
-                result = queue()
+            result = queue()
             sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n" % result["id"])
             return 0
     except (WizardCancelled, KeyboardInterrupt, EOFError):
@@ -2786,7 +2793,8 @@ def _stored_names(plane, resource: str) -> list:
     """Names of this kind, without the ones that the product keeps itself."""
     _label, table, scope = v24.NAME_TABLES[resource]
     if resource == "network-object":
-        return [row["name"] for row in v24.list_network_objects(plane)]
+        return [row["name"] for row in v24.list_network_objects(plane)
+                if row.get("origin") not in ("managed", "managed_endpoint")]
     sql = "SELECT name FROM %s WHERE 1=1%s" % (table, scope)
     if resource == "remote-service":
         sql = ("SELECT name FROM agent_remote_services WHERE delete_pending = 0 UNION "
