@@ -120,7 +120,7 @@ class OnlineCatalogEditSync(unittest.TestCase):
 
 
 class DesiredRuntimeDriftHelper(unittest.TestCase):
-    def drift(self, record, desired, row_enabled=True):
+    def drift(self, record, desired, row_enabled=True, problem=""):
         plane = make_plane("HEALTHY", 1)
         plane.conn.execute("UPDATE agent_remote_services SET enabled=?", (1 if row_enabled else 0,))
         with mock.patch.object(runtime, "load_client_state",
@@ -128,7 +128,8 @@ class DesiredRuntimeDriftHelper(unittest.TestCase):
                                              if record is not None else {}}), \
                 mock.patch.object(runtime, "build_desired_runtime_services",
                                   return_value={runtime.remote_service_proxy_id("svc-rs"): desired}
-                                  if desired is not None else {}):
+                                  if desired is not None else {}), \
+                mock.patch.object(runtime, "dependency_problem", return_value=problem):
             return runtime.desired_runtime_drift(plane, "svc-rs", root="/tmp/none")
 
     def test_equal_record_and_desired_is_not_drift(self):
@@ -144,6 +145,11 @@ class DesiredRuntimeDriftHelper(unittest.TestCase):
         rec = {"local_ip": "127.0.0.1", "local_port": 18080, "remote_port": 6001}
         self.assertFalse(self.drift(None, rec))
         self.assertFalse(self.drift(rec, None))
+
+    def test_installed_proxy_without_its_destination_is_drift(self):
+        rec = {"local_ip": "127.0.0.1", "local_port": 18080, "remote_port": 6001}
+        self.assertTrue(self.drift(rec, None, problem="Service Object is missing"))
+        self.assertFalse(self.drift(None, None, problem="Service Object is missing"))
 
     def test_disabled_service_is_not_drift(self):
         old = {"local_ip": "127.0.0.1", "local_port": 18999, "remote_port": 6001}

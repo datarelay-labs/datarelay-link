@@ -250,7 +250,7 @@ if "$CTL" create enrollment --ssh --label dp01 \
   >"$WORKDIR/manual-compat.out" 2>"$WORKDIR/manual-compat.err"; then
   fail "create enrollment --ssh should be rejected"
 fi
-grep -qi 'do not use --options' "$WORKDIR/manual-compat.err" \
+grep -qi 'no longer available' "$WORKDIR/manual-compat.err" \
   || fail "create enrollment flag rejection message"
 ! grep -qi 'frp-create-client' "$WORKDIR/manual-compat.err" \
   || fail "create enrollment leaked backend on rejected flags"
@@ -267,13 +267,13 @@ if "$CTL" create enrollment --one-line --ssh --client-name legacy01 \
   >"$WORKDIR/legacy-oneline.out" 2>"$WORKDIR/legacy-oneline.err"; then
   fail "create enrollment --one-line should be rejected"
 fi
-grep -qi 'do not use --options' "$WORKDIR/legacy-oneline.err" \
+grep -qi 'no longer available' "$WORKDIR/legacy-oneline.err" \
   || fail "create enrollment --one-line rejection message"
 run_repl "$SERVER" "$WORKDIR/legacy-enroll.out" "enroll --one-line --ssh" exit || true
 if grep -q 'DISPATCH frp-create-client' "$WORKDIR/legacy-enroll.out"; then
   fail "enroll --one-line must not dispatch via public REPL"
 fi
-grep -qiE 'do not use --options|Unknown input|Unknown set resource|obsolete|not part of the current|Available:' \
+grep -qiE 'do not use --options|no longer available|Unknown input|Unknown set resource|obsolete|not part of the current|Available:' \
   "$WORKDIR/legacy-enroll.out" \
   || fail "enroll --one-line should explain rejection"
 pass "LEGACY_ONE_LINE_COMPAT"

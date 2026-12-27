@@ -99,10 +99,8 @@ class OperatorTools(unittest.TestCase):
                    "    open(private + '/plain', 'w').close(); print('opened', flush=True)\n"
                    "    os.kill(os.getpid(), getattr(signal, sys.argv[1])); time.sleep(5)\n"
                    "seal.is_sealed, seal.ask, seal.unseal = (lambda path: True), (lambda *a, **k: 'x'), unseal\n"
-                   "tool = SourceFileLoader('frp_restore', %r).load_module()\n"
-                   "tool._validate_archive_arg = lambda path: path\n"
-                   "sys.argv = ['frp-restore', '--validate', 'x']\nsys.exit(tool.main())\n"
-                   % (str(ROOT / "lib"), str(ROOT / "tools/frp-restore")))
+                   "sys.argv = ['frp-restore', '--validate', %r]\nSourceFileLoader('__main__', %r).load_module()\n"
+                   % (str(ROOT / "lib"), str(archive), str(ROOT / "tools/frp-restore")))
         for number in ("SIGTERM", "SIGHUP"):
             done = subprocess.run([sys.executable, "-c", harness.replace("sys.argv[1]", repr(number))], capture_output=True, text=True,
                                   timeout=60, env=dict(self.env, TMPDIR=str(temporary), FRP_DEPLOY_TEST_ROOT=str(self.directory)))

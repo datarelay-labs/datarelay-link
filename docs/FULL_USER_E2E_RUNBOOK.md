@@ -29,7 +29,7 @@ A release needs two complete Full runs, PASS1 and PASS2, each in its own new dir
 
 ## 2. Hosts
 
-Use only the hosts of the owner-private inventory. Do not create a virtual machine, container or cloud host. Do not check reachability first: the first real action on a host shows whether it answers.
+Use only the hosts of the owner-private inventory. Do not create another host of any kind. Do not check reachability first: the first real action on a host shows whether it answers.
 
 `python3 tools/e2e_execution_plan.py estate` compares the documented estate, the private inventory and the SSH aliases without contacting a host.
 

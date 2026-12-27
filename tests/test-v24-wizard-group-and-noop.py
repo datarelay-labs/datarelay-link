@@ -203,7 +203,7 @@ class EffectsAreReviewed(WizardFixture):
                                                 session, self.plane)
         self.assertEqual((name, "".join(out).count("already exists")), ("perm-new", 2))
         session.inline = [wizard.DraftObject("permission-object", "perm-b", {"permissions": ["command-exec"]})]
-        with self.assertRaisesRegex(wizard.ControlPlaneError, "does not replace"):
+        with self.assertRaisesRegex(wizard.ControlPlaneError, "exists meanwhile"):
             wizard._apply_inline_then(self.plane, session, lambda: None)
         self.assertEqual(v24.expand_permissions(self.plane, "perm-b"), {"host-info"})
 

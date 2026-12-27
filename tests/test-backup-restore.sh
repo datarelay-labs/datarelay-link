@@ -222,10 +222,11 @@ grep -q 'original-enrollment' "$TREE/var/lib/drlink/enrollments/ticket.json" \
   || fail "enrollment restore"
 grep -q 'original-bootstrap' "$TREE/var/lib/drlink/bootstrap/ticket.json" \
   || fail "bootstrap restore"
-grep -q '"marker":"original"' "$TREE/var/log/drlink/audit.jsonl" \
-  || fail "audit.jsonl restore"
-grep -q '"marker":"original"' "$TREE/var/log/drlink/audit.jsonl.1" \
-  || fail "rotated audit restore"
+# The records of what happened since the backup stay; those of the backup do not replace them.
+grep -q '"marker":"mutated"' "$TREE/var/log/drlink/audit.jsonl" \
+  || fail "audit.jsonl of this Server was replaced"
+grep -q '"marker":"mutated"' "$TREE/var/log/drlink/audit.jsonl.1" \
+  || fail "rotated audit of this Server was replaced"
 [[ ! -f "$TREE/etc/drlink/frontend.conf" ]] || fail "absent optional file not removed"
 [[ "$(mode_of "$TREE/etc/frp/server_token")" == "0o600" ]] || fail "token mode"
 [[ "$(mode_of "$TREE/etc/drlink/pki")" == "0o700" ]] || fail "PKI directory mode"

@@ -365,6 +365,9 @@ class SliceADiagnosticsScopeTests(unittest.TestCase):
     def test_unconfigured_mcp_scope_is_not_a_pass(self):
         with tempfile.TemporaryDirectory(prefix='drlink-mcp-unconfigured-') as root:
             _server_root(root)
+            # A Server that is only half installed is reported in every scope; this one is complete.
+            Path(root, 'etc/systemd/system').mkdir(parents=True)
+            Path(root, 'etc/systemd/system/drlink-server.service').write_text('[Unit]\n', encoding='utf-8')
             text, rc, report = frp_doctor.run_doctor(root, {}, skip_network=True, scope='mcp')
             self.assertEqual(report.counts()[frp_doctor.PASS], 0, text)
             self.assertEqual(report.overall(), 'NOT_TESTED', text)

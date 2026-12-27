@@ -125,6 +125,7 @@ python3 tests/test-client-uninstall-arguments.py
 python3 tests/test-doctor-permission-guidance.py
 python3 tests/test-frpc-proxy-isolation.py
 python3 tests/test-frpctl-clear-nontty.py
+python3 tests/test-frpctl-guided-test-explain.py
 python3 tests/test-native-egress-library-and-enrollment-help.py
 python3 tests/test-v24-agent-bundle-synchronization-lock.py
 python3 tests/test-v24-agent-management-status-proof.py

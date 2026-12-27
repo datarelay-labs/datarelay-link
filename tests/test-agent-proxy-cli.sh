@@ -123,7 +123,8 @@ EOF
 [[ -f "$D/agent-proxy.json" ]] || fail "installer proxy store missing"
 [[ "$(python3 -c 'import os,stat,sys;print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$D/agent-proxy.json")" == 0o600 ]] \
   || fail "installer proxy store mode"
-render_frpc_toml "$D/frpc.toml" "203.0.113.10" "443" "tok" "host-b" "$SERVICES" || fail "render with installer proxy"
+( frp_client_toml_path() { printf '%s\n' "$D/frpc.toml"; }
+  render_frpc_toml "$D/frpc.toml" "203.0.113.10" "443" "tok" "host-b" "$SERVICES" ) || fail "render with installer proxy"
 grep -qx "transport.proxyURL = \"http://127.0.0.1:$OK_PORT\"" "$D/frpc.toml" || fail "installer proxy not in frpc.toml"
 [[ ! -e "$D/agent-proxy.json.candidate" ]] || fail "installer left a candidate"
 pass "installer persists the carried proxy"

@@ -189,13 +189,14 @@ native = runpy.run_path(''' + repr(str(LIB / 'drlink_control_cli.py')) + ''')
 from drlink_control_plane import _confirm_requested, ConfirmationRequired
 def main(tokens):
     print('REVISION_GUARD=' + os.environ.get('DRLINK_EXPECTED_REVISION', ''))
-    def inert_effect(confirm=None):
+    def inert_effect(plane, confirm=None):
         needs_consent = tokens[1] != 'conditional-safe'
         if needs_consent and not _confirm_requested(confirm):
             raise ConfirmationRequired('Required approval [y/N]:', {'security_widening': True})
         print('STUB_EFFECT_CONFIRMED')
         return {'ok': True}
-    native['_run'](inert_effect)
+    plane = type('Plane', (), {'current_revision': lambda self: 42})()
+    native['_run'](inert_effect, plane)
     return 0
 ''')
         setup = 'frpctl_lib_candidate() { printf %s ' + shlex.quote(str(fake)) + '; }\n'

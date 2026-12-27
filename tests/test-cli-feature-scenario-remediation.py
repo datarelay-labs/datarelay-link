@@ -1850,7 +1850,7 @@ while True:
         self.assertTrue(purge["destructive"])
         self.assertEqual(purge["risk"], "irreversible")
         self.assertEqual(purge["confirmation"], "y_n")
-        self.assertIn("interactive tty", detail)
+        self.assertIn("without --yes, interactive use requires y/n confirmation", detail)
         self.assertIn("non-interactive", detail)
         self.assertIn("fails closed", detail)
 

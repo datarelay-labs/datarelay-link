@@ -244,7 +244,7 @@ class WebAuthority(Publications, unittest.TestCase):
         def write():
             other = sqlite3.connect(db_path(self.root), isolation_level=None, timeout=10)
             for n in range(1, 400):
-                other.execute("UPDATE object_values SET value=? WHERE object_id='src'", ("10.%d.%d.0/24" % (n >> 8, n & 255),))
+                other.execute("UPDATE object_values SET value=?1, normalized=?1 WHERE object_id='src'", ("10.%d.%d.0/24" % (n >> 8, n & 255),))
                 committed[0] = n
                 time.sleep(0.002)
             other.close()
