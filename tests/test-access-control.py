@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import contextlib
+import io
 import json
 import os
 import sys
@@ -48,6 +50,19 @@ class AccessControlTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_v23_decision_helpers_are_not_an_authority(self):
+        for name in ("authorize", "evaluate_source_against_list", "get_service_binding"):
+            self.assertFalse(hasattr(ACL, name), name)
+
+    def test_public_exposure_notice_points_to_v24_remote_access(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            ACL.print_public_exposure_notice(service_id="web")
+        text = output.getvalue()
+        self.assertIn("drlink show remote-access", text)
+        self.assertIn("drlink set remote-access", text)
+        self.assertNotIn("set acl", text)
 
     def test_cidr_canonicalize_ipv4_ipv6(self):
         self.assertEqual(ACL.canonicalize_cidr("192.0.2.10"), "192.0.2.10/32")

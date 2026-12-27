@@ -16,6 +16,9 @@ import frp_ctl_grammar as grammar
 
 
 class PublicationDomainTests(unittest.TestCase):
+    def test_old_control_host_helper_is_retired(self):
+        self.assertFalse(hasattr(config, "access_host"))
+
     def test_dns_public_ip_comparison_uses_canonical_address(self):
         with mock.patch.object(config, "resolve_dns_addresses", return_value=(["2001:db8::1"], "")):
             result = config.assess_dns("web.example.com", "2001:DB8:0:0::1")

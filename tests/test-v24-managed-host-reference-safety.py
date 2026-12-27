@@ -29,6 +29,14 @@ HOST_C = "database-prod"
 
 
 class ManagedHostReferenceSafety(unittest.TestCase):
+    def test_retired_control_plane_views_are_not_public_helpers(self):
+        for name in ("remove_client", "format_rulebase", "format_rule_impact", "format_published_service",
+                     "format_object", "format_object_group", "format_managed_endpoint", "shadow_analysis",
+                     "format_shadow"):
+            self.assertFalse(hasattr(ControlPlane, name), name)
+        # The authentication mutator remains live through drlink_control_cli.
+        self.assertTrue(hasattr(ControlPlane, "configure_ai_auth"))
+
     def setUp(self):
         self.server_tmp = tempfile.mkdtemp(prefix="drlink-p8b-srv-")
         self.agent_tmp = tempfile.mkdtemp(prefix="drlink-p8b-agt-")
