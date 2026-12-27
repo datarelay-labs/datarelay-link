@@ -16,8 +16,9 @@ custom TCP). When that hostname is configured, non-interactive Enrollment HTTPS
 the hostname). Operators may force enrollment via the public IP with
 `FRP_ENROLLMENT_PUBLIC_HOST=<ip>`. Setting or unsetting the public hostname does
 not move the FRP control path, frontend proxy configuration, or CA identity.
-DNS records are managed outside Data Relay Link. HTTPS Remote Services remain
-TCP passthrough.
+DNS records are managed outside Data Relay Link. Port-published HTTPS Services
+remain TCP passthrough. Hostname-published HTTPS Services use the configured
+web-publishing TLS mode, which terminates TLS on the Server by default.
 
 An optional **bootstrap hostname** may be configured separately for the fixed
 eight-character Zero-Touch entry target (`GET /<locator>`). That name is not the
