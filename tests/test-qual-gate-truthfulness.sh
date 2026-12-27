@@ -105,6 +105,41 @@ print("ok")
 PYTEST
 pass "reboot recovery evaluates production receipt helper"
 
+# A successful macOS retry is separately visible and cannot erase the first
+# blocked platform result. Exercise the real retry recorder and matrix parser.
+: >"$GATES"
+printf '%s\n' $'PLATFORM\tINSTALL\tENROLL\tSERVICE\tREBOOT\tUNINSTALL\tDNS' \
+  $'macos-arm64\tBLOCKED\tSKIP\tSKIP\tSKIP\tSKIP\tSKIP' >"$TSV"
+pq_gate MACOS_REAL_E2E BLOCKED
+printf '%s\n' $'macos-arm64\tPASS\tPASS\tPASS' >"$WORKDIR/macos-retry-row.tsv"
+pq_record_macos_retry "$WORKDIR/macos-retry-row.tsv"
+if pq_matrix_platform_gate "$TSV"; then
+  pq_gate FUNCTIONAL_FULL_MATRIX PASS
+else
+  pq_gate FUNCTIONAL_FULL_MATRIX FAIL
+fi
+grep -qx 'MACOS_REAL_E2E=BLOCKED' "$GATES" || fail "retry erased first macOS gate"
+grep -qx 'MACOS_REAL_E2E_RETRY=PASS' "$GATES" || fail "macOS retry result missing"
+grep -qx 'FUNCTIONAL_FULL_MATRIX=FAIL' "$GATES" || fail "matrix gate passed despite blocked macOS row"
+grep -q $'^macos-arm64\tBLOCKED\t' "$TSV" || fail "matrix lost first macOS result"
+python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' || fail "macOS retry mutates the authoritative matrix or overwrites first gate"
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text()
+retry = text[text.index('pq_note "==== MACOS RETRY AFTER BLOCKED ===='):]
+retry = retry[:retry.index('\n  fi\n  if ! pq_matrix_platform_gate')]
+assert 'pq_record_macos_retry "$OUT/macos-retry/matrix-row.tsv"' in retry
+assert 'pq_gate MACOS_REAL_E2E PASS' not in retry
+assert 'mv "$MATRIX_OUT/matrix.tsv.tmp" "$MATRIX_OUT/matrix.tsv"' not in retry
+common = (Path(sys.argv[1]).parent / 'lib/prod-qual-common.sh').read_text()
+retry_fn = common[common.index('pq_record_macos_retry() {'):]
+assert 'pq_gate MACOS_REAL_E2E_RETRY PASS' in retry_fn
+assert 'pq_gate MACOS_REAL_E2E_RETRY FAIL' in retry_fn
+print('ok')
+PY
+pass "macOS retry preserves sticky gate and matrix"
+
+
 # Missing and empty retry receipts cannot be reported as PASS.
 : >"$GATES"
 missing_retry="$WORKDIR/missing-macos-retry-row.tsv"
