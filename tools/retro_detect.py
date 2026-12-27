@@ -6,12 +6,12 @@ For every registered defect the harness checks out the commit just before its fi
 and runs them on the pre-fix tree and the current candidate tree.
 
 A defect is DETECTED only when ALL of these hold:
-  * the verifier PASSES on the fix tree;
-  * on the pre-fix tree it FAILS by violating the expected invariant: an assertion failure
-    (unittest FAIL / AssertionError), or any failure whose output matches the entry's
-    `expect` regex. A timeout, an import or syntax error, a missing file or an unrelated
-    crash is never credited as detection (status VERIFIER_UNUSABLE);
-  * when the entry has an `expect` regex, the pre-fix output matches it.
+  * the verifier PASSES on the current candidate tree;
+  * on the pre-fix tree it FAILS as the entry's `expect` says. "FAIL: Class.test|FAIL: Class.test"
+    names the unittest cases that must all fail by an assertion. The other selected cases check what
+    worked before the fix too, and may pass. Any other `expect` is a regex for the output; a missing
+    import, syntax, file or command in that output is never credited (status VERIFIER_UNUSABLE).
+    A timeout is never credited either.
 
 Statuses: DETECTED, NOT_DETECTED (passes on the defective tree), VERIFIER_UNUSABLE,
 NOT_RUN (no executable verifier), WAIVED (entry carries a written `waiver` reason).
@@ -182,7 +182,6 @@ def evaluate(d: dict, verifier_ref: str, timeout: int) -> dict:
     if not tests:
         res.update(status="NOT_RUN", reason="no executable verifier registered")
         return res
-    # The verifier is the test as the fix commit shipped it, run on the code before and after the fix.
     # Current HEAD is both the default verifier source and the candidate under
     # audit. Historical refs are useful only for explicit diagnostic experiments.
     vref = verifier_ref or d.get("verifier_ref") or "HEAD"
@@ -284,7 +283,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--id", action="append")
     ap.add_argument("--verifier-ref", default=None,
-                    help="take verifier files from this ref instead of each fix commit (e.g. HEAD)")
+                    help="take verifier files from this ref instead of the entry's ref or HEAD")
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--allow-incomplete", action="store_true")

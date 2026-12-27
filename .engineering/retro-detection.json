@@ -451,7 +451,7 @@
      "ManagedRemoteServiceWizardTests.test_inline_create_and_request_are_one_revision"
     ]
    },
-   "expect": "FAIL: ManagedRemoteServiceWizardTests.test_missing_tcp_service_object_is_created_inline_and_queued|FAIL: ManagedRemoteServiceWizardTests.test_no_tcp_service_object_at_all_still_offers_inline_create|FAIL: ManagedRemoteServiceWizardTests.test_service_choice_offers_inline_create_and_never_udp|FAIL: ManagedRemoteServiceWizardTests.test_inline_type_choice_excludes_udp|FAIL: ManagedRemoteServiceWizardTests.test_inline_create_refuses_existing_name|FAIL: ManagedRemoteServiceWizardTests.test_cancel_after_inline_create_leaves_no_object_and_no_request|FAIL: ManagedRemoteServiceWizardTests.test_failed_queue_does_not_leave_the_inline_service_object|FAIL: ManagedRemoteServiceWizardTests.test_inline_create_and_request_are_one_revision"
+   "expect": "FAIL: ManagedRemoteServiceWizardTests.test_service_choice_offers_inline_create_and_never_udp|FAIL: ManagedRemoteServiceWizardTests.test_inline_create_refuses_existing_name"
   },
   {
    "id": "F-02/07/09",
