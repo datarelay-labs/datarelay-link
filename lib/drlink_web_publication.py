@@ -142,10 +142,11 @@ def assert_not_moving(plane, *, owner_id=None, publication_id=None, name=None):
 
 
 def _meta(plane, key, record):
-    if record is None:
-        plane.conn.execute("DELETE FROM system_meta WHERE key=?", (key,))
-    else:
-        plane.conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)", (key, json.dumps(record, sort_keys=True)))
+    with plane.batch():
+        if record is None:
+            plane.conn.execute("DELETE FROM system_meta WHERE key=?", (key,))
+        else:
+            plane.conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)", (key, json.dumps(record, sort_keys=True)))
 
 
 def start_move_to_port(plane, client_id, name) -> dict:
@@ -203,15 +204,16 @@ def open_port(plane, sid, port) -> None:
 
     row = plane.conn.execute("SELECT public_hostname,publication_intent_json FROM published_services WHERE id=?", (sid,)).fetchone()
     record = opening(plane)[sid]
-    if plane.conn.execute(
-            "UPDATE published_services SET publication_mode='port', public_port=?, public_hostname=NULL, "
-            "publication_intent_json=NULL, row_version=row_version+1 WHERE id=? AND released=0 AND publication_mode='fqdn'",
-            (port, sid)).rowcount != 1:
-        raise ControlPlaneError("Remote Service changed while its Port was being opened")
-    _meta(plane, OPENING_KEY + sid, None)
-    _meta(plane, MIGRATION_KEY + sid, {
-        "state": "BOTH", "to": "port", "hostname": row["public_hostname"], "since": int(time.time()),
-        "opened_by": record["request"], "intent": json.loads(row["publication_intent_json"])})
+    with plane.batch():
+        if plane.conn.execute(
+                "UPDATE published_services SET publication_mode='port', public_port=?, public_hostname=NULL, "
+                "publication_intent_json=NULL, row_version=row_version+1 WHERE id=? AND released=0 AND publication_mode='fqdn'",
+                (port, sid)).rowcount != 1:
+            raise ControlPlaneError("Remote Service changed while its Port was being opened")
+        _meta(plane, OPENING_KEY + sid, None)
+        _meta(plane, MIGRATION_KEY + sid, {
+            "state": "BOTH", "to": "port", "hostname": row["public_hostname"], "since": int(time.time()),
+            "opened_by": record["request"], "intent": json.loads(row["publication_intent_json"])})
 
 
 def verify_port(plane, state) -> dict:
@@ -281,7 +283,7 @@ def _port_visits(config, port, *, since, refused_since) -> tuple:
             try:
                 when = datetime.fromisoformat(str(row.get("timestamp")).replace("Z", "+00:00")).timestamp()
             except ValueError:
-                continue
+                when = 0.0      # no time: not known to be after the move, so it proves nothing
             if row.get("public_port") == port and when >= since:
                 admitted = admitted or str(row.get("decision")).upper() == "ALLOW"
                 refused = refused or (str(row.get("decision")).upper() == "DENY" and when >= refused_since)

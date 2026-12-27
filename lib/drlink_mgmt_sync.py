@@ -2690,14 +2690,16 @@ def _only_publication(plane, client_id: str, name: str):
     rows = plane.conn.execute(
         "SELECT * FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0 "
         "ORDER BY created_at, rowid", (client_id, name)).fetchall()
-    for extra in rows[1:]:
-        _LOG.warning("Remote Service %s of %s was stored twice; %s is removed", rows[0]["name"], client_id, extra["name"])
-        plane.conn.execute("UPDATE port_reservations SET service_id=?, service_name=? WHERE service_id=? AND released=0 "
-                           "AND public_port=?", (rows[0]["id"], rows[0]["name"], extra["id"], rows[0]["public_port"]))
-        plane.conn.execute("UPDATE port_reservations SET released=1 WHERE service_id=? AND released=0", (extra["id"],))
-        plane.conn.execute("DELETE FROM remote_service_meta WHERE service_id=?", (extra["id"],))
-        plane.conn.execute("UPDATE published_services SET released=1, enabled=0, row_version=row_version+1, updated_at=? "
-                           "WHERE id=?", (utc_now_iso(), extra["id"]))
+    if rows[1:]:
+        with plane.batch():
+            for extra in rows[1:]:
+                _LOG.warning("Remote Service %s of %s was stored twice; %s is removed", rows[0]["name"], client_id, extra["name"])
+                plane.conn.execute("UPDATE port_reservations SET service_id=?, service_name=? WHERE service_id=? AND released=0 "
+                                   "AND public_port=?", (rows[0]["id"], rows[0]["name"], extra["id"], rows[0]["public_port"]))
+                plane.conn.execute("UPDATE port_reservations SET released=1 WHERE service_id=? AND released=0", (extra["id"],))
+                plane.conn.execute("DELETE FROM remote_service_meta WHERE service_id=?", (extra["id"],))
+                plane.conn.execute("UPDATE published_services SET released=1, enabled=0, row_version=row_version+1, updated_at=? "
+                                   "WHERE id=?", (utc_now_iso(), extra["id"]))
     return (rows[0] if rows else None), len(rows[1:])
 
 

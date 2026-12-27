@@ -2144,10 +2144,8 @@ def _write_effective_config(host: str, port: int, gw: GatewayState) -> None:
                 )
             os.replace(temporary, path)
         finally:
-            try:
+            if os.path.exists(temporary):
                 os.unlink(temporary)
-            except FileNotFoundError:
-                pass
     except Exception as exc:
         sys.stderr.write(
             "[drlink-egress] effective snapshot write failed path=%s error=%s\n"

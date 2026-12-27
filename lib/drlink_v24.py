@@ -2246,8 +2246,9 @@ def _usable_enrollments(root) -> dict:
             if not record.get("revoked_at") and not record.get("used_at") and int(record.get("expires_at") or 0) > time.time():
                 found[path.stem] = {"id": path.stem, "label": str(record.get("label") or record.get("note") or ""),
                                     "expires_at": int(record["expires_at"])}
-        except (OSError, ValueError, TypeError, AttributeError):
-            continue    # nobody can enroll with it either
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            # The allocator refuses such a file too, so nobody can enroll with it.
+            _LOG.warning("Enrollment %s cannot be read and is left out: %s", path.stem, type(exc).__name__)
     return found
 
 

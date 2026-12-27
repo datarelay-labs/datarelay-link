@@ -2469,6 +2469,8 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return 0
         from drlink_control_cli import _run
         result = _run(plane.unset_managed_host, rest[1])
+        if result.get("cancelled"):
+            return 1
         host = (result.get("entity") or {}).get("name") or rest[1]
         sys.stdout.write("Managed Host removed: %s\n" % host)
         return 0

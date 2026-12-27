@@ -3979,7 +3979,7 @@ class ControlPlane:
         try:
             source_ip = str(canonical_ip(source_ip))
         except ValueError:
-            pass  # matches no address
+            source_ip = str(source_ip)  # not an address: matches none
         dest_ip = destination
         try:
             dest_ip = str(canonical_ip(destination))
