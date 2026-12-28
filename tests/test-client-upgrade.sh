@@ -67,7 +67,7 @@ if [ "$1" = verify ]; then
   exit 0
 fi
 if [ "$1" = --version ]; then
-  echo "frpc version 0.71.0"
+  echo "frpc version 0.72.1"
   exit 0
 fi
 exit 0
@@ -166,7 +166,7 @@ PY
   if [[ "$with_version" == "1" ]]; then
     cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.1.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
     chmod 644 "$tree/etc/drlink/version"
   fi
@@ -490,7 +490,7 @@ Path(sys.argv[1]).write_text(json.dumps({
   "phase": "commit",
   "mutation_started": True,
   "previous_version": "0.70.1",
-  "candidate_version": "0.71.0",
+  "candidate_version": "0.72.1",
   "snapshot_path": str(Path(sys.argv[1]).resolve().parent / "backups" / "frp-only"),
 }))
 PY

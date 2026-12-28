@@ -85,14 +85,14 @@ jobs:
             lib/native/aarch64-unknown-linux-gnu/drlink-relay \
             lib/native/aarch64-unknown-linux-gnu/drlink-mcp-server \
             lib/native/aarch64-unknown-linux-gnu/mcp-server-build.json \
-            third_party/frp/v0.71.0/QUALIFICATION.json \
-            third_party/frp/v0.71.0/SHA256SUMS \
-            third_party/frp/v0.71.0/LICENSE \
-            third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_amd64.tar.gz \
-            third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_arm64.tar.gz \
-            third_party/frp/v0.71.0/binaries/frp_0.71.0_darwin_arm64.tar.gz \
-            third_party/frp/v0.71.0/binaries/frp_0.71.0_windows_amd64.zip \
-            third_party/frp/v0.71.0/source/frp-4a23aa181c1d7e28eecaa8216024ed753b9d27c8.tar.gz \
+            third_party/frp/v0.72.1/QUALIFICATION.json \
+            third_party/frp/v0.72.1/SHA256SUMS \
+            third_party/frp/v0.72.1/LICENSE \
+            third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_amd64.tar.gz \
+            third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_arm64.tar.gz \
+            third_party/frp/v0.72.1/binaries/frp_0.72.1_darwin_arm64.tar.gz \
+            third_party/frp/v0.72.1/binaries/frp_0.72.1_windows_amd64.zip \
+            third_party/frp/v0.72.1/source/frp-e5b06c767f624883bfde83313ff244100d73630b.tar.gz \
             r2-package-runtime/macos-python-runtime.tar.gz
           digest="$(sha256sum "$manifest" | awk '{print $1}')"
           printf 'manifest_path=%s\nmanifest_sha256=%s\nnamespace=%s\n' \
@@ -241,7 +241,7 @@ jobs:
           test -x "$test_root/usr/local/bin/drlink"
           test -s "$test_root/etc/drlink/config.json"
           grep -Fx "SOURCE_HEAD=$GITHUB_SHA" "$version_file"
-          grep -Fx 'FRP_VERSION=0.71.0' "$version_file"
+          grep -Fx 'FRP_VERSION=0.72.1' "$version_file"
           echo 'R2_SERVER_ONLINE_BOOTSTRAP_TEST_NAMESPACE_INSTALL=PASS (isolated runner root)'
 
       - name: Verify the stable channel sentinel remains absent

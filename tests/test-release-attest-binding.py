@@ -68,7 +68,7 @@ def manifest(channel: str, git_ref: str, source_head: str, version: str = "1.2.3
         {
             "schema_version": 1,
             "project_version": version,
-            "frp_version": "0.71.0",
+            "frp_version": "0.72.1",
             "channel": channel,
             "git_ref": git_ref,
             "source_head": source_head,
@@ -90,7 +90,7 @@ def init_repo(repo: Path, channel: str = "development") -> None:
     write(
         repo,
         "VERSION",
-        "PROJECT_VERSION=1.2.3\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=%s\n" % channel,
+        "PROJECT_VERSION=1.2.3\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=%s\n" % channel,
     )
     write(repo, "lib/product.sh", "echo product\n")
     write(repo, "release-manifest.json", manifest(channel, "0" * 40, "0" * 40))
@@ -301,7 +301,7 @@ def test_stable_and_rc_tags_point_at_provenance_commit() -> None:
         write(
             repo,
             "VERSION",
-            "PROJECT_VERSION=1.2.3\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=stable\n",
+            "PROJECT_VERSION=1.2.3\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=stable\n",
         )
         provenance = stamp(repo, "stable", "v1.2.3", content)
         git(repo, "tag", "v1.2.3", provenance)
@@ -351,7 +351,7 @@ def test_validated_stable_tag_exposes_effective_channel() -> None:
         write(
             repo,
             "VERSION",
-            "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=development\n",
+            "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=development\n",
         )
         git(repo, "add", "-A")
         git(repo, "commit", "-m", "set product version")

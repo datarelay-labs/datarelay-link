@@ -5,7 +5,7 @@
 > **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
 `Data Relay Link` **2.4.0**
-Pinned FRP version: **0.71.0**
+Pinned FRP version: **0.72.1**
 
 
 ## Native Runtime trust boundary (expanded NRA architecture)

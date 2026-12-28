@@ -80,7 +80,7 @@ class EntryApproval(unittest.TestCase):
         digest = hashlib.sha256(payload).hexdigest()
         head = "a" * 40
         (artifact_root / "manifest.json").write_text(json.dumps(dict(
-            drlink_version="2.4.0", frp_version="0.71.0", source_head=head,
+            drlink_version="2.4.0", frp_version="0.72.1", source_head=head,
             immutable_source_ref=head, channel="development", qualification_status="PASS",
             artifacts=[dict(artifact_type="agent-installer", platform="linux", architecture="any",
                             relative_path="agent/bootstrap-client.sh", source_head=head, sha256=digest)])))

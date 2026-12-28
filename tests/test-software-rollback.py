@@ -46,7 +46,7 @@ def _fake_read_config(root):
 
 
 def version_text(head, version):
-    return ("PROJECT_VERSION=%s\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=dev\n"
+    return ("PROJECT_VERSION=%s\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=dev\n"
             "SOURCE_REF=%s\nSOURCE_HEAD=%s\n" % (version, head, head))
 
 

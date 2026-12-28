@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate the isolated nginx config used in Enterprise single-443 mode.
 
-FRP 0.71.0 WebSocket path is the compile-time constant FrpWebsocketPath
-('/~!frp'). That path is not a server configuration key in v0.71.0.
+FRP 0.72.1 WebSocket path is the compile-time constant FrpWebsocketPath
+('/~!frp'). That path is not a server configuration key in v0.72.1.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from frp_control_locks import lstat_if_present,readlink_if_present
 
 _LOG = logging.getLogger(__name__)
 
-# pkg/util/net/websocket.go in fatedier/frp v0.71.0
+# pkg/util/net/websocket.go in fatedier/frp v0.72.1
 FRP_WEBSOCKET_PATH = '/~!frp'
 DEFAULT_BACKEND_CONTROL_PORT = 7000
 DEFAULT_ALLOCATOR_LISTEN_PORT = 6099
@@ -1703,7 +1703,7 @@ def render_nginx_conf(
     temp_root = _require_abs_path(temp_root, 'temp_root')
     mcp_bridge_port = _require_port(mcp_bridge_port, "mcp_bridge_port")
     if websocket_path != FRP_WEBSOCKET_PATH:
-        raise ValueError('FRP 0.71.0 WebSocket path is fixed at %s' % FRP_WEBSOCKET_PATH)
+        raise ValueError('FRP 0.72.1 WebSocket path is fixed at %s' % FRP_WEBSOCKET_PATH)
 
     mcp_host = str(mcp_tls_hostname or '').strip()
     mcp_cert = str(mcp_tls_cert or '').strip()

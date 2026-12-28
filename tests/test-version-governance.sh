@@ -204,7 +204,7 @@ v24_job = "  full-functional-v24:\n    if: github.event_name == 'pull_request' &
 if v24_job not in lint or "run: bash tests/run-all.sh" not in lint:
     raise SystemExit("lint.yml missing scoped full functional v2.4 PR gate")
 for job_text in (lint.split(v24_job, 1)[0], lint.split(v24_job, 1)[1]):
-    suite = "run: bash tests/run-all.sh" if job_text.startswith("    name: v2.4") else "run: ./tests/run-all.sh"
+    suite = "run: bash tests/run-all.sh" if "|| 'v2.4 complete functionality' }}\n" in job_text else "run: ./tests/run-all.sh"
     toolchain = "run: rustup toolchain install 1.75.0 --profile minimal --no-self-update"
     if toolchain not in job_text or suite not in job_text or job_text.index(toolchain) > job_text.index(suite):
         raise SystemExit("full regression requires pinned Rust toolchain before execution")
@@ -516,7 +516,7 @@ assert ident["channel"] != "stable"
 bad = {
     "schema_version": 1,
     "project_version": "2.4.0",
-    "frp_version": "0.71.0",
+    "frp_version": "0.72.1",
     "channel": "stable",
     "git_ref": "v2.4.0",
     "source_head": "",

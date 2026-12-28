@@ -378,9 +378,9 @@ def write_single443_tree(tree, pki_host='203.0.113.10'):
         'usr/local/bin', 'usr/local/lib/drlink', 'etc/systemd/system',
     ):
         (tree / rel).mkdir(parents=True, exist_ok=True)
-    (tree / 'etc/drlink/version').write_text('PROJECT_VERSION=2.1.0\nFRP_VERSION=0.71.0\n')
+    (tree / 'etc/drlink/version').write_text('PROJECT_VERSION=2.1.0\nFRP_VERSION=0.72.1\n')
     frps = tree / 'usr/local/bin/frps'
-    frps.write_text('#!/bin/sh\necho "frps version 0.71.0"\n')
+    frps.write_text('#!/bin/sh\necho "frps version 0.72.1"\n')
     os.chmod(frps, 0o755)
     shutil.copy(str(ROOT / 'server' / 'frp-port-allocator.py'), str(tree / 'usr/local/lib/drlink/frp-port-allocator.py'))
     (tree / 'etc/systemd/system/drlink-server.service').write_text('[Unit]\nDescription=fixture\n')

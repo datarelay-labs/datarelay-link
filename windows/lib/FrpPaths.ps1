@@ -247,14 +247,14 @@ function Get-FrpUpstreamVersion {
     if ($env:FRP_VERSION -and $env:FRP_VERSION.Trim().Length -gt 0) {
         return $env:FRP_VERSION.Trim()
     }
-    return '0.71.0'
+    return '0.72.1'
 }
 
 function Get-FrpWindowsAmd64Sha256 {
     if ($env:FRP_SHA256_WINDOWS_AMD64 -and $env:FRP_SHA256_WINDOWS_AMD64.Trim().Length -gt 0) {
         return $env:FRP_SHA256_WINDOWS_AMD64.Trim().ToLowerInvariant()
     }
-    return '9e5062e3e5cf07e67144a3a4acf175ef6a2486f3605dd6cf288bae34ab39819f'
+    return 'a84999c49c57a6a984b294b569b4432529a526d3772e213da21eb8a2802f4e25'
 }
 
 function Get-FrpWindowsAmd64Url {

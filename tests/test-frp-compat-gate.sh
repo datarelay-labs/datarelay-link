@@ -41,20 +41,20 @@ for arch in ("amd64", "arm64"):
     with tarfile.open(str(archive), "w:gz") as tar:
         tar.add(str(build), arcname=name)
     sums.append("%s  %s.tar.gz\n" % (hashlib.sha256(archive.read_bytes()).hexdigest(), name))
-(stage / "frp_sha256_checksums").write_text("".join(sums))
+(stage / "frp_sha256_checksums.txt").write_text("".join(sums))
 PY
   rm -rf "$1/build"
 }
 check() { # DIR VERSION
   FRP_COMPAT_OFFLINE=1 FRP_COMPAT_STAGE="$1" FRP_COMPAT_RUN_ID=run "$CHECK" "$2" >"$WORKDIR/check.out" 2>"$WORKDIR/check.err"
 }
-digest() { awk -v n="frp_$2_linux_$3.tar.gz" '$2 == n { print $1 }' "$1/frp_sha256_checksums"; }
+digest() { awk -v n="frp_$2_linux_$3.tar.gz" '$2 == n { print $1 }' "$1/frp_sha256_checksums.txt"; }
 
 # --- One wrong digest: that archive is neither extracted nor executed, and there is no report ---
 for arch in amd64 arm64; do
   STAGE="$WORKDIR/stage/wrong-$arch/run"
   make_stage "$STAGE" 0.99.0
-  sed -i.bak "s/^[0-9a-f]*  frp_0.99.0_linux_$arch/$(printf '0%.0s' {1..64})  frp_0.99.0_linux_$arch/" "$STAGE/frp_sha256_checksums"
+  sed -i.bak "s/^[0-9a-f]*  frp_0.99.0_linux_$arch/$(printf '0%.0s' {1..64})  frp_0.99.0_linux_$arch/" "$STAGE/frp_sha256_checksums.txt"
   if check "$STAGE" 0.99.0; then
     fail "an $arch archive with another digest was accepted"
   fi

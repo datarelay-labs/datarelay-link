@@ -56,7 +56,7 @@ install_tree() {
   cat >"$tree/usr/local/bin/frpc" <<'EOF'
 #!/bin/sh
 if [ "$1" = verify ]; then exit 0; fi
-if [ "$1" = --version ]; then echo "frpc version 0.71.0"; exit 0; fi
+if [ "$1" = --version ]; then echo "frpc version 0.72.1"; exit 0; fi
 exit 0
 EOF
   chmod 0755 "$tree/usr/local/bin/frpc"
@@ -96,7 +96,7 @@ EOF
   chmod 600 "$tree/etc/frp/client-identity.mac"
   cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.7.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
 }
 
@@ -295,7 +295,7 @@ write_current() {
   local tree="$1"
   cat >"$tree/etc/drlink/version" <<EOF
 PROJECT_VERSION=${CURRENT}
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 BUNDLE_SHA256=${BUNDLE}
 EOF
 }

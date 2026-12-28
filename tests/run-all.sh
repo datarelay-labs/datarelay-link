@@ -674,7 +674,7 @@ echo "=== public metadata scan ==="
 ./scripts/check-public-metadata.sh
 
 echo "=== whitespace ==="
-git diff --check HEAD -- . ':!third_party/frp/v0.71.0/LICENSE'
+git diff --check HEAD -- . ':!third_party/frp/v0.72.1/LICENSE'
 
 echo
 echo "RUN_ALL=PASS"

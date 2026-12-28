@@ -59,7 +59,7 @@ def baseline_doc(head: str, peak: dict) -> dict:
     egress["http"] = dict(metrics)
     return {
         "schema_version": 1, "timestamp": "2026-01-01T00:00:00Z", "git_head": head,
-        "project_version": "2.4.0", "frp_version": "0.71.0",
+        "project_version": "2.4.0", "frp_version": "0.72.1",
         "environment": {"hostname": "t", "os": "Linux", "kernel": "x", "cpu": 1, "ram": None},
         "remote_access": dict(metrics, concurrency=None, throughput=None, latency={
             "sample_count": 3, "p50": 1.0, "p95": 2.0, "p99": 3.0}),

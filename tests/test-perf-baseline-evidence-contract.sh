@@ -61,7 +61,7 @@ doc = {
   "timestamp": "2026-01-01T00:00:00Z",
   "git_head": head,
   "project_version": "2.4.0",
-  "frp_version": "0.71.0",
+  "frp_version": "0.72.1",
   "environment": {"hostname": "test", "os": "Linux", "kernel": "x", "cpu": 1, "ram": None},
   "remote_access": {"concurrency": None, "throughput": None, "latency": {}, "failure_rate": 0},
   "controlled_egress": {

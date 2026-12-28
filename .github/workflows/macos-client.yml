@@ -180,9 +180,9 @@ jobs:
       - name: Verify pinned FRP binary
         if: github.event_name != 'workflow_dispatch' || !inputs.native_assets_only
         run: |
-          version=0.71.0
+          version=0.72.1
           archive="$RUNNER_TEMP/frp.tar.gz"
           curl -fsSL -o "$archive" \
             "https://github.com/fatedier/frp/releases/download/v${version}/frp_${version}_darwin_arm64.tar.gz"
-          echo "45be02b186860d375ed49a8941ae9569628a54bf14e67fc36b29c98c99dabcc6  $archive" |
+          echo "05b04f1b23ada78c1bd683f510914e4631e8726a3c069a2ab0327600b0aea6cc  $archive" |
             shasum -a 256 -c -

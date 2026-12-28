@@ -182,7 +182,7 @@ frpctl_nav_prompt_id 'Name: '
         text = grammar.help_text(["system", "version"], "server")
         self.assertIn("when available", text)
         args = dict(display_identity="2.4.0-dev+g1234567", channel="development",
-                    source_head="1" * 40, frp_version="0.71.0", role="DRLink Server")
+                    source_head="1" * 40, frp_version="0.72.1", role="DRLink Server")
         self.assertNotIn("Bundle SHA256:", format_show_version(**args))
         self.assertIn("Bundle SHA256: " + "a" * 64,
                       format_show_version(**args, bundle_sha256="a" * 64))

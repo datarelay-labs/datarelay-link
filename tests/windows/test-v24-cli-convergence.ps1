@@ -16,7 +16,7 @@ $state = [ordered]@{
     schema_version=1; allocator_url='https://example.test/enroll'; frp_server='example.test'
     frp_server_port=7000; frp_transport='tcp'; hostname='win-agent'
     machine_id='00112233445566778899aabbccddeeff'; host_id='win-agent-00112233'
-    services=@{}; management_only=$true; project_version='2.4.0'; frp_version='0.71.0'
+    services=@{}; management_only=$true; project_version='2.4.0'; frp_version='0.72.1'
     platform='windows'; install_status='management_only'
 }
 $state | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $tmp 'state/client-state.json')

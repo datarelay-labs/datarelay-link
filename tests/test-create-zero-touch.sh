@@ -39,7 +39,7 @@ reg.write_text(json.dumps({
 PY
   cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.4.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
 }
 

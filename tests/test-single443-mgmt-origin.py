@@ -240,7 +240,7 @@ class LegacyOriginTests(unittest.TestCase):
 
 
 def _install_fixture(root: Path, state: dict) -> None:
-    _write(root / "usr/local/bin/frpc", "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'frpc version 0.71.0'; exit 0; fi\nexit 0\n", 0o755)
+    _write(root / "usr/local/bin/frpc", "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'frpc version 0.72.1'; exit 0; fi\nexit 0\n", 0o755)
     _write(root / "usr/local/bin/frp-client", "#!/bin/sh\necho old-client\n", 0o755)
     _write(root / "usr/local/lib/drlink/frp-client-common.sh", "old\n", 0o644)
     _write(root / "etc/frp/client-state.json", json.dumps(state, indent=2) + "\n")
@@ -250,7 +250,7 @@ def _install_fixture(root: Path, state: dict) -> None:
     )
     _write(root / "etc/frp/access-info.txt", "access\n")
     _write(root / "etc/drlink/allocator-ca.crt", "ca\n")
-    _write(root / "etc/drlink/version", "PROJECT_VERSION=1.7.0\nFRP_VERSION=0.71.0\n")
+    _write(root / "etc/drlink/version", "PROJECT_VERSION=1.7.0\nFRP_VERSION=0.72.1\n")
     subprocess.check_call(
         [
             sys.executable,
@@ -335,7 +335,7 @@ class UpgradeMigrationTests(unittest.TestCase):
             _install_fixture(root, state)
             _write(
                 root / "etc/drlink/version",
-                "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=development\nBUNDLE_SHA256=%s\n" % bundle,
+                "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=development\nBUNDLE_SHA256=%s\n" % bundle,
             )
             for name in ("drlink-client.service", "drlink-ai-agent.service"):
                 src = ROOT / "client" / name

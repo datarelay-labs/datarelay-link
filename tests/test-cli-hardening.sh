@@ -57,7 +57,7 @@ chmod +x "$CTLROOT/usr/local/bin/frpc"
 "$ROOT/tools/frpctl" system version >"$WORK/version-binary.out"
 grep -qE '^(FRP version     |Relay Engine \(FRP\): )0\.69\.9$' "$WORK/version-binary.out" \
   || fail "binary version fallback"
-printf 'PROJECT_VERSION=2.1.0\nFRP_VERSION=0.71.0\n' >"$CTLROOT/etc/drlink/version"
+printf 'PROJECT_VERSION=2.1.0\nFRP_VERSION=0.72.1\n' >"$CTLROOT/etc/drlink/version"
 printf '#!/usr/bin/env bash\nprintf "9.9.9\\n"\n' >"$CTLROOT/usr/local/bin/frpc"
 chmod +x "$CTLROOT/usr/local/bin/frpc"
 "$ROOT/tools/frpctl" system version >"$WORK/version-meta.out"

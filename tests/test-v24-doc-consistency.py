@@ -243,7 +243,7 @@ class DocConsistencyV24(unittest.TestCase):
             ("CA-177", lambda: has(doc("PRODUCT_MASTER.md"), "source implemented; qualification open", "source implementation is integrated")),
             ("CA-179", lambda: (lacks(remote, "A published TCP or UDP port"), has(remote, "INGRESS_READY", "UNVERIFIED", "PENDING_INGRESS", "PAUSED", "open connections to a hostname-published or Fixed TCP service that lost it are ended"), has(doc("PRODUCT_MASTER.md"), "PENDING_INGRESS"), has(installation, "request the change from the Server with"))),
             ("CA-180", lambda: (self.assertLess(upgrade.index("### Offline source refresh"), upgrade.index("For a prior-stable installation")), self.assertLess(upgrade.index("For a prior-stable installation"), upgrade.index("For Server-qualified exact-candidate validation")))),
-            ("CA-310", lambda: (has(release, "**NOT MET in the current product", "Client reports eligible local addresses"), has(validation, "**NOT MET today:** the Server decides Network membership"))),
+            ("CA-310", lambda: (has(release, "is excluded from 2.4** (owner decision"), lacks(release, "Client reports eligible local addresses"), has(validation, "**excluded from 2.4 and not supported** (CA-310)"), has(doc("CONTROL_PLANE_ARCHITECTURE.md"), "is not part of 2.4** (owner decision", "Managed Hosts behind the same NAT gateway have the same stored address"))),
             ("CA-333", lambda: (has((ROOT / ".github/workflows/package-r2-test.yml").read_text(encoding="utf-8"), "workflow_dispatch"), has(package, "Run the `Package distribution R2 test namespace` workflow manually"), lacks(package, "runs on pushes to the structural-hardening branch"))),
         )
         for finding, check in checks:

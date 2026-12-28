@@ -193,7 +193,7 @@ class ServerInstallation(unittest.TestCase):
         self.root = base / "server"
         self.root.mkdir(exist_ok=True)
         frps = base / "frps"
-        frps.write_text('#!/bin/sh\n[ "${1:-}" = --version ] && echo "frps version 0.71.0"\nexit 0\n')
+        frps.write_text('#!/bin/sh\n[ "${1:-}" = --version ] && echo "frps version 0.72.1"\nexit 0\n')
         frps.chmod(0o755)
         self.state = self.root / "var/lib/drlink"
         self.inventory = self.state / "runtime/client-inventory.json"

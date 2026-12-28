@@ -340,8 +340,8 @@ class DoctorPresentationTests(unittest.TestCase):
             release_channel = "development"
             source_ref = "c2d1792dd5f75a1a69b56ae749633262eff2f4e5"
             source_head = "c2d1792dd5f75a1a69b56ae749633262eff2f4e5"
-            frp_version = "0.71.0"
-            pinned_frp = "0.71.0"
+            frp_version = "0.72.1"
+            pinned_frp = "0.72.1"
             bundle_sha256 = "not applicable"
             display = {}
             checks = [

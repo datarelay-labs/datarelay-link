@@ -553,7 +553,7 @@ def _make_trees(base: Path):
         '"frp_server":"203.0.113.10","frp_server_port":443,"hostname":"ctl-client",'
         '"machine_id":"00112233445566778899aabbccddeeff","host_id":"ctl-client-00112233",'
         '"services":{}}\n')
-    (client / "etc/drlink/version").write_text("PROJECT_VERSION=1.4.0\nFRP_VERSION=0.71.0\n")
+    (client / "etc/drlink/version").write_text("PROJECT_VERSION=1.4.0\nFRP_VERSION=0.72.1\n")
     (server / "etc/drlink").mkdir(parents=True)
     (server / "var/lib/drlink").mkdir(parents=True)
     (server / "etc/drlink/config.json").write_text(
@@ -563,7 +563,7 @@ def _make_trees(base: Path):
         '"registry_file":"/var/lib/drlink/registry.json"}\n')
     (server / "var/lib/drlink/registry.json").write_text(
         '{"schema_version":2,"reserved":[],"clients":{}}\n')
-    (server / "etc/drlink/version").write_text("PROJECT_VERSION=1.4.0\nFRP_VERSION=0.71.0\n")
+    (server / "etc/drlink/version").write_text("PROJECT_VERSION=1.4.0\nFRP_VERSION=0.72.1\n")
     code = (
         "import sys; sys.path.insert(0, sys.argv[1]);"
         "from drlink_control_plane import ControlPlane;"

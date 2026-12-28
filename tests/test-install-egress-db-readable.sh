@@ -29,7 +29,7 @@ fail() { echo "FAIL $1" >&2; exit 1; }
 
 cat >"$WORKDIR/frps" <<'DUMMY'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "--version" ]]; then echo "frps version 0.71.0"; exit 0; fi
+if [[ "${1:-}" == "--version" ]]; then echo "frps version 0.72.1"; exit 0; fi
 exit 0
 DUMMY
 chmod 0755 "$WORKDIR/frps"

@@ -18,28 +18,28 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 DRLINK_VERSION = "2.4.0"
-FRP_VERSION = "0.71.0"
-FRP_UPSTREAM_TAG = "v0.71.0"
-FRP_UPSTREAM_COMMIT = "4a23aa181c1d7e28eecaa8216024ed753b9d27c8"
+FRP_VERSION = "0.72.1"
+FRP_UPSTREAM_TAG = "v0.72.1"
+FRP_UPSTREAM_COMMIT = "e5b06c767f624883bfde83313ff244100d73630b"
 FRP_UPSTREAM_SOURCE_URL = (
     "https://github.com/fatedier/frp/archive/"
-    "4a23aa181c1d7e28eecaa8216024ed753b9d27c8.tar.gz"
+    "e5b06c767f624883bfde83313ff244100d73630b.tar.gz"
 )
 QUALIFICATION_STATUS = "PASS"
 
 INSTALLED_ARTIFACT_ROOT = "/usr/local/share/drlink/artifacts"
 HTTP_PREFIX = "/artifacts/"
-REPO_FRP_REL = "third_party/frp/v0.71.0"
+REPO_FRP_REL = "third_party/frp/v0.72.1"
 
 SUPPORTED = (
-    ("linux", "amd64", "frp_0.71.0_linux_amd64.tar.gz",
-     "84f27e39f11169f7adcef8e8b70c9329de17747b1f14dad9fb95eef5682ea716"),
-    ("linux", "arm64", "frp_0.71.0_linux_arm64.tar.gz",
-     "f33c293c275d8fc68c654b6fba8f10b2551d6463d09a9fc9cffb7227eae82266"),
-    ("darwin", "arm64", "frp_0.71.0_darwin_arm64.tar.gz",
-     "45be02b186860d375ed49a8941ae9569628a54bf14e67fc36b29c98c99dabcc6"),
-    ("windows", "amd64", "frp_0.71.0_windows_amd64.zip",
-     "9e5062e3e5cf07e67144a3a4acf175ef6a2486f3605dd6cf288bae34ab39819f"),
+    ("linux", "amd64", "frp_0.72.1_linux_amd64.tar.gz",
+     "2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394"),
+    ("linux", "arm64", "frp_0.72.1_linux_arm64.tar.gz",
+     "3e871c34999cc25a20078fe3ccd3e58c6bdd339abe7a07320c5431cb08f0ce2d"),
+    ("darwin", "arm64", "frp_0.72.1_darwin_arm64.tar.gz",
+     "05b04f1b23ada78c1bd683f510914e4631e8726a3c069a2ab0327600b0aea6cc"),
+    ("windows", "amd64", "frp_0.72.1_windows_amd64.zip",
+     "a84999c49c57a6a984b294b569b4432529a526d3772e213da21eb8a2802f4e25"),
 )
 
 _SAFE_REL = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")

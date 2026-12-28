@@ -57,7 +57,7 @@ def manifest(git_ref: str, source_head: str, project_version: str = "1.2.3") -> 
         {
             "schema_version": 1,
             "project_version": project_version,
-            "frp_version": "0.71.0",
+            "frp_version": "0.72.1",
             "channel": "development",
             "git_ref": git_ref,
             "source_head": source_head,
@@ -99,7 +99,7 @@ def main() -> int:
         write(
             repo,
             "VERSION",
-            "PROJECT_VERSION=1.2.3\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=development\n",
+            "PROJECT_VERSION=1.2.3\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=development\n",
         )
         write(repo, "lib/product.sh", "echo product\n")
         write(repo, "release-manifest.json", manifest("0" * 40, "0" * 40))
@@ -232,7 +232,7 @@ def main() -> int:
         write(
             repo,
             "VERSION",
-            "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=development\n",
+            "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=development\n",
         )
         write(repo, "lib/product.sh", "echo product\n")
         write(repo, "release-manifest.json", manifest("0" * 40, "0" * 40, "2.4.0"))

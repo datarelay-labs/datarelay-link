@@ -891,7 +891,7 @@ class RuntimeApplyRemoveTests(unittest.TestCase):
         thread.start()
         binaries = Path(self.tmp, 'fixture-bin')
         binaries.mkdir()
-        archive = ROOT / 'third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_amd64.tar.gz'
+        archive = ROOT / 'third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_amd64.tar.gz'
         with tarfile.open(archive) as package:
             for name in ('frpc', 'frps'):
                 member = next(item for item in package.getmembers() if item.name.endswith('/'+name))

@@ -25,12 +25,12 @@ def fail(name, detail=""):
 
 def test_pin():
     assert qa.DRLINK_VERSION == "2.4.0"
-    assert qa.FRP_VERSION == "0.71.0"
-    assert qa.FRP_UPSTREAM_TAG == "v0.71.0"
-    assert qa.FRP_UPSTREAM_COMMIT == "4a23aa181c1d7e28eecaa8216024ed753b9d27c8"
+    assert qa.FRP_VERSION == "0.72.1"
+    assert qa.FRP_UPSTREAM_TAG == "v0.72.1"
+    assert qa.FRP_UPSTREAM_COMMIT == "e5b06c767f624883bfde83313ff244100d73630b"
     assert qa.QUALIFICATION_STATUS == "PASS"
     meta = qa.lookup_frp("linux", "amd64")
-    assert meta["sha256"] == "84f27e39f11169f7adcef8e8b70c9329de17747b1f14dad9fb95eef5682ea716"
+    assert meta["sha256"] == "2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394"
     pass_("ARTIFACT_PIN")
 
 
@@ -48,7 +48,7 @@ def test_urls():
         "https://raw.githubusercontent.com/datarelay-labs/data-relay-link/main/dist/bootstrap-client.sh"
     )
     assert qa.is_forbidden_public_installer_url(
-        "https://github.com/fatedier/frp/releases/download/v0.71.0/frp_0.71.0_linux_amd64.tar.gz"
+        "https://github.com/fatedier/frp/releases/download/v0.72.1/frp_0.72.1_linux_amd64.tar.gz"
     )
     assert not qa.is_forbidden_public_installer_url(
         "https://203.0.113.10:6099/artifacts/agent/bootstrap-client.sh"
@@ -89,7 +89,7 @@ def test_install_and_lookup():
         except qa.ArtifactError as exc:
             if "No changes were applied" not in exc.public_message:
                 fail("missing error", exc.public_message)
-        corrupt = dest / "frp" / qa.FRP_VERSION / "frp_0.71.0_linux_amd64.tar.gz"
+        corrupt = dest / "frp" / qa.FRP_VERSION / "frp_0.72.1_linux_amd64.tar.gz"
         corrupt.write_bytes(corrupt.read_bytes() + b"x")
         try:
             qa.lookup_installed(dest, "frp-archive", "linux", "amd64")
@@ -258,8 +258,8 @@ def test_create_client_installer_resolution():
         "be3e403cf1babf4829406ff773e7daa3a816976f/dist/bootstrap-client.ps1"
     )
     fatedier = (
-        "https://github.com/fatedier/frp/releases/download/v0.71.0/"
-        "frp_0.71.0_linux_amd64.tar.gz"
+        "https://github.com/fatedier/frp/releases/download/v0.72.1/"
+        "frp_0.72.1_linux_amd64.tar.gz"
     )
 
     missing = {"allocator_public_url": alloc}

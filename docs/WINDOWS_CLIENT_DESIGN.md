@@ -1,6 +1,6 @@
 # Windows Client design
 
-FRP pin: **0.71.0** (Windows amd64 zip SHA256 pinned in `lib/frp-common.sh`)
+FRP pin: **0.72.1** (Windows amd64 zip SHA256 pinned in `lib/frp-common.sh`)
 
 
 ## Executor and supervisor (source integrated; native qualification open)

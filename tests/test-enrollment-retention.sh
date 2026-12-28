@@ -39,7 +39,7 @@ root = Path(sys.argv[1])
     json.dumps({'schema_version': 2, 'egress_profiles': {}}) + '\n'
 )
 (root / 'etc/drlink/version').write_text(
-    'PROJECT_VERSION=2.2.1\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=dev\nSOURCE_REF=main\n'
+    'PROJECT_VERSION=2.2.1\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=dev\nSOURCE_REF=main\n'
     'BUNDLE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
 )
 (root / 'etc/frp/frps.toml').write_text('bindPort = 443\n')

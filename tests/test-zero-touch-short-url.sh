@@ -108,7 +108,7 @@ for name, platform, arch in (("bootstrap-client.sh","linux","any"),("bootstrap-c
     p.write_text("# isolated fixture\n")
     items.append(dict(artifact_type="agent-installer",platform=platform,architecture=arch,
                       relative_path="agent/"+name,source_head=head,sha256=hashlib.sha256(p.read_bytes()).hexdigest()))
-(root/"manifest.json").write_text(json.dumps(dict(drlink_version="2.4.0",frp_version="0.71.0",source_head=head,immutable_source_ref=head,channel="development",qualification_status="PASS",artifacts=items)))
+(root/"manifest.json").write_text(json.dumps(dict(drlink_version="2.4.0",frp_version="0.72.1",source_head=head,immutable_source_ref=head,channel="development",qualification_status="PASS",artifacts=items)))
 PYART
 export FRP_DEPLOY_TEST_ROOT="$TREE"
 export FRP_AUDIT_LOG="$TREE/var/log/drlink/audit.jsonl"

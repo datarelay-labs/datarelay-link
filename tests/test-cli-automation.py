@@ -47,7 +47,7 @@ class Server(Publications, unittest.TestCase):
         self.config.write_text(json.dumps({
             "control_plane_root": str(self.root), "public_ip": "192.0.2.1", "public_host": "192.0.2.1",
             "registry_file": "/var/lib/drlink/registry.json", "enrollments_dir": "/var/lib/drlink/enrollments"}))
-        (self.root / "etc/drlink/version").write_text("PROJECT_VERSION=2.4.0\nFRP_VERSION=0.71.0\n")
+        (self.root / "etc/drlink/version").write_text("PROJECT_VERSION=2.4.0\nFRP_VERSION=0.72.1\n")
         with self.change():
             self.insert("object_groups", id="g", name="nets")
             self.insert("object_group_members", group_id="g", member_kind="object", member_id="src")

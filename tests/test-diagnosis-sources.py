@@ -72,7 +72,7 @@ class Doctor(Tree):
     def test_an_engine_that_cannot_run_is_a_finding_and_not_the_end_of_the_report(self):
         self.write("usr/local/bin/frps", "\x7fELF broken", 0o755)
         report = Report()
-        doctor.check_versions(report, doctor.Paths(str(self.root)), {"pinned_frp": "0.71.0"})
+        doctor.check_versions(report, doctor.Paths(str(self.root)), {"pinned_frp": "0.72.1"})
         self.assertEqual(report.status("frp_version"), ["FAIL"])
         self.assertIn("cannot be run", next(i[2] for i in report.items if i[0] == "frp_version"))
 

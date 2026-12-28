@@ -33,7 +33,7 @@ def _pem_to_der(pem_bytes: bytes) -> bytes:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--frp-version", default="0.71.0")
+    parser.add_argument("--frp-version", default="0.72.1")
     parser.add_argument("--zip-path", default="")
     parser.add_argument("--pki-dir", required=True)
     parser.add_argument("--status-file", required=True)

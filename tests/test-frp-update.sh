@@ -214,7 +214,7 @@ EOF
   chmod 600 "$tree/etc/frp/server_token"
   cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.0.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
   write_registry "$tree/var/lib/drlink/registry.json"
   python3 - "$tree/etc/drlink/config.json" <<'PY'
@@ -253,7 +253,7 @@ run_update() {
 
 # Even same-version/no-op and --check paths must reject an unknown journal.
 J="$WORKDIR/journal-schema"
-setup_tree "$J" "0.71.0"
+setup_tree "$J" "0.72.1"
 journal="$J/var/lib/drlink/server-update-pending.json"
 printf '{"schema_version":99,"operation":"frp-update","phase":"commit"}\n' >"$journal"
 journal_before="$(file_sha "$journal")"
@@ -273,13 +273,13 @@ pass "ENGINE_UPDATE_JOURNAL_PREFLIGHT"
 # --- PKG-0e / PKG-4: Server FRP upgrades consume the qualified local package ---
 LOCAL_PKG="$WORKDIR/local-frp-package"
 setup_tree "$LOCAL_PKG" "0.70.0"
-mkdir -p "$LOCAL_PKG/usr/local/share/drlink/artifacts/frp/0.71.0" \
+mkdir -p "$LOCAL_PKG/usr/local/share/drlink/artifacts/frp/0.72.1" \
   "$WORKDIR/local-frp-archive" "$WORKDIR/no-github-bin"
-write_dummy_frps "$WORKDIR/local-frp-archive/frps" "0.71.0"
-write_dummy_frpc "$WORKDIR/local-frp-archive/frpc" "0.71.0"
-tar -czf "$LOCAL_PKG/usr/local/share/drlink/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
+write_dummy_frps "$WORKDIR/local-frp-archive/frps" "0.72.1"
+write_dummy_frpc "$WORKDIR/local-frp-archive/frpc" "0.72.1"
+tar -czf "$LOCAL_PKG/usr/local/share/drlink/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz" \
   -C "$WORKDIR/local-frp-archive" frps frpc
-LOCAL_FRP_SHA="$(file_sha "$LOCAL_PKG/usr/local/share/drlink/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz")"
+LOCAL_FRP_SHA="$(file_sha "$LOCAL_PKG/usr/local/share/drlink/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz")"
 cat >"$WORKDIR/no-github-bin/curl" <<'EOF'
 #!/usr/bin/env bash
 printf 'called\n' >>"$FRP_UPDATE_TEST_CURL_LOG"
@@ -302,7 +302,7 @@ if ! env \
   fail "Server FRP update did not use the qualified local package"
 fi
 [[ ! -e "$WORKDIR/local-frp-curl.log" ]] || fail "Server FRP update contacted an upstream download"
-[[ "$("$LOCAL_PKG/usr/local/bin/frps" --version)" == *"0.71.0"* ]] || fail "Server FRP package was not installed"
+[[ "$("$LOCAL_PKG/usr/local/bin/frps" --version)" == *"0.72.1"* ]] || fail "Server FRP package was not installed"
 pass "SERVER_FRP_UPDATE_USES_QUALIFIED_LOCAL_PACKAGE"
 
 # Without the qualified artifact, Server updates fail closed and never contact
@@ -332,12 +332,12 @@ pass "SERVER_FRP_UPDATE_FAILS_CLOSED_WITHOUT_QUALIFIED_PACKAGE"
 PAIRED="$WORKDIR/paired-server-client"
 setup_tree "$PAIRED" "0.70.0"
 rm -f "$PAIRED/usr/local/bin/frps" "$PAIRED/etc/frp/server_token"   "$PAIRED/etc/frp/frps.toml" "$PAIRED/etc/drlink/config.json"   "$PAIRED/var/lib/drlink/registry.json"
-mkdir -p "$PAIRED/usr/local/share/drlink/artifacts/frp/0.71.0" \
+mkdir -p "$PAIRED/usr/local/share/drlink/artifacts/frp/0.72.1" \
   "$PAIRED/usr/local/bin" "$PAIRED/etc/frp" "$WORKDIR/paired-archive" "$WORKDIR/paired-curl-bin"
 write_dummy_frpc "$PAIRED/usr/local/bin/frpc" "0.70.0"
 printf 'server-ca-fixture\n' >"$PAIRED/etc/drlink/allocator-ca.crt"
-write_dummy_frpc "$WORKDIR/paired-archive/frpc" "0.71.0"
-write_dummy_frps "$WORKDIR/paired-archive/frps" "0.71.0"
+write_dummy_frpc "$WORKDIR/paired-archive/frpc" "0.72.1"
+write_dummy_frps "$WORKDIR/paired-archive/frps" "0.72.1"
 tar -czf "$WORKDIR/paired-server-frp.tar.gz" -C "$WORKDIR/paired-archive" frpc frps
 PAIRED_SHA="$(file_sha "$WORKDIR/paired-server-frp.tar.gz")"
 cat >"$PAIRED/etc/frp/client-state.json" <<'EOF'
@@ -390,15 +390,15 @@ if ! env \
   FRP_UPDATE_TEST_ARCHIVE="$WORKDIR/paired-server-frp.tar.gz" \
   FRP_UPDATE_TEST_ARCHIVE_SHA="$PAIRED_SHA" \
   FRP_SHA256_AMD64="$PAIRED_SHA" \
-  FRP_UPDATE_TEST_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
+  FRP_UPDATE_TEST_SUMS_PATH="frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz" \
   PATH="$WORKDIR/paired-curl-bin:$PATH" \
   "$UPDATE" --role client >"$WORKDIR/paired-client-update.out" 2>&1; then
   cat "$WORKDIR/paired-client-update.out" >&2
   fail "Agent FRP update failed using paired Server artifact"
 fi
-[[ "$("$PAIRED/usr/local/bin/frpc" --version)" == *"0.71.0"* ]] || fail "paired Server FRP artifact was not installed on Agent"
+[[ "$("$PAIRED/usr/local/bin/frpc" --version)" == *"0.72.1"* ]] || fail "paired Server FRP artifact was not installed on Agent"
 grep -q '^https://paired.example.test:6002/artifacts/SHA256SUMS$' "$PAIRED_LOG" || fail "Agent did not resolve paired Server public port"
-grep -q '^https://paired.example.test:6002/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz$' "$PAIRED_LOG" || fail "Agent did not fetch paired Server FRP artifact"
+grep -q '^https://paired.example.test:6002/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz$' "$PAIRED_LOG" || fail "Agent did not fetch paired Server FRP artifact"
 pass "AGENT_FRP_UPDATE_USES_PAIRED_SERVER_QUALIFIED_PACKAGE"
 
 # Direct/TCP enrollment retains the explicit allocator HTTPS port; unlike WSS,
@@ -430,7 +430,7 @@ if env \
   FRP_UPDATE_TEST_CURL_LOG="$PAIRED_TCP_LOG" \
   FRP_UPDATE_TEST_ARCHIVE="$WORKDIR/paired-server-frp.tar.gz" \
   FRP_UPDATE_TEST_ARCHIVE_SHA="$PAIRED_SHA" \
-  FRP_UPDATE_TEST_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
+  FRP_UPDATE_TEST_SUMS_PATH="frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz" \
   PATH="$WORKDIR/paired-curl-bin:$PATH" \
   "$UPDATE" --role client >"$WORKDIR/paired-other-update.out" 2>&1; then
   fail "a package other than the tested one was installed from the paired Server"
@@ -449,7 +449,7 @@ if env \
   FRP_UPDATE_TEST_ARCHIVE="$WORKDIR/paired-server-frp.tar.gz" \
   FRP_UPDATE_TEST_ARCHIVE_SHA="$PAIRED_SHA" \
   FRP_SHA256_AMD64="$PAIRED_SHA" \
-  FRP_UPDATE_TEST_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
+  FRP_UPDATE_TEST_SUMS_PATH="frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz" \
   PATH="$WORKDIR/paired-curl-bin:$PATH" \
   "$UPDATE" --role client >"$WORKDIR/paired-tcp-update.out" 2>&1; then
   :
@@ -457,14 +457,14 @@ else
   cat "$WORKDIR/paired-tcp-update.out" >&2
   fail "Direct/TCP Agent update failed using its explicit allocator HTTPS origin"
 fi
-[[ "$("$PAIRED_TCP/usr/local/bin/frpc" --version)" == *"0.71.0"* ]] || fail "Direct/TCP paired Server package was not installed"
+[[ "$("$PAIRED_TCP/usr/local/bin/frpc" --version)" == *"0.72.1"* ]] || fail "Direct/TCP paired Server package was not installed"
 grep -q '^https://paired.example.test:6099/artifacts/SHA256SUMS$' "$PAIRED_TCP_LOG" || fail "Direct/TCP update did not retain allocator HTTPS port"
-grep -q '^https://paired.example.test:6099/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz$' "$PAIRED_TCP_LOG" || fail "Direct/TCP update did not fetch paired Server FRP artifact"
+grep -q '^https://paired.example.test:6099/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz$' "$PAIRED_TCP_LOG" || fail "Direct/TCP update did not fetch paired Server FRP artifact"
 pass "DIRECT_TCP_AGENT_UPDATE_RETAINS_ALLOCATOR_HTTPS_ORIGIN"
 
 # --- CASE A: already current ---
 A="$WORKDIR/case-a"
-setup_tree "$A" "0.71.0"
+setup_tree "$A" "0.72.1"
 cp "$A/usr/local/bin/frps" "$WORKDIR/case-a.frps.before"
 cp "$A/etc/frp/server_token" "$WORKDIR/case-a.token.before"
 cp "$A/var/lib/drlink/registry.json" "$WORKDIR/case-a.registry.before"
@@ -486,7 +486,7 @@ pass "CASE A already current"
 # --- CASE B / H / I: successful upgrade preserves token, registry, ports ---
 B="$WORKDIR/case-b"
 setup_tree "$B" "0.70.0"
-write_dummy_frps "$WORKDIR/frps-0.71.0" "0.71.0"
+write_dummy_frps "$WORKDIR/frps-0.72.1" "0.72.1"
 cp "$B/etc/frp/server_token" "$WORKDIR/case-b.token.before"
 cp "$B/var/lib/drlink/registry.json" "$WORKDIR/case-b.registry.before"
 B_OUT="$WORKDIR/case-b.out"
@@ -496,7 +496,7 @@ if ! env \
   FRP_DEPLOY_TEST_ROOT="$B" \
   FRP_UPDATE_ROOT="$B" \
   FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
-  FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0" \
+  FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.72.1" \
   "$UPDATE" >"$B_OUT"; then
   fail "CASE B update failed"
 fi
@@ -505,7 +505,7 @@ grep -q "FRP update completed successfully" "$B_OUT" || fail "CASE B success mes
 grep -q "TOKEN_PRESERVED=PASS" "$B_OUT" || fail "CASE B TOKEN_PRESERVED"
 # The engine update never touches the inventory, and registry.json is not the one in use: it claims nothing about it.
 ! grep -q "REGISTRY_PRESERVED" "$B_OUT" || fail "CASE B claims an unchecked REGISTRY_PRESERVED"
-[[ "$(frp_parse_binary_version "$B/usr/local/bin/frps")" == "0.71.0" ]] || fail "CASE B installed version"
+[[ "$(frp_parse_binary_version "$B/usr/local/bin/frps")" == "0.72.1" ]] || fail "CASE B installed version"
 bytes_equal "$WORKDIR/case-b.token.before" "$B/etc/frp/server_token" || fail "CASE B token changed"
 bytes_equal "$WORKDIR/case-b.registry.before" "$B/var/lib/drlink/registry.json" || fail "CASE B registry changed"
 python3 - "$B/var/lib/drlink/registry.json" <<'PY'
@@ -559,7 +559,7 @@ pass "CASE C download failure"
 # --- CASE D: checksum failure ---
 D="$WORKDIR/case-d"
 setup_tree "$D" "0.70.0"
-write_dummy_frps "$WORKDIR/frps-0.71.0-d" "0.71.0"
+write_dummy_frps "$WORKDIR/frps-0.72.1-d" "0.72.1"
 cp "$D/usr/local/bin/frps" "$WORKDIR/case-d.frps.before"
 D_SHA_BEFORE="$(file_sha "$D/usr/local/bin/frps")"
 if env \
@@ -568,7 +568,7 @@ if env \
   FRP_DEPLOY_TEST_ROOT="$D" \
   FRP_UPDATE_ROOT="$D" \
   FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
-  FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-d" \
+  FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.72.1-d" \
   FRP_UPDATE_HOOK_CHECKSUM_FAIL=1 \
   "$UPDATE" >"$WORKDIR/case-d.out" 2>"$WORKDIR/case-d.err"; then
   fail "CASE D should fail"
@@ -591,7 +591,7 @@ pass "CASE D checksum helper"
 # --- CASE E: config validation failure ---
 E="$WORKDIR/case-e"
 setup_tree "$E" "0.70.0"
-write_dummy_frps "$WORKDIR/frps-0.71.0-e" "0.71.0" 1
+write_dummy_frps "$WORKDIR/frps-0.72.1-e" "0.72.1" 1
 cp "$E/usr/local/bin/frps" "$WORKDIR/case-e.frps.before"
 if env \
   FRP_UPDATE_TEST_HARNESS=1 \
@@ -599,7 +599,7 @@ if env \
   FRP_DEPLOY_TEST_ROOT="$E" \
   FRP_UPDATE_ROOT="$E" \
   FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
-  FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-e" \
+  FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.72.1-e" \
   "$UPDATE" >"$WORKDIR/case-e.out" 2>"$WORKDIR/case-e.err"; then
   fail "CASE E should fail"
 fi
@@ -612,7 +612,7 @@ pass "CASE E config validation failure"
 # --- CASE F / G: health failure rolls back ---
 F="$WORKDIR/case-f"
 setup_tree "$F" "0.70.0"
-write_dummy_frps "$WORKDIR/frps-0.71.0-f" "0.71.0"
+write_dummy_frps "$WORKDIR/frps-0.72.1-f" "0.72.1"
 cp "$F/usr/local/bin/frps" "$WORKDIR/case-f.frps.before"
 cp "$F/etc/frp/server_token" "$WORKDIR/case-f.token.before"
 cp "$F/var/lib/drlink/registry.json" "$WORKDIR/case-f.registry.before"
@@ -623,8 +623,8 @@ env \
   FRP_DEPLOY_TEST_ROOT="$F" \
   FRP_UPDATE_ROOT="$F" \
   FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
-  FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-f" \
-  FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION=0.71.0 \
+  FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.72.1-f" \
+  FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION=0.72.1 \
   "$UPDATE" >"$WORKDIR/case-f.out" 2>"$WORKDIR/case-f.err" || F_RC=$?
 [[ "$F_RC" -eq 1 ]] || fail "CASE F exit code wanted 1 got $F_RC"
 grep -q "Rollback completed successfully" "$WORKDIR/case-f.out" || fail "CASE F rollback message"
@@ -659,8 +659,8 @@ pass "CASE G rollback safety"
 RB="$WORKDIR/rollback-failure-marker"
 setup_tree "$RB" "0.70.0"
 RB_RC=0
-FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-f" \
-FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION=0.71.0 \
+FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.72.1-f" \
+FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION=0.72.1 \
 FRP_UPDATE_HOOK_ROLLBACK_RESTART_FAIL=1 \
   run_update "$RB" >"$WORKDIR/rollback-failure.out" 2>&1 || RB_RC=$?
 [[ "$RB_RC" -eq 2 ]] || fail "failed rollback exit"
@@ -683,7 +683,7 @@ if run_update "$RB" --check >"$WORKDIR/recovery-check.out" 2>&1; then
 fi
 cmp "$JOURNAL" "$WORKDIR/recovery-journal.before"
 # Pretend the candidate binary survived but restart/health was never confirmed.
-cp "$WORKDIR/frps-0.71.0-f" "$RB/usr/local/bin/frps"
+cp "$WORKDIR/frps-0.72.1-f" "$RB/usr/local/bin/frps"
 BACKUP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot_path"])' "$JOURNAL")"
 cp "$BACKUP/frps" "$WORKDIR/recovery-engine.before"
 printf '\n# tampered\n' >>"$BACKUP/frps"
@@ -691,7 +691,7 @@ if run_update "$RB" >"$WORKDIR/recovery-tamper.out" 2>&1; then
   fail "tampered backup or same-version pending journal accepted"
 fi
 cmp "$JOURNAL" "$WORKDIR/recovery-journal.before"
-[[ "$(frp_parse_binary_version "$RB/usr/local/bin/frps")" == 0.71.0 ]]
+[[ "$(frp_parse_binary_version "$RB/usr/local/bin/frps")" == 0.72.1 ]]
 cp "$WORKDIR/recovery-engine.before" "$BACKUP/frps"
 run_update "$RB" >"$WORKDIR/recovery-retry.out" 2>&1 || fail "verified explicit engine recovery"
 grep -q 'ENGINE_RECOVERY=PASS' "$WORKDIR/recovery-retry.out" || fail "missing recovery result"
@@ -710,7 +710,7 @@ for record in '{"schema_version":2,"operation":"project-update","phase":"commit"
   if run_update "$ST" >"$WORKDIR/cross-operation.out" 2>&1; then fail "unresolved transaction accepted"; fi
   cmp "$ST_MARKER" "$WORKDIR/stage-before"
 done
-printf '%s\n' '{"schema_version":2,"operation":"frp-update","phase":"stage","mutation_started":false,"engine_role":"server","previous_version":"0.70.0","candidate_version":"0.71.0"}' >"$ST_MARKER"
+printf '%s\n' '{"schema_version":2,"operation":"frp-update","phase":"stage","mutation_started":false,"engine_role":"server","previous_version":"0.70.0","candidate_version":"0.72.1"}' >"$ST_MARKER"
 chmod 0600 "$ST_MARKER"
 FRP_UPDATE_HOOK_DOWNLOAD_FAIL=1 run_update "$ST" >"$WORKDIR/stage-recovery.out" 2>&1 || { cat "$WORKDIR/stage-recovery.out" >&2; fail "uncommitted stage recovery"; }
 grep -q 'ENGINE_RECOVERY=PASS' "$WORKDIR/stage-recovery.out"
@@ -778,7 +778,7 @@ if [[ ${EUID} -ne 0 ]]; then
   HOOKED="$WORKDIR/hooks-without-marker"
   setup_tree "$HOOKED" "0.70.0"
   if env FRP_UPDATE_TEST_HARNESS=1 FRP_DEPLOY_TEST_ROOT="$HOOKED" FRP_UPDATE_ROOT="$HOOKED" \
-    FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-d" \
+    FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.72.1-d" \
     "$UPDATE" >"$WORKDIR/hooks.out" 2>&1; then
     fail "an update without marker used the test hooks"
   fi
@@ -814,8 +814,8 @@ setup_agent_engine_tree() {
   rm -f "$tree/usr/local/bin/frps" "$tree/etc/frp/server_token" "$tree/etc/frp/frps.toml" \
     "$tree/etc/drlink/config.json" "$tree/var/lib/drlink/registry.json"
 }
-write_dummy_frps "$WORKDIR/frps-0.71.0-single" "0.71.0"
-write_dummy_frpc "$WORKDIR/frpc-0.71.0-single" "0.71.0"
+write_dummy_frps "$WORKDIR/frps-0.72.1-single" "0.72.1"
+write_dummy_frpc "$WORKDIR/frpc-0.72.1-single" "0.72.1"
 LOCKTREE="$WORKDIR/agent-role-locks"
 setup_agent_engine_tree "$LOCKTREE" "0.70.0"
 SERVER_LOCKTREE="$WORKDIR/server-role-locks"
@@ -1117,7 +1117,7 @@ EOF
   chmod 600 "$tree/etc/frp/client-state.json" "$tree/etc/frp/frpc.toml"
 }
 
-FRP_FIXTURE="$ROOT/third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_amd64.tar.gz"
+FRP_FIXTURE="$ROOT/third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_amd64.tar.gz"
 [[ -f "$FRP_FIXTURE" ]] || fail "Server-local FRP test artifact missing"
 L="$WORKDIR/client-missing-engine"
 setup_client_tree "$L"
@@ -1148,7 +1148,7 @@ env FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_TEST_MARKER="$MARKER" \
   FRP_UPDATE_HOOK_SERVER_ARTIFACT_LOG="$L_URL_LOG" "$UPDATE" --role client >"$L_OUT"
 grep -q 'Relay Engine repaired from DRLink Server' "$L_OUT" || fail "missing-engine repair message"
 [[ "$(frp_parse_binary_version "$L/usr/local/bin/frpc")" == "$FRP_VERSION" ]] || fail "missing frpc not repaired"
-grep -qx 'https://allocator.example.test/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz' "$L_URL_LOG" || fail "repair did not use Server-local URL"
+grep -qx 'https://allocator.example.test/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz' "$L_URL_LOG" || fail "repair did not use Server-local URL"
 if grep -Eq 'github.com|fatedier' "$L_URL_LOG"; then fail "repair attempted an external URL"; fi
 python3 - "$L/var/lib/drlink/backups" <<'PY' || fail "missing frpc should not be backed up"
 from pathlib import Path
@@ -1258,7 +1258,7 @@ env FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_TEST_MARKER="$MARKER" \
   IEAP_TEST_TRANSPORT_MODULE="$L/usr/local/lib/drlink/drlink_install_transport.py" \
   IEAP_TEST_REAL_PYTHON="$(command -v python3)" IEAP_TEST_PROXY_LOG="$L_PROXY_LOG" \
   IEAP_TEST_URL_LOG="$L_URL_LOG" IEAP_TEST_FRP_FIXTURE="$FRP_FIXTURE" \
-  IEAP_TEST_FRP_SUMS_PATH="frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" \
+  IEAP_TEST_FRP_SUMS_PATH="frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz" \
   IEAP_TEST_ADAPTER="$WORKDIR/install-transport-adapter-shim" \
   FRP_SHA256_AMD64="$(sha256sum "$FRP_FIXTURE" | cut -d" " -f1)" \
   bash -c 'source "$1/lib/frp-client-common.sh"; \
@@ -1266,7 +1266,7 @@ env FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_TEST_MARKER="$MARKER" \
     source "$1/tools/frp-update" --role client' _ "$ROOT" \
     >"$WORKDIR/client-proxy-engine.out"
 grep -qx 'proxy.example.test:3128' "$L_PROXY_LOG" || fail "engine repair did not pass the saved customer proxy to Server transport"
-grep -qx 'https://allocator.example.test/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz' "$L_URL_LOG" \
+grep -qx 'https://allocator.example.test/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz' "$L_URL_LOG" \
   || fail "proxy engine repair did not request the Server-local qualified artifact"
 grep -qx 'https://allocator.example.test/artifacts/SHA256SUMS' "$L_URL_LOG" \
   || fail "proxy engine repair did not fetch Server-local integrity metadata through the transport"
@@ -1293,13 +1293,13 @@ import sys
 if not any(p.name == "frpc" for p in Path(sys.argv[1]).rglob("*")):
     raise SystemExit(1)
 PY
-grep -qx 'https://allocator.example.test/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz' "$M_URL_LOG" || fail "corrupt repair URL was not Server-local"
+grep -qx 'https://allocator.example.test/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz' "$M_URL_LOG" || fail "corrupt repair URL was not Server-local"
 pass "corrupt Relay Engine repaired with rollback copy"
 
 # Product update fails closed before state/config mutation if frpc is missing.
 N="$WORKDIR/client-product-update-engine-missing"
 setup_client_tree "$N"
-printf '#!/bin/sh\nif [ "${1:-}" = --version ]; then echo frpc version 0.71.0; exit 0; fi\nif [ "${1:-}" = verify ]; then exit 0; fi\n' >"$N/usr/local/bin/frpc"
+printf '#!/bin/sh\nif [ "${1:-}" = --version ]; then echo frpc version 0.72.1; exit 0; fi\nif [ "${1:-}" = verify ]; then exit 0; fi\n' >"$N/usr/local/bin/frpc"
 chmod 0755 "$N/usr/local/bin/frpc"
 cp "$N/etc/frp/client-state.json" "$WORKDIR/product-state.before"
 cp "$N/etc/frp/frpc.toml" "$WORKDIR/product-config.before"
@@ -1319,7 +1319,7 @@ pass "product update fails closed before mutation"
 PARTIAL="$WORKDIR/server-partial-commit"
 setup_tree "$PARTIAL" "0.70.0"
 PARTIAL_RC=0
-FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0-single" \
+FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-0.72.1-single" \
 FRP_UPDATE_HOOK_FAIL_AFTER_FIRST_BINARY=1 \
   run_update "$PARTIAL" --role server >"$WORKDIR/server-partial.out" 2>&1 || PARTIAL_RC=$?
 [[ "$PARTIAL_RC" -eq 1 ]] || fail "Server partial commit must return failure"
@@ -1330,7 +1330,7 @@ AGENT_PARTIAL="$WORKDIR/agent-partial-commit"
 setup_agent_engine_tree "$AGENT_PARTIAL" "0.70.0"
 AGENT_PARTIAL_RC=0
 FRP_UPDATE_TEST_CLIENT_RUNTIME=inactive \
-FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frpc-0.71.0-single" \
+FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frpc-0.72.1-single" \
 FRP_UPDATE_HOOK_FAIL_AFTER_FIRST_BINARY=1 \
   run_update "$AGENT_PARTIAL" --role client >"$WORKDIR/agent-partial.out" 2>&1 || AGENT_PARTIAL_RC=$?
 [[ "$AGENT_PARTIAL_RC" -eq 1 ]] || fail "Agent partial commit must return failure"
@@ -1344,9 +1344,9 @@ setup_agent_engine_tree "$PAUSED" "0.70.0"
 printf '%s\n' '{"schema":1,"intent":"paused"}' >"$PAUSED/var/lib/drlink/agent-lifecycle.json"
 cp "$PAUSED/var/lib/drlink/agent-lifecycle.json" "$WORKDIR/paused-intent.before"
 FRP_UPDATE_TEST_CLIENT_RUNTIME=inactive \
-FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frpc-0.71.0-single" \
+FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frpc-0.72.1-single" \
   run_update "$PAUSED" --role client >"$WORKDIR/paused-update.out" 2>&1 || fail "paused engine file update"
-[[ "$(frp_parse_binary_version "$PAUSED/usr/local/bin/frpc")" == 0.71.0 ]]
+[[ "$(frp_parse_binary_version "$PAUSED/usr/local/bin/frpc")" == 0.72.1 ]]
 [[ ! -f "$PAUSED/var/lib/drlink/update-actions.log" ]] || fail "paused engine update started runtime"
 cmp "$PAUSED/var/lib/drlink/agent-lifecycle.json" "$WORKDIR/paused-intent.before"
 grep -q 'runtime remains inactive' "$WORKDIR/paused-update.out"

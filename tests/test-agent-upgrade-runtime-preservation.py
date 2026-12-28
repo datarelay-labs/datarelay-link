@@ -120,7 +120,7 @@ class UpgradeRuntimePreservationTests(unittest.TestCase):
             oldlib = root / 'usr/local/lib/drlink'
             oldlib.mkdir(parents=True)
             frpc = bindir / 'frpc'
-            frpc.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo "frpc version 0.71.0"; fi\nexit 0\n')
+            frpc.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo "frpc version 0.72.1"; fi\nexit 0\n')
             frpc.chmod(0o755)
             client = bindir / 'frp-client'
             client.write_text('#!/bin/sh\necho old-client\n')
@@ -142,7 +142,7 @@ class UpgradeRuntimePreservationTests(unittest.TestCase):
                 str(etc/'client-identity.key'),str(etc/'client-identity.pub')],check=True,capture_output=True)
             (etc / 'client-identity.mac').write_text('a'*64+'\n')
             (etc / 'client-identity.mac').chmod(0o600)
-            (root / 'etc/drlink/version').write_text('PROJECT_VERSION=2.4.0\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=development\nSOURCE_REF=55aa3042438481a20c77041e306feacba8140545\nSOURCE_HEAD=55aa3042438481a20c77041e306feacba8140545\nBUNDLE_SHA256='+'a'*64+'\n')
+            (root / 'etc/drlink/version').write_text('PROJECT_VERSION=2.4.0\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=development\nSOURCE_REF=55aa3042438481a20c77041e306feacba8140545\nSOURCE_HEAD=55aa3042438481a20c77041e306feacba8140545\nBUNDLE_SHA256='+'a'*64+'\n')
             env = {k:v for k,v in os.environ.items() if not k.startswith(('FRP_', 'DRLINK_'))}
             env.update(FRP_CLIENT_TEST_ROOT=str(root),FRP_SKIP_DOWNLOAD='1',
                 FRP_CLIENT_SKIP_SERVER_VERSION_GATE='1',FRP_RELEASE_CHANNEL='development',

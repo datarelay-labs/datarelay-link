@@ -36,7 +36,7 @@ Older published release                v2.2.1
 Not manufactured                       v2.3.1
 Current development target             2.4.0
 Current release channel                development
-Pinned Relay Engine                    FRP 0.71.0
+Pinned Relay Engine                    FRP 0.72.1
 MCP included in final 2.4.0 target     YES
 Stable v2.4.0 tag exists               NO
 ```
@@ -275,7 +275,7 @@ Canonical display:
 Data Relay Link: 2.4.0-dev+g<sha>
 Channel: development
 Source HEAD: <sha>
-Relay Engine (FRP): 0.71.0
+Relay Engine (FRP): 0.72.1
 Control DB Schema: <schema version>
 ```
 

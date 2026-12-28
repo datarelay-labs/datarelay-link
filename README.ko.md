@@ -15,7 +15,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/development-v2.4.0-F59E0B?style=flat-square" alt="Development target v2.4.0">
   <img src="https://img.shields.io/badge/channel-development-64748B?style=flat-square" alt="Release channel development">
-  <img src="https://img.shields.io/badge/FRP-v0.71.0-2563EB?style=flat-square" alt="FRP v0.71.0">
+  <img src="https://img.shields.io/badge/FRP-v0.72.1-2563EB?style=flat-square" alt="FRP v0.72.1">
   <img src="https://img.shields.io/badge/license-Source%20Available-111827?style=flat-square" alt="Source Available">
   <img src="https://img.shields.io/badge/management-CLI--first-7C3AED?style=flat-square" alt="CLI-first">
 </p>
@@ -281,11 +281,11 @@ Server+multi-Agent를 아우르는 단일 분산 transaction은 없습니다. Bu
 ```text
 PROJECT_VERSION=2.4.0
 RELEASE_CHANNEL=development
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 ```
 
 현재 project version: **2.4.0**<br>
-현재 pinned FRP version: **v0.71.0**
+현재 pinned FRP version: **v0.72.1**
 
 이 저장소 트리는 branch
 [`feature/v2.4.0-final-product-closure`](https://github.com/datarelay-labs/datarelay-link/tree/feature/v2.4.0-final-product-closure)

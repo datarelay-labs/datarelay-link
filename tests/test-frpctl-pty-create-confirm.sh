@@ -57,7 +57,7 @@ registry.write_text(json.dumps({
 PY
 cat >"$TREE/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=2.4.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
 
 python3 -u - "$ROOT" "$WORKDIR" "$TREE" "$CTL" <<'PY' || fail "PTY create-confirm driver failed"

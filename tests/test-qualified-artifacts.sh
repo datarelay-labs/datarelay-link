@@ -105,7 +105,7 @@ grep -q 'No changes were applied' "$WORKDIR/bad-arch.err" || fail "wrong-arch pu
 
 # The Python unit test exercises the product artifact resolver. This fixture checks only the staged files; it is not HTTP-server evidence.
 # Corrupt copy fails closed.
-cp "$WORKDIR/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" "$WORKDIR/frp-good.tar.gz"
+cp "$WORKDIR/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz" "$WORKDIR/frp-good.tar.gz"
 cp "$WORKDIR/frp-good.tar.gz" "$WORKDIR/frp-bad.tar.gz"
 printf x >>"$WORKDIR/frp-bad.tar.gz"
 if python3 "$ROOT/lib/drlink_qualified_artifacts.py" verify \

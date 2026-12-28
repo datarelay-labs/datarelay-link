@@ -169,7 +169,7 @@ PY
   . "$ROOT/install-client.sh"
 
   SERVICES_FILE="$INSTALL_WORK/services.json"
-  FRP_VERSION="${FRP_VERSION:-0.71.0}"
+  FRP_VERSION="${FRP_VERSION:-0.72.1}"
 
   # Interactive empty menu: management-only option removed; Cancel exits.
   export FRP_CLIENT_TEST_INPUT=$'3\n'

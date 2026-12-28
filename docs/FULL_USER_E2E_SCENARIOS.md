@@ -1464,7 +1464,7 @@ External client verification:
 - Custom TCP transfers application data in both directions during an ordinary full-duplex session;
 - wrong endpoint/port does not accidentally reach another target.
 
-For v2.4, do not use an EOF-response protocol that requires client write-half-close preservation as the required Custom TCP acceptance client. The pinned official FRP 0.71.0 does not support that response-after-EOF semantic through its TCP proxy:
+For v2.4, do not use an EOF-response protocol that requires client write-half-close preservation as the required Custom TCP acceptance client. The pinned official FRP 0.72.1 does not support that response-after-EOF semantic through its TCP proxy:
 
 ~~~text
 CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0
@@ -2786,7 +2786,7 @@ Inject representative failure after validation, during authoritative mutation/ru
 
 Exercise long-lived connections, normal close, abrupt close, one-way silence, and idle-then-resume where supported. Verify cleanup, no endpoint leakage, no session mix-up/corruption, and correct behavior for new connections.
 
-Half-close remains mandatory on any release surface that claims it. For v2.4 Custom TCP, the response-after-EOF write-half-close subcase is NOT_APPLICABLE by explicit product contract because the pinned official FRP 0.71.0 TCP proxy does not preserve that semantic.
+Half-close remains mandatory on any release surface that claims it. For v2.4 Custom TCP, the response-after-EOF write-half-close subcase is NOT_APPLICABLE by explicit product contract because the pinned official FRP 0.72.1 TCP proxy does not preserve that semantic.
 
 ~~~text
 CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0

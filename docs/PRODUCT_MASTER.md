@@ -11,7 +11,7 @@ Current project version: **2.4.0**
 
 Development builds must display an identity equivalent to `2.4.0-dev+g<shortsha>`
 (with exact Source HEAD shown separately), not plain `2.4.0`.
-Current pinned Relay Engine (FRP): **v0.71.0**
+Current pinned Relay Engine (FRP): **v0.72.1**
 
 
 ## Native Runtime architecture direction (expanded 2026-12-14)
@@ -255,7 +255,7 @@ Contract: [CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md). Design:
 
 Custom TCP remains supported for ordinary bidirectional TCP application traffic and normal connection lifecycle behavior. v2.4 does **not** claim the TCP half-close pattern where a client performs a write-half-close, the target waits for EOF, and the target sends its response only after observing that EOF.
 
-The pinned official Relay Engine, FRP 0.71.0, does not preserve that EOF-driven response through a plain TCP proxy, and Data Relay Link does not fork or patch upstream FRP for this release.
+The pinned official Relay Engine, FRP 0.72.1, does not preserve that EOF-driven response through a plain TCP proxy, and Data Relay Link does not fork or patch upstream FRP for this release.
 
 ```text
 CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0

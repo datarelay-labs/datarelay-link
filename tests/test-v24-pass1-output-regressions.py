@@ -65,7 +65,7 @@ class OutputRegressions(unittest.TestCase):
                 "local_ip": "127.0.0.1", "local_port": 22,
             }]))
             proc = self._bash(
-                'frp_ux_intro; frp_ux_print_install_summary "$2" "0.71.0"',
+                'frp_ux_intro; frp_ux_print_install_summary "$2" "0.72.1"',
                 state,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)

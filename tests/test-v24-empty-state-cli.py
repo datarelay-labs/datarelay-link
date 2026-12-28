@@ -102,7 +102,7 @@ class EmptyStateCliTests(unittest.TestCase):
             encoding="utf-8",
         )
         (tmp / "etc/drlink/version").write_text(
-            "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.71.0\n", encoding="utf-8"
+            "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.72.1\n", encoding="utf-8"
         )
         env = os.environ.copy()
         env.update(

@@ -34,7 +34,7 @@ case "$(uname -m)" in
   aarch64) arch=arm64 ;;
   *) echo "ERROR: no relay binaries for $(uname -m)" >&2; exit 2 ;;
 esac
-tar -xzf "third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_${arch}.tar.gz" -C "$work" --strip-components=1
+tar -xzf "third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_${arch}.tar.gz" -C "$work" --strip-components=1
 export DRLINK_TEST_FRPS="$work/frps" DRLINK_TEST_FRPC="$work/frpc"
 export DRLINK_TEST_RELAY="$ROOT/lib/native/$(uname -m)-unknown-linux-gnu/drlink-relay"
 export DRLINK_REQUIRE_LIVE_ACCOUNT_TEST=1 PYTHONDONTWRITEBYTECODE=1
