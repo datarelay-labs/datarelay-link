@@ -91,7 +91,7 @@ fi
   wait "$_drlink_stream_pid" 2>/dev/null || true
   _drlink_stream_pid=""
   echo "Download complete. Verifying installer payload..."
-  if ! printf '%s  %s\n' 'e845de16149e9e605bcfd6db5ef256afb5d7cbc9830cc37d7edf7fcbc9c8cb65' "$_drlink_stream_dir/body.sh" | sha256sum --check --status; then
+  if ! printf '%s  %s\n' '8bbad75f8be3b902c9c521fa8144e008ee5a5cab5f2e7fa4f6328fde77640dc7' "$_drlink_stream_dir/body.sh" | sha256sum --check --status; then
     echo "ERROR: Incomplete or corrupt installer payload. Installation has not started. Retry the same command." >&2
     exit 1
   fi
@@ -146,7 +146,7 @@ B64
 base64 -d >"$TMP/release-manifest.json" <<'B64'
 ewogICJzY2hlbWFfdmVyc2lvbiI6IDEsCiAgInByb2plY3RfdmVyc2lvbiI6ICIyLjQuMCIsCiAg
 ImZycF92ZXJzaW9uIjogIjAuNzEuMCIsCiAgImNoYW5uZWwiOiAiZGV2ZWxvcG1lbnQiLAogICJn
-aXRfcmVmIjogImU3MTk3YTQ1NWQ4OTc5ZTVhY2NkMjUxZjQ2ZDgxYzQ4NzkyYzgwMDQiLAogICJv
+aXRfcmVmIjogIjRjZWUyZGUyMzAzMjIyYTk5ZTE1NTY5MTk1MGE0M2VkMDgwYTY3YjUiLAogICJv
 d25lciI6ICJkYXRhcmVsYXktbGFicyIsCiAgInJlcG8iOiAiZGF0YXJlbGF5LWxpbmsiLAogICJo
 dHRwc19yYXdfYmFzZSI6ICJodHRwczovL3Jhdy5naXRodWJ1c2VyY29udGVudC5jb20vZGF0YXJl
 bGF5LWxhYnMvZGF0YXJlbGF5LWxpbmsiLAogICJzaWduaW5nIjogZmFsc2UsCiAgImludGVncml0
@@ -236,10 +236,10 @@ ICAgICJ1cmxfcGF0aCI6ICJkaXN0L2Jvb3RzdHJhcC1zZXJ2ZXItb25saW5lLnNoIiwKICAgICAg
 InNpemUiOiA2Mzg5CiAgICB9LAogICAgImJvb3RzdHJhcC1zZXJ2ZXItY29yZS50YXIiOiB7CiAg
 ICAgICJwYXRoIjogImRpc3QvYm9vdHN0cmFwLXNlcnZlci1jb3JlLnRhciIsCiAgICAgICJ1cmxf
 cGF0aCI6ICJkaXN0L2Jvb3RzdHJhcC1zZXJ2ZXItY29yZS50YXIiLAogICAgICAic2l6ZSI6IDE1
-MTU1MjAwCiAgICB9CiAgfSwKICAic291cmNlX2hlYWQiOiAiZTcxOTdhNDU1ZDg5NzllNWFjY2Qy
-NTFmNDZkODFjNDg3OTJjODAwNCIsCiAgImZlYXR1cmVzIjogewogICAgIm1jcF9pbmNsdWRlZCI6
-IHRydWUKICB9LAogICJpbW11dGFibGVfc291cmNlX3JlZiI6ICJlNzE5N2E0NTVkODk3OWU1YWNj
-ZDI1MWY0NmQ4MWM0ODc5MmM4MDA0Igp9Cg==
+MTU1MjAwCiAgICB9CiAgfSwKICAic291cmNlX2hlYWQiOiAiNGNlZTJkZTIzMDMyMjJhOTllMTU1
+NjkxOTUwYTQzZWQwODBhNjdiNSIsCiAgImZlYXR1cmVzIjogewogICAgIm1jcF9pbmNsdWRlZCI6
+IHRydWUKICB9LAogICJpbW11dGFibGVfc291cmNlX3JlZiI6ICI0Y2VlMmRlMjMwMzIyMmE5OWUx
+NTU2OTE5NTBhNDNlZDA4MGE2N2I1Igp9Cg==
 B64
 base64 -d >"$TMP/install-server.sh" <<'B64'
 IyEvdXNyL2Jpbi9lbnYgYmFzaApzZXQgLWV1byBwaXBlZmFpbApleHBvcnQgUFlUSE9ORE9OVFdS
@@ -1322554,8 +1322554,8 @@ aXJlY3RvcnkgLUZvcmNlIC1QYXRoICRkaXIgfCBPdXQtTnVsbAogICRvdXQgPSBKb2luLVBhdGgg
 JHRtcCAncmVsZWFzZS1tYW5pZmVzdC5qc29uJwogICRiNjQgPSBAJwpld29nSUNKelkyaGxiV0Zm
 ZG1WeWMybHZiaUk2SURFc0NpQWdJbkJ5YjJwbFkzUmZkbVZ5YzJsdmJpSTZJQ0l5TGpRdU1DSXND
 aUFnSW1aeWNGOTJaWEp6YVc5dUlqb2dJakF1TnpFdU1DSXNDaUFnSW1Ob1lXNXUKWld3aU9pQWla
-R1YyWld4dmNHMWxiblFpTEFvZ0lDSm5hWFJmY21WbUlqb2dJbVUzTVRrM1lUUTFOV1E0T1RjNVpU
-VmhZMk5rTWpVeFpqUTJaRGd4WXpRNE56a3lZemd3TURRaUxBb2dJQ0p2ZDI1bGNpSTZJQ0prCllY
+R1YyWld4dmNHMWxiblFpTEFvZ0lDSm5hWFJmY21WbUlqb2dJalJqWldVeVpHVXlNekF6TWpJeVlU
+azVaVEUxTlRZNU1UazFNR0UwTTJWa01EZ3dZVFkzWWpVaUxBb2dJQ0p2ZDI1bGNpSTZJQ0prCllY
 UmhjbVZzWVhrdGJHRmljeUlzQ2lBZ0luSmxjRzhpT2lBaVpHRjBZWEpsYkdGNUxXeHBibXNpTEFv
 Z0lDSm9kSFJ3YzE5eVlYZGZZbUZ6WlNJNklDSm9kSFJ3Y3pvdkwzSmhkeTVuYVhSb2RXSjFjMlZ5
 WTI5dQpkR1Z1ZEM1amIyMHZaR0YwWVhKbGJHRjVMV3hoWW5NdlpHRjBZWEpsYkdGNUxXeHBibXNp
@@ -1322676,10 +1322676,10 @@ YjNSemRISmhjQzF6WlhKMlpYSXRZMjl5WlM1MFlYSWlPaUI3Q2lBZwpJQ0FnSUNKd1lYUm9Jam9n
 SW1ScGMzUXZZbTl2ZEhOMGNtRndMWE5sY25abGNpMWpiM0psTG5SaGNpSXNDaUFnSUNBZ0lDSjFj
 bXhmY0dGMGFDSTZJQ0prYVhOMEwySnZiM1J6ZEhKaGNDMXpaWEoyWlhJdFkyOXkKWlM1MFlYSWlM
 QW9nSUNBZ0lDQWljMmw2WlNJNklERTFNVFUxTWpBd0NpQWdJQ0I5Q2lBZ2ZTd0tJQ0FpYzI5MWNt
-TmxYMmhsWVdRaU9pQWlaVGN4T1RkaE5EVTFaRGc1TnpsbE5XRmpZMlF5TlRGbU5EWmtPREZqCk5E
-ZzNPVEpqT0RBd05DSXNDaUFnSW1abFlYUjFjbVZ6SWpvZ2V3b2dJQ0FnSW0xamNGOXBibU5zZFdS
-bFpDSTZJSFJ5ZFdVS0lDQjlMQW9nSUNKcGJXMTFkR0ZpYkdWZmMyOTFjbU5sWDNKbFppSTZJQ0ps
-TnpFNQpOMkUwTlRWa09EazNPV1UxWVdOalpESTFNV1kwTm1RNE1XTTBPRGM1TW1NNE1EQTBJZ3A5
+TmxYMmhsWVdRaU9pQWlOR05sWlRKa1pUSXpNRE15TWpKaE9UbGxNVFUxTmpreE9UVXdZVFF6ClpX
+UXdPREJoTmpkaU5TSXNDaUFnSW1abFlYUjFjbVZ6SWpvZ2V3b2dJQ0FnSW0xamNGOXBibU5zZFdS
+bFpDSTZJSFJ5ZFdVS0lDQjlMQW9nSUNKcGJXMTFkR0ZpYkdWZmMyOTFjbU5sWDNKbFppSTZJQ0kw
+WTJWbApNbVJsTWpNd016SXlNbUU1T1dVeE5UVTJPVEU1TlRCaE5ETmxaREE0TUdFMk4ySTFJZ3A5
 Q2c9PQonQAogIFtJTy5GaWxlXTo6V3JpdGVBbGxCeXRlcygkb3V0LCBbQ29udmVydF06OkZyb21C
 YXNlNjRTdHJpbmcoKCRiNjQgLXJlcGxhY2UgJ1xzJywnJykpKQogICRpbnN0YWxsZXIgPSBKb2lu
 LVBhdGggJHRtcCAnd2luZG93cy9pbnN0YWxsLWNsaWVudC5wczEnCiAgJiBwb3dlcnNoZWxsLmV4
@@ -1322730,7 +1322730,7 @@ _drlink_b64_fold() { base64 -w 76 "$1" 2>/dev/null || { base64 <"$1" | tr -d '\n
 rm -f "$TMP/dist/bootstrap-client.sh.tmpl"
 if command -v sha256sum >/dev/null 2>&1; then _drlink_got="$(sha256sum "$TMP/dist/bootstrap-client.sh" | cut -d' ' -f1)"
 else _drlink_got="$(shasum -a 256 "$TMP/dist/bootstrap-client.sh" | cut -d' ' -f1)"; fi
-if [[ "$_drlink_got" != "a2a271a8fdd7dc152ec1c1a8c5ff6982315e8bdcb339c08d26ad59624ec18524" ]]; then
+if [[ "$_drlink_got" != "ab8b38062901623868b3c7dfdddea9f6d8da4c8e12e1aa32ab76d9cd802843ec" ]]; then
   echo "ERROR: Incomplete or corrupt installer payload (client bundle reassembly). Installation has not started." >&2
   exit 1
 fi
