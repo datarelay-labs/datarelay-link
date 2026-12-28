@@ -95,7 +95,7 @@ class E2EProcedureGuard(unittest.TestCase):
         for doc in (self.canonical, self.procedure, cli, method, release, agents):
             self.assertIn("native", doc.lower())
             self.assertRegex(doc.lower(), r"no (?:new )?virtual machines|(?:do not|never) create (?:new )?(?:vms|virtual machines)")
-        # Owner decision 2026-12-27: KVM guests that the owner already registered are test hosts; containers are not.
+        # Owner decision 2026-12-27: KVM guests that the owner already registered are test hosts; none is created for a test.
         for doc in (self.canonical, self.procedure, cli, method):
             self.assertIn("existing owner-assigned kvm guests", doc.lower())
         for doc in (self.canonical, self.procedure, cli):
