@@ -537,6 +537,11 @@ defensive parsing
 rate/resource protections where needed
 ```
 
+The gateway carries at most 256 connections at once, and at most 32 from one
+source address. Hosts behind one NAT address share those 32. A connection above
+either limit is refused and logged as `RESOURCE_LIMIT`; it works again as soon as
+another one has ended.
+
 Failure to allocate or validate resources must not convert into an allow bypass.
 
 ## 25. Runtime compilation

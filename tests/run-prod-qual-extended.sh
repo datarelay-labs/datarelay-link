@@ -329,7 +329,7 @@ EOF
   # Git policy denial and recovery against the same real HTTPS operation.
   local git_disable_rc git_deny_rc git_enable_rc git_recover_rc
   set +e
-  pq_ssh "$SERVER" "sudo drlink set internet-access '$git_rule' disabled" >"$OUT/extended/git-rule-disable.log" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo drlink set internet-access '$git_rule' disabled" >"$OUT/extended/git-rule-disable.log" 2>&1
   git_disable_rc=$?
   pq_ssh "$PQ_BASELINE" "bash -s" >"$OUT/extended/egress-git-deny.log" 2>&1 <<EOF
 set -euo pipefail
@@ -342,7 +342,7 @@ fi
 echo GIT_POLICY_DENY=PASS
 EOF
   git_deny_rc=$?
-  pq_ssh "$SERVER" "sudo drlink set internet-access '$git_rule' enabled" >"$OUT/extended/git-rule-enable.log" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo drlink set internet-access '$git_rule' enabled" >"$OUT/extended/git-rule-enable.log" 2>&1
   git_enable_rc=$?
   pq_ssh "$PQ_BASELINE" "bash -s" >"$OUT/extended/egress-git-recover.log" 2>&1 <<EOF
 set -euo pipefail
@@ -384,7 +384,7 @@ test "\$rc" -ne 0
 echo APT_POLICY_DENY=PASS
 EOF
   apt_deny_rc=$?
-  pq_ssh "$SERVER" "sudo drlink set internet-access '$apt_rule' source '$source_obj' destination '$apt_destination_obj' service '$http_obj' enabled" >"$OUT/extended/apt-rule-restore.log" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo drlink set internet-access '$apt_rule' source '$source_obj' destination '$apt_destination_obj' service '$http_obj' enabled" >"$OUT/extended/apt-rule-restore.log" 2>&1
   apt_restore_rc=$?
   pq_ssh "$PQ_BASELINE" "bash -s" >"$OUT/extended/egress-apt-recover.log" 2>&1 <<EOF
 set -euo pipefail
@@ -545,11 +545,11 @@ PY
 
   # v2.4 Internet Access disable preserves rules but shuts the plane fail-closed (DENY ALL).
   set +e
-  pq_ssh "$SERVER" "sudo drlink set internet-access disabled" >"$OUT/extended/internet-disabled.log" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo drlink set internet-access disabled" >"$OUT/extended/internet-disabled.log" 2>&1
   local disable_rc=$?
   local disabled_code
   disabled_code="$(pq_ssh "$PQ_BASELINE" "curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ || true")"
-  pq_ssh "$SERVER" "sudo drlink set internet-access enabled" >"$OUT/extended/internet-enabled.log" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo drlink set internet-access enabled" >"$OUT/extended/internet-enabled.log" 2>&1
   local enable_rc=$?
   local reenabled_code
   reenabled_code="$(pq_ssh "$PQ_BASELINE" "curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ || true")"

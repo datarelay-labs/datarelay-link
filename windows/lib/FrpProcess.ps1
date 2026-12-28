@@ -279,27 +279,6 @@ function Invoke-FrpEngineVersionProbe {
     }
 }
 
-# The installed frpc.exe says which engine it is; the version file names the engine of the release.
-function Get-FrpInstalledEngineVersion {
-    param([string]$Path = (Get-FrpFrpcPath))
-    if (-not (Test-FrpIsWindowsHost) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
-    $info = New-Object System.Diagnostics.ProcessStartInfo
-    $info.FileName = $Path
-    $info.Arguments = '--version'
-    $info.WorkingDirectory = [System.IO.Path]::GetDirectoryName($Path)
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $info.RedirectStandardOutput = $true
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $info
-    try {
-        if (-not $proc.Start()) { return '' }
-        if (-not $proc.WaitForExit(10000)) { try { $proc.Kill() } catch { }; return '' }
-        if ($proc.StandardOutput.ReadToEnd() -match '(\d+\.\d+\.\d+)') { return $Matches[1] }
-        return ''
-    } catch { return '' } finally { $proc.Dispose() }
-}
-
 function Assert-FrpEngineExecutable {
     param([string]$Path = (Get-FrpFrpcPath))
     if (-not (Test-FrpIsWindowsHost)) { return }

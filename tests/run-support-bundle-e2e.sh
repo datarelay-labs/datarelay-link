@@ -52,7 +52,7 @@ trap 'cleanup_remote_bundles "$?"' EXIT
 # The candidate must already expose the feature through its installed public
 # CLI. This E2E does not copy or install ad hoc tools onto either host.
 for host in "$SERVER" "$CLIENT"; do
-  sshx "$host" 'sudo drlink help' | grep -qi 'support-bundle' \
+  grep -qi 'support-bundle' <<<"$(sshx "$host" 'sudo drlink help system')" \
     || fail "installed support-bundle command missing on $host"
 done
 pass "INSTALLED_COMMAND_SURFACE"
