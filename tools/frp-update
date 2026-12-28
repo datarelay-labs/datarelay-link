@@ -113,7 +113,7 @@ PREVIOUS_FRPC_VERSION="unknown"
 cleanup() {
   if [[ -n "${FRP_UPDATE_HOST_ROLE_LOCK_FD:-}" ]]; then
     flock -u "$FRP_UPDATE_HOST_ROLE_LOCK_FD" 2>/dev/null || true
-    exec 7>&- 2>/dev/null || true
+    { exec 7>&-; } 2>/dev/null || true
     unset FRP_UPDATE_HOST_ROLE_LOCK_FD
   fi
   if [[ -n "${FRP_UPDATE_HOST_ROLE_LOCK_DIR:-}" ]]; then
@@ -929,14 +929,14 @@ export FRP_TXN_ROLE
 CLIENT_LOCK_ACQUIRED=0
 release_update_locks() {
   if [[ -n "${FRP_ENGINE_WORKER_LOCK_FD:-}" ]]; then
-    exec 9>&- 2>/dev/null || true
+    { exec 9>&-; } 2>/dev/null || true
     unset FRP_ENGINE_WORKER_LOCK_FD
   fi
   if [[ "$CLIENT_LOCK_ACQUIRED" == 1 ]]; then
     frp_release_client_lock
   fi
   if [[ -n "${FRP_UPDATE_LOCK_FD:-}" ]]; then
-    exec {FRP_UPDATE_LOCK_FD}>&- 2>/dev/null || true
+    { exec {FRP_UPDATE_LOCK_FD}>&-; } 2>/dev/null || true
   fi
   frp_release_tls_maintenance_lock
   cleanup

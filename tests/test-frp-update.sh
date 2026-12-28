@@ -966,32 +966,46 @@ grep -q 'another Server or Agent installation/update holds' "$WORKDIR/case-l-dir
   fail "FRP update did not report portable shared lock contention"
 }
 rm -rf "$ROLE_DIR_LOCK"
-mkdir "$ROLE_DIR_LOCK"
-printf '99999999\n' >"$ROLE_DIR_LOCK/pid"
-# The lock of a killed owner is taken over, by one of several that wait for it.
+# One of several installers gets the lock, a free one and that of a killed owner. Also with a mkdir that looks
+# first and then takes a directory that appeared meanwhile for its own, as the one of Ubuntu 26.04 does.
+mkdir "$WORKDIR/late-mkdir"
+cat >"$WORKDIR/late-mkdir/mkdir" <<LATE
+#!/usr/bin/env bash
+for dir; do :; done
+[[ ! -e "\$dir" ]] || exit 1
+sleep 0.3
+"$(command -v mkdir)" "\$@" 2>/dev/null || [[ -d "\$dir" ]]
+LATE
+chmod 755 "$WORKDIR/late-mkdir/mkdir"
 winners="$WORKDIR/case-l-winners"
-: >"$winners"
-waiting=()
-for n in 1 2 3 4 5 6; do
-  ROLE_LOCK="$ROLE_LOCK" bash -c '
-    . "$1/lib/frp-common.sh"
-    frp_acquire_host_role_directory_lock "$ROLE_LOCK" 2>/dev/null || exit 0
-    echo "$$" >>"$2"
-    while [[ -f "$2" ]]; do sleep 0.05; done
-    frp_release_host_role_directory_lock "$ROLE_LOCK"
-  ' bash "$ROOT" "$winners" &
-  waiting+=("$!")
-done
-# Until all but the winner have given up: how long that takes depends on the machine.
-for _ in $(seq 300); do
-  [[ -s "$winners" && "$(jobs -rp | wc -l)" -le 1 ]] && break
-  sleep 0.1
-done
-[[ "$(wc -l <"$winners")" -eq 1 && "$(cat "$winners")" == "$(cat "$ROLE_DIR_LOCK/pid")" ]] ||
-  fail "the lock of a dead owner went to $(wc -l <"$winners") installers"
-rm -f "$winners"
-wait "${waiting[@]}"
-[[ ! -e "$ROLE_DIR_LOCK" && ! -e "$ROLE_DIR_LOCK.takeover" ]] || fail "the taken lock was not released"
+for state in free killed; do for mkdir_path in "" "$WORKDIR/late-mkdir:"; do
+  if [[ "$state" == killed ]]; then
+    mkdir "$ROLE_DIR_LOCK"
+    printf '99999999\n' >"$ROLE_DIR_LOCK/pid"
+  fi
+  : >"$winners"
+  waiting=()
+  for n in 1 2 3 4 5 6; do
+    PATH="$mkdir_path$PATH" ROLE_LOCK="$ROLE_LOCK" bash -c '
+      . "$1/lib/frp-common.sh"
+      frp_acquire_host_role_directory_lock "$ROLE_LOCK" 2>/dev/null || exit 0
+      echo "$$" >>"$2"
+      while [[ -f "$2" ]]; do sleep 0.05; done
+      frp_release_host_role_directory_lock "$ROLE_LOCK"
+    ' bash "$ROOT" "$winners" &
+    waiting+=("$!")
+  done
+  # Until all but the winner have given up: how long that takes depends on the machine.
+  for _ in $(seq 300); do
+    [[ -s "$winners" && "$(jobs -rp | wc -l)" -le 1 ]] && break
+    sleep 0.1
+  done
+  [[ "$(wc -l <"$winners")" -eq 1 && "$(cat "$winners")" == "$(cat "$ROLE_DIR_LOCK/pid")" ]] ||
+    fail "the lock ($state, ${mkdir_path:-usual mkdir}) went to $(wc -l <"$winners") installers"
+  rm -f "$winners"
+  wait "${waiting[@]}"
+  [[ ! -e "$ROLE_DIR_LOCK" && ! -e "$ROLE_DIR_LOCK.takeover" ]] || fail "the taken lock was not released"
+done; done
 
 # Run the Server's actual no-flock helper in another process while the updater
 # attempts the same portable lock protocol.

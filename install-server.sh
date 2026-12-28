@@ -1984,7 +1984,7 @@ frp_release_server_lock() {
   lock="$(frp_server_lock_path)"
   if [[ -n "${FRP_SERVER_LOCK_FD:-}" ]]; then
     flock -u "$FRP_SERVER_LOCK_FD" 2>/dev/null || true
-    exec {FRP_SERVER_LOCK_FD}>&- 2>/dev/null || true
+    { exec {FRP_SERVER_LOCK_FD}>&-; } 2>/dev/null || true
     unset FRP_SERVER_LOCK_FD
     rm -f "${lock}.pid"
   fi

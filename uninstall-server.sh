@@ -239,7 +239,7 @@ PY
 frp_u_release_control_locks() {
   if [[ -n "${FRP_UNINSTALL_ROLE_LOCK_FD:-}" ]]; then
     flock -u "$FRP_UNINSTALL_ROLE_LOCK_FD" 2>/dev/null || true
-    exec {FRP_UNINSTALL_ROLE_LOCK_FD}>&- 2>/dev/null || true
+    { exec {FRP_UNINSTALL_ROLE_LOCK_FD}>&-; } 2>/dev/null || true
     unset FRP_UNINSTALL_ROLE_LOCK_FD
   fi
   if [[ -n "${FRP_UNINSTALL_LOCK_HOLD:-}" ]]; then

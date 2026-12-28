@@ -4378,14 +4378,12 @@ frp_acquire_client_lock() {
     fi
     rm -f "$lock" "${lock}.pid"
   fi
-  if ! mkdir "$lock" 2>/dev/null; then
-    if frp_lock_dir_held "$lock" || ! frp_lock_reclaim_dir "$lock" || ! mkdir "$lock" 2>/dev/null; then
+  if ! frp_claim_directory_lock "$lock"; then
+    if frp_lock_dir_held "$lock" || ! frp_lock_reclaim_dir "$lock" || ! frp_claim_directory_lock "$lock"; then
       echo "$busy" >&2
       return 1
     fi
   fi
-  printf '%s\n' "$$" >"$lock/pid"
-  chmod 700 "$lock" 2>/dev/null || true
 }
 
 frp_release_client_lock() {
@@ -4396,7 +4394,7 @@ frp_release_client_lock() {
     # lock file itself stays: it is the stable inode every contender locks.
     rm -f "${lock}.pid"
     flock -u "$FRP_CLIENT_LOCK_FD" 2>/dev/null || true
-    exec {FRP_CLIENT_LOCK_FD}>&- 2>/dev/null || true
+    { exec {FRP_CLIENT_LOCK_FD}>&-; } 2>/dev/null || true
     unset FRP_CLIENT_LOCK_FD
     return 0
   fi

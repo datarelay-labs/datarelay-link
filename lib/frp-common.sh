@@ -3081,6 +3081,19 @@ PYTLSUNLOCK
   fi
 }
 
+# Make the directory lock $1 and write this process into its file pid. 0: this process owns it.
+# The shell itself creates that file, exclusively, and that alone decides who the owner is. That mkdir
+# succeeded proves nothing: the one of Ubuntu 26.04 (uutils) also does when the directory appeared meanwhile.
+frp_claim_directory_lock() {
+  mkdir -m 700 "$1" 2>/dev/null || return 1
+  (
+    umask 077
+    set -C
+    exec 3>"$1/pid" || { [[ -e "$1/pid" ]] || rmdir "$1"; exit 1; }
+    printf '%s\n' "$$" >&3 || { rm -f "$1/pid"; rmdir "$1"; exit 1; }
+  ) 2>/dev/null
+}
+
 frp_acquire_host_role_directory_lock() {
   local lock_dir="${1:-$(frp_host_role_lock_path)}.dir"
   if [[ -L "$lock_dir" || ( -e "$lock_dir" && ! -d "$lock_dir" ) ]]; then
@@ -3098,13 +3111,12 @@ frp_acquire_host_role_directory_lock() {
     # Its owner was killed. One of several waiting installers takes the lock over, and only if the
     # dead owner is still named in it: the directory itself never goes away in between.
     takeover="${lock_dir}.takeover"
-    if ! mkdir -m 700 "$takeover" 2>/dev/null; then
+    if ! frp_claim_directory_lock "$takeover"; then
       echo "ERROR: another Server or Agent installation/update is already running." >&2
       echo "If none runs, remove ${lock_dir} and ${takeover} and try again." >&2
       return 1
     fi
-    if [[ "$(cat "$lock_dir/pid" 2>/dev/null || true)" == "$pid" ]] &&
-      printf '%s\n' "$$" >"$takeover/pid" && chmod 600 "$takeover/pid" && mv -f "$takeover/pid" "$lock_dir/pid"; then
+    if [[ "$(cat "$lock_dir/pid" 2>/dev/null || true)" == "$pid" ]] && mv -f "$takeover/pid" "$lock_dir/pid"; then
       rmdir "$takeover" 2>/dev/null || true
       return 0
     fi
@@ -3113,15 +3125,10 @@ frp_acquire_host_role_directory_lock() {
     echo "ERROR: another Server or Agent installation/update is already running." >&2
     return 1
   fi
-  if ! mkdir -m 700 "$lock_dir" 2>/dev/null; then
+  if ! frp_claim_directory_lock "$lock_dir"; then
     echo "ERROR: another Server or Agent installation/update is already running." >&2
     return 1
   fi
-  if ! printf '%s\n' "$$" >"$lock_dir/pid"; then
-    rmdir "$lock_dir" 2>/dev/null || true
-    return 1
-  fi
-  chmod 600 "$lock_dir/pid" 2>/dev/null || true
   return 0
 }
 
