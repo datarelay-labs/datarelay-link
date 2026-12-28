@@ -2379,6 +2379,7 @@ frp_server_apply_project_upgrade() {
     echo "Same-version update : refreshed management files"
   fi
   echo "FRP binary      : unchanged"
+  frp_note_engine_of_release "$(frp_parse_binary_version "$(frp_server_fs /usr/local/bin/frps)")"
   echo "Server state    : preserved"
   echo "Agent Host re-enrollment: NOT REQUIRED"
 }

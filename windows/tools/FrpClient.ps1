@@ -1891,6 +1891,11 @@ switch ($Command) {
         if ($head -notmatch '^[0-9a-f]{40}$') { $head = 'UNKNOWN' }
         if ($content -notmatch '^[0-9a-f]{40}$') { $content = 'UNKNOWN' }
         if ($engine -notmatch '^\d+\.\d+\.\d+$') { $engine = 'unknown' }
+        $installedEngine = Get-FrpInstalledEngineVersion
+        if ($installedEngine -and $installedEngine -ne $engine) {
+            if ($engine -eq 'unknown') { $engine = $installedEngine }
+            else { $engine = "$installedEngine (this release is qualified with $engine; next: drlink system update engine)" }
+        }
         $ref = ''
         try {
             $manifestPath = Join-Path (Get-FrpWindowsRoot) 'release-manifest.json'

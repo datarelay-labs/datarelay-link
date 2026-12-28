@@ -1203,6 +1203,13 @@ sys.stdout.write(m.group(1) if m else "unknown")
 '
 }
 
+# A product update does not replace the engine; say so when this release was qualified with another one.
+frp_note_engine_of_release() {
+  [[ "$1" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ && "$1" != "$FRP_VERSION" ]] || return 0
+  echo "Relay Engine    : ${1} is installed, this release is qualified with ${FRP_VERSION}"
+  echo "Next            : sudo drlink system update engine"
+}
+
 frp_file_sha256() {
   local file="$1"
   python3 - "$file" <<'PY'

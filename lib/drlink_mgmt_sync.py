@@ -83,6 +83,10 @@ class MgmtAuthError(MgmtSyncError):
     """Raised when management identity authentication fails."""
 
 
+class MgmtIdentityRefusedError(MgmtSyncError):
+    """The Server answered and does not accept this Agent: it was removed there, or its access was withdrawn."""
+
+
 class MgmtUnavailableError(MgmtSyncError):
     """A read-only request found an unavailable management backend.
 
@@ -696,7 +700,7 @@ def _verify_response_mac(
 def _raise_http_auth_error(code: int, detail: str) -> None:
     text = str(detail or "").lower()
     if code in (401, 403) and "revoked" in text:
-        raise MgmtSyncError(AUTH_REVOKED)
+        raise MgmtIdentityRefusedError(AUTH_REVOKED)
     if code in (401, 403) and ("nonce store full" in text or "nonce_store_full" in text):
         raise MgmtSyncError(AUTH_NONCE_BUSY)
     if code in (401, 403) and "clock differs" in text:
@@ -708,7 +712,7 @@ def _raise_http_auth_error(code: int, detail: str) -> None:
         raise MgmtSyncError(AUTH_CLOCK % (
             " by %d minutes (it is %s)" % (abs(minutes), "ahead" if minutes > 0 else "behind") if minutes else ""))
     if code in (401, 403):
-        raise MgmtSyncError(AUTH_REJECTED)
+        raise MgmtIdentityRefusedError(AUTH_REJECTED)
     raise MgmtSyncError(
         "ERROR:\nServer management request failed (%s).\n\n%s\n\nNo changes were applied."
         % (code, (detail or "").strip() or "request rejected")
@@ -1158,6 +1162,20 @@ def fetch_server_catalog(root: Optional[str] = None) -> dict:
     if terminal:
         print("Server catalog received.", file=sys.stderr, flush=True)
     return catalog
+
+
+def server_accepts_agent(root: Optional[str] = None) -> Optional[bool]:
+    """Whether the Server still knows this Agent; None when it did not say."""
+    try:
+        base = resolve_mgmt_base_url(root)
+        if not base:
+            return None
+        _request_json("GET", base + "/v1/catalog", root=root, timeout=8.0)
+        return True
+    except MgmtIdentityRefusedError:
+        return False
+    except Exception:
+        return None
 
 
 def _pending_web_base(root, expected_epoch, *, require_assigned_hostname=False, require_selector=False, require_prior_selector=False,

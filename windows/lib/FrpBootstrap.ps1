@@ -139,6 +139,10 @@ function Invoke-FrpQualifiedWindowsProductUpdate {
             throw 'ERROR: installed Windows product provenance does not match the verified target.'
         }
         Write-Host 'Product update complete. Identity, ports, services and CA trust preserved.'
+        $installedEngine = Get-FrpInstalledEngineVersion
+        if ($installedEngine -and $result -match '(?m)^FRP_VERSION=(\d+\.\d+\.\d+)' -and $Matches[1] -ne $installedEngine) {
+            Write-Host ("Relay Engine: {0} is installed, this release is qualified with {1}. Next: drlink system update engine" -f $installedEngine, $Matches[1])
+        }
     } catch {
         $_.Exception.Data['DrlinkFailureClass'] = $failureClass
         throw

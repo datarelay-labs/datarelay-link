@@ -222,15 +222,16 @@ frpctl_binary_frp_version() {
 }
 
 frpctl_frp_version() {
-  local fv
-  fv="$(frpctl_read_kv "$(frpctl_path /etc/drlink/version)" FRP_VERSION)"
-  if [[ -n "$fv" ]]; then
-    printf '%s' "$fv"
+  # The version file names the engine of the release; a product update does not install it.
+  local release installed
+  release="$(frpctl_read_kv "$(frpctl_path /etc/drlink/version)" FRP_VERSION)"
+  installed="$(frpctl_binary_frp_version)" || installed=""
+  if [[ -n "$release" && -n "$installed" && "$installed" != "$release" ]]; then
+    printf '%s (this release is qualified with %s; next: sudo drlink system update engine)' "$installed" "$release"
     return 0
   fi
-  fv="$(frpctl_binary_frp_version)" || fv=""
-  if [[ -n "$fv" ]]; then
-    printf '%s' "$fv"
+  if [[ -n "${installed:-$release}" ]]; then
+    printf '%s' "${installed:-$release}"
     return 0
   fi
   printf '%s' "legacy / unknown"

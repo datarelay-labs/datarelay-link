@@ -61,8 +61,8 @@ printf 'PROJECT_VERSION=2.1.0\nFRP_VERSION=0.72.1\n' >"$CTLROOT/etc/drlink/versi
 printf '#!/usr/bin/env bash\nprintf "9.9.9\\n"\n' >"$CTLROOT/usr/local/bin/frpc"
 chmod +x "$CTLROOT/usr/local/bin/frpc"
 "$ROOT/tools/frpctl" system version >"$WORK/version-meta.out"
-grep -qE '^(FRP version     |Relay Engine \(FRP\): )0\.72\.1$' "$WORK/version-meta.out" \
-  || fail "metadata precedence"
+grep -qF 'Relay Engine (FRP): 9.9.9 (this release is qualified with 0.72.1;' "$WORK/version-meta.out" \
+  || fail "installed engine and the engine of the release"
 printf 'PROJECT_VERSION=2.1.0\n' >"$CTLROOT/etc/drlink/version"
 printf '#!/usr/bin/env bash\nprintf "0.69.9\\033[31m\\n"\n' >"$CTLROOT/usr/local/bin/frpc"
 chmod +x "$CTLROOT/usr/local/bin/frpc"

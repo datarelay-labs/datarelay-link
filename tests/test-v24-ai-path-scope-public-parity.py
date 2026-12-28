@@ -838,7 +838,7 @@ configurationBundle:
         self.assertEqual(rc, 0, err)
         messages = "".join(scripted.out)
         self.assertIn("/** means every path", messages)
-        self.assertIn("/srv/** is /srv and everything below it", messages)
+        self.assertIn("/srv is /srv and everything below it, the same as /srv/**", messages)
         self.assertIn("not a valid absolute path", messages)
         self.assertEqual(v24.list_ai_policy_path_scopes(self.plane, "wizard-all"), ["/**"])
         rc, out, err = self._run("show", "ai-identity", "bot")

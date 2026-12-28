@@ -821,7 +821,13 @@ frp_client_installed_project_version() {
 }
 
 frp_client_installed_frp_version() {
+  # The binary says what is installed; the version file names the engine of the release.
   local fv
+  fv="$(frp_parse_binary_version "$(frp_client_path /usr/local/bin/frpc)")"
+  if [[ "$fv" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+    printf '%s' "$fv"
+    return 0
+  fi
   fv="$(frp_client_read_kv "$(frp_client_version_file)" FRP_VERSION)"
   if [[ -n "$fv" ]]; then
     printf '%s' "$fv"
@@ -7716,7 +7722,7 @@ PY
     return 1
   fi
   ident_after="$(frp_identity_label)"
-  frp_after="${FRP_VERSION}"
+  frp_after="$(frp_client_installed_frp_version)"
   rm -f "$(frp_client_path /usr/local/bin/frpctl)" "$(frp_client_path /usr/local/sbin/frpctl)" 2>/dev/null || true
   _FRP_CLIENT_UPGRADE_MUTATION_STARTED=0
   trap - ERR
@@ -7741,6 +7747,7 @@ PY
   else
     echo "FRP version     : ${frp_before} -> ${frp_after}"
   fi
+  frp_note_engine_of_release "$frp_after"
   echo "Agent state     : preserved"
   echo "Management ID   : ${ident_after}"
   if [[ "${_frp_client_relay_restarted:-0}" == "1" ]]; then

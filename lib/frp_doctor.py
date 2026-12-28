@@ -1632,6 +1632,8 @@ def check_versions(report, paths, facts):
         report.add('frp_version', NOT_APPLICABLE, 'no FRP binary to version-check', '', '', 'installation')
         return
     ver = parse_binary_version(paths, bin_path)
+    if ver != 'unknown':
+        report.frp_version = ver
     if not paths.is_file(bin_path):
         report.add('frp_version', FAIL, 'FRP binary is missing', bin_path, _recovery_for_role(role, 'frp'), 'installation')
     elif ver != pinned:
@@ -3878,6 +3880,7 @@ def check_client(report, paths, facts, skip_network):
     )
 
     net = (facts.get('network') or {}).get('allocator_healthz')
+    ask_server = net is None
     try:
         proxy = customer_proxy(paths)
     except ValueError as exc:
@@ -3892,6 +3895,15 @@ def check_client(report, paths, facts, skip_network):
         report.add('allocator_health', NOT_TESTED, 'allocator HTTPS was not tested', '', '', 'network')
     elif net.get('ok'):
         report.add('allocator_health', PASS, 'allocator GET /healthz succeeded with the trusted CA', net.get('detail') or '', '', 'network')
+        import drlink_mgmt_sync
+        accepted = drlink_mgmt_sync.server_accepts_agent(paths.root or None) if ask_server else None
+        if accepted:
+            report.add('server_registration', PASS, 'the Server accepts this Agent', '', '', 'network')
+        elif accepted is False:
+            report.add('server_registration', FAIL, 'the Server no longer knows this Agent: it was removed there, or its access was withdrawn',
+                       '', 'enroll this host again, or remove the Agent: sudo drlink system uninstall', 'network')
+        elif ask_server:
+            report.add('server_registration', NOT_TESTED, 'the Server did not say whether it accepts this Agent', '', '', 'network')
     else:
         cls = net.get('error_class') or 'unreachable'
         if cls in ('UNKNOWN_CA', 'HOSTNAME_MISMATCH', 'EXPIRED_CERT'):

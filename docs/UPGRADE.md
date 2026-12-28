@@ -42,6 +42,9 @@ system update engine
 ```
 
 The product update and Relay Engine update are separate lifecycle operations.
+A product update keeps the installed engine. When the release is qualified with
+another one, its report and `system version` name both, and
+`system update engine` installs it; `system diagnostics` fails until then.
 Invoking either command authorizes its software changes and any required service
 restart. Active connections may be interrupted. After the update, check
 `show status` and `system diagnostics`; if it fails, preserve the diagnostic

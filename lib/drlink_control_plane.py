@@ -8146,8 +8146,12 @@ class ControlPlane:
 
                 identity = load_agent_identity(self.root) or {}
                 if detect_server_reachable(self, self.root):
+                    import drlink_mgmt_sync
                     from drlink_v24_runtime import _current_runtime_ready
-                    if level == 'Healthy' and runtime.get('runtime_required') is False:
+                    if drlink_mgmt_sync.server_accepts_agent(self.root) is False:
+                        server_line = ('Refused — the Server no longer knows this Agent. Enroll it again, '
+                                       'or remove it here: sudo drlink system uninstall')
+                    elif level == 'Healthy' and runtime.get('runtime_required') is False:
                         server_line = 'Management connected; no enabled relay services'
                     elif level == 'Healthy' and _current_runtime_ready(self.root, '', {}):
                         server_line = 'Connected'

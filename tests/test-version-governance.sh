@@ -473,7 +473,18 @@ EOF
   grep -q "Source HEAD: ${HEAD}" "$out" || fail "head $role"
   grep -q "Relay Engine (FRP): ${FRP_VERSION}" "$out" || fail "engine $role"
   grep -q "Project version" "$out" && fail "legacy project version label still present"
+  # A product update leaves the engine alone: the installed binary counts, not the version file.
+  engine=frps; [[ "$role" == client ]] && engine=frpc
+  mkdir -p "$tree/usr/local/bin"
+  printf '#!/bin/sh\necho 0.61.0\n' >"$tree/usr/local/bin/$engine"
+  chmod 755 "$tree/usr/local/bin/$engine"
+  FRP_CTL_TEST_ROOT="$tree" FRP_DEPLOY_TEST_ROOT="$tree" "$ROOT/tools/drlink" system version >"$out" 2>&1 || fail "older engine $role"
+  grep -qF "Relay Engine (FRP): 0.61.0 (this release is qualified with ${FRP_VERSION}; next: sudo drlink system update engine)" "$out" \
+    || fail "older engine $role: $(cat "$out")"
 done
+note="$(frp_note_engine_of_release 0.61.0)"
+[[ "$note" == *"0.61.0 is installed"*"qualified with ${FRP_VERSION}"*"system update engine"* ]] || fail "engine note: $note"
+[[ -z "$(frp_note_engine_of_release "$FRP_VERSION")$(frp_note_engine_of_release unknown)" ]] || fail "engine note without a difference"
 tree="$WORKDIR/conflict"
 mkdir -p "$tree/etc/drlink" "$tree/etc/frp" "$tree/var/lib/drlink" "$tree/usr/local/lib/drlink"
 cp "$ROOT/lib/frp_version_identity.py" "$tree/usr/local/lib/drlink/"
