@@ -1638,8 +1638,9 @@ phase_enrollment_burst() {
   pq_ssh "$SERVER" "sudo bash -s" >"$OUT/extended/enroll-burst-server.log" 2>&1 <<'EOF'
 set -euo pipefail
 drlink show enrollments | awk 'NR>2 && $1 !~ /^\(/ {print $1}' | sort -u >/tmp/pq-enroll-pre.ids
-drlink set enrollment bulk --count 10 --ttl 1h --label-prefix pq-burst >/tmp/pq-enroll-bulk.txt
-grep -q . /tmp/pq-enroll-bulk.txt
+# The guided command asks its questions on a terminal; its output holds the
+# one-time codes, so it is not kept.
+printf '1\n10\npq-burst\n\n1h\ny\n' | script -qec 'drlink set enrollment bulk' /dev/null >/dev/null
 drlink show enrollments | tee /tmp/pq-enroll-after.txt
 awk 'NR>2 && $1 !~ /^\(/ {print $1}' /tmp/pq-enroll-after.txt | sort -u >/tmp/pq-enroll-post.ids
 comm -13 /tmp/pq-enroll-pre.ids /tmp/pq-enroll-post.ids >/tmp/pq-enroll-new.ids
