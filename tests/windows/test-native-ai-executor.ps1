@@ -73,7 +73,10 @@ try {
             $stderrCommand = 'cmd.exe /d /c "echo first 1>&2 & echo second 1>&2" 2>&1; Write-Output after'
             $result=Invoke-FrpNativeAiJob (Job 'exec' @{command=$stderrCommand}) $profile
             Assert-FrpEqual 0 $result.exit_status ('redirected native stderr exit: '+$result.stderr)
-            Assert-FrpTrue ($result.stdout -match 'first[\s\S]*second[\s\S]*after') 'redirected native stderr does not stop later commands'
+            $shown=' (stdout: '+$result.stdout+' | stderr: '+$result.stderr+')'
+            Assert-FrpTrue ($result.stdout -match 'after') ('redirected native stderr does not stop later commands'+$shown)
+            # Windows PowerShell itself decides on which stream it shows the merged lines.
+            foreach ($text in @('first','second')) { Assert-FrpTrue (($result.stdout+$result.stderr) -match $text) ('redirected native stderr is kept: '+$text+$shown) }
         } finally { [Console]::InputEncoding=$savedEncoding }
         $expired=Job 'write_file' @{path=$path;content='late'}
         $expired.deadline_at=[DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o')
