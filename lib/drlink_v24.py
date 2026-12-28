@@ -2934,9 +2934,10 @@ def ensure_policy_mode(plane_db, family: str, mode: Optional[str], *, oneshot: b
         raise ControlPlaneError(
             "ERROR:\n%s is already configured in %s mode.\n\n"
             "The requested command specifies %s.\n\n"
-            "Reset the %s policy before configuring a different mode.\n\n"
+            "Reset the %s policy before configuring a different mode.\n"
+            "The reset removes its Rules: sudo drlink unset %s-access policy\n\n"
             "No changes were applied."
-            % (title, pol["mode"].upper(), wanted.upper(), title)
+            % (title, pol["mode"].upper(), wanted.upper(), title, plane)
         )
     return pol["mode"]
 

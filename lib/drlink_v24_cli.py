@@ -1801,7 +1801,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             if operation == "start":
                 if publication == "port":
                     result = web_publication.start_move_to_port(plane, owner, name)
-                    text = "%s keeps working at https://%s. The Agent is opening Port %s.\n" % (
+                    text = "%s keeps working at %s. The Agent is opening Port %s.\n" % (
                         result["name"], result["hostname"], result.get("port") or "(pending)")
                     text += "Check show managed-host %s remote-services moves, then finish or cancel.\n" % host_selector
                 else:

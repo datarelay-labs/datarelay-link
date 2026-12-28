@@ -391,8 +391,12 @@ class FullControlRuntimeTests(unittest.TestCase):
             ps=full.execute_file_action("list_processes",{},self.patterns)
             self.assertGreater(ps["count"],0)
             self.assertLessEqual(ps["count"],200)
-        self.assertEqual([c.args[0] for c in launch.call_args_list],
-                         [[str(binary),"--file-worker-v1"]]*4+[["ps","-eo","pid,user,comm"]])
+        # Root hands the opened program to the account; another user starts its own one by name.
+        program="/proc/self/fd/" if os.geteuid()==0 else str(binary)
+        started=[c.args[0] for c in launch.call_args_list]
+        self.assertTrue(all(argv[0].startswith(program) for argv in started[:4]),started)
+        self.assertEqual([argv[1:] for argv in started[:4]]+started[4:],
+                         [["--file-worker-v1"]]*4+[["ps","-eo","pid,user,comm"]])
         after = runtime_metrics_snapshot()
         self.assertEqual(after["file_worker_native_binary"] - before["file_worker_native_binary"], 4)
         self.assertEqual(after["file_worker_direct_ps"] - before["file_worker_direct_ps"], 1)

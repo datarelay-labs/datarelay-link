@@ -306,7 +306,7 @@ def _finish_on_port(plane, client_id, state, verify) -> dict:
         raise ControlPlaneError("The move of Remote Service %s to a Port is being cancelled; the Agent is removing the Port" % state["name"])
     seen = (verify or verify_port)(plane, state)
     if seen["state"] != drlink_web_check.VERIFIED:
-        raise ControlPlaneError("https://%s stays, because Port %s is not verified yet.\n%s%s\n\nNo changes were applied." % (
+        raise ControlPlaneError("%s stays, because Port %s is not verified yet.\n%s%s\n\nNo changes were applied." % (
             state["hostname"], state["port"], seen["detail"], "\n" + seen["advice"] if seen.get("advice") else ""))
 
     def write():

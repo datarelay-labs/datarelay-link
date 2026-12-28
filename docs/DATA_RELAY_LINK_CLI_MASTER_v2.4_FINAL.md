@@ -1075,6 +1075,7 @@ Remote Access is already configured in BLACKLIST mode.
 The requested command specifies WHITELIST.
 
 Reset the Remote Access policy before configuring a different mode.
+The reset removes its Rules: sudo drlink unset remote-access policy
 
 No changes were applied.
 ```
