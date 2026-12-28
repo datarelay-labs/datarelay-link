@@ -267,7 +267,7 @@ esac''')
                 script = zt._entry_posix_runtime_setup() + r'''
 entry_os=Darwin
 uname() { [[ "$1" != -m ]] || echo arm64; }
-stat() { command stat -c '%u %a' "${@: -1}"; }
+stat() { command stat -c '%u %a' "${@: -1}" 2>/dev/null || command stat -f '%u %Lp' "${@: -1}"; }
 shasum() { echo "''' + zt.MACOS_RUNTIME_SHA256 + r'''  archive"; }
 curl() { :; }
 tar() { cp -R "$TEST_ROOT/fresh/python" "${@: -1}/"; }

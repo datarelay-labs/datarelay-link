@@ -172,7 +172,8 @@ class EntryApproval(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             _, entry = entry_command.find(result.stdout, host, platform)
             self.assertNotIn("bt1.", result.stdout)
-            self.assertNotIn("/i/", result.stdout)
+            # The path of the former address; the key pin of the command can hold "/i/" by chance.
+            self.assertNotRegex(result.stdout, r"https?://[^/\s]+/i/")
             locator = entry["locator"]
             self.assertEqual(self.a._entry_active_ticket(locator)[0]["entry_approval"]["platform"],platform)
         # Windows entry is selected by issuance rather than query/user agent.
