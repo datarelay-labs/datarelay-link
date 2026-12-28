@@ -22,7 +22,7 @@ PROFILE_PATHS = {
     "windows": (
         "dist/bootstrap-client.ps1",
         "windows/install-client.ps1",
-        "third_party/frp/v0.72.1/binaries/frp_0.72.1_windows_amd64.zip",
+        "third_party/frp/v0.72.1/binaries/frp_0.72.1_windows_amd64_client.zip",
     ),
     "macos": (
         "dist/bootstrap-client.sh",

@@ -25,11 +25,11 @@ function Get-FrpSmokePython {
 }
 
 $ver = Get-FrpUpstreamVersion
-$zipPath = [System.IO.Path]::Combine($RepoRoot, 'third_party', 'frp', "v$ver", 'binaries', "frp_${ver}_windows_amd64.zip")
+$zipPath = [System.IO.Path]::Combine($RepoRoot, 'third_party', 'frp', "v$ver", 'binaries', "frp_${ver}_windows_amd64_client.zip")
 if (-not (Test-Path -LiteralPath $zipPath)) {
     throw "qualified Windows FRP zip missing: $zipPath"
 }
-$artifactPath = "/artifacts/frp/$ver/frp_${ver}_windows_amd64.zip"
+$artifactPath = "/artifacts/frp/$ver/frp_${ver}_windows_amd64_client.zip"
 
 $tempRoot = [System.IO.Path]::GetTempPath().TrimEnd('\', '/')
 $clientRoot = $env:FRP_WINDOWS_ROOT

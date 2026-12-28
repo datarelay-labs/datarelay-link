@@ -254,7 +254,7 @@ function Get-FrpWindowsAmd64Sha256 {
     if ($env:FRP_SHA256_WINDOWS_AMD64 -and $env:FRP_SHA256_WINDOWS_AMD64.Trim().Length -gt 0) {
         return $env:FRP_SHA256_WINDOWS_AMD64.Trim().ToLowerInvariant()
     }
-    return 'a84999c49c57a6a984b294b569b4432529a526d3772e213da21eb8a2802f4e25'
+    return 'c48ac9352585a8c5ce625aefcbf0a3f566fc5c7b9ded36c287035df1d05aa717'
 }
 
 function Get-FrpWindowsAmd64Url {
@@ -302,7 +302,7 @@ No changes were applied.
     if ($allocator -match '^https://') {
         $uri = [Uri]$allocator
         $origin = '{0}://{1}' -f $uri.Scheme, $uri.Authority
-        return "$origin/artifacts/frp/$ver/frp_${ver}_windows_amd64.zip"
+        return "$origin/artifacts/frp/$ver/frp_${ver}_windows_amd64_client.zip"
     }
     throw @"
 ERROR:

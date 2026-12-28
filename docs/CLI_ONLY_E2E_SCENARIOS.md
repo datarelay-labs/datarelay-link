@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `e1fcdc9966992e2efc8dd5a7f3e1b8d98b118761599bf538871941f2e5c54704`
+> **Canonical Full User E2E SHA256:** `5a012b3561df8814d81cf9f94da0b463a6db255a02f44463f0ead20938d8b5a0`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **2026-12-24 execution revision:** [Runbook](FULL_USER_E2E_RUNBOOK.md) and [complete execution matrix](CLI_E2E_EXECUTION_MATRIX.md) govern new runs; 359 criterion groups retain all 102 original IDs. For all CLI features, complete the companion ledger as well. Keep actual AI/MCP acceptance separate.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
@@ -266,7 +266,7 @@ External client verification:
 For v2.4, do not use an EOF-response protocol that requires client write-half-close preservation as the required Custom TCP acceptance client. The pinned official FRP 0.72.1 does not support that response-after-EOF semantic through its TCP proxy:
 
 ~~~text
-CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0
+CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1
 ~~~
 
 This is a scoped transport limitation, not a waiver of the mandatory ordinary Custom TCP real-traffic test above.
@@ -1512,7 +1512,7 @@ Exercise long-lived connections, normal close, abrupt close, one-way silence, an
 Half-close remains mandatory on any release surface that claims it. For v2.4 Custom TCP, the response-after-EOF write-half-close subcase is NOT_APPLICABLE by explicit product contract because the pinned official FRP 0.72.1 TCP proxy does not preserve that semantic.
 
 ~~~text
-CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0
+CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1
 CUSTOM_TCP_HALF_CLOSE_E2E=NOT_APPLICABLE
 ~~~
 

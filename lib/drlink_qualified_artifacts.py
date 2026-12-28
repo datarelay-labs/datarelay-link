@@ -38,8 +38,8 @@ SUPPORTED = (
      "3e871c34999cc25a20078fe3ccd3e58c6bdd339abe7a07320c5431cb08f0ce2d"),
     ("darwin", "arm64", "frp_0.72.1_darwin_arm64.tar.gz",
      "05b04f1b23ada78c1bd683f510914e4631e8726a3c069a2ab0327600b0aea6cc"),
-    ("windows", "amd64", "frp_0.72.1_windows_amd64.zip",
-     "a84999c49c57a6a984b294b569b4432529a526d3772e213da21eb8a2802f4e25"),
+    ("windows", "amd64", "frp_0.72.1_windows_amd64_client.zip",
+     "c48ac9352585a8c5ce625aefcbf0a3f566fc5c7b9ded36c287035df1d05aa717"),
 )
 
 _SAFE_REL = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")

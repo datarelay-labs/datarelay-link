@@ -116,7 +116,7 @@ DARWIN="${FRP_NEW_SHA256_DARWIN_ARM64:-}"
 WINDOWS="${FRP_NEW_SHA256_WINDOWS_AMD64:-}"
 if [[ ! "$DARWIN" =~ ^[0-9a-f]{64}$ || ! "$WINDOWS" =~ ^[0-9a-f]{64}$ ]]; then
   echo "ERROR: the compatibility report covers Linux only. Set FRP_NEW_SHA256_DARWIN_ARM64 and" >&2
-  echo "FRP_NEW_SHA256_WINDOWS_AMD64 to the digests of the macOS and Windows archives of FRP $VERSION as well." >&2
+  echo "FRP_NEW_SHA256_WINDOWS_AMD64 to the digests of the macOS archive of FRP $VERSION and of the archive that scripts/build-frp-windows-client-archive.py makes as well." >&2
   exit 2
 fi
 

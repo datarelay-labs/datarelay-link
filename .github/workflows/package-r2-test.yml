@@ -91,7 +91,7 @@ jobs:
             third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_amd64.tar.gz \
             third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_arm64.tar.gz \
             third_party/frp/v0.72.1/binaries/frp_0.72.1_darwin_arm64.tar.gz \
-            third_party/frp/v0.72.1/binaries/frp_0.72.1_windows_amd64.zip \
+            third_party/frp/v0.72.1/binaries/frp_0.72.1_windows_amd64_client.zip \
             third_party/frp/v0.72.1/source/frp-e5b06c767f624883bfde83313ff244100d73630b.tar.gz \
             r2-package-runtime/macos-python-runtime.tar.gz
           digest="$(sha256sum "$manifest" | awk '{print $1}')"

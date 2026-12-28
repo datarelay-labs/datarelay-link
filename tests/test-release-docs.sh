@@ -278,7 +278,7 @@ half_close_docs=(
   docs/RELEASE_CHECKLIST.md
 )
 for half_close_doc in "${half_close_docs[@]}"; do
-  grep -q 'CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0' "$half_close_doc" \
+  grep -q 'CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1' "$half_close_doc" \
     || fail "Custom TCP half-close limitation missing from $half_close_doc"
 done
 grep -q 'CUSTOM_TCP_HALF_CLOSE_E2E=NOT_APPLICABLE' docs/FULL_USER_E2E_SCENARIOS.md \

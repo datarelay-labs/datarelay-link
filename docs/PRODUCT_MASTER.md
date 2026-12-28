@@ -258,7 +258,7 @@ Custom TCP remains supported for ordinary bidirectional TCP application traffic 
 The pinned official Relay Engine, FRP 0.72.1, does not preserve that EOF-driven response through a plain TCP proxy, and Data Relay Link does not fork or patch upstream FRP for this release.
 
 ```text
-CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0
+CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1
 ```
 
 Protocols that require response-after-EOF half-close semantics are outside the v2.4 Custom TCP support contract. This limitation does not waive real bidirectional Custom TCP traffic, normal close, abrupt disconnect/recovery, endpoint stability, or other applicable release tests.

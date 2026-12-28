@@ -4,7 +4,7 @@ Supported OS: **Windows 10 / 11 / Server 2019+** (amd64), Windows PowerShell **5
 
 This client reuses the existing Data Relay Link allocator protocol (bootstrap redeem, enroll, CA pin, PBKDF2 token wrap, ECDSA management identity). It does **not** introduce a Windows-only enrollment API.
 
-FRP pin: **0.72.1** Windows amd64 (`frp_0.72.1_windows_amd64.zip`).
+FRP pin: **0.72.1** Windows amd64 (`frp_0.72.1_windows_amd64_client.zip`: the unchanged `frpc.exe` of the official archive, without the server program).
 
 ## Planned Native Runtime lifecycle improvement (NRA)
 

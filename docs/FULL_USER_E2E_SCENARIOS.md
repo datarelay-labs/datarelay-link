@@ -1467,7 +1467,7 @@ External client verification:
 For v2.4, do not use an EOF-response protocol that requires client write-half-close preservation as the required Custom TCP acceptance client. The pinned official FRP 0.72.1 does not support that response-after-EOF semantic through its TCP proxy:
 
 ~~~text
-CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0
+CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1
 ~~~
 
 This is a scoped transport limitation, not a waiver of the mandatory ordinary Custom TCP real-traffic test above.
@@ -2789,7 +2789,7 @@ Exercise long-lived connections, normal close, abrupt close, one-way silence, an
 Half-close remains mandatory on any release surface that claims it. For v2.4 Custom TCP, the response-after-EOF write-half-close subcase is NOT_APPLICABLE by explicit product contract because the pinned official FRP 0.72.1 TCP proxy does not preserve that semantic.
 
 ~~~text
-CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0
+CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1
 CUSTOM_TCP_HALF_CLOSE_E2E=NOT_APPLICABLE
 ~~~
 

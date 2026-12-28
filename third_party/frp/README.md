@@ -25,6 +25,18 @@ HTTPS proxy through `net/http`.
 Take the next FRP release that is built with Go 1.26.12 or later when it is out. Check these entries again before a
 change turns on an HTTP virtual host, the dashboard or the SSH gateway of `frps`.
 
+## The archive for Windows Agents
+
+A Windows Agent runs `frpc.exe` only. `frp_0.72.1_windows_amd64_client.zip` holds that program and the license, byte for byte as
+in the official archive, and leaves out the server program and the samples. `scripts/build-frp-windows-client-archive.py` makes
+it, and `QUALIFICATION.json` names the official archive and the digest of `frpc.exe`.
+
+The complete official archive cannot be installed on a Windows host with current antivirus definitions: on December 28, 2026
+Microsoft Defender (1.467.201.0) reported `Trojan:Win32/Kepavll!rfn` for the archives of 0.71.1 and 0.72.1 and for the
+`frps.exe` of 0.71.0, and nothing for any `frpc.exe`. Data Relay Link never changes Defender settings. If a host reports the
+Agent's `frpc.exe`, compare its SHA256 with `QUALIFICATION.json`, report a false positive to Microsoft, and leave the exception
+to the administrator of that host.
+
 ## Changes
 
 Do not modify files under `v0.72.1/` except qualification metadata.

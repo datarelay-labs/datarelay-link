@@ -2,7 +2,7 @@
 """Hermetic HTTPS fixture serving the vendored Windows FRP zip.
 
 Exercises the qualified server-local artifact contract:
-  https://<origin>/artifacts/frp/<ver>/frp_<ver>_windows_amd64.zip
+  https://<origin>/artifacts/frp/<ver>/frp_<ver>_windows_amd64_client.zip
 
 Does not change product download semantics; CI smoke pins the ephemeral CA
 and points FRP_ALLOCATOR_URL at this loopback origin.
@@ -23,7 +23,7 @@ import frp_pki  # noqa: E402
 
 def _default_zip(ver: str) -> Path:
     return ROOT / "third_party" / "frp" / ("v" + ver) / "binaries" / (
-        "frp_%s_windows_amd64.zip" % ver
+        "frp_%s_windows_amd64_client.zip" % ver
     )
 
 
