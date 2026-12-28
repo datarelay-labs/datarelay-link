@@ -44,7 +44,7 @@ drlink_online_install() (
       fail "SHA256 mismatch: $rel"
   }
   core_rel='dist/bootstrap-server-core.tar'
-  core_sha='54916f7b5bb74de248f44a077916dfc1d0abd99d4b68a13a7ebc417c41615224'; core_size='15534080'
+  core_sha='da0d4477ddf5e075b7f19dc77e845902874e6b921bd2db6e6ea49723721016fa'; core_size='15534080'
   rows=(
     "lib/native/aarch64-unknown-linux-gnu/drlink-egress-worker|4c2d7e6a00ab6fb8ab9d70156f4033fae960f4423b6ed198f662f580273e6b06|1084608"
     "lib/native/aarch64-unknown-linux-gnu/drlink-relay|554aa3c49fcbb4c8f284fdf7420e957149f484d6e7b1f9a651399f592fbd50fa|2705256"
@@ -57,7 +57,7 @@ drlink_online_install() (
     "third_party/frp/v0.72.1/binaries/frp_0.72.1_darwin_arm64.tar.gz|05b04f1b23ada78c1bd683f510914e4631e8726a3c069a2ab0327600b0aea6cc|13219871"
     "third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_amd64.tar.gz|2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394|14564462"
     "third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_arm64.tar.gz|3e871c34999cc25a20078fe3ccd3e58c6bdd339abe7a07320c5431cb08f0ce2d|12931461"
-    "third_party/frp/v0.72.1/binaries/frp_0.72.1_windows_amd64.zip|a84999c49c57a6a984b294b569b4432529a526d3772e213da21eb8a2802f4e25|14477457"
+    "third_party/frp/v0.72.1/binaries/frp_0.72.1_windows_amd64_client.zip|c48ac9352585a8c5ce625aefcbf0a3f566fc5c7b9ded36c287035df1d05aa717|6538212"
   )
   echo "Data Relay Link Server online installation: $(uname -m), $ref"
   fetch "$core_rel" "$core_sha" "$core_size" "$work/core.tar"
@@ -99,11 +99,11 @@ drlink_online_install() (
     done
     cat "$work/core/part-$index"
   } >"$bundle" || fail 'Installer reconstruction failed.'
-  printf '%s  %s\n' 'a7daa466d1e3e96c9cfb85d6c512ec75a68341639cf8638554bdb031b83af2a5' "$bundle" | sha256sum --check --status ||
+  printf '%s  %s\n' 'de4f66f452d6e6a5f952c3c78407e244bdbb6f4d78802265969132a5a0c09146' "$bundle" | sha256sum --check --status ||
     fail 'Reconstructed installer differs from the qualified offline bundle.'
   echo 'Installer verified. Starting installation...'
   export FRP_EXPECTED_SOURCE_REF="$ref"
-  export FRP_BUNDLE_SHA256='a7daa466d1e3e96c9cfb85d6c512ec75a68341639cf8638554bdb031b83af2a5'
+  export FRP_BUNDLE_SHA256='de4f66f452d6e6a5f952c3c78407e244bdbb6f4d78802265969132a5a0c09146'
   bash "$bundle" "$@"
 )
 drlink_online_install "$@"
