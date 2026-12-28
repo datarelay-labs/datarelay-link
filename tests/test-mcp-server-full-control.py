@@ -67,6 +67,55 @@ class FullControlRuntimeTests(unittest.TestCase):
         return result
 
     @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'the worker becomes another account only from root')
+    def test_file_worker_of_an_account_without_access_to_the_program_directory(self):
+        # Installed directories are 0750 on a Server and can be 0700 on an Agent.
+        import shutil
+        lib=Path(full.__file__).resolve().parent
+        closed=self.root/'closed';closed.mkdir(mode=0o700)
+        for source in lib.glob('*.py'):
+            shutil.copy(source,closed)
+        shutil.copytree(lib/'native',closed/'native')
+        work=self.root/'account-work';work.mkdir();(work/'in.txt').write_text('fixture\n')
+        nobody=pwd.getpwnam('nobody')
+        for path in (work,work/'in.txt'):
+            os.chown(path,nobody.pw_uid,nobody.pw_gid)
+        for parent in self.root.resolve().parents:
+            if not parent.stat().st_mode & 0o001:
+                self.skipTest('%s is closed to other accounts' % parent)
+        self.root.chmod(0o711)
+        code="""if True:
+            import sys;sys.path.insert(0,sys.argv[1])
+            import json,os,pwd;import drlink_mcp_full_control as full
+            work=sys.argv[2];entry=pwd.getpwnam('nobody')
+            account=full.Account('nobody',entry.pw_uid,entry.pw_gid,'/',(work,'/etc'),work)
+            out={}
+            def run(name,action,path='',**more):
+                try:out[name]=full.execute_account_file_action(account,action,dict(path=path,**more),[work+'/**','/etc/**'])
+                except Exception as exc:out[name]='%s: %s' % (type(exc).__name__,exc)
+            for kind in ('native','python'):
+                binary=full._native_file_worker()
+                if kind=='native' and binary is None:continue
+                if kind=='python':full._native_file_worker=lambda:None
+                run(kind+' read','read_file',work+'/in.txt')
+                run(kind+' write','write_file',work+'/'+kind,content='x')
+                run(kind+' secret','read_file','/etc/shadow')
+                run(kind+' ps','list_processes')
+                info=os.stat(work+'/'+kind);out[kind+' owner']=[info.st_uid,info.st_gid]
+            print(json.dumps(out))"""
+        ran=subprocess.run([sys.executable,'-I','-c',code,str(closed),str(work)],capture_output=True,text=True,timeout=120,
+                           env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin'})
+        self.assertEqual(ran.returncode,0,ran.stderr[-1500:])
+        out=json.loads(ran.stdout)
+        kinds=[k for k in ('native','python') if k+' read' in out]
+        self.assertIn('python',kinds)
+        for kind in kinds:
+            self.assertEqual(base64.b64decode(out[kind+' read']['content_b64']),b'fixture\n',out)
+            self.assertEqual(out[kind+' owner'],[nobody.pw_uid,nobody.pw_gid],out)
+            self.assertIn('Denied',str(out[kind+' secret']),out)
+            self.assertIsInstance(out[kind+' ps'],dict,out)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
                          'UEI protected native Agent state requires local root fixture')
     def test_uei_protected_agent_approval_persistence(self):
         import copy

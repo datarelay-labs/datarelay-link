@@ -977,7 +977,7 @@ class AgentLoop:
         if (not isinstance(grant,dict) or set(grant)!=keys or type(grant['version']) is not int
                 or grant['version']!=1 or type(grant['epoch']) is not int or grant['epoch']<1
                 or any(not isinstance(grant[k],str) or not grant[k] for k in ('principal','endpoint','client','enrollment'))
-                or job.get('capability') not in full.FILE_ACTIONS | {'exec'}):
+                or job.get('capability') not in full.FILE_ACTIONS | {'exec','get_system_info'}):
             raise ControlPlaneError('Missing or unsupported account-bound grant')
         if any(not isinstance(job.get(k),str) or not job[k] or grant.get(g)!=job[k]
                for k,g in (('id','job_id'),('attempt_id','attempt_id'),('claim_token','claim_token'),('deadline_at','deadline_at'),('capability','capability'))):

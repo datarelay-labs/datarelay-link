@@ -852,7 +852,7 @@ class RealManagedHostExecutorTests(unittest.TestCase):
             with patch.object(full,'LIBRARY',Path(self.agent_b_tmp)):
                 read=self._call('read_file',path=str(path))
                 self.assertFalse(read.get('isError'),read)
-                self.assertIn('fixture',self._text(read))
+                self.assertIn(base64.b64encode(path.read_bytes()).decode(),self._text(read))
                 self.assertFalse(self._call('list_processes').get('isError'))
                 self.assertTrue(self._call('read_file',path='/etc/hostname').get('isError'))
             self.assertFalse(self._call('upload_file',path=str(self.agent_a_root/'uploaded'),content='upload').get('isError'))

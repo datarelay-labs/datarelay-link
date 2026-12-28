@@ -1366,9 +1366,18 @@ def _while_authorized(proc, authority_check):
 def _capture_file_worker(argv, account, encoded, timeout=35, authority_deadline=None, authority_check=None):
     options=account.launch_options()
     timeout=_worker_time_left(timeout,authority_deadline)
-    proc = subprocess.Popen(argv,cwd="/",env=account.environment(),
-                            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                            start_new_session=True,close_fds=True,**options)
+    held=None
+    if options and argv[0].startswith("/"):
+        # The account has no access to the directories of the installed programs, so it starts the opened file.
+        held=os.open(argv[0],os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        argv=["/proc/self/fd/%d" % held,*argv[1:]]
+    try:
+        proc = subprocess.Popen(argv,cwd="/",env=account.environment(),
+                                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                                start_new_session=True,close_fds=True,pass_fds=() if held is None else (held,),**options)
+    finally:
+        if held is not None:
+            os.close(held)
     with _while_authorized(proc,authority_check):
         native = capture_process(proc,input_data=encoded,timeout_seconds=timeout,
                                  stdout_limit=2*WINDOW,stderr_limit=0)
@@ -1468,10 +1477,13 @@ def execute_account_file_action(account: Account, action: str, arguments: dict, 
         record_file_worker_path("python_unavailable")
     options=account.launch_options()
     timeout=_worker_time_left(timeout,authority_deadline)
-    proc = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "--file-worker"],
+    # The account has no access to the directories of the installed programs: the
+    # worker loads them as root and becomes the account before it reads the request.
+    become = [str(options["user"]), str(options["group"]), *map(str, options["extra_groups"])] if options else []
+    proc = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "--file-worker", *become],
                             cwd="/", env=account.environment(), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            start_new_session=True, close_fds=True, **options)
+                            start_new_session=True, close_fds=True)
     with _while_authorized(proc, authority_check):
         native = capture_process(
             proc, input_data=encoded, timeout_seconds=timeout,
@@ -1504,9 +1516,28 @@ def execute_account_file_action(account: Account, action: str, arguments: dict, 
     return response["payload"]
 
 
+def _become_account(uid: int, gid: int, groups: list[int]) -> None:
+    """Give up root for good; everything the worker still needs from the installed programs is loaded."""
+    open_native_file_ops()
+    os.setgroups(groups)
+    os.setgid(gid)
+    os.setuid(uid)
+    if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (uid, uid, gid, gid):
+        raise SystemExit(3)
+    if uid:
+        try:
+            os.setuid(0)
+        except PermissionError:
+            return
+        raise SystemExit(3)
+
+
 def main() -> int:
-    if sys.argv[1:] != ["--file-worker"]:
+    if sys.argv[1:2] != ["--file-worker"] or len(sys.argv) == 3 or not all(v.isdigit() for v in sys.argv[2:]):
         return 2
+    if sys.argv[2:]:
+        uid, gid, *groups = map(int, sys.argv[2:])
+        _become_account(uid, gid, groups)
     try:
         raw = sys.stdin.buffer.read(2 * WINDOW + 1)
         if len(raw) > 2 * WINDOW:
