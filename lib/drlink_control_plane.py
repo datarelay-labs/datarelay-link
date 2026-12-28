@@ -380,7 +380,7 @@ AI_CAPABILITIES = (
     "list_processes",
 )
 FILE_CAPABILITIES = frozenset({"read_file", "write_file", "delete_file", "upload_file", "download_file"})
-UEI_FILE_CAPABILITIES = FILE_CAPABILITIES | {"list_processes"}
+UEI_FILE_CAPABILITIES = FILE_CAPABILITIES | {"list_processes", "get_system_info"}
 UEI_SHORT_CAPABILITIES = UEI_FILE_CAPABILITIES | {"exec"}
 UEI_WORKERS = frozenset({"file-v1", "native-short-v1", "native-job-v1"})
 UEI_RUNNING_LEASE_SECONDS = 8

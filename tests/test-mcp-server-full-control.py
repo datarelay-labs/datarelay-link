@@ -348,6 +348,17 @@ class FullControlRuntimeTests(unittest.TestCase):
         self.assertEqual(after["file_worker_native_binary"] - before["file_worker_native_binary"], 4)
         self.assertEqual(after["file_worker_direct_ps"] - before["file_worker_direct_ps"], 1)
 
+    def test_a_package_without_the_server_binary_uses_the_python_file_worker(self):
+        target=self.root/"agent-file"
+        with patch.object(full,"LIBRARY",self.root),patch.dict(os.environ,{"DRLINK_TEST_ROOT":""}):
+            self.assertIsNone(full._native_file_worker())
+            full.execute_file_action("write_file",{"path":str(target),"content":"abc"},self.patterns)
+            result=full.execute_file_action("download_file",{"path":str(target)},self.patterns)
+            self.assertEqual(base64.b64decode(result["content_b64"]),b"abc")
+            self.assertGreater(full.execute_file_action("list_processes",{},self.patterns)["count"],0)
+            with self.assertRaises(full.FullControlDenied):
+                full.execute_file_action("read_file",{"path":"/etc/hostname"},self.patterns)
+
     def test_completed_history_does_not_block_subsequent_commands(self):
         with patch.object(full, "MAX_JOBS", 2):
             first = self.completed(self.run_command([sys.executable, "-c", "print('one')"]))

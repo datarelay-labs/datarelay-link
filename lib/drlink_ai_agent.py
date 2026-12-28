@@ -1003,7 +1003,7 @@ class AgentLoop:
                            or self._job_supervisor is None or not self._job_supervisor.owner_watchdog_ready())
                 or (not renewable and 'execution_timeout' in args)):
             raise ControlPlaneError('Account-bound renewable execution not ready or duration changed')
-        if job['capability']!='list_processes' and grant.get('operand')!=args.get('cwd' if command else 'path'):
+        if job['capability'] not in ('list_processes','get_system_info') and grant.get('operand')!=args.get('cwd' if command else 'path'):
             raise ControlPlaneError('Execution path binding changed')
         lease=None
         if command:
@@ -1030,7 +1030,7 @@ class AgentLoop:
             if grant.get('identity')!={'generation':profile['generation'],'account_digest':full.identity_digest(profile['accounts'][name])}:
                 raise ControlPlaneError('Execution approval changed')
             account=full.approved_execution_account(profile,name)
-            if job['capability'] not in ('list_processes','exec') and not posix_execution_path_allowed(args.get('path'),[root.rstrip('/')+'/**' for root in account.roots]):
+            if job['capability'] not in ('list_processes','get_system_info','exec') and not posix_execution_path_allowed(args.get('path'),[root.rstrip('/')+'/**' for root in account.roots]):
                 raise ControlPlaneError('Execution path outside approved account roots')
             # The original immutable hard deadline is distinct from the
             # renewable short authority lease. Neither can extend the other.
@@ -1059,6 +1059,8 @@ class AgentLoop:
                     authority={'job_id':job['id'],'attempt_id':job['attempt_id'],'grant_digest':full.identity_digest(grant)},
                     authority_deadline=deadline,authority_check=current,launch_deadline=min(deadline,lease.deadline),
                     renewable=renewable,lease_deadline=lease.input_deadline)
+        if job['capability']=='get_system_info':
+            return get_system_info()
         if not command:
             with self._file_turn(job['capability'],str(args.get('path') or ''),deadline):
                 return full.execute_account_file_action(account,job['capability'],args,patterns,timeout=min(30,max(.001,deadline-time.monotonic())),

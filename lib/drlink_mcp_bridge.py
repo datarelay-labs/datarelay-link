@@ -576,7 +576,7 @@ def _tool_descriptor(name: str, title: str, desc: str, props: dict, annotations:
     if name in _ACCOUNT_ALIASES:
         input_schema["properties"]["run_as"] = dict(_RUN_AS_SCHEMA, description=
             _RUN_AS_SCHEMA["description"] + " On a Managed Host it must be an account that the AI Access Rule "
-            "names; get_host does not list them, so omit it unless the user gave you the name.")
+            "names; get_host lists those of this AI Identity.")
     return {
         "name": name,
         "title": title,
@@ -1963,7 +1963,8 @@ class MCPBridge:
             return _text_result("Authorization: ALLOW\nDelivery: endpoint unavailable (orphaned)", is_error=True)
         client = self.plane.client_for_endpoint(ep["id"])
         if (client is None or (resolved_id is not None and client["id"] != requested_endpoint)
-                or not self.plane.client_effectively_connected(client)):
+                or not (self.plane.client_effectively_connected(client)
+                        or (name == "get_host" and self.plane.ai_executor_status(client) == "ready"))):
             self.plane.record_ai_activity(
                 principal=principal["name"],
                 endpoint=endpoint,
@@ -2129,7 +2130,7 @@ class MCPBridge:
                 safe.update(audit_status='failed',job_id=job_id,retryable=False)
         if capability not in ('read_file','download_file'):
             safe.pop('content_b64',None)
-        if capability in ('read_file','download_file','list_processes') and result=='ALLOW':
+        if capability in ('read_file','download_file','list_processes','get_system_info') and result=='ALLOW':
             return _structured_result(safe,text=json.dumps(safe,indent=2))
         return _text_result(json.dumps(safe,indent=2),is_error=result!='ALLOW')
 

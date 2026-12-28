@@ -191,7 +191,8 @@ def rule_obstacle(plane, row) -> str:
         return "The Rule is disabled. Next on this Server: sudo drlink set ai-access %s enabled" % row["name"]
     if not expiry.rule_in_effect(row):
         return "The Rule has expired. Next on this Server: sudo drlink set ai-access %s expires never" % row["name"]
-    if v24.effective_policy_result(policy["mode"], policy["enforcement"], True, plane="ai") != "ALLOW":
+    # Without any policy yet, storing the first Rule starts it as a whitelist.
+    if v24.effective_policy_result(policy["mode"] or "whitelist", policy["enforcement"], True, plane="ai") != "ALLOW":
         return "AI Access enforcement is off, which denies everything. Next on this Server: sudo drlink set ai-access enabled"
     return ""
 

@@ -6733,7 +6733,8 @@ def _resolve_ai_execution_grant(
         return {"action": "DENY", "reason_code": code, "account": None,
                 "accounts": sorted(set(choices)), "patterns": [], "winner": None}
     permission = CAP_TO_PERMISSION.get(capability)
-    if not permission or capability in ("get_system_info", "list_hosts", "get_host"):
+    if (not permission or capability in ("list_hosts", "get_host")
+            or (capability == "get_system_info" and approved_profile is None)):
         return deny("UNSUPPORTED_CAPABILITY")
     evaluation = evaluate_ai_access_v24(plane_db, identity=identity, destination=destination,
                                       permission=permission)

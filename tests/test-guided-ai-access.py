@@ -133,6 +133,17 @@ class Flow(Setup):
         self.assertEqual(access._target_step(self.plane, shown)["label"], "Managed Host Group desktops")
         self.assertIn("desktops \u2014 2 host(s) now, 1 Windows", "".join(shown.out))
 
+    def test_a_directory_covers_everything_below_it(self):
+        from drlink_control_plane import windows_path_allowed
+        self.host(C, "win01", platform="windows")
+        target = access._target(access.TARGET_HOST, "win01", "win01", ("object", self.plane.get_object("win01")["id"]))
+        step = lambda answer, **kw: access._paths_step(self.plane, wizard.ScriptedIO([answer]), target, {"file-read"}, **kw)
+        paths = step("C:\\Data, D:/logs/**")
+        self.assertEqual(paths, ["C:\\Data\\**", "D:/logs/**"])
+        self.assertTrue(windows_path_allowed("C:\\Data\\a.txt", paths))
+        self.assertFalse(windows_path_allowed("C:\\Data2\\a.txt", paths))
+        self.assertEqual(step("", ask=True, present=["C:/one.txt"]), ["C:/one.txt"])
+
     def test_review_of_a_disabled_rule_says_that_it_is_not_in_effect(self):
         self.host(A, "test01", profile(account("dev", 1000)))
         self.guided(["1", "3", "1", "2", "1"])
@@ -153,6 +164,11 @@ class Flow(Setup):
                   "execution": dict(access.HOST_DEFAULT), "paths": ["/**"], "job_timeout": None, "enabled": True, "expires": ""}
         text = "\n".join(access._review_lines(self.plane, values, None))
         self.assertIn("Not in effect: AI Access enforcement is off", text)
+        # The first Rule of a Server starts AI Access; the Review must not say that it stays off.
+        self.plane.conn.execute("DELETE FROM access_policies WHERE plane='ai'")
+        text = "\n".join(access._review_lines(self.plane, values, None))
+        self.assertNotIn("Not in effect", text)
+        self.assertRegex(text, r"test01 +Allowed")
 
     def test_all_denied_targets_require_a_separate_confirmation(self):
         self.host(A, "mac", platform="macos")

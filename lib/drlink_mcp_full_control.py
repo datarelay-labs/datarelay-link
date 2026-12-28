@@ -1283,6 +1283,10 @@ def _native_file_worker():
         raise FullControlDenied("Native file worker path must be absolute")
     try:
         fingerprint = _trusted_worker_stat(binary)
+    except FileNotFoundError:
+        # The package of an Agent holds no Server binary: the Python worker does the same work as the same account.
+        return None
+    try:
         if explicit:
             return binary
         for directory in (binary.parent, binary.parent.parent, LIBRARY):

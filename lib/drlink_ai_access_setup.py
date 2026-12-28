@@ -371,8 +371,10 @@ def _paths_step(plane, io, target, capabilities, *, ask=False, present=None) -> 
         _emit(io, "This host does not report approved directories, so the Rule has to name them.")
     raw = _ask_text(io, "Directories, separated by commas", validate=lambda value: _valid_scope(value, bound),
                     default=",".join(present) if present and present != APPROVED_PATHS else None,
-                    help_text="/srv/** is /srv and everything below it. /** means every path.")
-    return v24.parse_ai_paths_field(raw)
+                    help_text="/srv is /srv and everything below it, the same as /srv/**. /** means every path.")
+    # The question asks for directories. A stored path that stands for one file stays as it is.
+    return [item if item in (present or ()) or item.endswith("**") else
+            item.rstrip("/\\") + ("\\**" if "\\" in item else "/**") for item in v24.parse_ai_paths_field(raw)]
 
 
 def _slug(text) -> str:
