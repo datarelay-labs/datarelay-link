@@ -22,6 +22,6 @@
   "linker_version": "0.14.1",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "3f5cf8a3f541d922ddfb574cdb995fa522d2a5d3",
+  "source_head": "1e8c67850956a6709f7ee2d2b5483829d9571672",
   "target": "aarch64-unknown-linux-gnu"
 }
