@@ -306,6 +306,8 @@ PY
     >"$tree/var/lib/drlink/service-profiles.json"
   chmod 600 "$tree/var/lib/drlink/service-profiles.json"
   chmod 700 "$tree/var/log/drlink" "$tree/var/log/drlink/access" "$tree/var/log/drlink/egress"
+  # As the installer does. Where the account exists, the doctor asks for its right to write there.
+  ! id drlink-access >/dev/null 2>&1 || chown drlink-access "$tree/var/log/drlink/access"
   echo '{"schema_version":1,"nonces":{"abc":1}}' >"$tree/var/lib/drlink/mgmt-nonces.json"
   chmod 600 "$tree/var/lib/drlink/mgmt-nonces.json"
 }

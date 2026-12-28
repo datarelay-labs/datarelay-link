@@ -13,7 +13,14 @@ cd "$ROOT"
 umask 022
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+made=()
+cleanup() {
+  local name
+  rm -rf "$work"
+  for name in ${made[@]+"${made[@]}"}; do userdel "$name" 2>/dev/null || true; done
+  for name in ${made[@]+"${made[@]}"}; do groupdel "$name" 2>/dev/null || true; done
+}
+trap cleanup EXIT
 chmod 0755 "$work"
 
 # An installed product belongs to root, and root refuses to run files that another account can change.
@@ -45,7 +52,13 @@ for name in web-relay-dataplane mcp-server-full-control v24-managed-host-long-jo
     egress-runtime-permissions egress-runtime-no-list-permission native-runtime-package-selection \
     native-egress-library-and-enrollment-help; do
   # From here on the tests run the installer. In test mode it leaves out its first step, the accounts of a Server.
-  [[ "$name" != native-egress-library-and-enrollment-help ]] || python3 lib/frp_service_accounts.py ensure server
+  # What it adds is removed at the end, so that the tests after this script find the host as before.
+  if [[ "$name" == native-egress-library-and-enrollment-help ]]; then
+    for account in $(cd lib && python3 -c 'import frp_service_accounts as a; print(*a.SERVER, *a.SERVER_GROUPS)'); do
+      getent passwd "$account" >/dev/null || getent group "$account" >/dev/null || made+=("$account")
+    done
+    python3 lib/frp_service_accounts.py ensure server
+  fi
   echo "=== test-$name (root) ==="
   python3 "tests/test-$name.py" -v >"$work/log" 2>&1 && rc=0 || rc=$?
   skipped="$(grep -E '\.\.\. skipped ' "$work/log" || true)"
