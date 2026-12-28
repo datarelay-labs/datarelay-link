@@ -252,7 +252,7 @@ function Set-FrpAiExecution {
         Write-Host 'ERROR: other accounts can change the Agent folders, so an approval cannot be kept safe. Nothing is approved.'
         return 1
     }
-    Write-Host 'Approved. Check it on the Server: test ai-access'
+    Write-Host 'Approved. Next, on the DRLink Server: sudo drlink set ai-access'
     return 0
 }
 

@@ -67,6 +67,19 @@ class AccountRoleWording(unittest.TestCase):
             finally:
                 plane.close()
 
+    def test_macos_says_that_there_is_nothing_to_approve(self):
+        import drlink_v24_wizard as wizard
+        from drlink_control_plane import ControlPlane
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(wizard.sys, "platform", "darwin"):
+            plane = ControlPlane(directory)
+            try:
+                for action in (None, "status", "configure"):
+                    io = wizard.ScriptedIO([])
+                    self.assertEqual(wizard.run_local_execution_setup(plane, action, io), 0)
+                    self.assertIn("AI commands do not run on macOS hosts", "".join(io.out))
+            finally:
+                plane.close()
+
     def test_system_execution_help_names_the_three_accounts(self):
         entry = _catalog_entry(["system", "execution"])
         detail = entry["detail"].lower()

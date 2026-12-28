@@ -2053,7 +2053,7 @@ def run_local_execution_setup(plane,action=None,io=None):
         asked="status"
     # The status asks nothing: a script or a remote shell without a terminal may read it.
     io=io or (_WIZARD_IO or TtyIO() if asked=="status" else _io())
-    if asked!="status" and sys.platform=="darwin":
+    if sys.platform=="darwin":
         _emit(io,"AI commands do not run on macOS hosts in this version, so there is no account to approve. Its other services are not concerned.")
         return 0
     if asked!="status" and (plane.root not in (None,"","/") or os.geteuid()!=0
