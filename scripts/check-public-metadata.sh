@@ -173,10 +173,22 @@ def classify_path(path: Path) -> str:
         return "soft"
     return "soft"
 
+def ignored_by_git():
+    """What git ignores is never published: build output, for one. Tracked files and new files are not in it."""
+    import subprocess
+    try:
+        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--others", "--ignored", "--exclude-standard"],
+                             capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return set()     # no git tree, so every file is checked
+    return {root / os.fsdecode(name) for name in out.split(b"\0") if name}
+
+
+ignored = ignored_by_git()
 targets = []
 seen = set()
 for path in expand(HARD_GLOBS) + expand(SOFT_GLOBS):
-    if not path.is_file():
+    if not path.is_file() or path in ignored:
         continue
     if any(part in SKIP_DIR_NAMES for part in path.parts) or path == root / "scripts/check-public-metadata.sh":
         continue        # this file lists what is allowed

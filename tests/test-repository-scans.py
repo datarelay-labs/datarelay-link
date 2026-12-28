@@ -88,6 +88,17 @@ class Scans(unittest.TestCase):
                 self.write(rust + path, "address = %s\n" % address)
                 self.assertEqual(self.run_scan("check-public-metadata.sh")[0] == 0, accepted)
                 (self.root / rust / path).unlink()
+        # Build output that git ignores is not published. A new file that git does not know yet may be.
+        self.write(".gitignore", "native/*/target/\n")
+        self.git("init", "-q")
+        self.write("native/drlink-egress/target/debug/a.rlib", "address = %s\n" % FOREIGN)
+        self.assertEqual(self.run_scan("check-public-metadata.sh")[0], 0)
+        self.git("add", "-f", "native/drlink-egress/target/debug/a.rlib")
+        self.assertNotEqual(self.run_scan("check-public-metadata.sh")[0], 0)
+        self.git("rm", "-qf", "native/drlink-egress/target/debug/a.rlib")
+        self.write(rust + "new.rs", "address = %s\n" % FOREIGN)
+        self.assertNotEqual(self.run_scan("check-public-metadata.sh")[0], 0)
+        (self.root / rust / "new.rs").unlink()
         shutil.rmtree(self.root / "server")
         self.assertRegex(self.run_scan("check-public-metadata.sh")[1], "no file matches server/")
 
