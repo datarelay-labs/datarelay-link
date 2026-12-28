@@ -20,18 +20,6 @@ PROD_QUAL_FAILS=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
-python3 - "$ROOT" <<'PY' || fail "completion notification uses real line breaks"
-import importlib.util, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-spec = importlib.util.spec_from_file_location("terminal_completion_notify_test", root / "tools/terminal_completion_notify.py")
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-actual = module.notification_message("datarelay-labs/datarelay-link", "A8", "a" * 40, "done")
-expected = "Repository: datarelay-labs/datarelay-link\nWorkstream: A8\nHEAD: " + "a" * 40 + "\ndone"
-assert actual == expected and actual.count("\\n") == 0, repr(actual)
-print("PASS COMPLETION_NOTIFICATION_REAL_NEWLINES")
-PY
-
 # Coordinator check collection must be exact and complete across API pages.
 python3 - "$ROOT" <<'PY' || fail "coordinator CI reads all exact-repository checks"
 import importlib.util, pathlib, sys

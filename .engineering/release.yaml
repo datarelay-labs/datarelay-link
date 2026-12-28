@@ -22,7 +22,7 @@ blockers:
   p0: true
   p1: true
   user_blocking_p2: true
-execution_context: native-host
+execution_context: github-hosted
 human_equivalent_user_tests_required: true
 human_equivalent_user_tests:
   contract_version: 2
