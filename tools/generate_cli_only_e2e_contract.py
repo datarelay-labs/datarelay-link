@@ -22,7 +22,7 @@ EXCLUDED = {
     "X-008", "X-009", "X-010",
 }
 MIXED = {
-    "U-003", "U-009", "U-013", "A-004", "A-007", "A-009", "A-011",
+    "U-003", "U-009", "U-013", "A-001", "A-004", "A-007", "A-009", "A-011",
     "A-012", "A-016", "S-017", "S-024", "C-015", "P-023", "P-024",
 }
 ID_PATTERN = re.compile(r"^## ((?:U|O|A|S|C|P)-\d{3})\s+[—:-]\s+(.+)$", re.M)
@@ -134,6 +134,8 @@ def patch_section(sid: str, text: str) -> str:
         text = text.replace("For each of Remote Access, Internet Access and AI Access", "For Remote Access and Internet Access")
         text = text.replace("Remote Access, Internet Access and AI Access", "Remote Access and Internet Access")
         text = text.replace("Remote Access, Internet Access, and AI Access", "Remote Access and Internet Access")
+    elif sid == "A-001":
+        text = text.replace(", and that an AI Access Rule whose destination is the group reaches exactly its current members", "")
     elif sid == "U-013":
         text = re.sub(r"(?m)^- AI Identity authentication vs AI Access authorization ambiguity;\n", "", text)
         text = text.replace("AI_TERM=", "PUBLIC_TERM=")

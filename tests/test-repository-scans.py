@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FOREIGN = ".".join(("5", "6", "7", "8"))
+NEXT_TO_DOC_RANGE = ".".join(("192", "0", "3", "0"))
 
 
 class Scans(unittest.TestCase):
@@ -79,6 +80,14 @@ class Scans(unittest.TestCase):
                 self.assertNotEqual(code, 0)
                 self.assertIn("%s:%s" % (path, FOREIGN), text)
                 (self.root / path).unlink()
+        rust = "native/drlink-egress/src/"
+        for path, address, accepted in (("router_tests.rs", "1.1.1.1", True), ("router_source_cases.json", NEXT_TO_DOC_RANGE, True),
+                                        ("router_tests.rs", FOREIGN, False), ("router.rs", "1.1.1.1", False),
+                                        ("router.rs", NEXT_TO_DOC_RANGE, False)):
+            with self.subTest(path=path, address=address):
+                self.write(rust + path, "address = %s\n" % address)
+                self.assertEqual(self.run_scan("check-public-metadata.sh")[0] == 0, accepted)
+                (self.root / rust / path).unlink()
         shutil.rmtree(self.root / "server")
         self.assertRegex(self.run_scan("check-public-metadata.sh")[1], "no file matches server/")
 

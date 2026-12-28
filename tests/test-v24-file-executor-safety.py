@@ -102,6 +102,7 @@ class AgentFileExecutorTests(_TempTree):
         regular_info = regular.stat()
         real_stat = Path.stat
         real_lstat = Path.lstat
+        real_isfile = os.path.isfile
 
         def stale_stat(path, *args, **kwargs):
             return regular_info if path == fifo else real_stat(path, *args, **kwargs)
@@ -109,7 +110,11 @@ class AgentFileExecutorTests(_TempTree):
         def stale_lstat(path, *args, **kwargs):
             return regular_info if path == fifo else real_lstat(path, *args, **kwargs)
 
-        with patch.object(Path, "stat", stale_stat), patch.object(Path, "lstat", stale_lstat):
+        def stale_isfile(path):  # what Path.is_file asks from Python 3.14 on
+            return True if os.fspath(path) == str(fifo) else real_isfile(path)
+
+        with patch.object(Path, "stat", stale_stat), patch.object(Path, "lstat", stale_lstat), \
+                patch.object(os.path, "isfile", stale_isfile):
             finished, outcome = _run_bounded(
                 lambda: agent.read_file(str(fifo), self.patterns()))
         self.assertTrue(finished, "read_file blocked on a FIFO")

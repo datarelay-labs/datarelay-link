@@ -88,10 +88,16 @@ TEST_ONLY_EXAMPLES = tuple(ipaddress.ip_network(n) for n in (
     "8.8.4.4/32", "8.8.8.0/24", "1.1.1.1/32", "9.9.9.9/32", "1.2.3.4/32",
     "93.184.215.0/24", "93.184.216.0/23", "2606:2800:220:1::/64",
 ))
+# Data of the Rust unit tests of the source check: compiled into no shipped program. They also need the
+# addresses just outside a documentation range (192.0.3.x) and the IPv4 reading of 2001:db8:: (32.1.13.184).
+RUST_TEST_DATA = ("native/drlink-egress/src/router_tests.rs", "native/drlink-egress/src/router_source_cases.json")
+RUST_TEST_EXAMPLES = tuple(ipaddress.ip_network(n) for n in ("192.0.3.0/32", "192.0.3.9/32", "32.1.13.184/32"))
 SPECIAL_NETS = tuple(ipaddress.ip_network(n) for n in ("100.64.0.0/10", "198.18.0.0/15", "192.0.0.0/24"))
 
 
 def is_test_example(rel: str, ip) -> bool:
+    if rel in RUST_TEST_DATA:
+        return any(ip in net for net in TEST_ONLY_EXAMPLES + RUST_TEST_EXAMPLES)
     return rel.startswith("tests/") and any(ip in net for net in TEST_ONLY_EXAMPLES)
 
 

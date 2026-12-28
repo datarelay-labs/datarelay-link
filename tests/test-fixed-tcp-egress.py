@@ -576,7 +576,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
         import drlink_v24 as v24
         from drlink_control_plane import ControlPlane
 
-        for network, allowed in (("8.8.8.0/24", True), ("9.9.9.0/24", False)):
+        for network, allowed in (("8.8.8.0/24", True), ("9.9.9.9/32", False)):
             with self.subTest(network=network):
                 plane = ControlPlane(str(self.root))
                 try:

@@ -244,6 +244,7 @@ esac''')
             choices = run('entry_linux_python_package rocky 8; printf " "; entry_linux_python_package rocky 9')
             self.assertEqual(choices.stdout, 'python39 python3')
 
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'Bash required')
     def test_macos_runtime_of_an_earlier_release_is_replaced(self):
         """A higher pin replaces the runtime this product installed, and nothing else."""
         new_python = '#!/bin/bash\n[[ "$*" != *os.rename* ]] || { [[ ! -e "${@: -1}" ]] && exec mv "${@: -2:1}" "${@: -1}"; }\n'

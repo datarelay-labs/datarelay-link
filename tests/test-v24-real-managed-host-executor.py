@@ -505,7 +505,7 @@ class RealManagedHostExecutorTests(unittest.TestCase):
             refused(start(execution_timeout=30),'execution_timeout 30 exceeds effective cap 10 seconds (source: server)','echo marker')
         refused(start(shell='sh'),'invalid job_start arguments','echo marker')
         refused(start(run_as=''),'invalid execution account','echo marker')
-        refused(start(run_as='root'),'No complete account-bound AI Access grant','echo marker')
+        refused(start(run_as='nobody'),'No complete account-bound AI Access grant','echo marker')
         failed,text=start(execution_timeout=30);waiting=json.loads(text)['job_id']
         refused(call('job_input',job_id=waiting,eof=True),'Job has not started','job_input')
         refused(call('job_poll',job_id=waiting,wait_ms=-1),'wait_ms must be a non-negative integer','job_poll')

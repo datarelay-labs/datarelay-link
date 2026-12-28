@@ -44,6 +44,8 @@ for name in web-relay-dataplane mcp-server-full-control v24-managed-host-long-jo
     execution-approval-migration restore-corrupt-current umcp-rust-server approval-account-drift \
     egress-runtime-permissions egress-runtime-no-list-permission native-runtime-package-selection \
     native-egress-library-and-enrollment-help; do
+  # From here on the tests run the installer. In test mode it leaves out its first step, the accounts of a Server.
+  [[ "$name" != native-egress-library-and-enrollment-help ]] || python3 lib/frp_service_accounts.py ensure server
   echo "=== test-$name (root) ==="
   python3 "tests/test-$name.py" -v >"$work/log" 2>&1 && rc=0 || rc=$?
   skipped="$(grep -E '\.\.\. skipped ' "$work/log" || true)"
