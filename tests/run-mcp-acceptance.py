@@ -15,8 +15,8 @@ What counts is fixed here and in docs/performance/MCP_ACCEPTANCE.md, before a ru
   the calls right after an overload included.
 - No measured call is left out. A call that failed or got no answer keeps the time that it took
   and fails its phase. A refusal with a retry time is an answer only while the overload lasts.
-- The callers are AI clients at different addresses, as the frontend reports them. One address may
-  send 120 requests a minute; that protection stays in force and is checked at the end.
+- The callers are several AI Identities at different addresses, as the frontend reports them. One
+  AI Identity may send 600 requests a minute; that limit stays in force and is checked at the end.
 - The time that a command itself runs, and the transfer of large files, are measured apart from
   the overhead of MCP and have no fixed limit.
 """
@@ -50,7 +50,8 @@ LIGHT_BYTES = 1024
 LARGE_BYTES = 1024 * 1024  # the largest file that a tool reads
 SLOW_SECONDS = 2
 REFUSED = ("refused_busy", "refused_rate")
-SOURCE_LIMIT_PER_MINUTE = 120
+IDENTITY_LIMIT_PER_MINUTE = 600
+CALLERS = 10
 
 
 def _runner():
@@ -150,15 +151,21 @@ class Fixture:
         plane = ControlPlane(str(root))
         try:
             self.database = str(Path(plane.db_file).resolve())
-            plane.set_ai_principal(run.IDENTITY, enabled=True)
-            plane.conn.execute("UPDATE ai_principals SET credential_status='active', enabled=1 WHERE name=?",
-                               (run.IDENTITY,))
+            callers = [run.IDENTITY] + ["%s-%d" % (run.IDENTITY, i) for i in range(1, CALLERS)]
+            self.limited = (run.IDENTITY + "-limited", run.IDENTITY + "-neighbour")
+            for name in (*callers, *self.limited):
+                plane.set_ai_principal(name, enabled=True)
+                plane.conn.execute("UPDATE ai_principals SET credential_status='active', enabled=1 WHERE name=?",
+                                   (name,))
             plane.conn.commit()
             v24.set_permission_object(plane, "perf-read-only",
                                       permissions=["host-info", "file-read", "command-exec"], oneshot=True)
-            self.token = plane.rotate_ai_credential(run.IDENTITY)["token"]
+            tokens = {name: plane.rotate_ai_credential(name)["token"] for name in (*callers, *self.limited)}
+            # Every host has the caller whose rule names it.
+            self.tokens = {name: tokens[callers[i % CALLERS]] for i, name in enumerate(self.names)}
+            self.limited = [tokens[name] for name in self.limited]
             with plane.batch():
-                roots, record = run.start_signed_fixtures(root, plane, self.names)
+                roots, record = run.start_signed_fixtures(root, plane, self.names, callers)
         finally:
             plane.close()
         self.files, self.large = {}, {}
@@ -250,7 +257,7 @@ class Fixture:
         finally:
             conn.close()
 
-    def call(self, name, arguments, check, source=None):
+    def call(self, name, arguments, check, source=None, token=None):
         """One tools/call on a connection of its own; {sent, ms, ok, error}."""
         with self._id_lock:
             number = next(self._ids)
@@ -263,7 +270,7 @@ class Fixture:
         error = None
         try:
             status, raw = self._http("POST", "/mcp", body, {
-                "Content-Type": "application/json", "Authorization": "Bearer " + self.token,
+                "Content-Type": "application/json", "Authorization": "Bearer " + (token or self.tokens[arguments["endpoint"]]),
                 "MCP-Protocol-Version": PROTOCOL, "Mcp-Method": "tools/call", "Mcp-Name": name,
                 "X-Forwarded-For": source})
             ended = time.monotonic()
@@ -301,15 +308,20 @@ class Fixture:
             return None if "mcp-acceptance" in json.dumps(result.get("content")) else "wrong_output"
         return self.call("exec", {"endpoint": host, "command": command + " echo mcp-acceptance"}, check)
 
-    def one_address(self):
-        """More requests from one address than it may send in a minute."""
+    def one_identity(self):
+        """More requests of one AI Identity than it may send in a minute, next to another one at the same addresses."""
         def check(result):
             return None
-        rows = [self.call("get_host", {"endpoint": self.hosts[0]}, check, "198.51.100.7")
-                for _ in range(SOURCE_LIMIT_PER_MINUTE + 10)]
-        return {"sent": len(rows), "refused": sum(r["error"] == "refused_rate" for r in rows),
-                "refused_before_the_limit": sum(r["error"] == "refused_rate"
-                                                for r in rows[:SOURCE_LIMIT_PER_MINUTE])}
+
+        def one(i, token):
+            return self.call("get_host", {"endpoint": self.hosts[0]}, check, "198.51.100.%d" % (7 + i % 2), token)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            rows = list(pool.map(lambda i: one(i, self.limited[0]), range(IDENTITY_LIMIT_PER_MINUTE)))
+        after = [one(i, self.limited[0]) for i in range(10)]
+        neighbour = [one(i, self.limited[1]) for i in range(150)]
+        refused = [sum(r["error"] == "refused_rate" for r in part) for part in (rows, after, neighbour)]
+        return {"sent": len(rows) + len(after), "refused_before_the_limit": refused[0], "refused": refused[1],
+                "neighbour_sent": len(neighbour), "neighbour_refused": refused[2]}
 
     def denied(self):
         """A path of another host: denied during the load as well."""
@@ -559,7 +571,7 @@ def measure(args, report):
             row = phase(report, fixture, "file_transfer", calls, began, {"must_not_fail": True})
             row["bytes_each"] = LARGE_BYTES
 
-        report["one_address"] = fixture.one_address()
+        report["one_identity"] = fixture.one_identity()
         report["denied_during_load"] = {"calls": len(denied), "denied": sum(c["ok"] for c in denied)}
         rows = json.loads((fixture.root / "egress-load.json").read_text())
         report["egress"] = {kind: summarize([{"ms": r[2], "ok": r[3] is None, "error": r[3]}
@@ -583,8 +595,9 @@ def measure(args, report):
     result["egress"] = "PASS" if all(r["calls"] and not r["failed"] for r in report["egress"].values()) else "FAIL"
     if "overload" in report["phases"]:
         result["overload"] = "FAIL" if report["phases"]["overload"]["failed_otherwise"] else "PASS"
-    one = report["one_address"]
-    result["address_limit"] = "PASS" if one["refused"] and not one["refused_before_the_limit"] else "FAIL"
+    one = report["one_identity"]
+    result["identity_limit"] = ("PASS" if one["refused"] and not one["refused_before_the_limit"]
+                                and not one["neighbour_refused"] else "FAIL")
     if args.soak:
         # Only an even load shows a leak. The phases of a run differ (overload, large files); there it is a figure.
         result["resources"] = "FAIL" if report["growing"] else "PASS"

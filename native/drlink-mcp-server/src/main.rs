@@ -33,6 +33,14 @@ const PROTOCOL_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT_CAPS_META: &str = "io.modelcontextprotocol/clientCapabilities";
 const INSTRUCTIONS: &str = "Data Relay Link MCP Bridge. Tools operate on authorized Managed Hosts; the Server-self target is optional and separately authorized by AI Access. OAuth authenticates the AI Identity but never grants permissions. DRLink re-evaluates AI Identity and AI Access on each tools/call.";
 
+/// Requests one AI Identity may send in a minute, from all its addresses and tokens together.
+const IDENTITY_LIMIT: u32 = 600;
+/// Requests one address may send in a minute with tokens that are not known to be valid.
+const UNVERIFIED_LIMIT: u32 = 120;
+/// Failed authentications in a minute, of one address and of one token.
+const FAILURE_LIMIT: u32 = 30;
+/// How long a valid token stays known, so that failures of others at its address do not stop it.
+const KNOWN_TOKEN_S: u64 = 3600;
 /// Sources tracked for each purpose.
 const RATE_TABLE_MAX: usize = 4096;
 /// Purpose -> source -> (start of the window, requests in it, its length).
@@ -466,13 +474,80 @@ fn rate_source(source: &str) -> String {
 }
 
 fn rate_limited(state: &AppState, bucket: &str, source: &str, limit: u32, window_s: u64) -> bool {
-    let key = rate_source(source);
-    let now = std::time::SystemTime::now()
+    count(state, bucket, rate_source(source), window_s) > limit
+}
+
+/// The place of a token in the tables. The token itself is not kept; the hash is keyed anew at every start.
+fn token_key(token: &str) -> String {
+    use std::hash::BuildHasher;
+    static KEYS: std::sync::OnceLock<[std::collections::hash_map::RandomState; 2]> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(Default::default);
+    format!("{:016x}{:016x}", keys[0].hash_one(token), keys[1].hash_one(token))
+}
+
+/// What was counted in the running window, without counting.
+fn counted(state: &AppState, bucket: &str, key: &str) -> u32 {
+    let now = unix_seconds();
+    let Ok(rates) = state.rates.lock() else {
+        return u32::MAX;
+    };
+    match rates.get(bucket).and_then(|table| table.get(key)) {
+        Some((started, count, window)) if now.saturating_sub(*started) < *window => *count,
+        _ => 0,
+    }
+}
+
+fn forget(state: &AppState, bucket: &str, key: &str) {
+    if let Some(table) = state.rates.lock().ok().as_mut().and_then(|rates| rates.get_mut(bucket)) {
+        table.remove(key);
+    }
+}
+
+/// Whether to refuse before the control plane is asked. A token that was valid a moment ago passes: a caller
+/// who fails must not shut out the others behind the same NAT gateway or hosted AI service.
+fn refuse_unverified(state: &AppState, source: &str, token: Option<&str>) -> bool {
+    if let Some(token) = token {
+        if counted(state, "badtoken", token) >= FAILURE_LIMIT {
+            return true;
+        }
+        if counted(state, "known", token) > 0 {
+            return false;
+        }
+    }
+    counted(state, "authfail", &rate_source(source)) >= FAILURE_LIMIT
+        || rate_limited(state, "unverified", source, UNVERIFIED_LIMIT, 60)
+}
+
+/// A token that keeps failing counts once against its address, and then only against itself.
+fn count_failure(state: &AppState, source: &str, token: Option<&str>) {
+    let first = match token {
+        Some(token) => {
+            forget(state, "known", token);
+            count(state, "badtoken", token.to_string(), 60) == 1
+        }
+        None => true,
+    };
+    if first {
+        count(state, "authfail", rate_source(source), 60);
+    }
+}
+
+fn too_many_requests() -> Response {
+    (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":"rate_limited"}))).into_response()
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|v| v.as_secs())
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// Count one more in the running window of this key and give the number.
+fn count(state: &AppState, bucket: &str, key: String, window_s: u64) -> u32 {
+    let now = unix_seconds();
     let Ok(mut rates) = state.rates.lock() else {
-        return true;
+        return u32::MAX;
     };
     let rates = rates.entry(bucket.to_string()).or_default();
     // Only a source that is not tracked yet needs a free slot. Entries are evicted
@@ -489,11 +564,10 @@ fn rate_limited(state: &AppState, bucket: &str, source: &str, limit: u32, window
     }
     let entry = rates.entry(key).or_insert((now, 0, window_s));
     if now.saturating_sub(entry.0) >= window_s {
-        *entry = (now, 1, window_s);
-        return false;
+        *entry = (now, 0, window_s);
     }
     entry.1 = entry.1.saturating_add(1);
-    entry.1 > limit
+    entry.1
 }
 
 /// Headers a reverse proxy uses to name the real client. They are forwarded to
@@ -1031,7 +1105,7 @@ async fn oauth_revoke(
             .into_response();
     }
     let source = client_source(peer, &headers);
-    if rate_limited(&state, "post", &source, 120, 60) {
+    if rate_limited(&state, "revoke", &source, 120, 60) {
         return oauth_error(
             StatusCode::TOO_MANY_REQUESTS,
             "temporarily_unavailable",
@@ -1181,13 +1255,6 @@ async fn mcp(
 
 async fn mcp_answer(state: AppState, headers: HeaderMap, peer: SocketAddr, body: Bytes) -> Response {
     let source = client_source(peer, &headers);
-    if rate_limited(&state, "post", &source, 120, 60) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({"error":"rate_limited"})),
-        )
-            .into_response();
-    }
     let id_hint = Value::Null;
     if body.len() > 2_000_000 {
         return (
@@ -1195,6 +1262,44 @@ async fn mcp_answer(state: AppState, headers: HeaderMap, peer: SocketAddr, body:
             Json(rpc_error(&id_hint, -32700, "payload too large", None)),
         )
             .into_response();
+    }
+    // Who asks comes before what is asked, so that the limits also hold for requests that make no sense.
+    let bearer = bearer(&headers);
+    let key = bearer.map(token_key);
+    if refuse_unverified(&state, &source, key.as_deref()) {
+        return too_many_requests();
+    }
+    let auth = match bearer {
+        Some(token) => control_call(&state, json!({"op":"authenticate","bearer":token})).await,
+        None => Ok(json!({"ok":false})),
+    };
+    let request_id = || {
+        serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("id").cloned()).unwrap_or(Value::Null)
+    };
+    let identity = match auth {
+        Err(error) if error == control_transport::BUSY => return busy_response(&request_id()),
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(rpc_error(&request_id(), -32603, "control plane unavailable", None)),
+            )
+                .into_response()
+        }
+        Ok(reply) if reply.get("ok") == Some(&Value::Bool(true)) => {
+            reply.get("principal").and_then(Value::as_str).unwrap_or_default().to_string()
+        }
+        Ok(_) => {
+            count_failure(&state, &source, key.as_deref());
+            return unauthorized_response(&state, &request_id());
+        }
+    };
+    let token = bearer.unwrap_or_default();
+    if let Some(key) = key {
+        forget(&state, "known", &key);
+        count(&state, "known", key, KNOWN_TOKEN_S);
+    }
+    if count(&state, "identity", identity, 60) > IDENTITY_LIMIT {
+        return too_many_requests();
     }
     let request: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
@@ -1225,36 +1330,6 @@ async fn mcp_answer(state: AppState, headers: HeaderMap, peer: SocketAddr, body:
     }
     let method = object.get("method").and_then(Value::as_str).unwrap_or("");
     let params = object.get("params").and_then(Value::as_object);
-    let Some(token) = bearer(&headers) else {
-        if rate_limited(&state, "authfail", &source, 30, 60) {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({"error":"rate_limited"})),
-            )
-                .into_response();
-        }
-        return unauthorized_response(&state, &id);
-    };
-    let auth = control_call(&state, json!({"op":"authenticate","bearer":token})).await;
-    if matches!(auth, Err(ref error) if error == control_transport::BUSY) {
-        return busy_response(&id);
-    }
-    if auth.is_err() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(rpc_error(&id, -32603, "control plane unavailable", None)),
-        ).into_response();
-    }
-    if !matches!(auth, Ok(ref reply) if reply.get("ok") == Some(&Value::Bool(true))) {
-        if rate_limited(&state, "authfail", &source, 30, 60) {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({"error":"rate_limited"})),
-            )
-                .into_response();
-        }
-        return unauthorized_response(&state, &id);
-    }
     if let Err((status, error)) = validate_protocol(&request, &headers) {
         return (status, Json(error)).into_response();
     }
@@ -1912,6 +1987,122 @@ mod tests {
         }
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A control plane that knows the tokens "a..." and "b..." and counts how often it is asked.
+    fn limiter_control(name: &str) -> (AppState, Arc<std::sync::atomic::AtomicUsize>, Arc<AtomicBool>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = env::temp_dir().join(format!("drlink-{name}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let revoked = Arc::new(AtomicBool::new(false));
+        let (count, gone) = (asked.clone(), revoked.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let gone = gone.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    stream.read_to_end(&mut request).await.unwrap();
+                    let request: Value = serde_json::from_slice(&request).unwrap();
+                    let token = request["bearer"].as_str().unwrap_or_default();
+                    let reply = match token.chars().next() {
+                        Some('a') if !gone => json!({"ok":true,"principal":"alpha"}),
+                        Some('b') => json!({"ok":true,"principal":"beta"}),
+                        _ => json!({"ok":false,"kind":"unauthorized"}),
+                    };
+                    stream.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let state = AppState { control: ControlTransport::new(path), ..limiter_state() };
+        (state, asked, revoked)
+    }
+
+    async fn ask(state: &AppState, address: &str, token: Option<&str>) -> u16 {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Forwarded-For", address.parse().unwrap());
+        if let Some(token) = token {
+            headers.insert("Authorization", format!("Bearer {token}").parse().unwrap());
+        }
+        let body = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#);
+        let peer = "127.0.0.1:40000".parse().unwrap();
+        mcp_answer(state.clone(), headers, peer, body).await.status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn identities_behind_one_address_do_not_share_a_limit() {
+        let (state, _, _) = limiter_control("nat");
+        for i in 0..IDENTITY_LIMIT {
+            // One identity counts as one, whatever its tokens and addresses are.
+            let (address, token) = (if i % 2 == 0 { "203.0.113.9" } else { "198.51.100.9" }, if i % 3 == 0 { "a1" } else { "a2" });
+            assert_eq!(ask(&state, address, Some(token)).await, 200, "{i}");
+        }
+        assert_eq!(ask(&state, "203.0.113.9", Some("a1")).await, 429);
+        assert_eq!(ask(&state, "192.0.2.77", Some("a3")).await, 429, "another address and token of the same identity");
+        for _ in 0..200 {
+            assert_eq!(ask(&state, "203.0.113.9", Some("b1")).await, 200, "another identity at the same address");
+        }
+    }
+
+    #[tokio::test]
+    async fn failures_at_one_address_do_not_stop_the_others_there() {
+        let (state, asked, revoked) = limiter_control("fail");
+        assert_eq!(ask(&state, "203.0.113.9", Some("a1")).await, 200);
+        // One client that repeats an expired token is stopped, and only it.
+        for _ in 0..FAILURE_LIMIT {
+            assert_eq!(ask(&state, "203.0.113.9", Some("expired")).await, 401);
+        }
+        let before = asked.load(Ordering::SeqCst);
+        assert_eq!(ask(&state, "203.0.113.9", Some("expired")).await, 429);
+        assert_eq!(asked.load(Ordering::SeqCst), before, "refused without the control plane");
+        assert_eq!(ask(&state, "203.0.113.9", Some("b-new")).await, 200, "a new sign-in at that address");
+        // Many different bad tokens close the address for tokens nobody knows, not for the known ones.
+        for i in 1..FAILURE_LIMIT {
+            assert_eq!(ask(&state, "203.0.113.9", Some(&format!("guess-{i}"))).await, 401);
+        }
+        let before = asked.load(Ordering::SeqCst);
+        assert_eq!(ask(&state, "203.0.113.9", Some("guess-more")).await, 429);
+        assert_eq!(ask(&state, "203.0.113.9", None).await, 429);
+        assert_eq!(asked.load(Ordering::SeqCst), before);
+        assert_eq!(ask(&state, "203.0.113.9", Some("a1")).await, 200);
+        assert_eq!(ask(&state, "203.0.113.10", Some("a4")).await, 200, "another address");
+        // Known is no authentication: a revoked token fails at once, and its limit is that of a bad one.
+        revoked.store(true, Ordering::SeqCst);
+        assert_eq!(ask(&state, "203.0.113.10", Some("a4")).await, 401);
+        assert_eq!(ask(&state, "203.0.113.9", Some("a1")).await, 401);
+        assert_eq!(ask(&state, "203.0.113.9", Some("a1")).await, 429);
+    }
+
+    #[tokio::test]
+    async fn unverified_and_senseless_requests_stay_limited() {
+        let (state, asked, _) = limiter_control("flood");
+        for _ in 0..FAILURE_LIMIT {
+            assert_eq!(ask(&state, "203.0.113.9", None).await, 401);
+        }
+        assert_eq!(ask(&state, "203.0.113.9", None).await, 429);
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "no token, no question");
+        let calls: Vec<_> = (0..400)
+            .map(|i| {
+                let state = state.clone();
+                tokio::spawn(async move { ask(&state, "198.51.100.9", Some(&format!("x{i}"))).await })
+            })
+            .collect();
+        let mut refused = 0;
+        for call in calls {
+            refused += u32::from(call.await.unwrap() == 429);
+        }
+        assert!(refused >= 400 - UNVERIFIED_LIMIT, "{refused}");
+        assert!(asked.load(Ordering::SeqCst) <= UNVERIFIED_LIMIT as usize);
+        // A request that makes no sense counts like any other.
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Forwarded-For", "192.0.2.5".parse().unwrap());
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        for i in 0..=FAILURE_LIMIT {
+            let status = mcp_answer(state.clone(), headers.clone(), peer, Bytes::from_static(b"{")).await.status().as_u16();
+            assert_eq!(status, if i < FAILURE_LIMIT { 401 } else { 429 });
+        }
     }
 
     fn unix_now() -> u64 {

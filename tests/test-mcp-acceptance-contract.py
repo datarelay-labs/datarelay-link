@@ -57,11 +57,12 @@ class ApprovedNumbersTests(unittest.TestCase):
         self.assertIn("remain failures", " ".join(
             (ROOT / "docs/performance/LPERF_20261123.md").read_text(encoding="utf-8").split()))
 
-    def test_the_address_limit_is_the_one_of_the_server(self):
+    def test_the_identity_limit_is_the_one_of_the_server(self):
         source = (ROOT / "native/drlink-mcp-server/src/main.rs").read_text(encoding="utf-8")
-        self.assertIn('rate_limited(&state, "post", &source, %d, 60)' % RUN.SOURCE_LIMIT_PER_MINUTE, source)
-        self.assertIn("%d requests a minute" % RUN.SOURCE_LIMIT_PER_MINUTE,
-                      (ROOT / "docs/performance/MCP_ACCEPTANCE.md").read_text(encoding="utf-8"))
+        self.assertIn("const IDENTITY_LIMIT: u32 = %d;" % RUN.IDENTITY_LIMIT_PER_MINUTE, source)
+        for path in ("docs/performance/MCP_ACCEPTANCE.md", "docs/AI_ACCESS_MCP.md"):
+            self.assertIn("%d requests a minute" % RUN.IDENTITY_LIMIT_PER_MINUTE,
+                          (ROOT / path).read_text(encoding="utf-8"), path)
 
 
 class NothingIsHiddenTests(unittest.TestCase):

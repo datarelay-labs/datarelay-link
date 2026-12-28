@@ -68,7 +68,8 @@ def stop_processes(processes, report):
              or not receipts[n]["running_before_stop"]}))
 
 
-def start_signed_fixtures(root, plane, names):
+def start_signed_fixtures(root, plane, names, callers=(IDENTITY,)):
+    """The rule of each host names one of the callers, in turn."""
     # These identities exist only inside this temporary fixture; signing and
     # response MAC verification use the actual Agent and management code.
     import frp_mgmt_auth as auth
@@ -93,7 +94,7 @@ def start_signed_fixtures(root, plane, names):
         work = agent_root / "workspace"
         work.mkdir()
         v24.set_ai_access_rule(plane, "perf-managed-"+str(i), mode="whitelist",
-                              source=IDENTITY, destination=name,
+                              source=callers[i % len(callers)], destination=name,
                               permission="perf-read-only", paths=[str(work)+"/**"],
                               enabled=True, oneshot=True)
         registry.append([machine, pub.read_text(), mac, name])

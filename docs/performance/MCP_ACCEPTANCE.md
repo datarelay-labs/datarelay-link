@@ -54,10 +54,10 @@ on a Control DB of its own. It does not use or change what is installed on the h
 P-011 of the [Full User E2E](../FULL_USER_E2E_SCENARIOS.md) on installed hosts, where the network between them adds its
 own time.
 
-## Requests from one address
+## Requests of one AI Identity
 
-The MCP server takes 120 requests a minute from one address and answers the next ones with HTTP 429. This protects the
-sign-in and the database before a caller is known, and is unchanged. Thirty commands at the same moment from one
-address are served four times a minute; a load beyond that needs callers at several addresses, as AI services have. The
-measurement uses many caller addresses and checks at its end that the protection still refuses the request after the
-120th.
+The MCP server takes 600 requests a minute of one AI Identity, from all its addresses together, and answers the next
+ones with HTTP 429. Requests without a valid access token are counted for each address instead; see
+[AI Access and MCP](../AI_ACCESS_MCP.md). Until December 28, 2026, every request counted for its address, 120 a minute.
+The measurement uses ten AI Identities. At its end it checks that the 600 requests of one AI Identity are served, that
+its next ones are refused, and that another AI Identity at the same addresses is served meanwhile.

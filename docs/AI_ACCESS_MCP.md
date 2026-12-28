@@ -98,7 +98,18 @@ MCP does not create a separate public identity model. Managed Host tools accept 
 
 ## 2. Connect and authenticate an AI Identity
 
-The MCP server takes 120 requests a minute from one address and answers more with HTTP 429 (`rate_limited`) and `Retry-After: 60`. It counts a request before it reads the access token, so all users and AI clients that reach the Server from one address (a NAT gateway or a hosted AI service) share these 120 requests, also when each has a valid token. When it has too many calls at the same moment it answers `busy` (JSON-RPC -32001) with `retry_after_ms`; nothing was started, and the call can be repeated after that time.
+The MCP server first checks the access token and then counts:
+
+| Requests | Counted for | Limit in one minute |
+|---|---|---|
+| With a valid access token | the AI Identity, over all its addresses, sign-ins and tokens | 600 |
+| Failed or without a token | the address (an IPv6 /64 network counts as one) | 30 |
+| With a token that the server has not accepted in the last hour | the address | 120 |
+| With one and the same refused token | that token | 30 |
+
+The next request gets HTTP 429 (`rate_limited`) with `Retry-After: 60`, and nothing was started. Users behind one NAT gateway, company proxy or hosted AI service do not share a limit when they use different AI Identities, and a client there that keeps failing does not stop those who are already signed in. A sign-in at an address with more than 30 failures may have to wait a minute. The limit belongs to the AI Identity and not to a person: people who sign in with the same AI Identity share its 600 requests a minute; give each of them an AI Identity of their own where that matters. Sign-in itself (`/authorize`, `/register`, `/token`) keeps its limits for each address.
+
+For the Server as a whole, a fixed number of calls run at the same moment. When there are more, it answers `busy` (JSON-RPC -32001) with `retry_after_ms`; nothing was started, and the call can be repeated after that time.
 
 The MCP server accepts `notifications/cancelled` with HTTP 202 but does not stop the call: it goes on to its own time limit. To end a command that runs as a job, use `job_stop` (Managed Host) or `server_job_stop` (Server).
 
