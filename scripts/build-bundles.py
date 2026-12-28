@@ -192,6 +192,10 @@ files=[
 CLIENT_TEMPLATE = None
 CLIENT_REASSEMBLE_LINES = []
 
+# Long lines: at 76 characters the line ends alone take 1.3 MB of this file, and GitHub refuses a file over 100 MiB.
+SERVER_B64_WIDTH = 4096
+REPOSITORY_FILE_LIMIT = 100 * 1024 * 1024
+
 def write_server_bundle(rels):
     out=[
         '#!/usr/bin/env bash',
@@ -244,7 +248,7 @@ def write_server_bundle(rels):
         parent=str(Path(target).parent)
         if parent!='.': out.append(f'mkdir -p "$TMP/{parent}"')
         out.append(f"base64 -d >\"$TMP/{target}\" <<'B64'")
-        for i in range(0,len(data),76): out.append(data[i:i+76])
+        for i in range(0,len(data),SERVER_B64_WIDTH): out.append(data[i:i+SERVER_B64_WIDTH])
         out.append('B64')
     if CLIENT_TEMPLATE is not None:
         out.extend(CLIENT_REASSEMBLE_LINES)
@@ -484,7 +488,8 @@ def file_sha(path):
 for stale in dist.glob('bootstrap-server-core-*.tar'):
     stale.unlink()
 template = (root / 'scripts/bootstrap-server-online.sh').read_text()
-online = template.replace('@BUNDLE_SHA256@', file_sha(dist / 'bootstrap-server.sh'))
+online = (template.replace('@BUNDLE_SHA256@', file_sha(dist / 'bootstrap-server.sh'))
+          .replace('@B64_WIDTH@', str(SERVER_B64_WIDTH)))
 mcp_rels = [f'lib/native/{target}/{name}'
             for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
             for name in ('drlink-mcp-server', 'mcp-server-build.json', 'drlink-egress-worker', 'drlink-relay')]
@@ -519,4 +524,7 @@ put('bootstrap-server-online.sh', online, 0o755)
 
 for src,dst in [('uninstall-client.sh','uninstall-client.sh'),('uninstall-server.sh','uninstall-server.sh')]:
     put(dst, (root/src).read_bytes(), 0o755)
+for path in sorted(dist.iterdir()):
+    if path.stat().st_size > REPOSITORY_FILE_LIMIT:
+        sys.exit(f'ERROR: {path.name} has {path.stat().st_size} bytes; the repository accepts at most {REPOSITORY_FILE_LIMIT}')
 print('Built dist/bootstrap-server.sh, bootstrap-client.sh, and bootstrap-client.ps1')

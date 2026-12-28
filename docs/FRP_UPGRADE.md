@@ -9,6 +9,9 @@ Current pin: see `VERSION` (`FRP_VERSION`) and `lib/frp-common.sh`
 (`FRP_SHA256_AMD64`, `FRP_SHA256_ARM64`, `FRP_WEBSOCKET_PATH=/~!frp`).
 `release-manifest.json` records the same pin under `supported_frp_versions`.
 
+The offline Server installer holds the archives of all four platforms. The build stops when it passes 100 MiB, the largest file
+that GitHub accepts in a repository.
+
 
 > **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) retains official Go FRP and existing engine/update transaction. Native FRP Access callback transport and Egress/Management/Agent changes are not FRP replacement. Preserve engine pinning, verified artifacts, active service continuity, identity and rollback; qualify on the final integrated candidate, not first-batch c1414072.
 
