@@ -332,7 +332,7 @@ reject unsupported nested Groups
 context validation
 Managed Host lifecycle ownership
 no silent identity rebinding
-Managed Host local address inventory
+Managed Host observed connection address (no list of local addresses in 2.4)
 reference-protected deletion
 ```
 

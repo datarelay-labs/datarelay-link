@@ -3,7 +3,7 @@
 > **Purpose:** Validation plan for the final Control Plane / Object / Policy / MCP architecture
 > **Rule:** Final stable evidence must come from the same exact source HEAD.
 
-Current project version **2.4.0** / FRP **0.71.0**
+Current project version **2.4.0** / FRP **0.72.1**
 
 Published tags are immutable.
 
@@ -102,11 +102,13 @@ Managed Host references do not silently rebind to a different Agent identity
 
 ## 5. Endpoint address tests
 
-Prove local inventory ingestion and membership calculation. **NOT MET today:** the Server decides Network membership with the connection address that it observes; no Agent sends its local addresses. Whether 2.4 needs this is the owner's decision (CA-310).
+Prove that Network membership uses the address that the Server observes for the Agent's connection.
 
 Reject/inactivate inappropriate loopback/link-local/multicast/special addresses from policy membership where required.
 
-Test NAT/public observed source is not substituted for reported internal addresses.
+Test that a rule that names one of two Managed Hosts behind the same NAT address does not apply to the other.
+
+A list of the Agent's local addresses is **excluded from 2.4 and not supported** (CA-310); there is no result to record for it.
 
 For Internet Access Managed Host sources, prove the runtime distinction explicitly: direct peer address match may satisfy an enabled WHITELIST Rule; a NAT/source mismatch that leaves Managed Host identity unprovable must fail closed as DENY, and Enforcement DISABLED must yield DENY ALL.
 
@@ -279,7 +281,7 @@ an open session ends when a policy edit no longer allows it, on a public port as
 new connection uses new policy immediately
 ```
 
-Custom TCP real traffic remains mandatory, but v2.4 does not claim the EOF-response TCP half-close semantic that official FRP 0.71.0 does not preserve through its TCP proxy. Do not use that subcase as a required PASS condition and do not advertise it as supported.
+Custom TCP real traffic remains mandatory, but v2.4 does not claim the EOF-response TCP half-close semantic that official FRP 0.72.1 does not preserve through its TCP proxy. Do not use that subcase as a required PASS condition and do not advertise it as supported.
 
 ```text
 CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0

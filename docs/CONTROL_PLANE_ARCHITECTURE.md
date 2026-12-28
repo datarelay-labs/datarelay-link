@@ -388,11 +388,16 @@ Reason: Client removed
 
 A server-observed source address can be a NAT/public address and is not sufficient to determine internal Network membership.
 
-The design is therefore that the DRLink Agent reports an inventory of its local addresses through enrollment, heartbeat, or management synchronization.
+**A list of the Agent's local addresses is not part of 2.4** (owner decision, December 28, 2026; CA-310, CA-359). No Agent sends one. The Server stores the source address that it observes for the Agent's connection, and decides Network membership with that address.
 
-**Not implemented:** no Agent sends its local addresses today. The Server stores only the source address that it observed for the Agent, so for an Agent behind NAT the address is the NAT address, and Network membership is decided with that address.
+What follows from this:
 
-Conceptual table:
+- For an Agent behind NAT the stored address is the NAT address. A Network Object with an internal range such as `10.0.0.0/8` does not contain that Managed Host.
+- Managed Hosts behind the same NAT gateway have the same stored address. A Network Object with that address covers all of them and cannot tell them apart.
+- To allow or deny one Managed Host, name the Managed Host (its Network Object or a group with it) and not an address. Its identity comes from its enrollment and not from its address.
+- An address that a host reports about itself must never widen a permission. This holds for a later version too.
+
+Table of the observed addresses:
 
 ```text
 endpoint_addresses

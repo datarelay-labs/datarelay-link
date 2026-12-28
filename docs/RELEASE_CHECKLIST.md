@@ -6,7 +6,7 @@
 Authoritative classification of remaining gates is in `docs/RELEASE_VALIDATION.md`.
 Do **not** tag a tree whose `PROJECT_VERSION` does not match the intended immutable tag.
 
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 
 Published tags are immutable. Preparing the 2.4.0 immutable tag is a later qualification step. Published tags remain immutable and must never be moved, recreated, retargeted, or deleted.
 
@@ -100,13 +100,12 @@ DB_CORRUPTION_FAIL_CLOSED=
 
 ## 5. Endpoint inventory
 
-**NOT MET in the current product; whether 2.4 needs it is the owner's decision (CA-310).** The design (CONTROL_PLANE_ARCHITECTURE section 14) has the Agent report its local addresses. No Agent does so today: the Server stores the connection source address that it observes, and Network membership is decided with that address. Do not tick these items on the observed address.
+**A list of the Agent's local addresses is excluded from 2.4** (owner decision, December 28, 2026; CA-310, CA-359, requirements R12-28, R12-29 and R13-10). It is not supported, so it is neither passed nor tested here, and it does not block 2.4. See CONTROL_PLANE_ARCHITECTURE section 14. What 2.4 does instead has to hold:
 
-- [ ] Client reports eligible local addresses.
-- [ ] Active/inactive state tracked.
-- [ ] Interface metadata retained where supported.
-- [ ] loopback/link-local/multicast/special addresses excluded appropriately.
-- [ ] Network membership uses local inventory rather than NAT/public observed source.
+- [ ] Network membership uses the address that the Server observes for the Agent's connection.
+- [ ] Loopback, link-local, multicast and other special addresses do not count for membership.
+- [ ] Two Managed Hosts behind one NAT address are told apart by their identity: a rule that names one of them does not apply to the other.
+- [ ] No document or command says that an Agent reports its local addresses.
 
 ## 6. Remote Services
 
