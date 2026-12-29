@@ -7,6 +7,7 @@ import io
 import os
 import platform
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -27,6 +28,15 @@ import frp_zero_touch as zt
 
 MAC = 'python-3.11.18-darwin-arm64.tar.gz'
 LINUX = QA.agent_runtime_name('linux', platform.machine()) or 'python-3.11.18-linux-amd64.tar.gz'
+
+
+def load_allocator():
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader('allocator_for_setup', str(ROOT / 'server/frp-port-allocator.py'))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
 
 
 class Publisher:
@@ -128,11 +138,7 @@ class SetupCommand(Case):
     def setUp(self):
         super().setUp()
         import frp_pki
-        from importlib.machinery import SourceFileLoader
-        import importlib.util
-        loader = SourceFileLoader('allocator_for_setup', str(ROOT / 'server/frp-port-allocator.py'))
-        self.allocator = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-        loader.exec_module(self.allocator)
+        self.allocator = load_allocator()
         self.QA = self.allocator.QA
         pki = frp_pki.ensure_pki(self.dir / 'pki', '127.0.0.1')
         self.ca = str(pki['ca_crt'])
@@ -292,6 +298,125 @@ PY
             connection.request('GET', path)
             self.assertEqual(connection.getresponse().status, 404, path)
             connection.close()
+
+
+class PackagesThroughTheServer(unittest.TestCase):
+    """The installation relay of the allocator with its TLS connection, as an Agent uses it."""
+
+    def setUp(self):
+        import drlink_install_grant as IG
+        import drlink_install_transport as transport
+        import frp_pki
+        from drlink_control_plane import ControlPlane
+        temp = tempfile.TemporaryDirectory(prefix='drlink-packages-')
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+        patch = mock.patch.dict(os.environ, FRP_DEPLOY_TEST_ROOT=str(self.dir))
+        patch.start()
+        self.addCleanup(patch.stop)
+        plane = ControlPlane(str(self.dir))
+        store = IG.store_path_for(plane)
+        grant = IG.open_grant(holder_kind='enrollment', holder_id='enr-1234567890', source_ip='203.0.113.77',
+                              repositories=['archive.ubuntu.com:80', 'security.ubuntu.com:443'], plane=plane, store_path=store)
+        plane.close()
+        self.body = os.urandom(3 << 20)
+        ports = {80: self.serve(self.repository(), None)}
+        pki = frp_pki.ensure_pki(self.dir / 'repository', '127.0.0.1')
+        ports[443] = self.serve(self.repository(), (pki['server_crt'], pki['server_key']))
+        allocator = load_allocator()
+        plain = mock.Mock(_install_egress_gateway=None, config_path=str(self.dir / 'config.json'),
+                          open_request_plane=lambda: ControlPlane(str(self.dir)))
+        module, gateway = allocator._install_egress_gateway(plain)
+        gateway.dns.resolve_validated = lambda *_a: ['93.184.215.14']
+        gateway.connect_fn = lambda _ip, port, *_a, **_k: socket.create_connection(('127.0.0.1', ports[port]))
+        self.runtime = module.RT
+        pki = frp_pki.ensure_pki(self.dir / 'pki', '127.0.0.1')
+        port = self.serve(allocator.make_handler(plain), (pki['server_crt'], pki['server_key']))
+        relay = transport.make_server(dict(
+            grant, grant_id=grant['id'], server_host='127.0.0.1', server_port=port, server_ca=str(pki['ca_crt']), customer_proxy=None))
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        self.addCleanup(relay.server_close)
+        self.addCleanup(relay.shutdown)
+        self.proxy = ('127.0.0.1', relay.server_address[1])
+
+    def repository(self):
+        body = self.body
+
+        class Repository(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        return Repository
+
+    def serve(self, handler, certificate):
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
+        server.daemon_threads = True
+        if certificate:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*certificate)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_port
+
+    def fetch(self):
+        plain = http.client.HTTPConnection(*self.proxy, timeout=30)
+        plain.request('GET', 'http://archive.ubuntu.com/packages', headers={'Host': 'archive.ubuntu.com'})
+        self.assertEqual(plain.getresponse().read(), self.body)
+        plain.close()
+        context = ssl.create_default_context()
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        secure = http.client.HTTPSConnection(*self.proxy, timeout=30, context=context)
+        secure.set_tunnel('security.ubuntu.com', 443)
+        for _again in range(3):
+            secure.request('GET', '/packages')
+            self.assertEqual(secure.getresponse().read(), self.body)
+        secure.close()
+
+    def test_packages_arrive_whatever_relays_other_connections(self):
+        for mode in ('auto', 'python', 'rust'):
+            with self.subTest(mode), mock.patch.dict(os.environ, DRLINK_EGRESS_RUNTIME=mode):
+                before = self.runtime.relay_runtime_snapshot()
+                self.fetch()
+                after = self.runtime.relay_runtime_snapshot()
+                self.assertEqual(after['python_tls_started'] - before['python_tls_started'], 2)
+                self.assertEqual(after['rust_started'], before['rust_started'])
+
+    def test_a_destination_outside_the_grant_is_refused(self):
+        plain = http.client.HTTPConnection(*self.proxy, timeout=30)
+        self.addCleanup(plain.close)
+        said = io.StringIO()
+        with mock.patch.object(sys, 'stderr', said):
+            for _again in range(2):
+                plain.request('GET', 'http://example.com/packages', headers={'Host': 'example.com'})
+                answer = plain.getresponse()
+                answer.read()
+                self.assertEqual(answer.status, 502)
+        told = [line for line in said.getvalue().splitlines() if line.startswith('ERROR: example.com:80: ')]
+        self.assertEqual(len(told), 1, said.getvalue())
+        self.assertIn('install_repository_allowlist', told[0])
+
+    def test_a_download_waits_for_its_turn(self):
+        """The Server serves two at a time for one installation; a third is late, not lost."""
+        held = [socket.create_connection(self.proxy) for _ in range(2)]
+        for sock in held:
+            sock.sendall(b'CONNECT security.ubuntu.com:443 HTTP/1.1\r\nHost: security.ubuntu.com:443\r\n\r\n')
+            self.assertIn(b' 200 ', sock.recv(1024))
+        threading.Timer(3, lambda: [sock.close() for sock in held]).start()
+        begun = time.monotonic()
+        plain = http.client.HTTPConnection(*self.proxy, timeout=30)
+        self.addCleanup(plain.close)
+        plain.request('GET', 'http://archive.ubuntu.com/packages', headers={'Host': 'archive.ubuntu.com'})
+        self.assertEqual(plain.getresponse().read(), self.body)
+        self.assertGreater(time.monotonic() - begun, 2)
 
 
 class Installer(Case):

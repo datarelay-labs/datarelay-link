@@ -316,7 +316,7 @@ class RuntimeSelectionTests(unittest.TestCase):
         self.assertEqual(set(snapshot), {
             "rust_started", "rust_finished", "rust_failed",
             "python_explicit_started", "python_auto_fallback_started",
-            "rust_required_unavailable",
+            "rust_required_unavailable", "python_tls_started",
         })
         snapshot["rust_started"] = -1
         self.assertGreaterEqual(runtime.relay_runtime_snapshot()["rust_started"], 0)

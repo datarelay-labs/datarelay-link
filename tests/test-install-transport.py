@@ -108,14 +108,15 @@ class InstallTransport(unittest.TestCase):
         endpoint = "http://127.0.0.1:43127"
         self.assertEqual(
             transport.scoped_command(["/usr/bin/apt-get", "install", "curl"], endpoint),
-            ["/usr/bin/apt-get", "-o", "Acquire::http::Proxy=" + endpoint,
+            ["/usr/bin/apt-get", "-o", "Acquire::Queue-Mode=access", "-o", "Acquire::Retries=3",
+             "-o", "Acquire::http::Proxy=" + endpoint,
              "-o", "Acquire::https::Proxy=" + endpoint, "install", "curl"],
         )
         for manager in ("dnf", "yum"):
             with self.subTest(manager=manager):
                 self.assertEqual(
                     transport.scoped_command([manager, "install", "curl"], endpoint),
-                    [manager, "--setopt=*.proxy=" + endpoint, "install", "curl"],
+                    [manager, "--setopt=*.proxy=" + endpoint, "--setopt=max_parallel_downloads=2", "install", "curl"],
                 )
         self.assertEqual(transport.scoped_command(["/bin/true"], endpoint), ["/bin/true"])
 

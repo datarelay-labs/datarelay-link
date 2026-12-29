@@ -15,6 +15,7 @@ import os
 import platform
 import select
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -57,7 +58,7 @@ _RELAY_METRICS_LOCK = threading.Lock()
 _RELAY_METRICS = dict.fromkeys((
     "rust_started", "rust_finished", "rust_failed",
     "python_explicit_started", "python_auto_fallback_started",
-    "rust_required_unavailable",
+    "rust_required_unavailable", "python_tls_started",
 ), 0)
 
 
@@ -953,9 +954,12 @@ def relay_bidirectional(
 
     Returns an audit outcome token.
     """
-    native = _native_relay()
+    # The packages of an Agent come over the TLS connection to the allocator. Its keys are in this
+    # process: the native relay gets a descriptor and would pass on the encrypted records.
+    tls = isinstance(client, ssl.SSLSocket) or isinstance(upstream, ssl.SSLSocket)
+    native = None if tls else _native_relay()
     mode = os.environ.get("DRLINK_EGRESS_RUNTIME", "auto").strip().lower()
-    native_requested = mode == "rust"
+    native_requested = mode == "rust" and not tls
     if native is not None or native_requested:
         if native is None:
             # An explicitly selected native runtime must never silently become
@@ -1023,8 +1027,9 @@ def relay_bidirectional(
 
     client.setblocking(False)
     upstream.setblocking(False)
-    _relay_metric("python_explicit_started" if mode == "python"
+    _relay_metric("python_tls_started" if tls else "python_explicit_started" if mode == "python"
                   else "python_auto_fallback_started")
+    not_now = (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError)
     c2u = bytearray()
     u2c = bytearray()
     client_open_r = True
@@ -1113,14 +1118,17 @@ def relay_bidirectional(
             if not rlist and not wlist:
                 return outcome
 
+            # What TLS has already decrypted is no longer seen by select.
+            decrypted = [sock for sock in rlist if isinstance(sock, ssl.SSLSocket) and sock.pending()]
             readable, writable, errored = select.select(
                 rlist,
                 wlist,
                 list({client, upstream}),
-                1.0,
+                0 if decrypted else 1.0,
             )
             if errored:
                 return outcome
+            readable = list({*readable, *decrypted})
             if not readable and not writable:
                 if time.monotonic() - last_data > float(idle_timeout):
                     outcome = EG.AUDIT_IDLE_TIMEOUT
@@ -1130,7 +1138,7 @@ def relay_bidirectional(
             for sock in readable:
                 try:
                     data = sock.recv(RELAY_BUF)
-                except BlockingIOError:
+                except not_now:
                     continue
                 except OSError:
                     return outcome
@@ -1166,7 +1174,7 @@ def relay_bidirectional(
                     continue
                 try:
                     sent = sock.send(buf)
-                except BlockingIOError:
+                except not_now:
                     continue
                 except OSError:
                     return outcome

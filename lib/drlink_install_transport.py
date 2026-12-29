@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
@@ -39,6 +40,16 @@ def _is_ip_literal(value):
 MAX_HEADER = 16 * 1024
 CONNECT_TIMEOUT = 10.0
 RELAY_IDLE_TIMEOUT = 120.0
+# The Server serves a few installation downloads at a time, for one host and in total. A download
+# waits this long for its turn; the package managers give up on a connection after 30 seconds.
+RELAY_TURN_TIMEOUT = 20.0
+RELAY_REFUSED = {
+    b"403": "the DRLink Server does not allow this source for installations; the list is "
+            "install_repository_allowlist in /etc/drlink/config.json on the Server",
+    b"407": "the permission for this installation has expired or was closed; run the setup command again",
+    b"502": "the DRLink Server cannot reach this source",
+    b"503": "the DRLink Server is busy with other installations; run the setup command again later",
+}
 _AUTHORITY_RE = re.compile(
     r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\]):([0-9]{1,5})$")
 _PROXY_HOST_RE = re.compile(
@@ -338,6 +349,19 @@ def _connect_management(config):
 
 
 def _server_connect(config, target):
+    """One connection to a repository, by way of the Server; waits for its turn."""
+    give_up = time.monotonic() + RELAY_TURN_TIMEOUT
+    while True:
+        tls, status = _server_connect_once(config, target)
+        if tls is not None:
+            return tls
+        if status != b"503" or time.monotonic() >= give_up:
+            raise TransportError(RELAY_REFUSED.get(
+                status, "the DRLink Server refused the installation grant or repository"))
+        time.sleep(1.0)
+
+
+def _server_connect_once(config, target):
     tls = _connect_management(config)
     authority = "%s:%d" % target
     credential = base64.b64encode(
@@ -359,8 +383,9 @@ def _server_connect(config, target):
         # The allocator accepts this private upgrade token only after grant
         # authentication; the resulting bytes still enter Controlled Egress.
         if len(status) < 2 or status[1] != b"101":
-            raise TransportError("DRLink Server refused the installation grant or repository")
-        return tls
+            tls.close()
+            return None, status[1] if len(status) > 1 else b""
+        return tls, b"101"
     except Exception:
         tls.close()
         raise
@@ -426,12 +451,23 @@ def _relay(client, upstream):
 
 def make_server(config):
     validate_config(config)
+    told = set()
+
+    def tell(target, exc):
+        """The package manager says only "502"; the reason goes to the same terminal, once."""
+        reason = str(exc) if isinstance(exc, TransportError) else (
+            "no connection to the DRLink Server (%s)" % type(exc).__name__)
+        line = "ERROR: %s: %s." % ("%s:%d" % target[:2] if target else "download", reason)
+        if line not in told:
+            told.add(line)
+            sys.stderr.write(line + "\n")
+            sys.stderr.flush()
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
             client = self.request
             client.settimeout(CONNECT_TIMEOUT)
-            upstream = None
+            upstream = target = None
             try:
                 management_only = config.get("management_only") is True
                 target = _parse_proxy_request(
@@ -449,7 +485,8 @@ def make_server(config):
                 else:
                     upstream.sendall(upstream_request)
                 _relay(client, upstream)
-            except Exception:
+            except Exception as failure:
+                tell(target, failure)
                 try:
                     client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 except OSError as exc:
@@ -544,7 +581,9 @@ def scoped_command(command, endpoint):
                     lowered.startswith(("-c", "--config-file=", "-o", "--option=")) or
                     "acquire::" in lowered):
                 raise TransportError("package-manager config and proxy overrides are not accepted")
-        return [args[0], "-o", "Acquire::http::Proxy=" + endpoint,
+        # One connection for each of http and https: more than two are refused by the Server.
+        return [args[0], "-o", "Acquire::Queue-Mode=access", "-o", "Acquire::Retries=3",
+                "-o", "Acquire::http::Proxy=" + endpoint,
                 "-o", "Acquire::https::Proxy=" + endpoint] + args[1:]
     if name in ("dnf", "yum"):
         tail = args[1:]
@@ -555,7 +594,7 @@ def scoped_command(command, endpoint):
                 raise TransportError("package-manager config, repository, and proxy overrides are not accepted")
         # Wildcard section applies the proxy to every configured repository,
         # including repositories with their own proxy setting.
-        return [args[0], "--setopt=*.proxy=" + endpoint] + args[1:]
+        return [args[0], "--setopt=*.proxy=" + endpoint, "--setopt=max_parallel_downloads=2"] + args[1:]
     return args
 
 
