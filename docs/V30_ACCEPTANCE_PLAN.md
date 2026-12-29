@@ -27,10 +27,13 @@
 | Agent release signing key | staged Agent update | held by the release owner |
 | Private Foundation packages of the candidate | Web package build | read access for the build |
 | People who have not used the product | usability tasks | 5, and 2 for the two-person request |
+| Real test workspaces and users | isolation, enrollment, request/approval and restore | Platform Admin; Engineering Alice/Team Admin, Host Operator, Policy Manager, Viewer; SOC Bob, distinct reviewer; personal scope |
+| Approved IPv6 test network / DNS | IPv4-only, dual-stack, IPv6-only | real IPv6 path and A/AAAA, native Linux/Windows/macOS Agents, disposable targets and Server; no simulated network PASS |
+| Test generic OIDC IdP and local recovery account | scoped sign-in, explicit mapping and outage | one private/corporate test IdP plus local MFA recovery |
 
 ## 3. Stages
 
-Run them in order. Stop at a FAIL in stages 1 to 4, because later results would not count.
+Run them in order. Stop at a FAIL in stages 1 to 4, because later results would not count. New V30-T01/N01/I01/E01/J01/K01 checks remain NOT_RUN until actually executed on the exact integrated candidate; see [scope contract](V30_TEAM_IPV6_EXPANSION.md).
 
 ### Stage 0: without a test host
 
@@ -75,6 +78,8 @@ it asks. R-04 needs a second Server host and is done by hand.
 | R-04 | Back up, restore on a new host | Hosts reconnect; AI accounts, Proxy Users, webhooks and audit are there |
 | R-05 | Cut power during a configuration change | the change is complete or absent; `PRAGMA integrity_check` is `ok` |
 | R-06 | Reboot the Server and each Agent host | everything returns without help |
+| R-07 | Upgrade existing 2.4 single-Scope config, backup, restore/rollback and reviewed Host transfer | existing effective policy/identity preserved; no foreign resource exposure, no revoked binding resurrection |
+| R-08 | Revoke old Agent trust, safely replace key/recover same approved Host; repeat after interrupted recovery | old credentials/replay rejected; Host owner/policy/reservations retained where approved; unknown recovery fails closed; no name-only rebind |
 
 ### Stage 3: access with real traffic
 
@@ -86,6 +91,9 @@ it asks. R-04 needs a second Server host and is done by hand.
 | T-04 | Temporary Access ends while a connection is open | new connections are denied; the open one stays |
 | T-05 | Emergency Cutoff from CLI, Web and management MCP | new access denied within the time of one policy reload; clearing brings back the same rules |
 | T-06 | Host quarantine and approval | no new access while quarantined; services and ports are kept |
+| T-07 | IPv4/IPv6-only and dual-stack Direct/single443 install, Zero-Touch, MCP and TCP publication (Port/Fixed TCP/FQDN), supported native OS and destinations | exact family connectivity with certificate trust and truthful DNS/endpoint state; no implicit NAT64 or v4 fallback as proof |
+| T-08 | IPv4 and IPv6 Remote/Internet Access allow/deny; IPv4-mapped IPv6, ::/0 versus 0.0.0.0/0, invalid/scoped literal and DNS AAAA paths | correct family policy, complete audit, no widened authorization or bypass |
+| T-09 | Same port across families, listener collision, restart/rollback, revoke and reconnect | no duplicate reservation/listener ownership; existing unaffected services continue; actual reachability and authority restored/denied as appropriate |
 
 ### Stage 4: AI accounts with separate people
 
@@ -100,11 +108,14 @@ Person A, person B and a third account C connect their own ChatGPT or Claude to 
 | M-05 | A, B and C work at the same time for 10 minutes | no answer of another account; each log entry has the right identity and connection |
 | M-06 | Disconnect one client of A | A's other client, B and C continue; the client asks A to sign in again |
 | M-07 | Connect a second person through the same hosted client | an Admin is asked again; the first person's account is not used |
+| M-08 | separate team AI identities, scoped Service Account and management calls; inject another Workspace ID/nested reference | no read, discover, graph, count, write, Job or server:self privilege from scope spoofing; Agent OS account approval still required |
+| M-09 | revoke team membership/AI session/role while a Job or Change Plan is pending/executing | pending mutation denied; active access/job rechecked/terminated where contract supports it; no cross-session or other team disruption |
 
 ### Stage 5: scale
 
-`python3 tests/qualify-100-host.py` on the reference Server, then with 100 Hosts and one
-real Agent of each platform among them. Record latency and CPU; set limits from the
+`python3 tests/qualify-100-host.py` on the reference Server, then with 100 Hosts across several Workspaces and one
+real Agent of each platform among them; simultaneous scoped reads/writes, IPv4/IPv6
+mixed activity and delegation/approval. Record latency and CPU; set limits from the
 measured values.
 
 The workflow `v30-native-install` runs the script with virtual hosts on every push. It
@@ -115,11 +126,16 @@ Server, so its latency and CPU set no limit.
 
 | ID | Check | Expected |
 |---|---|---|
-| W-01 | Admin, Operator and Read Only sign in and open every page | each sees and can do only what `WEB_MANAGEMENT.md` lists |
+| W-01 | Platform Admin, Team Admin, Host Operator, Policy Manager, Viewer sign in and open every page; local role mapping | each sees/can do only scoped authorized tasks; no stale data on Workspace switch |
 | W-02 | MFA on, off, recovery | as documented; works without internet |
-| W-03 | Two-person access request | requester cannot approve; approval creates one Temporary Access rule |
+| W-03 | Two-person scoped access request | distinct scope-authorized reviewer; approval creates one Temporary Access rule |
 | W-04 | Five new users do the tasks of `UI_REDESIGN_NOVICE_USABILITY_PROTOCOL_2026-10-14.md` | its pass level |
 | W-05 | Keyboard only, screen reader, phone width | every task of W-01 can be finished |
+| W-06 | Alice creates Engineering profile → issues two separate one-time grants → enrolls Hosts and edits own services/rules | immutable owner/registrar; grant replay, foreign ID and stale profile invalid; Bob cannot see or mutate |
+| W-07 | Team management role changes, explicit sharing and reviewed Host transfer; direct cross-scope API/CLI/Bundle/management MCP | independently enforce read vs use vs edit; scoped counts, lists, exports, audit, revision; no root/sudo reliance or global escalation |
+| W-08 | Generic OIDC test IdP: explicit mapping, denied claim/role escalation, identity collision, membership change and IdP outage | bounded sessions/local revocation, local MFA/recovery unaffected, default no access to unassigned users, no secret leak |
+| W-09 | Scoped request/reviewer, approve/deny, self/foreign reviewer rejection, stale scope/TTL/revision, expiry/revocation | exactly one valid Temporary Access grant, use-only, existing policy and audit; no replay or restored authority |
+| W-10 | Laptop widths 1280/1366/1440/1920, then mobile; actual rendered Foundation scope selector, profile, Host detail and policy dialogs | task completion, visible scope, no cross-Workspace leakage, no generated reference substitution |
 
 ### Stage 7: staged Agent update
 
