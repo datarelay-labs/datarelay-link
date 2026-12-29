@@ -375,7 +375,6 @@ def render_frpc_toml_text(
     services: dict,
     transport: str = "tcp",
     ca_file: str = "",
-    reload_admin: Optional[dict] = None,
     customer_proxy=None,
 ) -> str:
     transport = (transport or "tcp").strip().lower() or "tcp"
@@ -401,16 +400,6 @@ def render_frpc_toml_text(
         import drlink_agent_proxy as _agent_proxy
 
         lines.extend(_agent_proxy.frpc_transport_lines(customer_proxy))
-    if reload_admin:
-        # Only preserve an already-provisioned, authenticated loopback admin
-        # listener. The renderer itself never opens a new management port.
-        lines.extend([
-            "",
-            'webServer.addr = "127.0.0.1"',
-            "webServer.port = %d" % int(reload_admin["port"]),
-            "webServer.user = %s" % json.dumps(reload_admin["user"]),
-            "webServer.password = %s" % json.dumps(reload_admin["password"]),
-        ])
     for sid, item in sorted(services.items(), key=lambda kv: str(kv[0])):
         if not isinstance(item, dict):
             continue
@@ -606,91 +595,7 @@ def build_desired_runtime_services(
     return services
 
 
-def _trusted_existing_frpc_admin(path: Path, config_text: Optional[str]) -> Optional[dict]:
-    """Recognize a *preexisting* owner-provisioned secure local reload API.
-
-    Never mint credentials, open ports or accept unauthenticated/wildcard
-    webServer settings through a configuration replay. This parser is intentionally
-    narrow: unexpected webServer fields disable this optimization.
-    """
-    if not config_text:
-        return None
-    try:
-        metadata = path.lstat()
-        folder = path.parent.stat()
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_mode & 0o077
-            or metadata.st_nlink != 1
-            or metadata.st_uid != os.geteuid()
-            or folder.st_uid != os.geteuid()
-            or folder.st_mode & 0o022
-        ):
-            return None
-    except OSError:
-        return None
-    pairs = {}
-    # Ignore sections after the first proxy table for admin eligibility:
-    # webServer fields may not be forged as apparent top-level settings
-    # inside a proxy record.
-    for raw in config_text.split("\n[[proxies]]", 1)[0].splitlines():
-        line = raw.strip()
-        if not line.startswith("webServer."):
-            continue
-        m = re.fullmatch(
-            r"webServer\.(addr|port|user|password)\s*=\s*(.+)", line
-        )
-        if not m or m.group(1) in pairs:
-            return None
-        key, value = m.groups()
-        try:
-            decoded = int(value) if key == "port" else json.loads(value)
-        except (ValueError, TypeError, json.JSONDecodeError):
-            return None
-        pairs[key] = decoded
-    if set(pairs) != {"addr", "port", "user", "password"}:
-        return None
-    if pairs["addr"] != "127.0.0.1":
-        return None
-    if not isinstance(pairs["port"], int) or isinstance(pairs["port"], bool):
-        return None
-    if not 1024 <= pairs["port"] <= 65535:
-        return None
-    user, password = pairs["user"], pairs["password"]
-    if not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", user):
-        return None
-    if (not isinstance(password, str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]{40,128}", password)
-            or len(set(password)) < 16):
-        return None
-    return pairs
-
-
-def _unchanged_frpc_common(prev_text: str, next_text: str) -> bool:
-    """Hot reload changes *only* proxy declarations, never common settings."""
-    return (prev_text.split("\n[[proxies]]", 1)[0].strip()
-            == next_text.split("\n[[proxies]]", 1)[0].strip())
-
-
-def _frpc_running_invocation_id() -> str:
-    """Systemd current process generation; never trust an earlier start."""
-    try:
-        result = subprocess.check_output(
-            ["systemctl", "show", "drlink-client",
-             "-p", "ActiveState", "-p", "InvocationID"],
-            timeout=5, text=True,
-        )
-        state = dict(line.split("=", 1) for line in result.splitlines() if "=" in line)
-        if state.get("ActiveState") == "active":
-            candidate = state.get("InvocationID") or ""
-            if re.fullmatch(r"[0-9a-f]{32}", candidate):
-                return candidate
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return ""
-
-
-def _frpc_proxy_names(host_id: str, services: dict) -> set[str]:
+def _frpc_proxy_names(host_id: str, services: dict) -> set:
     return {
         "%s-%s" % (host_id, rec.get("id") or sid)
         for sid, rec in services.items()
@@ -698,80 +603,8 @@ def _frpc_proxy_names(host_id: str, services: dict) -> set[str]:
     }
 
 
-def _reload_frpc_authenticated(
-    path: Path, *, root: Optional[str], host_id: str, expected: dict,
-    removed_names: Optional[set[str]] = None,
-) -> None:
-    """Reload over an existing authenticated local API and verify fresh state.
-
-    No secret or raw admin response is included in public errors. Rejected,
-    missing or stale admin endpoint fails closed rather than restarting all
-    unrelated active Remote Services.
-    """
-    # The active FRP process generation must not change during hot reload.
-    # Mac/non-systemd instances must first implement equivalent native proof.
-    real_runtime = not root or str(root).rstrip("/") in ("", "/")
-    prior_invocation = _frpc_running_invocation_id() if real_runtime else "unit-fixture"
-    if not prior_invocation:
-        raise ControlPlaneError(
-            "Authenticated local frpc reload requires a verified running Agent generation."
-        )
-    binary = Path("/usr/local/bin/frpc")
-    if not binary.is_file():
-        raise ControlPlaneError("Authenticated local frpc reload is unavailable; no broad restart performed.")
-    for op in ("verify", "reload", "status"):
-        try:
-            completed = subprocess.run(
-                [str(binary), op, "-c", str(path)],
-                capture_output=True, text=True, timeout=30, check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ControlPlaneError(
-                "Authenticated local frpc %s could not be completed; check system diagnostics." % op
-            ) from exc
-        if completed.returncode != 0:
-            raise ControlPlaneError(
-                "Authenticated local frpc %s was rejected or failed; no broad restart performed." % op
-            )
-        if op == "status":
-            # Status must unambiguously contain a separate healthy row for
-            # every desired proxy. A CLI exit 0 by itself is not evidence.
-            lines = (completed.stdout or "").splitlines()
-            if removed_names:
-                for name in removed_names:
-                    for line in lines:
-                        words = line.split()
-                        if words and words[0] == name:
-                            # A removed proxy must not remain in the active
-                            # Admin inventory, even as Error: it could later
-                            # reconnect without operator authorization.
-                            raise ControlPlaneError(
-                                "Authenticated reload retained a removed live proxy."
-                            )
-            for sid, rec in expected.items():
-                if not isinstance(rec, dict) or rec.get("enabled", True) is False:
-                    continue
-                name = "%s-%s" % (host_id, rec.get("id") or sid)
-                entries = [line.split() for line in lines
-                           if line.split() and line.split()[0] == name]
-                if len(entries) != 1 or not any(
-                    value.lower() in ("running", "online") for value in entries[0][1:]
-                ):
-                    raise ControlPlaneError(
-                        "Authenticated local frpc status did not verify all expected proxies."
-                    )
-    if real_runtime and _frpc_running_invocation_id() != prior_invocation:
-        raise ControlPlaneError(
-            "Authenticated local frpc reload changed the Agent process generation."
-        )
-    if not _current_runtime_ready(root, host_id, expected):
-        raise ControlPlaneError(
-            "Authenticated local frpc reload lacks verified current-generation proxy evidence."
-        )
-
-
 def _stop_frpc_for_recovery(root: Optional[str] = None) -> None:
-    """Fail closed using the existing verified Agent stop/disable contract."""
+    """Stop the Agent connection: the last resort when a withdrawn service may still be reachable."""
     if root and str(root).rstrip("/") not in ("", "/"):
         return  # Isolated test root: never operate a host unit.
     common = Path(__file__).resolve().with_name("frp-client-common.sh")
@@ -782,36 +615,6 @@ def _stop_frpc_for_recovery(root: Optional[str] = None) -> None:
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ControlPlaneError("Agent stop/disable could not be verified") from exc
-
-
-def _proxy_endpoint_signature(sid, rec):
-    if not isinstance(rec, dict) or rec.get("enabled", True) is False:
-        return None
-    try:
-        return (str(rec.get("id") or sid), str(rec["local_ip"]),
-                int(rec["local_port"]), int(rec["remote_port"]))
-    except (KeyError, TypeError, ValueError):
-        return None
-
-
-def _authorized_prior_services(prior, current):
-    """Keep only previously present, still-identical authorized endpoints."""
-    safe = {}
-    restrictive = False
-    for sid, rec in prior.items():
-        signature = _proxy_endpoint_signature(sid, rec)
-        candidate = current.get(sid)
-        if signature is None:
-            if isinstance(rec, dict) and rec.get("enabled", True) is False and candidate == rec:
-                safe[sid] = candidate
-            elif isinstance(rec, dict) and rec.get("enabled", True) is not False:
-                restrictive = True
-            continue
-        if _proxy_endpoint_signature(sid, candidate) == signature:
-            safe[sid] = candidate
-        else:
-            restrictive = True
-    return safe, restrictive
 
 
 def _restart_frpc(root: Optional[str] = None) -> None:
@@ -855,257 +658,118 @@ def _restart_frpc(root: Optional[str] = None) -> None:
         raise ControlPlaneError("failed to restart drlink-client: %s" % detail) from exc
 
 
-def _runtime_log_cursor() -> str:
-    common = Path(__file__).resolve().with_name('frp-client-common.sh')
-    try:
-        cursor = subprocess.check_output(
-            ['bash', '-c', 'source "$1"; frp_client_journal_cursor',
-             'drlink-runtime-cursor', str(common)], text=True, timeout=15).strip()
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ControlPlaneError('Agent runtime generation evidence is unavailable') from exc
-    if not cursor:
-        raise ControlPlaneError('Agent runtime generation evidence is unavailable')
-    return cursor
+def _agent_binary(root: Optional[str] = None) -> str:
+    """The installed frpc; on macOS it lies with the state of the Agent."""
+    if sys.platform == 'darwin':
+        return str(_client_state_path(root).parent / 'bin' / 'frpc')
+    return '/usr/local/bin/frpc'
 
 
-def _supervisor_process_running(pid):
-    # The unit template may exec the legacy frpc binary for an existing Admin
-    # configuration. Unit metadata alone is not evidence of the live runtime.
-    try:
-        args = Path('/proc/%d/cmdline' % int(pid)).read_bytes().split(b'\0')
-        return b'/usr/local/lib/drlink/drlink_frpc_supervisor.py' in args
-    except (OSError, ValueError, TypeError):
-        return False
+def _agent_service_instance() -> tuple:
+    """(pid, invocation) of the running Agent connection service; (0, '') when it does not run.
 
-
-def _supervised_invocation(root=None):
-    if (root and str(root).rstrip('/') not in ('', '/')) or not sys.platform.startswith('linux'):
-        return ''
-    try:
-        props = subprocess.check_output(
-            ['systemctl', 'show', 'drlink-client', '-p', 'ActiveState', '-p', 'InvocationID', '-p', 'ExecStart', '-p', 'MainPID'],
-            text=True, timeout=5)
-        data = dict(line.split('=', 1) for line in props.splitlines() if '=' in line)
-        if (data.get('ActiveState') == 'active'
-                and 'drlink_frpc_supervisor.py' in data.get('ExecStart', '')
-                and _supervisor_process_running(data.get('MainPID'))
-                and re.fullmatch(r'[0-9a-f]{32}', data.get('InvocationID', ''))
-                and _trusted_existing_frpc_admin(_frpc_toml_path(root), _frpc_toml_path(root).read_text()) is None):
-            return data['InvocationID']
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return ''
-
-
-def _wait_supervised_runtime(root, host_id, desired, *, timeout_seconds=60):
-    import time
-    # Explicit fault injection must terminate the public operation rather than
-    # consume the primary and rollback wait windows (S-021).
-    if str(os.environ.get("DRLINK_FAULT_RUNTIME_RESTART") or "").strip().lower() in (
-        "1", "yes", "y", "true"
-    ):
-        raise ControlPlaneError("Agent runtime restart failed (injected fault)")
-    until = time.monotonic() + timeout_seconds
-    while time.monotonic() < until:
-        if _current_runtime_ready(root, host_id, desired):
-            return
-        time.sleep(.2)
-    raise ControlPlaneError('Isolated proxy generation could not be verified; previous configuration will be restored')
-
-
-_FRPC_CONN_LOST_MARKERS = (
-    'login server failed', 'login to server failed', 'session closed',
-    'control worker is closed', 'try to reconnect', 'try to connect to server',
-    'connect to server error', 'read from control stream closed',
-)
-# A healthy Agent can run for days: later per-connection log noise may push the
-# last "login to server success" line out of a fixed-size tail. The tail is
-# therefore widened step by step until a connection boundary is visible. If no
-# boundary is found even in the widest window the proof stays absent (fail
-# closed) -- nothing is ever inferred from missing evidence.
-_DARWIN_LOG_WINDOWS = (524288, 4194304, 16777216)
-_JOURNAL_WINDOWS = (2000, 20000, 100000)
-
-
-def _has_connection_boundary(logs) -> bool:
-    """True when ``logs`` holds a login success or a connection-lost line."""
-    for line in logs:
-        lower = line.lower()
-        if 'login to server success' in lower or any(m in lower for m in _FRPC_CONN_LOST_MARKERS):
-            return True
-    return False
-
-
-def _log_epoch_ready(logs, host_id, expected) -> bool:
-    """True when the latest frpc connection epoch in ``logs`` proves every expected proxy."""
-    # Only this live process generation and its latest connection epoch can
-    # establish continuity. A success from a prior connection is insufficient.
-    connected = False
-    epoch = []
-    for line in logs:
-        lower = line.lower()
-        if 'login to server success' in lower:
-            connected = True
-            epoch = []
-        elif any(marker in lower for marker in _FRPC_CONN_LOST_MARKERS):
-            connected = False
-            epoch = []
-        elif connected:
-            epoch.append(line)
-    if not connected:
-        return False
-    for sid, rec in expected.items():
-        if not isinstance(rec, dict) or rec.get('enabled', True) is False:
-            continue
-        name = '%s-%s' % (host_id, rec.get('id') or sid)
-        mentions = []
-        for line in epoch:
-            removed = re.search(r'proxy removed:\s*\[([^\]]*)\]', line)
-            if removed and name in removed.group(1).split():
-                mentions.append('proxy removed')
-            elif '[%s]' % name in line and any(
-                event in line.lower() for event in ('start proxy', 'stop proxy')
-            ):
-                mentions.append(line)
-        if not mentions or 'start proxy success' not in mentions[-1].lower():
-            return False
-    return True
-
-
-_ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*m')
-_FRPC_LOG_TIME = re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})')
-_DARWIN_FRPC_LABEL = 'com.datarelay.drlink.frpc'
-
-
-def _darwin_runtime_ready(root, host_id, expected) -> bool:
-    """macOS proof bound to the live launchd-owned frpc process.
-
-    launchctl job presence alone could admit a stale or absent proxy, so the proof
-    requires (1) the launchd job to be running with a pid, (2) that pid to be the
-    frpc binary, and (3) the connection epoch to come only from log lines written
-    at or after that process started. Any parsing or I/O problem fails closed.
+    The process itself has to be the supervisor: metadata of the unit alone is no evidence of what runs.
     """
-    import time
-
     try:
-        out = subprocess.check_output(
-            ['launchctl', 'print', 'system/' + _DARWIN_FRPC_LABEL],
-            text=True, timeout=5, stderr=subprocess.DEVNULL)
-        top = dict(re.findall(r'(?m)^\t(state|pid) = (\S+)$', out))
-        if top.get('state') != 'running' or not (top.get('pid') or '').isdigit():
-            return False
-        pid = top['pid']
-        env = dict(os.environ, LC_ALL='C', LANG='C')
-        comm = subprocess.check_output(
-            ['ps', '-o', 'comm=', '-p', pid], text=True, timeout=5, env=env).strip()
-        if os.path.basename(comm) != 'frpc':
-            return False
-        lstart = subprocess.check_output(
-            ['ps', '-o', 'lstart=', '-p', pid], text=True, timeout=5, env=env)
-        started = time.mktime(time.strptime(' '.join(lstart.split()), '%a %b %d %H:%M:%S %Y'))
-        log_path = _frpc_toml_path(root).parent / 'logs' / 'frpc.out.log'
-        size = log_path.stat().st_size
-        started_text = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(started))
-        for window in _DARWIN_LOG_WINDOWS:
-            with open(log_path, 'rb') as handle:
-                handle.seek(max(0, size - window))
-                raw = handle.read().decode('utf-8', 'replace')
-            current = []
-            for line in raw.splitlines():
-                line = _ANSI_ESCAPE.sub('', line)
-                stamp = _FRPC_LOG_TIME.match(line)
-                if stamp and stamp.group(1) >= started_text:
-                    current.append(line)
-            if _has_connection_boundary(current):
-                return _log_epoch_ready(current, host_id, expected)
-            if window >= size:
-                return False  # the whole log was scanned: no connection proof
-        return False
-    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
-        return False
+        if sys.platform == 'darwin':
+            out = subprocess.check_output(['launchctl', 'print', 'system/' + _DARWIN_FRPC_LABEL],
+                                          text=True, timeout=5, stderr=subprocess.DEVNULL)
+            top = dict(re.findall(r'(?m)^\t(state|pid) = (\S+)$', out))
+            if top.get('state') != 'running':
+                return 0, ''
+            pid, invocation = int(top.get('pid') or 0), ''
+            command = subprocess.check_output(['/bin/ps', '-o', 'command=', '-p', str(pid)], text=True, timeout=5)
+        elif sys.platform.startswith('linux'):
+            out = subprocess.check_output(['systemctl', 'show', 'drlink-client', '-p', 'ActiveState', '-p',
+                                           'InvocationID', '-p', 'MainPID'], text=True, timeout=5)
+            data = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+            pid, invocation = int(data.get('MainPID') or 0), data.get('InvocationID') or ''
+            if data.get('ActiveState') != 'active' or not re.fullmatch(r'[0-9a-f]{32}', invocation):
+                return 0, ''
+            command = Path('/proc/%d/cmdline' % pid).read_bytes().replace(b'\0', b' ').decode('utf-8', 'replace')
+        else:
+            return 0, ''  # Windows has its own native path.
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0, ''
+    return (pid, invocation) if 'drlink_frpc_supervisor.py' in command else (0, '')
+
+
+def live_services(root: Optional[str] = None) -> Optional[dict]:
+    """What runs now for each proxy name (see ``drlink_frpc_supervisor.live_state``); None without proof."""
+    from drlink_frpc_supervisor import live_state
+
+    pid, invocation = _agent_service_instance()
+    return live_state(_frpc_toml_path(root), invocation, pid) if pid else None
+
+
+def _injected_fault(*names) -> bool:
+    return any(str(os.environ.get('DRLINK_FAULT_RUNTIME_' + name) or '').strip().lower() in ('1', 'yes', 'true', 'y')
+               for name in names)
 
 
 def _current_runtime_ready(root, host_id, expected) -> bool:
-    if any(str(os.environ.get(key) or '').lower() in ('1', 'yes', 'true', 'y')
-           for key in ('DRLINK_FAULT_RUNTIME_VERIFY', 'DRLINK_FAULT_RUNTIME_RESTART', 'DRLINK_FAULT_RUNTIME_CONFIG')):
+    """True when every service of ``expected`` is up now with its present settings.
+
+    Without services: when the Agent has a connection to the Server.
+    """
+    if _injected_fault('VERIFY', 'RESTART', 'CONFIG'):
         return False
     if _isolated_skip_fixture(root):
         return True  # Exact isolated, activation-disabled test fixture only.
-    if sys.platform == 'darwin':
-        return _darwin_runtime_ready(root, host_id, expected)
-    if not sys.platform.startswith('linux'):
-        # Python-on-Windows has no bound current-process proof and fails closed.
-        # Windows PowerShell has its separate native path.
+    live = live_services(root)
+    if live is None:
         return False
+    names = _frpc_proxy_names(host_id, expected)
+    if not names:
+        return any(state['connected'] for state in live.values())
+    return all(name in live and live[name]['ready'] and live[name]['current'] for name in names)
+
+
+def _changed_proxies(before: Optional[str], after: str) -> tuple:
+    """(names to start with new settings, names that must go away, whether the common settings changed)."""
+    from drlink_frpc_supervisor import common_text, split_config
+
+    new = split_config(after)
     try:
-        props = subprocess.check_output(
-            ['systemctl', 'show', 'drlink-client', '-p', 'ActiveState', '-p', 'InvocationID', '-p', 'ExecStart', '-p', 'MainPID'],
-            text=True, timeout=5)
-        data = dict(line.split('=', 1) for line in props.splitlines() if '=' in line)
-        invocation = data.get('InvocationID', '')
-        if data.get('ActiveState') != 'active' or not re.fullmatch(r'[0-9a-f]{32}', invocation):
-            return False
-        if ('drlink_frpc_supervisor.py' in data.get('ExecStart', '')
-                and _supervisor_process_running(data.get('MainPID'))
-                and _trusted_existing_frpc_admin(_frpc_toml_path(root), _frpc_toml_path(root).read_text()) is None):
-            from drlink_frpc_supervisor import live_status
-            return live_status(_frpc_toml_path(root), invocation) is not None
-        for window in _JOURNAL_WINDOWS:
-            logs = subprocess.check_output(
-                ['journalctl', '_SYSTEMD_INVOCATION_ID=' + invocation, '-n', str(window), '--no-pager'],
-                text=True, timeout=30).splitlines()
-            if _has_connection_boundary(logs):
-                return _log_epoch_ready(logs, host_id, expected)
-            if len(logs) < window:
-                return False  # the whole invocation journal was read
-        return False
-    except (OSError, subprocess.SubprocessError):
-        return False
+        old = split_config(before or '')
+    except ValueError:
+        return set(new), set(), False
+    common = common_text(before) != common_text(after)
+    return {name for name in new if old.get(name) != new[name]}, set(old) - set(new), common
 
 
-def verify_runtime_proxies(
-    *,
-    root: Optional[str],
-    host_id: str,
-    expected: dict,
-    toml_text: str,
-    since_cursor: Optional[str] = None,
-) -> None:
-    if str(os.environ.get("DRLINK_FAULT_RUNTIME_VERIFY") or "").strip().lower() in (
-        "1",
-        "yes",
-        "y",
-        "true",
-    ):
-        raise ControlPlaneError("runtime activation could not be verified")
-    v24_names = []
-    for sid, rec in expected.items():
-        if not isinstance(rec, dict) or rec.get("enabled", True) is False:
-            continue
-        if not rec.get("v24_remote_service"):
-            continue
-        proxy_name = "%s-%s" % (host_id, rec.get("id") or sid)
-        v24_names.append((proxy_name, int(rec["remote_port"])))
-        needle_name = 'name = "%s"' % proxy_name
-        needle_port = "remotePort = %s" % int(rec["remote_port"])
-        if needle_name not in toml_text or needle_port not in toml_text:
-            raise ControlPlaneError(
-                "runtime activation could not be verified for proxy '%s'" % proxy_name
-            )
-    if not root or str(root).rstrip('/') in ('', '/'):
-        if not since_cursor:
-            raise ControlPlaneError('Agent runtime activation lacks fresh generation evidence')
-        names = ['%s-%s' % (host_id, rec.get('id') or sid)
-                 for sid, rec in expected.items()
-                 if isinstance(rec, dict) and rec.get('enabled', True) is not False]
-        common = Path(__file__).resolve().with_name('frp-client-common.sh')
-        try:
-            subprocess.run(
-                ['bash', '-c', 'source "$1"; shift; wait_for_proxies "$@"',
-                 'drlink-runtime-verify', str(common), '--since-cursor=' + since_cursor, *names],
-                check=True, capture_output=True, text=True, timeout=90)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ControlPlaneError('Agent connection and proxy activation could not be verified for the new runtime generation') from exc
+def _await_services(root, changed: set, removed: set, *, timeout_seconds=60) -> tuple:
+    """Wait for the services that this change touches. Returns ({name: why it is not up}, names still there).
+
+    Services that it does not touch are neither waited for nor able to fail it. A service that the Server refuses
+    is not waited for to the end: the supervisor goes on asking, and its status says why.
+    """
+    if _injected_fault('RESTART', 'VERIFY'):
+        raise ControlPlaneError("Agent runtime activation failed (injected fault)")
+    until, refused = time.monotonic() + timeout_seconds, {}
+    while True:
+        live, now = live_services(root), time.monotonic()
+        if live is not None:
+            waiting = {name: live.get(name) or {} for name in changed
+                       if not (live.get(name) or {}).get('ready') or not live[name]['current']}
+            left = {name for name in removed if name in live}
+            for name in set(refused) - set(waiting):
+                refused.pop(name)
+            for name, state in waiting.items():
+                if state.get('reason') and state.get('connected') and state.get('current'):
+                    refused.setdefault(name, now)
+            if not left and all(now - refused.get(name, now) >= _REFUSED_SECONDS for name in waiting):
+                return {name: state.get('reason') or 'it did not start in time' for name, state in waiting.items()}, left
+        if now >= until:
+            if live is None:
+                raise ControlPlaneError('The Agent service does not report the state of its connections.')
+            return {name: state.get('reason') or 'it did not start in %d seconds' % timeout_seconds
+                    for name, state in waiting.items()}, left
+        time.sleep(.2)
+
+
+_REFUSED_SECONDS = 12.0
+_DARWIN_FRPC_LABEL = 'com.datarelay.drlink.frpc'
 
 
 def _agent_runtime_intent_snapshot(plane_db) -> tuple:
@@ -1184,9 +848,11 @@ def _apply_agent_runtime_serialized(
     force_reapply: bool = False,
     before_generation_change=None,
 ) -> dict:
-    """Render + apply frpc runtime for desired Remote Services.
+    """Render the wanted Remote Services and put those that changed into effect, each on its own.
 
-    Returns {ok, applied, removed, error, generation}.
+    ``ok``: the configuration is stored, what was withdrawn is gone, and the shared settings work. ``failed`` names the
+    services that are not up although they are wanted, each with its reason; they are tried again without another
+    command, and no other service is touched by it. ``status`` of each service is recorded accordingly.
     """
     if not runtime_should_apply():
         return {"ok": True, "skipped": True, "applied": [], "removed": [], "generation": 0}
@@ -1240,11 +906,7 @@ def _apply_agent_runtime_serialized(
                 filtered[sid] = rec
         desired = filtered
 
-    host_id = str(state.get("host_id") or "").strip()
-    if not host_id:
-        machine_id = str(state.get("machine_id") or "")
-        hostname = str(state.get("hostname") or "host")
-        host_id = "%s-%s" % (hostname, machine_id[:8] if machine_id else "local")
+    host_id = _state_host_id(state)
 
     if names is None and backup_toml is not None:
         # A transiently incomplete catalog must not replace a previously
@@ -1348,11 +1010,12 @@ def _apply_agent_runtime_serialized(
         isinstance(r, dict) and r.get("enabled", True) is not False for r in desired.values()
     )
 
-    restart_attempted = False
-    reload_attempted = False
-    isolated_attempted = False
-    hot_reload_admin = _trusted_existing_frpc_admin(prev_toml, backup_toml)
-    artifacts_written = False
+    real_runtime = not root or str(root).rstrip('/') in ('', '/')
+    failed = {}
+
+    def refuse(message):
+        return {"ok": False, "applied": [], "removed": [], "generation": 0, "error": message}
+
     try:
         toml_text = render_frpc_toml_text(
             server=server,
@@ -1362,207 +1025,89 @@ def _apply_agent_runtime_serialized(
             services=desired,
             transport=transport,
             ca_file=ca_file,
-            reload_admin=hot_reload_admin,
             customer_proxy=customer_proxy,
         )
         validate_frpc_toml_text(toml_text)
-        if _agent_runtime_intent_snapshot(plane_db) != intent_snapshot:
-            return {
-                "ok": False, "applied": [], "removed": [], "generation": 0,
-                "error": "Agent Remote Service intent changed before runtime activation; retry synchronization",
-            }
-        if str(os.environ.get("DRLINK_FAULT_RUNTIME_CONFIG") or "").strip().lower() in (
-            "1",
-            "yes",
-            "y",
-            "true",
-        ):
+        changed, removed, common_changed = _changed_proxies(backup_toml, toml_text)
+        if _injected_fault('CONFIG'):
             raise ControlPlaneError("invalid generated runtime config (injected fault)")
+    except (ControlPlaneError, ValueError) as exc:
+        return refuse(str(exc))
+    stale = "Agent Remote Service intent changed before runtime activation; retry synchronization"
+    if _agent_runtime_intent_snapshot(plane_db) != intent_snapshot:
+        return refuse(stale)
 
-        # Updating Agent metadata does not require restarting every live FRP
-        # proxy when the complete rendered TOML and the verified live proxy
-        # generation are unchanged. A previous state-only comparison caused
-        # unnecessary full restarts during synchronization and interrupted
-        # otherwise unrelated public Remote Services.
-        #
-        # Real hosts must still pass _current_runtime_ready (current systemd
-        # InvocationID plus proxy successes in this connection epoch). Merely
-        # observing client-state on disk never proves runtime HEALTHY.
-        if (not force_reapply and toml_text == backup_toml
-                and _current_runtime_ready(root, host_id, desired)):
-            metadata_updated = state != new_state
-            if metadata_updated:
-                artifacts_written = True
-                _write_agent_state_keeping_approval(prev_state_path, new_state)
-            if names is None:
-                mark_runtime_status(plane_db, ok=True)
-            return {'ok': True, 'no_change': True, 'metadata_updated': metadata_updated,
-                    'applied': [], 'removed': [], 'error': '', 'generation': 0,
-                    'host_id': host_id, 'toml': str(prev_toml)}
+    # Nothing to change and everything up: metadata alone never touches a connection.
+    if not force_reapply and toml_text == backup_toml and _current_runtime_ready(root, host_id, desired):
+        metadata_updated = state != new_state
+        if metadata_updated:
+            _write_agent_state_keeping_approval(prev_state_path, new_state)
+        if names is None:
+            mark_runtime_status(plane_db, ok=True)
+        return {'ok': True, 'no_change': True, 'metadata_updated': metadata_updated,
+                'applied': [], 'removed': [], 'failed': {}, 'error': '', 'generation': 0,
+                'host_id': host_id, 'toml': str(prev_toml)}
 
-        real_runtime = not root or str(root).rstrip('/') in ('', '/')
-        # A previously provisioned strongly authenticated loopback admin API
-        # permits narrowly scoped proxy updates without disrupting unrelated
-        # running FRP connections. This cannot bootstrap/create the API; its
-        # first enablement is a separate, explicitly authorized change.
-        reload_safe = (
-            hot_reload_admin is not None and not force_reapply
-            and backup_toml is not None
-            and _unchanged_frpc_common(backup_toml, toml_text)
-            and _current_runtime_ready(root, host_id, state.get("services") or {})
-        )
-        isolated_runtime = bool(_supervised_invocation(root))
-        cursor = _runtime_log_cursor() if real_runtime and not reload_safe and not isolated_runtime else None
-        # The journal cursor and authenticated reload probe may take time.
-        # Do not write files from a desired set built before a concurrent
-        # signed delete, disable, or endpoint change. We cannot hold a DB
-        # write lock across systemctl restart: its ExecStartPre writes this DB.
-        if _agent_runtime_intent_snapshot(plane_db) != intent_snapshot:
-            return {
-                "ok": False, "applied": [], "removed": [], "generation": 0,
-                "error": "Agent Remote Service intent changed before runtime activation; retry synchronization",
-            }
-        # The unchanged-runtime shortcut above was not taken: this apply really
-        # replaces the generation. A caller that deliberately kept verified
-        # services HEALTHY because live proof still held (explicit synchronize of
-        # an unchanged service) must now fail closed first, and publish that, so no
-        # reader ever sees HEALTHY with runtime_verified=0 across the restart. This
-        # is the last intent-snapshot comparison, so the hook may rewrite status.
-        if before_generation_change is not None:
-            before_generation_change()
-        # Any changed generation invalidates prior verification until fresh
-        # runtime and registered-proxy evidence is obtained.
-        # Refresh all included rows after the complete generation is verified.
-        with plane_db.batch():
-            plane_db.conn.execute(
-                'UPDATE agent_remote_services SET runtime_verified = 0 WHERE delete_pending = 0')
-        artifacts_written = True
+    running = real_runtime and bool(_agent_service_instance()[0])
+    if running and common_changed:
+        # Every service depends on these settings, and none can be connected twice. So they are proven with a
+        # connection of their own before the ones that work are given up.
+        from drlink_frpc_supervisor import probe
+        problem = probe(toml_text, prev_toml.parent / 'runtime-proxies', _agent_binary(root))
+        if problem:
+            return refuse("The new connection settings do not work, so the present ones stay in use: %s." % problem)
+    if _agent_runtime_intent_snapshot(plane_db) != intent_snapshot:
+        return refuse(stale)  # the probe may have taken a while
+
+    touched = [rec.get("name") for sid, rec in desired.items() if isinstance(rec, dict) and rec.get("name")
+               and "%s-%s" % (host_id, rec.get("id") or sid) in changed]
+    # A caller that kept these services HEALTHY because their proof still held publishes first that it does not.
+    if before_generation_change is not None and (touched or force_reapply):
+        before_generation_change(touched)
+    with plane_db.batch():
+        for name in touched:
+            plane_db.conn.execute('UPDATE agent_remote_services SET runtime_verified = 0 '
+                                  'WHERE delete_pending = 0 AND name = ? COLLATE NOCASE', (name,))
+    withdrawn = removed | {name for name in changed if backup_toml and 'name = "%s"' % name in backup_toml}
+    try:
         _write_agent_state_keeping_approval(prev_state_path, new_state)
         _atomic_write_text(prev_toml, toml_text)
-        if isolated_runtime:
-            isolated_attempted = True
-            _wait_supervised_runtime(root, host_id, desired)
-        elif reload_safe:
-            reload_attempted = True
-            _reload_frpc_authenticated(
-                prev_toml, root=root, host_id=host_id, expected=desired,
-                removed_names=(
-                    _frpc_proxy_names(host_id, state.get("services") or {})
-                    - _frpc_proxy_names(host_id, desired)
-                ),
-            )
-        else:
-            restart_attempted = True
+    except Exception as exc:
+        # The running services still follow the previous file. That is right unless it holds something withdrawn.
+        try:
+            if backup_state is not None:
+                _write_agent_state_keeping_approval(prev_state_path, json.loads(backup_state), text=backup_state)
+        except Exception:
+            pass
+        if withdrawn:
+            return refuse("%s %s" % (exc, _stop_for_withdrawn(plane_db, root)))
+        return refuse(str(exc))
+    try:
+        if not running:
             _restart_frpc(root)
-            verify_runtime_proxies(
-                root=root, host_id=host_id, expected=desired,
-                toml_text=toml_text, since_cursor=cursor
-            )
-        if names is None:
-            # Fresh activation proves this apply, but a long-lived HEALTHY bit
-            # also needs proof that these proxies belong to the process and
-            # connection epoch still running now. Native hosts without that
-            # second proof remain DEGRADED for lifecycle verification.
+        if real_runtime:
+            failed, left = _await_services(root, changed, removed)
+            if left:
+                return refuse("A withdrawn service is still running. " + _stop_for_withdrawn(plane_db, root))
+    except Exception as exc:
+        # The configuration is stored and is what is wanted; the service manager and the supervisor go on with it.
+        # A restart cannot bring back what was withdrawn. Whether an old process still runs is not known here.
+        if running and removed:
+            return refuse("%s %s" % (exc, _stop_for_withdrawn(plane_db, root)))
+        return refuse(str(exc))
+    if names is None:
+        if real_runtime:
+            mark_runtime_status(plane_db, ok=True)
+        else:
             current_ready = _current_runtime_ready(root, host_id, desired)
             mark_runtime_status(
                 plane_db, ok=current_ready,
                 reason="Runtime proxy is not ready in the active generation."
                 if not current_ready else "",
             )
-    except Exception as exc:
-        # Re-evaluate committed intent at the failure boundary. Restoring
-        # old bytes is only safe when every previously enabled endpoint is
-        # still authorized. A signed delete/disable or changed target/port
-        # must never be undone by runtime rollback.
-        try:
-            current_intent = _agent_runtime_intent_snapshot(plane_db)
-            fresh = build_desired_runtime_services(plane_db, state, root=root)
-            safe_services, restrictive = _authorized_prior_services(
-                state.get("services") or {}, fresh)
-            if _agent_runtime_intent_snapshot(plane_db) != current_intent:
-                safe_services, restrictive = {}, True
-        except Exception:
-            safe_services, restrictive = {}, True
-        if restrictive:
-            recovery_errors = []
-            # The existing runtime may still contain a withdrawn endpoint.
-            # Stop/disable instead of restarting the unauthorized generation.
-            # This is intentionally stricter than additive hot-reload rollback.
-            try:
-                _stop_frpc_for_recovery(root)
-            except Exception:
-                recovery_errors.append("Agent stop/disable could not be verified")
-            try:
-                # A second restriction can be committed while stop waits.
-                # Never write a projection derived before that restriction.
-                current_intent = _agent_runtime_intent_snapshot(plane_db)
-                fresh = build_desired_runtime_services(plane_db, state, root=root)
-                safe_services, _ = _authorized_prior_services(safe_services, fresh)
-                if _agent_runtime_intent_snapshot(plane_db) != current_intent:
-                    safe_services = {}
-                safe_state = dict(state, services=safe_services)
-                safe_state["management_only"] = not any(
-                    _proxy_endpoint_signature(sid, rec) is not None
-                    for sid, rec in safe_services.items())
-                safe_toml = render_frpc_toml_text(
-                    server=server, server_port=server_port, token=token,
-                    host_id=host_id, services=safe_services, transport=transport,
-                    ca_file=ca_file, reload_admin=hot_reload_admin,
-                    customer_proxy=customer_proxy)
-                validate_frpc_toml_text(safe_toml)
-                _atomic_write_text(prev_toml, safe_toml)
-                _write_agent_state_keeping_approval(prev_state_path, safe_state)
-            except Exception:
-                recovery_errors.append("restrictive configuration could not be persisted")
-            try:
-                _invalidate_runtime_for_restrictive_recovery(plane_db)
-                plane_db.commit_if_autonomous()
-            except Exception:
-                recovery_errors.append("runtime status could not be invalidated")
-            details = "; ".join(recovery_errors) if recovery_errors else (
-                "Agent stopped; restrictive configuration preserved; synchronize and resume after recovery")
-            return {"ok": False, "applied": [], "removed": [], "generation": 0,
-                    "error": str(exc) + " RECOVERY_REQUIRED: " + details}
-
-        # Rollback saved files first. A failed authenticated hot reload must
-        # NEVER silently fall back to a full process restart: that would flap
-        # unrelated Remote Services and defeat the continuity boundary.
-        rollback_error = ""
-        try:
-            if artifacts_written and backup_state is not None:
-                _write_agent_state_keeping_approval(
-                    prev_state_path, json.loads(backup_state), text=backup_state)
-            if artifacts_written and backup_toml is not None:
-                _atomic_write_text(prev_toml, backup_toml)
-            if isolated_attempted and backup_toml is not None:
-                # Do not repeat a full 60-second wait after the first failure:
-                # preserve a bounded recovery attempt and return a truthful
-                # RECOVERY_REQUIRED status when prior runtime is unverified.
-                _wait_supervised_runtime(
-                    root, host_id, state.get('services') or {}, timeout_seconds=15)
-            elif restart_attempted and backup_toml is not None:
-                _restart_frpc(root)
-            elif reload_attempted and backup_toml is not None:
-                _reload_frpc_authenticated(
-                    prev_toml, root=root, host_id=host_id,
-                    expected=state.get("services") or {},
-                    removed_names=(
-                        _frpc_proxy_names(host_id, desired)
-                        - _frpc_proxy_names(host_id, state.get("services") or {})
-                    ),
-                )
-        except Exception:
-            rollback_error = (
-                " RECOVERY_REQUIRED: the previous authenticated runtime "
-                "configuration could not be verified after rollback."
-            )
-        return {
-            "ok": False,
-            "applied": [],
-            "removed": [],
-            "error": str(exc) + rollback_error,
-            "generation": 0,
-        }
+    failed = {rec.get("name") or sid: failed["%s-%s" % (host_id, rec.get("id") or sid)]
+              for sid, rec in desired.items()
+              if isinstance(rec, dict) and "%s-%s" % (host_id, rec.get("id") or sid) in failed}
 
     applied = [
         sid
@@ -1573,12 +1118,29 @@ def _apply_agent_runtime_serialized(
     return {
         "ok": True,
         "applied": applied,
-        "removed": [],
+        "removed": sorted(removed),
+        "failed": failed,
         "error": "",
         "generation": generation,
         "host_id": host_id,
         "toml": str(prev_toml),
     }
+
+
+def _stop_for_withdrawn(plane_db, root) -> str:
+    """End every connection because a withdrawn one may still be open. Returns what the operator has to know."""
+    problems = []
+    try:
+        _stop_frpc_for_recovery(root)
+    except Exception:
+        problems.append("the Agent could not be stopped, so the withdrawn service may still be reachable")
+    try:
+        _invalidate_runtime_for_restrictive_recovery(plane_db)
+        plane_db.commit_if_autonomous()
+    except Exception:
+        problems.append("the status of the services could not be stored")
+    return "RECOVERY_REQUIRED: " + ("; ".join(problems) if problems else
+                                    "the Agent was stopped. Repair the cause, then run: sudo drlink system resume")
 
 
 def _configured_v24_runtime_ports(root: Optional[str] = None) -> dict:
@@ -1627,7 +1189,38 @@ def _isolated_skip_fixture(root: Optional[str]) -> bool:
                 and not runtime_should_apply())
 
 
-def mark_runtime_status(plane_db, *, ok: bool, reason: str = "", generation: int = 0) -> None:
+def _runtime_reason(state) -> str:
+    said = str((state or {}).get('reason') or '')
+    return "Runtime proxy is not ready in the active generation%s." % (": " + said if said else "")
+
+
+def _services_not_up(root) -> dict:
+    """{service name in lower case: reason} for installed services that do not run as configured now."""
+    if root and str(root).rstrip('/') not in ('', '/'):
+        return {}  # no process runs below a test root
+    state = load_client_state(root)
+    services = state.get('services') if isinstance(state.get('services'), dict) else {}
+    host_id, live = _state_host_id(state), live_services(root)
+    found = {}
+    for sid, rec in services.items():
+        if not isinstance(rec, dict) or not rec.get('name') or rec.get('enabled', True) is False:
+            continue
+        now = (live or {}).get('%s-%s' % (host_id, rec.get('id') or sid)) or {}
+        if not now.get('ready') or not now.get('current'):
+            found[str(rec['name']).lower()] = _runtime_reason(now)
+    return found
+
+
+def _state_host_id(state: dict) -> str:
+    host_id = str(state.get("host_id") or "").strip()
+    machine_id = str(state.get("machine_id") or "")
+    return host_id or "%s-%s" % (state.get("hostname") or "host", machine_id[:8] if machine_id else "local")
+
+
+def mark_runtime_status(plane_db, *, ok: bool, reason: str = "", generation: int = 0,
+                        everything: bool = False) -> None:
+    """Record what an apply did. Each service follows its own proof; after a failure the ones that still run as
+    configured stay as they are, unless ``everything`` says that no claim can stand."""
     now = utc_now_iso()
     with plane_db.batch():
         if ok:
@@ -1642,6 +1235,7 @@ def mark_runtime_status(plane_db, *, ok: bool, reason: str = "", generation: int
             # arbitrary DRLINK_SKIP_ACTIVATION setting to bypass actual rendered
             # proxy/port verification. These results are not release E2E evidence.
             isolated_skip_fixture = _isolated_skip_fixture(getattr(plane_db, 'root', None))
+            why_not = _services_not_up(getattr(plane_db, 'root', None))
             if isolated_skip_fixture:
                 for row in rows:
                     if row["endpoint_port"] is not None and not int(row["pending_allocation"] or 0):
@@ -1662,7 +1256,9 @@ def mark_runtime_status(plane_db, *, ok: bool, reason: str = "", generation: int
                     or old_reason.lower().startswith("runtime")
                     or "activation" in old_reason.lower()
                 ) and "unreachable" not in old_reason.lower()
-                if in_generation and allow_promotion:
+                if in_generation and allow_promotion and name.lower() in why_not:
+                    _transition_runtime_service(plane_db, name, "DEGRADED", why_not[name.lower()], now)
+                elif in_generation and allow_promotion:
                     # Called only after apply_agent_runtime verified this generation.
                     _transition_runtime_service(plane_db, name, "HEALTHY", "", now)
                 elif (
@@ -1685,10 +1281,17 @@ def mark_runtime_status(plane_db, *, ok: bool, reason: str = "", generation: int
             if brief.startswith("ERROR:"):
                 brief = brief.split("\n", 2)[0]
             rows = plane_db.conn.execute(
-                "SELECT name FROM agent_remote_services WHERE delete_pending=0 AND enabled=1 "
+                "SELECT name, status, runtime_verified FROM agent_remote_services WHERE delete_pending=0 AND enabled=1 "
                 "AND endpoint_port IS NOT NULL AND pending_allocation=0"
             ).fetchall()
+            root = getattr(plane_db, "root", None)
+            still_up = set()
+            if not everything and (not root or str(root).rstrip("/") in ("", "/")):
+                still_up = set(_configured_v24_runtime_ports(root)) - set(_services_not_up(root))
             for row in rows:
+                if (str(row["name"]).lower() in still_up and str(row["status"]).upper() == "HEALTHY"
+                        and row["runtime_verified"]):
+                    continue
                 _transition_runtime_service(plane_db, row["name"], "DEGRADED", brief[:500], now)
 
 
@@ -1858,10 +1461,7 @@ def verified_remote_service_status(
         str(row['status']).upper() != 'HEALTHY' or not row['runtime_verified']
     ):
         return 'DEGRADED', str(row['reason'] or 'Runtime activation pending.')
-    host_id = str(state.get('host_id') or '').strip()
-    if not host_id:
-        machine_id = str(state.get('machine_id') or '')
-        host_id = '%s-%s' % (state.get('hostname') or 'host', machine_id[:8] if machine_id else 'local')
+    host_id = _state_host_id(state)
     try:
         config = _frpc_toml_path(actual_root).read_text(encoding='utf-8')
     except OSError:
@@ -1878,7 +1478,8 @@ def verified_remote_service_status(
     # an equivalent native proof must remain DEGRADED rather than replaying a
     # stale success from a previous process generation.
     if not _current_runtime_ready(actual_root, host_id, {proxy_id: record}):
-        return 'DEGRADED', 'Runtime proxy is not ready in the active generation.'
+        live = live_services(actual_root) if not actual_root or str(actual_root).rstrip('/') in ('', '/') else None
+        return 'DEGRADED', _runtime_reason((live or {}).get('%s-%s' % (host_id, proxy_id)))
     if not target_answers(record['local_ip'], record['local_port']):
         from drlink_v24 import DESTINATION_UNREACHABLE_REASON
         return 'DEGRADED', DESTINATION_UNREACHABLE_REASON

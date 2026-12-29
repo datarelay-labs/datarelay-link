@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Linux frpc child isolation inside the existing drlink-client unit.
+"""One frpc process for each Remote Service, below the Agent service of systemd (Linux) or launchd (macOS).
 
-Canonical TOML stays authoritative. Derived private files reuse existing auth;
-there is no management listener or credential. Only changed proxies restart.
+The canonical TOML is what is wanted. A service whose part of it changed is started again; every other one keeps its
+process and its open connections. A service that cannot start is tried again on its own and says why. There is no
+management listener and no credential for one.
 """
 from __future__ import annotations
 import ctypes
@@ -11,10 +12,12 @@ import json
 import logging
 import os
 import re
+import secrets
 import selectors
 import signal
 import subprocess
 import struct
+import sys
 import time
 from pathlib import Path
 
@@ -25,11 +28,24 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def process_start(pid):
+DARWIN = sys.platform == 'darwin'
+
+
+def process_facts(pid):
+    """(start mark, parent pid) of a live process, or ('', 0). The mark tells a process from a later one with its pid."""
     try:
-        return Path('/proc/%d/stat' % pid).read_text().rsplit(')',1)[1].split()[19]
-    except (OSError, IndexError):
-        return ''
+        if DARWIN:
+            out = subprocess.check_output(['/bin/ps', '-o', 'ppid=,stat=,lstart=', '-p', str(int(pid))], text=True,
+                                          timeout=5, stderr=subprocess.DEVNULL, env={'LC_ALL': 'C'}).split(None, 2)
+            return ('', 0) if out[1].startswith('Z') else (' '.join(out[2].split()), int(out[0]))
+        stat = Path('/proc/%d/stat' % pid).read_text().rsplit(')', 1)[1].split()
+        return ('', 0) if stat[0] == 'Z' else (stat[19], int(stat[1]))
+    except (OSError, IndexError, ValueError, subprocess.SubprocessError):
+        return '', 0
+
+
+def process_start(pid):
+    return process_facts(pid)[0]
 
 
 def split_config(text):
@@ -40,7 +56,7 @@ def split_config(text):
     if 'serverAddr' not in common or 'auth.token' not in common:
         raise ValueError('missing common FRP configuration')
     if re.search(r'^\s*\[',common,re.M) or 'webServer.' in common:
-        raise ValueError('configuration requires the legacy FRP runtime')
+        raise ValueError('unsupported common FRP configuration')
     result={}
     for section in sections[1:]:
         if re.search(r'^\s*\[',section,re.M):
@@ -68,8 +84,8 @@ def private_write(path, text):
 
 
 ACCOUNT='drlink-frpc'
-CHILD_DIRECTORY=Path('/run/drlink-frpc')
-INSTALLED_CONFIG=Path('/etc/frp/frpc.toml')
+CHILD_DIRECTORY=Path('/var/run/drlink-frpc' if DARWIN else '/run/drlink-frpc')
+INSTALLED_CONFIG=Path('/Library/Application Support/drlink/frpc.toml' if DARWIN else '/etc/frp/frpc.toml')
 
 
 def status_file(config, directory=None):
@@ -79,8 +95,8 @@ def status_file(config, directory=None):
 
 
 def account():
-    """The account frpc runs as. Only root can and must change to it."""
-    if os.geteuid()!=0:return None
+    """The account frpc runs as. Only root can and must change to it. On macOS launchd's root runs it, as before."""
+    if os.geteuid()!=0 or DARWIN:return None
     import pwd
     try:return pwd.getpwnam(ACCOUNT)
     except KeyError:raise ValueError('system account %s is missing; run the Agent update again' % ACCOUNT) from None
@@ -100,9 +116,41 @@ def drop_privileges(user):
     ctypes.CDLL(None).prctl(38,1,0,0,0)  # PR_SET_NO_NEW_PRIVS
 
 
+def said(line, what):
+    """What frpc gave as the reason, short and on one line."""
+    detail=re.sub(r'\x1b\[[0-9;]*m','',line).rpartition('error: ' if 'error: ' in line else 'failed: ')
+    text=''.join(c for c in detail[2].strip() if c.isprintable())[:160] if detail[1] else ''
+    return '%s (%s)' % (what,text) if text else what
+
+
+def common_text(text):
+    return text.split('[[proxies]]',1)[0].strip()+'\n'
+
+
+def probe(text, directory, binary, seconds=20):
+    """Log in with the common settings of ``text`` and no service. Returns '' or why it did not work.
+
+    Settings that every service shares are tried this way first: a wrong proxy, address or token must not end the
+    connections that work."""
+    child=Child('',split_config(common_text(text))[''],Path(directory),binary,tag='probe')
+    try:
+        until=time.monotonic()+seconds
+        with selectors.DefaultSelector() as wait:
+            wait.register(child.process.stdout,selectors.EVENT_READ)
+            while not child.connected and time.monotonic()<until:
+                for key,_ in wait.select(min(.5,max(0,until-time.monotonic()))):
+                    data=os.read(key.fileobj.fileno(),65536)
+                    if not data:return child.reason or 'frpc ended without an answer'
+                    child.consume(data)
+        return '' if child.connected else child.reason or 'no answer from the Server in %d seconds' % seconds
+    finally:
+        child.stop()
+
+
 class Child:
-    def __init__(self, name, text, directory, binary):
+    def __init__(self, name, text, directory, binary, tag=''):
         self.text=text;self.name=name;self.connected=False;self.ready=False;self.buffer=b''
+        self.reason='';self.refused_at=None
         user=account()
         if user is not None:
             directory=child_directory(user)
@@ -111,7 +159,7 @@ class Child:
                 copy=directory/(digest(ca)+'.crt')
                 private_write(copy,Path(json.loads(ca)).read_text());os.chown(copy,0,user.pw_gid);os.chmod(copy,0o640)
                 text=text.replace('transport.tls.trustedCaFile = '+ca,'transport.tls.trustedCaFile = '+json.dumps(str(copy)))
-        self.path=directory/(digest(name)+'.toml')
+        self.path=directory/((tag or digest(name))+'.toml')
         private_write(self.path,text)
         if user is not None:os.chown(self.path,0,user.pw_gid);os.chmod(self.path,0o640)
         self.process=subprocess.Popen([binary,'-c',str(self.path)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
@@ -131,12 +179,17 @@ class Child:
             line=raw.decode(errors='replace').lower()
             # Parse each child's current connection epoch independently.
             if 'login to server success' in line:
-                self.connected=True;self.ready=not self.name
+                self.connected=True;self.ready=not self.name;self.reason=''
             elif any(x in line for x in ('login server failed','login to server failed','session closed','control worker is closed','try to reconnect','try to connect to server','connect to server error','read from control stream closed')):
                 self.connected=False;self.ready=False
+                if 'fail' in line or 'error' in line:self.reason=said(line,'the Server cannot be reached')
             elif '[%s]' % self.name.lower() in line:
-                if 'start proxy success' in line:self.ready=self.connected
-                elif any(x in line for x in ('start proxy error','start proxy failed','stop proxy')):self.ready=False
+                if 'start proxy success' in line:
+                    self.ready=self.connected;self.reason='';self.refused_at=None
+                elif any(x in line for x in ('start proxy error','start proxy failed','stop proxy')):
+                    self.ready=False
+                    if 'stop proxy' not in line:
+                        self.reason=said(line,'the Server refused the service');self.refused_at=time.monotonic()
         if len(self.buffer)>65536:self.buffer=b''  # Never persist raw FRP output.
 
 
@@ -203,6 +256,7 @@ class ConfigWatch:
 class Supervisor:
     HEARTBEAT = 1.0  # live_status requires a fresh (<3 second) receipt.
     RESTART_DELAY = 5.0
+    REFUSED_DELAYS = (2.0, 5.0, 10.0, 20.0, 30.0)  # frpc itself asks again after 30 seconds only.
 
     def __init__(self, config, directory, binary='/usr/local/bin/frpc'):
         self.config=Path(config);self.directory=Path(directory);self.binary=binary
@@ -216,6 +270,9 @@ class Supervisor:
             os.chmod(self.status.parent,0o700)
             (self.directory/'status.json').unlink(missing_ok=True)  # of an earlier version
         self.children={};self.config_hash='';self.selector=selectors.DefaultSelector();self.retry_after={}
+        self._refused = {}  # service -> how often the Server refused it in a row
+        self._me = process_start(os.getpid())
+        self._invocation = os.environ.get('INVOCATION_ID') or secrets.token_hex(16)
         self._watch = ConfigWatch(self.config)
         if self._watch.fd is not None:
             self.selector.register(self._watch.fd, selectors.EVENT_READ, self._watch)
@@ -245,13 +302,17 @@ class Supervisor:
         fingerprint = self._stat_config()
         text=self.config.read_text();desired=split_config(text)
         # Parse the entire generation before changing any live child.
-        for name in set(self.retry_after) - set(desired):
-            self.retry_after.pop(name)
+        for known in (self.retry_after, self._refused):
+            for name in set(known) - set(desired):
+                known.pop(name)
         for name,c in list(self.children.items()):
             dead = c.process.poll() is not None
-            if name not in desired or desired[name]!=c.text or dead:
+            changed = name not in desired or desired[name]!=c.text
+            if changed or dead or self._refusal_is_over(name,c):
                 self._unregister(c.process.stdout);c.stop();del self.children[name]
-                if dead and name in desired:
+                if changed:
+                    self._refused.pop(name,None);self.retry_after.pop(name,None)
+                elif dead:
                     self.retry_after[name]=time.monotonic()+self.RESTART_DELAY
         for name,text_child in desired.items():
             if name not in self.children and time.monotonic()>=self.retry_after.get(name,0):
@@ -268,8 +329,26 @@ class Supervisor:
         self._reconcile_needed = False
         self._problem = None
 
+    def _refusal_is_over(self, name, child):
+        """True when a refused service is asked for again. A port that another host just gave up is free by then."""
+        if child.ready:
+            self._refused.pop(name,None)
+        if child.refused_at is None or child.ready:
+            return False
+        count = self._refused.get(name,0)
+        if time.monotonic()-child.refused_at < self.REFUSED_DELAYS[min(count,len(self.REFUSED_DELAYS)-1)]:
+            return False
+        self._refused[name] = count+1
+        return True
+
     def snapshot(self):
-        return dict(pid=os.getpid(),start=process_start(os.getpid()),invocation=os.environ.get('INVOCATION_ID',''),config_hash=self.config_hash,updated=time.time(),children={name:dict(pid=c.process.pid,start=c.start,ready=bool(c.connected and c.ready and c.process.poll() is None)) for name,c in self.children.items()})
+        children={}
+        for name,c in self.children.items():
+            alive=c.process.poll() is None
+            children[name]=dict(pid=c.process.pid,start=c.start,text=digest(c.text),connected=bool(c.connected and alive),
+                                ready=bool(c.connected and c.ready and alive),reason=c.reason)
+        return dict(pid=os.getpid(),start=self._me,invocation=self._invocation,config_hash=self.config_hash,
+                    problem=self._problem or '',updated=time.time(),children=children)
 
     def _publish(self):
         snap = self.snapshot()
@@ -300,7 +379,7 @@ class Supervisor:
             self._next_check = now + self.HEARTBEAT
             if self._stat_config() != self._fingerprint:
                 self._reconcile_needed = True
-            if any(c.process.poll() is not None for c in self.children.values()):
+            if any(c.process.poll() is not None or c.refused_at is not None for c in self.children.values()):
                 self._reconcile_needed = True
         if self._reconcile_needed or any(t <= now for t in self.retry_after.values()):
             try:
@@ -376,8 +455,12 @@ class Supervisor:
             self.close();self.status.unlink(missing_ok=True)
 
 
-def live_status(config, invocation):
-    """Root-owned fresh exact-config/parent/child generation proof, fail closed."""
+def live_state(config, invocation='', pid=0):
+    """What the running supervisor says about each service, checked against the processes themselves; None without proof.
+
+    ``{name: {'ready', 'connected', 'current', 'reason'}}``. ``current``: this process runs what the configuration
+    says now. A name that is not in the configuration any more is still listed for as long as its process lives.
+    """
     config=Path(config);path=status_file(config)
     try:
         for p in (path,path.parent):
@@ -386,23 +469,28 @@ def live_status(config, invocation):
         # The age of the file alone counts: it is renewed every second, while the time inside is the one of the
         # last change and lies in the future for as long as the clock was set back.
         s=json.loads(path.read_text());updated=path.stat().st_mtime
-        if s['invocation']!=invocation or not invocation or not 0<=time.time()-updated<3:return None
+        if not 0<=time.time()-updated<3 or not s['invocation']:return None
+        if (s['pid']!=pid) if pid else (s['invocation']!=invocation):return None
         if not s['start'] or process_start(s['pid'])!=s['start']:return None
-        if s['config_hash']!=digest(config.read_text()):return None
-        expected=set(split_config(config.read_text()))
-        if set(s['children'])!=expected:return None
-        for c in s['children'].values():
-            if not c['ready'] or not c['start'] or process_start(c['pid'])!=c['start']:return None
-            stat=Path('/proc/%d/stat'%c['pid']).read_text().rsplit(')',1)[1].split()
-            if int(stat[1])!=s['pid'] or stat[0]=='Z':return None
-        return s
-    except (OSError,ValueError,KeyError,TypeError):return None
+        wanted={name:digest(text) for name,text in split_config(config.read_text()).items()}
+        found={}
+        for name,c in s['children'].items():
+            alive=bool(c['start']) and process_facts(c['pid'])==(c['start'],s['pid'])
+            found[name]=dict(ready=bool(c['ready'] and alive),connected=bool(c['connected'] and alive),
+                             current=wanted.get(name)==c['text'],reason=str(c['reason']))
+        for name in set(wanted)-set(found):
+            found[name]=dict(ready=False,connected=False,current=False,reason=str(s['problem'] or 'it is being started'))
+        return found
+    except (OSError,ValueError,KeyError,TypeError,AttributeError):return None
+
+
+def live_status(config, invocation):
+    """The state of all services if every one of them is up now with the present configuration, else None."""
+    found=live_state(config,invocation)
+    return found if found and all(c['ready'] and c['current'] for c in found.values()) else None
 
 
 if __name__=='__main__':
     os.umask(0o077)
-    config=INSTALLED_CONFIG
-    # Preserve explicitly provisioned legacy authenticated Admin API settings.
-    if re.search(r'^\s*webServer\.',config.read_text(),re.M):
-        os.execv('/usr/local/bin/frpc',['frpc','-c',str(config)])
-    Supervisor(config,config.parent/'runtime-proxies').run()
+    config=Path(sys.argv[1]) if len(sys.argv)>1 else INSTALLED_CONFIG
+    Supervisor(config,config.parent/'runtime-proxies',*sys.argv[2:3]).run()

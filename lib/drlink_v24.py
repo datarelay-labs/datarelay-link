@@ -7893,8 +7893,8 @@ def format_synchronize_result(result: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _invalidate_agent_remote_service_runtime_verification(plane_db) -> int:
-    """Clear persisted Agent runtime_verified before a fresh runtime apply.
+def _invalidate_agent_remote_service_runtime_verification(plane_db, *, keep=()) -> int:
+    """Clear persisted Agent runtime_verified before a fresh runtime apply, except for the services in ``keep``.
 
     Reconnect/synchronize and runtime restart must not replay a prior verification
     bit to the Server via the pre-apply status push.
@@ -7903,90 +7903,62 @@ def _invalidate_agent_remote_service_runtime_verification(plane_db) -> int:
     with plane_db.batch():
         cur = plane_db.conn.execute(
             "UPDATE agent_remote_services SET runtime_verified = 0, updated_at = ? "
-            "WHERE delete_pending = 0 AND runtime_verified != 0",
-            (now,),
+            "WHERE delete_pending = 0 AND runtime_verified != 0 AND lower(name) NOT IN (%s)"
+            % ",".join("?" * len(keep)),
+            (now, *(str(name).lower() for name in keep)),
         )
     return int(cur.rowcount or 0)
 
 
-def _demote_agent_runtime_for_reverification(plane_db, *, unverified_only: bool = False) -> int:
-    """Commit fail-closed Agent state before any full-sync Server demotion.
+def _demote_agent_runtime_for_reverification(plane_db, *, keep=(), names=None) -> int:
+    """Commit fail-closed Agent state before the Server hears that a service has to be verified again.
 
-    A full lifecycle reconciliation can take long enough for public readers to
-    observe each surface independently. Never let the authoritative Server be
-    downgraded to runtime-unverified while the committed Agent row still says
-    HEALTHY. Already-DEGRADED dependency rows keep their more specific reason.
-    ``unverified_only`` leaves the services alone whose verification still holds.
+    Public readers can look at each surface at any time: the Agent row must not say HEALTHY when the Server is told
+    otherwise. ``keep`` are services whose live proof still holds, ``names`` limits this to the services of a change.
+    Rows that are DEGRADED already keep their more specific reason.
     """
-    now = utc_now_iso()
+    now, demoted = utc_now_iso(), 0
+    keep = {str(name).lower() for name in keep}
+    names = None if names is None else {str(name).lower() for name in names}
     rows = plane_db.conn.execute(
-        "SELECT name,status,reason FROM agent_remote_services WHERE delete_pending=0 "
+        "SELECT name FROM agent_remote_services WHERE delete_pending=0 "
         "AND enabled=1 AND endpoint_port IS NOT NULL AND pending_allocation=0 "
-        "AND " + ("upper(status)='HEALTHY' AND runtime_verified=0" if unverified_only
-                  else "(upper(status)='HEALTHY' OR runtime_verified != 0)")
+        "AND (upper(status)='HEALTHY' OR runtime_verified != 0)"
     ).fetchall()
     with plane_db.batch():
         for row in rows:
+            name = str(row["name"]).lower()
+            if name in keep or (names is not None and name not in names):
+                continue
             _transition_agent_remote_service(
                 plane_db, row["name"], "DEGRADED", "Runtime activation pending.",
                 updates={"runtime_verified": 0, "updated_at": now})
-    return len(rows)
+            demoted += 1
+    return demoted
 
 
-def _agent_runtime_live_verified(plane_db, *, root: Optional[str] = None) -> bool:
-    """True only when an explicit synchronize would take nothing away from a verified service.
+def _live_verified_services(plane_db, *, root: Optional[str] = None) -> set:
+    """Names (lower case) of the services that are HEALTHY, wanted as they are, and proven to run right now.
 
-    Every Remote Service that is persisted HEALTHY/runtime_verified must be free of
-    dependency or desired-runtime drift, and still pass the LIVE per-service proof
-    (rendered proxy present, current systemd/connection-epoch readiness). Persisted
-    HEALTHY alone never qualifies. A service that claims nothing (it waits for its Port,
-    is DISABLED, or is DEGRADED and unverified) is reconciled without an effect on the
-    others: a runtime that really changes still demotes all of them first. Tombstones
-    make this False, as does a disabled service whose dependency is gone.
+    A stored HEALTHY alone never qualifies: no dependency may be missing, nothing may be wanted differently, and the
+    process of the service has to be up with these settings.
     """
     import drlink_v24_runtime as runtime
 
-    if plane_db.conn.execute(
-        "SELECT 1 FROM agent_remote_services WHERE delete_pending = 1 LIMIT 1"
-    ).fetchone():
-        return False
-    saw_enabled = False
+    held = set()
     for row in list(plane_db.conn.execute(
-        "SELECT * FROM agent_remote_services WHERE delete_pending = 0"
+        "SELECT * FROM agent_remote_services WHERE delete_pending=0 AND enabled=1 AND pending_allocation=0 "
+        "AND endpoint_port IS NOT NULL AND upper(status)='HEALTHY' AND runtime_verified != 0"
     )):
-        status = str(row["status"] or "").upper()
-        if not row["enabled"]:
-            # A disabled row can still need one guarded state transition (for example a
-            # vanished dependency), which only the full reconciliation evaluates in the
-            # right order. Never hold in that case.
-            if (status != "DISABLED" or row["runtime_verified"]
-                    or _service_dependency_status(plane_db, row["service_object"])
-                    or _destination_dependency_status(
-                        plane_db, row["destination"], root=root,
-                        destination_client_id=_row_get(row, "destination_client_id"))
-                    or runtime.desired_runtime_drift(plane_db, row["name"], root=root)):
-                return False
+        if (_service_dependency_status(plane_db, row["service_object"])
+                or _destination_dependency_status(
+                    plane_db, row["destination"], root=root,
+                    destination_client_id=_row_get(row, "destination_client_id"))
+                or runtime.desired_runtime_drift(plane_db, row["name"], root=root)
+                or runtime.verified_remote_service_status(plane_db, row["name"], root=root)[0] != "HEALTHY"):
             continue
-        if status != "HEALTHY" and not row["runtime_verified"]:
-            continue  # it claims nothing: it is retried without an effect on the verified ones
-        if (row["pending_allocation"] or row["endpoint_port"] is None
-                or status != "HEALTHY" or not row["runtime_verified"]):
-            return False
-        if _service_dependency_status(plane_db, row["service_object"]):
-            return False
-        if _destination_dependency_status(
-            plane_db, row["destination"], root=root,
-            destination_client_id=_row_get(row, "destination_client_id"),
-        ):
-            return False
-        if runtime.desired_runtime_drift(plane_db, row["name"], root=root):
-            return False
-        live_status, _live_reason = runtime.verified_remote_service_status(
-            plane_db, row["name"], root=root)
-        if live_status != "HEALTHY":
-            return False
-        saw_enabled = True
-    return saw_enabled
+        held.add(str(row["name"]).lower())
+    return held
 
 
 def invalidate_runtime_verification_for_restart(*, root: Optional[str] = None) -> dict:
@@ -9597,21 +9569,10 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
                          type(exc).__name__)
             pass
 
-    # Full reconciliation may demote Server runtime verification before the
-    # runtime generation is re-applied. Commit the same fail-closed state on
-    # Agent first so public readers can never observe Agent HEALTHY while the
-    # authoritative Server is already DEGRADED.
-    # An explicit synchronize of services whose LIVE verification still holds
-    # changes nothing at runtime. Demoting them first (DEGRADED/rv=0 mirrored to
-    # the Server) only manufactured a ~150 ms false HEALTHY->DEGRADED->HEALTHY
-    # flap. Hold HEALTHY while the live proof holds; every other case, and any
-    # runtime generation that really changes, still fails closed first.
-    hold_verified = bool(
-        not force_runtime and not catalog_error and not projected
-        and _agent_runtime_live_verified(plane_db, root=root)
-    )
-    if not hold_verified:
-        _demote_agent_runtime_for_reverification(plane_db)
+    # The Server may be told that a service has to be verified again before its runtime is applied. The Agent says so
+    # first, but only for those services: one whose live proof holds is not touched by a change of another.
+    held = set() if force_runtime or catalog_error else _live_verified_services(plane_db, root=root)
+    _demote_agent_runtime_for_reverification(plane_db, keep=held)
 
     updated = 0
     # Defer runtime restarts to a single apply at the end of this synchronize. The scope is held
@@ -9683,7 +9644,7 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
                     root=root,
                     server_reachable=True,
                     reconcile_existing=True,
-                    preserve_verified=hold_verified,
+                    preserve_verified=str(row["name"]).lower() in held,
                 )
                 if reapplied.get("skipped"):
                     # One bounded retry uses fresh operator intent after a
@@ -9691,7 +9652,7 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
                     set_remote_service_agent(
                         plane_db, row["name"], oneshot=True, root=root,
                         server_reachable=True, reconcile_existing=True,
-                        preserve_verified=hold_verified,
+                        preserve_verified=str(row["name"]).lower() in held,
                     )
             except ControlPlaneError as exc:
                 brief = _brief_error(exc)
@@ -9739,21 +9700,11 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
                         or "Authoritative enrollment catalog recheck failed"
                     )
 
-    # Lifecycle boundary: prior verification is stale until apply_agent_runtime
-    # succeeds. Clear before the pre-apply push so reconnect cannot replay it.
-    if hold_verified:
-        # A service that was reconciled just now is not verified before the runtime is applied.
-        _demote_agent_runtime_for_reverification(plane_db, unverified_only=True)
-    if hold_verified and (
-        catalog_error
-        or not _agent_runtime_live_verified(plane_db, root=root)
-    ):
-        # The proof was lost or something changed during reconciliation: fail
-        # closed now, exactly as the non-hold path would have done up front.
-        hold_verified = False
-        _demote_agent_runtime_for_reverification(plane_db)
-    if not hold_verified:
-        _invalidate_agent_remote_service_runtime_verification(plane_db)
+    # Whatever was reconciled just now, or lost its proof meanwhile, is not verified before the runtime is applied.
+    # Clear it before the push so that a reconnect cannot replay it.
+    held = set() if catalog_error else held & _live_verified_services(plane_db, root=root)
+    _demote_agent_runtime_for_reverification(plane_db, keep=held)
+    _invalidate_agent_remote_service_runtime_verification(plane_db, keep=held)
     # Reconcile endpoint ownership with Server before runtime projection so a
     # stale Agent claim cannot keep advertising or activating a revoked port.
     _push_agent_remote_service_status(plane_db, root=root)
@@ -9761,15 +9712,13 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
     try:
         import drlink_v24_runtime as runtime
 
-        def _fail_closed_before_regeneration():
-            _demote_agent_runtime_for_reverification(plane_db)
-            _push_agent_remote_service_status(plane_db, root=root)
+        def _fail_closed_before_regeneration(touched):
+            if _demote_agent_runtime_for_reverification(plane_db, names=touched):
+                _push_agent_remote_service_status(plane_db, root=root)
 
         applied = runtime.apply_agent_runtime(
             plane_db, root=root, force_reapply=force_runtime,
-            before_generation_change=(
-                _fail_closed_before_regeneration if hold_verified else None
-            ),
+            before_generation_change=_fail_closed_before_regeneration,
         )
         if not applied.get("ok") and not applied.get("skipped"):
             runtime.mark_runtime_status(
@@ -9822,7 +9771,7 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
         # bounded idempotent retry, keep the Agent fail-closed until the
         # lifecycle worker can verify and retry the projection.
         ack_error = "Runtime applied locally but Server acknowledgement failed: %s" % exc
-        runtime.mark_runtime_status(plane_db, ok=False, reason=ack_error)
+        runtime.mark_runtime_status(plane_db, ok=False, reason=ack_error, everything=True)
         # Best effort: if the failed HEALTHY response actually committed on the
         # Server, immediately project the local DEGRADED state back as well.
         _push_agent_remote_service_status(plane_db, root=root)

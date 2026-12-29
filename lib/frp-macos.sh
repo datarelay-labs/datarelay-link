@@ -203,12 +203,15 @@ frp_macos_lifecycle_template() {
 }
 
 frp_macos_render_plist() {
-  local dest="$1" template
+  local dest="$1" template python_bin
   template="$(frp_macos_launchd_template)" || {
     echo "ERROR: launchd plist template not found" >&2
     return 1
   }
+  python_bin="$(frp_macos_lifecycle_python)" || return 1
   FRP_PLIST_LABEL="$FRP_MACOS_LAUNCHD_LABEL" \
+  FRP_PLIST_PYTHON="$python_bin" \
+  FRP_PLIST_SUPERVISOR="$(frp_macos_fs /usr/local/lib/drlink/drlink_frpc_supervisor.py)" \
   FRP_PLIST_LAUNCHER="$(frp_macos_fs /usr/local/lib/drlink/drlink-frpc-launch)" \
   FRP_PLIST_FRPC="$(frp_macos_fs /usr/local/bin/frpc)" \
   FRP_PLIST_CONFIG="$(frp_macos_fs /etc/frp/frpc.toml)" \
@@ -220,6 +223,7 @@ from pathlib import Path
 with open(sys.argv[1],'rb') as f: data=plistlib.load(f)
 subs={'@LABEL@':os.environ['FRP_PLIST_LABEL'],
 '@LAUNCHER@':os.environ['FRP_PLIST_LAUNCHER'],
+'@PYTHON@':os.environ['FRP_PLIST_PYTHON'],'@SUPERVISOR@':os.environ['FRP_PLIST_SUPERVISOR'],
 '@FRPC@':os.environ['FRP_PLIST_FRPC'],
 '@CONFIG@':os.environ['FRP_PLIST_CONFIG'],'@STDOUT@':os.environ['FRP_PLIST_STDOUT'],
 '@STDERR@':os.environ['FRP_PLIST_STDERR']}
@@ -232,10 +236,10 @@ def expand(v):
 data=expand(data)
 if any(t in repr(data) for t in subs): raise SystemExit('ERROR: unresolved placeholder in launchd plist')
 if data.get('Label') != subs['@LABEL@']: raise SystemExit('ERROR: launchd plist Label does not match')
-# Pinned boot path: wrapper invalidates verification, then execs frpc -c config.
-want = [subs['@LAUNCHER@'], subs['@FRPC@'], '-c', subs['@CONFIG@']]
+# Pinned boot path: the wrapper invalidates verification, then becomes the supervisor of the frpc processes.
+want = [subs['@LAUNCHER@'], subs['@PYTHON@'], subs['@SUPERVISOR@'], subs['@CONFIG@'], subs['@FRPC@']]
 if data.get('ProgramArguments') != want:
-    raise SystemExit('ERROR: launchd plist ProgramArguments are not the pinned frpc invocation')
+    raise SystemExit('ERROR: launchd plist ProgramArguments are not the pinned supervisor invocation')
 out=Path(sys.argv[2]); out.parent.mkdir(parents=True,exist_ok=True)
 tmp=out.with_name(out.name+'.tmp')
 with open(tmp,'wb') as f: plistlib.dump(data,f)

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Data Relay Link macOS launchd frpc wrapper.
+# Data Relay Link macOS launchd wrapper of the frpc supervisor.
 #
 # launchd RunAtLoad has no ExecStartPre equivalent, so this wrapper is the
 # pinned ProgramArguments entrypoint: invalidate stale runtime verification,
-# then exec the real frpc with the remaining arguments.
+# then become the program that the arguments name.
 set -euo pipefail
 
 _frpc_launch_invalidate() {
@@ -31,7 +31,7 @@ PY
 }
 
 if [[ "$#" -lt 1 ]]; then
-  echo "ERROR: drlink-frpc-launch requires the frpc binary path" >&2
+  echo "ERROR: drlink-frpc-launch requires the program to run" >&2
   exit 2
 fi
 

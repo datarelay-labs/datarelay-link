@@ -296,6 +296,7 @@ python3 tests/test-egress-control.py EgressHardeningFeatureTests.test_large_requ
 python3 tests/test-v24-ux06-expiry-relay.py
 python3 tests/test-rule-expiry-latch.py
 python3 tests/test-access-stop-and-bypass.py
+python3 tests/test-remote-services-independent.py
 python3 tests/test-v24-upgrade-reconcile.py
 python3 tests/test-doctor-proxy-identity.py
 python3 tests/test-doctor-agent-runtime-projection.py

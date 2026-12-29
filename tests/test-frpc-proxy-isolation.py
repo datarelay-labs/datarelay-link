@@ -72,10 +72,10 @@ class Isolation(unittest.TestCase):
         self.s.directory=self.root/'runtime-proxies';self.s.directory.mkdir(mode=0o700)
         self.apply(HEADER+proxy('a',6000))
         c=self.s.children['a'];c.connected=True;c.ready=True
-        with patch.dict(os.environ,{'INVOCATION_ID':'a'*32}):snap=self.s.snapshot()
+        self.s._invocation='a'*32;snap=self.s.snapshot()
         status=self.s.directory/'status.json'
         private_write(status,json.dumps(snap));self.assertIsNotNone(live_status(self.config,'a'*32))
-        for key,value in [('updated',time.time()-5),('config_hash','wrong'),('start','wrong')]:
+        for key,value in [('updated',time.time()-5),('invocation','b'*32),('start','wrong'),('children',{'a':dict(snap['children']['a'],text='wrong')})]:
             bad=dict(snap);bad[key]=value;private_write(status,json.dumps(bad))
             if key=='updated':os.utime(status,(value,value))
             self.assertIsNone(live_status(self.config,'a'*32))
@@ -178,7 +178,7 @@ class Isolation(unittest.TestCase):
             self.assertFalse((old/'status.json').exists())
             self.config.write_text(HEADER+proxy('a',6000));s.reconcile()
             c=s.children['a'];c.connected=c.ready=True
-            with patch.dict(os.environ,{'INVOCATION_ID':'a'*32}):s._publish()
+            s._invocation='a'*32;s._publish()
             self.assertFalse((old/'status.json').exists())
             self.assertEqual((run/'status').stat().st_mode&0o777,0o700)
             self.assertIsNotNone(live_status(self.config,'a'*32))

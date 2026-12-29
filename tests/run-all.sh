@@ -68,6 +68,7 @@ python3 tests/test-transition-registry-contract.py
 python3 tests/test-v24-ux06-expiry-relay.py
 python3 tests/test-rule-expiry-latch.py
 python3 tests/test-access-stop-and-bypass.py
+python3 tests/test-remote-services-independent.py
 python3 tests/test-native-runtime-package-selection.py
 python3 tests/test-r1-evidence-source-commit.py
 python3 tests/test-retro-detect-report.py
