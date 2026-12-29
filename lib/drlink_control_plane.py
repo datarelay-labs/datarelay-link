@@ -6403,26 +6403,25 @@ class ControlPlane:
     def managed_host_connectivity(self, client) -> str:
         """Public Agent lifecycle projection, independent from AI freshness.
 
-        Legacy rows preserve the pre-heartbeat connected flag during upgrade.
-        Once an Agent has reported lifecycle state, current connectivity comes
-        only from its authenticated heartbeat/disconnect signal.
+        ``revoked``       the Server does not trust this host any more
+        ``registered``    enrolled, but the Agent has not made one authenticated call yet
+        ``connected``     the last authenticated heartbeat is fresh
+        ``stale``         it was connected, but the heartbeat is overdue
+        ``disconnected``  the Agent signed off, or the Server dropped its transport
+
+        Only an authenticated heartbeat makes a host ``connected``; enrollment alone never does.
         """
-        if not self._managed_host_admitted(client):
+        if client is None:
             return "disconnected"
-        keys = client.keys() if client is not None else ()
-        lifecycle = (
-            str(client["agent_lifecycle_state"] or "legacy").strip().lower()
-            if "agent_lifecycle_state" in keys
-            else "legacy"
-        )
-        heartbeat = client["agent_heartbeat_at"] if "agent_heartbeat_at" in keys else None
-        if lifecycle == "disconnected":
+        if (str(client["trust_status"] or "") != "trusted"
+                or str(client["status"] or "").lower() in ("retired", "removed", "deleted")):
+            return "revoked"
+        lifecycle = str(client["agent_lifecycle_state"] or "").strip().lower()
+        if lifecycle not in ("connected", "disconnected"):
+            return "registered"
+        if lifecycle == "disconnected" or not self._managed_host_admitted(client):
             return "disconnected"
-        if lifecycle == "connected":
-            return "connected" if agent_heartbeat_fresh(heartbeat) else "stale"
-        # Migration compatibility only. The lifecycle worker converts a live
-        # upgraded Agent from legacy to connected on its first signed heartbeat.
-        return "connected"
+        return "connected" if agent_heartbeat_fresh(client["agent_heartbeat_at"]) else "stale"
 
     def refresh_agent_lifecycle(self, client_id: str, state: str = "connected") -> bool:
         """Record independent signed Agent presence without touching AI liveness."""
@@ -6436,7 +6435,7 @@ class ControlPlane:
             return False
         if str(row["status"] or "").lower() in ("retired", "removed", "deleted"):
             return False
-        old_state = str(row["agent_lifecycle_state"] or "legacy").strip().lower()
+        old_state = str(row["agent_lifecycle_state"] or "registered").strip().lower()
         old_heartbeat = row["agent_heartbeat_at"]
         old_connected = bool(int(row["connected"] or 0))
         was_fresh = (

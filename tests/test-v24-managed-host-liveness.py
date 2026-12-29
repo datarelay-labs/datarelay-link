@@ -148,7 +148,26 @@ class ManagedHostLivenessTests(unittest.TestCase):
         with self.assertRaisesRegex(ControlPlaneError, "show managed-hosts"):
             cli.handle_show(self.plane, ["managed-host"])
 
+    def test_enrollment_alone_is_not_a_connection(self):
+        row = self._client(MACHINE)
+        self.assertEqual(int(row["connected"]), 1)
+        self.assertIsNone(row["agent_heartbeat_at"])
+        self.assertEqual(self.plane.managed_host_connectivity(row), "registered")
+        listed = self._show("managed-hosts")
+        self.assertIn("registered", listed)
+        self.assertNotIn("connected", listed)
+        self.assertIn("Registered, waiting for the first contact", self._show("managed-host", MACHINE))
+        self.assertTrue(self.plane.refresh_agent_lifecycle(MACHINE))
+        self.assertEqual(self.plane.managed_host_connectivity(self._client(MACHINE)), "connected")
+
+    def test_a_host_that_is_not_trusted_is_shown_as_revoked(self):
+        self.assertTrue(self.plane.refresh_agent_lifecycle(MACHINE))
+        self._age(MACHINE, utc_now_iso(), connected=1, status="connected", trust="revoked")
+        self.assertEqual(self.plane.managed_host_connectivity(self._client(MACHINE)), "revoked")
+
     def test_connected_host_without_ai_worker_stays_online(self):
+        self.assertTrue(self.plane.refresh_agent_lifecycle(MACHINE))
+        self.assertTrue(self.plane.refresh_agent_lifecycle(OTHER))
         row = self._client(MACHINE)
         self.assertEqual(int(row["connected"]), 1)
         self.assertEqual(row["status"], "connected")
@@ -308,6 +327,7 @@ class ManagedHostLivenessTests(unittest.TestCase):
             )
 
     def test_metadata_upsert_does_not_revive_stale_liveness(self):
+        self.assertTrue(self.plane.refresh_agent_lifecycle(MACHINE))
         before = self._client(MACHINE)
         self.plane.upsert_client(
             MACHINE, label=HOST, hostname="expernet-dp1", connected=True
@@ -375,6 +395,7 @@ class ManagedHostLivenessTests(unittest.TestCase):
         self.assertLessEqual(AI_AGENT_BUSY_POLL_SECONDS, 0.2)
 
     def test_explicit_disconnect_is_not_reported_as_stale(self):
+        self.assertTrue(self.plane.refresh_agent_lifecycle(MACHINE))
         self._age(MACHINE, utc_now_iso(), connected=0, status="disconnected", trust="trusted")
         row = self._client(MACHINE)
         self.assertEqual(self.plane.managed_host_connectivity(row), "disconnected")

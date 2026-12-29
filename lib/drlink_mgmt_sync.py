@@ -3257,7 +3257,7 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     state = str((body or {}).get("state") or "connected").strip().lower()
     if state not in ("connected", "disconnected"):
         raise MgmtSyncError("Agent lifecycle state must be connected or disconnected")
-    old_state = str(before["agent_lifecycle_state"] or "legacy").strip().lower()
+    old_state = str(before["agent_lifecycle_state"] or "registered").strip().lower()
     old_heartbeat = before["agent_heartbeat_at"]
     was_fresh = old_state == "connected" and agent_heartbeat_fresh(old_heartbeat)
     if not plane.refresh_agent_lifecycle(machine_id, state):
