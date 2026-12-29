@@ -56,6 +56,39 @@ def _parse_output_flag(tokens):
     return out, remaining
 
 
+def _publish_new_file(path, text) -> None:
+    """Write a file that does not exist yet: the whole text appears under its name, or nothing does."""
+    import errno
+    import os
+    import tempfile
+
+    folder, name = os.path.split(os.path.abspath(path))
+    if os.path.lexists(path):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), path)
+    fd, temp = tempfile.mkstemp(prefix="." + name + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temp, path)  # unlike a rename it never replaces a file
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK):
+                raise
+            # A file system without hard links, as on many USB sticks: reserve the name, then replace that.
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            os.replace(temp, path)
+        folder_fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(folder_fd)
+        finally:
+            os.close(folder_fd)
+    finally:
+        if os.path.lexists(temp):
+            os.unlink(temp)
+
+
 def _configuration_export(plane: ControlPlane, rest):
     out_path, remaining = _parse_output_flag(rest)
     # Canonical master form: system export configuration <FILE>
@@ -73,11 +106,8 @@ def _configuration_export(plane: ControlPlane, rest):
     from drlink_v24_bundle import export_configuration_v24
 
     text = export_configuration_v24(plane, live_pending=True)
-    import os
     try:
-        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
+        _publish_new_file(out_path, text)
     except OSError as exc:
         raise SystemExit("Unable to write configuration export '%s': %s. No changes were applied." %
                          (out_path, exc.strerror or "write failed")) from exc
@@ -1077,8 +1107,9 @@ def _print_record(view):
 
 def _serve_certificates(plane):
     from drlink_v24_cli import _sync_web
-    sys.stdout.write("Stored. Web publishing sync requested; check status to confirm activation.\n")
-    return _sync_web(plane)
+    failed = _sync_web(plane)
+    sys.stdout.write("Stored%s.\n" % (", but not confirmed in use" if failed else ""))
+    return 1 if failed else 0
 
 
 def _read_secret(label):
@@ -1182,9 +1213,9 @@ def _wildcard_certificate(plane, rest):
         sys.stdout.write("The certificate was not obtained: %s\n" % exc)
         _print_wildcard(plane)
         return 1
-    _serve_certificates(plane)
+    failed = _serve_certificates(plane)
     _print_wildcard(plane)
-    return 0
+    return failed
 
 
 def _remote_service_certificate(plane: ControlPlane, rest):
@@ -1224,9 +1255,9 @@ def _remote_service_certificate(plane: ControlPlane, rest):
                 _cancelled()
                 return 1
             view=mcp_tls.issue_reviewed_remote_service_acme(plane,review)
-            _serve_certificates(plane)
+            failed = _serve_certificates(plane)
             _print_record(view)
-            return 0
+            return failed
         if len(rest) == 3 and rest[0] in ("rollback", "revoke"):
             operation, scope, revision = rest
             if not re.fullmatch(r"[0-9a-f]{64}", scope):
@@ -1250,16 +1281,16 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             mcp_tls._audit(plane, "remote_service_certificate_" + operation,
                            hostname=view["scope_id"], extra={"revision": view["revision"],
                            "fingerprint": view["fingerprint_sha256"]}, purpose="remote-service")
-            _serve_certificates(plane)
+            failed = _serve_certificates(plane)
             _print_record(view)
-            return 0
+            return failed
         if len(rest) == 3 and rest[0] == "import-origin-trust" and not any(arg.startswith("-") for arg in rest[1:]):
             view=mcp_tls.stage_remote_service_origin_trust(plane.root,reference=rest[1],ca_path=rest[2])
             mcp_tls._audit(plane,"remote_service_origin_trust_staged",hostname=view["reference"],
                            extra={"sha256":view["sha256"]},purpose="remote-service")
-            _serve_certificates(plane)
+            failed = _serve_certificates(plane)
             _print_record(view)
-            return 0
+            return failed
         if len(rest) in (3, 4) and rest[0] == "import" and not any(arg.startswith("-") for arg in rest[1:]):
             files = {"cert_path": rest[1], "key_path": rest[2], "chain_path": rest[3] if len(rest) == 4 else None}
             try:
@@ -1275,9 +1306,9 @@ def _remote_service_certificate(plane: ControlPlane, rest):
                            hostname=view["scope_id"], mode=mcp_tls.MODE_USER_CERTIFICATE,
                            extra={"fingerprint": view["fingerprint_sha256"]},
                            purpose="remote-service")
-            _serve_certificates(plane)
+            failed = _serve_certificates(plane)
             _print_record(view)
-            return 0
+            return failed
         raise SystemExit("Usage: system certificate remote-service status | issue <FQDN> [auto-renew] | renew <FQDN> <REVISION> [auto-renew] | import <CERT> <KEY> [CHAIN] | rollback <SCOPE> <REVISION> | revoke <SCOPE> <REVISION> | import-origin-trust <NAME> <CA> | wildcard set cloudflare [staging] | wildcard status|check|renew|remove")
     except McpTlsError as exc:
         raise SystemExit("%s (%s)" % (exc, exc.failure_class)) from exc

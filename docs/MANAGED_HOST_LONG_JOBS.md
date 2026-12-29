@@ -20,7 +20,7 @@ The integrated source includes Linux pidfd exit observation (older-kernel fallba
 
 | Tool | Purpose | Notes |
 | --- | --- | --- |
-| `job_start(endpoint, command, execution_timeout?)` | Start a job, returns `job_id` | Default 3600 s, 1..86400 s. `server:self` is rejected; use `server_exec`. |
+| `job_start(endpoint, command, execution_timeout?, run_as?, request_id?)` | Start a job, returns `job_id` | Default 3600 s, 1..86400 s. `server:self` is rejected; use `server_exec`. |
 | `job_poll(job_id, stdout_cursor?, stderr_cursor?, wait_ms?)` | State and bounded output | Byte cursors, 64 KiB pages, `wait_ms` <= 5000. |
 | `job_input(job_id, data_b64?, eof?)` | Write stdin / close stdin | 64 KiB per chunk, 1 MiB total. |
 | `job_stop(job_id)` | Graceful stop, then bounded force kill | Idempotent. |
@@ -28,6 +28,21 @@ The integrated source includes Linux pidfd exit observation (older-kernel fallba
 A start is answered with `STARTING` before the Managed Host has it. When the host refuses the command before it
 starts, `job_poll`, `job_input` and `job_stop` answer with state `REJECTED` and the reason of the host in `error`;
 the reserved capacity is free again. A refused operation is on record in the AI activity as `DENY` with its reason.
+
+### When the answer to a start got lost
+
+A connection can end after the Server accepted a job and before the caller read its `job_id`. A caller that gives
+`request_id`, an ID of its choice that is new for each command (8 to 128 of `A-Z a-z 0-9 . _ : -`), repeats the call
+unchanged with the same ID. The Server stores the ID in the same transaction as the job, so the repeated call returns
+the state and output of that job with `repeated_request: true` and starts nothing. Then `job_poll` and `job_stop` work as usual.
+
+- The ID counts for the AI Identity that used it. Another identity learns nothing about it.
+- The same ID with another command, host, account or time limit is refused.
+- AI Access is evaluated again as for every operation; without the right to run the command there is no answer.
+- The ID is kept for 7 days. A call without `request_id` works as before: a repeated one is a new job.
+- `server_exec`, `server_run` and `server_git` take the same `request_id`. Their jobs end with the MCP service; a
+  repeated call then says that the request was accepted and was not started again.
+- Input is never sent twice for the caller. `stdin_accepted_bytes` in the answer of a poll says how much was taken.
 
 All four are authorized under the existing `exec` AI Access grant. No new capability name
 exists, so the AI Access policy schema and CLI are unchanged.

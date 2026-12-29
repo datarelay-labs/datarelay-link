@@ -197,8 +197,18 @@ function Get-FrpIdentityKeyPath {
 function Get-FrpIdentityPubPath { Join-Path (Get-FrpStateDir) 'client-identity.pub' }
 function Get-FrpIdentityMacPath { Join-Path (Get-FrpStateDir) 'client-identity.mac' }
 function Get-FrpAllocatorCaPath { Join-Path (Get-FrpCertsDir) 'allocator-ca.crt' }
-function Get-FrpLogPath { Join-Path (Get-FrpLogsDir) 'frpc.log' }
-function Get-FrpPidPath { Join-Path (Get-FrpLogsDir) 'frpc.pid' }
+# Each Remote Service has an frpc of its own, so that a change of one leaves the connections of the others alone.
+# Inside Use-FrpUnit the files below are those of one service; outside they belong to the Agent as a whole.
+$script:FrpUnit = ''
+function Get-FrpUnitSuffix { if ($script:FrpUnit) { return '-' + $script:FrpUnit }; return '' }
+function Get-FrpLogPath { Join-Path (Get-FrpLogsDir) ('frpc{0}.log' -f (Get-FrpUnitSuffix)) }
+function Get-FrpPidPath { Join-Path (Get-FrpLogsDir) ('frpc{0}.pid' -f (Get-FrpUnitSuffix)) }
+function Get-FrpUnitConfigDir { Join-Path (Get-FrpConfigDir) 'services' }
+function Get-FrpRuntimeTomlPath {
+    if ($script:FrpUnit) { return (Join-Path (Get-FrpUnitConfigDir) ($script:FrpUnit + '.toml')) }
+    return (Get-FrpTomlPath)
+}
+function Get-FrpLauncherUpdatePath { Join-Path (Get-FrpStateDir) 'launcher-update.json' }
 
 function Get-FrpLogMaxDays {
     # frpc rotates its own log daily and keeps this many days.

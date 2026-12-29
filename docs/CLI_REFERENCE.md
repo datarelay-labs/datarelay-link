@@ -996,7 +996,7 @@ answers with yes. Inherited environment variables never do. `system restore`,
 | Exit code | Meaning |
 |---|---|
 | 0 | Done, or answered |
-| 1 | Refused or failed: wrong role, not found, not confirmed, not possible now |
+| 1 | Refused or failed: wrong role, not found, not confirmed, not possible now. Also when a change is stored but not in effect yet, or that could not be confirmed; the output then says so and that it must not be repeated |
 | 2 | Not a valid command: unknown word, missing or extra argument, unknown option |
 | 130 | Interrupted by the operator (SIGINT) |
 | 3 | `system update rollback` only: the return failed and the running release was recovered |

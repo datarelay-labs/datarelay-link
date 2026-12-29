@@ -1039,6 +1039,22 @@ def access_revocation_check(body):
             'Look at: journalctl -u drlink-access')
 
 
+def access_log_check(body):
+    """(status, message, detail, action): does the access log have every decision?"""
+    try:
+        state = json.loads(body.decode('utf-8'))['access_log']
+        waiting, lost, failing = int(state['waiting']), int(state['lost']), bool(state['failing'])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return WARN, 'it is not known whether the access log is complete', 'the access service does not report it', ''
+    if failing:
+        return (WARN, 'access decisions cannot be written to the access log', '%d wait, %d are lost' % (waiting, lost),
+                'Check the free space and the state of the file system of /var/log/drlink. Access itself is still decided.')
+    if lost:
+        return (WARN, 'the access log is not complete', '%d decisions were not recorded since the access service started' % lost,
+                'Look at: journalctl -u drlink-access')
+    return PASS, 'every access decision is recorded', '', ''
+
+
 def rule_expiry_check(path, now=None):
     """(status, message, detail, action): is every Rule expiry recorded, so that an earlier clock cannot undo it?"""
     action = 'Look at: journalctl -u drlink-allocator'
@@ -1998,6 +2014,7 @@ def check_access_control(report, paths, facts, cfg):
                     health_url, '', 'runtime',
                 )
                 report.add('access_revocation', *access_revocation_check(body), 'runtime')
+                report.add('access_log', *access_log_check(body), 'runtime')
             else:
                 report.add(
                     'access_plugin_health', FAIL,
@@ -2214,6 +2231,18 @@ def check_audit_log(report, paths, facts, cfg):
     audit_rel = '/var/log/drlink/audit.jsonl'
     audit_path = paths.p(audit_rel)
     parent = audit_path.parent
+    waiting = 0
+    for folder in (paths.p('/var/lib/drlink/audit-pending'), parent / 'audit-pending'):
+        if os.access(str(folder), os.R_OK | os.X_OK):  # it exists only while records wait
+            waiting += sum(1 for p in folder.iterdir() if p.suffix in ('.json', '.damaged'))
+    if waiting:
+        report.add(
+            'AUDIT_PENDING', WARN,
+            'audit records that are not in the audit log yet: %d' % waiting,
+            'the changes that they describe are in effect',
+            'Make sure that %s can be written; the next recorded operation adds them' % audit_rel,
+            'state',
+        )
     if not parent.exists():
         report.add(
             'AUDIT_PATH', WARN,
@@ -2359,10 +2388,12 @@ def _egress_sqlite_revision(paths, cfg):
 POLICY_APPLY_SECONDS = 6  # the gateways look for a new policy every 1 to 2 seconds
 
 
-def _read_effective(paths, rel, revision):
+def _read_effective(paths, rel, revision, current=None):
     """The state a gateway publishes, and why it is not the current policy ('' when it is).
 
-    A change made a moment ago gets the time a gateway needs to take it over.
+    A change made a moment ago gets the time a gateway needs to take it over. ``current`` reads the revision again:
+    a gateway may already have a change that was stored after ``revision`` was read, but never one that does not exist,
+    as after the restore of an older database. Without a ``revision`` nothing is compared; the caller has to say so.
     """
     until = time.monotonic() + POLICY_APPLY_SECONDS
     while True:
@@ -2374,8 +2405,12 @@ def _read_effective(paths, rel, revision):
             effective = None  # being written now
         if effective is not None:
             applied = effective.get('policy_generation')
-            if revision is None or type(applied) is not int or applied >= revision:
+            if revision is None or type(applied) is int and applied == revision:
                 return effective, ''
+            if type(applied) is int and applied > revision and current is not None:
+                revision = current() or revision
+                if applied == revision:
+                    return effective, ''
             if time.monotonic() >= until:
                 return effective, 'applied=%s current=%s written_at=%s' % (
                     applied, revision, effective.get('written_at') or 'unknown')
@@ -2735,7 +2770,8 @@ def check_egress_control(report, paths, facts, cfg, inventory=None):
     tcp_effective = '/run/drlink/tcp-egress/effective.json'
     if paths.is_file(tcp_effective):
         try:
-            effective_tcp, stale = _read_effective(paths, tcp_effective, revision)
+            effective_tcp, stale = _read_effective(paths, tcp_effective, revision,
+                                                   lambda: _egress_sqlite_revision(paths, cfg))
             healthy_tcp = bool(effective_tcp.get('healthy'))
             failed_tcp = effective_tcp.get('failed') or []
             if stale and healthy_tcp:
@@ -2755,8 +2791,9 @@ def check_egress_control(report, paths, facts, cfg, inventory=None):
                 )
             elif healthy_tcp:
                 report.add(
-                    'EGRESS_TCP_EFFECTIVE', PASS,
-                    'Fixed TCP relay effective runtime is healthy',
+                    'EGRESS_TCP_EFFECTIVE', PASS if revision is not None else WARN,
+                    'Fixed TCP relay effective runtime is healthy' if revision is not None else
+                    'Fixed TCP relays run, but whether they apply the current policy could not be checked',
                     'generation=%s' % effective_tcp.get('policy_generation'),
                     '',
                     'runtime',
@@ -2833,7 +2870,8 @@ def check_egress_control(report, paths, facts, cfg, inventory=None):
     effective_rel = next((p for p in effective_candidates if paths.is_file(p)), None)
     if effective_rel:
         try:
-            effective, stale = _read_effective(paths, effective_rel, revision)
+            effective, stale = _read_effective(paths, effective_rel, revision,
+                                               lambda: _egress_sqlite_revision(paths, cfg))
             healthy = bool(effective.get('policy_healthy'))
             generation = effective.get('policy_generation')
             if stale and healthy:
@@ -2846,8 +2884,9 @@ def check_egress_control(report, paths, facts, cfg, inventory=None):
                 )
             elif healthy:
                 report.add(
-                    'EGRESS_EFFECTIVE_CONFIG', PASS,
-                    'egress effective policy is healthy',
+                    'EGRESS_EFFECTIVE_CONFIG', PASS if revision is not None else WARN,
+                    'egress effective policy is healthy' if revision is not None else
+                    'Internet Access runs, but whether it applies the current policy could not be checked',
                     'generation=%s path=%s' % (generation, effective_rel),
                     '',
                     'runtime',

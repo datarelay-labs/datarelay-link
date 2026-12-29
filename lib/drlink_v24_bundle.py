@@ -1484,8 +1484,10 @@ def _reject_markdown_prose(text: str) -> None:
             )
 
 
-def parse_v24_bundle(raw_text: str) -> dict:
-    check_bundle_size(raw_text)
+def parse_v24_bundle(raw_text: str, *, own: bool = False) -> dict:
+    """``own``: written by this Server itself, as a snapshot or an export. It can be as large as its configuration."""
+    if not own:
+        check_bundle_size(raw_text)
     text = _strip_end_terminator(raw_text)
     _reject_markdown_prose(text)
     yaml = _yaml()
@@ -1551,8 +1553,9 @@ def prepare_v24_plan(
     role: Optional[str] = None,
     allow_legacy_hostname_restore: bool = False,
     rollback_web_baseline: Optional[tuple[str, dict]] = None,
+    own: bool = False,
 ) -> V24Plan:
-    parsed = parse_v24_bundle(raw_text)
+    parsed = parse_v24_bundle(raw_text, own=own)
     context = parsed["context"]
     body = parsed["body"]
     _validate_bundle_shape(body)
@@ -2896,7 +2899,7 @@ def prepare_v24_rollback(plane: ControlPlane, target_text: str) -> V24Plan:
     """Prepare a local revision rollback with its volatile authenticated Web baseline."""
     captured=[]
     text=build_v24_rollback_bundle(plane,target_text,pending_web_capture=captured)
-    return prepare_v24_plan(plane,text,allow_legacy_hostname_restore=True,
+    return prepare_v24_plan(plane,text,own=True,allow_legacy_hostname_restore=True,
                             rollback_web_baseline=captured[0] if captured else None)
 
 
@@ -2907,9 +2910,9 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str, *, pending_
     preserve current resources. Rollback instead materializes state: absent
     entries for resources or rules that exist now but not in the target.
     """
-    target = parse_v24_bundle(target_text)
+    target = parse_v24_bundle(target_text, own=True)
     current = parse_v24_bundle(export_configuration_v24(plane,live_pending=True,
-        require_current_pending=True,pending_web_capture=pending_web_capture))
+        require_current_pending=True,pending_web_capture=pending_web_capture), own=True)
     if target["context"] != current["context"]:
         raise BundleError(
             "ERROR:\nRollback snapshot role does not match the current host.\n\n"

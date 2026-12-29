@@ -845,6 +845,7 @@ class Job:
     readers_stop: threading.Event = field(default_factory=threading.Event)
     output_complete: bool = True
     lifecycle_error: str | None = None
+    accepted: int = 0
 
 
 def _drain(stream, output: Output, stop: threading.Event) -> None:
@@ -1204,7 +1205,7 @@ class FullControlRuntime:
                 "error": job.lifecycle_error,
                 "stdout": job.stdout.page(outpos), "stderr": job.stderr.page(errpos),
                 "execution_user": job.account.name, "cwd": job.cwd,
-                "fingerprint": job.fingerprint,
+                "fingerprint": job.fingerprint, "stdin_accepted_bytes": job.accepted,
                 "duration_ms": int(((job.finished or time.monotonic()) - job.started) * 1000)}
 
     def send(self, owner: str, identifier: str, data: str, *, eof: bool = False) -> dict:
@@ -1223,6 +1224,7 @@ class FullControlRuntime:
                 limit = min(PAGE, os.fpathconf(pipe.fileno(), "PC_PIPE_BUF"))
                 chunk = raw[:limit].decode("utf-8", "ignore").encode("utf-8")
                 written = os.write(pipe.fileno(), chunk) if chunk else 0
+                job.accepted += written
             except BlockingIOError:
                 written = 0
             except BrokenPipeError:
@@ -1757,7 +1759,7 @@ class NativeServerRuntime:
             "error":result["reason"] if incomplete else None,"reason":result["reason"],
             "stdout":self._page(result["stdout"],cursors[0]),"stderr":self._page(result["stderr"],cursors[1]),
             "execution_user":binding["account"],"cwd":binding["operand"],
-            "fingerprint":record["fingerprint"][:16],
+            "fingerprint":record["fingerprint"][:16],"stdin_accepted_bytes":result.get("stdin_accepted_bytes",0),
             "duration_ms":max(0,int(((result["finished_at"] or time.time())-result["started_at"])*1000))}
 
     def send(self,owner,identifier,data,*,eof=False):

@@ -66,10 +66,11 @@ class V24MasterScenarios(unittest.TestCase):
         self.assertEqual(self.plane.current_revision(), revision)
         self.assertEqual(v24.get_access_policy(self.plane, "remote")["enforcement"], "disabled")
 
-    def test_A_first_run_no_policy_allow(self):
+    def test_A_first_run_no_policy_denies(self):
         pol = v24.get_access_policy(self.plane, "remote")
         self.assertIsNone(pol["mode"])
-        self.assertEqual(v24.effective_policy_result(None, "enabled", False), "ALLOW")
+        self.assertEqual(v24.effective_policy_result(None, "enabled", False), "DENY")
+        self.assertEqual(v24.effective_policy_result(None, "bypassed", False), "ALLOW")
         out = self.plane.format_status()
         self.assertIn("Role: DRLink Server", out)
         self.assertIn("No access policies are currently configured", out)

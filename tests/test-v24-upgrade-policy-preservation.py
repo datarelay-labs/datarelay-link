@@ -334,7 +334,7 @@ class UpgradePolicyPreservationTests(unittest.TestCase):
         self.assertIsNone(remote["mode"])
         self.assertIsNone(internet["mode"])
         denied_before = self.plane.evaluate_remote_access("203.0.113.99", LABEL, "tcp", 22)
-        self.assertEqual(denied_before["action"], "ALLOW")
+        self.assertEqual(denied_before["action"], "DENY")
         self.assertIn("No Policy", denied_before["reason"])
         other = self.plane.evaluate_internet_access("203.0.113.9", "example.com", 443, "https")
         self.assertEqual(other["action"], "DENY")

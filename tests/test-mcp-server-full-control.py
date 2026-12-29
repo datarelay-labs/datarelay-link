@@ -720,6 +720,28 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         self.assertFalse(shell.get("isError"), shell)
         self.assertEqual(shell["structuredContent"]["stdout"]["text"], "SHELL_ALIAS_OK")
 
+    def test_a_lost_answer_leads_back_to_the_same_server_job(self):
+        self.authorize()
+        seen = self.root / "runs"
+        request = {"cwd": str(self.root), "command": "echo run >> runs; read line; echo got $line",
+                   "request_id": "request-0001", "wait_ms": 0}
+        first = self.bridge.call_tool(self.principal, "server_exec", request)["structuredContent"]
+        self.assertNotIn("repeated_request", first)
+        self.bridge.call_tool(self.principal, "server_job_input", {"job_id": first["job_id"], "data": "x\n"})
+        again = self.bridge.call_tool(self.principal, "server_exec", dict(request, wait_ms=3000))["structuredContent"]
+        self.assertEqual((again["job_id"], again["repeated_request"], again["state"]), (first["job_id"], True, "completed"))
+        self.assertEqual((again["stdout"]["text"], again["stdin_accepted_bytes"]), ("got x\n", 2))
+        self.assertEqual(seen.read_text(), "run\n")
+        changed = self.bridge.call_tool(self.principal, "server_exec", dict(request, command="true"))
+        self.assertTrue(changed.get("isError"))
+        self.assertIn("already used", changed["content"][0]["text"])
+        # The Bridge was started again since: the job is gone, but not that it was asked for.
+        self.bridge._full_control_runtime(full).jobs.clear()
+        gone = self.bridge.call_tool(self.principal, "server_exec", request)
+        self.assertTrue(gone.get("isError"))
+        self.assertIn("was not started again", gone["content"][0]["text"])
+        self.assertEqual(seen.read_text(), "run\n")
+
     def test_authorized_file_roundtrip_and_process_read(self):
         self.authorize()
         path = str(self.root / "bridge-fixture.txt")

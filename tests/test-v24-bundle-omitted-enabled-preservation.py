@@ -498,7 +498,8 @@ class BundleOmittedEnabledPreservation(unittest.TestCase):
             {"source": "src1", "destination": "dst", "service": ""},
         ))
 
-    def test_bundle_default_allow_to_whitelist_reports_narrowing(self):
+    def test_bundle_first_policy_mode_reports_what_it_opens(self):
+        """Without a policy everything is denied: an empty WHITELIST changes nothing, a BLACKLIST opens it."""
         plan = prepare_v24_plan(
             self.plane,
             """configurationBundle:
@@ -507,9 +508,14 @@ class BundleOmittedEnabledPreservation(unittest.TestCase):
     mode: whitelist
 """,
         )
-        self.assertTrue(any(x.get("requires_confirmation") and x.get("access_narrowed")
-                            for x in plan.structured_security_impact))
-        self.assertTrue(any("default allow" in line.lower() for line in plan.security_impact))
+        self.assertFalse(any(x.get("access_broadened") for x in plan.structured_security_impact))
+        opened = prepare_v24_plan(self.plane, """configurationBundle:
+  context: server
+  remoteAccess:
+    mode: blacklist
+""")
+        self.assertTrue(any(x.get("requires_confirmation") and x.get("access_broadened")
+                            for x in opened.structured_security_impact))
         review = format_v24_plan(plan)
         self.assertIn("Before: mode=none enforcement=enabled", review)
         self.assertIn("After:  mode=whitelist enforcement=enabled", review)

@@ -878,8 +878,7 @@ class StatusParityTests(unittest.TestCase):
              mock.patch.object(v24, '_destination_dependency_status', return_value=None), \
              mock.patch.object(mgmt, 'upsert_remote_service_on_server') as allocate, \
              mock.patch.object(runtime, 'apply_agent_runtime') as apply, \
-             mock.patch.object(runtime, '_restart_frpc') as restart, \
-             mock.patch.object(runtime, '_reload_frpc_authenticated') as reload:
+             mock.patch.object(runtime, '_restart_frpc') as restart:
             result = lifecycle.reconcile_once(self.agent_tmp)
             self.assertEqual(result['status'], 'DEGRADED', result)
             self.assertTrue(result.get('no_change'), result)
@@ -900,7 +899,6 @@ class StatusParityTests(unittest.TestCase):
             allocate.assert_not_called()
             apply.assert_not_called()
             restart.assert_not_called()
-            reload.assert_not_called()
 
     def test_healthy_idle_heartbeat_checks_current_proof_without_status_write(self):
         from unittest import mock
@@ -1006,8 +1004,7 @@ class StatusParityTests(unittest.TestCase):
                                    side_effect=acknowledge) as report, \
                  mock.patch.object(v24, 'set_remote_service_agent') as replay, \
                  mock.patch.object(runtime, 'apply_agent_runtime') as apply, \
-                 mock.patch.object(runtime, '_restart_frpc') as restart, \
-                 mock.patch.object(runtime, '_reload_frpc_authenticated') as reload:
+                 mock.patch.object(runtime, '_restart_frpc') as restart:
                 result = v24.synchronize_agent_remote_services(
                     self.agent, root=self.agent_tmp,
                     server_verification_only=True)
@@ -1018,7 +1015,6 @@ class StatusParityTests(unittest.TestCase):
             replay.assert_not_called()
             apply.assert_not_called()
             restart.assert_not_called()
-            reload.assert_not_called()
             self.assertEqual(
                 self.agent.conn.execute("SELECT status,runtime_verified FROM "
                                         "agent_remote_services WHERE name='f026-healthy'").fetchone()[:],
@@ -1451,7 +1447,7 @@ class StatusParityTests(unittest.TestCase):
         real_set = v24.set_remote_service_agent
         real_sync = v24.sync_agent_catalog_from_server
         real_dependency = v24._service_dependency_status
-        real_proof = v24._agent_runtime_live_verified
+        real_proof = v24._live_verified_services
         # The race fixture has no real listener; model a reachable target.
         with mock.patch.dict(os.environ, {"FRP_SKIP_SYSTEMD": "1",
                                          "DRLINK_SERVER_REACHABLE": "1"}), \
@@ -1530,7 +1526,7 @@ class StatusParityTests(unittest.TestCase):
                         return result
 
                     with mock.patch.object(v24, "_service_dependency_status", side_effect=dependency), \
-                            mock.patch.object(v24, "_agent_runtime_live_verified", side_effect=proof), \
+                            mock.patch.object(v24, "_live_verified_services", side_effect=proof), \
                             mock.patch.object(v24, "sync_agent_catalog_from_server", side_effect=catalog):
                         result = v24.synchronize_agent_remote_services(self.agent, root=self.agent_tmp)
                     self.assertEqual(len(edits), 1, result)
@@ -2194,6 +2190,9 @@ class StaleEndpointTruthTests(unittest.TestCase):
         )
         self._seed_server_service("e2e-net", "db-prod", 6001)
         self._seed_agent_service("e2e-net", "db-prod", 6001)
+        config = Path(self.server_tmp) / "etc/drlink/config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"public_hostname": "relay.example.test"}), encoding="utf-8")
         os.environ["DRLINK_SERVER_REACHABLE"] = "1"
         v24.synchronize_agent_remote_services(self.agent, root=self.agent_tmp)
         self.assertIsNone(self._agent_row("e2e-net")["endpoint_port"])
@@ -2216,7 +2215,7 @@ class StaleEndpointTruthTests(unittest.TestCase):
         self.assertIn("DEGRADED", shown)
         endpoint_host = str(agent["endpoint_host"] or "").strip()
         self.assertTrue(endpoint_host)
-        self.assertNotEqual(endpoint_host, "drlink.local")
+        self.assertEqual(endpoint_host, "relay.example.test")  # what the Server states, in place of the seeded name
         self.assertIn("Endpoint: ssh -p %s <username>@%s" %
                       (agent["endpoint_port"], endpoint_host), shown)
         os.environ.pop("DRLINK_SERVER_REACHABLE", None)

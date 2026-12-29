@@ -382,8 +382,9 @@ not a permission.
 | `file-upload` | `upload_file` | |
 | `command-exec` | `exec` for a short command; `job_start`, then `job_poll`, `job_input`, `job_stop` | `server_exec` (shell), `server_run` and `server_git` (argument list), then `server_job_poll`, `server_job_input`, `server_job_stop` |
 
-A command that outlasts the wait time of its call goes on as a job: poll it with the returned `job_id`. The tool
-descriptions give the size and time limits. A file tool reads or writes a file of at most 1 MiB; a larger file is refused
+A command that outlasts the wait time of its call goes on as a job: poll it with the returned `job_id`. If the answer
+itself was lost, repeat the call with the `request_id` that it had ([Long jobs](MANAGED_HOST_LONG_JOBS.md)); a call without
+one would run the command again. The tool descriptions give the size and time limits. A file tool reads or writes a file of at most 1 MiB; a larger file is refused
 with `file too large`. A replaced file keeps its owner, group, permissions, POSIX access list, SELinux label and user
 attributes; when the account cannot keep one of them, nothing is written.
 

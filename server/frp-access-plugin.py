@@ -708,7 +708,8 @@ class AccessCallbacks:
             return 200 if ok else 503, {
                 "ok": ok, "error": load_error, "clients": int(state.get("clients") or 0),
                 "published_services": int(state.get("services") or 0), "authority": "sqlite",
-                "degraded": revocation["state"] != "ok", "revocation": revocation}
+                "degraded": revocation["state"] != "ok", "revocation": revocation,
+                "access_log": self._decided.status() if self._decided is not None else None}
         finally:
             _release_plane(self._cache, plane)
 
@@ -716,14 +717,16 @@ class AccessCallbacks:
 class DecidedLog:
     """Writes the decisions to the access log on a thread of its own, in their order.
 
-    A disk that does not answer holds this thread only. Beyond ``LIMIT`` waiting lines the oldest are left out and
-    counted; ``close`` waits for what is there.
+    A disk that does not answer holds this thread only, and what it refused is written again later. Beyond ``LIMIT``
+    waiting lines the oldest are left out and counted; ``close`` waits for what is there.
     """
     LIMIT = 20000
+    AGAIN_SECONDS = 5.0
 
     def __init__(self):
         self._cond, self._lines, self._cfg = threading.Condition(), deque(), None
         self._lost, self._closed = 0, False
+        self._lost_ever, self._failing = 0, False
         self._thread = threading.Thread(target=self._run, name="drlink-access-decided", daemon=True)
         self._thread.start()
 
@@ -731,10 +734,19 @@ class DecidedLog:
         with self._cond:
             self._lines.extend(verdicts)
             self._cfg = cfg
-            while len(self._lines) > self.LIMIT:
-                self._lines.popleft()
-                self._lost += 1
+            self._shorten()
             self._cond.notify_all()
+
+    def _shorten(self):
+        while len(self._lines) > self.LIMIT:
+            self._lines.popleft()
+            self._lost += 1
+            self._lost_ever += 1
+
+    def status(self):
+        """For /healthz: lines that wait, lines lost since the start, and whether the last attempt to write failed."""
+        with self._cond:
+            return {"waiting": len(self._lines), "lost": self._lost_ever, "failing": self._failing}
 
     def close(self):
         with self._cond:
@@ -751,12 +763,24 @@ class DecidedLog:
                 lines, cfg, lost, self._lost = list(self._lines), self._cfg, self._lost, 0
                 self._lines.clear()
             if lost:
-                _LOG.warning("access log: %d decisions were not recorded because the disk is too slow", lost)
+                _LOG.warning("access log: %d decisions were not recorded because the disk is too slow or refuses them", lost)
+            written = True
             try:
                 if ACL is not None:
-                    ACL.emit_conn_logs(lines, cfg=cfg)
+                    written = ACL.emit_conn_logs(lines, cfg=cfg) is not False
             except Exception as exc:
+                written = False
                 _LOG.warning("access decision connection log failed (%s)", type(exc).__name__)
+            with self._cond:
+                self._failing = not written
+                if written:
+                    continue
+                self._lines.extendleft(reversed(lines))
+                self._shorten()
+                if self._closed:
+                    _LOG.warning("access log: %d decisions were not recorded, the service ends", len(self._lines))
+                    return
+                self._cond.wait_for(lambda: self._closed, timeout=self.AGAIN_SECONDS)
 
 
 class UndecidedLog:
@@ -883,8 +907,9 @@ class OpenConnections:
     """Ends open connections of public ports that a change of the configuration no longer allows.
 
     The kernel's table of the sockets of frps is the list of open connections, so nothing is lost when this process
-    or frps restarts. It is compared with the policy when the configuration revision changes; a change that has no
-    revision is noticed within ``FULL_SECONDS``. Connections that are still allowed are not touched.
+    or frps restarts. It is compared with the policy when the configuration revision changes, and every
+    ``FULL_SECONDS`` whatever the database says: that also finds a change without a revision and a connection that
+    was admitted while the policy changed. Connections that are still allowed are not touched.
     """
     POLL_SECONDS = 1.0
     FULL_SECONDS = 15.0
@@ -935,18 +960,19 @@ class OpenConnections:
     def _look(self):
         root = RP.root_from_cfg(json.loads(self._cache.config_path.read_text(encoding="utf-8")))
         seen = self._cache._db_fingerprint(root)  # taken first: a commit during the work causes another look
-        if seen == self._seen:
+        due = time.monotonic() - self._looked_at >= self.FULL_SECONDS
+        if seen == self._seen and not due:
             return 0
         open_now = self._sockets.open()
         if not open_now:
-            self._seen, self._revision = seen, None
+            self._seen, self._revision, self._looked_at = seen, None, time.monotonic()
             return 0
         plane, load_error, cfg = self._cache.open_isolated()
         if plane is None:
             raise RuntimeError(load_error)
         try:
             revision = plane.current_revision()
-            if revision == self._revision and time.monotonic() - self._looked_at < self.FULL_SECONDS:
+            if revision == self._revision and not due:
                 return 0  # an Agent reported something; the configuration is the same
             withdrawn = RP.withdrawn_port_connections(plane, [(port, source) for port, source, _handle in open_now])
         finally:

@@ -159,6 +159,13 @@ class RestoreSecurityImpactTests(unittest.TestCase):
             oneshot=True,
         )
 
+    def _open_backup(self, *name):
+        """A backup of a Server that everyone may connect to; the Server itself is closed again."""
+        v24.set_policy_enforcement(self.plane, "remote", "bypassed", confirm=True)
+        archive = self._backup(*name)
+        v24.set_policy_enforcement(self.plane, "remote", True, confirm=True)
+        return archive
+
     def _seed_remote_blacklist(self):
         v24.set_network_object(
             self.plane, "bad", type="ip", value="198.51.100.66", oneshot=True
@@ -176,7 +183,7 @@ class RestoreSecurityImpactTests(unittest.TestCase):
             destination="dst",
             service="svc",
             enabled=True,
-            oneshot=True,
+            oneshot=True, confirm=True,
         )
 
     def _seed_internet_whitelist(self):
@@ -243,7 +250,7 @@ class RestoreSecurityImpactTests(unittest.TestCase):
 
     def test_remote_whitelist_to_no_policy_requires_confirm_and_cancel_is_noop(self):
         # Permissive No Policy backup.
-        permissive = self._backup("permissive")
+        permissive = self._open_backup("permissive")
         token_before = (self.tree / "etc/frp/server_token").read_text(encoding="utf-8")
 
         self._seed_remote_whitelist()
@@ -287,7 +294,7 @@ class RestoreSecurityImpactTests(unittest.TestCase):
         )
 
     def test_remote_blacklist_to_less_restrictive_requires_confirm(self):
-        permissive = self._backup()
+        permissive = self._open_backup()
         self._seed_remote_blacklist()
         blocked = self.plane.evaluate_remote_access(
             "198.51.100.66", "198.51.100.20", "tcp", 22
@@ -382,7 +389,7 @@ class RestoreSecurityImpactTests(unittest.TestCase):
 
     def test_calculator_direct_remote_whitelist_to_no_policy(self):
         restore = load_restore()
-        permissive = self._backup()
+        permissive = self._open_backup()
         self._seed_remote_whitelist()
         tmp, extracted = restore.validate_to_temp(permissive, require_semantic=True)
         try:

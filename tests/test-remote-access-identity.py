@@ -39,6 +39,7 @@ class IdentityTests(unittest.TestCase):
         for name, port in (("ssh", 22), ("http", 80), ("db", 5432)):
             v24.set_service_object(self.plane, name, type="tcp", port=port, oneshot=True)
         v24.set_network_object(self.plane, "visitor", type="ip", value=VISITOR, oneshot=True)
+        v24.set_policy_enforcement(self.plane, "remote", "bypassed", confirm=True)  # rule() enforces
 
     def hosts(self, a="203.0.113.5", b="203.0.113.6"):
         for client, name, address in ((A, "agent-a", a), (B, "agent-b", b)):
@@ -50,6 +51,7 @@ class IdentityTests(unittest.TestCase):
             "name": name, "destination": "this-host", "service": service, "enabled": True})
 
     def rule(self, name, destination, mode="whitelist"):
+        v24.set_policy_enforcement(self.plane, "remote", True, confirm=True)
         v24.set_access_rule(self.plane, "remote", name, mode=mode, source="visitor", destination=destination,
                             service="ssh", enabled=True, oneshot=True, confirm=True)
 
@@ -140,6 +142,8 @@ class IdentityTests(unittest.TestCase):
                             service="ssh", enabled=True, oneshot=True, confirm=True)
 
     def decide(self, address):
+        if v24.get_access_policy(self.plane, "remote")["mode"]:
+            v24.set_policy_enforcement(self.plane, "remote", True, confirm=True)
         answer = self.plane.evaluate_remote_access(address, "10.0.0.9", "tcp", 22)
         compiled = self.plane.compile_remote_access("10.0.0.9", "tcp", 22)
         listed = any(net.split("/")[0] == address for net in (s["net"] for s in compiled["sources"]))

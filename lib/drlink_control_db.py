@@ -1173,7 +1173,7 @@ def integrity_check(conn: sqlite3.Connection) -> None:
 # what makes a control DB large. A table missing here is verified, so a new
 # table is covered until it is deliberately listed.
 HISTORY_TABLES = frozenset({
-    "ai_activity", "ai_jobs", "audit_events", "managed_job_reservations", "revision_snapshots",
+    "ai_activity", "ai_job_requests", "ai_jobs", "audit_events", "managed_job_reservations", "revision_snapshots",
 })
 
 
@@ -1559,6 +1559,12 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_ai_jobs_claim "
             "ON ai_jobs(status, client_id, created_at)"
+        )
+        # What a caller asked for under its own request ID, so that a lost answer leads back to the job.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ai_job_requests ("
+            "principal_id TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, "
+            "job_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, PRIMARY KEY(principal_id, request_id))"
         )
         # Result spool accounting, recovery and cleanup look at a few live results among
         # all finished jobs. Plain indexes: SQLite 3.7 has no partial ones.

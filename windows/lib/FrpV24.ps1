@@ -437,15 +437,15 @@ function Save-FrpV24RuntimeBoundary {
     $record = [ordered]@{
         pid = $ProcessId; process_ticks = $identity
         log_offset = $(if ($LogOffset -ge 0) { $LogOffset } else { $log.Length }); log_head = (Get-FrpLogHead -Path $log.FullName)
-        config_sha256 = (Get-FileHash -LiteralPath (Get-FrpTomlPath) -Algorithm SHA256).Hash
+        config_sha256 = (Get-FileHash -LiteralPath (Get-FrpRuntimeTomlPath) -Algorithm SHA256).Hash
     }
-    $path = Join-Path (Get-FrpStateDir) 'v24-runtime-boundary.json'
+    $path = Join-Path (Get-FrpStateDir) ('v24-runtime-boundary{0}.json' -f (Get-FrpUnitSuffix))
     [System.IO.File]::WriteAllText($path, ($record | ConvertTo-Json -Compress))
     Restrict-FrpFileAcl -Path $path
 }
 # What frpc itself has reported since it started. A file is read once: the worker goes on where it
 # stopped, also when frpc has moved the file away at the end of a day.
-$script:FrpRuntimeEvidence = $null
+$script:FrpRuntimeEvidence = $null  # unit suffix -> what is known
 $script:FrpRuntimeLines = New-Object System.Text.RegularExpressions.Regex(
     '(?m)^[^\n]*(?:login (?:to )?server|session closed|control worker is closed|try to reconnect|try to connect to server|connect to server error|read from control stream closed|start proxy|stop proxy|proxy removed:)[^\n]*$',
     [System.Text.RegularExpressions.RegexOptions]::Compiled)
@@ -490,7 +490,7 @@ function Read-FrpV24SavedEvidence {
     # with it the lines that say that the connection stands.
     param([string]$Run)
     try {
-        $saved = Read-FrpUtf8File -Path (Join-Path (Get-FrpStateDir) 'v24-runtime-evidence.json') | ConvertFrom-Json
+        $saved = Read-FrpUtf8File -Path (Join-Path (Get-FrpStateDir) ('v24-runtime-evidence{0}.json' -f (Get-FrpUnitSuffix))) | ConvertFrom-Json
         if ([string]$saved.run -cne $Run) { return $null }
         $ready = @{}
         foreach ($name in @($saved.ready)) { if ($name) { $ready[[string]$name] = $true } }
@@ -506,7 +506,7 @@ function Save-FrpV24Evidence {
     $what = '{0}|{1}|{2}|{3}' -f $Known.Run, $Known.Head, $Known.Connected, ($ready -join ',')
     if ($what -ceq $Known.Saved -and ([DateTime]::UtcNow - $Known.SavedAt).TotalMinutes -lt 10) { return }
     try {
-        $path = Join-Path (Get-FrpStateDir) 'v24-runtime-evidence.json'
+        $path = Join-Path (Get-FrpStateDir) ('v24-runtime-evidence{0}.json' -f (Get-FrpUnitSuffix))
         $new = '{0}.{1}.tmp' -f $path, $PID
         $record = [ordered]@{ run = $Known.Run; head = $Known.Head; position = $Known.Position; connected = $Known.Connected; ready = $ready }
         [System.IO.File]::WriteAllText($new, ($record | ConvertTo-Json -Compress))
@@ -520,24 +520,50 @@ function Save-FrpV24Evidence {
 function Get-FrpV24RuntimeEvidence {
     <#
     .SYNOPSIS
-      The connection and the proxies of the frpc that runs with the current configuration; $null when unknown.
+      The connections and the proxies of the frpc processes that run with the current configuration; $null when unknown.
     #>
+    $whole = Get-FrpUnitEvidence ''
+    if ($null -ne $whole) { return $whole }
+    $all = $null
+    foreach ($unit in @(try { Get-FrpWantedUnits } catch { @() })) {
+        if (-not (Test-FrpUnitText -Key $unit.Key -Text $unit.Text)) { continue }
+        $one = Get-FrpUnitEvidence $unit.Key
+        if ($null -eq $one) { continue }
+        if ($null -eq $all) { $all = @{ Connected = $false; Ready = @{} } }
+        if ($one.Connected) {
+            $all.Connected = $true
+            foreach ($name in @($one.Ready.Keys)) { $all.Ready[$name] = $true }
+        }
+    }
+    return $all
+}
+
+function Get-FrpUnitEvidence {
+    param([AllowEmptyString()][string]$Key)
+    return (Use-FrpUnit $Key { Read-FrpRunningEvidence })
+}
+
+function Read-FrpRunningEvidence {
     try {
-        $boundary = Get-Content -LiteralPath (Join-Path (Get-FrpStateDir) 'v24-runtime-boundary.json') -Raw | ConvertFrom-Json
-        $status = Get-FrpClientStatus
-        if (-not $status.Running -or [int]$status.Pid -ne [int]$boundary.pid) { return $null }
-        $identity = Get-FrpRuntimeProcessIdentity -ProcessId ([int]$status.Pid)
+        $boundary = Get-Content -LiteralPath (Join-Path (Get-FrpStateDir) ('v24-runtime-boundary{0}.json' -f (Get-FrpUnitSuffix))) -Raw | ConvertFrom-Json
+        $live = 0
+        if ($script:FrpUnit) { $live = Get-FrpUnitPid $script:FrpUnit }
+        else { $status = Get-FrpClientStatus; if ($status.Running) { $live = [int]$status.Pid } }
+        if (-not $live -or $live -ne [int]$boundary.pid) { return $null }
+        $identity = Get-FrpRuntimeProcessIdentity -ProcessId $live
         if ($null -eq $identity -or $identity -ne $boundary.process_ticks) { return $null }
-        if ((Get-FileHash -LiteralPath (Get-FrpTomlPath) -Algorithm SHA256).Hash -ne $boundary.config_sha256) { return $null }
+        if ((Get-FileHash -LiteralPath (Get-FrpRuntimeTomlPath) -Algorithm SHA256).Hash -ne $boundary.config_sha256) { return $null }
         $run = '{0}|{1}|{2}|{3}' -f $boundary.pid, $boundary.process_ticks, $boundary.config_sha256, $boundary.log_offset
-        $known = $script:FrpRuntimeEvidence
+        if ($null -eq $script:FrpRuntimeEvidence) { $script:FrpRuntimeEvidence = @{} }
+        $slot = 'unit' + (Get-FrpUnitSuffix)
+        $known = $script:FrpRuntimeEvidence[$slot]
         if ($null -eq $known -or $known.Run -cne $run) { $known = Read-FrpV24SavedEvidence -Run $run }
         if ($null -eq $known) {
             $known = @{ Run = $run; Head = [string]$boundary.log_head; Position = [int64]$boundary.log_offset; Connected = $false
                         Ready = @{}; Saved = $null; SavedAt = [DateTime]::MinValue }
         }
         $current = Get-FrpLogPath
-        $files = @(Get-ChildItem -LiteralPath (Split-Path -Parent $current) -File | Where-Object { $_.Name -like 'frpc.*log*' } |
+        $files = @(Get-ChildItem -LiteralPath (Split-Path -Parent $current) -File | Where-Object { $_.Name -like ('frpc{0}.*log*' -f (Get-FrpUnitSuffix)) } |
             Sort-Object @{Expression = { $_.FullName -eq $current }}, LastWriteTimeUtc)
         $first = -1
         for ($n = $files.Count - 1; $n -ge 0; $n--) {
@@ -559,7 +585,7 @@ function Get-FrpV24RuntimeEvidence {
             if ($n -ne $first) { $known.Head = Get-FrpLogHead -Path $files[$n].FullName; $known.Position = 0 }
             $known.Position = Read-FrpRuntimeLines -Path $files[$n].FullName -Position $known.Position -Use $use
         }
-        $script:FrpRuntimeEvidence = $known
+        $script:FrpRuntimeEvidence[$slot] = $known
         Save-FrpV24Evidence -Known $known
         return $known
     } catch { return $null }
@@ -568,8 +594,14 @@ function Get-FrpV24RuntimeEvidence {
 function Test-FrpV24RuntimeService {
     param($Item, [string]$HostId)
     if ($Item.enabled -eq $false -or $Item.pending_allocation -or $Item.pending_publication -or $Item.publication_conflict -or -not $Item.remote_port) { return $false }
-    $evidence = Get-FrpV24RuntimeEvidence
-    return ($null -ne $evidence -and $evidence.Connected -and $evidence.Ready.ContainsKey($HostId + '-' + [string]$Item.id))
+    $name = $HostId + '-' + [string]$Item.id
+    $evidence = Get-FrpUnitEvidence ''
+    if ($null -eq $evidence) {
+        foreach ($unit in @(try { Get-FrpWantedUnits } catch { @() })) {
+            if ($unit.Name -ceq $name -and (Test-FrpUnitText -Key $unit.Key -Text $unit.Text)) { $evidence = Get-FrpUnitEvidence $unit.Key }
+        }
+    }
+    return ($null -ne $evidence -and $evidence.Connected -and $evidence.Ready.ContainsKey($name))
 }
 $script:FrpTargetAnswered = @{}
 function Test-FrpV24Target {
@@ -1077,10 +1109,9 @@ function Update-FrpV24Runtime {
             Write-FrpRuntimeTransactionJournal -Reconcile -Journal @{
                 schema_version=1; phase='CONFIG_PENDING'; candidate_sha256=$candidateHash
             }
+            # Only what this change withdraws or alters ends here. The other services keep their connections.
             if ((Get-FrpClientStatus).Running) {
-                Stop-FrpClient | Out-Null
-                if ((Get-FrpClientStatus).Running) { throw 'ERROR: stale relay did not stop' }
-                $stoppedForChange = $true
+                $stoppedForChange = Stop-FrpWithdrawnUnits -Text ([System.IO.File]::ReadAllText($candidate))
             }
             if ($configurationChanged) {
                 Move-FrpFileIntoPlace -Source $candidate -Destination (Get-FrpTomlPath)
@@ -1145,8 +1176,9 @@ function Update-FrpV24Runtime {
         # status uses only that process's connection/proxy events and signed ACK.
         # With the same configuration a restart would only end the connections of the services that work.
         # frpc itself tries again to connect and to publish.
-        if ($stoppedForChange -or $null -eq (Get-FrpV24RuntimeEvidence)) { try { Start-FrpClient -Force:$true | Out-Null } catch {
-            if ($stoppedForChange) { throw ('ERROR: RECOVERY_REQUIRED: desired relay configuration committed; runtime not activated. ' + $_.Exception.Message) }
+        $unproven = $null -eq (Get-FrpV24RuntimeEvidence)
+        if ($configurationChanged -or $stoppedForChange -or $unproven -or (Get-FrpClientStatus).MissingUnits) { try { Start-FrpClient -RestartUnproven:$unproven | Out-Null } catch {
+            if ($configurationChanged -or $stoppedForChange) { throw ('ERROR: RECOVERY_REQUIRED: desired relay configuration committed; runtime not activated. ' + $_.Exception.Message) }
             throw
         } }
         for ($attempt = 0; $attempt -lt 10; $attempt++) {

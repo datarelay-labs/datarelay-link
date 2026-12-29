@@ -2345,17 +2345,22 @@ def _move_publication_to_port(plane, io, client, name):
             result = (publication.finish_move(plane, client["id"], name, reviewed=reviewed)
                       if choice.startswith("Finish") else
                       publication.cancel_move(plane, client["id"], name, reviewed=reviewed))
-            _sync_web(plane)
-            _emit(io, "Move complete: %s" % result.get("state", result.get("hostname", "updated")))
-            return 0
+            unconfirmed = _sync_web(plane, reviewed["id"])
+            if choice.startswith("Finish"):
+                _emit(io, "%s keeps Port %s. Its hostname is withdrawn." % (name, result["port"]))
+            else:
+                _emit(io, "%s keeps https://%s. %s" % (name, result["hostname"], (
+                    "Port %s is released as soon as the Agent has removed it." % result["port"]
+                    if result["state"] == "FINISHING" else "No Port was opened.")))
+            return 1 if unconfirmed else 0
         _emit(io, "The hostname stays available while the Agent opens the Port. %s" % (state.get("problem") or ""))
         choice = _ask_choice(io, "Publication move", ["Check status", "Retry opening the Port", "Cancel move; keep hostname"])
         reviewed = dict(state)
         if choice == "Cancel move; keep hostname":
             result = publication.cancel_move(plane, client["id"], name, reviewed=reviewed)
-            _sync_web(plane)
+            unconfirmed = _sync_web(plane, reviewed["id"])
             _emit(io, "Move cancelled. The hostname remains the published address.")
-            return 0
+            return 1 if unconfirmed else 0
         if choice == "Retry opening the Port":
             state = publication.start_move_to_port(plane, client["id"], name)
         else:

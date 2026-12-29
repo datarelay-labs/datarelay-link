@@ -1077,8 +1077,8 @@ def _apply_agent_runtime_serialized(
         try:
             if backup_state is not None:
                 _write_agent_state_keeping_approval(prev_state_path, json.loads(backup_state), text=backup_state)
-        except Exception:
-            pass
+        except Exception as again:
+            exc = RuntimeError("%s; the previous state file could not be written back either (%s)" % (exc, again))
         if withdrawn:
             return refuse("%s %s" % (exc, _stop_for_withdrawn(plane_db, root)))
         return refuse(str(exc))

@@ -456,11 +456,16 @@ class BundleBuilder:
                 continue
             _rc, out, _err = run_cmd(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--type=service",
                                       template + "*"], timeout=8)
-            names = [line.split()[0] for line in out.splitlines() if line.split()]
-            names = [name[:-len(".service")] for name in names if name.startswith(template) and name.endswith(".service")]
-            units.extend(sorted(names)[:MAX_TEMPLATE_INSTANCES])
+            # Unit, load state, active state, state: one that does not run is what somebody looks for in this bundle.
+            rows = [line.lstrip("\u25cf* ").split()[:4] for line in out.splitlines() if line.strip()]
+            rows = [(row[2:4] == ["active", "running"], row[0][:-len(".service")]) for row in rows
+                    if len(row) == 4 and row[0].startswith(template) and row[0].endswith(".service")]
+            names = [name for _running, name in sorted(rows)]
+            units.extend(names[:MAX_TEMPLATE_INSTANCES])
             if len(names) > MAX_TEMPLATE_INSTANCES:
-                self.skip(template, "%d of %d instances collected" % (MAX_TEMPLATE_INSTANCES, len(names)))
+                self.skip(template, "%d of %d instances collected, those that do not run first (%d); left out: %s" % (
+                    MAX_TEMPLATE_INSTANCES, len(names), sum(not running for running, _name in rows),
+                    ", ".join(name[len(template):] for name in names[MAX_TEMPLATE_INSTANCES:])))
         return units
 
     def _write_service_status(self) -> None:

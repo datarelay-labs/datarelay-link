@@ -152,10 +152,11 @@ class AgentCompletionTests(unittest.TestCase):
         with mock.patch.object(cp, "AI_JOB_SPOOL_RESULT_MAX_BYTES", 32):
             payload = {"result":"ALLOW","fixture":"x"*128}
             self.assertTrue(self.complete(self.owner, job_id, job, payload).get("ok"))
-        self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "output_expired")
+        self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "output_too_large")
         self.assertNotIn(job_id, self.bridge._job_results)
-        with self.assertRaisesRegex(ControlPlaneError, "output_expired"):
-            self.await_output(job_id)
+        answer = self.await_output(job_id)
+        self.assertEqual((answer["result"], answer["output"], answer["operation_result"]), ("ERROR", "output_too_large", "ALLOW"))
+        self.assertNotIn("fixture", answer)
 
 
 if __name__ == "__main__":

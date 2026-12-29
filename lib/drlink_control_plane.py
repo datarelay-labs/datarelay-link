@@ -64,6 +64,9 @@ from drlink_control_db import (
 AI_JOB_SPOOL_RESULT_MAX_BYTES = 4 * 1024 * 1024
 AI_JOB_SPOOL_TOTAL_MAX_BYTES = 1024 * 1024 * 1024
 AI_JOB_SPOOL_MAX_FILES = 4096
+# What one AI Identity may leave uncollected, so that it cannot take the room of the others.
+AI_JOB_SPOOL_IDENTITY_MAX_BYTES = AI_JOB_SPOOL_TOTAL_MAX_BYTES // 4
+AI_JOB_SPOOL_IDENTITY_MAX_FILES = AI_JOB_SPOOL_MAX_FILES // 4
 AI_JOB_SPOOL_RETENTION_SECONDS = 7 * 24 * 60 * 60
 AI_JOB_SPOOL_RETENTION_MIN_SECONDS = 60
 AI_JOB_SPOOL_RETENTION_MAX_SECONDS = 365 * 24 * 60 * 60
@@ -71,6 +74,26 @@ AI_JOB_SPOOL_RETENTION_MAX_SECONDS = 365 * 24 * 60 * 60
 
 # How long a completion waits for a concurrent consumer to commit 'consumed'.
 AI_JOB_PUBLISH_SETTLE_SECONDS = 2.0
+
+
+# Why a finished job has no full result; ``output_expired`` is only the end of the retention time.
+AI_JOB_OUTPUT_NOT_KEPT = {
+    "output_too_large": "it is larger than %d MiB" % (AI_JOB_SPOOL_RESULT_MAX_BYTES // 1024 // 1024),
+    "output_identity_full": "this AI Identity already has too many results that were not collected",
+    "output_storage_full": "the Server has no room for more results that were not collected",
+}
+AI_JOB_REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{8,128}")
+AI_JOB_REQUEST_RETENTION_SECONDS = 7 * 24 * 60 * 60  # longer than any job runs
+
+
+class AiJobOutputNotKept(ControlPlaneError):
+    """The operation ended and its outcome is known, but not its full result."""
+
+    def __init__(self, state, summary):
+        super().__init__("The operation ended, but its result was not kept: %s. Do not run it again only for that."
+                         % AI_JOB_OUTPUT_NOT_KEPT[state])
+        self.state = state
+        self.summary = dict(summary or {})
 
 
 def ai_job_spool_retention_seconds() -> int:
@@ -3562,11 +3585,21 @@ class ControlPlane:
     def _allocate_port(self, client_id: str, service_name: str) -> int:
         used = {r[0] for r in self.conn.execute("SELECT public_port FROM port_reservations WHERE released = 0")}
         used |= {r[0] for r in self.conn.execute("SELECT public_port FROM published_services WHERE public_port IS NOT NULL AND released = 0")}
-        for port in range(6000, 6099):
+        import frp_infrastructure_ports as infra
+        from frp_server_config import load_config
+
+        path = Path(self.root or "/") / "etc/drlink/config.json"
+        try:
+            config = load_config(path) if path.is_file() else {}
+            first, last = infra.service_port_range(config)
+            used |= infra.infrastructure_ports(config)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ControlPlaneError("The port range of this Server cannot be read from its configuration") from exc
+        for port in range(first, last + 1):
             if port not in used:
                 reserve_public_port(self.conn, port, client_id, "", service_name)
                 return port
-        raise ControlPlaneError("no public ports remaining")
+        raise ControlPlaneError("no public ports remaining in %d-%d" % (first, last))
 
     def set_published_service_enabled(self, client_sel: str, name: str, enabled: bool) -> dict:
         return self.set_published_service(client_sel, name, enabled=enabled)
@@ -7230,7 +7263,7 @@ class ControlPlane:
             # "+status": use the stage name index, not the one listing every finished job.
             "FROM ai_jobs WHERE +status='done' AND output_size IS NOT NULL "
             "AND output_stage_name > '' "
-            "AND COALESCE(output_state,'') NOT IN ('consumed','output_lost','output_expired')"
+            "AND output_state='available'"
             + job_filter + " ORDER BY updated_at,id LIMIT ?",
             job_args + (row_limit,),
         ))
@@ -7535,6 +7568,10 @@ class ControlPlane:
             )
             job = self.get_ai_job(job_id)
         self._check_spool_path_components(path.parent, allow_missing_leaf=True)
+        if job and job.get("output_state") in AI_JOB_OUTPUT_NOT_KEPT:
+            raise AiJobOutputNotKept(job["output_state"], job.get("result") if isinstance(job.get("result"), dict) else {})
+        if job and job.get("output_state") == "receipt":  # a long job; the Managed Host keeps its output
+            return dict(job.get("result") or {})
         if job and job.get("output_state") in ("output_lost", "output_expired"):
             raise ControlPlaneError(
                 "AI job output is unavailable (%s)" % job["output_state"]
@@ -7603,6 +7640,41 @@ class ControlPlane:
         if job and isinstance(job.get("result"), dict):
             return dict(job["result"])
         return None
+
+    def claim_ai_job_request(self, principal_id: str, request_id, fingerprint: str, job_id: str = "") -> Optional[str]:
+        """Bind the caller's request ID to a job. None: it is new. Else the job that it already has ('' if unknown).
+
+        Call it in the transaction that queues the job, or before a start that no transaction covers. The ID counts
+        for this AI Identity only, so nobody learns of the jobs of another.
+        """
+        if not isinstance(request_id, str) or not AI_JOB_REQUEST_ID.fullmatch(request_id):
+            raise ControlPlaneError("request_id must have 8 to 128 of the characters A-Z a-z 0-9 . _ : -")
+        ensure_ai_jobs_safety_schema_once(self.conn)
+        with self.batch():
+            limit = datetime.now(timezone.utc) - timedelta(seconds=AI_JOB_REQUEST_RETENTION_SECONDS)
+            self.conn.execute("DELETE FROM ai_job_requests WHERE created_at < ?",
+                              (limit.replace(microsecond=0).isoformat().replace("+00:00", "Z"),))
+            known = self.conn.execute(
+                "SELECT fingerprint, job_id FROM ai_job_requests WHERE principal_id=? AND request_id=?",
+                (principal_id, request_id)).fetchone()
+            if known is not None:
+                if known["fingerprint"] != fingerprint:
+                    raise ControlPlaneError("request_id was already used for another request; nothing was started")
+                return str(known["job_id"] or "")
+            self.conn.execute(
+                "INSERT INTO ai_job_requests(principal_id, request_id, fingerprint, job_id, created_at) VALUES (?,?,?,?,?)",
+                (principal_id, request_id, fingerprint, job_id, utc_now_iso()))
+        return None
+
+    def settle_ai_job_request(self, principal_id: str, request_id: str, job_id: Optional[str]) -> None:
+        """Record the job that a claimed request got, or forget the request when nothing was started (None)."""
+        with self.batch():
+            if job_id is None:
+                self.conn.execute("DELETE FROM ai_job_requests WHERE principal_id=? AND request_id=?",
+                                  (principal_id, request_id))
+            else:
+                self.conn.execute("UPDATE ai_job_requests SET job_id=? WHERE principal_id=? AND request_id=?",
+                                  (job_id, principal_id, request_id))
 
     def terminalize_ai_job(self, job_id: str, status: str = "timeout") -> dict:
         """Move a non-terminal job to a fail-closed terminal status."""
@@ -7695,10 +7767,8 @@ class ControlPlane:
         output_sha256 = hashlib.sha256(raw_spool).hexdigest()
         staged = None
         output_stage_name = None
-        output_state = (
-            "available" if output_size <= AI_JOB_SPOOL_RESULT_MAX_BYTES
-            else "output_expired"
-        )
+        output_state = ("receipt" if execution is not None and type(execution.get("execution_timeout")) is int
+                        else "available" if output_size <= AI_JOB_SPOOL_RESULT_MAX_BYTES else "output_too_large")
         try:
             with self.batch():
                 self._assert_request_db_identity()
@@ -7724,12 +7794,18 @@ class ControlPlane:
                         raise ControlPlaneError('Account-bound completion identity changed')
                 if output_state == "available":
                     usage = self.conn.execute(
-                        "SELECT COALESCE(SUM(output_size),0),COUNT(*) FROM ai_jobs "
-                        "WHERE output_state='available' AND output_size IS NOT NULL"
+                        "SELECT COALESCE(SUM(output_size),0),COUNT(*),"
+                        "COALESCE(SUM(CASE WHEN principal_id IS ? THEN output_size END),0),"
+                        "COUNT(CASE WHEN principal_id IS ? THEN 1 END) FROM ai_jobs "
+                        "WHERE output_state='available' AND output_size IS NOT NULL",
+                        (row["principal_id"], row["principal_id"]),
                     ).fetchone()
                     if (int(usage[1]) + 1 > AI_JOB_SPOOL_MAX_FILES
                             or int(usage[0]) + output_size > AI_JOB_SPOOL_TOTAL_MAX_BYTES):
-                        output_state = "output_expired"
+                        output_state = "output_storage_full"
+                    elif (int(usage[3]) + 1 > AI_JOB_SPOOL_IDENTITY_MAX_FILES
+                            or int(usage[2]) + output_size > AI_JOB_SPOOL_IDENTITY_MAX_BYTES):
+                        output_state = "output_identity_full"
                     else:
                         # BEGIN IMMEDIATE serializes the capacity decision
                         # across SQLite connections and processes. Stage only
@@ -7776,10 +7852,10 @@ class ControlPlane:
         elif staged is not None:
             staged.unlink()
             self._fsync_directory(staged.parent)
-        if output_state == "output_expired":
+        if output_state in AI_JOB_OUTPUT_NOT_KEPT:
             logging.getLogger(__name__).warning(
-                "AI_RESULT_SPOOL_OUTPUT_EXPIRED size_bytes=%d job_id=%s",
-                output_size, job_id,
+                "AI_RESULT_SPOOL_NOT_KEPT state=%s size_bytes=%d job_id=%s",
+                output_state, output_size, job_id,
             )
 
     def _ai_job_published_elsewhere(self, job_id, stage_name, final, size, sha256) -> bool:

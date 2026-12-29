@@ -1696,19 +1696,27 @@ def _require_wizard(command: str, usage: str = "") -> None:
             command, "\nWithout one: %s" % usage if usage else ""))
 
 
-def _sync_web(plane):
-    """The change is committed; report what serving it still needs."""
+def _sync_web(plane, changed=None):
+    """The change is committed; report what serving it still needs. True: it is not in effect, or that is not known.
+
+    ``changed`` is the ID of the service that was changed. What keeps another one from being served is shown as
+    well, but it is no failure of this change.
+    """
     if plane.root and str(plane.root) != "/":
-        return
+        return False
     import drlink_web_manager
     try:
         problems = drlink_web_manager.sync()["problems"]
     except (OSError, ValueError, drlink_web_manager.WebManagerError) as exc:
-        sys.stdout.write("Attention: the change is stored, but web publishing could not confirm it: %s\n" % exc)
+        sys.stdout.write("Attention: the change is stored, but web publishing could not confirm it: %s\n"
+                         "Do not repeat the change. Web publishing applies it by itself; see: show system-health\n" % exc)
         return True
     for problem in sorted({str(p) for p in problems.values()}):
         sys.stdout.write("Attention: %s\n" % problem)
-    return bool(problems)
+    failed = bool(problems) if changed is None else changed in problems
+    if failed:
+        sys.stdout.write("The change is stored and is not in effect yet. Do not repeat it; it follows when the cause is removed.\n")
+    return failed
 
 
 def _agent_web_running(plane):
@@ -1847,7 +1855,12 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 if not _confirmed(question):
                     return 1
                 result = web_publication.cancel_move(plane, owner, name, reviewed=reviewed)
-                text = "%s is published on Port %s only.\n" % (result["name"], result["port"])
+                if reviewed["to"] == "port":
+                    text = "%s keeps https://%s. %s\n" % (result["name"], result["hostname"], (
+                        "Port %s is released as soon as the Agent has removed it." % result["port"]
+                        if result["state"] == "FINISHING" else "No Port was opened."))
+                else:
+                    text = "%s is published on Port %s only.\n" % (result["name"], result["port"])
             else:
                 reviewed = web_publication.move_state(plane, owner, name)
                 if reviewed is None:
@@ -1864,8 +1877,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     text = "%s keeps https://%s. Port %s is released as soon as the Agent has removed it.\n" % (
                         result["name"], result["hostname"], result["port"])
             sys.stdout.write(text)
-            _sync_web(plane)
-            return 0
+            return 1 if _sync_web(plane, result["id"]) else 0
         pending = v24.pending_web_managed_record(plane,plane.require_client(host)["id"],name)
         if len(rest) == 4:
             from drlink_v24_wizard import run_managed_remote_service_wizard
@@ -1881,9 +1893,10 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             sys.stdout.write("Publication: FQDN (default for a new Web service; use publication port for legacy Port)\n")
         if pending or kv.get("publication") == "fqdn":
             result = v24.change_pending_web_managed(plane,host,name,kv)
-            _sync_web(plane)
+            stored = v24.pending_web_managed_record(plane,plane.require_client(host)["id"],result["name"]) or {}
+            unserved = _sync_web(plane, stored.get("id")) and bool(stored.get("desired_enabled", True))
             _print_pending_web(result,edit="set managed-host %s remote-service" % host_selector)
-            return 0
+            return 1 if unserved else 0
         if set(kv) & {"application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"} or kv.get("hostname") == "auto":
             raise ControlPlaneError("Web publication fields require explicit publication fqdn")
         enabled = None if "enabled" not in kv else kv["enabled"] == "yes"
@@ -1927,9 +1940,6 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
         pol = v24.get_access_policy(plane, res)
-        if pol["enforcement"] != state:
-            sys.stdout.write("Cancelled.\nNo changes were applied.\n")
-            return 1
         sys.stdout.write("%s\n%s\n\nMode        : %s\n%s\nSaved rules remain unchanged.\n" % (
             title, "=" * len(title), (pol["mode"] or "No Policy").upper(), v24.access_state_lines(state)))
         return policy_change_result(plane, [res], "The access state was changed")
@@ -2477,7 +2487,7 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     _cancelled()
                     return 1
                 v24.change_pending_web_managed(plane,host["id"],name,{},cancel=True,observed=pending)
-                sync_error = _sync_web(plane)
+                sync_error = _sync_web(plane, pending["id"])
                 sys.stdout.write("Remote Service deleted: %s\n" % name)
                 return 1 if sync_error else 0
             existing = v24._managed_remote_service_definition(plane, host["id"], name)

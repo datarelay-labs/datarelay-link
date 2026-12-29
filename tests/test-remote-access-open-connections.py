@@ -207,6 +207,22 @@ class Withdrawal(unittest.TestCase):
         self.assertEqual(doctor.access_revocation_check(b'{"ok": true}')[0], "WARN", "an older service is no proof")
         self.assertEqual(doctor.access_revocation_check(json.dumps({"revocation": state}).encode())[0], "PASS")
 
+    def test_an_unchanged_database_is_compared_again_after_a_while(self):
+        a = self.ports["agent-a"]
+        self.rule()
+        self.assertEqual(self.after_change((a, IN)), set())
+        self.sockets.now.append((a, OUT))  # admitted by a decision on the policy of before
+        self.assertEqual(self.watch.look(), 0)
+        self.watch._looked_at -= self.watch.FULL_SECONDS
+        self.assertEqual(self.watch.look(), 1)
+        self.assertEqual(self.sockets.now, [(a, IN)])
+        self.sockets.now = []  # nobody is connected for a while
+        self.watch._looked_at -= self.watch.FULL_SECONDS
+        self.watch.look()
+        self.sockets.now = [(a, OUT)]
+        self.watch._looked_at -= self.watch.FULL_SECONDS
+        self.assertEqual(self.watch.look(), 1)
+
     def test_an_unchanged_revision_is_compared_again_after_a_while(self):
         a = self.ports["agent-a"]
         self.after_change((a, IN))

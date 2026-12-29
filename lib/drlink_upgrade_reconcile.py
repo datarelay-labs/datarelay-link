@@ -104,17 +104,39 @@ def is_v24_runtime_projection(
 INVENTORY_RECOVERY = "Restore it from a backup: sudo drlink system restore <PATH>"
 
 
+class InventoryUnverified(ControlPlaneError):
+    """Whether this Server has Managed Hosts is not known. That is not the same as having none."""
+
+
+def require_inventory(root) -> None:
+    """Refuse an installation that would put an empty inventory in the place of a lost one."""
+    base = Path(root) if root else Path("/")
+    current = base / "var/lib/drlink/runtime/client-inventory.json"
+    if not current.exists() and _has_clients(base / "var/lib/drlink/drlink.db"):
+        raise InventoryUnverified("%s is missing, but this Server has Managed Hosts. Nothing was changed.\n%s"
+                                  % (current, INVENTORY_RECOVERY))
+
+
 def _has_clients(db_file: Path) -> bool:
-    if not db_file.is_file():
+    try:
+        if db_file.stat().st_size == 0:
+            return False  # created and never filled
+    except FileNotFoundError:
         return False
+    except OSError as exc:
+        raise InventoryUnverified("%s cannot be read (%s)" % (db_file, exc.strerror or exc)) from exc
     try:
         conn = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=5)
         try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='clients'").fetchone() is None:
+                return False
             return conn.execute("SELECT 1 FROM clients LIMIT 1").fetchone() is not None
         finally:
             conn.close()
-    except sqlite3.Error:
-        return False  # the caller opens the same database and reports its state
+    except sqlite3.Error as exc:
+        raise InventoryUnverified(
+            "%s cannot be read (%s), so it is not known whether this Server has Managed Hosts. Nothing was changed. "
+            "Try again; when it stays so: sudo drlink system diagnostics" % (db_file, exc)) from exc
 
 
 def take_over_legacy_inventory(root) -> bool:
@@ -167,7 +189,11 @@ def load_authoritative_registry(
     )
     # The file of 2.3 counts only until its hosts are in the control database: later it is old.
     legacy = base / "var/lib/drlink/registry.json"
-    legacy_counts = not _has_clients(base / "var/lib/drlink/drlink.db")
+    unverified = ""
+    try:
+        legacy_counts = not _has_clients(base / "var/lib/drlink/drlink.db")
+    except InventoryUnverified as exc:
+        legacy_counts, unverified = False, " (%s)" % exc
     if legacy_counts:
         candidates.append(legacy)
     seen: set[str] = set()
@@ -187,7 +213,7 @@ def load_authoritative_registry(
         if "clients" not in data or not isinstance(data.get("clients"), dict):
             return None, None, "registry missing clients object at %s. %s" % (path, INVENTORY_RECOVERY)
         return data, path, None
-    return None, None, "authoritative registry not found" + ("" if legacy_counts else ". " + INVENTORY_RECOVERY)
+    return None, None, "authoritative registry not found" + ("" if legacy_counts else unverified + ". " + INVENTORY_RECOVERY)
 
 
 def registry_endpoint_owners(registry: dict) -> dict[int, dict]:

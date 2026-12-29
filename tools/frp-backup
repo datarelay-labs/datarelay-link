@@ -357,6 +357,28 @@ def _end_on_signal() -> None:
         signal.signal(getattr(signal, name), stop)
 
 
+_OUTPUT = None  # (path, what was there before)
+
+
+def _identity(path):
+    try:
+        info = os.lstat(path)
+        return info.st_dev, info.st_ino, info.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _finished():
+    """The backup of this run when it is in its place. It gets there as a whole, by a rename, or not at all."""
+    return _OUTPUT[0] if _OUTPUT and _identity(_OUTPUT[0]) not in (None, _OUTPUT[1]) else None
+
+
+def _failed(exc: Exception) -> None:
+    if _finished():
+        fail("%s was written completely, but the disk did not confirm it: %s" % (_finished(), _reason(exc)))
+    fail(_reason(exc))
+
+
 def _reason(exc: Exception) -> str:
     if isinstance(exc, sqlite3.Error):
         return "the stored state cannot be read (%s). Run: system diagnostics" % exc
@@ -507,6 +529,8 @@ def main() -> int:
         parent = output.parent
         if not parent.is_dir() or _is_symlink(parent):
             fail("backup parent directory does not exist")
+    global _OUTPUT
+    _OUTPUT = output, _identity(output)
     if encrypted:
         seal = _load_seal()
         if _lexists(output) and (_is_symlink(output) or not output.is_file()):
@@ -518,8 +542,9 @@ def main() -> int:
             passphrase = seal.ask(new=True)
             create_backup(root, plain, secure_parent=True)
             seal.seal(plain, output, passphrase)
+            _to_disk(output.parent)
         except (seal.SealError, OSError, sqlite3.Error) as exc:
-            fail(_reason(exc))
+            _failed(exc)
         finally:
             plain.unlink(missing_ok=True)
         print("Without the passphrase nobody can open this backup, you included.")
@@ -527,7 +552,7 @@ def main() -> int:
         try:
             create_backup(root, output, secure_parent=not words)
         except (OSError, sqlite3.Error) as exc:
-            fail(_reason(exc))
+            _failed(exc)
         print("WARNING: this backup contains private keys, authentication tokens, and enrollment secrets.")
         print("'system backup [PATH] encrypted' protects one that leaves this Server with a passphrase.")
     print(f"Backup created: {output}")
@@ -535,9 +560,16 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
+def run() -> int:
     try:
-        raise SystemExit(main())
+        return main()
     except KeyboardInterrupt:
-        print("\nInterrupted. No backup was created.", file=sys.stderr)
-        raise SystemExit(130)
+        if _finished():
+            print("\nInterrupted after the backup was complete: %s" % _finished(), file=sys.stderr)
+        else:
+            print("\nInterrupted. No backup was created.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())

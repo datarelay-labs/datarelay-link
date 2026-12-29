@@ -404,7 +404,8 @@ def _switch_files(root: Path, source: Path, config: dict, skip: bool, hook: str,
     """Bring the files of a stored release back. The caller holds the control locks."""
     if not skip and (root / "etc/systemd/system" / WEB_MANAGER).is_file():
         # It would write the frontend of the release that leaves in between. The service step starts it again.
-        txn._systemctl(["stop", WEB_MANAGER], timeout=60)
+        if not txn._systemctl(["stop", WEB_MANAGER], timeout=60) and not recovery:
+            raise RuntimeError("%s could not be stopped; no file was replaced" % WEB_MANAGER)
     settings = _settings(root, config)
     meta = txn.restore(root, source, settings)
     if meta is None:
@@ -459,6 +460,8 @@ def _switch_services(root: Path, services: dict, skip: bool, approval) -> None:
                               stdout=subprocess.DEVNULL, check=False, timeout=300)
         if done.returncode:
             raise RuntimeError("web publishing could not be brought up to date")
+        if not txn.verify_service_states(meta, skip=skip):  # that step starts services again
+            raise RuntimeError("service-state verification failed after web publishing was brought up to date")
     if _approval(root) != approval:
         raise RuntimeError("execution approval record changed during the rollback")
 

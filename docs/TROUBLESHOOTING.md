@@ -113,7 +113,11 @@ To see why a real connection was blocked, read the connection log on the Server 
 /var/log/drlink/access/connections.jsonl
 ```
 
-Each line is one JSON object. `count`, where present, says how many equal connections the line stands for. The useful fields are `timestamp`, `source_ip`, `client_label`, `service_id`, `public_port`, `decision` (`ALLOW` or `DENY`), `reason`, `rule` (the matching rule, if any) and `policy_generation`. The file is rotated at 5 MB to `connections.jsonl.1` to `.5`; rotated files older than 7 days are deleted. `access_conn_log_file` in `/etc/drlink/config.json` holds the path.
+Each line is one JSON object. `count`, where present, says how many equal connections the line stands for. The useful fields are `timestamp`, `source_ip`, `client_label`, `service_id`, `public_port`, `decision` (`ALLOW` or `DENY`), `reason`, `rule` (the matching rule, if any) and `policy_generation`. The file is rotated at 5 MB to `connections.jsonl.1` to `.5`; rotated files older than 7 days are deleted. `access_conn_log_file` in `/etc/drlink/config.json` holds the path. When the disk refuses a line, the access service keeps up to 20,000 and writes them later; `system diagnostics` (`access_log`) says when lines wait or were lost. Access itself is decided all the same.
+
+### A change was made, but its audit record could not be written
+
+The change stands. Its record is kept in `/var/lib/drlink/audit-pending` (or in `audit-pending` beside the audit log) and is added to the log together with the next record. Until then `system diagnostics` reports `AUDIT_PENDING`: correct what keeps the log from being written, usually a full disk, and do not delete these files. Only when neither place takes the record does it go to the system log (`journalctl -t drlink-audit`).
 
 ## 6. Internet Access failure
 

@@ -91,6 +91,7 @@ class GroupPolicyTestFalseAssurance(unittest.TestCase):
     def test_remote_test_shows_a_disabled_service(self):
         self._seed_remote_objects()
         ask = ("test", "remote-access", "source", "src-a", "destination", "dst-a", "service", "ssh")
+        v24.set_policy_enforcement(self.plane, "remote", "bypassed", confirm=True)
         self.assertNotIn("Remote Service:", self._run(*ask)[1])
         self.plane.upsert_client("a" * 32, label="HOST", hostname="HOST")
         conn = self.plane.conn

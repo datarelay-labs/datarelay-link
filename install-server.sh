@@ -1263,6 +1263,7 @@ resolve_server_settings() {
       echo "---------------"
       echo "  1) Direct — FRP control and allocator HTTPS on separate public ports [default]"
       echo "  2) Enterprise single-443 — HTTPS allocator + FRP control over WSS on one public TCP port"
+      echo "     Needed for AI clients that connect over the Internet (public MCP), such as ChatGPT or Claude."
       choice=""
       prompt "Select 1 or 2" "1" choice
       case "$choice" in
@@ -2711,14 +2712,12 @@ frp_server_require_inventory() {
   # its place would settle the loss as normal and free the ports of the Hosts.
   python3 - "$BASE_DIR/lib" "$(frp_server_fs /)" <<'PY'
 import sys
-from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import drlink_upgrade_reconcile as ur
-root = Path(sys.argv[2])
-current = root / "var/lib/drlink/runtime/client-inventory.json"
-if not current.exists() and ur._has_clients(root / "var/lib/drlink/drlink.db"):
-    sys.exit("ERROR: %s is missing, but this Server has Managed Hosts. Nothing was changed.\n%s"
-             % (current, ur.INVENTORY_RECOVERY))
+try:
+    ur.require_inventory(sys.argv[2])
+except ur.InventoryUnverified as exc:
+    sys.exit("ERROR: %s" % exc)
 PY
 }
 
@@ -2996,11 +2995,15 @@ frp_server_main() {
   if ! python3 - "$BASE_DIR/lib" "$(frp_server_fs /)" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
-from drlink_upgrade_reconcile import take_over_legacy_inventory
-take_over_legacy_inventory(sys.argv[2])
+import drlink_upgrade_reconcile as ur
+try:
+    ur.take_over_legacy_inventory(sys.argv[2])
+    ur.require_inventory(sys.argv[2])  # right before an empty one would be created
+except ur.InventoryUnverified as exc:
+    sys.exit("ERROR: %s" % exc)
 PY
   then
-    frp_server_fail_after_mutation FILE_COMMIT_FAILED "registry.json of the previous version could not be taken over"
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "the inventory of the Managed Hosts is missing, or registry.json of the previous version could not be taken over"
     return 1
   fi
   if ! registry_out="$(python3 "$BASE_DIR/server/migrate_token.py" init-registry \

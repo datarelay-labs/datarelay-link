@@ -10849,7 +10849,7 @@ def set_remote_service_agent(
             "endpoint": (
                 "Pending allocation"
                 if pending or endpoint_port is None
-                else "%s:%s" % (endpoint_host, endpoint_port)
+                else endpoint_text(endpoint_host, endpoint_port)
             ),
             "endpoint_host": endpoint_host,
             "endpoint_port": endpoint_port,
@@ -11101,20 +11101,26 @@ def set_remote_service_agent(
         "endpoint": (
             "Pending allocation"
             if pending or endpoint_port is None
-            else "%s:%s" % (endpoint_host, endpoint_port)
+            else endpoint_text(endpoint_host, endpoint_port)
         ),
         "endpoint_host": endpoint_host,
         "endpoint_port": endpoint_port,
         "reason": reason,
         "connection": (
             None
-            if pending or endpoint_port is None or status != "HEALTHY"
+            if pending or endpoint_port is None or status != "HEALTHY" or endpoint_host in ("", "-")
             else "ssh -p %s <username>@%s" % (endpoint_port, endpoint_host)
             if sport == 22
             else "%s:%s" % (endpoint_host, endpoint_port)
         ),
     }
     return result
+
+
+def endpoint_text(host, port) -> str:
+    """HOST:PORT, or what is known of it. An unknown public address is named, not replaced."""
+    host = str(host or "").strip()
+    return "%s:%s" % (host, port) if host not in ("", "-") else "Port %s (the public address of the Server is not known)" % port
 
 
 def _probe_tcp(host: str, port: int, timeout: float = 0.2) -> bool:
@@ -11737,7 +11743,7 @@ def project_enrolled_services_into_agent_catalog(
             wrote = True
             results.append({'seeded': False, 'repaired': True, 'view': {
                 'name': name, 'destination': target_object, 'status': status, 'reason': reason,
-                'endpoint': '%s:%s' % (current['endpoint_host'] or '', current['endpoint_port']),
+                'endpoint': endpoint_text(current['endpoint_host'], current['endpoint_port']),
                 'endpoint_port': current['endpoint_port'], 'service': current['service_object'],
                 'enabled': bool(current['enabled'])}})
             continue

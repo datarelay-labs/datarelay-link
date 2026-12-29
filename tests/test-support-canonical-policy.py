@@ -62,10 +62,9 @@ class CanonicalSupportPolicyTests(unittest.TestCase):
             self.assertEqual(result['planes'][family]['enabled_rule_count'],1)
             self.assertIn('unmatched DENY',result['planes'][family]['effective_posture'])
 
-    def test_no_policy_defaults_distinguish_planes(self):
+    def test_no_policy_denies_on_every_plane(self):
         result=self.capture()
-        self.assertIn('ALLOW',result['planes']['remote']['effective_posture'])
-        for family in ('internet','ai'):
+        for family in ('remote','internet','ai'):
             self.assertIn('DENY ALL',result['planes'][family]['effective_posture'])
 
     def test_disabled_posture_uses_shared_policy_semantics(self):

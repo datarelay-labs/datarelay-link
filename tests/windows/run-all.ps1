@@ -21,6 +21,7 @@ $tests = @(
     'test-persistence.ps1',
     'test-state-schema-compatibility.ps1',
     'test-process-control.ps1',
+    'test-services-independent.ps1',
     'test-runtime-restart-preflight.ps1',
     'test-restrictive-runtime-transition.ps1',
     'test-zero-touch-command.ps1',
@@ -39,8 +40,6 @@ $tests = @(
     'test-runtime-log.ps1',
     'test-install-start-failure.ps1',
     'test-partial-resume.ps1',
-    'test-resume-server-confirm.ps1',
-    'test-directory-owner.ps1',
     'test-resume-server-confirm.ps1',
     'test-directory-owner.ps1',
     'test-pending-enroll-recovery.ps1',
@@ -93,6 +92,13 @@ $tests = @(
 )
 
 if ($env:OS -eq 'Windows_NT') { $tests += @('test-cli-stdin-transport.ps1', 'test-cli-bundle-stdin.ps1') }
+
+# A test that is listed twice counts twice, and one that is not listed never runs.
+$twice = @($tests | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+if ($twice.Count) { throw ('listed more than once: ' + ($twice -join ', ')) }
+$onlyWindows = @('test-cli-stdin-transport.ps1', 'test-cli-bundle-stdin.ps1')
+$unlisted = @(Get-ChildItem -LiteralPath $root -Filter 'test-*.ps1' | ForEach-Object { $_.Name } | Where-Object { $tests -notcontains $_ -and $onlyWindows -notcontains $_ })
+if ($unlisted.Count) { throw ('not listed: ' + ($unlisted -join ', ')) }
 
 function Get-FrpTestHostExe {
     try {

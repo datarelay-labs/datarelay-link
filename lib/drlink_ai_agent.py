@@ -408,7 +408,10 @@ def _fingerprint(command: str) -> str:
 
 
 def process_list_result(raw, truncated, *, encoding=None):
-    """Keep the public 200-line prefix, never publish a partial row."""
+    """The first 200 lines, never a partial row, and whether that is all of them.
+
+    ``total`` is the number of processes on the host; null when even that was not read to the end.
+    """
     if truncated:
         # ps emits newline-delimited rows. A byte cap can cut a multibyte
         # character or a row; discard the incomplete tail before decoding.
@@ -416,8 +419,14 @@ def process_list_result(raw, truncated, *, encoding=None):
     lines = raw.decode(encoding or locale.getpreferredencoding(False)).splitlines()
     if truncated and len(lines) < MAX_PROCESS_LIST_LINES:
         raise ControlPlaneError("process list response too large")
+    total = None if truncated else max(0, len(lines) - 1)  # without the heading
+    more = truncated or len(lines) > MAX_PROCESS_LIST_LINES
     lines = lines[:MAX_PROCESS_LIST_LINES]
-    return {"lines": lines, "count": len(lines)}
+    result = {"lines": lines, "count": len(lines), "total": total, "truncated": more}
+    if more:
+        result["note"] = ("Not all processes are listed. A process that is not here may still run; "
+                          "look for it by name with a command.")
+    return result
 
 
 def list_processes() -> dict:

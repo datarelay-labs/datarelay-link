@@ -96,7 +96,7 @@ PENDING_INGRESS
 
 `DEGRADED` means configuration remains valid but runtime connectivity, synchronization, destination reachability, or endpoint allocation is temporarily unavailable.
 
-`DISABLED` is deliberate operator state. `PAUSED` is the Agent-facing state while the Agent is paused. Hostname publication may show `INGRESS_READY`, `UNVERIFIED`, or `PENDING_INGRESS`; these describe ingress verification rather than port-service health. When a policy change withdraws access, open connections to a hostname-published or Fixed TCP service that lost it are ended and connections that are still allowed stay open. On a public port of an ordinary Remote Service the change applies to new connections; an open one is kept.
+`DISABLED` is deliberate operator state. `PAUSED` is the Agent-facing state while the Agent is paused. Hostname publication may show `INGRESS_READY`, `UNVERIFIED`, or `PENDING_INGRESS`; these describe ingress verification rather than port-service health. When a policy change withdraws access, the open connections that lost it are ended, on a hostname, a Fixed TCP port and the public port of an ordinary Remote Service alike; connections that are still allowed stay open. See [Open connections](#open-connections).
 
 ## 7. Endpoint stability
 

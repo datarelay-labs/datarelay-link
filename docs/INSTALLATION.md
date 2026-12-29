@@ -241,7 +241,7 @@ The Server decides from which package repositories an Agent Host may install. `i
 }
 ```
 
-The setting replaces the whole list: a system that it does not name gets no packages through the Server. The package sources of the Agent Host itself must point to the same hosts. Country mirrors of Ubuntu (such as `kr.archive.ubuntu.com`) are not in the official list; add the one that your hosts use. Rocky Linux, AlmaLinux and Fedora normally pick a mirror from a public list, which no Server can allow in advance. For the installation itself DRLink reads these repositories from the origin of the distribution instead; the files in `/etc/yum.repos.d` stay as they are.
+The setting replaces the whole list: a system that it does not name gets no packages through the Server. To add a mirror for one system, name the others that you use as well. An installation that is refused for this reason says so and names the setting (`INSTALL_REPOSITORIES_NOT_ALLOWED`); its enrollment stays valid. The package sources of the Agent Host itself must point to the same hosts. Country mirrors of Ubuntu (such as `kr.archive.ubuntu.com`) are not in the official list; add the one that your hosts use. Rocky Linux, AlmaLinux and Fedora normally pick a mirror from a public list, which no Server can allow in advance. For the installation itself DRLink reads these repositories from the origin of the distribution instead; the files in `/etc/yum.repos.d` stay as they are.
 
 ## 6. Agent verification
 

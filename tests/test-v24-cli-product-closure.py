@@ -760,7 +760,7 @@ class PublicCliDispatch(unittest.TestCase):
         with mock.patch.object(cli.mcp_tls, "remote_service_certificate_status", return_value=[record]), \
              mock.patch.object(cli.mcp_tls, "change_remote_service_certificate", return_value=record) as change, \
              mock.patch.object(cli, "_confirm_from_stdin", return_value=True), \
-             mock.patch.object(cli, "_serve_certificates"), \
+             mock.patch.object(cli, "_serve_certificates", return_value=0), \
              mock.patch.object(cli.mcp_tls, "_audit"), \
              redirect_stdout(io.StringIO()):
             result = cli._remote_service_certificate(self.plane, ["revoke", "web.example.com", revision])

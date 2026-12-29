@@ -2732,10 +2732,10 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
     destination = str(body.get("destination") or "").strip()
     destination_client_id = str(body.get("destination_client_id") or "").strip() or None
     service = str(body.get("service") or "").strip()
-    enabled = bool(body.get("enabled", True))
+    enabled = _flag(body, "enabled", True)
     pool_class = str(body.get("pool_class") or "normal").strip().lower()
     preserve = body.get("preserve_endpoint_port")
-    runtime_verified = bool(body.get("runtime_verified", False))
+    runtime_verified = _flag(body, "runtime_verified", False)
     expected_version = (_parse_expected_publication_version(body["expected_publication_version"])
                         if "expected_publication_version" in body else None)
     expected_epoch = body.get("expected_server_epoch")
@@ -2985,8 +2985,9 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                     owner_client_id=client["id"],
                     destination_client_id=destination_client_id,
                 )
-            except Exception:
-                dest_reason = None
+            except Exception as exc:
+                _LOG.warning("destination of Remote Service %s could not be checked: %s", name, type(exc).__name__)
+                dest_reason = "The destination could not be checked; the next report of the Agent checks it again."
             if dest_reason:
                 status = "DEGRADED"
                 reason = dest_reason
@@ -3087,6 +3088,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                     1 if status == "HEALTHY" and runtime_verified else 0,
                 ),
             )
+            # The caller claimed it; only what the Server confirmed goes back.
             if endpoint_port is not None:
                 reserve_public_port(plane.conn, endpoint_port, client["id"], pub["id"], name)
             if managed_id is not None:
@@ -3105,16 +3107,14 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         )
     except NoOpMutation:
         pass  # unchanged: `publication`, status, endpoint_port already bound by write()
-    endpoint_host = "127.0.0.1"
+    endpoint_host = ""  # not known: the Agent keeps the address it has
     try:
         import frp_server_config as scfg
 
-        endpoint_host = (
-            scfg.resolve_public_endpoint_host(root=getattr(plane, "root", None), fallback="")
-            or endpoint_host
-        )
-    except Exception:
-        endpoint_host = os.environ.get("DRLINK_HOST") or endpoint_host
+        endpoint_host = scfg.resolve_public_endpoint_host(root=getattr(plane, "root", None), fallback="")
+    except Exception as exc:
+        _LOG.warning("the public address of this Server could not be read: %s", type(exc).__name__)
+        endpoint_host = os.environ.get("DRLINK_HOST") or ""
     # A hostname belongs to this Remote Service, unlike the shared Server
     # access alias. Returning it as the endpoint host lets the Agent persist
     # and display the assigned origin while preserving the same FRP port and
@@ -3143,7 +3143,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         "publication_id": publication["id"],
         "publication_generation": int(publication["row_version"]),
         **({"server_epoch":expected_epoch} if expected_epoch is not None else {}),
-        "runtime_verified": runtime_verified,
+        "runtime_verified": runtime_verified and status == "HEALTHY",
         "target_host": target_host,
         "target_port": target_port,
         "target_mode": target_mode,
@@ -3548,6 +3548,14 @@ def _canonical_status_projection(name: str, pub, meta, status: str, reason: str)
     }
 
 
+def _flag(body: dict, name: str, default: bool) -> bool:
+    """A JSON boolean of a signed request. ``"false"``, ``0`` or null is an error, never a decision."""
+    value = body.get(name, default)
+    if type(value) is not bool:
+        raise MgmtSyncError("%s must be true or false. No changes were applied." % name)
+    return value
+
+
 def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict) -> dict:
     """Authenticated Agent runtime/dependency status. Does not allocate ports."""
     from drlink_upgrade_reconcile import (
@@ -3560,6 +3568,9 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
     items = body.get("services") if isinstance(body, dict) else None
     if not isinstance(items, list):
         raise MgmtSyncError("services list is required")
+    for item in items:  # all of it before the first change
+        if isinstance(item, dict):
+            _flag(item, "runtime_verified", False)
     owners, registry_available = _status_registry_owners(plane, auth)
 
     updated = []
@@ -3580,7 +3591,7 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                 reported = str(item.get("status") or "").strip().upper()
                 if reported not in ("HEALTHY", "DEGRADED", "DISABLED"):
                     continue
-                verified = bool(item.get("runtime_verified", False))
+                verified = _flag(item, "runtime_verified", False)
                 reason = str(item.get("reason") or "").strip()
                 generation = item.get("runtime_generation")
                 try:
@@ -3821,6 +3832,13 @@ DEFAULT_INSTALL_REPOSITORIES = {
 }
 
 
+def no_install_repositories(family) -> str:
+    """What the operator has to change. The setting names every system, so a list for one system leaves out the others."""
+    return ("The Server allows no package repositories for the operating system %s. On the Server, add %s to "
+            "install_repository_allowlist in /etc/drlink/config.json; a system that this setting does not name gets none"
+            % ((family or "of this host"), (family or "it")))
+
+
 def server_open_install_grant(plane, auth, data: dict, *, peer_host: str) -> dict:
     """Open a time-limited installation grant bound to this Agent identity.
 
@@ -3835,7 +3853,7 @@ def server_open_install_grant(plane, auth, data: dict, *, peer_host: str) -> dic
                  else DEFAULT_INSTALL_REPOSITORIES)
     allowed = allowlist.get(family) if family else None
     if not isinstance(allowed, (list, tuple)) or not allowed:
-        raise MgmtSyncError("The Server has no installation repository scope for this OS family")
+        raise MgmtSyncError(no_install_repositories(family if family in DEFAULT_INSTALL_REPOSITORIES else ""))
     try:
         authorized = INSTALL_GRANT._validate_repositories(allowed)
         requested = (INSTALL_GRANT._validate_repositories(data["repositories"])

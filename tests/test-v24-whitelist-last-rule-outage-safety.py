@@ -97,7 +97,7 @@ class WhitelistLastRuleOutageSafety(unittest.TestCase):
         rc, out, _err = self._dispatch(["set", "remote-access", "last", "disabled"])
         self.assertIn("effective result becomes DENY ALL", out)
         self.assertTrue(v24._rule_is_enabled(self.plane, "remote", "last"))
-        with self.assertRaisesRegex(Exception, "Effective enabled rules: 1|blocking rules: 1"):
+        with self.assertRaisesRegex(Exception, "DENY ALL"):
             v24.set_policy_enforcement(self.plane, "remote", False)
 
     def _seed_internet_whitelist(self, rule="allow-https"):

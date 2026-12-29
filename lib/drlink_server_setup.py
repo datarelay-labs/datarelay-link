@@ -144,11 +144,15 @@ def _set_server(plane, io, key, value, *, quiet=False) -> None:
         raise ControlPlaneError("The setting was not changed.")
 
 
+def _ask_domain(io, present):
+    return _ask_text(io, "Publication domain%s" % (" (none removes it)" if present else ""), default=present or None,
+                     validate=lambda text: _dns_name(text, clear=bool(present)),
+                     help_text="Automatic names go below it: test01-https.<domain>. One DNS record *.<domain> covers all of them.")
+
+
 def _domain_step(plane, io, *, quiet=False):
     present = publishing_state(plane)["domain"]
-    value = _ask_text(io, "Publication domain%s" % (" (none removes it)" if present else ""), default=present or None,
-                      validate=lambda text: _dns_name(text, clear=bool(present)),
-                      help_text="Automatic names go below it: test01-https.<domain>. One DNS record *.<domain> covers all of them.")
+    value = _ask_domain(io, present)
     if value != present:
         _set_server(plane, io, "publication-domain", "--unset" if value.casefold() == "none" else value, quiet=quiet)
 
@@ -181,12 +185,29 @@ _bootstrap_name = _hostname_step("bootstrap-hostname", "Bootstrap hostname", "bo
 
 
 def prepare_publishing(plane, io) -> None:
-    """Domain and switch in one go, for a Wizard that needs hostnames now. The switch itself says what DNS and certificates need."""
+    """Domain and switch in one go, for a Wizard that needs hostnames now. The switch itself says what DNS and certificates need.
+
+    They are settings of the Server and take effect before the Review of the service, so they get a confirmation of
+    their own: until then nothing is changed.
+    """
     before = publishing_state(plane)
-    if not publishing_state(plane)["domain"]:
-        _domain_step(plane, io, quiet=not publishing_state(plane)["enabled"])
-    if not publishing_state(plane)["enabled"]:
-        _publishing_switch_step(plane, io)
+    if before["ready"]:
+        return
+    domain = before["domain"] or _ask_domain(io, None)
+    if not domain:
+        return
+    _emit(io, "")
+    _emit(io, "These settings of the whole Server are applied now, before the Review of this service, and stay when you cancel it:")
+    if not before["domain"]:
+        _emit(io, "  Publication domain : %s" % domain)
+    if not before["enabled"]:
+        _emit(io, "  Web publishing     : on; published hostnames are served on TCP/443, and on TCP/80 when it is free")
+    if not _ask_yes_no(io, "Apply them now?", default=True):
+        raise WizardCancelled()
+    if not before["domain"]:
+        _set_server(plane, io, "publication-domain", domain, quiet=not before["enabled"])
+    if not before["enabled"]:
+        _set_server(plane, io, "web-publishing", "enabled")
     after = publishing_state(plane)
     changed = []
     for key, label in (("domain", "publication domain"), ("enabled", "web publishing")):

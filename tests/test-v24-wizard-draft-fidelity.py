@@ -247,13 +247,14 @@ class WizardDraftFidelity(unittest.TestCase):
                 self.assertIsNone(self._saved(name), text)
                 self.assertNotEqual(rc, 0, text)
 
-    def test_remote_review_reports_disabled_enforcement_effect(self):
-        self.plane.conn.execute("UPDATE access_policies SET mode='whitelist', enforcement='disabled' WHERE plane='remote'")
-        self.plane.conn.commit()
-        rc, text = self._wizard("enforcement-off", ["ubuntu-prod", "lab", "ssh", "y", "Apply"])
-        self.assertEqual(rc, 0, text)
-        self.assertIn("enforcement is off", text)
-        self.assertIn("effective access is ALLOW", text)
+    def test_remote_review_says_when_the_rules_do_not_decide(self):
+        for state, said, effect in (("disabled", "Access is stopped", "DENY"), ("bypassed", "The Rules are bypassed", "ALLOW")):
+            self.plane.conn.execute("UPDATE access_policies SET mode='whitelist', enforcement=? WHERE plane='remote'", (state,))
+            self.plane.conn.commit()
+            rc, text = self._wizard("rule-" + state, ["ubuntu-prod", "lab", "ssh", "y", "Apply"])
+            self.assertEqual(rc, 0, text)
+            self.assertIn(said, text)
+            self.assertIn("effective access is " + effect, text)
 
     def test_managed_endpoint_is_not_an_edit_or_delete_candidate(self):
         self.plane.upsert_client("d" * 32, label="managed-lab", hostname="managed-lab")

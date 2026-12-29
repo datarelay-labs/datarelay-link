@@ -11,6 +11,7 @@ from __future__ import annotations
 from html import escape as html_escape
 import binascii
 import contextlib
+import hashlib
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -33,6 +34,7 @@ from drlink_mcp_server_executor import ExecutorDenied, execute_as_unprivileged_u
 from drlink_mcp_runtime import DispatchBudget
 from drlink_control_db import ConnectionWriter, ControlPlaneError, Turns, resolve_root
 from drlink_control_plane import (
+    AiJobOutputNotKept,
     ai_housekeeping,
     clamp_claim_wait_ms,
     AI_CAPABILITIES,
@@ -437,6 +439,12 @@ _ACCOUNT_ALIASES = frozenset({"exec", "read_file", "write_file", "delete_file",
                                "upload_file", "download_file", "list_processes"})
 _RUN_AS_SCHEMA = {"type": "string", "minLength": 1,
                   "description": "Optional approved OS account. Omit for the rule default; use get_server to discover authorized accounts. Never retry as root just because a command failed."}
+_REQUEST_ID_SCHEMA = {"type": "string", "minLength": 8, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$",
+                      "description": "Optional ID of your choice for this request (8 to 128 of A-Z a-z 0-9 . _ : -), new for each command. "
+                                     "When the answer got lost, repeat the call unchanged with the same ID: it returns the job that "
+                                     "was started and starts nothing again. Kept for 7 days."}
+for _name in ("server_run", "server_exec", "server_git"):
+    SERVER_ARGUMENT_SCHEMAS[_name]["properties"]["request_id"] = dict(_REQUEST_ID_SCHEMA)
 for _name in _NATIVE_ACCOUNT_TOOLS:
     SERVER_ARGUMENT_SCHEMAS[_name]["properties"]["run_as"] = dict(_RUN_AS_SCHEMA)
 
@@ -577,6 +585,8 @@ def _tool_descriptor(name: str, title: str, desc: str, props: dict, annotations:
         input_schema["properties"]["run_as"] = dict(_RUN_AS_SCHEMA, description=
             _RUN_AS_SCHEMA["description"] + " On a Managed Host it must be an account that the AI Access Rule "
             "names; get_host lists those of this AI Identity.")
+    if name == "job_start":
+        input_schema["properties"]["request_id"] = dict(_REQUEST_ID_SCHEMA)
     return {
         "name": name,
         "title": title,
@@ -589,6 +599,11 @@ def _tool_descriptor(name: str, title: str, desc: str, props: dict, annotations:
 
 def _header(headers, name: str) -> str:
     return headers.get(name) or headers.get(name.lower()) or headers.get(name.title()) or ""
+
+
+def _request_fingerprint(*parts) -> str:
+    """What makes two calls the same request. How long to wait for the answer does not."""
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _command_text(arguments: dict) -> str:
@@ -1021,14 +1036,35 @@ class MCPBridge:
                 raise full.FullControlDenied("AI Access: " + decision["reason_code"] + hint)
             account = accounts[decision["account"]]
             patterns = list(decision["patterns"])
-            if name in command_tools or name == "server_job_input" or operation in ("write_file", "upload_file", "delete_file"):
+            request_id = arguments.get("request_id") if name in command_tools else None
+            earlier = None
+            if request_id is not None:
+                # On record before the start: no transaction covers a process.
+                with self._lock:
+                    earlier = self.plane.claim_ai_job_request(owner, request_id, _request_fingerprint(
+                        "server", name, operand, account.name, arguments.get("argv"), arguments.get("command"),
+                        arguments.get("timeout_seconds")))
+            if earlier is not None:
+                try:
+                    if not earlier:
+                        raise full.FullControlDenied("no job is known")
+                    payload = dict(runtime.poll(owner, earlier, wait_ms=arguments.get("wait_ms", 1000)),
+                                   repeated_request=True)
+                except full.FullControlDenied as exc:
+                    raise full.FullControlDenied(
+                        "This request was already accepted%s and was not started again, but its state is not available "
+                        "(%s). It may have run: check its effect. Use a new request_id to run it again."
+                        % (" as job " + earlier if earlier else "", exc)) from exc
+            elif name in command_tools or name == "server_job_input" or operation in ("write_file", "upload_file", "delete_file"):
                 # As for a Managed Host: what is not on record is not started.
                 correlation_id = _new_correlation_id()
                 self.plane.record_ai_activity(
                     principal=principal["name"], endpoint=target, capability=name, result="DISPATCHING",
                     rule=self._rule_name(decision), correlation_id=correlation_id,
                     operand=_audit_operand(account.name, account.uid, operand, _command_text(arguments)))
-            if capability == "exec":
+            if earlier is not None:
+                operand = payload["cwd"]
+            elif capability == "exec":
                 operand = operand if operand is not None else full.default_cwd(account)
                 # Initial working directory authorization is not a sandbox for
                 # a general shell. Full-control grants the selected account's
@@ -1038,9 +1074,13 @@ class MCPBridge:
                     options = dict(arguments)
                     options["cwd"] = canonical_cwd
                     options.pop("run_as", None)
+                    options.pop("request_id", None)
                     extra={"grant_evidence":decision} if native else {}
                     payload = runtime.start(owner, options, patterns, git=name == "server_git",
                                             account_name=account.name, grant_rule=decision["winner"]["id"],**extra)
+                    if request_id is not None:
+                        with self._lock:
+                            self.plane.settle_ai_job_request(owner, request_id, payload["job_id"])
                 elif name == "server_job_poll":
                     payload = runtime.poll(owner, arguments["job_id"],
                                            stdout_cursor=arguments.get("stdout_cursor", 0),
@@ -1170,6 +1210,8 @@ class MCPBridge:
             return self._call_server_full(principal, name, arguments)
         if "run_as" in arguments:
             return _text_result("DENY: execution account selection is unavailable on the restricted Server executor", is_error=True)
+        if "request_id" in arguments:
+            return _text_result("DENY: request_id is unavailable on the restricted Server executor", is_error=True)
         target = v24.SERVER_SELF_TARGET
         correlation_id = None
         start = time.monotonic()
@@ -1339,7 +1381,7 @@ class MCPBridge:
                 return _text_result("DENY: ambiguous Managed Host selector",is_error=True)
             client=self.plane.client_for_endpoint(target['id'])
             if client is not None and client['ai_execution_version']!=0:
-                if set(arguments)-{'endpoint','command','execution_timeout','run_as'}:
+                if set(arguments)-{'endpoint','command','execution_timeout','run_as','request_id'}:
                     return self._refuse_job(principal,target['name'],'invalid job_start arguments',command)
                 requested = arguments.get('run_as')
                 if requested is not None and (not isinstance(requested, str) or not requested):
@@ -1347,7 +1389,8 @@ class MCPBridge:
                 if timeout>server_cap:
                     return self._refuse_job(principal,target['name'],
                         'execution_timeout %d exceeds effective cap %d seconds (source: server)' % (timeout,server_cap),command)
-                return self._uei_managed_job_start(principal,target,client,command,timeout,run_as=requested)
+                return self._uei_managed_job_start(principal,target,client,command,timeout,run_as=requested,
+                                                   request_id=arguments.get('request_id'))
         if arguments.get("run_as") is not None:
             return self._refuse_job(principal, endpoint, "run_as requires an account-bound Managed Host job API", command)
         caps_result = self.call_tool(
@@ -1362,8 +1405,25 @@ class MCPBridge:
             return _text_result("DENY: Agent job API unsupported or timeout capability unavailable/invalid", is_error=True)
         job_id = "mhj_" + uuid.uuid4().hex
         client_id = self._managed_client_id(endpoint) or endpoint
+        request_id = arguments.get("request_id")
+        if request_id is not None:
+            try:
+                with self._lock:
+                    earlier = self.plane.claim_ai_job_request(
+                        principal["id"], request_id, _request_fingerprint("host", client_id, command, timeout, None), job_id)
+            except ControlPlaneError as exc:
+                return self._refuse_job(principal, endpoint, str(exc), command)
+            if earlier is not None:
+                return self._repeated_request(principal, earlier)
+
+        def nothing_started():
+            if request_id is not None:
+                with self._lock:
+                    self.plane.settle_ai_job_request(principal["id"], request_id, None)
+
         if not self._reserve_managed_job(job_id, principal["id"], client_id, timeout):
-            return _text_result("DENY: Managed Host long-job concurrency quota reached", is_error=True)
+            nothing_started()
+            return _text_result("DENY: " + self._quota_text(principal["id"], client_id), is_error=True)
         agent_args = {
             "endpoint": endpoint, "op": "job_start", "job_key": job_id, "owner": principal["id"],
             "host_id": client_id,
@@ -1376,6 +1436,7 @@ class MCPBridge:
         if finished.get("isError") and not (isinstance(payload, dict)
                                              and str(payload.get("result", "")).upper() in JOB_RESULT_LOST):
             self._finish_managed_reservation(job_id, "REJECTED")
+            nothing_started()
         elif isinstance(payload, dict) and "state" in payload:
             self._observe_managed_job_state(job_id, payload.get("state"))
         return finished
@@ -1407,7 +1468,16 @@ class MCPBridge:
             return None
         return profile['accounts'][grant['account']]['identity']['uid']
 
-    def _uei_managed_job_start(self,principal,target,client,command,timeout,run_as=None):
+    def _repeated_request(self, principal, job_id: str) -> dict:
+        """The answer to a request that already has a job: what is known of that job now. Nothing is started."""
+        result = self._managed_job_followup(principal, "job_poll", {"job_id": job_id})
+        payload = _result_payload(result)
+        if not isinstance(payload, dict):
+            payload = {"error": _result_text(result)}
+        payload.update(job_id=job_id, repeated_request=True)
+        return _text_result(json.dumps(payload, indent=2), is_error=bool(result.get("isError")))
+
+    def _uei_managed_job_start(self,principal,target,client,command,timeout,run_as=None,request_id=None):
         # The durable ai_jobs row is the original attempt; the existing public
         # mhj key is just its opaque handle and existing quota reservation.
         job_id='mhj_'+uuid.uuid4().hex
@@ -1415,23 +1485,41 @@ class MCPBridge:
         if run_as is not None:
             args['run_as'] = run_as
         correlation_id=_new_correlation_id()
+        earlier=None
         try:
             with self._dispatch_slot('exec'):
                 with self._lock, self.plane.batch():
                     grant = self.plane._uei_job_authority(principal['id'],target['id'],client['id'],'exec',args)
-                    if not self._reserve_managed_job(job_id,principal['id'],client['id'],timeout,locked=True):
-                        raise ControlPlaneError('Managed Host long-job concurrency quota reached')
-                    self.plane.enqueue_uei_job(principal_id=principal['id'],endpoint_object_id=target['id'],
-                        client_id=client['id'],capability='exec',arguments=args,correlation_id=correlation_id)
-                    self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
-                        capability='exec',result='DISPATCHING',correlation_id=correlation_id,
-                        operand=_audit_operand(grant['account'],self._granted_uid(grant),grant['operand'],command))
+                    if request_id is not None:
+                        earlier=self.plane.claim_ai_job_request(principal['id'],request_id,
+                            _request_fingerprint('host',client['id'],command,timeout,run_as),job_id)
+                    if earlier is None:
+                        if not self._reserve_managed_job(job_id,principal['id'],client['id'],timeout,locked=True):
+                            raise ControlPlaneError(self._quota_text(principal['id'],client['id']))
+                        self.plane.enqueue_uei_job(principal_id=principal['id'],endpoint_object_id=target['id'],
+                            client_id=client['id'],capability='exec',arguments=args,correlation_id=correlation_id)
+                        self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
+                            capability='exec',result='DISPATCHING',correlation_id=correlation_id,
+                            operand=_audit_operand(grant['account'],self._granted_uid(grant),grant['operand'],command))
         except ControlPlaneError as exc:
             self._refuse_job(principal,target['name'],str(exc),command)
             return self._uei_refusal(principal,target,client,'exec',exc)
+        if earlier is not None:
+            return self._repeated_request(principal,earlier)
         # Queue admission is not proof of a running process; do not wait for
         # the command's terminal completion and never replay the original job.
         return _text_result(json.dumps({'job_id':job_id,'state':'STARTING','delivery':'queued'},indent=2))
+
+    def _quota_text(self, principal_id: str, client_id: str) -> str:
+        """Which of the two limits is reached: the caller can end jobs of its own, not those of others."""
+        own = self.plane.conn.execute(
+            "SELECT COUNT(*) FROM managed_job_reservations WHERE principal_id=? AND terminal_state IS NULL AND expires_at>?",
+            (principal_id, datetime.now(timezone.utc).isoformat())).fetchone()[0]
+        whose = ("this AI Identity has %d running long jobs, the most that are possible" % own
+                 if own >= MAX_SERVER_ACTIVE_JOBS_PER_PRINCIPAL else
+                 "%d long jobs run on this Managed Host, the most that are possible; other AI Identities have some of them"
+                 % MAX_SERVER_ACTIVE_JOBS_PER_HOST)
+        return "Managed Host long-job concurrency quota reached: %s. Nothing was started. Try again when one has ended" % whose
 
     def _reserve_managed_job(self, job_id: str, principal_id: str, client_id: str, timeout: int, *, locked=False) -> bool:
         """Atomically reserve server-wide host/principal capacity before dispatch."""
@@ -2169,6 +2257,14 @@ class MCPBridge:
         except Exception as exc:
             raise _DispatchedJobError(job_id, correlation_id) from exc
 
+    def _collect_result(self, job_id):
+        try:
+            return self.plane.consume_ai_job_result(job_id)
+        except AiJobOutputNotKept as exc:
+            kept = {key: exc.summary[key] for key in ("exit_status", "bytes", "path") if exc.summary.get(key) is not None}
+            return dict(kept, result="ERROR", error=str(exc), output=exc.state, operation_result=exc.summary.get("result"),
+                        retryable=False)
+
     def _time_out_job(self, job_id):
         """Time out an unfinished job; keep the outcome of one that finished first."""
         try:
@@ -2177,7 +2273,7 @@ class MCPBridge:
             job = self.plane.get_ai_job(job_id) or {}
             status = str(job.get("status") or "")
             if status == "done":
-                consumed = self.plane.consume_ai_job_result(job_id)
+                consumed = self._collect_result(job_id)
                 if consumed is not None:
                     return consumed
             elif status in ("timeout", "cancelled", "expired", "recovery_required"):
@@ -2224,7 +2320,7 @@ class MCPBridge:
                     with self._job_results_lock:
                         if job_id in self._job_results:
                             return self._job_results.pop(job_id)
-                    consumed = self.plane.consume_ai_job_result(job_id)
+                    consumed = self._collect_result(job_id)
                     if consumed is not None:
                         return consumed
                 if job and job.get("status") in (
@@ -2255,7 +2351,7 @@ class MCPBridge:
                 return self._job_results.pop(job_id)
         job = self.plane.get_ai_job(job_id)
         if job and job.get("status") == "done":
-            consumed = self.plane.consume_ai_job_result(job_id)
+            consumed = self._collect_result(job_id)
             if consumed is not None:
                 return consumed
         # Unmistakable hermetic-test seam only. Production service config must

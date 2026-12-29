@@ -186,7 +186,7 @@ class Child:
             elif '[%s]' % self.name.lower() in line:
                 if 'start proxy success' in line:
                     self.ready=self.connected;self.reason='';self.refused_at=None
-                elif any(x in line for x in ('start proxy error','start proxy failed','stop proxy')):
+                elif any(x in line for x in ('start error','start proxy error','start proxy failed','stop proxy')):
                     self.ready=False
                     if 'stop proxy' not in line:
                         self.reason=said(line,'the Server refused the service');self.refused_at=time.monotonic()

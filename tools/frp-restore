@@ -666,7 +666,11 @@ def _verify_withdrawn_execution(root,generation):
 def _stop_recovery_mcp(root):
     if os.environ.get("FRP_SKIP_SYSTEMD") or os.environ.get("FRP_DEPLOY_TEST_ROOT"):
         return False
-    unit="drlink-mcp-bridge.service"
+    return _stop_unit("drlink-mcp-bridge.service","Native MCP owner did not quiesce")
+
+
+def _stop_unit(unit, problem):
+    """Stop a service and make sure that it has ended. Returns whether it was running."""
     def state():
         result=subprocess.run(["systemctl","show",unit,"-p","ActiveState","-p","MainPID"],
             check=True,capture_output=True,text=True,timeout=5)
@@ -678,7 +682,7 @@ def _stop_recovery_mcp(root):
     # A service that is starting again and again is stopped like a running one.
     subprocess.run(["systemctl","stop",unit],check=True,timeout=30)
     if not ended(state()):
-        raise RestoreError("Native MCP owner did not quiesce")
+        raise RestoreError(problem)
     return "ActiveState=active" in before
 
 
@@ -773,6 +777,24 @@ def _purge_restore_ignore(root: Path) -> None:
                         pass
 
 
+def _settle_database(target: Path) -> None:
+    """Write the log of the current database into it. That it works shows, too, that no other program has it open for use."""
+    if not target.is_file():
+        return
+    import sqlite3
+    busy = "another program still uses the control database %s" % target
+    try:
+        with contextlib.closing(sqlite3.connect(str(target), timeout=5)) as conn:
+            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    except sqlite3.Error as exc:
+        if "locked" in str(exc) or "busy" in str(exc):
+            raise RestoreError(busy) from exc
+        print("The current control database cannot be read (%s); it is replaced." % exc, file=sys.stderr)
+        return
+    if row and row[0]:
+        raise RestoreError(busy)
+
+
 def _atomic_restore_sqlite(source: Path, target: Path, rel: str) -> None:
     """Replace live SQLite DB and drop stale WAL/SHM companions. The services that write it are stopped."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -781,15 +803,9 @@ def _atomic_restore_sqlite(source: Path, target: Path, rel: str) -> None:
         os.chown(target.parent, 0, 0)
     if target.is_symlink():
         raise RestoreError(f"refusing to restore through symlink: /{rel}")
-    if target.is_file():
-        # The log goes first, or it would be applied to the new file. A power failure in between must not
-        # take confirmed changes of the current database with it, so they are written into it before.
-        import sqlite3
-        try:
-            with contextlib.closing(sqlite3.connect(str(target), timeout=5)) as conn:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.Error as exc:
-            print("The current control database cannot be read (%s); it is replaced." % exc, file=sys.stderr)
+    # The log goes first, or it would be applied to the new file. A power failure in between must not
+    # take confirmed changes of the current database with it, so they are written into it before.
+    _settle_database(target)
     for suffix in ("-wal", "-shm"):
         companion = Path(str(target) + suffix)
         try:
@@ -1637,12 +1653,24 @@ def validate_restore_external_frontend(root: Path, extracted: Path):
 def _stop_db_writers(root: Path) -> bool:
     """A service that writes the database while its file is replaced loses the change or damages the new file.
 
-    restart_services() starts them again. Returns whether the caller has to start the MCP service.
+    restart_services() starts them again. Returns whether the caller has to start the MCP service. Raises when one
+    of them did not end or something else uses the database.
     """
     if os.environ.get("FRP_SKIP_SYSTEMD") or os.environ.get("FRP_DEPLOY_TEST_ROOT"):
         return False
-    subprocess.run(["systemctl", "stop", "drlink-allocator.service"], check=False, timeout=60)
-    return _stop_recovery_mcp(root)
+    _stop_unit("drlink-allocator.service", "drlink-allocator.service did not stop")
+    mcp = _stop_recovery_mcp(root)
+    _settle_database(root / "var/lib/drlink/drlink.db")
+    return mcp
+
+
+def _start_db_writers() -> None:
+    """After a restore that did not begin: what was stopped for it runs again."""
+    if os.environ.get("FRP_SKIP_SYSTEMD") or os.environ.get("FRP_DEPLOY_TEST_ROOT"):
+        return
+    for unit in ("drlink-allocator.service", "drlink-mcp-bridge.service"):
+        if subprocess.run(["systemctl", "is-enabled", "--quiet", unit], check=False, timeout=10).returncode == 0:
+            subprocess.run(["systemctl", "start", unit], check=False, timeout=40)
 
 
 def _renew_frontend(root: Path, *, restoring: bool) -> None:
@@ -2135,6 +2163,13 @@ def main() -> int:
                     raise RestoreError("UEI recovery quiescence unconfirmed; no changes were applied: %s" % exc) from exc
             try:
                 mcp_stopped=_stop_db_writers(root) or mcp_stopped
+            except Exception as exc:
+                # Nothing was replaced yet, so the services go on with what they had.
+                interruption.ignore()
+                _return_txn(root,earlier)
+                _start_db_writers()
+                raise RestoreError("the control database is still in use; no changes were applied: %s" % exc) from exc
+            try:
                 apply_payload(root, candidate, execution_recovery=execution_recovery)
                 post_restore_reconcile(
                     root, payload_source=candidate,

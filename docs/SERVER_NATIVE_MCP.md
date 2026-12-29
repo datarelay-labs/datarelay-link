@@ -204,6 +204,8 @@ What the current source does on a Managed Host differs from the table:
 - On an account-bound Agent that supports the existing job API, `job_start` accepts optional `run_as` and rechecks the same execution grant at admission and execution. Older job APIs reject an account override; no Agent protocol extension is used.
 - `exec`, the file tools and `list_processes` pass `run_as` on to a Managed Host with approved accounts, and the tool descriptions say so. The name must be one that the Rule allows.
 
+- `job_start`, `server_exec`, `server_run` and `server_git` take an optional `request_id`. When the answer to a call is lost, the same call with the same `request_id` returns the job that was started and starts nothing; see [Long jobs](MANAGED_HOST_LONG_JOBS.md). With the restricted Server executor `request_id` is refused.
+
 An additional account in a Rule is discoverable through `get_host`; `job_start` may select one of those names with `run_as`.
 
 Preserve existing public names, compatibility and actual metadata annotations; deny unknown or forged internal fields. A global tool schema must not imply every target supports the operation: discovery and execution readiness must distinguish qualified from incompatible targets. Keep actual current-version signature examples until the implemented schema is verified.

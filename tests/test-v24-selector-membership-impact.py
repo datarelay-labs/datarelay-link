@@ -229,7 +229,7 @@ class SelectorMembershipImpact(unittest.TestCase):
              True, None),
             ({'remoteAccess': {'rules': [unknown]},
               'internetAccess': {'enforcement': 'disabled'}}, None, True),
-            ({'remoteAccess': {'enforcement': 'disabled', 'rules': [unknown]},
+            ({'remoteAccess': {'enforcement': 'bypassed', 'rules': [unknown]},
               'internetAccess': {'enforcement': 'disabled'}}, True, True),
         ]
         import yaml

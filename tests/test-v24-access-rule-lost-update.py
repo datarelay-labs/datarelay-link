@@ -36,6 +36,7 @@ class AccessRuleLostUpdateTests(unittest.TestCase):
         os.environ.pop("DRLINK_EXPECTED_REVISION", None)
         plane = ControlPlane(self.tmp)
         v24.ensure_v2_schema(plane.conn)
+        v24.ensure_policy_mode(plane, "remote", "blacklist", oneshot=True)  # the first Rule would ask for it
         plane.close()
         for argv in (
             ["set", "network-object", "src-a", "type", "ip", "value", "198.51.100.1"],

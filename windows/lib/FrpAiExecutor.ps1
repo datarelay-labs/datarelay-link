@@ -720,10 +720,15 @@ function Invoke-FrpNativeAiJob {
             }
             'list_processes' {
                 $lines=@('PID NAME')
-                foreach ($process in @(Get-Process -ErrorAction Stop | Sort-Object Id | Select-Object -First 199)) {
+                $all=@(Get-Process -ErrorAction Stop | Sort-Object Id)
+                foreach ($process in @($all | Select-Object -First 199)) {
                     $lines += ('{0} {1}' -f $process.Id,$process.ProcessName)
                 }
-                return @{lines=$lines;count=$lines.Count}
+                $list=@{lines=$lines;count=$lines.Count;total=$all.Count;truncated=($all.Count -gt 199)}
+                if ($list.truncated) {
+                    $list.note='Not all processes are listed. A process that is not here may still run; look for it by name with a command.'
+                }
+                return $list
             }
             {$_ -cin @('read_file','download_file','write_file','upload_file','delete_file')} {
                 return (Invoke-FrpNativeAiFile -Capability $cap -Arguments $Job.arguments -Patterns $Job.patterns -Profile $Profile)

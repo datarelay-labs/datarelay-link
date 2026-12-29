@@ -205,7 +205,7 @@ class PublicCommandInventory(unittest.TestCase):
                     checked += 1
                     with self.subTest(role=role, path=path, stage=index):
                         self.assertIn(token, candidates, prefix)
-        self.assertEqual(checked, 362)
+        self.assertEqual(checked, 370)
 
     def test_question_help_exposes_every_public_path_and_role_argument_choice(self):
         checked = 0
@@ -235,7 +235,7 @@ class PublicCommandInventory(unittest.TestCase):
                         for choice in expected:
                             self.assertIn(choice, rendered, (role, prefix, choice))
                     checked += 1
-        self.assertEqual(checked, 362)
+        self.assertEqual(checked, 370)
 
     def test_question_help_exposes_every_tail_field_and_enum_for_role(self):
         sample = {
@@ -901,7 +901,7 @@ class FrpctlWizardPrompts(unittest.TestCase):
 
     def test_back_from_the_second_service_never_keeps_or_repeats_the_first(self):
         # SSH and HTTP; back from the port of HTTP to that of SSH, back to the choice, SSH alone
-        rc, out, issued = self.zero_touch(*self.START, "1,2", "2222", "0", "0", "1", "22", "1", "exit")
+        rc, out, issued = self.zero_touch(*self.START, "1,2", "2222", "0", "0", "1", "22", "", "1", "exit")
         self.assertEqual([(item["id"], item["local_port"]) for item in issued], [("ssh", 22)], out)
 
     def test_cancel_at_any_step_issues_nothing(self):

@@ -381,14 +381,16 @@ CONN_LOG_FIELDS = (
 )
 
 
-def emit_conn_logs(events: list, path: Optional[Path] = None, cfg: Optional[dict] = None) -> None:
-    """One line for each event, written together. Never raises to callers."""
+def emit_conn_logs(events: list, path: Optional[Path] = None, cfg: Optional[dict] = None) -> bool:
+    """One line for each event, written together. Never raises to callers; False when nothing was written."""
     if not events:
-        return
+        return True
     try:
         _append_conn_log(events, path or conn_log_path(cfg))
     except Exception as exc:
         _LOG.warning("%d access connections not logged (%s)", len(events), type(exc).__name__)
+        return False
+    return True
 
 
 def _append_conn_log(events: list, path: Path) -> None:
@@ -408,6 +410,12 @@ def _append_conn_log(events: list, path: Path) -> None:
     fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        os.write(fd, lines.encode("utf-8"))
+        start, data = os.fstat(fd).st_size, lines.encode("utf-8")
+        try:
+            while data:
+                data = data[os.write(fd, data):]
+        except OSError:
+            os.ftruncate(fd, start)  # all or nothing, so that it can be written again
+            raise
     finally:
         os.close(fd)  # releases the lock

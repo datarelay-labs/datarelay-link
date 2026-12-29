@@ -15,13 +15,11 @@ import plistlib,sys
 with open(sys.argv[1],"rb") as f: p=plistlib.load(f)
 state=sys.argv[2]
 assert p["Label"] == "com.datarelay.drlink.frpc"
-# Pinned boot path: wrapper then frpc -c config (pre-start invalidation).
-assert p["ProgramArguments"] == [
-    state + "/lib/drlink-frpc-launch",
-    state + "/bin/frpc",
-    "-c",
-    state + "/frpc.toml",
-]
+# Pinned boot path: the wrapper (pre-start invalidation), then the supervisor of the frpc processes.
+launcher, python, *rest = p["ProgramArguments"]
+assert launcher == state + "/lib/drlink-frpc-launch"
+assert python in ("/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"), python
+assert rest == [state + "/lib/drlink_frpc_supervisor.py", state + "/frpc.toml", state + "/bin/frpc"], rest
 assert p["RunAtLoad"] is True
 assert p["KeepAlive"]["SuccessfulExit"] is False
 assert p["KeepAlive"]["NetworkState"] is True

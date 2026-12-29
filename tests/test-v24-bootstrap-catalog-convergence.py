@@ -59,7 +59,7 @@ class BootstrapCatalogConvergenceTests(unittest.TestCase):
         self.addCleanup(agent.close)
         v24.project_enrolled_services_into_agent_catalog(agent, root=self.agent_tmp)
 
-        def withdraw():
+        def withdraw(_touched):
             live = json.loads(state_path.read_text())
             live['execution_identity'] = withdrawn
             state_path.write_text(json.dumps(live))
@@ -349,12 +349,12 @@ class BootstrapCatalogConvergenceTests(unittest.TestCase):
             before_state = state_path.read_bytes()
             before_toml = toml_path.read_bytes()
             restart.reset_mock()
-            def change_before_write(*_args):
+            compare = V24R._changed_proxies
+            def change_before_write(*args):
                 agent.conn.execute(
                     "UPDATE agent_remote_services SET endpoint_port=6001 WHERE name='ssh'")
-                return None
-            with mock.patch.object(V24R, '_trusted_existing_frpc_admin',
-                                   side_effect=change_before_write):
+                return compare(*args)
+            with mock.patch.object(V24R, '_changed_proxies', side_effect=change_before_write):
                 result = V24R.apply_agent_runtime(
                     agent, root=self.agent_tmp, force_reapply=True)
             self.assertFalse(result['ok'], result)

@@ -2859,11 +2859,17 @@ class Allocator:
                          else MGMT_SYNC.DEFAULT_INSTALL_REPOSITORIES)
             repositories = allowlist.get(family) if family else None
             if not isinstance(repositories, (list, tuple)) or not repositories:
-                return 400, api_error('Server has no repository scope for this OS family',
-                                      'AUTH_FAILED')
-            repositories = [
-                '%s:%d' % item for item in INSTALL_GRANT._validate_repositories(repositories)
-            ]
+                return 400, api_error(MGMT_SYNC.no_install_repositories(
+                    family if family in MGMT_SYNC.DEFAULT_INSTALL_REPOSITORIES else ''), 'INSTALL_REPOSITORIES_NOT_ALLOWED')
+            try:
+                repositories = [
+                    '%s:%d' % item for item in INSTALL_GRANT._validate_repositories(repositories)
+                ]
+            except ValueError as exc:
+                print('WARNING: install_repository_allowlist for %s is not usable: %s' % (family, exc), file=sys.stderr, flush=True)
+                return 503, api_error('The Server configuration names an unusable package repository for this operating '
+                                      'system; its operator has to correct install_repository_allowlist',
+                                      'INSTALL_REPOSITORIES_NOT_ALLOWED')
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             return 400, api_error(str(exc) or 'invalid installation grant request', 'AUTH_FAILED')
 

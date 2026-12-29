@@ -11,7 +11,9 @@ import os
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -230,6 +232,80 @@ class Independent(unittest.TestCase):
             withdrawn = self.apply(b=(1, b))
         self.assertIn("RECOVERY_REQUIRED", withdrawn["error"])
         self.assertTrue(self.closed("a"))
+
+
+class WithPinnedFrp(Independent):
+    """The shipped FRP programs on loopback: what they print is what the supervisor has to understand."""
+
+    def setUp(self):
+        super().setUp()
+        archive = ROOT / "third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_amd64.tar.gz"
+        with tarfile.open(archive) as package:
+            for name in ("frpc", "frps"):
+                member = next(m for m in package.getmembers() if m.name.endswith("/" + name))
+                (self.dir / name).write_bytes(package.extractfile(member).read())
+                (self.dir / name).chmod(0o755)
+        control, target = free_ports(1)[0], socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(target.close)
+        self.target = target.getsockname()[1]
+
+        def echo(link):
+            with link:
+                while data := link.recv(100):
+                    link.sendall(data)
+
+        def serve():
+            while True:
+                try:
+                    link = target.accept()[0]
+                except OSError:
+                    return
+                threading.Thread(target=echo, args=(link,), daemon=True).start()
+        threading.Thread(target=serve, daemon=True).start()
+        (self.dir / "frps.toml").write_text(
+            'bindAddr = "127.0.0.1"\nbindPort = %d\nproxyBindAddr = "127.0.0.1"\nauth.token = "t"\n' % control)
+        frps = subprocess.Popen([str(self.dir / "frps"), "-c", str(self.dir / "frps.toml")], stdout=subprocess.DEVNULL)
+        self.addCleanup(frps.wait)
+        self.addCleanup(frps.terminate)
+        for path in (self.toml, self.state):
+            path.write_text(path.read_text().replace('"good"', '"127.0.0.1"').replace("7000", str(control)))
+        self.first = self.target
+
+    def test_others_keep_their_process_connection_and_status(self):
+        a, b, c = (self.ports[x] for x in "abc")
+        self.assertTrue(self.apply(b=(self.target, b))["ok"])
+        link, kept = self.connect("b"), self.pids()["b"]
+        self.assertTrue(self.works(link))
+        self.assertTrue(self.apply(a=(self.target, a), b=(self.target, b))["ok"])
+        self.assertTrue(self.works(self.connect("a")))
+        holder = socket.create_server(("127.0.0.1", c))
+        refused = self.apply(a=(self.target, a), b=(self.target, b), c=(self.target, c))
+        self.assertTrue(refused["ok"], refused)
+        self.assertRegex(self.status("c")[1], "port")
+        self.assertEqual((self.status("a")[0], self.status("b")[0], self.status("c")[0]), ("HEALTHY", "HEALTHY", "DEGRADED"))
+        holder.close()
+        until = time.monotonic() + 25
+        while time.monotonic() < until and not (runtime.live_services("/") or {}).get("h-rs-c", {}).get("ready"):
+            time.sleep(.2)
+        self.assertTrue(self.works(self.connect("c")))
+        self.assertTrue(self.apply(b=(self.target, b))["ok"])
+        self.assertTrue(self.closed("a") and self.closed("c"))
+        self.assertTrue(self.works(link), "the connection from before all changes")
+        self.assertEqual(self.pids(), {"b": kept})
+
+    def test_settings_that_do_not_work_are_not_used(self):
+        b = self.ports["b"]
+        self.assertTrue(self.apply(b=(self.target, b))["ok"])
+        link, before = self.connect("b"), self.pids()
+        self.toml.write_text(self.toml.read_text())
+        state = json.loads(self.state.read_text())
+        self.state.write_text(json.dumps(dict(state, frp_server_port=free_ports(1)[0])))
+        result = self.apply(b=(self.target, b))
+        self.assertIn("present ones stay in use", result["error"])
+        self.assertTrue(self.works(link))
+        self.assertEqual(self.pids(), before)
+
+    test_only_an_unproven_withdrawal_stops_the_agent = None  # does not depend on FRP
 
 
 if __name__ == "__main__":

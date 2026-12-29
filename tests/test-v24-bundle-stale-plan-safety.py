@@ -439,7 +439,7 @@ class BundleStalePlanSafety(unittest.TestCase):
         v24.set_service_object(self.plane, 'ssh', type='tcp', port=22, oneshot=True)
         v24.set_access_rule(self.plane, 'remote', 'dual-stack', mode=mode,
                             source='any6', destination='dst', service='ssh',
-                            enabled=True, oneshot=True)
+                            enabled=True, oneshot=True, confirm=True,)
         self.plane.set_rule_source('remote', 'dual-stack', 'any4')
         v24.set_network_group(self.plane, 'peer-group', members=['peer'], oneshot=True)
         self.plane.set_rule_destination('remote', 'dual-stack', 'peer-group')
@@ -503,7 +503,7 @@ class BundleStalePlanSafety(unittest.TestCase):
                 destination="dst",
                 service="ssh",
                 enabled=True,
-                oneshot=True,
+                oneshot=True, confirm=True,
             )
 
         plan = prepare_v24_plan(
@@ -567,7 +567,7 @@ class BundleStalePlanSafety(unittest.TestCase):
             destination="dst",
             service="ssh",
             enabled=True,
-            oneshot=True,
+            oneshot=True, confirm=True,
         )
         plan = prepare_v24_plan(
             self.plane,

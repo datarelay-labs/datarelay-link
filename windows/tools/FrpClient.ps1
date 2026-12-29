@@ -634,19 +634,6 @@ function Assert-FrpProjectUpdateStateCompatible {
     }
 }
 
-function Install-FrpProjectLauncherDeferred {
-    param([Parameter(Mandatory = $true)][string]$Source, [Parameter(Mandatory = $true)][string]$Destination)
-    $staged = $Destination + '.pending-' + [guid]::NewGuid().ToString('N')
-    Copy-Item -LiteralPath $Source -Destination $staged -Force
-    try {
-        $cmd = 'ping -n 4 127.0.0.1 >nul & move /y "{0}" "{1}" >nul' -f $staged, $Destination
-        Start-FrpDeferredCommand -CommandLine $cmd
-    } catch {
-        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
-        throw 'ERROR: could not schedule the Windows launcher replacement after the current command exits.'
-    }
-}
-
 function Install-FrpProjectManagementFiles {
     param([Parameter(Mandatory = $true)][string]$SrcRoot)
     Initialize-FrpDirectories
@@ -724,6 +711,7 @@ function New-FrpProjectUpdateSnapshot {
 
 function Restore-FrpProjectUpdateSnapshot {
     param($Snapshot)
+    Clear-FrpLauncherUpdate  # or the launcher of the version that is taken back would follow
     foreach ($entry in $Snapshot.Entries) {
         if ($entry.Existed) {
             if ((Get-FrpSha256HexOfFile -Path $entry.Backup) -cne $entry.Sha) { throw 'ERROR: product rollback backup digest mismatch' }
@@ -919,7 +907,13 @@ function Invoke-FrpClientUpdate {
             Remove-FrpOldBackup -Prefix 'product-update'
             # PATH repair is nonfatal and only happens after the update transaction.
             try { Install-FrpCommandShim -Quiet | Out-Null } catch { }
-            Write-Host ("Project update complete from {0}" -f $src)
+            if ($null -ne (Get-FrpLauncherUpdate)) {
+                Write-Host ("Project update installed from {0}" -f $src)
+                Write-Host 'NOT COMPLETE YET: drlink.cmd is in use by this command and is replaced a few seconds after it ends.'
+                Write-Host 'The Agent checks that and repeats it when needed. See: drlink system diagnostics'
+            } else {
+                Write-Host ("Project update complete from {0}" -f $src)
+            }
             Write-Host 'Identity, ports, services, and CA trust were preserved.'
             Write-Host 'Restart this PowerShell session (or re-run drlink) to load updated CLI modules.'
             return 0
@@ -1263,6 +1257,13 @@ function Get-FrpClientDoctorReport {
     if (Test-Path -LiteralPath (Get-FrpProductUpdateJournalPath)) {
         [void]$lines.Add('Product update    : RECOVERY_REQUIRED (it stopped midway; run system update product, which first puts the previous files back)')
         $issues++
+    }
+    if ($null -ne (Get-FrpLauncherUpdate)) {
+        $left = Complete-FrpLauncherUpdate
+        if ($left) {
+            [void]$lines.Add(('Product update    : drlink.cmd is not replaced yet: {0}' -f $left))
+            $issues++
+        }
     }
     if (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) {
         [void]$lines.Add('Relay config      : RECOVERY_REQUIRED (run system synchronize before starting relay)')

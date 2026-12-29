@@ -134,8 +134,8 @@ class ManagedRemoteServiceWizardTests(unittest.TestCase):
                 "id": "move-1", "name": "portal", "problem": ""}
         with mock.patch.object(publication, "move_state", side_effect=[None, both]), \
                 mock.patch.object(publication, "start_move_to_port", return_value={"state": "OPENING"}), \
-                mock.patch.object(publication, "finish_move", return_value={"state": "FINISHED"}) as finish, \
-                mock.patch.object(cli, "_sync_web"):
+                mock.patch.object(publication, "finish_move", return_value={**both, "state": "DONE"}) as finish, \
+                mock.patch.object(cli, "_sync_web", return_value=None):
             rc = drlink_v24_wizard._move_publication_to_port(self.plane, ScriptedIO(["Check status", "Finish: keep the Port and release the hostname"]),
                                            self.plane.require_client(MACHINE), "portal")
         self.assertEqual(rc, 0)
@@ -147,8 +147,8 @@ class ManagedRemoteServiceWizardTests(unittest.TestCase):
         opening = {"to": "port", "state": "OPENING", "hostname": "portal.example.test", "port": None,
                    "id": "move-1", "name": "portal", "problem": "Agent is opening it"}
         with mock.patch.object(publication, "move_state", return_value=opening), \
-                mock.patch.object(publication, "cancel_move", return_value={"state": "CANCELLED"}) as cancel, \
-                mock.patch.object(cli, "_sync_web"):
+                mock.patch.object(publication, "cancel_move", return_value={**opening, "state": "CANCELLED"}) as cancel, \
+                mock.patch.object(cli, "_sync_web", return_value=None):
             rc = drlink_v24_wizard._move_publication_to_port(self.plane, ScriptedIO(["Cancel move; keep hostname"]),
                                            self.plane.require_client(MACHINE), "portal")
         self.assertEqual(rc, 0)

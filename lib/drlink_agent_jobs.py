@@ -2051,4 +2051,5 @@ class JobSupervisor:
             "signal": meta.get("signal"), "reason": meta.get("reason"),
             "started_at": meta.get("started_at"), "finished_at": meta.get("finished_at"),
             "deadline_at": meta.get("deadline_at"), "stdin_open": bool(meta.get("stdin_open")),
+            "stdin_accepted_bytes": int(meta.get("input_total") or 0),
         }

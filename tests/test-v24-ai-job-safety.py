@@ -573,6 +573,54 @@ class AiJobSafetyTests(unittest.TestCase):
         finally:
             reopened.close()
 
+    def test_a_result_that_is_not_kept_says_why_and_keeps_its_outcome(self):
+        import drlink_control_plane as cp
+
+        def finish(result, **limits):
+            job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+            claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+            with mock.patch.multiple(cp, **limits) if limits else contextlib.nullcontext():
+                self.plane.complete_ai_job(job_id, MACHINE_A, result, claim_token=claimed["claim_token"],
+                                           attempt_id=claimed["attempt_id"])
+            return job_id
+
+        kept = finish({"result": "ALLOW", "stdout": "first"})
+        for limits, state in (({"AI_JOB_SPOOL_RESULT_MAX_BYTES": 10}, "output_too_large"),
+                              ({"AI_JOB_SPOOL_IDENTITY_MAX_FILES": 1}, "output_identity_full"),
+                              ({"AI_JOB_SPOOL_IDENTITY_MAX_BYTES": 60}, "output_identity_full"),
+                              ({"AI_JOB_SPOOL_MAX_FILES": 1}, "output_storage_full")):
+            job_id = finish({"result": "ALLOW", "exit_status": 3, "stdout": "x" * 30}, **limits)
+            self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], state)
+            for _ in range(2):  # reading does not turn it into something else
+                with self.assertRaises(cp.AiJobOutputNotKept) as caught:
+                    self.plane.consume_ai_job_result(job_id)
+                self.assertEqual((caught.exception.state, caught.exception.summary["exit_status"]), (state, 3))
+            self.plane.recover_ai_job_result_spools()
+            self.plane.sweep_ai_job_result_spools()
+            self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], state)
+        self.assertEqual(self.plane.consume_ai_job_result(kept)["stdout"], "first")
+
+    def test_the_share_of_one_identity_does_not_take_the_room_of_another(self):
+        import drlink_control_plane as cp
+
+        def finish(principal):
+            job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+            self.plane.conn.execute("UPDATE ai_jobs SET principal_id=? WHERE id=?", (principal, job_id))
+            self.plane.commit_if_autonomous()
+            claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+            self.plane.complete_ai_job(job_id, MACHINE_A, {"stdout": principal}, claim_token=claimed["claim_token"],
+                                       attempt_id=claimed["attempt_id"])
+            return self.plane.get_ai_job(job_id)["output_state"]
+
+        principals = [row[0] for row in self.plane.conn.execute("SELECT id FROM ai_principals")]
+        if len(principals) < 2:
+            self.plane.set_ai_principal("second-identity", enabled=True)
+            _verify(self.plane, "second-identity")
+            principals = [row[0] for row in self.plane.conn.execute("SELECT id FROM ai_principals")]
+        with mock.patch.multiple(cp, AI_JOB_SPOOL_IDENTITY_MAX_FILES=2, AI_JOB_SPOOL_MAX_FILES=5):
+            self.assertEqual([finish(principals[0]) for _ in range(3)], ["available", "available", "output_identity_full"])
+            self.assertEqual(finish(principals[1]), "available")
+
     def test_consume_recovers_only_target_job_not_every_unconsumed_output(self):
         import drlink_control_plane as cp
 
@@ -1008,10 +1056,10 @@ class AiJobSafetyTests(unittest.TestCase):
             )
         job = self.plane.get_ai_job(job_id)
         self.assertEqual(job["status"], "done")
-        self.assertEqual(job["output_state"], "output_expired")
+        self.assertEqual(job["output_state"], "output_too_large")
         self.assertFalse(self.plane._ai_job_spool_path(job_id).exists())
-        self.assertEqual(self.plane.ai_job_spool_status()["output_expired"]["jobs"], 1)
-        with self.assertRaisesRegex(ControlPlaneError, "output_expired"):
+        self.assertEqual(self.plane.ai_job_spool_status()["output_too_large"]["jobs"], 1)
+        with self.assertRaisesRegex(ControlPlaneError, "larger than"):
             self.plane.consume_ai_job_result(job_id)
 
     def test_real_oversize_result_is_explicitly_expired_without_staging(self):
@@ -1023,12 +1071,12 @@ class AiJobSafetyTests(unittest.TestCase):
         )
         row = self.plane.get_ai_job(job_id)
         self.assertEqual(row["status"], "done")
-        self.assertEqual(row["output_state"], "output_expired")
+        self.assertEqual(row["output_state"], "output_too_large")
         self.assertFalse(self.plane._ai_job_spool_path(job_id).exists())
         self.assertEqual(
             list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), []
         )
-        with self.assertRaisesRegex(ControlPlaneError, "output_expired"):
+        with self.assertRaisesRegex(ControlPlaneError, "larger than"):
             self.plane.consume_ai_job_result(job_id)
 
     def test_total_spool_cap_and_retention_expire_output_explicitly(self):
@@ -1049,7 +1097,7 @@ class AiJobSafetyTests(unittest.TestCase):
                 second, MACHINE_A, {"stdout": "second"},
                 claim_token=second_claim["claim_token"], attempt_id=second_claim["attempt_id"],
             )
-        self.assertEqual(self.plane.get_ai_job(second)["output_state"], "output_expired")
+        self.assertEqual(self.plane.get_ai_job(second)["output_state"], "output_storage_full")
         self.assertFalse(self.plane._ai_job_spool_path(second).exists())
 
         past = _ai_job_deadline_iso(utc_now_iso(), -1)
@@ -1097,7 +1145,7 @@ class AiJobSafetyTests(unittest.TestCase):
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 states = list(pool.map(finish, work))
         self.assertEqual(states.count("available"), 1)
-        self.assertEqual(states.count("output_expired"), 3)
+        self.assertEqual(states.count("output_storage_full"), 3)
         status = self.plane.ai_job_spool_status()
         self.assertEqual(status["available"]["jobs"], 1)
         self.assertLessEqual(status["available"]["bytes"], payload_size + 1)

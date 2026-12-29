@@ -17,10 +17,10 @@ The expanded roadmap adds NRA-2B Agent transport and applicable NRA-4A bounded h
 ```text
 C:\ProgramData\drlink\
   bin\frpc.exe
-  config\frpc.toml
+  config\frpc.toml, config\services\<id>.toml
   state\client-state.json, client-id, client-identity.*
   certs\allocator-ca.crt
-  logs\frpc.log, frpc.pid
+  logs\frpc.log, frpc-<id>.log and their .pid files
   tools\FrpClient.ps1, drlink.cmd, frp-client.cmd
   version
 ```
@@ -67,6 +67,8 @@ Pinned allocator CA verification and hostname/IP SAN checks both apply on the .N
 - `drlink system update product` obtains the enrolled Server-qualified Windows bootstrap over pinned HTTPS, checks channel, immutable source and SHA256SUMS, and verifies the downloaded SHA256 before invoking upgrade mode. No new enrollment is performed. `FRP_WINDOWS_PROJECT_SRC` remains an explicit reviewed offline source option. Native Windows qualification is required before release.
 - `drlink system version` prints both the installed candidate **Source HEAD** and the packaged **Content Source HEAD**. `Source HEAD: UNKNOWN` means verified candidate provenance is missing; do **not** edit `version` or provenance files to match the Server. To refresh management tools on an **already enrolled** Agent, run `drlink system update product` to obtain the verified Server artifact (or use an explicitly reviewed offline source package) as documented in `docs/UPGRADE.md`. **Do not rerun the Zero-Touch installer or re-enroll**; the installer intentionally rejects an existing enrollment. A successful local-source refresh does **not** itself prove Server-qualified source attestation. Recheck `system version` and keep exact-HEAD release qualification on HOLD while Source HEAD remains UNKNOWN or mismatched.
 - Check modes are distinct: `system update product -Check` checks the project-update path and `system update engine -Check` checks the Server-provided Relay Engine without applying it. `system update check-engine` is Server-only.
+- Every Remote Service has a `frpc.exe` of its own, with its own configuration (`config\services\<id>.toml`) and log (`logs\frpc-<id>.log`). Adding, changing, disabling or deleting one Remote Service, or one that cannot start, leaves the connections of the others alone. `config\frpc.toml` stays the one complete configuration that these files are made from.
+- When `drlink.cmd` itself is in use during `drlink system update product`, its replacement waits. The update then says that the launcher is not replaced yet and does not report completion; the lifecycle worker retries, and `drlink system diagnostics` shows it until it is done.
 - Stop kills only a PID whose recorded exe matches the managed `frpc.exe`.
 - Secret ACL application is fail-closed on Windows.
 - After upgrading a pre-v2.4 Windows Agent, run `drlink system synchronize` once. Existing enrolled services are promoted to canonical Remote Services with their existing public ports when the Server catalog provides an unambiguous matching Service Object. ConfigurationBundle export/apply fails closed until that convergence completes.

@@ -178,6 +178,64 @@ class _JobFixture(DispatchFixture):
         completed, _out, _err = self.wait_done(started["job_id"], principal=self.other)
         self.assertEqual(completed["state"], "DONE")
 
+    def test_a_lost_answer_leads_back_to_the_same_job(self):
+        seen = Path(self.tmp, "runs")
+        request = dict(endpoint=HOST, command="echo run >> %s; echo out; sleep 60" % seen, execution_timeout=90)
+        first = self.start(request["command"], execution_timeout=90, request_id="request-0001")
+        # The caller never saw ``first``: it only knows what it asked for.
+        is_error, again = self.call("job_start", request_id="request-0001", **request)
+        self.assertFalse(is_error, again)
+        self.assertEqual(again["job_id"], first["job_id"])
+        self.assertTrue(again["repeated_request"])
+        until = time.monotonic() + 10
+        while not base64.b64decode(again.get("stdout", {}).get("data_b64", "")) and time.monotonic() < until:
+            again = self.call("job_start", request_id="request-0001", **request)[1]
+        self.assertEqual(base64.b64decode(again["stdout"]["data_b64"]), b"out\n")
+        self.assertEqual(seen.read_text(), "run\n")
+        self.assertEqual(self._active_reservations(), 1)
+        # Not for another request, and unknown to another identity: that one gets a job of its own.
+        is_error, denied = self.call("job_start", request_id="request-0001", **dict(request, command="true"))
+        self.assertTrue(is_error)
+        self.assertIn("already used", denied["text"])
+        is_error, other = self.call("job_start", principal=self.other, request_id="request-0001",
+                                    endpoint=HOST, command="true", execution_timeout=30)
+        self.assertFalse(is_error, other)
+        self.assertNotEqual(other["job_id"], first["job_id"])
+        self.assertTrue(self.call("job_poll", principal=self.other, job_id=first["job_id"])[0])
+        # Without the right to run it there is no answer about it, and the job ends.
+        is_error, stopped = self.call("job_stop", job_id=again["job_id"])
+        self.assertFalse(is_error, stopped)
+        self.wait_done(first["job_id"])
+        v24.set_ai_access_rule(self.plane, "ops-run", enabled=False)
+        is_error, refused = self.call("job_start", request_id="request-0001", **request)
+        self.assertTrue(is_error, refused)
+        self.assertNotIn("stdout", refused)
+        self.assertEqual(seen.read_text(), "run\n")
+
+    def test_concurrent_repeats_start_one_job(self):
+        seen, answers = Path(self.tmp, "runs"), []
+        call = lambda: answers.append(self.call("job_start", endpoint=HOST, command="echo run >> %s" % seen,
+                                                execution_timeout=30, request_id="request-0002"))
+        threads = [threading.Thread(target=call) for _ in range(6)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual({answer[1].get("job_id") for answer in answers}, {answers[0][1]["job_id"]}, answers)
+        self.wait_done(answers[0][1]["job_id"])
+        self.assertEqual(seen.read_text(), "run\n")
+
+    def test_a_request_that_started_nothing_can_be_repeated(self):
+        for bad in ("short", "with space 1", "x" * 129, 12345678):
+            self.assertTrue(self.call("job_start", endpoint=HOST, command="true", request_id=bad)[0], bad)
+        with mock.patch.object(self.bridge, "_reserve_managed_job", return_value=False):
+            self.assertTrue(self.call("job_start", endpoint=HOST, command="true", request_id="request-0003")[0])
+        self.assertNotIn("repeated_request", self.start("true", execution_timeout=3600, request_id="request-0003"))
+
+    def test_accepted_input_can_be_read_back(self):
+        job = self.start("cat", execution_timeout=30)["job_id"]
+        self.assertFalse(self.call("job_input", job_id=job, data_b64=base64.b64encode(b"12345").decode())[0])
+        self.assertEqual(self.call("job_poll", job_id=job)[1]["stdin_accepted_bytes"], 5)
+        self.call("job_stop", job_id=job)
+
     def test_malformed_persisted_rule_timeout_cap_denies_without_queue_or_reservation(self):
         v24.set_ai_access_rule(self.plane, "other-run", job_timeout_seconds=15)
         self.plane.conn.execute(

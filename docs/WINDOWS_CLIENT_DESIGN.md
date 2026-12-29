@@ -40,6 +40,7 @@ Windows does **not** fork enrollment. It reuses:
 C:\ProgramData\drlink\
   bin\frpc.exe
   config\frpc.toml
+  config\services\<id>.toml   (one for each Remote Service)
   state\client-state.json
   state\client-id
   state\client-identity.key.dpapi
@@ -48,6 +49,7 @@ C:\ProgramData\drlink\
   certs\allocator-ca.crt
   logs\frpc.log
   logs\frpc.pid
+  logs\frpc-<id>.log, .pid   (one for each Remote Service)
   tools\FrpClient.ps1
   version
 ```

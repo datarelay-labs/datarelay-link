@@ -53,6 +53,8 @@ class Guided(unittest.TestCase):
         self.plane = ControlPlane(str(self.tmp))
         self.addCleanup(self.plane.close)
         v24.ensure_v2_schema(self.plane.conn)
+        # Who may connect is settled here; class WhoMayConnect has the question.
+        v24.set_policy_enforcement(self.plane, "remote", "bypassed", confirm=True)
 
     def configure(self, **values):
         self.config_file.write_text(json.dumps({
@@ -100,6 +102,17 @@ class Guided(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.assertIn("Server settings already changed before this Review", text)
         self.assertIn("Back to the menu. Server settings already changed", text)
+
+    def test_nothing_of_the_server_changes_before_it_was_confirmed(self):
+        self.configure()
+        def setup_only(io):
+            setup.prepare_publishing(self.plane, io)
+        code, text = self.go(lambda io: setup._menu(self.plane, io, "Host", [("Add", setup_only)]), ["1", DOMAIN, "n", "0"])
+        self.assertEqual((code, self.calls), (0, []), text)
+        self.assertIn("applied now, before the Review", text)
+        self.assertIn("That step changed nothing", text)
+        code, text = self.go(lambda io: setup._menu(self.plane, io, "Host", [("Add", setup_only)]), ["1", DOMAIN, "y", "0"])
+        self.assertEqual([c[1:] for c in self.calls], [("publication-domain", DOMAIN), ("web-publishing", "enabled")], text)
 
     def test_unknown_remote_service_request_is_not_reported_as_applied(self):
         client = self.host()
@@ -326,6 +339,52 @@ class Enrollment(Guided):
         self.assertFalse([c for c in self.calls if c[0] == "frp-create-client" and "--one-line" in c])
 
 
+class WhoMayConnect(Enrollment):
+    """While nobody can connect, the first publication asks; the answer counts with Apply and not before."""
+
+    def setUp(self):
+        super().setUp()
+        v24.set_policy_enforcement(self.plane, "remote", True, confirm=True)
+
+    def state(self):
+        return v24.get_access_policy(self.plane, "remote")["enforcement"]
+
+    def enroll(self, *answers):
+        return self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["1", "", *answers])
+
+    def test_the_default_lets_nobody_in_and_says_how_to_allow_a_source(self):
+        code, text = self.enroll("", "1")
+        self.assertEqual(code, 0, text)
+        self.assertIn("nobody until an Access Rule allows it: sudo drlink set remote-access <RULE>", text)
+        self.assertEqual(self.state(), "enabled")
+
+    def test_everyone_is_chosen_shown_and_stored_with_apply(self):
+        code, text = self.enroll("2", "3")
+        self.assertIn("everyone who reaches the address, for all Remote Services of this Server", text)
+        self.assertEqual(self.state(), "enabled", "cancelled in the Review")
+        code, text = self.enroll("2", "1")
+        self.assertEqual((code, self.state()), (0, "bypassed"), text)
+        code, text = self.enroll("1")
+        self.assertEqual(code, 0, "it is not asked again")
+        self.assertIn("the Remote Access Rules are bypassed", text)
+
+    def test_an_existing_policy_is_never_changed_by_a_publication(self):
+        v24.ensure_policy_mode(self.plane, "remote", "whitelist", oneshot=True)
+        code, text = self.enroll("1")
+        self.assertEqual((code, self.state()), (0, "enabled"), text)
+        self.assertIn("as the Remote Access policy says (WHITELIST)", text)
+
+    def test_adding_a_service_to_a_host_asks_as_well(self):
+        self.host()
+        code, text = self.go(lambda io: setup.run_managed_host_wizard(self.plane, MACHINE, io), ["1", "1", "2222", "", "", "2", "1", "8"])
+        self.assertEqual((code, self.state()), (0, "bypassed"), text)
+
+
+for _name in [n for n in vars(Enrollment) if n.startswith("test_")] + [n for n in vars(Guided) if n.startswith("test_")]:
+    if _name not in vars(WhoMayConnect):
+        setattr(WhoMayConnect, _name, None)  # these run once, in their own class
+
+
 class PublishOnEnrollment(Guided):
     WEB = {"name": "https", "application": "https", "local_ip": "127.0.0.1", "local_port": 443, "public_scheme": "https",
            "tls_mode": "passthrough", "hostname": "test01-https." + DOMAIN, "hostname_intent": "auto"}
@@ -367,7 +426,7 @@ class ManagedHost(Guided):
         request = self.plane.conn.execute("SELECT name,desired_json FROM managed_remote_service_requests").fetchone()
         desired = json.loads(request["desired_json"])
         self.assertEqual((request["name"], desired["service"]), ("ssh", "ssh-2222"))
-        self.assertIn("Remote Access decides", text)
+        self.assertIn("Who may connect: everyone", text)
 
     def test_web_service_gets_a_hostname_and_cancel_leaves_nothing_behind(self):
         self.host()

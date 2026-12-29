@@ -6935,22 +6935,49 @@ for raw in manifest.read_text(encoding="utf-8").splitlines():
     seen[name] = rel
     if not (root / name).is_file():
         raise SystemExit("ERROR: legacy snapshot file is missing: " + name)
+if "version" not in listed:  # it is written last
+    raise SystemExit("ERROR: legacy snapshot manifest is incomplete")
 PY
 }
 
-# A copy that is named present and is not there is a damaged snapshot, never a
-# reason to remove the installed file.
+# The restore removes what the snapshot does not have. So the manifest has to say
+# of every file that it was there, with a copy, or that it was not. Anything else
+# is a damaged snapshot, never a reason to remove an installed file.
 frp_client_upgrade_snapshot_is_complete() {
-  local backup="$1" state rel copy
-  while read -r state rel; do
-    [[ "$state" == present ]] || continue
-    copy="${backup}/files/${rel}"
-    [[ "$rel" != version ]] || copy="${backup}/version"
-    if [[ ! -f "$copy" ]]; then
-      echo "ERROR: the snapshot ${backup} has no copy of ${rel}; installed files were not changed." >&2
-      return 1
-    fi
-  done <"${backup}/manifest"
+  local backup="$1" inventory
+  inventory="$(frp_client_upgrade_destinations)" && [[ -n "$inventory" ]] || return 1
+  python3 - "$backup" "$inventory" <<'PY'
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+expected = {line.split(":", 1)[0] for line in sys.argv[2].splitlines() if line} | {"version"}
+
+
+def refuse(reason):
+    raise SystemExit("ERROR: the snapshot %s %s; installed files were not changed." % (root, reason))
+
+
+try:
+    text = (root / "manifest").read_text(encoding="utf-8")
+except (OSError, ValueError) as exc:
+    refuse("has no readable manifest (%s)" % exc)
+if not text.endswith("\n"):
+    refuse("has a manifest that ends in the middle")
+states = {}
+for line in text.splitlines():
+    state, _, rel = line.partition(" ")
+    if state not in ("present", "absent") or rel not in expected or rel in states:
+        refuse("has a manifest with an entry that cannot be used: %s" % line[:120])
+    states[rel] = state
+missing = sorted(expected - set(states))
+if missing:
+    refuse("does not say what was at %s%s" % (missing[0], " and %d more" % (len(missing) - 1) if missing[1:] else ""))
+for rel, state in states.items():
+    copy = root / "version" if rel == "version" else root / "files" / rel
+    if copy.is_symlink() or copy.is_file() != (state == "present"):
+        refuse("has no copy of %s" % rel if state == "present" else "has a copy of %s, which was not there" % rel)
+PY
 }
 
 frp_client_upgrade_restore_tools() {

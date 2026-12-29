@@ -25,6 +25,7 @@ $nextLifecycle = [DateTimeOffset]::MinValue
 $nextReceipt = [DateTimeOffset]::MinValue
 $lastLifecycle = 'NOT_TESTED'
 $lastAi = 'NOT_TESTED'
+$lastLauncher = ''
 $aiLanes = New-FrpAiLanes -Modules $modules
 # Agent process supervision: independent clock so a slow management sync cannot
 # delay restarting an unexpectedly stopped frpc. Failed restarts back off to 120s.
@@ -60,6 +61,12 @@ while ($true) {
             $nextLifecycle = $now.AddSeconds($lifecycleBackoff)
             $lifecycleBackoff = [Math]::Min(60, $lifecycleBackoff * 2)
         }
+    }
+    if ($now -ge $nextReceipt -and (Test-Path -LiteralPath (Get-FrpLauncherUpdatePath))) {
+        # A product update that ran through drlink.cmd could not replace that file itself.
+        $left = Invoke-FrpWithClientLock { Complete-FrpLauncherUpdate }
+        if ($left -is [string] -and $left -and $left -ne $lastLauncher) { Write-FrpSupervisionEvent ('launcher: ' + $left) }
+        $lastLauncher = $left
     }
     if ($changed -or $now -ge $nextReceipt) {
         Write-FrpWorkerStatus -Lifecycle $lastLifecycle -Ai $lastAi

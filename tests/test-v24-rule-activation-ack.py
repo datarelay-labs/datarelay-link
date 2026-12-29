@@ -29,6 +29,24 @@ class ActivationAcknowledgementTests(unittest.TestCase):
              mock.patch("sys.stdout", new_callable=io.StringIO):
             self.assertTrue(cli._sync_web(plane))
 
+    def test_web_sync_tells_the_changed_service_from_the_others(self):
+        plane = type("Live", (), {"root": "/"})()
+        manager = types.SimpleNamespace(WebManagerError=RuntimeError, sync=lambda: {"problems": {"svc-1": "no certificate covers this hostname"}})
+        for changed, failed in (("svc-1", True), ("svc-2", False), (None, True)):
+            with mock.patch.dict(sys.modules, {"drlink_web_manager": manager}), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertIs(cli._sync_web(plane, changed), failed)
+            self.assertIn("no certificate covers", out.getvalue())
+            self.assertEqual("Do not repeat it" in out.getvalue(), failed)
+
+    def test_a_stored_certificate_that_is_not_served_is_no_success(self):
+        import drlink_control_cli as control
+        plane = type("Live", (), {"root": "/"})()
+        for failed in (True, False):
+            with mock.patch.object(cli, "_sync_web", return_value=failed), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(control._serve_certificates(plane), int(failed))
+            self.assertEqual("not confirmed" in out.getvalue(), failed)
+
     def test_internet_ack_rejects_old_policy_generation_with_new_mtime(self):
         plane = type("Live", (), {"root": None})()
         active = subprocess.CompletedProcess(["systemctl"], 0, stdout="active\n", stderr="")

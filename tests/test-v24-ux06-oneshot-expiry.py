@@ -83,7 +83,7 @@ class RemoteInternetOneShot(OneShotExpiryBase):
         # Remote Access only: Internet Access refuses every BLACKLIST, with or without an expiry.
         def block(name, **expiry):
             v24.set_access_rule(self.plane, "remote", name, mode="blacklist", source="office",
-                                destination="lan", service="ssh", enabled=True, oneshot=True, **expiry)
+                                destination="lan", service="ssh", enabled=True, oneshot=True, confirm=True, **expiry)
 
         with self.assertRaisesRegex(ControlPlaneError, "Only a WHITELIST allow Rule can expire"):
             block("blk", expires="1h")
