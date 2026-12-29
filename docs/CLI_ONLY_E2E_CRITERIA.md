@@ -55,7 +55,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | O-002.01 | fresh enrollment and launcher |
 | O-002.02 | real identity and traffic |
 | O-002.03 | invalid reuse retry variants |
-| O-002.04 | Zero-Touch options: SSH account and port, Windows RDP readiness, customer proxy without and with login (see finish-first runbook) |
+| O-002.04 | Zero-Touch options: SSH port, with a login as an OS account of the Host after enrollment, Windows RDP readiness, customer proxy without and with login (see finish-first runbook) |
 | O-003.01 | manual and bulk enrollment |
 | O-003.02 | capacity and unique material |
 | O-003.03 | revoke expiry and recovery |

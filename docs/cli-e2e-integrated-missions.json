@@ -350,7 +350,7 @@
   "O-002.01": {"title": "fresh enrollment and launcher", "scenario": "O-002", "step": "J1.02", "shared_proof_from": [], "platform_spec": "P", "fixtures": [], "legacy_lock": "S"},
   "O-002.02": {"title": "real identity and traffic", "scenario": "O-002", "step": "J1.02", "shared_proof_from": [], "platform_spec": "P", "fixtures": [], "legacy_lock": "S"},
   "O-002.03": {"title": "invalid reuse retry variants", "scenario": "O-002", "step": "J1.02", "shared_proof_from": [], "platform_spec": "P", "fixtures": [], "legacy_lock": "S"},
-  "O-002.04": {"title": "Zero-Touch options: SSH account and port, Windows RDP readiness, customer proxy without and with login (see finish-first runbook)", "scenario": "O-002", "step": "J1.02", "shared_proof_from": [], "platform_spec": "w,l", "fixtures": ["proxy"], "legacy_lock": "S"},
+  "O-002.04": {"title": "Zero-Touch options: SSH port, with a login as an OS account of the Host after enrollment, Windows RDP readiness, customer proxy without and with login (see finish-first runbook)", "scenario": "O-002", "step": "J1.02", "shared_proof_from": [], "platform_spec": "w,l", "fixtures": ["proxy"], "legacy_lock": "S"},
   "O-003.01": {"title": "manual and bulk enrollment", "scenario": "O-003", "step": "J1.03", "shared_proof_from": [], "platform_spec": "l,w", "fixtures": [], "legacy_lock": "EN"},
   "O-003.02": {"title": "capacity and unique material", "scenario": "O-003", "step": "J1.03", "shared_proof_from": ["A-012"], "platform_spec": "-", "fixtures": [], "legacy_lock": "EN"},
   "O-003.03": {"title": "revoke expiry and recovery", "scenario": "O-003", "step": "J1.03", "shared_proof_from": ["A-012"], "platform_spec": "l,w", "fixtures": [], "legacy_lock": "EN"},

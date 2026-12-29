@@ -14,9 +14,12 @@ umask 022
 
 work="$(mktemp -d)"
 made=()
+joined=0
 cleanup() {
   local name
   rm -rf "$work"
+  # Exactly what this script added. An account or a membership that the host had before stays.
+  if [[ "$joined" == 1 ]]; then gpasswd -d drlink-egress drlink-run >/dev/null 2>&1 || true; fi
   for name in ${made[@]+"${made[@]}"}; do userdel "$name" 2>/dev/null || true; done
   for name in ${made[@]+"${made[@]}"}; do groupdel "$name" 2>/dev/null || true; done
 }
@@ -41,10 +44,18 @@ export DRLINK_REQUIRE_LIVE_ACCOUNT_TEST=1 PYTHONDONTWRITEBYTECODE=1
 
 # The egress tests need this service account. They check the rights of drlink-egress itself,
 # so the shared groups drlink-state and drlink-run are not made here.
-id drlink-egress >/dev/null 2>&1 ||
+if ! id drlink-egress >/dev/null 2>&1; then
+  made+=(drlink-egress)
   useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin drlink-egress
-getent group drlink-run >/dev/null 2>&1 || groupadd --system drlink-run
-usermod -a -G drlink-run drlink-egress
+fi
+if ! getent group drlink-run >/dev/null 2>&1; then
+  made+=(drlink-run)
+  groupadd --system drlink-run
+fi
+if ! id -nG drlink-egress | tr ' ' '\n' | grep -qx drlink-run; then
+  joined=1
+  usermod -a -G drlink-run drlink-egress
+fi
 
 failed=0
 for name in web-relay-dataplane mcp-server-full-control v24-managed-host-long-jobs v24-real-managed-host-executor \

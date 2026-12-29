@@ -442,7 +442,14 @@ def scope_out(root, sid, decision, evidence):
 # --- trace, checks and the second pass ----------------------------------------------------
 @cli.serialized
 def trace(root):
-    """Command trace of A-016 from the proofs: one row for each form, and for each AI scenario its own Server commands."""
+    """Write the command trace of A-016."""
+    out, gaps = trace_rows(root)
+    write_table(cli.safe_root(root) / "ledger/cli-command-traceability.tsv", TRACE_FIELDS, out)
+    return {"rows": len(out), "incomplete": len(gaps), "first": gaps[:10]}
+
+
+def trace_rows(root):
+    """The command trace that the proofs show: one row for each form, and for each AI scenario its own Server commands."""
     rows = {r["SCENARIO_ID"]: r for r in derive(root)}
     forms, book = companion.read(root), read_ai(root)
     cache, merged = {}, {}
@@ -494,8 +501,7 @@ def trace(root):
             ";".join(ai[:6]) if needs_ai else "", "" if needs_ai else "Direct CLI scenario without AI Identity, AI Access, OAuth or MCP"))))
         if direct != "PASS" or not item["found"] or retained == "NOT_RUN":
             gaps.append("%s [%s]" % (text, sid))
-    write_table(cli.safe_root(root) / "ledger/cli-command-traceability.tsv", TRACE_FIELDS, out)
-    return {"rows": len(out), "incomplete": len(gaps), "first": gaps[:10]}
+    return out, gaps
 
 
 def gate():
@@ -515,6 +521,15 @@ def verify(root):
     shown = git("show", meta["source_head"] + ":docs/FULL_USER_E2E_SCENARIOS.md")
     if shown.returncode or hashlib.sha256(shown.stdout).hexdigest() != meta["contract_sha256"]:
         problems.append("the candidate does not contain the contract of this run")
+    trace_path = folder / "cli-command-traceability.tsv"
+    written, shown_rows = read_table(trace_path, TRACE_FIELDS) if trace_path.is_file() else None, trace_rows(root)[0]
+    # A person may add how a command was found where no proof says it. Everything else is what the proofs show.
+    if written is not None and len(written) == len(shown_rows):
+        written = [dict(row, DISCOVERY_SOURCE=row["DISCOVERY_SOURCE"] if own["DISCOVERY_SOURCE"] else "")
+                   for row, own in zip(written, shown_rows)]
+    if written != shown_rows:
+        problems.append("cli-command-traceability.tsv is not what the proofs show; run trace")
+    problems += broken_receipts(root)
     with life.transaction(root, audit=True) as (state, _):
         problems += ["open lease or suspended work: " + s for s in sorted(set(state["sessions"]) | set(state.get("suspended", {})))]
         problems += ["cleanup not proven: " + a for a in sorted(state["quarantine"])]
@@ -533,6 +548,39 @@ def verify(root):
             "problems": len(problems), "first": problems[:25], **record,
             "numeric_not_qualified": [r["SCENARIO_ID"] for r in rows if r["BLOCK_REASON"] == NUMERIC],
             "not_decided_here": "Reviewer reads the evidence; scripts/check-pre-release-exhaustive-gates.py decides"}
+
+
+def used_proofs(root):
+    """Name -> recorded digest of every proof that a PASS of this run rests on."""
+    book, plan, forms = read_ai(root), cli.read_criteria(root), companion.read(root)
+    used = [*book["attempts"], *forms["attempts"], *[a for v in plan["results"].values() for a in v.get("attempts", [])],
+            *[c for cells in forms["results"].values() for c in cells.values() if isinstance(c, dict)]]
+    return {a["evidence"]: a["receipt_sha256"] for a in used if a.get("result") == "PASS" and a.get("evidence")}
+
+
+def broken_receipts(root):
+    """Proofs, or outputs that they name, that are missing or no longer what was recorded."""
+    problems = []
+    for name, digest in sorted(used_proofs(root).items()):
+        try:
+            if life.evidence(root, name)["sha256"] != digest:
+                raise ValueError("it changed after it was used")
+            proof = json.loads((cli.safe_root(root) / name).read_text(encoding="utf-8"))
+            for part in [*proof.get("steps", []), *proof.get("calls", [])]:
+                if life.evidence(root, part["output"])["sha256"] != part["sha256"]:
+                    raise ValueError("the output %s changed" % part["output"])
+        except (ValueError, OSError, KeyError) as exc:
+            problems.append("proof %s: %s" % (name, exc))
+    return problems
+
+
+def actions(root):
+    """Every command of a run with the host and the moment at which it was typed. Two runs cannot have one in common."""
+    found = set()
+    for name in used_proofs(root):
+        proof = json.loads((cli.safe_root(root) / name).read_text(encoding="utf-8"))
+        found |= {(s["on"], s["typed"], s["utc"], s.get("key", "")) for s in proof.get("steps", []) if s.get("utc")}
+    return found
 
 
 def receipts(root):
@@ -554,6 +602,9 @@ def pair(first, second):
     same = receipts(first) & receipts(second)
     if same:
         problems.append("%d proofs or log rows are used in both runs" % len(same))
+    copied = actions(first) & actions(second)
+    if copied:
+        problems.append("%d actions of the first run are shown again as the second run, first: %s" % (len(copied), " ".join(sorted(copied)[0][:3])))
     for root in (first, second):
         report = verify(root)
         if not report["ledgers_ready_for_release_gate"]:

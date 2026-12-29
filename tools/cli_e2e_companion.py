@@ -356,13 +356,17 @@ def probe(root, scenario, alias, name, installed_head, limit=40, again=False):
         return {"open": 0, "review": waiting}
     with life.transaction(root) as (state, _):
         busy = len(state["sessions"]) > 1
+    proofs.require_lease(root, scenario, [alias])
     start, number, tabs = life.now(), 1, []
     steps = [proofs.run_step(root, alias, "system version", folder, number)]
     if not installed_head or installed_head not in (life.safe_root(root) / steps[0]["output"]).read_text(encoding="utf-8"):
         raise ValueError("the host runs another Source HEAD; read its 'system version'")
     lines = [line for _, row, _ in open_rows for line in proofs.probe_lines(row, commands)]
     with concurrent.futures.ThreadPoolExecutor(execution.PROBE_SESSIONS) as pool:
-        steps += pool.map(lambda job: proofs.run_step(root, alias, job[1], folder, job[0]), enumerate(lines, number + 1))
+        def typed(job):
+            proofs.require_lease(root, scenario, [alias])
+            return proofs.run_step(root, alias, job[1], folder, job[0])
+        steps += pool.map(typed, enumerate(lines, number + 1))
     number += len(lines)
     tabs += [row["path"] for _, row, _ in open_rows if row["kind"] == "help"]
     if tabs:

@@ -54,6 +54,16 @@ class RetroDetectionReportTests(unittest.TestCase):
         result["output"] = "sh: helper: command not found\nFAIL: test_one (Example)\nFAIL: test_two (Example)"
         self.assertEqual(retro_detect.classify_failure(result, expect), "INVARIANT")
 
+    def test_a_failure_is_known_by_its_class_and_by_its_reason(self):
+        expect = "FAIL: Example.test_one"
+        line = "=" * 70 + "\nFAIL: test_one (%s)\n" + "-" * 70 + "\nTraceback (most recent call last):\n  File \"x\", line 1\n    run('/no/such')\nAssertionError: %s\n\n"
+        for name, reason, result in (("__main__.Example.test_one", "1 != 2", "INVARIANT"), ("__main__.Example", "1 != 2", "INVARIANT"),
+                                     ("__main__.Other.test_one", "1 != 2", "UNEXPECTED_FAILURE"), ("__main__.BigExample.test_one", "1 != 2", "UNEXPECTED_FAILURE"),
+                                     ("__main__.Example.test_one", "127 != 0 : sh: tool: command not found", "VERIFIER_UNUSABLE")):
+            with self.subTest(name=name, reason=reason):
+                found = {"kind": "FAILED", "output": line % (name, reason)}
+                self.assertEqual(retro_detect.classify_failure(found, expect), result)
+
     def test_the_output_of_every_failed_verifier_is_kept(self):
         with tempfile.TemporaryDirectory() as tmp:
             for name in ("one", "two"):

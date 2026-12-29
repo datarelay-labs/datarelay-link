@@ -213,6 +213,9 @@ def reading(root, step):
             "output": step["output"], "sha256": life.evidence(root, step["output"])["sha256"]}
 
 
+CHANGES_PRODUCT = re.compile(r"system (update (product|engine|rollback)|restore|uninstall)\b(?!.*(--check|-check))", re.I)
+
+
 def is_version(step):
     return step["exit"] == 0 and step.get("key") != "tab" and words(step["typed"])[:2] == ["system", "version"] and "?" not in step["typed"]
 
@@ -237,6 +240,10 @@ def check_identity(root, proof, inventory):
             raise ValueError("no 'system version' of this host in this run yet, use 'identity': " + alias)
         if life.evidence(root, got["output"])["sha256"] != got["sha256"]:
             raise ValueError("the version output of a host changed: " + alias)
+        changed = [s["utc"] for s in proof["steps"] if s["on"] == alias and s.get("utc") and s["exit"] == 0 and not typed_only(s)
+                   and CHANGES_PRODUCT.match(" ".join(words(s["typed"])))]
+        if changed and when(got["utc"]) < max(when(u) for u in changed):
+            raise ValueError("the action changed the installed product of %s; read its 'system version' again after that" % alias)
         if role_conflict(hosts[alias], got):
             raise ValueError(role_conflict(hosts[alias], got))
         if got["head"] != proof["installed_head"] and not (got["head"] == "none" and alias not in typed_on):
@@ -372,6 +379,20 @@ def in_order(wanted, have):
     return all(w in rest for w in wanted)
 
 
+def is_answer(text, code):
+    """The saved output of a --json command is one object of the form in CLI_REFERENCE.md, and it says what the exit code says."""
+    body = "\n".join(line for line in text.splitlines() if not line.startswith("$ drlink ") and not re.fullmatch(r"\[exit \d+\]", line))
+    try:
+        data = json.loads(body[body.index("{"):body.rindex("}") + 1])
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or data.get("schema") != "drlink.cli/v1" or data.get("exit_code") != code:
+        return False
+    if code == 0:
+        return data.get("ok") is True and data.get("error") is None and data.get("data") is not None
+    return data.get("ok") is False and data.get("data") is None and bool((data.get("error") or {}).get("code"))
+
+
 def form_shown(row, steps):
     """True when these steps of one host really show the planned form."""
     path, kind, text = row["path"].split(), row["kind"], row["form"]
@@ -385,7 +406,10 @@ def form_shown(row, steps):
         need = [t for t in re.sub(r"[\[\]|]", " ", re.sub(r"<[^>]*>", " ", body)).replace(",", " ").split() if t in KEYWORDS]
         return any(in_order(need, " ".join(w[len(path):]).replace(",", " ").split()) for w, s in done)
     if kind == "json":
-        return any("--json" in w for w, s in done) and any("--json" in w for w, s in used if s["exit"] != 0)
+        # Both answers have to be JSON of the documented shape, not just any output of a command that got --json.
+        shown = [s for w, s in used if "--json" in w]
+        return any(s["exit"] == 0 and is_answer(s.get("text", ""), 0) for s in shown) and any(
+            s["exit"] != 0 and is_answer(s.get("text", ""), s["exit"]) for s in shown)
     if kind == "confirm":
         answers = {s.get("answer") for _, s in used}
         if "default No" in text:
@@ -395,7 +419,12 @@ def form_shown(row, steps):
             return any(s["exit"] != 0 for s in yes)
         return any(s["exit"] == 0 for s in yes) and "environment" in answers
     if kind == "help":
-        answered = [w for w, s in mine if s["exit"] == 0 and s.get("key") != "tab"]
+        # Help that says nothing about this command is no help for it.
+        def about(text):
+            body = "\n".join(line for line in text.splitlines() if not line.startswith("$ drlink "))
+            return path[-1].lower() in body.lower()
+
+        answered = [w for w, s in mine if s["exit"] == 0 and s.get("key") != "tab" and about(s.get("text", ""))]
         return (["help", *path] in answered and [*path, "?"] in answered
                 and any(w[:len(path)] == path and s.get("key") == "tab" and s.get("text", "").strip() not in {"", "[no output]"}
                         for w, s in mine))
@@ -453,6 +482,32 @@ def transport(row, typed):
     else:
         line = "PATH=$PATH:/usr/local/bin; sudo -n drlink " + " ".join(shlex.quote(w) for w in words(typed))
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR", row["ssh_alias"], line]
+
+
+def require_lease(root, scenario, aliases):
+    """Before anything is typed: the scenario is open and holds every host that the action touches."""
+    entry = life.active(root, scenario)
+    if entry is None:
+        raise ValueError("begin the scenario before its first action; nothing was typed")
+    if entry.get("observe_only"):
+        raise ValueError("an observation-only lease types nothing")
+    missing = [a for a in dict.fromkeys(aliases) if not any(b is None for _, b in life.held(entry, a))]
+    if missing:
+        raise ValueError("not leased to %s now, nothing was typed: %s" % (scenario, ", ".join(missing)))
+    return entry
+
+
+def run_action(root, draft, folder):
+    """Type the steps of a draft. The lease is checked before each one, for it can end in the middle."""
+    hosts = [s["on"] for s in draft["steps"]] + list(draft.get("observed", {}))
+    require_lease(root, draft["scenario"], hosts)
+    steps = []
+    for number, step in enumerate(draft["steps"], 1):
+        if "output" not in step:
+            require_lease(root, draft["scenario"], [step["on"]])
+            step = dict({k: v for k, v in step.items() if k not in ("on", "typed")}, **run_step(root, step["on"], step["typed"], folder, number))
+        steps.append(step)
+    return steps
 
 
 def run_step(root, alias, typed, folder, number, *, timeout=120):
@@ -571,8 +626,7 @@ def main():
             draft = json.loads(a.draft.read_text(encoding="utf-8"))
             if a.action == "run":
                 folder = str(Path(a.proof).with_suffix(""))
-                draft["steps"] = [run_step(a.run_root, s["on"], s["typed"], folder, n) if "output" not in s else s
-                                  for n, s in enumerate(draft["steps"], 1)]
+                draft["steps"] = run_action(a.run_root, draft, folder)
                 draft["started_utc"] = draft["steps"][0]["utc"]
                 draft["ended_utc"] = life.now()
             out = save(a.run_root, a.proof, draft)

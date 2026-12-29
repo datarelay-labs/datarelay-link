@@ -209,8 +209,8 @@ class ProofTest(Run):
         wrong = "\nRemote Access policy is managed on the DRLink Server.\nNo changes were applied.\nRun this command on the DRLink Server."
         p = self.proof("O-012", [
             ("ubuntu", "drlink set remote-access zz", 1, wrong), ("ubuntu", "sudo drlink show status", 0), ("ubuntu", "show status zz", 2),
-            ("macos", "set remote-access zz", 0, wrong), ("macos", "show status --json", 0), ("server", "help show status", 0),
-            ("server", "show status ?", 0), ("server", "show status", 0, "x", {"key": "tab"})],
+            ("macos", "set remote-access zz", 0, wrong), ("macos", "show status --json", 0), ("server", "help show status", 0, "show status: what runs"),
+            ("server", "show status ?", 0, "show status [--json]"), ("server", "show status", 0, "x", {"key": "tab"})],
             {"ubuntu": "refused with the place", "macos": "answered as written"}, repeat=("read", 1))
         got = companion.apply(self.root, p, [])["forms"]
         role = fid("set remote-access on the wrong role: exit code 1 and where to run it")
@@ -225,6 +225,70 @@ class ProofTest(Run):
         self.assertFalse([f for f in got if f.startswith("system.")])
         with self.assertRaisesRegex(ValueError, "do not show the form"):
             companion.record(self.root, fid("show agent"), "O-012", result="PASS", target="ubuntu", installed_head=HEAD, command="show agent", evidence=p)
+
+    def test_an_exit_code_alone_shows_no_json_and_no_help(self):
+        rows = companion.variants()
+        row = lambda text: next(v for v in rows.values() if v["form"] == text)
+        step = lambda typed, code, text, **k: dict(on="s", typed=typed, exit=code, output="", text=text, **k)
+        good = '{"schema": "drlink.cli/v1", "exit_code": 0, "ok": true, "data": {"a": 1}, "error": null}'
+        no = '{"schema": "drlink.cli/v1", "exit_code": 2, "ok": false, "data": null, "error": {"code": "USAGE", "message": "m"}}'
+        json_form = row("show status --json: answer, and refusal with the same form")
+
+        def shown(answer, refusal):
+            return proofs.form_shown(json_form, [step("show status --json", 0, answer), step("show status --zz --json", 2, refusal)])
+        self.assertTrue(shown("$ drlink show status --json\n" + good + "\n[exit 0]\n", no))
+        for answer, refusal in (("Server : Active", no), (good, "unknown option"), (good, good), (no, no), ("{}", no),
+                                (good.replace('{"a": 1}', "null"), no), (good.replace("v1", "v9"), no)):
+            with self.subTest(answer=answer, refusal=refusal):
+                self.assertFalse(shown(answer, refusal))
+        help_form = row("show status ?, help and Tab show the form and change nothing")
+
+        def helped(text):
+            return proofs.form_shown(help_form, [step("help show status", 0, text), step("show status ?", 0, text),
+                                                 step("show status", 0, "show status", key="tab")])
+        self.assertTrue(helped("show status   what runs here"))
+        self.assertFalse(helped("$ drlink help show status\nAn internal error occurred.\n[exit 0]"))
+
+    def test_a_version_read_before_the_product_was_changed_does_not_count(self):
+        step = lambda typed, utc: {"on": "ubuntu", "typed": typed, "exit": 0, "utc": utc}
+        at = "2026-12-25T00:0%d:00+00:00"
+        reading = {"on": "ubuntu", "head": HEAD, "role": "agent", "utc": at % 1, "output": "clean.txt",
+                   "sha256": life.evidence(self.root, "clean.txt")["sha256"]}
+        proof = {"steps": [step("system update product", at % 2)], "observed": {"ubuntu": "x"}, "ended_utc": at % 5, "installed_head": HEAD}
+        for readings_, message in (([reading], "read its 'system version' again"), ([reading, dict(reading, utc=at % 3)], None)):
+            with patch.object(proofs, "readings", lambda root: readings_):
+                if message:
+                    with self.assertRaisesRegex(ValueError, message):
+                        proofs.check_identity(self.root, proof, ESTATE["hosts"])
+                else:
+                    proofs.check_identity(self.root, proof, ESTATE["hosts"])
+        with patch.object(proofs, "readings", lambda root: [reading]):
+            proofs.check_identity(self.root, dict(proof, steps=[step("system update product --check", at % 2)]), ESTATE["hosts"])
+
+    def test_nothing_is_typed_without_the_lease_of_that_host(self):
+        def never(*a, **k):
+            raise AssertionError("a command was typed")
+        draft = {"scenario": "U-001", "steps": [{"on": "ubuntu", "typed": "show status"}], "observed": {"ubuntu": "it answered"}}
+        with patch.object(proofs.subprocess, "run", never), patch.object(proofs.subprocess, "Popen", never):
+            with self.assertRaisesRegex(ValueError, "begin the scenario"):
+                proofs.run_action(self.root, draft, "x")
+            with self.assertRaisesRegex(ValueError, "begin the scenario"):
+                companion.probe(self.root, "U-001", "ubuntu", "probe.json", HEAD)
+            life.begin(self.root, "U-001", ["server", "ubuntu"], "ssh")
+            for wrong in (dict(draft, steps=[{"on": "windows", "typed": "show status"}]), dict(draft, observed={"windows": "it answered"})):
+                with self.assertRaisesRegex(ValueError, "nothing was typed: windows"):
+                    proofs.run_action(self.root, wrong, "x")
+            with self.assertRaisesRegex(ValueError, "nothing was typed: windows"):
+                companion.probe(self.root, "U-001", "windows", "probe.json", HEAD)
+        typed = []
+
+        def ends(root, alias, *a, **k):
+            typed.append(alias)
+            life.suspend(self.root, "U-001", "the lease ends in the middle", "DONE", "clean.txt")
+            return {"on": alias, "typed": "show status", "exit": 0, "output": "clean.txt", "utc": self.clock()}
+        with patch.object(proofs, "run_step", ends), self.assertRaisesRegex(ValueError, "nothing was typed"):
+            proofs.run_action(self.root, dict(draft, steps=draft["steps"] * 2), "x")
+        self.assertEqual(typed, ["ubuntu"])
 
     def test_options_and_confirmations_need_their_own_words(self):
         rows = companion.variants()
@@ -347,14 +411,16 @@ ROLE, READS = "agent", ("show status", "help show status", "show status ?", "sho
 if line.startswith("set ") or line.startswith("unset "):
     print("Managed on the DRLink Server.\nRun this command on the DRLink Server."); sys.exit(1)
 if line == "system version": print("Source HEAD: " + "a" * 40); sys.exit(0)
-if line in READS: print("answer Token: abc123"); sys.exit(0)
+def answer(code): return '{"schema": "drlink.cli/v1", "exit_code": %d, "ok": %s, "data": %s, "error": %s}' % (
+    (0, "true", "{}", "null") if code == 0 else (code, "false", "null", '{"code": "USAGE", "message": "m"}'))
+if line in READS: print(answer(0) if "--json" in line else "answer Token: abc123"); sys.exit(0)
 if not line:
     sys.stdout.write("drlink> "); sys.stdout.flush()
     for row in sys.stdin:
         if row.strip().endswith("exit"): break
         sys.stdout.write("show status\ndrlink> "); sys.stdout.flush()
     sys.exit(0)
-print("unexpected argument"); sys.exit(2)
+print(answer(2) if "--json" in line else "unexpected argument"); sys.exit(2)
 '''
 
 

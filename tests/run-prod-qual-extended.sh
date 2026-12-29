@@ -489,57 +489,65 @@ PY
     set -uo pipefail
   fi
 
+  # The refused name occurs once in the whole log, so its row tells which source this very Windows host has. Only
+  # allowed rows of that source count: another host of the fleet asks for example.com as well.
+  local windows_mark wrc=255
+  windows_mark="windows-$(date +%s)-$RANDOM.drlink-e2e.invalid"
   set +e
   if [[ -n "$PQ_WINDOWS" ]]; then
-    pq_ssh "$PQ_WINDOWS" "cmd.exe /V:OFF /C \"set http_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set https_proxy=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTP_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& set HTTPS_PROXY=http://${SERVER_IP}:${EGRESS_PORT}&& echo PROXY_CONFIGURATION_VERIFIED=PASS&& curl.exe -sS -o NUL -w %{http_code} --max-time 25 http://example.com/\"" >"$OUT/extended/egress-windows.log" 2>&1
-    local wrc=$?
+    local windows_curl="curl.exe -sS -o NUL --max-time 25 -x http://${SERVER_IP}:${EGRESS_PORT}"
+    pq_ssh "$PQ_WINDOWS" "cmd.exe /V:OFF /C \"$windows_curl -w denied=%{http_code}; http://$windows_mark/& $windows_curl -w http=%{http_code}; http://example.com/& $windows_curl -w https=%{http_code}; https://example.com/\"" >"$OUT/extended/egress-windows.log" 2>&1
+    wrc=$?
   else
-    local wrc=255
     printf "No assigned Windows fixture\n" >"$OUT/extended/egress-windows.log"
   fi
-  set -uo pipefail
-
-  if [[ "$wrc" -eq 0 && "$windows_audit_snapshot_rc" -eq 0 && "$windows_audit_start" =~ ^[0-9]+$ ]]; then
-    set +e
-    pq_ssh "$SERVER" "sudo python3 - '$windows_audit_start' '$audit_log_path_b64'" >"$OUT/extended/egress-windows-audit.jsonl" 2>"$OUT/extended/egress-windows-audit.err" <<'PY'
+  if [[ "$wrc" -ne 255 && "$windows_audit_snapshot_rc" -eq 0 && "$windows_audit_start" =~ ^[0-9]+$ ]]; then
+    sleep 3
+    pq_ssh "$SERVER" "sudo python3 - '$windows_audit_start' '$audit_log_path_b64' '$windows_mark'" >"$OUT/extended/egress-windows-audit.jsonl" 2>"$OUT/extended/egress-windows-audit.err" <<'PY'
 import base64
 import json
 import sys
 from pathlib import Path
 
-start = int(sys.argv[1])
+start, mark = int(sys.argv[1]), sys.argv[3].lower()
 path = Path(base64.urlsafe_b64decode(sys.argv[2].encode("ascii")).decode("utf-8"))
+rows = []
 for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[start:]:
     try:
-        record = json.loads(line)
+        rows.append(json.loads(line))
     except json.JSONDecodeError:
         continue
-    if (
-        str(record.get("hostname") or "").lower() == "example.com"
-        and str(record.get("decision") or "").upper() == "ALLOW"
-        and str(record.get("source_ip") or "").strip()
-    ):
-        print(json.dumps(record, sort_keys=True, separators=(",", ":")))
-        raise SystemExit(0)
-raise SystemExit("missing fresh Windows proxy traversal audit record")
+
+
+def of(name, decision):
+    return [r for r in rows if str(r.get("hostname") or "").lower().rstrip(".") == name
+            and str(r.get("decision") or "").upper() == decision and str(r.get("source_ip") or "").strip()]
+
+
+denied = of(mark, "DENY")
+if len(denied) != 1:
+    raise SystemExit("the refused request of the Windows host has %d rows in the log" % len(denied))
+source = denied[0]["source_ip"]
+allowed = [r for r in of("example.com", "ALLOW") if r["source_ip"] == source]
+for row in denied + allowed:
+    print(json.dumps(row, sort_keys=True, separators=(",", ":")))
+if len(allowed) < 2:
+    raise SystemExit("%d of 2 allowed requests of the Windows host %s are in the log" % (len(allowed), source))
 PY
     windows_audit_rc=$?
-    set -uo pipefail
   fi
+  set -uo pipefail
 
-  if [[ "$wrc" -eq 0 && "$windows_audit_rc" -eq 0 ]] \
-    && grep -q "PROXY_CONFIGURATION_VERIFIED=PASS" "$OUT/extended/egress-windows.log" \
-    && grep -q "200" "$OUT/extended/egress-windows.log"; then
-    pq_note "INTERNET_OS_windows=PASS"
+  if [[ "$wrc" -eq 255 ]]; then
+    # Nothing was asked, so nothing is known about the product.
+    pq_note "INTERNET_OS_windows=BLOCKED the Windows host was not reached"
+    fails=$((fails + 1))
+  elif [[ "$windows_audit_rc" -eq 0 ]] && grep -q 'denied=403;' "$OUT/extended/egress-windows.log" \
+    && grep -Eq '(^|[^s])http=200;' "$OUT/extended/egress-windows.log" && grep -q 'https=200;' "$OUT/extended/egress-windows.log"; then
+    pq_note "INTERNET_OS_windows=PASS http, https and a refusal of this host"
     pq_note "WINDOWS_PROXY_APPLICATION_PATH=PASS audit_start=$windows_audit_start"
-  elif [[ "$wrc" -eq 0 && "$windows_audit_rc" -ne 0 ]]; then
-    pq_note "INTERNET_OS_windows=FAIL proxy traversal audit missing"
-    fails=$((fails + 1))
-  elif grep -Eq "403|000|502|curl" "$OUT/extended/egress-windows.log"; then
-    pq_note "INTERNET_OS_windows=FAIL"
-    fails=$((fails + 1))
   else
-    pq_note "INTERNET_OS_windows=BLOCKED"
+    pq_note "INTERNET_OS_windows=FAIL $(tr -d '\r\n' <"$OUT/extended/egress-windows.log" | tail -c 160) audit_rc=$windows_audit_rc"
     fails=$((fails + 1))
   fi
 

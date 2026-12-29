@@ -396,6 +396,17 @@ class Campaign(unittest.TestCase):
                 self.assertTrue(report["ledgers_ready_for_release_gate"])
             self.assertEqual(joint.pair(self.root, second)["problems"], [])
             self.assertIn("name the PASS1 directory first", joint.pair(second, self.root)["problems"][0])
+            # The same work under another proof name is still the same work.
+            with patch.object(joint, "actions", lambda root: {("server", "show status", "2026-12-25T00:00:00+00:00", "")}):
+                self.assertIn("1 actions of the first run are shown again as the second run, first: server show status",
+                              joint.pair(self.root, second)["problems"][0])
+            trace = second / "ledger/cli-command-traceability.tsv"
+            kept = trace.read_bytes()
+            rows = joint.read_table(trace, joint.TRACE_FIELDS)
+            rows[0]["DIRECT_EVIDENCE"] = "another.json"
+            joint.write_table(trace, joint.TRACE_FIELDS, rows)
+            self.assertIn("cli-command-traceability.tsv is not what the proofs show; run trace", joint.verify(second)["first"])
+            trace.write_bytes(kept)
             with patch.object(joint, "receipts", lambda root: {"same"}):
                 self.assertIn("1 proofs or log rows are used in both runs", joint.pair(self.root, second)["problems"])
 

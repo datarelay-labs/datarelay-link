@@ -237,7 +237,33 @@ pq_gate_from_all_rcs() {
 # FILE holds `drlink show managed-host ID`.
 pq_managed_host_is_online() {
   local host_id="$1" file="$2"
-  [[ -n "$host_id" ]] && grep -Eiq '^[[:space:]]*(Status|Connection|Agent)[[:space:]]*:[[:space:]]*(ONLINE|CONNECTED)\b' "$file"
+  [[ -n "$host_id" ]] && grep -Eiq "^[[:space:]]*Host ID[[:space:]]*:[[:space:]]*${host_id}([^0-9a-zA-Z]|\$)" "$file" &&
+    grep -Eiq '^[[:space:]]*(Status|Connection|Agent)[[:space:]]*:[[:space:]]*(ONLINE|CONNECTED)\b' "$file"
+}
+
+# FILE holds `drlink show managed-hosts --json`; DIR has the client-mid.txt of every enrolled host of this run.
+# Each of them has to be online. One host that answers says nothing about the others.
+pq_fleet_is_online() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+from pathlib import Path
+wanted = {p.read_text().strip() for p in Path(sys.argv[1]).glob("*/client-mid.txt")} - {""}
+try:
+    text = Path(sys.argv[2]).read_text(encoding="utf-8")
+    hosts = json.loads(text[text.index("{"):text.rindex("}") + 1])["data"]
+    online = {h["id"] for h in hosts if str(h["status"]).upper() in ("ONLINE", "CONNECTED")}
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    raise SystemExit("the list of Managed Hosts cannot be read: %s" % exc)
+missing = sorted(m for m in wanted if m not in online)
+print("fleet: %d hosts, %d online" % (len(wanted), len(wanted) - len(missing)))
+if not wanted or missing:
+    raise SystemExit("not online: " + (", ".join(missing) or "this run enrolled no host"))
+PY
+}
+
+# At least one client of the matrix was rebooted itself, and none of them failed.
+pq_client_reboots_passed() {
+  [[ -f "$1" ]] && awk -F '\t' '$1 != "PLATFORM" && $5 == "PASS" {ok=1} $1 != "PLATFORM" && $5 == "FAIL" {bad=1} END {exit !(ok && !bad)}' "$1"
 }
 
 pq_check_resource_bounds() {
@@ -294,15 +320,22 @@ pq_record_head_unchanged() {
 pq_record_reboot_recovery() {
   local evidence_dir="$1" recovery_status=""
   local recovery_file="$evidence_dir/fleet-reboot-recovery.env"
-  local clients_file="$evidence_dir/fleet-after-reboot.txt"
+  local clients_file="$evidence_dir/fleet-after-reboot.json" rc=0
   if [[ -f "$recovery_file" ]]; then
     recovery_status="$(grep -E '^FLEET_REBOOT_RECOVERY=' "$recovery_file" | tail -n1 | cut -d= -f2-)"
   fi
-  if [[ "$recovery_status" == PASS && -f "$clients_file" ]] && grep -qi ONLINE "$clients_file"; then
+  if [[ "$recovery_status" == PASS && -f "$clients_file" ]]; then
     pq_gate SERVER_REBOOT_RECOVERY PASS
-    pq_gate CLIENT_RESTART_RECOVERY PASS
-    pq_gate RECONNECT_STORM PASS
-    return 0
+    # The reboot of the Server makes all of them connect again. That a client survives its own is another proof.
+    if pq_fleet_is_online "$evidence_dir" "$clients_file"; then pq_gate RECONNECT_STORM PASS; else pq_gate RECONNECT_STORM FAIL; rc=1; fi
+    if pq_client_reboots_passed "$evidence_dir/matrix.tsv"; then
+      pq_gate CLIENT_RESTART_RECOVERY PASS
+    elif grep -q $'\tFAIL' "$evidence_dir/matrix.tsv" 2>/dev/null; then
+      pq_gate CLIENT_RESTART_RECOVERY FAIL; rc=1
+    else
+      pq_gate CLIENT_RESTART_RECOVERY NOT_RUN; rc=1
+    fi
+    return "$rc"
   fi
   pq_note "matrix reboot recovery evidence missing/failed (status=${recovery_status:-absent})"
   pq_gate SERVER_REBOOT_RECOVERY FAIL

@@ -311,7 +311,8 @@ class Fixture:
     def one_identity(self):
         """More requests of one AI Identity than it may send in a minute, next to another one at the same addresses."""
         def check(result):
-            return None
+            # A refusal of any other kind is no success of a neighbour that nobody refused for its rate.
+            return "tool_error" if result.get("isError") else None
 
         def one(i, token):
             return self.call("get_host", {"endpoint": self.hosts[0]}, check, "198.51.100.%d" % (7 + i % 2), token)
@@ -321,7 +322,10 @@ class Fixture:
         neighbour = [one(i, self.limited[1]) for i in range(150)]
         refused = [sum(r["error"] == "refused_rate" for r in part) for part in (rows, after, neighbour)]
         return {"sent": len(rows) + len(after), "refused_before_the_limit": refused[0], "refused": refused[1],
-                "neighbour_sent": len(neighbour), "neighbour_refused": refused[2]}
+                "answered_before_the_limit": sum(r["ok"] for r in rows), "limit": len(rows), "sent_after": len(after),
+                "neighbour_sent": len(neighbour), "neighbour_refused": refused[2],
+                "neighbour_answered": sum(r["ok"] for r in neighbour),
+                "neighbour_errors": sorted({r["error"] for r in neighbour if r["error"]})}
 
     def denied(self):
         """A path of another host: denied during the load as well."""
@@ -596,19 +600,26 @@ def measure(args, report):
     if "overload" in report["phases"]:
         result["overload"] = "FAIL" if report["phases"]["overload"]["failed_otherwise"] else "PASS"
     one = report["one_identity"]
-    result["identity_limit"] = ("PASS" if one["refused"] and not one["refused_before_the_limit"]
-                                and not one["neighbour_refused"] else "FAIL")
+    result["identity_limit"] = identity_limit_verdict(one)
     if args.soak:
         # Only an even load shows a leak. The phases of a run differ (overload, large files); there it is a figure.
         result["resources"] = "FAIL" if report["growing"] else "PASS"
     result["services"] = ("PASS" if all(v == "running until stopped"
                                         for v in report["processes_at_the_end"].values()) else "FAIL")
     result["logs"] = "FAIL" if any(report["errors_in_logs"].values()) else "PASS"
+    report["not_measured"] = {"100 Agents that each publish SSH": "NOT_RUN: the Agents of this load have an identity and "
+                              "AI Access, no published port. tests/test-port-pool-capacity.py covers the ports."}
     report["verdicts"] = result
     report["result"] = "PASS" if all(v == "PASS" for v in result.values()) else "FAIL"
     objective = CONTRACT["long_term_objective_p95_ms"]
     report["long_term_objective_met"] = {k: v["p95_ms"] <= objective for k, v in report["phases"].items()
                                          if k in ("initial", "normal", "soak")}
+
+
+def identity_limit_verdict(one):
+    """The identity at its limit is refused for its rate only, and every call of its neighbour is really answered."""
+    return ("PASS" if one["answered_before_the_limit"] == one["limit"] and 0 < one["refused"] <= one["sent_after"]
+            and one["neighbour_sent"] and one["neighbour_answered"] == one["neighbour_sent"] else "FAIL")
 
 
 def main():

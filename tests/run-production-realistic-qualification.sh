@@ -260,27 +260,33 @@ fi
 if [[ "${FRP_E2E_QUAL_SERVER_REBOOT:-1}" == "1" ]]; then
   pq_note "==== SERVER REBOOT RECOVERY ===="
   set +e
+  boot_id_before="$(pq_ssh "$PROD_QUAL_SERVER" 'cat /proc/sys/kernel/random/boot_id')" boot_id_after=""
   pq_ssh "$PROD_QUAL_SERVER" 'sudo reboot' || true
-  for i in $(seq 1 48); do
-    if pq_ssh "$PROD_QUAL_SERVER" 'hostname' >/dev/null 2>&1; then
-      break
-    fi
+  for i in $(seq 1 60); do
+    boot_id_after="$(pq_ssh "$PROD_QUAL_SERVER" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null)"
+    if [[ -n "$boot_id_after" && "$boot_id_after" != "$boot_id_before" ]]; then break; fi
     sleep 5
   done
+  pq_note "SERVER_BOOT_ID before=${boot_id_before:-unknown} after=${boot_id_after:-unknown}"
   sleep 20
-  if pq_ssh "$PROD_QUAL_SERVER" 'sudo drlink system diagnostics >/dev/null && for unit in drlink-server drlink-allocator drlink-access drlink-egress drlink-tcp-egress; do systemctl is-active --quiet "$unit" || exit 1; done'; then
+  if [[ -n "$boot_id_before" && -n "$boot_id_after" && "$boot_id_after" != "$boot_id_before" ]] && pq_ssh "$PROD_QUAL_SERVER" 'sudo drlink system diagnostics >/dev/null && for unit in drlink-server drlink-allocator drlink-access drlink-egress drlink-tcp-egress; do systemctl is-active --quiet "$unit" || exit 1; done'; then
     pq_gate SERVER_REBOOT_RECOVERY PASS
   else
     pq_gate SERVER_REBOOT_RECOVERY FAIL
   fi
   # Client reconnect convergence
   sleep 30
-  if pq_ssh "$PROD_QUAL_SERVER" 'sudo drlink show managed-hosts' | tee "$OUT/after-server-reboot-clients.txt" | grep -qi ONLINE; then
-    pq_gate CLIENT_RESTART_RECOVERY PASS
+  pq_ssh "$PROD_QUAL_SERVER" 'sudo drlink show managed-hosts --json' >"$OUT/after-server-reboot-clients.json"
+  if pq_fleet_is_online "$MATRIX_OUT" "$OUT/after-server-reboot-clients.json"; then
     pq_gate RECONNECT_STORM PASS
   else
-    pq_gate CLIENT_RESTART_RECOVERY FAIL
     pq_gate RECONNECT_STORM FAIL
+  fi
+  if pq_client_reboots_passed "$MATRIX_OUT/matrix.tsv"; then
+    pq_gate CLIENT_RESTART_RECOVERY PASS
+  else
+    pq_note "no client of the matrix was rebooted itself, or one of them failed"
+    pq_gate CLIENT_RESTART_RECOVERY FAIL
   fi
   set -uo pipefail
 fi

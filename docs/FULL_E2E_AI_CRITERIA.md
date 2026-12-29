@@ -52,7 +52,7 @@ These criteria split the AI and MCP assertions of [the contract](FULL_USER_E2E_S
 | C-006.A03 | - | two | - | Each row of the log belongs to the identity that made the call |
 | C-006.A04 | - | two | - | No identity uses a session, job or permission of another one |
 | P-011.D01 | - | cli | A-006 U-011 C-006 | Direct baseline, Rules and test client named; owner consent of U-007 done |
-| P-011.A01 | - | allow | - | host-info and process-read under load: rate and latency; p95 of 550 ms or less |
+| P-011.A01 | - | allow | - | host-info and process-read under load: rate and latency; p95 within the acceptance contract (2 s in normal operation, 3 s in the initial phase) |
 | P-011.A02 | - | allow | - | File read and download under load with equal checksums |
 | P-011.A03 | - | allow | - | File write and upload under load with equal checksums |
 | P-011.A04 | - | two | - | Concurrent sessions: login and decision latency, log complete under load |

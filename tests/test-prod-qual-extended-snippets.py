@@ -105,6 +105,7 @@ class NetworkFlapTests(unittest.TestCase):
         self.assertEqual(self._online("a" * 32, shown % ("a" * 32, "ONLINE")), 0)
         self.assertNotEqual(self._online("a" * 32, shown % ("a" * 32, "OFFLINE")), 0)
         self.assertNotEqual(self._online("a" * 32, "ERROR: not found\n"), 0)
+        self.assertNotEqual(self._online("a" * 32, shown % ("b" * 32, "ONLINE")), 0)  # another host
         self.assertNotEqual(self._online("", shown % ("a" * 32, "ONLINE")), 0)
 
 

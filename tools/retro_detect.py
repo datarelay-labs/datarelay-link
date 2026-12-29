@@ -107,6 +107,21 @@ def expected_failures(expect: str | None) -> list[str]:
     return names if len(names) == len(parts) else []
 
 
+def failure_blocks(output: str, name: str) -> list[str]:
+    """What unittest printed for each FAIL of Class.test: its header names the class, with or without the test."""
+    cls, test = name.split(".")
+    header = r"^FAIL: %s \((?:[\w-]+\.)*%s(?:\.%s)?\)[^\n]*$" % (re.escape(test), re.escape(cls), re.escape(test))
+    blocks = []
+    for found in re.finditer(header, output, re.M):
+        rest = output[found.end():]
+        end = re.search(r"^(?:={70}|Ran \d+ tests? in )", rest, re.M)
+        text = rest[:end.start()] if end else rest
+        # The reason only: the lines of the test itself may well name a missing file.
+        blocks.append("\n".join(line for line in text.splitlines() if re.match(r"\w*(?:Error|Exception)\b", line)
+                                or not line.startswith((" ", "Traceback", "-"))))
+    return blocks
+
+
 def classify_failure(result: dict, expect: str | None) -> str:
     """INVARIANT when the output shows the expected invariant violated, else why it is not credited."""
     if result["kind"] == "TIMEOUT":
@@ -114,9 +129,14 @@ def classify_failure(result: dict, expect: str | None) -> str:
     out = result["output"]
     names = expected_failures(expect)
     if names:
-        # unittest says FAIL only for an assertion, ERROR for all else. Each named test must fail.
-        seen = all(re.search(r"^FAIL: %s\b" % re.escape(name.split(".")[1]), out, re.M) for name in names)
-        return "INVARIANT" if seen else "UNEXPECTED_FAILURE"
+        # unittest says FAIL only for an assertion, ERROR for all else. Each named test must fail, and it is known by
+        # its class as well: another class can have a test of the same name.
+        blocks = [failure_blocks(out, name) for name in names]
+        if not all(blocks):
+            return "UNEXPECTED_FAILURE"
+        # An assertion about a program that could not even start proves nothing about the defect.
+        broken = any(UNUSABLE_MARKERS.search(block) for found in blocks for block in found)
+        return "VERIFIER_UNUSABLE" if broken else "INVARIANT"
     if UNUSABLE_MARKERS.search(out):
         return "VERIFIER_UNUSABLE"
     if not expect:

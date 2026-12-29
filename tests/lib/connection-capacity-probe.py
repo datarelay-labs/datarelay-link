@@ -25,12 +25,21 @@ def attempt(args, source):
     return status, None
 
 
+def ended(channel):
+    """True when the other side has closed the tunnel. Data that arrives is no end."""
+    try:
+        return channel.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except (BlockingIOError, InterruptedError):
+        return False
+    except OSError:
+        return True
+
+
 def still_open(tunnels):
-    """A readable tunnel was closed by the other side: it no longer counts."""
-    ended = set(select.select(tunnels, [], [], 0)[0]) if tunnels else set()
-    for channel in ended:
+    gone = {channel for channel in (select.select(tunnels, [], [], 0)[0] if tunnels else []) if ended(channel)}
+    for channel in gone:
         channel.close()
-    return [channel for channel in tunnels if channel not in ended]
+    return [channel for channel in tunnels if channel not in gone]
 
 
 def main():
@@ -43,6 +52,8 @@ def main():
     parser.add_argument("--at-once", type=int, default=4, help="attempts of one source that run together")
     parser.add_argument("--extra-source", help="one more attempt from this address while all tunnels are open")
     parser.add_argument("--hold", type=float, default=0, help="seconds to keep the load of one source")
+    parser.add_argument("--sustain", type=float, default=0.9,
+                        help="share of --expect-open that has to be open in every second of --hold")
     parser.add_argument("--timeout", type=float, default=20)
     parser.add_argument("--expect-open", type=int, required=True)
     parser.add_argument("--expect-extra", default="200")
@@ -65,16 +76,24 @@ def main():
             channel.close()
     result["open"] = len(still_open(tunnels))
     print("HELD " + json.dumps(result, sort_keys=True), flush=True)
-    # The destination closes a silent tunnel after some seconds. Open it again, so that the load stays.
+    # The destination closes a silent tunnel after some seconds. Open it again, so that the load stays: what counts is
+    # how many are open once that was tried. A load that shrank proves nothing about those who shared the Server with it.
     ends, result["least_open_in_hold"] = time.monotonic() + args.hold, result["open"]
+    result["replaced"], result["not_replaced"] = 0, {}
     while time.monotonic() < ends:
         time.sleep(1)
         tunnels = still_open(tunnels)
+        missing = max(0, args.expect_open - len(tunnels))
+        if missing:
+            with concurrent.futures.ThreadPoolExecutor(min(missing, 16)) as pool:
+                for status, channel in pool.map(lambda item: attempt(args, item), [sources[0]] * missing):
+                    if channel:
+                        tunnels.append(channel)
+                        result["replaced"] += 1
+                    else:
+                        result["not_replaced"][status] = result["not_replaced"].get(status, 0) + 1
         result["least_open_in_hold"] = min(result["least_open_in_hold"], len(tunnels))
-        for _ in range(args.expect_open - len(tunnels)):
-            channel = attempt(args, sources[0])[1]
-            if channel:
-                tunnels.append(channel)
+    result["sustained"] = result["least_open_in_hold"] >= args.expect_open * args.sustain
     for channel in tunnels:
         channel.close()
     time.sleep(2)
@@ -84,7 +103,7 @@ def main():
     if args.failure_load:
         ok = not tunnels and all(status.startswith("50") for status in statuses)
     else:
-        ok = (result["open"] == args.expect_open and result["after_release"] == "200"
+        ok = (result["open"] == args.expect_open and result["sustained"] and result["after_release"] == "200"
               and statuses.get("503", 0) == len(jobs) - args.expect_open
               and result.get("extra", args.expect_extra) == args.expect_extra)
     print(("OK " if ok else "NOT_OK ") + json.dumps(result, sort_keys=True), flush=True)

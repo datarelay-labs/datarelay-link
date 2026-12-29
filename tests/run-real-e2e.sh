@@ -1035,7 +1035,7 @@ scenario_uninstall_reinstall() {
   run_server 50-pre-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   run_client 51-pre-uninstall-client "sudo /usr/local/bin/drlink show remote-services; sudo /usr/local/bin/drlink show status" || { fail_stop; return 1; }
   run_local 52-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || { fail_stop; return 1; }
-  run_client 53-post-uninstall-local "set -euo pipefail; echo frpc=\$(systemctl is-active drlink-client 2>/dev/null || echo inactive); ls /etc/frp 2>/dev/null || echo NO_ETC_FRP; ls /usr/local/bin/frp* 2>/dev/null || echo NO_FRP_BIN; test ! -f /etc/frp/client-state.json; ps -eo comm= | grep -E '^(frpc|frp-client)\$' || echo NO_FRP_PROCESS" || { fail_stop; return 1; }
+  run_client 53-post-uninstall-local "set -euo pipefail; echo frpc=\$(systemctl is-active drlink-client 2>/dev/null || echo inactive); ls /etc/frp 2>/dev/null || echo NO_ETC_FRP; ls /usr/local/bin/frp* 2>/dev/null || echo NO_FRP_BIN; test ! -f /etc/frp/client-state.json; if systemctl is-active --quiet drlink-client; then echo REMNANT_UNIT; exit 1; fi; if ps -eo comm= | grep -E '^(frpc|frp-client)\$'; then echo REMNANT_PROCESS; exit 1; fi; for f in frpc frp-client drlink frpctl; do if test -e \"/usr/local/bin/\$f\"; then echo \"REMNANT_FILE \$f\"; exit 1; fi; done; echo NO_REMNANTS" || { fail_stop; return 1; }
   run_server 54-post-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   # Local uninstall leaves the Server registry record bound to the old key; release it
   # (same step as the other scenarios) so zero-touch re-enrollment is not rejected.
@@ -1215,7 +1215,7 @@ scenario_coexistence_single443() {
   FRP_E2E_DEPLOYMENT_MODE=single443
   scenario_install || return 1
   run_server co443-00-mode "sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));print({k:c.get(k) for k in ('deployment_mode','frp_transport','frp_control_public_port','frp_control_listen_port','remote_service_sni_enabled')});assert c['deployment_mode']=='single443'\"; systemctl is-active --quiet drlink-frontend && systemctl is-active --quiet drlink-server" || return 1
-  run_server co443-01-web-publishing "yes y | sudo /usr/local/bin/drlink set server web-publishing enabled; systemctl is-active --quiet drlink-frontend && systemctl is-active --quiet drlink-server" || return 1
+  run_server co443-01-web-publishing "set -o pipefail; printf 'y\ny\ny\n' | sudo /usr/local/bin/drlink set server web-publishing enabled && systemctl is-active --quiet drlink-frontend && systemctl is-active --quiet drlink-server" || return 1
   coexist_http_fixture || return 1
 
   # TLS service on the Agent: the backend terminates TLS with its own certificate.

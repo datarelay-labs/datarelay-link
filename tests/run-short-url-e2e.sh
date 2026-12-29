@@ -48,6 +48,8 @@ SUMMARY="$OUT_DIR/summary.txt"
 note() { printf '%s\n' "$*" | tee -a "$SUMMARY"; }
 fail() { note "FAIL $*"; exit 1; }
 pass() { note "PASS $*"; }
+# Something that the test itself needs is missing. That says nothing about the product, and it is no PASS either.
+blocked() { note "BLOCKED $*"; exit 3; }
 
 case "$PROFILE" in
   baseline-linux|linux|ubuntu)
@@ -96,7 +98,7 @@ pass "INSTALLER_PUBLIC_TLS"
 
 # The operator supplies one remote binary and its expected digest. No download
 # or mutable "latest" channel is allowed in the qualification script.
-short_url_require_cloudflared || fail "operator-provided cloudflared path/hash invalid"
+short_url_require_cloudflared || blocked "test fixture: no operator-provided cloudflared with a matching hash. The product itself needs none."
 CLOUDFLARED_PATH="$FRP_E2E_CLOUDFLARED_PATH"
 
 # Refresh server project tools from this branch via stdin bootstrap upgrade.

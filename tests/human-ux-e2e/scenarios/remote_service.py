@@ -232,3 +232,8 @@ def hux_rs_006(env: ScenarioEnv) -> None:
     expect_true(server_row is None or int(server_row["delete_pending"]) == 1,
                 "Server did not remove or mark Remote Service for deletion",
                 evidence="%s; row=%s" % (deleted, dict(server_row) if server_row else None))
+    # No Agent runs here to take the tunnel down, so a row that waits for it is a request, not a deletion.
+    if server_row is not None:
+        port = h.server_plane.conn.execute("SELECT public_port FROM published_services WHERE id=?", (server_row["id"],)).fetchone()[0]
+        expect_true(port is not None and deleted.get("status") != "DELETED",
+                    "A deletion that still waits for the Agent was reported as done", evidence=str(deleted))

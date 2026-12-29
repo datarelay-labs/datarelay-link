@@ -115,7 +115,7 @@ Locks: S shared, IA/EN shared but alone on Internet Access or enrollment, L shar
 | O-002.01 | fresh enrollment and launcher | J1.02 | — | P | — | S |
 | O-002.02 | real identity and traffic | J1.02 | — | P | — | S |
 | O-002.03 | invalid reuse retry variants | J1.02 | — | P | — | S |
-| O-002.04 | Zero-Touch options: SSH account and port, Windows RDP readiness, customer proxy without and with login (see finish-first runbook) | J1.02 | — | w,l | proxy | S |
+| O-002.04 | Zero-Touch options: SSH port, with a login as an OS account of the Host after enrollment, Windows RDP readiness, customer proxy without and with login (see finish-first runbook) | J1.02 | — | w,l | proxy | S |
 | O-003.01 | manual and bulk enrollment | J1.03 | — | l,w | — | EN |
 | O-003.02 | capacity and unique material | J1.03 | A-012 | - | — | EN |
 | O-003.03 | revoke expiry and recovery | J1.03 | A-012 | l,w | — | EN |
