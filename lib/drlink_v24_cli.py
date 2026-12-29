@@ -1377,12 +1377,12 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
             sys.stdout.write(diag.render_diagnosis(diag.internet_access_stages(
                 mode=pol["mode"], enforcement=pol["enforcement"],
                 enabled_rules=sum(rx.rule_in_effect(row) for row in plane.conn.execute(
-                    "SELECT enabled, expires_at FROM policy_rules WHERE plane = ?", (family,))),
+                    "SELECT enabled, expires_at, expiry_lapsed_for FROM policy_rules WHERE plane = ?", (family,))),
                 proxy_error="" if endpoint_configured else "check the Server configuration")))
         sys.stdout.write("\nRules:\n")
         rows = list(
             plane.conn.execute(
-                "SELECT name, enabled, expires_at FROM policy_rules WHERE plane = ? ORDER BY name", (family,)
+                "SELECT name, enabled, expires_at, expiry_lapsed_for FROM policy_rules WHERE plane = ? ORDER BY name", (family,)
             )
         )
         if not rows:
@@ -1391,7 +1391,7 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
             for row in rows:
                 sys.stdout.write(
                     "  %s (%s)\n"
-                    % (row["name"], rx.list_status(row["enabled"], row["expires_at"]))
+                    % (row["name"], rx.row_status(row))
                 )
         return 0
     rule = plane._get_rule(family, rest[1])
@@ -1442,14 +1442,14 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
         if recovery:
             sys.stdout.write("Recovery    : %s\n" % recovery)
         sys.stdout.write("\nRules:\n")
-        rows = list(plane.conn.execute("SELECT name, enabled, expires_at, job_timeout_seconds FROM ai_policy_rules ORDER BY name"))
+        rows = list(plane.conn.execute("SELECT name, enabled, expires_at, expiry_lapsed_for, job_timeout_seconds FROM ai_policy_rules ORDER BY name"))
         if not rows:
             sys.stdout.write("  No rules configured.\n")
         else:
             for row in rows:
                 cap_label = " inherits job cap" if row["job_timeout_seconds"] is None else " job cap=%ss" % row["job_timeout_seconds"]
                 sys.stdout.write("  %s (%s)%s\n" %
-                                 (row["name"], rx.list_status(row["enabled"], row["expires_at"]), cap_label))
+                                 (row["name"], rx.row_status(row), cap_label))
         archived = plane.conn.execute("SELECT COUNT(*) FROM ai_access_rules").fetchone()[0]
         if archived:
             sys.stdout.write("Retained pre-v2.4 records: %s (not effective AI Access rules; review before recreating in current policy).\n" % archived)
@@ -1488,7 +1488,7 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
         "Enabled     : %s" % ("YES" if row["enabled"] else "NO"),
         "Async Job cap: %s" % ("inherit" if row["job_timeout_seconds"] is None else "%s seconds" % row["job_timeout_seconds"]),
     ]
-    lines.extend(rx.detail_lines(row["expires_at"], pad=True))
+    lines.extend(rx.row_detail_lines(row, pad=True))
     binding = v24.ai_rule_execution(row)
     if binding:
         if binding=={"mode":"host-default"}:
@@ -1567,7 +1567,7 @@ def _show_identity_access(plane, principal) -> None:
             matched_hosts = [host for host in hosts if v24._ref_name_match(
                 plane, row["destination_ref_kind"], row["destination_ref_id"], host)]
             authorized.update(matched_hosts)
-        sys.stdout.write("  Rule: %s (%s)\n" % (row["name"], rx.list_status(row["enabled"], row["expires_at"])))
+        sys.stdout.write("  Rule: %s (%s)\n" % (row["name"], rx.row_status(row)))
         sys.stdout.write("    Destination: %s\n    Permission: %s\n    Capabilities: %s\n    Paths: %s\n" % (
             destination, permission, ", ".join(sorted(capabilities)) or "-", ", ".join(paths) or "-"))
         sys.stdout.write("    Policy-matched current trusted Managed Hosts: %s\n" % (", ".join(matched_hosts) or "none"))

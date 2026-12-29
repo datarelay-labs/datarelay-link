@@ -474,7 +474,7 @@ def _review_lines(plane, values, existing) -> list:
     if values["expires"]:
         lines.append("Expires         : %s" % values["expires"])
     elif existing is not None and existing["expires_at"]:
-        lines += expiry.detail_lines(existing["expires_at"], pad=True)
+        lines += expiry.row_detail_lines(existing, pad=True)
     else:
         lines.append("Expires         : never")
     lines += ["", "Applies to:"]

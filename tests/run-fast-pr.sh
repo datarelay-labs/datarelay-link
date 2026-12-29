@@ -294,6 +294,7 @@ python3 tests/test-legacy-backup-migration.py
 python3 tests/test-egress-runtime-no-list-permission.py
 python3 tests/test-egress-control.py EgressHardeningFeatureTests.test_large_request_body_spool_is_private_and_unlinked_while_open
 python3 tests/test-v24-ux06-expiry-relay.py
+python3 tests/test-rule-expiry-latch.py
 python3 tests/test-v24-upgrade-reconcile.py
 python3 tests/test-doctor-proxy-identity.py
 python3 tests/test-doctor-agent-runtime-projection.py

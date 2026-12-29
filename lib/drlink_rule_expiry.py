@@ -11,6 +11,9 @@ NULL = permanent). Semantics:
   disables or deletes the Rule and never terminates an already admitted
   connection/request/job.
 * Any value that cannot be parsed counts as expired (fail closed).
+* Expiry is final. Once an expiry instant has passed on this Server, ``expiry_lapsed_for``
+  holds that instant and the Rule stays expired even if the clock goes back. Only a
+  different ``expires_at``, set explicitly, renews the Rule.
 """
 from __future__ import annotations
 
@@ -113,13 +116,25 @@ def row_expires_at(row) -> Optional[str]:
         return None
 
 
+def row_is_expired(row, *, now: Optional[datetime] = None) -> bool:
+    """True when the Rule expired by the clock, or was recorded as expired before the clock went back.
+
+    A row that has an expiry must be read with ``expiry_lapsed_for``: a missing column is a programming error,
+    not a Rule that never lapsed.
+    """
+    text = row_expires_at(row)
+    if text is None:
+        return False
+    return row["expiry_lapsed_for"] == text or is_expired(text, now=now)
+
+
 def expires_epoch(row) -> Optional[int]:
     """First whole second at which the Rule no longer counts; None when it is permanent."""
     text = row_expires_at(row)
     if text is None:
         return None
     moment = _stored_moment(text)
-    return 0 if moment is None else int(moment.timestamp())
+    return 0 if moment is None or row["expiry_lapsed_for"] == text else int(moment.timestamp())
 
 
 def rule_in_effect(row, *, now: Optional[datetime] = None, ignore_expiry: bool = False) -> bool:
@@ -130,17 +145,17 @@ def rule_in_effect(row, *, now: Optional[datetime] = None, ignore_expiry: bool =
     """
     if not row["enabled"]:
         return False
-    return ignore_expiry or not is_expired(row_expires_at(row), now=now)
+    return ignore_expiry or not row_is_expired(row, now=now)
 
 
-def format_expiry(expires_at: Optional[str], *, now: Optional[datetime] = None) -> str:
+def format_expiry(expires_at: Optional[str], *, now: Optional[datetime] = None, lapsed: bool = False) -> str:
     if expires_at is None:
         return "permanent"
     moment = _stored_moment(expires_at)
     if moment is None:
         return "INVALID (%s) - treated as EXPIRED" % expires_at
     delta = moment - _now(now)
-    if delta.total_seconds() <= 0:
+    if lapsed or delta.total_seconds() <= 0:
         return "EXPIRED at %s (Rule retained; extend with expires <duration>)" % expires_at
     minutes = int(delta.total_seconds() // 60)
     days, rem = divmod(minutes, 1440)
@@ -154,7 +169,7 @@ def format_expiry(expires_at: Optional[str], *, now: Optional[datetime] = None) 
     return "expires %s (%s remaining)" % (expires_at, " ".join(parts))
 
 
-def list_status(enabled, expires_at: Optional[str], *, now: Optional[datetime] = None) -> str:
+def list_status(enabled, expires_at: Optional[str], *, now: Optional[datetime] = None, lapsed: bool = False) -> str:
     """List-line status. Permanent Rules keep the historic ``enabled``/``disabled`` text.
 
     ``disabled`` (an operator choice) and ``EXPIRED`` (the clock) are shown separately.
@@ -162,17 +177,26 @@ def list_status(enabled, expires_at: Optional[str], *, now: Optional[datetime] =
     base = "enabled" if enabled else "disabled"
     if expires_at is None:
         return base
-    if is_expired(expires_at, now=now):
+    if lapsed or is_expired(expires_at, now=now):
         return "%s, EXPIRED" % base
     return "%s, expires %s" % (base, expires_at)
 
 
-def detail_lines(expires_at: Optional[str], *, pad: bool = False, now: Optional[datetime] = None) -> list:
+def detail_lines(expires_at: Optional[str], *, pad: bool = False, now: Optional[datetime] = None,
+                 lapsed: bool = False) -> list:
     """Detail-view lines for a limited Rule; nothing for a permanent Rule (output unchanged)."""
     if expires_at is None:
         return []
     keys = ("Expires     : ", "Note        : ") if pad else ("Expires: ", "Note: ")
-    return [keys[0] + format_expiry(expires_at, now=now), keys[1] + DISCLOSURE]
+    return [keys[0] + format_expiry(expires_at, now=now, lapsed=lapsed), keys[1] + DISCLOSURE]
+
+
+def row_status(row, *, now: Optional[datetime] = None) -> str:
+    return list_status(row["enabled"], row_expires_at(row), now=now, lapsed=row_is_expired(row, now=now))
+
+
+def row_detail_lines(row, *, pad: bool = False, now: Optional[datetime] = None) -> list:
+    return detail_lines(row_expires_at(row), pad=pad, now=now, lapsed=row_is_expired(row, now=now))
 
 
 def ensure_expiry_schema(conn: sqlite3.Connection) -> None:
@@ -188,3 +212,5 @@ def ensure_expiry_schema(conn: sqlite3.Connection) -> None:
         cols = [r[1] for r in conn.execute("PRAGMA table_info(%s)" % table)]
         if cols and "expires_at" not in cols:
             conn.execute("ALTER TABLE %s ADD COLUMN expires_at TEXT" % table)
+        if cols and "expiry_lapsed_for" not in cols:
+            conn.execute("ALTER TABLE %s ADD COLUMN expiry_lapsed_for TEXT" % table)

@@ -1543,9 +1543,9 @@ def _expiry_extension_impact(existing, expires: Optional[str], title: str, enabl
         desired = drlink_rule_expiry.parse_expires(expires)
     except ValueError:
         return None  # the write refuses it with the reason
-    if desired is not None and desired <= current:
-        return None
-    over = drlink_rule_expiry.is_expired(current)
+    over = drlink_rule_expiry.row_is_expired(existing)
+    if desired == current or (desired is not None and desired < current and not over):
+        return None  # nothing is prolonged; the write refuses an instant that already passed
     return {
         "access_broadened": True,
         "access_narrowed": False,
@@ -4648,9 +4648,21 @@ def _apply_rule_expiry(plane_db, table: str, rule_id: str, token: str, *, allow_
 
     expires_at = drlink_rule_expiry.parse_expires(token, allow_past=allow_past)
     with plane_db.batch():
+        row = plane_db.conn.execute("SELECT * FROM %s WHERE id = ?" % table, (rule_id,)).fetchone()
+        plane = "ai-access" if table == "ai_policy_rules" else "%s-access" % row["plane"]
+        # An instant that already passed on this Server stays passed, also for a Rule that is imported,
+        # rolled back or made again under the same name while the clock is behind.
+        lapsed = expires_at is not None and (
+            row["expiry_lapsed_for"] == expires_at or plane_db.conn.execute(
+                "SELECT 1 FROM rule_expiry_observed WHERE plane = ? AND rule_name = ? COLLATE NOCASE "
+                "AND expires_at = ?", (plane, row["name"], expires_at)).fetchone() is not None)
+        if lapsed and not allow_past:
+            raise ControlPlaneError(
+                "The time %s has already passed on this Server, so it does not renew the Rule. "
+                "Give a later time.\n\nNo changes were applied." % expires_at)
         plane_db.conn.execute(
-            "UPDATE %s SET expires_at = ?, row_version = row_version + 1 WHERE id = ?" % table,
-            (expires_at, rule_id),
+            "UPDATE %s SET expires_at = ?, expiry_lapsed_for = ?, row_version = row_version + 1 WHERE id = ?" % table,
+            (expires_at, expires_at if lapsed else None, rule_id),
         )
     return expires_at
 

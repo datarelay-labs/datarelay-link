@@ -1400,9 +1400,30 @@ class ControlPlane:
         stored = _rule_expiry.row_expires_at(row) if row is not None else None
         if row is None or not row["enabled"] or stored is None or stored != str(expires_at):
             return False
-        if not _rule_expiry.is_expired(stored):
+        if not _rule_expiry.row_is_expired(row):
             return False
         return self.record_rule_expiry_observed(str(plane), row["name"], stored)
+
+    def latch_lapsed_rules(self, *, now=None, only=None) -> list:
+        """Record every Rule whose expiry has passed at ``now``, so that it stays expired if the clock goes back.
+
+        ``only`` limits this to exact (table, id, expires_at) entries that were read before a clock change.
+        A Rule that is disabled is recorded too: enabling it later is not a renewal.
+        """
+        latched = []
+        with self._db_lock, self.batch():
+            for table in _rule_expiry.EXPIRY_TABLES:
+                for row in self.conn.execute(
+                    "SELECT * FROM %s WHERE expires_at IS NOT NULL AND expiry_lapsed_for IS NOT expires_at" % table
+                ).fetchall():
+                    if only is not None and (table, row["id"], row["expires_at"]) not in only:
+                        continue
+                    if not _rule_expiry.is_expired(row["expires_at"], now=now):
+                        continue
+                    plane = "ai-access" if table == "ai_policy_rules" else "%s-access" % row["plane"]
+                    self.record_rule_expiry_observed(plane, row["name"], row["expires_at"], commit=False)
+                    latched.append((plane, row["name"]))
+        return latched
 
     def record_rule_expiry_observed(self, plane: str, rule_name: str, expires_at: str, *, commit: bool = True) -> bool:
         """Audit, once per (plane, rule, expiry instant), that an expired Rule was observed.
@@ -1429,12 +1450,22 @@ class ControlPlane:
             finally:
                 writer.close()
         with self._db_lock:
+            # The Rule itself carries the fact, so that every reader of the row decides the same.
+            table = "ai_policy_rules" if plane == "ai-access" else "policy_rules"
+            where, args = "name = ? COLLATE NOCASE AND expires_at = ?", [str(rule_name), str(expires_at)]
+            if table == "policy_rules":
+                where, args = where + " AND plane = ?", args + [str(plane)[:-len("-access")]]
+            self.conn.execute(
+                "UPDATE %s SET expiry_lapsed_for = expires_at WHERE %s AND expiry_lapsed_for IS NOT expires_at"
+                % (table, where), args)
             cur = self.conn.execute(
                 "INSERT OR IGNORE INTO rule_expiry_observed(plane, rule_name, expires_at, observed_at) "
                 "VALUES (?, ?, ?, ?)",
                 (str(plane), str(rule_name), str(expires_at), utc_now_iso()),
             )
             if cur.rowcount != 1:
+                if commit:
+                    self.commit_if_autonomous()
                 return False
             self._audit(
                 revision=self.current_revision(),

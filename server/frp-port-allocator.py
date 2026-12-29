@@ -5458,6 +5458,7 @@ def main():
             import drlink_expiry_relay
             root = RP.root_from_cfg(allocator.cfg)
             drlink_expiry_relay.start(root)
+            drlink_expiry_relay.start_keeper(root)
             watch_database_integrity(root)
         signal.signal(signal.SIGTERM, lambda *_: stop_allocator(allocator))
         print(f'FRP allocator listening on https://{host}:{port}', flush=True)
