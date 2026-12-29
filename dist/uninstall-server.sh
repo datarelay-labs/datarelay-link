@@ -691,6 +691,7 @@ if frp_u_legacy_marker_is_server "$legacy_marker"; then
 fi
 try_rm_rf "${var_lib}/enrollments"
 try_rm_rf "${var_lib}/bootstrap"
+try_rm_rf "${var_lib}/agent-runtimes"
 try_rm_rf "${var_lib}/backups"
 try_rm_file "${var_lib}/registry.json"
 try_rm_file "${var_lib}/runtime/client-inventory.json"

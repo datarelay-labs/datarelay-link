@@ -3,7 +3,7 @@
   "project_version": "2.4.0",
   "frp_version": "0.72.1",
   "channel": "development",
-  "git_ref": "2b904dacfe16b1e094cdf93d7f71ff3afc7a1a85",
+  "git_ref": "0cf9a7517758c4a68045d73a7f9dc4a27a806c07",
   "owner": "datarelay-labs",
   "repo": "datarelay-link",
   "https_raw_base": "https://raw.githubusercontent.com/datarelay-labs/datarelay-link",
@@ -66,20 +66,20 @@
     "bootstrap-client.sh": {
       "path": "dist/bootstrap-client.sh",
       "url_path": "dist/bootstrap-client.sh",
-      "sha256": "4fd1e6e452673541915fbf61434030a09aac9f27fce3d90c32a859ce5952658f",
-      "size": 9226499
+      "sha256": "af91ad7b37cf9e904179db97750cf380d89d49abe55c97b8f948e50aa7f8403e",
+      "size": 9237425
     },
     "bootstrap-client.ps1": {
       "path": "dist/bootstrap-client.ps1",
       "url_path": "dist/bootstrap-client.ps1",
-      "sha256": "bce9c10b1a8790880b43923c32cf9b930c1121df57dcb318a71af03d0feced73",
-      "size": 978771
+      "sha256": "c8a0ed70b0cacdacbb14c6845febae42f7f392426b3740b03ddf2e1af74bf296",
+      "size": 1021331
     },
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "7f032530cc68ab53aa56a9de696bb6da7d3a9aab6e89f5a7b6960c427c40b658",
-      "size": 93649865
+      "sha256": "9dad115b4cfeb2883477f188f7ae7e6aded9fca16e02b3773bd3da19795e1606",
+      "size": 93728529
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
@@ -90,25 +90,25 @@
     "uninstall-server.sh": {
       "path": "dist/uninstall-server.sh",
       "url_path": "dist/uninstall-server.sh",
-      "sha256": "003df25cef18d7ddfd4a03e759e7cda5561ea75e31f8885876acaf64c245f2c9",
-      "size": 26903
+      "sha256": "1a7b224b46ff7321601a4137f2396829960f3c9109a41dac9ff17adac0e3f6aa",
+      "size": 26941
     },
     "bootstrap-server-online.sh": {
       "path": "dist/bootstrap-server-online.sh",
       "url_path": "dist/bootstrap-server-online.sh",
-      "sha256": "e88238693d545d6bf7a4278b3a66227e7f54960724b6a4c311e8556d4025ee9c",
+      "sha256": "af70ae4ad1ddb38c64f683ad1dafacb9f96d13c3d3158f1b2d53f9aca673d8aa",
       "size": 6397
     },
     "bootstrap-server-core.tar": {
       "path": "dist/bootstrap-server-core.tar",
       "url_path": "dist/bootstrap-server-core.tar",
-      "sha256": "4a8ff2148e91144aa49c588fcc259c726c9a1b13d827c89a5232fde8e54d46dc",
-      "size": 15636480
+      "sha256": "e36b9b5469e9e328ee0b05960b67bed7c57c42a8b176940b6473dfddbe9fc8ed",
+      "size": 15708160
     }
   },
-  "source_head": "2b904dacfe16b1e094cdf93d7f71ff3afc7a1a85",
+  "source_head": "0cf9a7517758c4a68045d73a7f9dc4a27a806c07",
   "features": {
     "mcp_included": true
   },
-  "immutable_source_ref": "2b904dacfe16b1e094cdf93d7f71ff3afc7a1a85"
+  "immutable_source_ref": "0cf9a7517758c4a68045d73a7f9dc4a27a806c07"
 }
