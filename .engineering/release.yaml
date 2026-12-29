@@ -23,6 +23,7 @@ blockers:
   p1: true
   user_blocking_p2: true
 execution_context: github-hosted
+operational_execution_context: registered-hosts
 human_equivalent_user_tests_required: true
 human_equivalent_user_tests:
   contract_version: 2
