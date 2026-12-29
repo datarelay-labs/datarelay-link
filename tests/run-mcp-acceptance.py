@@ -608,7 +608,7 @@ def measure(args, report):
                                         for v in report["processes_at_the_end"].values()) else "FAIL")
     result["logs"] = "FAIL" if any(report["errors_in_logs"].values()) else "PASS"
     report["not_measured"] = {"100 Agents that each publish SSH": "NOT_RUN: the Agents of this load have an identity and "
-                              "AI Access, no published port. tests/test-port-pool-capacity.py covers the ports."}
+                              "AI Access, no published port. tests/test-allocator.py covers an exhausted range only."}
     report["verdicts"] = result
     report["result"] = "PASS" if all(v == "PASS" for v in result.values()) else "FAIL"
     objective = CONTRACT["long_term_objective_p95_ms"]
