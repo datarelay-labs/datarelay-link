@@ -1095,7 +1095,10 @@ def effective_remote_service_status(
         owner = plane.conn.execute(
             "SELECT * FROM clients WHERE id = ?", (pub["client_id"],)
         ).fetchone()
-        if owner is None or plane.managed_host_connectivity(owner) != "connected":
+        presence = "disconnected" if owner is None else plane.managed_host_connectivity(owner)
+        if presence == "registered":
+            return "DEGRADED", "Runtime verification waits for the first heartbeat of the Managed Host.", False
+        if presence != "connected":
             return "DEGRADED", "Managed Host is offline.", False
         # Fail closed: stored HEALTHY + endpoint + connected is not current
         # runtime verification (reboot, reconnect, or delayed listener).

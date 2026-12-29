@@ -450,6 +450,9 @@ class ManagedHostSubviews(_Base):
             ],
         )
         self.assertTrue(client)
+        _rc, before, _err = self._run("show", "managed-host", "ubuntu-prod", "agent")
+        self.assertIn("Registered, waiting for the first heartbeat", before)
+        self.plane.refresh_agent_lifecycle("host-1")
         rc, out, _err = self._run("show", "managed-host", "ubuntu-prod", "agent")
         self.assertEqual(rc, 0)
         self.assertIn("Connection", out)

@@ -67,7 +67,7 @@ class Setup(unittest.TestCase):
 
     def host(self, machine, name, approved=None, platform="linux"):
         self.plane.upsert_client(machine, label=name, hostname=name, connected=True)
-        self.plane.refresh_agent_lifecycle(machine)  # the first authenticated contact
+        self.plane.refresh_agent_lifecycle(machine)  # the first authenticated heartbeat
         data = json.loads(self.registry.read_text())
         data["clients"][machine] = {"label": name, "hostname": name, "services": {}, "group_ids": []}
         self.registry.write_text(json.dumps(data))

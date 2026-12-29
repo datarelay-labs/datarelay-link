@@ -91,7 +91,7 @@ class StageLogicTests(unittest.TestCase):
             class conn:
                 @staticmethod
                 def execute(_sql):
-                    return [{"enabled": 1, "expires_at": when} for when in ("2020-01-01T00:00:00Z", rest)] + [
+                    return [{"enabled": 1, "expires_at": when, "expiry_lapsed_for": None} for when in ("2020-01-01T00:00:00Z", rest)] + [
                         {"enabled": 0, "expires_at": None}]
 
         for rest, count, state in (("2020-01-02T00:00:00Z", 0, diag.FAILED), (None, 1, diag.OK)):

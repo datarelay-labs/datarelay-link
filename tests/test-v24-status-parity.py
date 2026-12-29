@@ -2373,6 +2373,7 @@ class FalseHealthyFailClosedTests(unittest.TestCase):
             os.environ.pop(key, None)
 
     def _seed_stored_healthy(self, *, port: int = 6012, connected: bool = True):
+        self.plane.refresh_agent_lifecycle(MACHINE)
         self.plane.upsert_client(
             MACHINE, label="agent-a", hostname="agent-a", connected=connected
         )
@@ -2423,6 +2424,7 @@ class FalseHealthyFailClosedTests(unittest.TestCase):
         self.assertIn("offline", reason.lower())
 
         self.plane.upsert_client(MACHINE, label="agent-a", hostname="agent-a", connected=True)
+        self.plane.refresh_agent_lifecycle(MACHINE)
         pub = self.plane.conn.execute(
             "SELECT * FROM published_services WHERE name = 'ssh-access'"
         ).fetchone()
@@ -2485,6 +2487,7 @@ class FalseHealthyFailClosedTests(unittest.TestCase):
         )
 
         self.plane.upsert_client(MACHINE, label="agent-a", hostname="agent-a", connected=True)
+        self.plane.refresh_agent_lifecycle(MACHINE)
         meta = self.plane.conn.execute(
             "SELECT * FROM remote_service_meta WHERE service_id = ?", (pub["id"],)
         ).fetchone()

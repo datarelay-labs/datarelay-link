@@ -265,7 +265,8 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         public=Path(self.agent_a_tmp,'etc/frp/client-identity.pub').read_text()
         self.assertEqual(row['ai_execution_enrollment'],hashlib.sha256(public.encode()).hexdigest())
         self.assertFalse(self.plane.ai_executor_ready(row))
-        self.assertEqual(self.plane.managed_host_connectivity(row),'connected')
+        # A signed AI claim is not a heartbeat: only the lifecycle operation says that a host is connected.
+        self.assertEqual(self.plane.managed_host_connectivity(row),'registered')
         import copy,pwd
         import drlink_mcp_full_control as full
         name=pwd.getpwuid(os.geteuid()).pw_name

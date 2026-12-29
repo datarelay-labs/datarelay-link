@@ -246,7 +246,7 @@ def credential_word(principal) -> str:
 
 def _presence_word(connectivity: str) -> str:
     return {"connected": "Connected", "stale": "Stale", "revoked": "Revoked",
-            "registered": "Registered, waiting for the first contact"}.get(connectivity, "Disconnected")
+            "registered": "Registered, waiting for the first heartbeat"}.get(connectivity, "Disconnected")
 
 
 def _agent_operation_progress(message: str) -> None:

@@ -83,7 +83,7 @@ class Guided(unittest.TestCase):
 
     def host(self, label="test01", machine=MACHINE):
         self.plane.upsert_client(machine, label=label, hostname=label, connected=True)
-        self.plane.refresh_agent_lifecycle(machine)  # the first authenticated contact
+        self.plane.refresh_agent_lifecycle(machine)  # the first authenticated heartbeat
         registry = self.tmp / "var/lib/drlink/registry.json"
         data = json.loads(registry.read_text())
         data["clients"][machine] = {"label": label, "services": {}}

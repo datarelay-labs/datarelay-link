@@ -6404,7 +6404,7 @@ class ControlPlane:
         """Public Agent lifecycle projection, independent from AI freshness.
 
         ``revoked``       the Server does not trust this host any more
-        ``registered``    enrolled, but the Agent has not made one authenticated call yet
+        ``registered``    enrolled, but the Agent has not sent its first authenticated heartbeat yet
         ``connected``     the last authenticated heartbeat is fresh
         ``stale``         it was connected, but the heartbeat is overdue
         ``disconnected``  the Agent signed off, or the Server dropped its transport

@@ -914,6 +914,7 @@ class BootstrapCatalogConvergenceTests(unittest.TestCase):
         self.assertEqual(int(stored["public_port"]), 6000)
         self.assertNotEqual(stored["status"], "HEALTHY")
 
+        server.refresh_agent_lifecycle(MACHINE)  # the first authenticated heartbeat
         reported = mgmt.server_report_remote_service_status(
             server,
             mgmt.MgmtAuthContext(MACHINE, {"id": MACHINE}, "nonce", 1, allocator=None),

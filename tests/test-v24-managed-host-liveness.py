@@ -156,7 +156,7 @@ class ManagedHostLivenessTests(unittest.TestCase):
         listed = self._show("managed-hosts")
         self.assertIn("registered", listed)
         self.assertNotIn("connected", listed)
-        self.assertIn("Registered, waiting for the first contact", self._show("managed-host", MACHINE))
+        self.assertIn("Registered, waiting for the first heartbeat", self._show("managed-host", MACHINE))
         self.assertTrue(self.plane.refresh_agent_lifecycle(MACHINE))
         self.assertEqual(self.plane.managed_host_connectivity(self._client(MACHINE)), "connected")
 
