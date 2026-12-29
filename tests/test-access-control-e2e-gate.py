@@ -48,7 +48,7 @@ class AccessControlE2EGateTests(unittest.TestCase):
         script = (ROOT / "tests/run-access-control-e2e.sh").read_text(encoding="utf-8")
         steps = [line for line in script.splitlines()
                  if "sudo drlink set " in line or "sudo drlink unset remote-access policy" in line]
-        self.assertEqual(len(steps), 5, steps)
+        self.assertEqual(len(steps), 6, steps)
         bin_dir = Path(work) / "bin"
         bin_dir.mkdir()
         (bin_dir / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
@@ -77,13 +77,15 @@ class AccessControlE2EGateTests(unittest.TestCase):
             v24.set_network_object(harness.server_plane, "office", type="ip", value="198.51.100.77", oneshot=True)
             v24.set_access_rule(harness.server_plane, "remote", "office-ssh", mode="whitelist", source="office",
                                 destination="target-host", service="ssh", enabled=True, oneshot=True)
+        if prior == "bypassed":
+            v24.set_policy_enforcement(harness.server_plane, "remote", "bypassed", confirm=True)
         return harness
 
     def _policy(self, harness):
         return CliSession(root=harness.server_root, context=ExecutionContext.DRLINK_SERVER).run("show", "remote-access").combined
 
     def test_the_steps_run_and_the_earlier_policy_comes_back(self):
-        for prior in (True, False):
+        for prior in (True, False, "bypassed"):
             with self.subTest(prior_policy=prior), tempfile.TemporaryDirectory() as work:
                 harness = self._server(prior)
                 before = self._policy(harness)

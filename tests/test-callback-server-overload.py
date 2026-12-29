@@ -93,8 +93,12 @@ class Overload(unittest.TestCase):
         broken = self.connect(b"POST")
         self.assertTrue(self.answered())
         with mock.patch.object(bs.CallbackRequest, "feed", side_effect=RuntimeError("defect")):
-            broken.sendall(b"x")
-            self.assertEqual(broken.recv(10), b"")
+            try:
+                broken.sendall(b"x")
+                left = broken.recv(10)
+            except (ConnectionResetError, BrokenPipeError):
+                left = b""  # the server can have read the first bytes only now, and ended the connection before these
+            self.assertEqual(left, b"")
         self.assertTrue(self.answered(), self.failure)
 
 
