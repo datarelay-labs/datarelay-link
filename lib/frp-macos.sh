@@ -29,9 +29,22 @@ frp_macos_lifecycle_plist_path() {
 }
 
 frp_macos_brew_prefix() {
-  local prefix="" brew_bin=""
+  local prefix="" brew_bin="" candidate
   if [[ -n "${FRP_MACOS_PREFIX:-}" ]]; then
     printf '%s' "$FRP_MACOS_PREFIX"
+    return 0
+  fi
+  # Every later command has to find what the installation wrote, whatever its PATH is.
+  local root="${FRP_CLIENT_TEST_ROOT:-${FRP_CTL_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-}}}}"
+  prefix="$(cat "${root}$(frp_macos_state_root)/cli-prefix" 2>/dev/null || true)"
+  if [[ "$prefix" != /* ]]; then
+    prefix=""
+    for candidate in /usr/local /opt/homebrew; do
+      [[ ! -f "${root}${candidate}/bin/frp-client" ]] || prefix="$candidate"
+    done
+  fi
+  if [[ -n "$prefix" ]]; then
+    printf '%s' "$prefix"
     return 0
   fi
   if frp_command_exists brew; then
@@ -190,12 +203,15 @@ frp_macos_lifecycle_template() {
 }
 
 frp_macos_render_plist() {
-  local dest="$1" template
+  local dest="$1" template python_bin
   template="$(frp_macos_launchd_template)" || {
     echo "ERROR: launchd plist template not found" >&2
     return 1
   }
+  python_bin="$(frp_macos_lifecycle_python)" || return 1
   FRP_PLIST_LABEL="$FRP_MACOS_LAUNCHD_LABEL" \
+  FRP_PLIST_PYTHON="$python_bin" \
+  FRP_PLIST_SUPERVISOR="$(frp_macos_fs /usr/local/lib/drlink/drlink_frpc_supervisor.py)" \
   FRP_PLIST_LAUNCHER="$(frp_macos_fs /usr/local/lib/drlink/drlink-frpc-launch)" \
   FRP_PLIST_FRPC="$(frp_macos_fs /usr/local/bin/frpc)" \
   FRP_PLIST_CONFIG="$(frp_macos_fs /etc/frp/frpc.toml)" \
@@ -207,6 +223,7 @@ from pathlib import Path
 with open(sys.argv[1],'rb') as f: data=plistlib.load(f)
 subs={'@LABEL@':os.environ['FRP_PLIST_LABEL'],
 '@LAUNCHER@':os.environ['FRP_PLIST_LAUNCHER'],
+'@PYTHON@':os.environ['FRP_PLIST_PYTHON'],'@SUPERVISOR@':os.environ['FRP_PLIST_SUPERVISOR'],
 '@FRPC@':os.environ['FRP_PLIST_FRPC'],
 '@CONFIG@':os.environ['FRP_PLIST_CONFIG'],'@STDOUT@':os.environ['FRP_PLIST_STDOUT'],
 '@STDERR@':os.environ['FRP_PLIST_STDERR']}
@@ -219,10 +236,10 @@ def expand(v):
 data=expand(data)
 if any(t in repr(data) for t in subs): raise SystemExit('ERROR: unresolved placeholder in launchd plist')
 if data.get('Label') != subs['@LABEL@']: raise SystemExit('ERROR: launchd plist Label does not match')
-# Pinned boot path: wrapper invalidates verification, then execs frpc -c config.
-want = [subs['@LAUNCHER@'], subs['@FRPC@'], '-c', subs['@CONFIG@']]
+# Pinned boot path: the wrapper invalidates verification, then becomes the supervisor of the frpc processes.
+want = [subs['@LAUNCHER@'], subs['@PYTHON@'], subs['@SUPERVISOR@'], subs['@CONFIG@'], subs['@FRPC@']]
 if data.get('ProgramArguments') != want:
-    raise SystemExit('ERROR: launchd plist ProgramArguments are not the pinned frpc invocation')
+    raise SystemExit('ERROR: launchd plist ProgramArguments are not the pinned supervisor invocation')
 out=Path(sys.argv[2]); out.parent.mkdir(parents=True,exist_ok=True)
 tmp=out.with_name(out.name+'.tmp')
 with open(tmp,'wb') as f: plistlib.dump(data,f)
@@ -234,7 +251,7 @@ PY
 # when no compatible interpreter is available. Use it for every installed
 # execution surface without changing the system Python or shell startup files.
 frp_macos_managed_python() {
-  local root runtime bin marker dir meta owner mode expected_uid=0
+  local root runtime bin marker dir meta owner mode real expected_uid=0
   root="$(frp_macos_fs /etc/frp)"
   runtime="$root/runtime/python"
   bin="$runtime/bin/python3"
@@ -243,8 +260,9 @@ frp_macos_managed_python() {
     expected_uid="$(id -u)"
   fi
   [[ -f "$marker" && -x "$bin" && -L "$bin" ]] || return 1
-  [[ "$(readlink "$bin")" == python3.11 ]] || return 1
-  for dir in "$root" "$root/runtime" "$runtime" "$runtime/bin" "$runtime/bin/python3.11" "$marker"; do
+  real="$(readlink "$bin")"
+  [[ "$real" =~ ^python3\.[0-9]+$ ]] || return 1
+  for dir in "$root" "$root/runtime" "$runtime" "$runtime/bin" "$runtime/bin/$real" "$marker"; do
     [[ -e "$dir" && ! -L "$dir" ]] || return 1
     meta="$(stat -c '%u %a' "$dir" 2>/dev/null)" ||
       meta="$(stat -f '%u %Lp' "$dir" 2>/dev/null)" || return 1
@@ -252,8 +270,10 @@ frp_macos_managed_python() {
     [[ "$owner" == "$expected_uid" && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
     (( (8#$mode & 022) == 0 )) || return 1
   done
-  [[ "$(cat "$marker")" == e1b27b6f634cf9c01722ebae87be0b08c98a21e5b123edbdf3a0e7bf4b57e0ee ]] || return 1
-  "$bin" -I -c 'import sys,ssl,sqlite3,hashlib; sys.exit(0 if sys.version_info[:3] == (3,11,18) else 1)' >/dev/null 2>&1 || return 1
+  # Any release of this product: the archive was checked when it was installed,
+  # and an update keeps the runtime of the release before it.
+  [[ "$(cat "$marker")" =~ ^[0-9a-f]{64}$ ]] || return 1
+  "$bin" -I -c 'import sys,ssl,sqlite3,hashlib; sys.exit(0 if sys.version_info >= (3,7) else 1)' >/dev/null 2>&1 || return 1
   printf '%s' "$bin"
 }
 
@@ -345,6 +365,8 @@ frp_macos_launchd_install() {
   local dest
   dest="$(frp_macos_fs /etc/systemd/system/drlink-client.service)"
   frp_macos_rotate_logs
+  frp_macos_brew_prefix >"$(frp_macos_fs /etc/drlink)/cli-prefix.new" &&
+    mv -f "$(frp_macos_fs /etc/drlink)/cli-prefix.new" "$(frp_macos_fs /etc/drlink)/cli-prefix" || return 1
   frp_require_safe_write_path "$dest" && frp_macos_render_plist "$dest"
 }
 
@@ -376,6 +398,31 @@ frp_macos_lifecycle_set_enabled() {
   frp_launchd_usable || return 0
   case "$action" in enable|disable) ;; *) return 1 ;; esac
   frp_invoke launchctl "$action" "system/${FRP_MACOS_LIFECYCLE_LABEL}" >/dev/null
+}
+
+# The connection of names published by hostname: its job, and the account it runs as.
+frp_macos_web_remove() {
+  local label=com.datarelay.drlink.web account=_drlinkweb i
+  if frp_launchd_usable; then
+    frp_invoke launchctl bootout "system/${label}" >/dev/null 2>&1 || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      frp_invoke launchctl print "system/${label}" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    if frp_invoke launchctl print "system/${label}" >/dev/null 2>&1; then
+      echo "ERROR: ${label} is still running after stop." >&2
+      return 1
+    fi
+  fi
+  rm -f -- "${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-}}${FRP_MACOS_LAUNCHDAEMON_DIR}/${label}.plist" || return 1
+  rm -rf -- "${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-}}${FRP_MACOS_STATE_ROOT_DEFAULT}-web" || return 1
+  [[ -z "${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-}}" ]] || return 0
+  if frp_invoke dscl . -read "/Groups/${account}" RecordName >/dev/null 2>&1; then
+    frp_invoke dscl . -delete "/Groups/${account}" || echo "WARNING: system group ${account} was not removed" >&2
+  fi
+  if frp_invoke dscl . -read "/Users/${account}" RecordName >/dev/null 2>&1; then
+    frp_invoke dscl . -delete "/Users/${account}" || echo "WARNING: system account ${account} was not removed" >&2
+  fi
 }
 
 frp_macos_launchd_stop() {
@@ -412,8 +459,29 @@ frp_macos_launchd_bootstrap() {
 }
 
 frp_macos_launchd_kickstart() {
+  local said
   frp_macos_rotate_logs
-  frp_invoke launchctl kickstart -k "system/${FRP_MACOS_LAUNCHD_LABEL}" >/dev/null 2>&1
+  said="$(frp_invoke launchctl kickstart -k "system/${FRP_MACOS_LAUNCHD_LABEL}" 2>&1)" && return 0
+  echo "ERROR: launchd did not restart the Agent (${FRP_MACOS_LAUNCHD_LABEL}): ${said:-no reason given}" >&2
+  echo "Run: sudo drlink system diagnostics" >&2
+  return 1
+}
+
+# A changed job definition is read only when the job is registered again.
+frp_macos_launchd_reregister() {
+  local i
+  frp_macos_launchd_bootout
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    frp_macos_launchd_running || break
+    sleep 0.2
+  done
+  frp_macos_launchd_bootstrap || return 1
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    ! frp_macos_launchd_running || return 0
+    sleep 0.5
+  done
+  echo "ERROR: launchd registered the Agent again, but it does not run." >&2
+  return 1
 }
 
 frp_macos_launchd_pid() {
@@ -436,6 +504,18 @@ frp_macos_lifecycle_running() {
   local pid
   pid="$(frp_macos_lifecycle_pid || true)"
   [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+}
+
+frp_macos_job_enabled() {
+  # enabled, disabled, or unknown: launchctl keeps this apart from whether the job runs.
+  local state
+  state="$(frp_invoke launchctl print-disabled system 2>/dev/null |
+    awk -v label="$1" 'index($0, "\"" label "\"") {
+      if ($0 ~ /=>[[:space:]]*(true|disabled)([[:space:]]|$)/) print "disabled"
+      else if ($0 ~ /=>[[:space:]]*(false|enabled)([[:space:]]|$)/) print "enabled"
+      exit
+    }')"
+  printf '%s' "${state:-unknown}"
 }
 
 frp_macos_launchd_set_enabled() {

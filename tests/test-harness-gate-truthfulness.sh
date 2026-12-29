@@ -20,6 +20,57 @@ PROD_QUAL_FAILS=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
+# Coordinator check collection must be exact and complete across API pages.
+python3 - "$ROOT" <<'PY' || fail "coordinator CI reads all exact-repository checks"
+import importlib.util, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("coordinator_watch_collect_test", root / "tools/coordinator_watch_collect.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module._git_stdout = lambda worktree, args: "https://github.com/datarelay-labs/datarelay-link-fork.git"
+assert not module._origin_matches(pathlib.Path("."), "datarelay-labs/datarelay-link"), "substring repository match accepted"
+module._git_stdout = lambda worktree, args: "git@github.com:datarelay-labs/datarelay-link.git"
+assert module._origin_matches(pathlib.Path("."), "datarelay-labs/datarelay-link"), "exact SSH repository rejected"
+calls = []
+def gh(args):
+    calls.append(args[-1])
+    page = int(args[-1].rsplit("page=", 1)[1])
+    if page == 1:
+        return {"total_count": 101, "check_runs": [{"status": "completed", "conclusion": "success"}] * 100}
+    return {"total_count": 101, "check_runs": [{"status": "completed", "conclusion": "failure"}]}
+module._run_gh = gh
+doc = module._all_check_runs("datarelay-labs/datarelay-link", "a" * 40)
+assert len(doc["check_runs"]) == 101 and len(calls) == 2, (len(doc["check_runs"]), calls)
+assert module._with_check_runs("PASS", doc) == "FAIL", "101st failed check was omitted"
+print("PASS COORDINATOR_ALL_CHECK_RUNS_EXACT_ORIGIN")
+PY
+
+python3 - "$ROOT" <<'PY' || fail "unreserved intent cannot block the next effect"
+import importlib.util, json, pathlib, sys, tempfile
+from unittest import mock
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "tools"))
+spec = importlib.util.spec_from_file_location("coordinator_watch_host_test", root / "tools/coordinator_watch_host.py")
+host = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host)
+with tempfile.TemporaryDirectory() as tmp:
+    journal = pathlib.Path(tmp) / "journal.json"
+    journal.write_text(json.dumps({"schema_version": 1, "phase": "INTENT",
+        "effect_sha256": "a" * 64, "dispatch_id": "dispatch-a", "receipt": "",
+        "kind": "NOTIFY_OWNER", "attempt_id": "attempt-a"}))
+    request = {"journal_path": journal}
+    watch = {"result": "NOTIFY_OWNER", "next_eligible_check_at": None}
+    with mock.patch.object(host, "_dispatch_id", return_value="dispatch-a"), \
+         mock.patch.object(host, "owner_notification_configured", return_value=True), \
+         mock.patch.object(host, "reserve_dispatch", return_value="reserved"), \
+         mock.patch.object(host, "send_effect", return_value={"outcome": "SUCCEEDED", "receipt": "notice-1", "level": "INFO"}), \
+         mock.patch.object(host, "finalize_dispatch", return_value="ok"), \
+         mock.patch.object(host, "_record_applied", return_value={"result": "DELIVERED"}):
+        result = host._execute_authorized(request, watch, [], {"summary": "new effect"})
+    assert result["result"] == "DELIVERED", result
+print("PASS COORDINATOR_UNRESERVED_INTENT_REPLACED")
+PY
+
 # Sticky semantics: a later PASS cannot erase a recorded FAIL, and the gate
 # file still holds exactly one line per gate.
 pq_gate DEMO FAIL
@@ -47,6 +98,24 @@ fail_lines="$(grep -E '=(FAIL|BLOCKED)$' "$PROD_QUAL_GATES" | wc -l | tr -d ' ')
 [[ "$fail_lines" == "2" ]] || fail "expected 2 fail lines, got $fail_lines"
 [[ "$PROD_QUAL_FAILS" == "2" ]] || fail "expected PROD_QUAL_FAILS=2, got $PROD_QUAL_FAILS"
 pass "fail line count"
+
+# The real orchestrator records child exit status and exact HEAD identity in
+# the gate ledger that pq_failed_gates consumes.
+: >"$PROD_QUAL_GATES"
+pq_gate_from_rc FUNCTIONAL_MATRIX_SCRIPT 23
+grep -qx 'FUNCTIONAL_MATRIX_SCRIPT=FAIL' "$PROD_QUAL_GATES" || fail "failed matrix child was not gated"
+if pq_gate_from_rc EXTENDED_QUALIFICATION_SCRIPT 0; then :; fi
+grep -qx 'EXTENDED_QUALIFICATION_SCRIPT=PASS' "$PROD_QUAL_GATES" || fail "successful extended child did not pass"
+if pq_record_head_unchanged frozen changed; then fail "changed HEAD accepted"; fi
+grep -qx 'HEAD_UNCHANGED=NO' "$PROD_QUAL_GATES" || fail "changed HEAD missing from failure ledger"
+fail_count="$(pq_failed_gates | wc -l | tr -d ' ')"
+[[ "$fail_count" == "2" ]] || fail "child and HEAD failures not consumed by final gate"
+: >"$PROD_QUAL_GATES"
+pq_gate_from_rc FUNCTIONAL_MATRIX_SCRIPT 0
+pq_gate_from_rc EXTENDED_QUALIFICATION_SCRIPT 0
+pq_record_head_unchanged frozen frozen
+[[ "$(pq_failed_gates | wc -l | tr -d ' ')" == "0" ]] || fail "good child results / unchanged HEAD blocked"
+pass "child exit status and HEAD identity use production gate ledger"
 
 # --- Missing gate must not be inferred as PASS ---
 if grep -q '^MISSING_GATE=PASS$' "$PROD_QUAL_GATES"; then
@@ -87,13 +156,15 @@ pass "shorturl gating"
 
 # Current v2.4 targeted feature gates must never be satisfied by a historical
 # skip harness or by retired Service Profile / configurable target-health models.
-python3 - "$ROOT/tests/run-access-control-e2e.sh" "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' \
+python3 - "$ROOT/tests/run-access-control-e2e.sh" "$ROOT/tests/run-production-realistic-qualification.sh" \
+  "$ROOT/tests/lib/access-control-e2e.sh" <<'PY' \
   || fail "current targeted E2E gate ownership is not truthful"
 from pathlib import Path
 import sys
 access = Path(sys.argv[1]).read_text(encoding="utf-8")
 qual = Path(sys.argv[2]).read_text(encoding="utf-8")
 head = "\n".join(access.splitlines()[:20]).lower()
+access += Path(sys.argv[3]).read_text(encoding="utf-8")
 assert "historical legacy" not in head
 assert "skip:" not in head
 assert "exit 0" not in head
@@ -101,9 +172,10 @@ for required in (
     "set remote-access",
     "test remote-access",
     "system export configuration",
-    "system apply configuration",
+    "system rollback",
     "show managed-host '$PREFIX'",
-    "RESTORE_FAILED: pre-run ConfigurationBundle remains",
+    "RESTORE_FAILED: could not return to configuration revision",
+    "RESTORE_COMPARISON_FAILED",
     "if ! restore; then",
     "ACCESS_REAL_E2E=PASS",
 ):
@@ -153,26 +225,42 @@ print("ok")
 PY
 pass "current targeted E2E harness grammar is canonical"
 
+python3 - "$ROOT/tests/live-distro-smoke.sh" "$ROOT/lib/frp_support_bundle.py" <<'PY' || fail "live distro smoke uses retired 2.3 command/unit names"
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+support = Path(sys.argv[2]).read_text(encoding="utf-8")
+for retired in ("unit_probe frps", "unit_probe frpc", "have frpctl", "frpc verify", "frpctl status"):
+    assert retired not in text, retired
+for current in ("unit_probe drlink-server", "unit_probe drlink-client", "drlink show status", "drlink system diagnostics"):
+    assert current in text, current
+start = support.index("PRODUCT_UNITS = (")
+end = support.index(")", start)
+for unit in __import__("re").findall(r'"(drlink-[a-z0-9-]+)"', support[start:end]):
+    assert unit in text, "smoke omits shipped unit " + unit
+print("ok")
+PY
+pass "live distro smoke checks current drlink services and CLI"
+
 # Require PERFORMANCE_BASELINE FAIL path exists for missing artifact / null metrics.
 grep -q 'PERFORMANCE_BASELINE FAIL' "$ROOT/tests/run-prod-qual-extended.sh"
 grep -q 'PERF_BASELINE_HTTP_METRICS' "$ROOT/tests/run-prod-qual-extended.sh" \
   || grep -q 'sample_count' "$ROOT/tests/run-prod-qual-extended.sh"
 pass "perf baseline fail path present"
 
-# --- HEAD_UNCHANGED=NO must be treated as failure signal in orchestrator ---
-grep -q 'HEAD_UNCHANGED=NO' "$ROOT/tests/run-production-realistic-qualification.sh"
-python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' || fail "HEAD_UNCHANGED=NO not failing closed"
+# --- Orchestrator routes exact HEAD result through production helper ---
+grep -q 'pq_record_head_unchanged "$FROZEN_HEAD" "$END_HEAD"' "$ROOT/tests/run-production-realistic-qualification.sh"
+grep -q 'pq_gate_from_rc FUNCTIONAL_MATRIX_SCRIPT' "$ROOT/tests/run-production-realistic-qualification.sh"
+grep -q 'pq_gate_from_rc EXTENDED_QUALIFICATION_SCRIPT' "$ROOT/tests/run-production-realistic-qualification.sh"
+python3 - "$ROOT/tests/run-production-realistic-qualification.sh" <<'PY' || fail "orchestrator child/HEAD gate wiring missing"
 from pathlib import Path
 import sys
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
-assert "HEAD_UNCHANGED=NO" in text
-# Must not treat NO as success in the same branch that writes YES success.
-idx = text.find('HEAD_UNCHANGED=NO')
-window = text[max(0, idx - 200): idx + 200]
-assert "FINAL=PASS" not in window.split("HEAD_UNCHANGED=NO")[0][-80:]
+assert text.index('pq_gate_from_rc FUNCTIONAL_MATRIX_SCRIPT') < text.index('pq_gate_from_rc EXTENDED_QUALIFICATION_SCRIPT')
+assert text.rfind('pq_record_head_unchanged "$FROZEN_HEAD" "$END_HEAD"') > text.index('END_HEAD=')
 print("ok")
 PY
-pass "HEAD_UNCHANGED=NO present"
+pass "matrix, extended and immutable HEAD gates wired"
 
 # --- Child non-zero / simultaneous mutation must capture RCs (not wait || true alone) ---
 python3 - "$ROOT/tests/run-prod-qual-extended.sh" <<'PY' || fail "simultaneous still swallows child RCs"
@@ -202,7 +290,7 @@ assert "FLEET_POST_RESTORE_RC=" in text or "FLEET_RESTORE=FAIL" in text
 # backup/restore failure must bump FAILED
 assert "FAILED=$((FAILED + 1))" in text
 idx = text.find("FLEET backup/restore")
-chunk = text[idx:idx+1800]
+chunk = text[idx:text.index("\nfi\n", idx)]
 assert "backup_rc" in chunk and "restore_rc" in chunk
 assert "FAILED=$((FAILED + 1))" in chunk
 print("ok")
@@ -218,7 +306,7 @@ idx = text.find("sudo reboot")
 assert idx > 0
 window = text[idx:idx+900]
 assert "|| true" in window  # reboot itself may soft-fail mid-drop
-assert "FLEET_REBOOT_RECOVERY" in text[idx:idx+2000]
+assert "FLEET_REBOOT_RECOVERY" in text[idx:text.index("External SSH via DNS", idx)]
 assert "FLEET_REBOOT_RECOVERY=FAIL" in text
 print("ok")
 PY
@@ -253,7 +341,12 @@ body = text[idx:end if end > 0 else idx + 3500]
 for line in body.splitlines():
     if "curl" in line and "example.com" in line:
         assert "|| true" not in line, line
-assert "SOAK_PROBE_OK" in body and "SOAK_PROBE_FAIL" in body
+assert "SOAK_PROBE_OK" in body and "SOAK_PROBE_FAIL" in body and "soak-failures.tsv" in body
+import re as _re, subprocess as _sp
+rule = _re.search(r"^soak_availability\(\) \{.*?^\}", text, _re.M | _re.S).group(0)
+for args, good in (("1648 0 0", True), ("1456 192 192", False), ("1647 1 1", False), ("1640 8 0", True), ("0 0 0", False), ("100 90 0", False)):
+    code = _sp.run(["bash", "-c", rule + "\nsoak_availability " + args]).returncode
+    assert (code == 0) is good, ("soak_availability", args, code)
 assert "avail_ok" in body
 print("ok")
 PY
@@ -427,7 +520,7 @@ assert "unset internet-access '$apt_rule'" in body
 assert "set internet-access '$apt_rule'" in body
 assert "set internet-access '$git_rule' disabled" in body
 assert "set internet-access '$git_rule' enabled" in body
-assert "curl.exe" in body and "PROXY_CONFIGURATION_VERIFIED=PASS" in body
+assert "curl.exe" in body and "denied=403;" in body and "http=200;" in body and "https=200;" in body
 cleanup = text[text.find("phase_extended_cleanup()"):text.find("\n# ---------------------------------------------------------------------------\n# Wrong-role", text.find("phase_extended_cleanup()"))]
 assert "pq-github-com" in cleanup and "pq-archive-ubuntu-com" in cleanup
 assert "rm -rf /tmp/pq-apt" in cleanup
@@ -441,7 +534,7 @@ assert "urlsafe_b64encode" in body and "urlsafe_b64decode" in body
 assert "egress connection log path changed after snapshot" in body
 assert "set no_proxy=&& set NO_PROXY=&&" not in body
 assert "WINDOWS_PROXY_APPLICATION_PATH=PASS" in body
-assert "missing fresh Windows proxy traversal audit record" in body
+assert "the refused request of the Windows host has %d rows in the log" in body
 # Destructive public cleanup must honor the y/N contract introduced by the
 # final CLI reconciliation. Non-interactive qualification may not rely on
 # EOF/default cancellation or silently bypass the public command.
@@ -469,3 +562,19 @@ PY
 pass "real-app egress proxy/config/audit/deny-recovery contract"
 
 echo "PASS harness gate truthfulness"
+
+# Canonical Zero-Touch input helper must deliver one answer per current wizard prompt.
+source "$ROOT/tests/lib/zero_touch_input.sh"
+zt_payload="$(zero_touch_wizard_payload 1 gate-client note)"
+zt_answers="$(printf '%s' "$zt_payload" | base64 -d)"
+[[ "$zt_answers" == $'1\ngate-client\nnote\n\n\n1\n22\n1' ]] || fail "Zero-Touch wizard payload answers are not line-delimited/current"
+pass "Zero-Touch wizard input helper is line-delimited and complete"
+
+python3 - "$ROOT/tests/run-short-url-e2e.sh" <<'PY' || fail "short URL target guard missing"
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text()
+assert 'frp_require_release_target || exit 1' in text
+assert 'SERVER_ALIAS="${FRP_E2E_SERVER_ALIAS:-frp-e2e-server}"' not in text
+PY
+pass "short URL E2E requires an explicit owner-assigned target"

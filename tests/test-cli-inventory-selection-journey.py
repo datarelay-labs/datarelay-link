@@ -79,7 +79,6 @@ class InventoryJourney(unittest.TestCase):
             ("service-group","service-groups"),
             ("permission-object","permission-objects"),
             ("permission-group","permission-groups"),
-            ("enrollment","enrollments"),
             ("ai-identity","ai-identities"),
         ):
             with self.subTest(singular=singular):

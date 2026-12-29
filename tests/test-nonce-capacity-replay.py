@@ -71,6 +71,47 @@ class NonceCapacityReplayTests(unittest.TestCase):
         self.assertEqual(self.allocator.check_nonce(self.mid, nonce, self.now),
                          "replayed request")
 
+    def test_single_lock_snapshot_preserves_expiry_capacity_and_replay(self):
+        from unittest import mock
+        mid=self.mid
+        old="a"*64
+        fresh="b"*64
+        overflow="c"*64
+        self.allocator.save_nonces({"schema_version":1,"nonces":{
+            mid+":"+old:self.now-1}})
+        with mock.patch.object(MOD,"MAX_NONCES_PER_CLIENT",1):
+            with self.allocator.ai_nonce_admission() as (check,commit):
+                self.assertIsNone(check(mid,fresh,self.now))
+                self.assertIsNone(commit(mid,fresh,self.now))
+            with self.assertRaises(RuntimeError):
+                commit(mid,fresh,self.now)
+            self.assertNotIn(mid+":"+old,self.allocator.load_nonces()["nonces"])
+            with self.allocator.ai_nonce_admission() as (check,commit):
+                self.assertEqual(check(mid,fresh,self.now),"replayed request")
+                with self.assertRaises(RuntimeError):
+                    commit(mid,fresh,self.now)
+            with self.allocator.ai_nonce_admission() as (check,commit):
+                self.assertIsNone(check(mid,overflow,self.now))
+                self.assertEqual(commit(mid,overflow,self.now),"nonce store full; retry later")
+            self.assertEqual(self.allocator.check_nonce(mid,fresh,self.now),"replayed request")
+            self.assertIsNone(self.allocator.check_nonce(mid,overflow,self.now))
+            with self.allocator.ai_nonce_admission() as (check,commit):
+                self.assertIsNone(check(mid,overflow,self.now))
+                with self.assertRaises(RuntimeError):
+                    commit(mid,fresh,self.now)
+            self.assertIsNone(self.allocator.check_nonce(mid,overflow,self.now))
+
+    def test_startup_cleanup_does_not_overwrite_lock_owned_nonce_state(self):
+        from unittest import mock
+        key=self.mid+":"+"a"*64
+        self.allocator.save_nonces({"schema_version":1,"nonces":{key:self.now-5}})
+        with mock.patch.object(self.allocator,"cleanup_expired_bootstrap_tickets"):
+            with self.allocator.registry_lock():
+                self.allocator.cleanup_expired_enrollments()
+                self.assertIn(key,self.allocator.load_nonces()["nonces"])
+            self.allocator.cleanup_expired_enrollments()
+            self.assertNotIn(key,self.allocator.load_nonces()["nonces"])
+
     def test_capacity_boundary_rejects_full_without_evicting_fresh(self):
         # Fill to cap with fresh nonces.
         for i in range(MOD.MAX_NONCES_PER_CLIENT):

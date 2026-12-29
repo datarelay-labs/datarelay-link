@@ -39,7 +39,7 @@ root = Path(sys.argv[1])
     json.dumps({'schema_version': 2, 'egress_profiles': {}}) + '\n'
 )
 (root / 'etc/drlink/version').write_text(
-    'PROJECT_VERSION=2.2.1\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=dev\nSOURCE_REF=main\n'
+    'PROJECT_VERSION=2.2.1\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=dev\nSOURCE_REF=main\n'
     'BUNDLE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
 )
 (root / 'etc/frp/frps.toml').write_text('bindPort = 443\n')
@@ -226,7 +226,12 @@ python3 "$REVOKE" "$REV_P" >/dev/null
 pass "PENDING_REVOKE"
 
 seed_manual cccccccccccccccc bound ''
-python3 "$REVOKE" cccccccccccccccc >/dev/null 2>"$WORK/rev-bound.err" || true
+python3 "$REVOKE" cccccccccccccccc >/dev/null || fail "BOUND_REVOKE refused"
+python3 - "$TREE/var/lib/drlink/enrollments/cccccccccccccccc.json" <<'PY' || fail "BOUND_REVOKE not recorded"
+import json, sys
+record = json.load(open(sys.argv[1]))
+assert record["bound_machine_id"] and record["revoked_at"], record
+PY
 pass "BOUND_REVOKE"
 
 seed_manual dddddddddddddddd expired '2026-07-01T00:00:00Z'
@@ -409,7 +414,10 @@ export FRP_ENROLLMENT_PURGE_YES=yes
 
 seed_manual 1212121212121212 expired '2026-01-01T00:00:00Z'
 seed_manual 1313131313131313 completed '2026-01-01T00:00:00Z'
-python3 "$PURGE" enrollments --older-than 30 | grep -q 'Matched records' || fail "BULK_PURGE_PREVIEW"
+# Capture first: `grep -q` closes the pipe at the first match and the purge tool, which keeps
+# printing, then dies with BrokenPipeError (exit 1 under pipefail) -- a race, not a product result.
+purge_out="$(python3 "$PURGE" enrollments --older-than 30)" || fail "BULK_PURGE_PREVIEW command"
+grep -q 'Matched records' <<<"$purge_out" || fail "BULK_PURGE_PREVIEW"
 python3 "$PURGE" enrollments --older-than 30 >/dev/null
 [[ ! -f "$TREE/var/lib/drlink/enrollments/1212121212121212.json" ]] || fail "BULK_PURGE"
 pass "BULK_PURGE"
@@ -419,9 +427,6 @@ python3 - "$TREE" <<'PY'
 import json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-audit = root / 'var/log/drlink/audit.log'
-# Ensure audit path exists for try_emit
-audit.parent.mkdir(parents=True, exist_ok=True)
 # Seed a completed terminal with a lookalike secret and purge it
 eid = '1515151515151515'
 rec = {
@@ -436,21 +441,15 @@ rec = {
 (root / 'var/lib/drlink/enrollments' / (eid + '.json')).write_text(json.dumps(rec) + '\n')
 PY
 python3 "$PURGE" enrollment 1515151515151515 >/dev/null
-python3 - "$TREE" <<'PY'
-import sys
+python3 - "$TREE" <<'PY' || fail "AUDIT"
+import json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
-text = ''
-for path in root.glob('var/log/**/*'):
-    if path.is_file():
-        text += path.read_text(encoding='utf-8', errors='replace')
-# Also check common audit locations under test root
-for rel in ('var/log/drlink/audit.log', 'var/lib/drlink/audit.log'):
-    p = root / rel
-    if p.is_file():
-        text += p.read_text(encoding='utf-8', errors='replace')
-forbidden = ['deadbeef' * 8, 'bt1.', 'zt1.']
-for item in forbidden:
+text = (root / 'var/log/drlink/audit.jsonl').read_text(encoding='utf-8')
+purged = [event for event in map(json.loads, text.splitlines())
+          if event['event'] == 'enrollment.purged' and event['details'].get('enrollment_id') == '1515151515151515']
+assert len(purged) == 1, 'FAIL AUDIT: the purge is not in the audit log'
+for item in ('deadbeef' * 8, 'bt1.', 'zt1.'):
     if item in text:
         raise SystemExit('FAIL AUDIT_SECRET_REDACTION found %r' % item)
 print('PASS AUDIT_SECRET_REDACTION')
@@ -476,10 +475,10 @@ python3 "$CREATE" --client-name after-backup-cleanup >"$WORK/cleanup-trigger.out
 [[ ! -f "$TREE/var/lib/drlink/enrollments/1616161616161616.json" ]] || fail "BACKUP_CLEANUP old"
 python3 "$BACKUP" "$WORK/after.tar.gz" >/dev/null
 # Restore pre-cleanup backup → old record returns
-python3 "$RESTORE" "$WORK/before.tar.gz" >/dev/null
+python3 "$RESTORE" "$WORK/before.tar.gz" --yes >/dev/null
 [[ -f "$TREE/var/lib/drlink/enrollments/1616161616161616.json" ]] || fail "BACKUP_RESTORE before"
 # Restore post-cleanup backup → old record stays absent
-python3 "$RESTORE" "$WORK/after.tar.gz" >/dev/null
+python3 "$RESTORE" "$WORK/after.tar.gz" --yes >/dev/null
 [[ ! -f "$TREE/var/lib/drlink/enrollments/1616161616161616.json" ]] || fail "BACKUP_RESTORE after absent"
 [[ -f "$TREE/var/lib/drlink/enrollments/1818181818181818.json" ]] || fail "BACKUP_RESTORE recent retained"
 pass "BACKUP_RESTORE"

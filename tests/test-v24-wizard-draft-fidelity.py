@@ -16,12 +16,16 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_control_cli as cli  # noqa: E402
+import drlink_mgmt_sync as mgmt  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
+import drlink_v24_cli  # noqa: E402
+import drlink_v24_wizard as wizard  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 from drlink_v24_wizard import ScriptedIO, set_wizard_io  # noqa: E402
 
@@ -118,6 +122,32 @@ class WizardDraftFidelity(unittest.TestCase):
         self.assertIsNotNone(self._saved("abandon"), text)
         self.assertIsNone(self.plane.get_object("tmp-src"), "the abandoned draft object was committed")
 
+    def test_a_value_drafted_twice_offers_the_first_draft(self):
+        session = wizard.WizardSession("remote-access", "r", "create", before={})
+        scripted = LabelIO(["one", "ip", "203.0.113.10", "two", "ip", "203.0.113.10", "y",
+                            "web-a", "tcp", "8443", "web-b", "tcp", "8443", "y"])
+        network = lambda: wizard._inline_network_object(scripted, session, self.plane)
+        service = lambda: wizard._inline_service_object(scripted, session, plane=self.plane)
+        self.assertEqual([network(), network(), service(), service()], ["one", "one", "web-a", "web-a"])
+        self.assertEqual([d.name for d in session.inline], ["one", "web-a"])
+
+    def test_ctrl_c_after_a_stored_fqdn_service_says_stored(self):
+        initial = {"destination": "this-host", "service": "ssh", "enabled": True}
+        catalog, out = {"serviceObjects": [{"name": "ssh", "type": "tcp"}]}, io.StringIO()
+        with mock.patch.object(v24, "resolve_agent_pending_web_for_edit", return_value=None), \
+                mock.patch.object(mgmt, "fetch_server_catalog", return_value=catalog), \
+                mock.patch.object(mgmt, "pending_web_catalog_records", return_value=("e", [])), \
+                mock.patch.object(mgmt, "preview_web_name_on_server", return_value={}), \
+                mock.patch.object(mgmt, "pending_web_selector_review", return_value={}), \
+                mock.patch.object(v24, "change_pending_web_agent", return_value={}) as stored, \
+                mock.patch.object(drlink_v24_cli, "_connect_pending_web", side_effect=KeyboardInterrupt), \
+                redirect_stdout(out):
+            rc = wizard._reviewed_web_wizard(self.plane, LabelIO(["http", "Apply"]), "site", initial=initial)
+        stored.assert_called_once()
+        self.assertEqual(rc, 1)
+        self.assertIn("The change is stored", out.getvalue())
+        self.assertNotIn("No changes were applied", out.getvalue())
+
     def test_inline_object_that_stays_selected_is_still_created(self):
         rc, text = self._wizard("keep-inline", [
             "+ Create Network Object", "kept-src", "ip", "203.0.113.11", "lab", "ssh", "y", "Edit",
@@ -170,12 +200,137 @@ class WizardDraftFidelity(unittest.TestCase):
         self.assertIn("already exists", text)
         self.assertEqual(dict(self.plane.get_object("lab")), before, text)
 
+    def test_concurrent_inline_network_definition_is_create_only(self):
+        from drlink_control_plane import ConcurrencyError
+        session = wizard.WizardSession("remote-access", "race", "create")
+        session.inline.append(wizard.DraftObject("network-object", "race-src",
+                                                  {"type": "ip", "value": "203.0.113.10"}))
+        self.plane.set_object_type("race-src", "host")
+        self.plane.set_object_value("race-src", "203.0.113.99")
+        with self.assertRaises(ConcurrencyError):
+            wizard._apply_inline_then(self.plane, session, lambda: None, roots=("race-src",))
+        self.assertEqual(self.plane._object_values(self.plane.get_object("race-src")["id"]), ["203.0.113.99"])
+
+    def test_reviewed_reference_change_blocks_apply(self):
+        from drlink_control_plane import ConcurrencyError
+        session = wizard.WizardSession("remote-access", "race-rule", "create")
+        reviewed = v24.review_definitions(self.plane, [("network", "lab")])
+        self.plane.set_object_value("lab", "198.51.100.99")
+        with self.assertRaises(ConcurrencyError):
+            wizard._wizard_mutate(self.plane, "set remote-access race-rule", "wizard access rule", session,
+                                  lambda: None, io=ScriptedIO([]), reviewed_definitions=reviewed)
+        self.assertEqual(set(self.plane._object_values(self.plane.get_object("lab")["id"])),
+                         {"198.51.100.20", "198.51.100.99"})
+
+    def test_a_reference_changed_after_the_review_is_not_saved_by_the_wizard(self):
+        """The whole public Wizard: another session changes the Object, the Service or the Group while Apply waits."""
+        self.plane.set_object_type("spare", "host")
+        self.plane.set_object_value("spare", "198.51.100.30")
+        v24.set_network_group(self.plane, "labs", members=["lab"], oneshot=True)
+        changes = {
+            "object": ("lab", lambda: self.plane.set_object_value("lab", "198.51.100.99")),
+            "service": ("lab", lambda: v24.set_service_object(self.plane, "ssh", type="tcp", port=2200, oneshot=True, confirm=True)),
+            "group": ("labs", lambda: v24.set_network_group(self.plane, "labs", members=["lab", "spare"], oneshot=True, confirm=True)),
+        }
+        for kind, (destination, change) in changes.items():
+            class RacingIO(LabelIO):
+                def ask(io_self, *args, **kwargs):
+                    answer = super(RacingIO, io_self).ask(*args, **kwargs)
+                    if io_self._idx == len(io_self.answers):  # the answer Apply
+                        change()
+                    return answer
+            with self.subTest(kind=kind):
+                name = "race-" + kind
+                with mock.patch.dict(globals(), {"LabelIO": RacingIO}):
+                    rc, text = self._wizard(name, ["ubuntu-prod", destination, "ssh", "y", "Apply"])
+                self.assertIn("Review", text)
+                self.assertIsNone(self._saved(name), text)
+                self.assertNotEqual(rc, 0, text)
+
+    def test_remote_review_says_when_the_rules_do_not_decide(self):
+        for state, said, effect in (("disabled", "Access is stopped", "DENY"), ("bypassed", "The Rules are bypassed", "ALLOW")):
+            self.plane.conn.execute("UPDATE access_policies SET mode='whitelist', enforcement=? WHERE plane='remote'", (state,))
+            self.plane.conn.commit()
+            rc, text = self._wizard("rule-" + state, ["ubuntu-prod", "lab", "ssh", "y", "Apply"])
+            self.assertEqual(rc, 0, text)
+            self.assertIn(said, text)
+            self.assertIn("effective access is " + effect, text)
+
+    def test_managed_endpoint_is_not_an_edit_or_delete_candidate(self):
+        self.plane.upsert_client("d" * 32, label="managed-lab", hostname="managed-lab")
+        self.assertNotIn("managed-lab", wizard._stored_names(self.plane, "network-object"))
+
+    def test_non_ascii_digit_service_port_is_reprompted(self):
+        io = ScriptedIO(["unicode-port", "tcp", "²", "8080"])
+        session = wizard.WizardSession("service-object", "unicode-port", "create")
+        self.assertEqual(wizard._inline_service_object(io, session, plane=self.plane), "unicode-port")
+        self.assertIn("Enter a port between 1 and 65535.", "".join(io.out))
+        self.assertEqual(session.inline[0].fields["port"], 8080)
+
     def test_remote_service_wizard_keeps_the_drafted_enabled_value_on_edit(self):
         rc, text = self._wizard("svc-draft", ["this-host", "ssh", "none", "n", "Edit",
                                               "this-host", "ssh", "", "", "Cancel"], family="remote-service")
         self.assertEqual(rc, 0, text)
         self.assertEqual(text.count("Enabled     : NO"), 2, text)
         self.assertNotIn("Enabled     : YES", text)
+
+    def test_internet_destination_rejects_groups_that_include_a_managed_host(self):
+        self.plane.upsert_client("d" * 32, label="managed-lab", hostname="managed-lab")
+        v24.set_network_group(self.plane, "mixed-targets", members=["managed-lab", "lab"], oneshot=True)
+        session = wizard.WizardSession("internet-access", "internet-test", "create")
+        scripted = LabelIO(["mixed-targets", "lab"])
+        result = wizard._select_network_selector(scripted, self.plane, session, "Destination", internet_dest=True)
+        self.assertEqual(result, "lab")
+        self.assertIn("directly or through a Network Group", "".join(scripted.out))
+
+    def test_web_apply_binds_the_automatic_hostname_shown_in_review_and_reviews_again(self):
+        self.plane.upsert_client("e" * 32, label="web-host", hostname="web-host")
+        names = [{"hostname": "web-host-site.web.example.test", "hostname_intent": "auto"},
+                 {"hostname": "web-host-site-2.web.example.test", "hostname_intent": "auto"}]
+        changed = [v24.WebNameChanged("Name was reserved by another publication", "web-host-site-2.web.example.test"), {}]
+        catalog = {"serviceObjects": [{"id": "svc", "name": "ssh", "type": "tcp", "port": 22,
+                                      "application": "http", "generation": 1}]}
+        with mock.patch.object(mgmt, "build_catalog_payload", return_value=catalog), \
+             mock.patch("frp_server_config.load_config", return_value={}), \
+             mock.patch("drlink_web_names.preview", side_effect=names), \
+             mock.patch.object(mgmt, "pending_web_selector_review", return_value={}), \
+             mock.patch.object(v24, "change_pending_web_managed", side_effect=changed) as apply, \
+             mock.patch.object(wizard, "is_terminal", return_value=True), \
+             mock.patch.object(drlink_v24_cli, "_sync_web"), \
+             mock.patch.object(drlink_v24_cli, "_print_pending_web"), \
+             redirect_stdout(io.StringIO()):
+            rc = wizard._reviewed_web_wizard(self.plane, LabelIO(["1", "1"]), "site",
+                client=self.plane.require_client("web-host"), initial={"destination": "this-host", "service": "ssh", "enabled": True})
+        self.assertEqual(rc, 0)
+        self.assertEqual([call.kwargs["expected_hostname"] for call in apply.call_args_list],
+                         ["web-host-site.web.example.test", "web-host-site-2.web.example.test"])
+
+    def test_system_execution_cancel_returns_success_without_mutation(self):
+        out = io.StringIO()
+        scripted = ScriptedIO([])
+        with mock.patch.object(self.plane, "root", "/"), mock.patch.object(wizard.os, "geteuid", return_value=0), \
+             mock.patch.object(wizard.sys.stdin, "isatty", return_value=True), \
+             mock.patch.object(wizard, "is_terminal", return_value=True), \
+             mock.patch.object(wizard, "_local_execution_review", side_effect=wizard.WizardCancelled), \
+             redirect_stdout(out):
+            rc = wizard.run_local_execution_setup(self.plane, "configure", scripted)
+        self.assertEqual(rc, 0)
+        self.assertIn("No changes were applied", "".join(scripted.out))
+
+    def test_unchanged_managed_service_review_does_not_show_blank_hostname_as_a_change(self):
+        self.plane.upsert_client("f" * 32, label="remote-host", hostname="remote-host")
+        existing = {"destination": "this-host", "service": "ssh", "enabled": True}
+        answers = LabelIO(["", "ssh", "", "", "Apply"])
+        out = io.StringIO()
+        with mock.patch.object(v24, "_managed_remote_service_definition", return_value=existing), \
+             mock.patch.object(v24, "queue_managed_remote_service", return_value={"id": "req"}), \
+             redirect_stdout(out):
+            rc = wizard._managed_remote_service(self.plane, "remote-host", "ssh", answers)
+        self.assertEqual(rc, 0, out.getvalue())
+        shown = "".join(answers.out)
+        self.assertIn("Review", shown)
+        self.assertNotIn("public_hostname", shown)
+        self.assertIn("Before\n------\nDestination : this-host\nService : ssh\nEnabled : YES\nPublic Hostname : -\n\nAfter\n-----\n\n1) Apply", shown)
 
 
 if __name__ == "__main__":

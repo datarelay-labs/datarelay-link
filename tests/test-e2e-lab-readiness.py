@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Supporting unit checks for the read-only E2E lab preflight (not user E2E)."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -30,6 +31,60 @@ def unix_response(installed="NO", source=None, paths=(), active=False):
 
 
 class LabReadinessSupportingTests(unittest.TestCase):
+    def test_linux_cleanroom_probe_covers_installed_runtime_files_and_units(self):
+        probe = lab.UNIX_READ_ONLY
+        self.assertIn("/usr/local/lib/drlink", probe)
+        self.assertIn("systemctl list-unit-files", probe)
+        self.assertIn("systemctl list-units --all", probe)
+        self.assertIn("drlink-*", probe)
+        self.assertIn("frp*", probe)
+        self.assertIn("/usr/local/sbin", probe)
+        self.assertIn("/usr/local/bin", probe)
+        self.assertIn("drlink-relay.service", lab.PRODUCT_UNITS)
+
+    def test_probe_text_with_stub_systemd_reports_product_units_and_wrappers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "root"
+            bin_dir = Path(temp) / "bin"
+            root.mkdir()
+            bin_dir.mkdir()
+            stub = bin_dir / "systemctl"
+            stub.write_text(
+                "#!/bin/sh\ncase $1 in\n"
+                "list-unit-files) cat \"$UNIT_FILES\" ;;\n"
+                "list-units) cat \"$UNIT_UNITS\" ;;\nesac\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            unit = "drlink-relay.service"
+            files = Path(temp) / "unit-files.txt"
+            units = Path(temp) / "units.txt"
+            files.write_text(unit + " enabled\n", encoding="utf-8")
+            units.write_text("", encoding="utf-8")
+            env = dict(__import__("os").environ)
+            env.update({"PATH": str(bin_dir) + os.pathsep + "/usr/bin:/bin",
+                        "DRLINK_E2E_PROBE_ROOT": str(root),
+                        "UNIT_FILES": str(files), "UNIT_UNITS": str(units)})
+            probe = subprocess.run(["sh", "-c", lab.UNIX_READ_ONLY], env=env,
+                                   text=True, capture_output=True)
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            row = lab.classify_host(host(), probe, HASH_A)
+            self.assertEqual(row["status"], "NOT_READY")
+            self.assertEqual(row["reason"], "RESIDUAL_STATE_OR_ACTIVE_UNITS")
+            self.assertEqual(row["service_units"].get("UNIT_" + unit), "registered")
+
+            wrapper = root / "usr/local/bin/drlink"
+            wrapper.parent.mkdir(parents=True)
+            wrapper.write_text("stub", encoding="utf-8")
+            files.write_text("", encoding="utf-8")
+            probe = subprocess.run(["sh", "-c", lab.UNIX_READ_ONLY], env=env,
+                                   text=True, capture_output=True)
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            self.assertTrue(any(line.startswith("WRAPPER_PRESENT=/usr/local/bin/drlink")
+                                for line in probe.stdout.splitlines()))
+            row = lab.classify_host(host(), probe, HASH_A)
+            self.assertEqual(row["status"], "NOT_READY")
+
     def test_valid_assigned_host_set_and_invalid_alias_fails_closed(self):
         self.assertFalse(lab.verify_manifest({"hosts": [host()]}))
         for alias in ("frp-e2e-macos",

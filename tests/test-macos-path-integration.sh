@@ -26,6 +26,9 @@ printf '#!/bin/sh\nexit 0\n' >"$runtime/bin/python3.11"
 chmod 0755 "$runtime/bin/python3.11"
 ln -s python3.11 "$runtime/bin/python3"
 [[ "$(frp_macos_managed_python)" == "$runtime/bin/python3" ]]
+# After an update the runtime of the release before it stays in use.
+printf '%s\n' "$(printf earlier | sha256sum | cut -c1-64)" >"$runtime/.drlink-runtime-sha256"
+[[ "$(frp_macos_managed_python)" == "$runtime/bin/python3" ]]
 [[ "$(frp_macos_lifecycle_python)" == "$runtime/bin/python3" ]]
 old_path="$PATH"
 frp_select_compatible_python

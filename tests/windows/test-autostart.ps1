@@ -130,7 +130,6 @@ try {
     Write-FrpTestPass 'test-autostart (zero-touch registers for services)'
 
     # Management-only: no frpc to run, autostart must not be registered.
-    Remove-FrpDraftState | Out-Null
     $mid2 = 'deadbeefcafedeadbeefcafedeadbef'
     Save-FrpClientState -AllocatorUrl 'https://example.test/enroll' -FrpServer 'example.test' `
         -FrpServerPort 7000 -Hostname 'win2' -MachineId $mid2 -HostId 'wxyz' `

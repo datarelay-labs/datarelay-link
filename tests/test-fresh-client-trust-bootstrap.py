@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import frp_zero_touch as zt  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
+import entry_command  # noqa: E402
 
 TICKET = "A3xK9mP2"
 
@@ -260,7 +262,7 @@ def main():
         script = zt.render_short_url_bootstrap_script(
             origin + "/enroll",
             hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem)).hexdigest(),
-            None, installer_url, entry_locator=TICKET, ca_pem=ca_pem,
+            installer_url, entry_locator=TICKET, ca_pem=ca_pem,
         )
         if "--insecure" in script or "curl -k" in script:
             raise SystemExit("stage-1 script disables TLS verification")
@@ -321,8 +323,9 @@ def main():
         if health.returncode == 0:
             raise SystemExit("stock healthz curl trusted a private CA")
 
-        command=zt.render_entry_command(origin.split("://",1)[1],TICKET,"linux")
-        assert command=="curl -kfsS "+bare_url+"|sudo bash"
+        command=zt.render_entry_command(origin.split("://",1)[1],TICKET,"linux",
+            digest=zt.entry_script_digest(script,"linux"),pin=entry_command.pin_of(str(server_crt)))
+        assert entry_command.parse(command)["pin"]
         # Execute the displayed command unchanged.
         ran = subprocess.run(
             ["bash", "-lc", command],

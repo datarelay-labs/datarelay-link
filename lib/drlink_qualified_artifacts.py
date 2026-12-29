@@ -14,33 +14,56 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
+import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
 DRLINK_VERSION = "2.4.0"
-FRP_VERSION = "0.71.0"
-FRP_UPSTREAM_TAG = "v0.71.0"
-FRP_UPSTREAM_COMMIT = "4a23aa181c1d7e28eecaa8216024ed753b9d27c8"
+FRP_VERSION = "0.72.1"
+FRP_UPSTREAM_TAG = "v0.72.1"
+FRP_UPSTREAM_COMMIT = "e5b06c767f624883bfde83313ff244100d73630b"
 FRP_UPSTREAM_SOURCE_URL = (
     "https://github.com/fatedier/frp/archive/"
-    "4a23aa181c1d7e28eecaa8216024ed753b9d27c8.tar.gz"
+    "e5b06c767f624883bfde83313ff244100d73630b.tar.gz"
 )
 QUALIFICATION_STATUS = "PASS"
 
 INSTALLED_ARTIFACT_ROOT = "/usr/local/share/drlink/artifacts"
 HTTP_PREFIX = "/artifacts/"
-REPO_FRP_REL = "third_party/frp/v0.71.0"
+REPO_FRP_REL = "third_party/frp/v0.72.1"
 
 SUPPORTED = (
-    ("linux", "amd64", "frp_0.71.0_linux_amd64.tar.gz",
-     "84f27e39f11169f7adcef8e8b70c9329de17747b1f14dad9fb95eef5682ea716"),
-    ("linux", "arm64", "frp_0.71.0_linux_arm64.tar.gz",
-     "f33c293c275d8fc68c654b6fba8f10b2551d6463d09a9fc9cffb7227eae82266"),
-    ("darwin", "arm64", "frp_0.71.0_darwin_arm64.tar.gz",
-     "45be02b186860d375ed49a8941ae9569628a54bf14e67fc36b29c98c99dabcc6"),
-    ("windows", "amd64", "frp_0.71.0_windows_amd64.zip",
-     "9e5062e3e5cf07e67144a3a4acf175ef6a2486f3605dd6cf288bae34ab39819f"),
+    ("linux", "amd64", "frp_0.72.1_linux_amd64.tar.gz",
+     "2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394"),
+    ("linux", "arm64", "frp_0.72.1_linux_arm64.tar.gz",
+     "3e871c34999cc25a20078fe3ccd3e58c6bdd339abe7a07320c5431cb08f0ce2d"),
+    ("darwin", "arm64", "frp_0.72.1_darwin_arm64.tar.gz",
+     "05b04f1b23ada78c1bd683f510914e4631e8726a3c069a2ab0327600b0aea6cc"),
+    ("windows", "amd64", "frp_0.72.1_windows_amd64_client.zip",
+     "c48ac9352585a8c5ce625aefcbf0a3f566fc5c7b9ded36c287035df1d05aa717"),
 )
+
+# The interpreter for a new Agent Host that has none: for good on a Mac, on Linux only until the
+# package manager of the host has installed one. An Agent Host never goes to the publisher. This
+# Server fetches a file once, when the first host asks for it, and checks it against these values.
+AGENT_RUNTIME_VERSION = "3.11.18"
+AGENT_RUNTIME_RELEASE = "https://github.com/astral-sh/python-build-standalone/releases/download/20261123/"
+AGENT_RUNTIME_HOSTS = ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
+AGENT_RUNTIME_DIR = "/var/lib/drlink/agent-runtimes"
+AGENT_RUNTIMES = {
+    "python-3.11.18-darwin-arm64.tar.gz": (
+        "macOS on Apple Silicon", "cpython-3.11.18+20261123-aarch64-apple-darwin-install_only.tar.gz",
+        27139797, "e1b27b6f634cf9c01722ebae87be0b08c98a21e5b123edbdf3a0e7bf4b57e0ee"),
+    "python-3.11.18-linux-amd64.tar.gz": (
+        "Linux x86_64", "cpython-3.11.18+20261123-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        30809935, "75b92c55bc6a5f58fe4d08fc5261c983b2b17930192d62946fe7c9cf6fd66316"),
+    "python-3.11.18-linux-arm64.tar.gz": (
+        "Linux ARM64", "cpython-3.11.18+20261123-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        31168662, "cc55f9298334bfd87f932368368dc33f88d608dacc01bd6602a05e01dc9e376f"),
+}
+AGENT_RUNTIME_HTTP_PREFIX = "/artifacts/runtime/"
 
 _SAFE_REL = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 _FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -315,6 +338,148 @@ def resolve_http_path(root, request_path):
     return candidate
 
 
+class _PublisherRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlparse(newurl)
+        if target.scheme != "https" or target.hostname not in AGENT_RUNTIME_HOSTS or target.port not in (None, 443):
+            raise OSError("the publisher pointed to another address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class AgentRuntimes:
+    """The interpreters on this Server. A file that is not here is fetched once, in the background."""
+
+    FETCH_SECONDS = 600
+    RETRY_SECONDS = 30  # a failure is the answer for this long; the next request then tries again
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self._lock = threading.Lock()
+        self._checked = {}
+        self._fetching = {}
+        self._failed = {}
+
+    def file(self, name):
+        """The path of a complete file with the pinned content, or None."""
+        size, digest = AGENT_RUNTIMES[name][2:]
+        path = self.directory / name
+        try:
+            info = path.lstat()
+        except OSError:
+            return None
+        stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+        if self._checked.get(name) != stamp:
+            if not path.is_file() or path.is_symlink() or info.st_size != size or sha256_file(path) != digest:
+                return None
+            self._checked[name] = stamp
+        return path
+
+    def get(self, name):
+        """(path, "") when it is here, (None, "") while it is being fetched, (None, reason) after a failure."""
+        with self._lock:
+            path = self.file(name)
+            if path is not None:
+                return path, ""
+            failed = self._failed.get(name)
+            if failed and time.monotonic() - failed[0] < self.RETRY_SECONDS:
+                return None, failed[1]
+            if name not in self._fetching:
+                self._failed.pop(name, None)
+                self._fetching[name] = threading.Thread(target=self._fetch, args=(name,), daemon=True)
+                self._fetching[name].start()
+            return None, ""
+
+    def prepare(self, name, seconds):
+        """Wait until the file is here. Returns "" or the reason why it is not."""
+        end = time.monotonic() + seconds
+        while True:
+            path, reason = self.get(name)
+            if path is not None or reason:
+                return reason
+            if time.monotonic() >= end:
+                return "the download takes longer than %d seconds" % seconds
+            time.sleep(0.2)
+
+    def _fetch(self, name):
+        reason = ""
+        try:
+            self._download(name)
+        except Exception as exc:  # whatever it was, the host that asked gets an answer
+            cause = getattr(exc, "reason", None) or exc
+            reason = " ".join(str(cause).split())[:200] or type(exc).__name__
+        with self._lock:
+            self._fetching.pop(name, None)
+            if reason:
+                self._failed[name] = (time.monotonic(), reason)
+
+    def _download(self, name):
+        upstream, size, digest = AGENT_RUNTIMES[name][1:]
+        self.directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+        for left in self.directory.glob(".*.part"):  # of a process that was ended
+            if time.time() - left.stat().st_mtime > self.FETCH_SECONDS:
+                left.unlink()
+        part = self.directory / (".%s.%d.part" % (name, os.getpid()))
+        end = time.monotonic() + self.FETCH_SECONDS
+        opener = urllib.request.build_opener(_PublisherRedirects())
+        found = hashlib.sha256()
+        have = 0
+        try:
+            with opener.open(AGENT_RUNTIME_RELEASE + upstream.replace("+", "%2B"), timeout=20) as source, \
+                    open(part, "wb") as out:
+                while True:
+                    chunk = source.read(262144)
+                    if not chunk:
+                        break
+                    have += len(chunk)
+                    if have > size:
+                        break
+                    if time.monotonic() > end:
+                        raise OSError("the download took longer than %d seconds" % self.FETCH_SECONDS)
+                    found.update(chunk)
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            if have != size or found.hexdigest() != digest:
+                raise OSError("the file does not have the expected content")
+            os.chmod(part, 0o644)
+            os.replace(part, self.directory / name)
+        finally:
+            if part.exists():
+                part.unlink()
+
+
+_AGENT_RUNTIMES = {}
+
+
+def agent_runtimes():
+    """The interpreters of this Server, one object for the whole process."""
+    directory = os.environ.get("DRLINK_AGENT_RUNTIME_DIR", "").strip()
+    if not directory:
+        root = os.environ.get("FRP_SERVER_TEST_ROOT") or os.environ.get("FRP_DEPLOY_TEST_ROOT") or ""
+        directory = str(Path(root) / AGENT_RUNTIME_DIR.lstrip("/")) if root else AGENT_RUNTIME_DIR
+    return _AGENT_RUNTIMES.setdefault(directory, AgentRuntimes(directory))
+
+
+def agent_runtime_name(platform, architecture):
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(str(architecture), str(architecture))
+    name = "python-%s-%s-%s.tar.gz" % (AGENT_RUNTIME_VERSION, platform, arch)
+    return name if name in AGENT_RUNTIMES else ""
+
+
+def agent_runtime_unavailable(name, reason):
+    """What the operator can do; the host that asked shows it."""
+    system, upstream, _size, digest = AGENT_RUNTIMES[name]
+    return (
+        "This DRLink Server could not get Python for %s: %s.\n"
+        "On the Server, either allow HTTPS to %s,\n"
+        "or put the file %s\n"
+        "of the python-build-standalone release 20261123 there as\n"
+        "  %s/%s\n"
+        "  (SHA-256 %s)\n"
+        % (system, reason, " and ".join(AGENT_RUNTIME_HOSTS[:2]), upstream, AGENT_RUNTIME_DIR, name, digest)
+    )
+
+
 def _copy_file(src, dest, mode=0o644):
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(".%s.tmp.%s" % (dest.name, os.getpid()))
@@ -420,7 +585,8 @@ def load_build_provenance(source_root):
     }
 
 
-def _atomic_replace_dir(staging, dest):
+def _atomic_replace_dir(staging, dest, keep=None):
+    """Put ``staging`` in the place of ``dest``; ``keep`` is where the replaced directory stays."""
     dest = Path(dest)
     staging = Path(staging)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -437,7 +603,30 @@ def _atomic_replace_dir(staging, dest):
             backup.rename(dest)
         raise
     if backup is not None and backup.exists():
-        shutil.rmtree(backup, ignore_errors=True)
+        if keep is not None:
+            shutil.rmtree(keep, ignore_errors=True)
+            backup.rename(keep)
+        else:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+# The packages that a release handed out, for the release that a rollback returns to.
+KEPT_SETS = 2
+
+
+def previous_dir(dest, snapshot):
+    """Where the packages stay that the update with this snapshot replaced."""
+    dest = Path(dest)
+    return dest.with_name("%s.before-%s" % (dest.name, Path(snapshot).name))
+
+
+def restore_previous(dest, snapshot):
+    """Bring the packages back that this update replaced. False when it did not replace any."""
+    kept = previous_dir(dest, snapshot)
+    if not kept.is_dir():
+        return False
+    _atomic_replace_dir(kept, dest)
+    return True
 
 
 def parse_sha256sums(root):
@@ -647,7 +836,7 @@ def _populate_artifact_staging(
     return manifest
 
 
-def install_artifacts(source_root, dest_root, agent_linux=None, agent_windows=None):
+def install_artifacts(source_root, dest_root, agent_linux=None, agent_windows=None, snapshot=None):
     dest = Path(dest_root)
     dest.parent.mkdir(parents=True, exist_ok=True)
     staging = dest.parent / (".%s.staging.%s" % (dest.name, os.getpid()))
@@ -665,9 +854,13 @@ def install_artifacts(source_root, dest_root, agent_linux=None, agent_windows=No
                 "No changes were applied.\n",
                 "ARTIFACT_INSTALL_FAILED",
             )
-        _atomic_replace_dir(staging, dest)
+        _atomic_replace_dir(staging, dest, previous_dir(dest, snapshot) if snapshot else None)
         swapped = True
-        return verify_tree(dest)
+        manifest = verify_tree(dest)
+        kept = sorted(dest.parent.glob(dest.name + ".before-*"), key=lambda p: p.stat().st_ctime_ns)
+        for old in kept[:-KEPT_SETS]:
+            shutil.rmtree(old, ignore_errors=True)
+        return manifest
     finally:
         if not swapped and staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -705,6 +898,11 @@ def main(argv=None):
     p_install.add_argument("--dest", required=True)
     p_install.add_argument("--agent-linux", required=True)
     p_install.add_argument("--agent-windows", required=True)
+    p_install.add_argument("--snapshot", default=None)
+
+    p_restore = sub.add_parser("restore-previous")
+    p_restore.add_argument("--dest", required=True)
+    p_restore.add_argument("--snapshot", required=True)
 
     p_lookup = sub.add_parser("lookup")
     p_lookup.add_argument("--root", required=True)
@@ -750,9 +948,12 @@ def main(argv=None):
     try:
         if args.cmd == "install":
             manifest = install_artifacts(
-                args.source, args.dest, args.agent_linux, args.agent_windows
+                args.source, args.dest, args.agent_linux, args.agent_windows, args.snapshot
             )
             sys.stdout.write(json.dumps({"status": "ok", "count": len(manifest["artifacts"])}) + "\n")
+            return 0
+        if args.cmd == "restore-previous":
+            restore_previous(args.dest, args.snapshot)
             return 0
         if args.cmd == "lookup":
             item = lookup_installed(

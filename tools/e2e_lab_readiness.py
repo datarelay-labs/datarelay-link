@@ -29,16 +29,41 @@ MCP_SERVER_ALIAS = "mcp-link"
 # Historical private inventories remain readable; new runs use mcp-link.
 MCP_SERVER_ALIASES = frozenset({MCP_SERVER_ALIAS, "frp-release-server"})
 MCP_FQDN_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+PRODUCT_UNITS = tuple(sorted(
+    path.name
+    for directory in (Path(__file__).resolve().parents[1] / "server",
+                      Path(__file__).resolve().parents[1] / "client")
+    for path in directory.glob("*.service")
+))
 UNIX_READ_ONLY = (
     'printf "HOST="; hostname; '
     'sed -n -E "/^(ID|VERSION_ID)=/p" /etc/os-release; '
     'if command -v drlink >/dev/null 2>&1; then '
     'echo DRLINK_INSTALLED=YES; sudo -n drlink system version; '
     'else echo DRLINK_INSTALLED=NO; fi; '
-    'for p in /etc/frp /etc/drlink /var/lib/frp /var/lib/drlink /opt/frp; do '
+    'root=${DRLINK_E2E_PROBE_ROOT:-}; '
+    'for p in /etc/frp /etc/drlink /var/lib/frp /var/lib/drlink /opt/frp /usr/local/lib/drlink; do '
+    'if test -e "$root$p"; then printf "STATE_PATH_PRESENT=%s\\n" "$p"; fi; done; '
+    'unit_files=$(systemctl list-unit-files --no-legend --no-pager "drlink-*" "frp*" 2>/dev/null) || '
+    '{ echo READ_ONLY_PROBE_ERROR=SYSTEMD_UNIT_FILES_QUERY_FAILED; exit 1; }; '
+    'units=$(systemctl list-units --all --no-legend --no-pager "drlink-*" "frp*" 2>/dev/null) || '
+    '{ echo READ_ONLY_PROBE_ERROR=SYSTEMD_UNITS_QUERY_FAILED; exit 1; }; '
+    'for unit in $(printf "%s\\n%s\\n" "$unit_files" "$units" | awk \'$1 ~ /^(drlink-|frp)/ {print $1}\' | sort -u); do '
+    'printf "UNIT_%s=registered\\n" "$unit"; done; '
+    'for d in "$root/usr/local/sbin" "$root/usr/local/bin"; do '
+    'for wrapper in "$d"/drlink* "$d"/frp*; do '
+    'if test -e "$wrapper" || test -L "$wrapper"; then '
+    'printf "WRAPPER_PRESENT=%s\\n" "${wrapper#"$root"}"; fi; done; done'
+)
+MACOS_READ_ONLY = (
+    'printf "HOST="; hostname; echo ID=macos; printf "VERSION_ID="; sw_vers -productVersion; '
+    'if test -x /usr/local/bin/drlink; then '
+    'echo DRLINK_INSTALLED=YES; sudo -n /usr/local/bin/drlink system version; '
+    'else echo DRLINK_INSTALLED=NO; fi; '
+    'for p in "/Library/Application Support/drlink" /etc/frp /etc/drlink /usr/local/lib/drlink; do '
     'if test -e "$p"; then printf "STATE_PATH_PRESENT=%s\\n" "$p"; fi; done; '
-    'for unit in drlink-client.service drlink-server.service; do '
-    'printf "UNIT_%s=" "$unit"; systemctl is-active "$unit" 2>/dev/null || true; done'
+    'for plist in /Library/LaunchDaemons/com.datarelay.drlink.*.plist; do '
+    'if test -e "$plist"; then printf "UNIT_%s=registered\\n" "$(basename "$plist" .plist)"; fi; done'
 )
 # Use the official native Windows installation path in docs/WINDOWS_CLIENT.md.
 # A product CLI may not be on PATH, so a where lookup alone is insufficient.
@@ -203,12 +228,17 @@ def classify_host(host: dict, result: subprocess.CompletedProcess, expected_sour
             summary["probe_failed"] = True
         elif line.startswith("STATE_PATH_PRESENT="):
             summary["state_paths"].append(line.split("=", 1)[1])
+        elif line.startswith("WRAPPER_PRESENT="):
+            summary["state_paths"].append("wrapper:" + line.split("=", 1)[1])
         elif line.startswith("UNIT_") and "=" in line:
             k, v = line.split("=", 1)
             summary["service_units"][k] = v
     if (alias == "frp-e2e-windows" or host.get("platform_kind") == "windows") and summary["os_id"] != "windows":
         summary["status"] = "NOT_READY"
         summary["reason"] = "Windows native OS identity unverified by read-only probe"
+    elif host.get("platform_kind") == "macos" and summary["os_id"] != "macos":
+        summary["status"] = "NOT_READY"
+        summary["reason"] = "macOS identity unverified by read-only probe"
     elif summary["probe_failed"]:
         summary["status"] = "NOT_READY"
         summary["reason"] = "Native product service/task enumeration failed"
@@ -255,7 +285,8 @@ def classify_host(host: dict, result: subprocess.CompletedProcess, expected_sour
 def collect_host(host: dict, expected_source: str,
                  phase: str = "PREINSTALL_CLEANROOM", timeout: int = 15) -> dict:
     alias = host["ssh_alias"]
-    command = WINDOWS_READ_ONLY if alias == "frp-e2e-windows" or host.get("platform_kind") == "windows" else UNIX_READ_ONLY
+    command = WINDOWS_READ_ONLY if alias == "frp-e2e-windows" or host.get("platform_kind") == "windows" else (
+        MACOS_READ_ONLY if host.get("platform_kind") == "macos" else UNIX_READ_ONLY)
     # Use only the explicitly allowlisted owner's configured SSH alias.
     # Never override its host-key verification policy: disposable lab aliases
     # may have owner-approved ephemeral-host handling in ~/.ssh/config.

@@ -20,6 +20,18 @@
 > **Current owner execution override (2026-10-16):** The explicit owner-selected runtime executes the test; `CHATGPT_CHAT` is the default repository execution profile. Older Issue #165 Codex-only handoffs do not prohibit ChatGPT from an independent, isolated run. Preserve a **live** Codex actor's own worktree/RUN_ID without interference. Keep distinct Direct and AI/MCP user evidence where a scenario requires real AI/MCP product behavior; O-013 and O-014 are direct CLI/Bundle workflows and have no AI configuration-adviser or mirror substep. Full 116-ID coverage, real traffic and two same-HEAD release PASS runs remain mandatory. For the independent 102-ID CLI-only test, use `docs/CLI_ONLY_E2E_SCENARIOS.md`; full MCP readiness gates cannot block it.
 
 
+## 2026-12-25 — One Full campaign (new runs only)
+
+For release, execute **two complete fresh Full User E2E runs on the same qualified unchanged source/build candidate**, not a separate CLI-only campaign followed by two Full runs. Use [the runbook](FULL_USER_E2E_RUNBOOK.md) and the existing scenario bodies. Within each one RUN_ID the Direct projection retains all 102 IDs, 359 criteria, public forms/platforms and DA-01..10; the Full canonical ledger retains all 116 IDs and actual applicable AI/MCP role proof, split into the [criteria of the AI roles](FULL_E2E_AI_CRITERIA.md). Real Direct work is recorded now, not copied from another RUN_ID. Explicitly narrowed CLI-only diagnostics remain valid within their own scope but do not replace any Full result. The runtime non-destructive CLI Feature/Scenario Reconciliation gate remains separately mandatory. All original assertions, actual actors, required repetitions/load windows, native platforms, cleanup, release validators, and authority constraints remain unchanged.
+
+## 2026-12-24 — Finish-first execution revision (new runs only)
+
+The [runbook](FULL_USER_E2E_RUNBOOK.md) and [complete execution matrix](CLI_E2E_EXECUTION_MATRIX.md) are the scheduling and coverage authority for all new CLI and Full User E2E campaigns. Read these as controller/auditor, not acting persona. The 116 original IDs, all original scenario bodies, required native/real-user acceptance, repetitions, traffic and two same-HEAD release passes remain intact. The CLI-only projection retains 102 IDs and adds 27 mandatory criterion groups (359 total). For a request for **all CLI features**, execute the companion ledger as well: every public command form and the AI administration cells DA-01..DA-10; actual client/OAuth and MCP effects still require the Full User E2E lane, not inferred from CLI results. Freeze the new criterion catalog and variant plan, keep durable checkpoints, schedule oldest runnable continuation before new work, serialize shared mutable state and finish owned cleanup. An unfinished time window is IN_PROGRESS, not terminal PARTIAL. No active run is migrated or reclassified. No production, new VM/container, main/release or 3.0 change is authorized.
+
+## NRA qualification scheduling
+
+For the planned [NRA-0–6 architecture batch](DATA_RELAY_ROADMAP.md), full User E2E qualification is scheduled after all admitted changes are integrated and the candidate is frozen. This does not change the 116 scenario IDs, persona roles, evidence requirements or separately requested E2E execution. Release still requires two complete Full Real E2E PASS runs on the same exact HEAD.
+
 ### Continuous execution and finding accumulation
 
 A single finding, mismatch, scenario failure, or test failure MUST NOT stop the suite. Record the finding and its evidence, then continue every remaining check that is safe and independent. Exhaust all executable checks before the suite reports its aggregate result.
@@ -32,12 +44,13 @@ The documentation-only method proposal is [E2E_TEST_METHOD_POLICY.md](E2E_TEST_M
 
 All mandatory platform-native and previously discovered major regression checks, real Direct/AI actors, allow/deny traffic, full applicable 3,600-second Soak and **two complete same-exact-HEAD Full Real E2E PASS** remain required. Do not mark missing DNS/TLS/AI/MCP lab capabilities PASS or NOT_APPLICABLE by inference; record the dependent blocker and reconcile release scope explicitly. New harness results are supporting evidence, never an acting User persona. A proposed Smoke/Delta checkpoint cannot issue a release qualification PASS.
 
+**2026-12-14 expanded inventory:** NRA-1A/2A/2B/4A/3A must be implemented and wired, conditional NRA-5A/4B disposition recorded and canonical assets/package refreshed before final integrated qualification. First-batch `c1414072` results remain exact-candidate evidence only. Targeted compile/contract/security tests during the additional source batch; consolidated tests, tuning, native OS lifecycle, mixed load/soak and actual user/client acceptance after freeze. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
+
 ## 1. Purpose and execution trigger
 
 This document defines the exhaustive real-user E2E suite for Data Relay Link.
 
-**Owner execution-environment decision (2026-12-12): Native OS hosts and actual VMs only.**
-Use authorized native Server/Agent hosts or actual VMs for all product qualification. Docker, Kubernetes, LXC/LXD and other container-based test environments are prohibited, including CI. Ordinary unit tests and isolated local processes may support component evidence but cannot substitute for installed-host Full User E2E or the two exact-HEAD release passes.
+**Owner execution-environment decision (2026-12-27): use owner-registered native OS test hosts, including existing owner-assigned KVM guests. Do not create new VMs, and do not use Docker, Kubernetes, LXC/LXD or other containers as test hosts. GitHub-provided runners may run pull-request code checks; they do not replace installed-host E2E. Ordinary unit tests and isolated local processes may support component evidence but cannot substitute for installed-host Full User E2E or the two exact-HEAD release passes.
 Only existing mapped hosts are test fixtures: never provision new VMs, cloud instances or nested hosts for E2E. The hypervisor is management infrastructure, not a product fixture.
 The configured test estate is sufficient for sequential reuse. A busy or previously used host is not a missing host: finish its current scenario, clean the prior test state, reinstall/reset the required native product role when needed, and immediately reuse it for the next applicable scenario. Prefer independent parallel lanes, queue conflicts, and do not demand another VM merely to avoid cleanup. Report a missing platform/capability only after all mapped compatible authorized alternatives and cleanup/reuse options have been exhausted. Actual denied operations must not be bypassed.
 For designated disposable test machines, the owner's standing authorization covers destructive product test lifecycle, reset, purge, reinstall, reboot, and loss of test data. No extra safety sandbox, backup of existing test settings/data, snapshot, rollback plan, restore to the old test configuration, or repeated approval is required for routine preparation/cleanup. Rebuild the next scenario's required state from scratch as needed. Preserve management reachability, unrelated/other-actor resources and immutable evidence. Product backup/restore, rollback, identity preservation and security behavior remain mandatory only where they are actual test assertions; they are not blanket preparation prerequisites.
@@ -325,32 +338,7 @@ PRODUCT_CAPABILITY
 -> EVIDENCE
 ~~~
 
-Canonical use-case families for the current v2.4 product include at minimum:
-
-~~~text
-UC-01  Fresh Server deployment, identity, public hostname/bootstrap identity, diagnostics
-UC-02  Managed Host onboarding: Zero-Touch, Manual Enrollment, Bulk Enrollment, multi-platform
-UC-03  Publish direct-host services: SSH/SCP/SFTP, HTTP, HTTPS, Custom TCP and endpoint discovery
-UC-04  Publish Relay/LAN services to targets without Agent
-UC-05  Fixed TCP publishing and endpoint lifecycle
-UC-06  Remote Access policy lifecycle: No Policy, BLACKLIST, WHITELIST, disable/re-enable
-UC-07  Internet Access policy and real applications: curl/wget/git/apt/vendor API
-UC-08  AI/MCP onboarding, authentication, TLS, authorization, ALLOW/DENY, file/exec capabilities
-UC-09  Objects/Groups/Managed Host Groups, references, duplicate/ambiguous selectors
-UC-10  Configuration-as-Code: export/test/diff/apply/idempotence/cross-context split
-UC-11  Server observation/audit/recovery: diagnostics, revisions/history/rollback, backup/restore
-UC-12  Agent operations/recovery: Remote Service lifecycle, pause/resume/update/reboot/reconnect
-UC-13  Backup/validate/restore and disaster recovery
-UC-14  Product update, Relay Engine check/update, prior-version upgrade, failed-update recovery
-UC-15  Agent pause/resume/restart/autostart/uninstall/reinstall/offline edits/reconnect
-UC-16  MCP public TLS/certificate lifecycle and OAuth credential approval/revoke/rotate/configure
-UC-17  Support/diagnostics/support-bundle and operator troubleshooting
-UC-18  Multi-host concurrency, races, endpoint allocation contention, restart/reconnect storm
-UC-19  Performance/load/soak while control-plane operations and policy mutation continue
-UC-20  Failure/adversarial operation: invalid input, DNS/TLS/network/target/server/runtime failures
-~~~
-
-These families are an index over the detailed U-*, O-*, A-*, S-*, C-* and P-* scenarios below; they do not replace those scenarios.
+The single stable UC-ID catalog is the table UC-00 to UC-17 in section 6.8. Its scenario-family column names every one of the 116 original scenario IDs at least once; do not use a second UC numbering scheme.
 
 Required completion gate:
 
@@ -573,6 +561,8 @@ Same-run evidence reuse is required when all of the following hold:
 4. the earlier evidence still describes compatible, unchanged product/test state for the overlapping assertion;
 5. the reused evidence is linked explicitly from the later scenario disposition.
 
+New runs save each action once as a proof receipt (`tools/e2e_proof.py`). The ledger also compares host, platform, time of the lease, Server lock, background load and repeat number before another scenario may use it, and only for the criteria that `tools/e2e_execution_plan.py` names. A difference in any of them needs a new action.
+
 Do **not** repeat equivalent destructive, enrollment, restore, or load work solely to attach a second scenario label. Independent assertions that need distinct mutation, timing, or recovery proof still require their own evidence.
 
 Performance and function-under-load stop/continuation rules:
@@ -605,13 +595,15 @@ Concurrency contamination is not a product result. Record `INVALIDATED_BY_CONCUR
 
 ### 1.5.1 Complete each started scenario before reusing its resources
 
+**Suspension (2026-12-24):** when a required platform or a later wave is not available, clean the leased hosts and use the ledger action `suspend` with the next user goal. The scenario stays IN_PROGRESS, its hosts are free, and `e2e_execution_plan.py next` offers it again before new scenarios. Suspension is not a result and never replaces a runnable step.
+
 **Owner directive (2026-12-06): finish-first, parallel independent lanes.** The unit of scheduling is an original scenario ID with its complete applicable assertions, required repeats, native variants and (Full User only) separate Direct/AI receipts. Never move to an easier ID merely because one command worked. Intermediate progress is `IN_PROGRESS`; unfinished work is resumed, not closed as PARTIAL. Before beginning, assign actual hosts, a unique namespace, required target/traffic fixtures and resource ownership from the frozen per-run inventory. Do not fabricate future host availability.
 
 - Run different scenario IDs concurrently only on nonconflicting resources and namespaced shared Server state. Reserve a Server-exclusive window for Server restart, uninstall, restore/rollback, global policy/allocator changes, shared-runtime disruption, and aggregate load/Soak. Keep deliberately concurrent actors and fault windows **inside** their owning scenario, not as uncontrolled interference between scenarios. Do not serialize independent VM lanes; do not count logical clones as independent external networks.
 - For every started scenario, execute all runnable criteria, negative/recovery cases and mandatory repetitions before closing it. An observed product failure is FAIL (or FAIL_PRECONDITION for the affected dependency); record it and still execute unaffected runnable criteria. Correct self-caused setup, recover the owned target, or rerun after contamination instead of labeling it an environment blocker. Freeze actual failures before source changes and retain exact-candidate attribution.
 - A terminal PARTIAL is permitted only when some required criteria passed and a remaining criterion has a demonstrated concrete environment/tool/management/platform dependency that cannot currently be resolved within scope. Record the attempted operation, actual target, exact error, affected criteria and recovery attempted or reason unavailable. Never use PARTIAL for deferred runnable steps, missing bookkeeping, arbitrary time budget, an unfinished actor, optional unselected profile or absent numeric SLO. If no applicable criterion can run, report the attributable BLOCKED result, not PARTIAL. A known product assertion failure remains FAIL, not PARTIAL.
 - Before releasing the scenario's resources, stop and verify termination of owned processes/load/temporary target services, remove owned temporary publications/objects/files as applicable, clear disposable test configuration/policy/hostname/proxy/ports and recreate the next scenario's required baseline; preserve or restore previous values only when the current product assertion or management/another active lane explicitly requires it, and prove the next scenario's required state with the relevant public CLI/traffic observation. Preserve fixtures intentionally shared by an in-flight lane with explicit ownership and baseline receipts; no blanket uninstall between ordinary scenarios. Keep SSH, hypervisor, management routes, other actors and historical evidence intact. Record cleanup receipt even when no resources were created. Cleanup failure is not PASS: quarantine only affected resources until verified recovery, and continue independent lanes.
-- For new runs with a frozen host registry, use `tools/e2e_scenario_lifecycle.py begin` to reserve actual aliases and a unique namespace, `status` to resume active work, and `finish-full` with cleanup and distinct structured Direct/AI criterion disposition receipts. Each receipt includes scenario_id, role (direct/ai), and every applicable original criterion with id, result, actual evidence path and reason for non-PASS. This is auditor-side coordination only; it cannot replace real independent persona receipts or the existing final acceptance validator. `recover` records verified cleanup of an affected resource before reuse. All actors in a run use the same persistent private RUN_ID; the controller-local coordinator checks overlapping resources across cooperating runs. A busy resource is a queue condition, not PARTIAL or a missing-host result. Use available to find reusable alternatives and resume the same namespace without reapproval. Existing external actors remain governed by their actual ownership. No new global LAB_GO, mandatory snapshot, or blanket connectivity preflight is introduced.
+- For new runs with a frozen host registry, use `tools/e2e_scenario_lifecycle.py begin` to reserve actual aliases and a unique namespace, `status` to resume active work, and the closing commands of the [runbook](FULL_USER_E2E_RUNBOOK.md): Direct work and AI client work have separate leases, proofs and results, and the 116 rows are derived from them. Runs started before 2026-12-25 keep `finish-full` with their own Direct/AI receipts. This is auditor-side coordination only; it cannot replace real independent persona receipts or the existing final acceptance validator. `recover` records verified cleanup of an affected resource before reuse. All actors in a run use the same persistent private RUN_ID; the controller-local coordinator checks overlapping resources across cooperating runs. A busy resource is a queue condition, not PARTIAL or a missing-host result. Use available to find reusable alternatives and resume the same namespace without reapproval. Existing external actors remain governed by their actual ownership. No new global LAB_GO, mandatory snapshot, or blanket connectivity preflight is introduced.
 
 
 ## 1.6 Final completion gate
@@ -1367,16 +1359,16 @@ The mandatory v2.4 use-case catalog is:
 | UC-05 Fixed TCP lifecycle | Publish a fixed-destination-port application while DRLink allocates the public endpoint | Fixed TCP object, fixed pool, disable/reenable/delete, cross-pool rejection | U-005, O-004, A-013, S-013 |
 | UC-06 Remote Access control | Start open, block a source, reconstruct whitelist, troubleshoot enforcement, restore policy | Network/Service Objects & Groups, BLACKLIST/WHITELIST, test/explain, enable/disable/reset | U-003, A-002, A-003, A-004, S-001, S-014 |
 | UC-07 Internet Access control | Allow approved web/package/git traffic and deny everything else from protected hosts | Internet selectors, Managed Host source, FQDN/IP/CIDR, policy lifecycle, real applications | U-006, U-012, A-005, C-005 |
-| UC-08 AI/MCP authorization | Onboard an AI identity, grant least privilege, perform allowed work and prove denied work/audit | AI Identity, Permission Object/Group, AI Access, OAuth approval, MCP TLS, access log | U-007, U-011, A-006, A-016, C-006, X-003..X-010 |
+| UC-08 AI/MCP authorization | Onboard an AI identity, grant least privilege, perform allowed work and prove denied work/audit | AI Identity, Permission Object/Group, AI Access, OAuth approval, MCP TLS, access log | U-007, U-011, A-006, A-016, C-006, X-001..X-010 |
 | UC-09 Inventory/group/reference administration | Organize Managed Hosts and reusable selectors, inspect references, safely delete | Managed Host Group, Network/Service/Permission Groups, references, protected deletion | A-001, A-002, A-003, A-007, S-014 |
 | UC-10 Configuration as code | Export working state, edit and validate it, review the diff, apply atomically, reapply idempotently and recover from invalid bundles | Server/Agent ConfigurationBundle, file/stdin, direct operator editing, atomicity | O-007, O-014, A-010, S-018, C-010 |
 | UC-11 Observe/audit/recover Server | Diagnose incidents, inspect history/revisions, back up, validate, restore, rollback, collect support evidence | diagnostics, audit, history, revisions, diff, backup/validate/restore, support bundle, clear | O-008, A-008, A-009, A-011, S-010, S-021 |
-| UC-12 Agent operations and recovery | Pause/resume/restart/synchronize/autostart/update/reboot and preserve identity/endpoints | Agent lifecycle, product/engine update separation, outage/reconnect | O-005, O-006, O-009, O-010, O-011, S-007, S-015, C-008, C-012, C-013 |
-| UC-13 Upgrade and reinstall | Move a prior stable install to the candidate, handle failed update, uninstall/reinstall without false success | Server/Agent update, engine check/update, uninstall/reinstall, recovery | A-015, A-019, A-020, O-009, O-011 |
-| UC-14 Human CLI usability | Complete common jobs through one-shot, REPL, menu and wizard, including mistakes/cancel/recovery, while detecting terminology/clarity inconsistencies | help, menu, Tab, guided create/edit, context errors, atomic cancel, cross-surface terminology/guidance | U-010, U-013, O-001, O-012, O-015, S-006 |
-| UC-15 Multi-host production-like operation | Operate all supported hosts simultaneously under real traffic and configuration changes | cross-platform identity, concurrent enroll/create/traffic/policy/restart/outage/races | C-001..C-014 |
-| UC-16 Performance under real function | Measure throughput/CPS/concurrency/latency through all suitable hosts, reach practical saturation, and continue real control/recovery work under mixed stress | all data paths plus responsive control plane, maximum topology utilization, saturation characterization and recovery | P-001..P-023 |
-| UC-17 Failure and recovery lifecycle | Prove invalid, duplicate, stale, DNS/TLS, boundary, outage and mutation failures recover correctly | validation, rollback, reference handling, capacity, connection edge cases | S-001, S-002, S-006..S-015, S-017, S-018, S-020..S-023 |
+| UC-12 Agent operations and recovery | Pause/resume/restart/synchronize/autostart/update/reboot and preserve identity/endpoints | Agent lifecycle, product/engine update separation, outage/reconnect | O-005, O-006, O-009, O-010, O-011, S-007, S-015, C-008, C-012, C-013, U-008 |
+| UC-13 Upgrade and reinstall | Move the current-line 2.4 baseline to the candidate, handle failed update, uninstall/reinstall without false success | Server/Agent update, engine check/update, uninstall/reinstall, recovery | A-015, A-019, A-020, O-009, O-011 |
+| UC-14 Human CLI usability | Complete common jobs through one-shot, REPL, menu and wizard, including mistakes/cancel/recovery, while detecting terminology/clarity inconsistencies | help, menu, Tab, guided create/edit, context errors, atomic cancel, cross-surface terminology/guidance | U-010, U-013, O-001, O-012, O-013, O-015, S-006 |
+| UC-15 Multi-host production-like operation | Operate all supported hosts simultaneously under real traffic and configuration changes | cross-platform identity, concurrent enroll/create/traffic/policy/restart/outage/races | C-001..C-015, A-014, A-017 |
+| UC-16 Performance under real function | Measure throughput/CPS/concurrency/latency through all suitable hosts, reach practical saturation, and continue real control/recovery work under mixed stress | all data paths plus responsive control plane, maximum topology utilization, saturation characterization and recovery | P-001..P-024 |
+| UC-17 Failure and recovery lifecycle | Prove invalid, duplicate, stale, DNS/TLS, boundary, outage and mutation failures recover correctly | validation, rollback, reference handling, capacity, connection edge cases | S-001, S-002, S-006..S-015, S-017, S-018, S-020..S-025 |
 
 If a new product capability or public command appears at runtime and does not fit an existing use case, create a new UC row during the same run rather than testing the command in isolation.
 
@@ -1472,10 +1464,10 @@ External client verification:
 - Custom TCP transfers application data in both directions during an ordinary full-duplex session;
 - wrong endpoint/port does not accidentally reach another target.
 
-For v2.4, do not use an EOF-response protocol that requires client write-half-close preservation as the required Custom TCP acceptance client. The pinned official FRP 0.71.0 does not support that response-after-EOF semantic through its TCP proxy:
+For v2.4, do not use an EOF-response protocol that requires client write-half-close preservation as the required Custom TCP acceptance client. The pinned official FRP 0.72.1 does not support that response-after-EOF semantic through its TCP proxy:
 
 ~~~text
-CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0
+CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1
 ~~~
 
 This is a scoped transport limitation, not a waiver of the mandatory ordinary Custom TCP real-traffic test above.
@@ -1518,10 +1510,12 @@ Also verify:
 
 ~~~text
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 set remote-access enabled
 ~~~
 
-Remote Access enforcement disable must preserve Mode/Rules and temporarily yield effective ALLOW ALL according to the canonical Remote Access contract.
+`disabled` stops Remote Access: Mode/Rules stay, the effective result is DENY ALL and open connections end. `enforcement bypass` keeps it on without its Rules: Mode/Rules stay, the effective result is ALLOW ALL. `enforcement enforce` and `enabled` return to the Rules.
 
 ### Optional Rule expiry check (UX-06)
 
@@ -1726,7 +1720,7 @@ When a public DNS hostname is configured, verify entirely through the public CLI
 
 - Enrollment HTTPS output uses the configured public hostname;
 - Zero-Touch bootstrap output uses the configured public hostname;
-- the generated command contains only the canonical OS-native downloader, download options, HTTPS protocol, Server authority, eight-character root-path Bootstrap filename and OS execution wrapper; public/private HTTPS use the same fields, with no client-side prerequisite or extra argument;
+- the generated command uses the canonical OS-native downloader, download options, HTTPS protocol, Server authority, eight-character root-path Bootstrap filename and OS execution wrapper; verify its embedded script SHA-256 and Server public-key pin before execution, and refuse mismatched bytes or key; public/private HTTPS use the same fields;
 - public IP is shown only as the supported fallback/alternative, not as an unexplained replacement for the configured hostname;
 - Remote Service endpoint presentation uses the configured public hostname where the current product contract says it should;
 - clearing an optional hostname returns to the documented default/fallback behavior.
@@ -1796,7 +1790,7 @@ Target selection must be exercised through both a direct Network Object and a Ne
 
 ## U-012 — Internet Access protocol/application coverage — MANDATORY
 
-Use the same `dev-drproxy`/AT Secu KVM topology for real Egress protocol and ALLOW/DENY checks, including actual policy-visible source and destination evidence. Existing functional Server coverage remains required. Test proxy-only application traffic, not a claim that all IP protocols are routed via HTTP CONNECT.
+On the assigned Agent, exercise `set proxy <URL>`, `show proxy`, and `unset proxy`; verify the saved setting, application traffic through the approved customer proxy, failure when the required proxy path is removed, and clean restoration of only the run-added setting. Use the same `dev-drproxy`/AT Secu KVM topology for real Egress protocol and ALLOW/DENY checks, including actual policy-visible source and destination evidence. Existing functional Server coverage remains required. Test proxy-only application traffic, not a claim that all IP protocols are routed via HTTP CONNECT.
 
 
 In addition to U-006, explicitly exercise every currently supported Internet Access data path claimed by the candidate:
@@ -1843,7 +1837,7 @@ Continuously look for and record:
 - wording that forces the operator to infer hidden implementation concepts rather than product concepts;
 - ambiguous subject such as “it”, “host”, “service”, “policy”, “server”, or “client” where multiple candidates exist in the current workflow;
 - a public CLI command emitting an implementation traceback when stdout closes early (for example a normal pipeline such as `show ... | head`); broken-pipe/EPIPE handling must terminate cleanly without a Python traceback;
-- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, cancel the current Wizard/text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`);
+- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, go one step back in a Wizard and cancel it at its first step (`cancel` always cancels), cancel the current text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`);
 - the sentence "This command is destructive." shown for a command that only changes settings (it is reserved for irreversible or policy-reset/system-restore commands; every other state-changing command must print an exact `Impact:` line), or a destructive command that does not carry it;
 - Server inventory reporting a host or service as connected/HEALTHY when independently observable product control/data-path state contradicts it; keep test-management reachability separate from product reachability.
 
@@ -1902,7 +1896,7 @@ Verify the user can reach the major product jobs from public discovery alone and
 
 ## O-002 — Zero-Touch enrollment — MANDATORY
 
-**IE/AP proxy installation and remote-control extension (only once implemented, no prior PASS):** use `dev-drproxy` as the external customer proxy and `frp-e2e-server` as the Agent's enrollment/management/FRP destination. Allow only the target DRLink Server endpoints through the customer proxy; run actual generated Zero-Touch command on an assigned native guest, including missing dependencies via the target Server's existing scoped Egress engine. For Direct and single-443 test no proxy / proxy / Basic-auth proxy where supported, real management and SSH/HTTP/HTTPS remote traffic, reboot/update, change/remove proxy, invalid/expired grant and no direct external fallback. If current proxy cannot transport native FRP TCP, record the actual result; do not weaken policy/TLS. Preserve unrelated guests, existing management routes, OS settings and Agent identity/ports. Retain exact installed HEAD, real traffic and denial evidence. No newly invented test host or fixture substitute.
+**IE/AP proxy installation and remote-control qualification (source implemented; no prior PASS):** use `dev-drproxy` as the external customer proxy and `frp-e2e-server` as the Agent's enrollment/management/FRP destination. Allow only the target DRLink Server endpoints through the customer proxy; run actual generated Zero-Touch command on an assigned native guest, including missing dependencies via the target Server's existing scoped Egress engine. For Direct and single-443 test no proxy / proxy / Basic-auth proxy where supported, real management and SSH/HTTP/HTTPS remote traffic, reboot/update, change/remove proxy, invalid/expired grant and no direct external fallback. If current proxy cannot transport native FRP TCP, record the actual result; do not weaken policy/TLS. Preserve unrelated guests, existing management routes, OS settings and Agent identity/ports. Retain exact installed HEAD, real traffic and denial evidence. No newly invented test host or fixture substitute.
 
 
 Server:
@@ -1926,7 +1920,10 @@ Verify:
 - successful enrollment is not disconnected merely because the ticket later expires;
 - an initial Remote Service seeded by bootstrap is not reported HEALTHY merely because its local target socket is reachable;
 - before real relay/proxy verification, the seeded service remains truthfully DEGRADED/runtime-pending;
-- after actual relay verification succeeds, the same service/endpoint transitions to HEALTHY without endpoint identity drift.
+- after actual relay verification succeeds, the same service/endpoint transitions to HEALTHY without endpoint identity drift;
+- the Wizard selects SSH and HTTPS at once; its Review names a Port address for SSH and `https://<host>-https.<publication domain>` for HTTPS, with DNS and certificate state, and the enrolled host gets exactly these;
+- a custom name, a name that is already used, a wrong value, `?`, `0`, Edit and Cancel: nothing that was entered is lost, and Cancel issues nothing;
+- `set managed-host <HOST>` adds, changes and deletes a service, starts, finishes and cancels a move from a Port to a hostname, and changes groups; the Port answers until the move is finished.
 
 ## O-003 — Manual and bulk enrollment — MANDATORY
 
@@ -1978,6 +1975,7 @@ show managed-host <HOST> remote-services
 set managed-host <HOST> remote-service <NAME> disabled
 set managed-host <HOST> remote-service <NAME> enabled
 unset managed-host <HOST> remote-service <NAME>
+show managed-services
 ~~~
 
 Verify host-level Tab discovery, reviewed Wizard cancellation, authenticated
@@ -1986,6 +1984,28 @@ preservation, unchanged access policy, actual HTTPS traffic and confirmed
 deletion/release. Verify that conflicting local changes are not overwritten
 and another Agent cannot receive or acknowledge the host's request.
 Record any unsupported Agent implementation explicitly; do not count it as PASS.
+
+Publication by hostname substep:
+
+~~~text
+set server publication-domain <FQDN>
+set server web-publishing enabled review
+set server web-publishing enabled
+set managed-host <HOST> remote-service <NAME> move start hostname auto
+show managed-host <HOST> remote-services moves
+set managed-host <HOST> remote-service <NAME> move finish
+set managed-host <HOST> remote-service <NAME> move cancel
+set server web-publishing disabled
+~~~
+
+Create a Remote Service whose Service Object has application http or https and
+verify that it gets a hostname. Compare the DNS record that the CLI names with the
+answer of public DNS. Open the hostname from a client outside the network and verify
+the certificate. Before DNS or the certificate is in place, the CLI must show the
+service as not yet reachable from outside, and move finish must refuse to release the
+Port. After an outside check, finish releases the Port and cancel keeps it.
+Disabling web publishing must end the connections of published names and leave Port
+services untouched.
 
 ## O-005 — Server outage, offline Agent edit, and synchronization — MANDATORY
 
@@ -2225,7 +2245,7 @@ unset managed-host-group <GROUP>
 unset managed-host <HOST>
 ~~~
 
-Verify Managed Host Group membership add/remove changes inventory membership only and preserves Managed Host identity, Remote Services, and public ports. Verify a Managed Host Group is not treated as a Network Group. Verify group deletion requires interactive y/N confirmation and does not teach or accept public `--yes`. Finally, verify bare Managed Host removal is reference-safe and displays impact before destructive cleanup.
+Verify Managed Host Group membership add/remove preserves Managed Host identity, Remote Services, and public ports. Verify a Managed Host Group is not treated as a Network Group, and that an AI Access Rule whose destination is the group reaches exactly its current members. Verify group deletion asks y/N and changes nothing without an answer; `--yes` at the end answers it. Finally, verify bare Managed Host removal is reference-safe and displays impact before destructive cleanup.
 
 ## A-002 — Network Objects and Groups — MANDATORY
 
@@ -2275,6 +2295,8 @@ show remote-access <RULE>
 set remote-access <RULE>
 set remote-access enabled
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 unset remote-access <RULE>
 unset remote-access policy
 test remote-access source <SOURCE> destination <DESTINATION> service <SERVICE>
@@ -2291,7 +2313,8 @@ Verify:
 - deleting last rule preserves Mode;
 - last WHITELIST rule removal yields DENY ALL;
 - last BLACKLIST rule removal yields ALLOW ALL;
-- Remote Access policy reset removes Mode and Rules and returns No Policy / ALLOW; Internet Access and AI Access reset return No Policy / DENY;
+- before the first Rule nobody can connect (No Policy / DENY), and `enforcement bypass` is the explicit way to allow everyone;
+- the reset of any plane removes Mode and Rules and returns No Policy / DENY;
 - direct BLACKLIST <-> WHITELIST conversion is not silently performed.
 
 ## A-005 — Internet Access full policy lifecycle — MANDATORY
@@ -2338,6 +2361,7 @@ set permission-object <PERMISSION>
 set permission-group <GROUP>
 set ai-access
 set ai-access <RULE>
+set ai-access <RULE> job-timeout <SECONDS|inherit>
 set ai-access enabled
 set ai-access disabled
 
@@ -2357,6 +2381,8 @@ set ai-identity <IDENTITY> revoke
 set ai-identity <IDENTITY> approve <PENDING-ID>
 set ai-identity <IDENTITY> deny <PENDING-ID>
 ~~~
+
+Use the Wizard `set ai-access` for each of its four Access Targets (this Server, all trusted hosts, one host, a group) and its four Permissions, `system execution` for the approval at the end of an Agent installation and on an existing Agent, and `show ai-access` for the state of each host: every state is told apart and names one next command and where to run it. A host that joins or leaves a group changes access without a change of the Rule, two hosts of one Rule use their own approved accounts and directories, and root needs its own approval and a Rule that names it.
 
 Verify authentication and authorization states are represented separately, reference-aware deletion works, and AI Access enforcement toggles have the documented functional effect. Run a clean beginner MCP Server Settings → AI Identity → AI Access flow with no TLS/no Identity, then a second AI with ready TLS, no-policy denial, a reviewed rule with built-in permission, selected-only versus explicit dynamic trusted-host scope, independent enrollment of a new host, explicit native server:self scope if enabled, and OAuth/credential failure recovery. Verify one reviewed native Server account selection flow (default user, multiple additional users, explicit administrator or root-only), cancellation/rollback, incompatible/offline targets and future group members with unchanged central policy, configured versus live diagnostics, CLI/Bundle and existing Web parity. A real new AI chat must complete a natural-language development/administration mission without account or cwd instructions. Confirm retired singleton account wizard requirements and grammar are not reintroduced; retain security negatives and exact-candidate gates.
 
@@ -2448,6 +2474,20 @@ system certificate preflight
 system certificate issue
 system certificate renew
 system certificate import <CERT> <KEY> [CHAIN]
+system certificate remote-service status
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service issue <FQDN> [auto-renew]
+system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
+system certificate remote-service rollback <SCOPE> <REVISION>
+system certificate remote-service revoke <SCOPE> <REVISION>
+system certificate remote-service import-origin-trust <NAME> <CA>
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+system execution [status|configure|withdraw]
+system execution exception [status|approve <HOST>|withdraw <HOST>]
 system support-bundle
 ~~~
 
@@ -2510,6 +2550,7 @@ Prove:
 - uninstall/preserve behavior matches the documented contract;
 - purge/destructive removal, when supported and explicitly selected, removes only product-owned state according to contract;
 - reinstall creates or restores the correct authoritative state;
+- a Server in Enterprise single-443 mode enrolls Agents and carries real SSH and HTTPS traffic, and returns to Direct mode;
 - real User E2E traffic is revalidated after recovery.
 
 ## A-016 — Retained AI/MCP workflow and CLI traceability audit — MANDATORY
@@ -2603,13 +2644,13 @@ After each relevant change, regenerate or inspect:
 - Remote Service endpoint presentation where applicable;
 - diagnostics/version/support evidence.
 
-Verify no change to an optional friendly hostname silently changes control/allocator identity unless the current product contract explicitly says so. Verify Linux and Windows onboarding receive the intended platform-specific installer URL and that clearing optional overrides returns to the supported default. After cleanup, verify the actual restored Zero-Touch launcher matches the fixed eight-character root-path entry target (ZT-P0-CONTRACT-20261026, owner revision 2026-11-25): one OS-native invocation, one HTTPS authority and one eight-character locator, identical for public/private certificates. No extra configuration or inline verifier. Verify retry, downstream authenticated installation and automatic first-claim enrollment; the unauthenticated initial fetch is not a security PASS.
+Verify no change to an optional friendly hostname silently changes control/allocator identity unless the current product contract explicitly says so. Verify Linux and Windows onboarding receive the intended platform-specific installer URL and that clearing optional overrides returns to the supported default. After cleanup, verify the actual restored Zero-Touch launcher matches the fixed eight-character root-path entry target (ZT-P0-CONTRACT-20261026, owner revision 2026-11-25): one OS-native invocation, one HTTPS authority and one eight-character locator, identical for public/private certificates. Verify embedded script SHA-256 and Server public-key pin before execution; a mismatch must refuse execution. Verify retry, downstream authenticated installation and automatic first-claim enrollment; the unauthenticated initial fetch is not a security PASS.
 
 ## A-019 — Current-line update to candidate — MANDATORY when an upgrade path is claimed
 
 The owner retired v2.3.0 → 2.4 validation on 2026-11-30. Do not stage v2.3.0 for this scenario.
 
-On each applicable real platform, start from the actual deployed 2.4 development baseline (see VERSION_POLICY.md) and update using only the supported public CLI/install path.
+On each applicable real platform, use `system update product` from the actual deployed 2.4 development baseline (see VERSION_POLICY.md), then use `system update check-rollback` and the documented `system update rollback` path where eligible. Verify the actual package/engine version, state and traffic through the public CLI; do not stage v2.3.0.
 
 An empty baseline Server is **insufficient** for full PASS. Before upgrade, the baseline fixture must contain meaningful non-empty state created or freshly staged for this RUN_ID, including at least:
 
@@ -2637,7 +2678,7 @@ If only an empty baseline install is initially staged, create meaningful non-emp
 
 ## A-020 — Update failure and recovery — MANDATORY on disposable environment
 
-Initiate the supported product update through public CLI and inject/observe representative failures such as unavailable artifact, integrity mismatch, activation failure, restart failure, and an interrupted installer/lifecycle session where the harness can safely reproduce them.
+Use `system update check-rollback` to inspect eligibility, `system update rollback` for the supported rollback, and verify the prior candidate identity and real traffic after recovery. Initiate the supported product update through public CLI and inject/observe representative failures such as unavailable artifact, integrity mismatch, activation failure, restart failure, and an interrupted installer/lifecycle session where the harness can safely reproduce them.
 
 For interruption testing, include at least one loss of the invoking SSH/TTY or deliberate termination while an install/update is between preparation and final commit. Track only RUN_ID-owned test processes and do not hand-edit product lock/transaction state to recover.
 
@@ -2730,7 +2771,7 @@ For Relay-to-target interruption and target restart: when target health_check is
 
 ## S-017 — DNS, TLS, and public-hostname failure/recovery — MANDATORY
 
-Exercise unresolvable hostname, unexpected resolved address, TLS/certificate mismatch that causes the documented connection failure, public-hostname change/removal, and bootstrap/public-hostname disagreement. Verify explicit connection failure and successful recovery after restoring the expected configuration.
+Exercise remote-service certificate status/import/issue/renew/rollback/revoke and origin-trust import on run-owned disposable FQDN state, plus wildcard set/status/check/renew/remove; verify real DNS-01/TLS traffic and the prior serving certificate after rollback/revoke. Also exercise unresolvable hostname, unexpected resolved address, TLS/certificate mismatch that causes the documented connection failure, public-hostname change/removal, and bootstrap/public-hostname disagreement. Verify explicit connection failure and successful recovery after restoring the expected configuration.
 
 ## S-018 — ConfigurationBundle schema/patch corner cases — MANDATORY
 
@@ -2750,10 +2791,10 @@ Inject representative failure after validation, during authoritative mutation/ru
 
 Exercise long-lived connections, normal close, abrupt close, one-way silence, and idle-then-resume where supported. Verify cleanup, no endpoint leakage, no session mix-up/corruption, and correct behavior for new connections.
 
-Half-close remains mandatory on any release surface that claims it. For v2.4 Custom TCP, the response-after-EOF write-half-close subcase is NOT_APPLICABLE by explicit product contract because the pinned official FRP 0.71.0 TCP proxy does not preserve that semantic.
+Half-close remains mandatory on any release surface that claims it. For v2.4 Custom TCP, the response-after-EOF write-half-close subcase is NOT_APPLICABLE by explicit product contract because the pinned official FRP 0.72.1 TCP proxy does not preserve that semantic.
 
 ~~~text
-CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0
+CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1
 CUSTOM_TCP_HALF_CLOSE_E2E=NOT_APPLICABLE
 ~~~
 
@@ -2985,6 +3026,9 @@ The current product documents do not define universal numeric throughput/CPS/lat
 - if no numeric thresholds are defined, report PERFORMANCE_NUMERIC_QUALIFICATION=MEASURED_NOT_QUALIFIED rather than inventing a PASS threshold;
 - functional failures under load are always FAIL regardless of numeric SLO.
 
+One numeric profile is approved (owner decision of 2026-12-25). P-011 names it and its limits; it applies to P-011 and to
+the same calls in P-013, and to no other scenario.
+
 Required performance evidence:
 
 ~~~text
@@ -3029,6 +3073,8 @@ WARMUP=60s
 STEADY_STATE_EACH_CASE=300s
 SOAK=3600s
 ~~~
+
+The three point samples of section 1.3.2 are taken after the warm-up inside this 300 s window, at least one in each third. They are not three separate windows. Each separate load case has its own warm-up and window.
 
 The mandatory soak is a quality gate, but it is **not a serial end-of-run wait**. Start it as soon as a stable representative traffic/topology baseline exists and overlap independent persona, recovery, read-only, applicable retained AI/MCP, and isolated-load lanes whenever state isolation permits. Do not leave runnable work idle merely because the soak clock is running.
 
@@ -3185,6 +3231,18 @@ When the prerequisite holds, measure representative allowed operations:
 - concurrent AI/MCP sessions;
 - authentication/authorization latency;
 - audit generation under load.
+
+Numeric limits (approved profile, [performance/MCP_ACCEPTANCE.md](performance/MCP_ACCEPTANCE.md)):
+
+- one light AI command: p95 1 s;
+- 100 connected Agents and 30 AI commands at the same moment beside HTTP and Fixed TCP Egress: p95 2 s in normal
+  operation, p95 3 s for the calls sent in the first 10 seconds of the load;
+- 550 ms is the long-term objective, not a condition of 2.4.
+
+Report the time that a command itself runs, and file transfers, apart from the MCP overhead; long commands, asynchronous
+jobs and transfers have no common limit. Include every failed or unanswered call in the percentiles. On installed hosts,
+report the network round trip as well. With fewer real hosts than 100, state the number of connected Agents; the limits
+stay the same, and the load of 100 Agents is shown by `tests/run-mcp-acceptance.py` on the same candidate.
 
 Also verify denied operations remain denied under concurrent load.
 
@@ -3520,7 +3578,7 @@ Public DNS and hostname behavior must include U-009/A-018. Enterprise single-443
 
 This section mirrors the public v2.4 CLI Reference. It is a coverage checklist, not a second grammar authority.
 
-FULL_USER_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage.
+FULL_USER_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage. `tests/test-e2e-execution-plan.py` fails when a public command path is missing here.
 
 ## 14.1 Server show
 
@@ -3528,10 +3586,12 @@ FULL_USER_E2E requires every applicable entry below to be executed through the p
 show status
 
 show managed-hosts
+show managed-services
 show managed-host <HOST>
 show managed-host <HOST> agent
 show managed-host <HOST> addresses
 show managed-host <HOST> remote-services
+show managed-host <HOST> remote-services moves
 
 show managed-host-groups
 show managed-host-group <GROUP>
@@ -3588,6 +3648,8 @@ set enrollment bulk
 
 set server public-hostname <value>
 set server bootstrap-hostname <value>
+set server publication-domain <FQDN>
+set server web-publishing <enabled|disabled> [review]
 set mcp-server hostname <FQDN>
 set mcp-server mode <MODE>
 set mcp-server contact-email <EMAIL>
@@ -3596,6 +3658,10 @@ set mcp-server acme-directory <URL>
 
 set managed-host-group <GROUP>
 set managed-host <HOST> group <GROUP>
+set managed-host <HOST> remote-service <NAME>
+set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]
+set managed-host <HOST> remote-service <NAME> move finish
+set managed-host <HOST> remote-service <NAME> move cancel
 
 set network-object <OBJECT>
 set network-group <GROUP>
@@ -3606,6 +3672,8 @@ set service-group <GROUP>
 set remote-access <RULE>
 set remote-access enabled
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 
 set internet-access <RULE>
 set internet-access enabled
@@ -3626,10 +3694,12 @@ set ai-access disabled
 ~~~text
 unset managed-host <HOST>
 unset managed-host <HOST> group <GROUP>
+unset managed-host <HOST> remote-service <NAME>
 unset managed-host-group <GROUP>
 unset enrollment <ENROLLMENT>
 unset server public-hostname
 unset server bootstrap-hostname
+unset server publication-domain
 unset mcp-server
 unset mcp-server purge
 
@@ -3677,8 +3747,10 @@ system diff <REVISION_A> <REVISION_B>
 system rollback <REVISION>
 
 system backup
+system backup [FILE] encrypted
 system backup validate <FILE>
 system restore <FILE>
+system restore <FILE> withdraw-execution
 
 system export configuration <FILE>
 system diff configuration <FILE|->
@@ -3691,10 +3763,26 @@ system certificate preflight
 system certificate issue
 system certificate renew
 system certificate import <CERT> <KEY> [CHAIN]
+system certificate remote-service status
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service issue <FQDN> [auto-renew]
+system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
+system certificate remote-service rollback <SCOPE> <REVISION>
+system certificate remote-service revoke <SCOPE> <REVISION>
+system certificate remote-service import-origin-trust <NAME> <CA>
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+system execution [status|configure|withdraw]
+system execution exception [status|approve <HOST>|withdraw <HOST>]
 
 system update product
 system update engine
 system update check-engine
+system update check-rollback
+system update rollback
 
 set ai-identity <NAME> rotate
 set ai-identity <NAME> revoke
@@ -3720,6 +3808,10 @@ show remote-service <NAME>
 
 set remote-service <NAME>
 unset remote-service <NAME>
+set proxy <URL>
+show proxy
+unset proxy
+system execution [status|configure|withdraw]
 
 system info
 system pause
@@ -4349,8 +4441,8 @@ On a trigger, the minimum startup sequence is:
 2. Open the resolved canonical `docs/FULL_USER_E2E_SCENARIOS.md` as the execution contract; all embedded command examples and section 14 are auditor expectations only and are not used as the acting user's memorized command script.
 3. Capture current candidate/build identity without code review. The active worktree's test-contract HEAD and the installed candidate/build identity may differ and must be recorded separately; that difference is not a reason to search for another worktree.
 4. Read the development host's ~/.ssh/config and any untracked local run inventory; resolve SSH routes per section 5.1 without using lab literals from this tracked contract.
-5. Probe configured hosts in parallel.
-6. Classify every reachable configured host, assign every suitable host an intended Server/Agent/Relay/client/target/load-generator/recovery role, and record any unused reachable host with a concrete reason.
+5. Use only the owner-assigned hosts in the frozen private inventory and existing SSH configuration. Reuse the active RUN_ID/actor where applicable; do not probe reachability, SSH, ports, host keys, DNS or readiness before the first scenario action.
+6. Begin each independently eligible scenario with its actual configured action. Classify host, tool and prerequisite failures from that action, record only affected criteria as BLOCKED/NOT_RUN, and continue independent scenarios.
 7. Execute the section 5.3 clean-room gate on every assigned host: inventory old state, use supported product uninstall for fresh lanes when an immutable candidate artifact is available, stop previous E2E/load runtimes, remove disposable old artifacts and stale/broken product service-unit links, verify product listeners/state are gone, record the development worktree state, pin the installed candidate identity, never build/install from dirty source, and explicitly record preserved management-access infrastructure.
 8. Create the new RUN_ID and open the section 5.4 process/session registry. Start product discovery and PASS-eligible state only on participating hosts that passed their applicable section 5.3 checks; a failed or denied host blocks only dependent scenarios. ALL_REACHABLE_ASSIGNED_HOSTS_CLEAN remains a complete-run qualification requirement, not a global launch veto.
 9. On every freshly installed/assigned Server/Agent role, start public command discovery in parallel with drlink, ?, help, help commands, menu, Tab and visible wizard/error guidance.
@@ -4369,10 +4461,14 @@ On a trigger, the minimum startup sequence is:
 
 No additional planning document, old audit document, historical evidence review, Cursor run, or human host-selection step is a prerequisite.
 
-## Planned IE/AP acceptance extension (owner 2026-12-11; NOT RUN)
+## IE/AP acceptance qualification (source integrated; NOT RUN)
 
-After IE/AP implementation, exercise real Zero-Touch and manual enrollment on existing supported Linux (apt/dnf/yum, AMD64/ARM64 as supported), Windows and macOS, each supported Direct/single-443 combination with no proxy, customer CONNECT proxy and Basic-authenticated proxy. A missing supported dependency must install through existing Egress while host network blocks direct external repositories. Prove actual endpoint/port and no direct fallback with packet/connection evidence; verify normal Agent management and real SSH/HTTP/HTTPS, restart, update, proxy change/removal and preserved identity/public ports. Concurrent unrelated Host behind the same NAT/proxy and ordinary apps must remain unaffected; invalid, expired, completed/revoked grant and unapproved FQDN/port must DENY, no open proxy, no credential leakage or OS-wide proxy/repo changes. Preserve native package verification. Record unsupported prerequisites and proxy restrictions explicitly. No simulated or unrun PASS.
+For source-integrated IE/AP, exercise real Zero-Touch and manual enrollment on existing supported Linux (apt/dnf/yum, AMD64/ARM64 as supported), Windows and macOS, each supported Direct/single-443 combination with no proxy, customer CONNECT proxy and Basic-authenticated proxy. A missing supported dependency must install through existing Egress while host network blocks direct external repositories. Prove actual endpoint/port and no direct fallback with packet/connection evidence; verify normal Agent management and real SSH/HTTP/HTTPS, restart, update, proxy change/removal and preserved identity/public ports. Concurrent unrelated Host behind the same NAT/proxy and ordinary apps must remain unaffected; invalid, expired, completed/revoked grant and unapproved FQDN/port must DENY, no open proxy, no credential leakage or OS-wide proxy/repo changes. Preserve native package verification. Record unsupported prerequisites and proxy restrictions explicitly. No simulated or unrun PASS.
 
 Additional mandatory both-mode criteria (2026-12-12): Both modes must pass with direct upstream access blocked and only configured DRLink endpoints allowed (plus pre-existing customer DNS/time infrastructure as needed). Verify no additional Egress listener exposure, no external DNS lookup by the installer for upstream downloads where proxy-side resolution applies, no direct upstream attempt even on failure, no OS-wide proxy/repository edits, and no residual grant. Exercise missing dependencies on native supported apt/dnf/yum hosts, manual/Zero-Touch, partial repair/reinstall, product and engine update, normal Internet-connected host still using Server, same-NAT unrelated host deny, expired/revoked grant and active-session closure, server unavailable/invalid TLS/digest/redirect, actual remote service traffic. macOS retains documented preinstalled prerequisites; do not silently install Xcode/Homebrew. Windows retains native prerequisites and hash-before-execute. AL2 compatibility only. Existing exact-HEAD and real-host qualification rules remain; no previous result is reclassified.
 
-The existing 116-ID contract and historical receipts remain unchanged. On implementation, reconcile affected existing IDs and add only necessary new scenario criteria, regenerate derived inventory, and run required exact-candidate release gates. No prior PASS covers IE/AP.
+The existing 116-ID contract and historical receipts remain unchanged. Reconcile affected existing IDs and add only necessary new scenario criteria, regenerate derived inventory, and run required exact-candidate release gates. No prior PASS covers IE/AP.
+
+## UEI target acceptance extension (P0, not executed)
+
+Preserve original 116 scenario IDs and all existing negative/actual-user gates. At UEI candidate qualification add requirement-linked evidence to relevant onboarding, AI/authorization, command/file/process/job, diagnostics, lifecycle and recovery scenarios: configure one existing default once; natural-language development without run_as; optional approved alternative, explicit administrator denial/allow, exact account/home/Git/ownership; deny unconfigured/old peer; local expiry/revocation/descendant termination, restart and rollback/restore. Retain independent Direct and actual AI user evidence where required. Record native platform capability and NOT_RUN separately; do not renumber or claim these checks performed.

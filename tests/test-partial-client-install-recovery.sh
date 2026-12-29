@@ -6,6 +6,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
+install_class() {
+  if frp_client_has_existing_install; then echo complete; elif frp_client_has_partial_install; then echo partial; else echo none; fi
+}
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
@@ -75,7 +78,7 @@ assert_class() {
   local tree="$1" want="$2" label="$3"
   export FRP_CLIENT_TEST_ROOT="$tree"
   local got
-  got="$(frp_client_install_class)"
+  got="$(install_class)"
   [[ "$got" == "$want" ]] || fail "$label class=$got want=$want"
 }
 
@@ -153,14 +156,14 @@ STATE_BEFORE="$(sha256sum "$DP1/etc/frp/client-state.json" | awk '{print $1}')"
 export FRP_CLIENT_TEST_ROOT="$DP1"
 export FRP_ZERO_TOUCH=1
 export FRP_ALLOCATOR_URL='https://203.0.113.10:6099/enroll'
-export FRP_BOOTSTRAP_TICKET='bt1.unused.ticket'
+export FRP_BOOTSTRAP_LOCATOR='A3xK9mP2'
 export FRP_CLIENT_HOOK_LOG="$WORKDIR/dp1.hook"
 : >"$FRP_CLIENT_HOOK_LOG"
 set +e
 frp_client_main >"$WORKDIR/dp1.out" 2>"$WORKDIR/dp1.err"
 dp1_rc=$?
 set -e
-unset FRP_ZERO_TOUCH FRP_BOOTSTRAP_TICKET
+unset FRP_ZERO_TOUCH FRP_BOOTSTRAP_LOCATOR
 [[ "$dp1_rc" -eq 0 ]] || {
   cat "$WORKDIR/dp1.out" "$WORKDIR/dp1.err" >&2
   fail "DP1_REPAIR_PATH"
@@ -181,7 +184,7 @@ if grep -q bootstrap_redeem "$WORKDIR/dp1.hook"; then
   fail "DP1 redeemed ticket"
 fi
 export FRP_CLIENT_TEST_ROOT="$DP1"
-[[ "$(frp_client_install_class)" == "complete" ]] || fail "FINAL_INSTALL_CLASS"
+[[ "$(install_class)" == "complete" ]] || fail "FINAL_INSTALL_CLASS"
 pass "DP1_PARTIAL_AUTO_REPAIR"
 
 # --- DP2-DP4 repair must not hide a command that names a different Server ----
@@ -210,7 +213,7 @@ run_repair_with_ca() {
   export FRP_CLIENT_TEST_ROOT="$tree"
   export FRP_ZERO_TOUCH=1
   export FRP_ALLOCATOR_URL='https://198.51.100.20:6099/enroll'
-  export FRP_BOOTSTRAP_TICKET='bt1.unused.ticket'
+  export FRP_BOOTSTRAP_LOCATOR='A3xK9mP2'
   export FRP_CLIENT_HOOK_LOG="$RUN_PREFIX.hook"
   : >"$FRP_CLIENT_HOOK_LOG"
   if [[ -n "$ca" ]]; then
@@ -222,7 +225,7 @@ run_repair_with_ca() {
   frp_client_main >"$RUN_PREFIX.out" 2>"$RUN_PREFIX.err"
   RUN_RC=$?
   set -e
-  unset FRP_ZERO_TOUCH FRP_BOOTSTRAP_TICKET FRP_ALLOCATOR_CA_SHA256
+  unset FRP_ZERO_TOUCH FRP_BOOTSTRAP_LOCATOR FRP_ALLOCATOR_CA_SHA256
 }
 
 DP2="$WORKDIR/dp2"

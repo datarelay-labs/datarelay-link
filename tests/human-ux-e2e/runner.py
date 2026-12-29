@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 HUX_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(HUX_DIR.parent))  # product_fixtures
 sys.path.insert(0, str(HUX_DIR))
 
 # Make "human_ux_e2e" importable for docs/examples while keeping the on-disk
@@ -114,6 +115,9 @@ def main(argv: list[str] | None = None) -> int:
             tag_filter=args.tag,
         )
     ]
+    if not selected:
+        print("ERROR: no Human UX scenarios matched the requested filters", file=sys.stderr)
+        return 2
     reports_dir = HUX_DIR / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
 

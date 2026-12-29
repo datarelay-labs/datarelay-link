@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 
 <#
 .SYNOPSIS
@@ -19,6 +19,7 @@ param(
     [Parameter(Position = 6)][string]$Extra2,
     [Parameter(Position = 7)][string]$Extra3,
     [Parameter(Position = 8)][string]$Extra4,
+    [Parameter(Position = 9, ValueFromRemainingArguments = $true)][string[]]$Remaining,
 
     [switch]$Check,
     [switch]$Yes,
@@ -42,14 +43,21 @@ $ErrorActionPreference = 'Stop'
 # --- Canonical v2.4 public grammar ---
 $script:FrpUpdateMode = 'engine'
 $script:FrpUninstallApproved = $false
+$script:FrpAssumeYes = [bool]$Yes
 $normalized = $false
 $script:V24Destination = $null
 $script:V24Service = $null
 $script:V24Enabled = $null
+$script:V24Publication = $null
+$script:V24WebFields = @{}
 $script:V24File = $null
 $interactiveEntry = -not $PSBoundParameters.ContainsKey('Command') -and $PSBoundParameters.Count -eq 0
 $cmdLower = ([string]$Command).ToLowerInvariant()
 $subLower = if ($SubCommand) { $SubCommand.ToLowerInvariant() } else { '' }
+if ($Remaining -and -not ($cmdLower -eq 'set' -and $subLower -eq 'remote-service' -and $Id -and $Id -ne '?')) {
+    Write-Host 'ERROR: unexpected extra arguments.'
+    exit 2
+}
 
 foreach ($legacyNamed in @('Force','DownloadUrl','ExpectedSha256','Preset','Name','TargetHost','TargetPort','Enable','Disable','Output')) {
     if ($PSBoundParameters.ContainsKey($legacyNamed)) {
@@ -58,8 +66,8 @@ foreach ($legacyNamed in @('Force','DownloadUrl','ExpectedSha256','Preset','Name
         exit 2
     }
 }
-if ($Yes -and -not ($cmdLower -eq 'system' -and $subLower -eq 'uninstall')) {
-    Write-Host 'ERROR: --yes is supported only for system uninstall.'
+if ($Yes -and -not (($cmdLower -eq 'system' -and $subLower -in @('uninstall','apply')) -or ($cmdLower -eq 'unset' -and $subLower -eq 'remote-service'))) {
+    Write-Host 'ERROR: --yes is supported only for system uninstall, system apply configuration and unset remote-service.'
     exit 2
 }
 if ($Check -and -not ($cmdLower -eq 'system' -and $subLower -eq 'update' -and $Id -in @('product','engine','check-engine'))) {
@@ -114,8 +122,9 @@ function Exit-FrpServerOwnedAccessPolicy {
 }
 
 function Set-FrpV24RemoteTokens {
-    $tokens = @(@($Property, $Value, $Extra1, $Extra2, $Extra3, $Extra4) |
+    $tokens = @((@($Property, $Value, $Extra1, $Extra2, $Extra3, $Extra4) + @($Remaining)) |
         Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($tokens.Count -gt 21) { Write-Host 'ERROR: unexpected extra arguments.'; exit 2 }
     $seenDestination = $false
     $seenService = $false
     $seenEnabled = $false
@@ -144,6 +153,18 @@ function Set-FrpV24RemoteTokens {
                 $seenEnabled = $true
                 $script:V24Enabled = $false
             }
+            'publication' {
+                if ($script:V24Publication -or $i + 1 -ge $tokens.Count) { Write-Host 'ERROR: duplicate or missing publication field'; exit 2 }
+                $script:V24Publication = ([string]$tokens[++$i]).ToLowerInvariant()
+                if ($script:V24Publication -notin @('port','fqdn')) { Write-Host 'ERROR: publication must be port or fqdn'; exit 2 }
+            }
+            { $_ -in @('application','hostname','public-scheme','tls','origin-host','origin-tls-name','origin-trust') } {
+                $wire = switch ($token) { 'public-scheme' {'public_scheme'} 'tls' {'tls_mode'} 'origin-host' {'origin_host'} 'origin-tls-name' {'origin_tls_name'} 'origin-trust' {'origin_trust_ref'} default {$token} }
+                if ($script:V24WebFields.ContainsKey($wire) -or $i + 1 -ge $tokens.Count) {
+                    Write-Host ('ERROR: duplicate or missing {0} field' -f $token); exit 2
+                }
+                $script:V24WebFields[$wire] = [string]$tokens[++$i]
+            }
             default {
                 Write-Host ("ERROR: unknown Remote Service field: {0}" -f $tokens[$i])
                 Write-Host 'Use: set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled'
@@ -168,6 +189,10 @@ switch -Regex ($cmdLower) {
             'remote-service' { $Command = 'help-remote-service' }
             'remote-services' { $Command = 'help-remote-service' }
             'system' { $Command = 'help-system' }
+            'show' { $Command = 'help-show' }
+            'set' { $Command = 'help-set' }
+            'unset' { $Command = 'help-unset' }
+            'test' { $Command = 'help-test' }
             default { Write-Host ("ERROR: unknown help topic: {0}" -f $SubCommand); exit 2 }
         }
         $normalized = $true
@@ -176,12 +201,14 @@ switch -Regex ($cmdLower) {
     '^exit$' { Assert-FrpNoTrailingAfterRoot; $Command = 'exit'; $normalized = $true }
     '^show$' {
         switch ($subLower) {
-            { $_ -in @('', '?') } { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-show' }
+            '' { Write-Host 'ERROR: use show status|agent|remote-services|remote-service <NAME>|proxy'; exit 2 }
+            '?' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-show' }
             'status' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'status' }
             'agent' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'show-agent' }
             'remote-services' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'v24-list' }
+            'proxy' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'proxy-show' }
             'remote-service' {
-                if (-not $Id) { $Command = 'help-remote-service' }
+                if (-not $Id) { Write-Host 'ERROR: use show remote-service <NAME>'; exit 2 }
                 elseif ($Id -eq '?') { Assert-FrpNoTrailingAfterId; $Command = 'help-remote-service' }
                 else { Assert-FrpNoTrailingAfterId; $Command = 'v24-show' }
             }
@@ -192,41 +219,53 @@ switch -Regex ($cmdLower) {
                 Write-Host 'Use: drlink show agent'
                 Write-Host 'Use: drlink show remote-services'
                 Write-Host 'Use: drlink show remote-service <NAME>'
+                Write-Host 'Use: drlink show proxy'
                 exit 2
             }
         }
         $normalized = $true
     }
     '^set$' {
-        if ($subLower -in @('', '?')) { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-set'; $normalized = $true; break }
+        if ($subLower -eq '') { Write-Host 'ERROR: use set remote-service <NAME> ... or set proxy <URL>'; exit 2 }
+        if ($subLower -eq '?') { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-set'; $normalized = $true; break }
+        if ($subLower -eq 'proxy') {
+            Assert-FrpNoTrailingAfterId
+            if (-not $Id -or $Id -eq '?') { Write-Host 'Usage: set proxy <http://host:port>'; exit $(if ($Id) { 0 } else { 2 }) }
+            $Command = 'proxy-set'; $normalized = $true; break
+        }
         if ($subLower -ne 'remote-service') {
             Exit-FrpServerOwnedAccessPolicy -Resource $subLower
             Write-Host ("ERROR: unknown set resource: {0}" -f $SubCommand)
             Write-Host 'Use: set remote-service <NAME> ...'
+            Write-Host 'Use: set proxy <http://host:port>'
             exit 2
         }
-        if (-not $Id) { $Command = 'help-remote-service'; $normalized = $true; break }
+        if (-not $Id) { Write-Host 'ERROR: use set remote-service <NAME> ...'; exit 2 }
         if ($Id -eq '?') { Assert-FrpNoTrailingAfterId; $Command = 'help-remote-service'; $normalized = $true; break }
         Set-FrpV24RemoteTokens
         $Command = 'v24-set'
         $normalized = $true
     }
     '^unset$' {
-        if ($subLower -in @('', '?')) { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-unset'; $normalized = $true; break }
+        if ($subLower -eq '') { Write-Host 'ERROR: use unset remote-service <NAME> or unset proxy'; exit 2 }
+        if ($subLower -eq '?') { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-unset'; $normalized = $true; break }
+        if ($subLower -eq 'proxy') { Assert-FrpNoTrailingAfterSubcommand; $Command = 'proxy-unset'; $normalized = $true; break }
         if ($subLower -ne 'remote-service') {
             Exit-FrpServerOwnedAccessPolicy -Resource $subLower
             Write-Host ("ERROR: unknown unset resource: {0}" -f $SubCommand)
             Write-Host 'Use: unset remote-service <NAME>'
+            Write-Host 'Use: unset proxy'
             exit 2
         }
-        if (-not $Id) { $Command = 'help-remote-service'; $normalized = $true; break }
+        if (-not $Id) { Write-Host 'ERROR: use unset remote-service <NAME>'; exit 2 }
         if ($Id -eq '?') { Assert-FrpNoTrailingAfterId; $Command = 'help-remote-service'; $normalized = $true; break }
         Assert-FrpNoTrailingAfterId
         $Command = 'v24-unset'
         $normalized = $true
     }
     '^test$' {
-        if ($subLower -in @('', '?')) { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-test'; $normalized = $true; break }
+        if ($subLower -eq '') { Write-Host 'ERROR: use test configuration <file|->'; exit 2 }
+        if ($subLower -eq '?') { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-test'; $normalized = $true; break }
         if ($subLower -ne 'configuration' -or -not $Id) {
             Write-Host 'ERROR: use test configuration <file|->'
             exit 2
@@ -253,6 +292,15 @@ switch -Regex ($cmdLower) {
                 elseif ($Id) { Write-Host ("ERROR: unknown system autostart command: {0}" -f $Id); exit 2 }
             }
             'diagnostics' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'doctor' }
+            'execution' {
+                Assert-FrpNoTrailingAfterId
+                $script:ExecutionAction = if ($Id) { ([string]$Id).ToLowerInvariant() } else { 'status' }
+                if ($script:ExecutionAction -notin @('status', 'configure', 'withdraw')) {
+                    Write-Host 'Usage: system execution [status|configure|withdraw]'; exit 2
+                }
+                $Id = $null
+                $Command = 'execution'
+            }
             'support-bundle' {
                 Assert-FrpNoTrailingAfterId
                 $Output = $Id
@@ -354,8 +402,8 @@ function Import-FrpWindowsModules {
         throw 'ERROR: cannot locate windows/lib modules'
     }
     foreach ($mod in @(
-            'FrpPaths.ps1', 'FrpLock.ps1', 'FrpCrypto.ps1', 'FrpTls.ps1', 'FrpState.ps1', 'FrpDraft.ps1',
-            'FrpConfig.ps1', 'FrpProcess.ps1', 'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1', 'FrpInteractive.ps1'
+            'FrpPaths.ps1', 'FrpLock.ps1', 'FrpCrypto.ps1', 'FrpTls.ps1', 'FrpState.ps1',
+            'FrpConfig.ps1', 'FrpProcess.ps1', 'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpCustomerProxy.ps1', 'FrpWeb.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1', 'FrpInteractive.ps1'
         )) {
         . (Join-Path $libDir $mod)
     }
@@ -365,6 +413,7 @@ function Import-FrpWindowsModules {
 # function call would discard them when Import-FrpWindowsModules returns
 # (powershell.exe -File FrpClient.ps1 doctor|status|update).
 . Import-FrpWindowsModules
+if ($script:V24File -eq '-') { Set-FrpStandardInputUtf8 }
 try { Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue | Out-Null } catch { }
 
 function Show-FrpClientHelp {
@@ -377,12 +426,23 @@ show
   show agent
   show remote-services
   show remote-service <NAME>
+  show proxy
 
 set
   set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled
+  set remote-service <NAME> service <SERVICE> publication fqdn enabled|disabled
+    A new web service (Service Object with application http|https) is published by hostname
+    unless publication port is given.
+    Optional fields: destination, application http|https, hostname auto|NAME|FQDN,
+    public-scheme http|https, tls server|passthrough
+    origin-host HOST[:PORT]|none, origin-tls-name DNS|none, origin-trust REF|none
+  set proxy <http://host:port>
+    The customer HTTP CONNECT proxy between this Agent and its Server. A user name and
+    password are asked for, never typed in the command.
 
 unset
   unset remote-service <NAME>
+  unset proxy
 
 test
   test configuration <file|->
@@ -399,11 +459,12 @@ system
   system update product
   system update engine
   system diagnostics
+  system execution [status|configure|withdraw]
   system support-bundle
   system version
   system export configuration <FILE>
   system diff configuration <file|->
-  system apply configuration <file|->
+  system apply configuration <file|-> [--yes]
   system uninstall [--yes]
 
 menu
@@ -417,16 +478,19 @@ Type "<command> ?" for contextual discovery.
 function Show-FrpClientContextHelp {
     param([string]$Area)
     switch ($Area) {
-        'show' { Write-Host 'Available: status, agent, remote-services, remote-service <NAME>' }
-        'set' { Write-Host 'Available: remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled' }
-        'unset' { Write-Host 'Available: remote-service <NAME>  (interactive y/N)' }
+        'show' { Write-Host 'Available: status, agent, remote-services, remote-service <NAME>, proxy' }
+        'set' { Write-Host 'Available: remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled; proxy <http://host:port>' }
+        'unset' { Write-Host 'Available: remote-service <NAME>  (interactive y/N), proxy' }
         'test' { Write-Host 'Available: configuration <file|->' }
-        'system' { Write-Host 'Available: info, pause, resume, restart, autostart, synchronize, update, diagnostics, support-bundle, version, export, diff, apply, uninstall' }
+        'system' { Write-Host 'Available: info, pause, resume, restart, autostart, synchronize, update, diagnostics, execution, support-bundle, version, export, diff, apply, uninstall' }
         'remote-service' {
             Write-Host 'Remote Services'
             Write-Host '  show remote-services'
             Write-Host '  show remote-service <NAME>'
             Write-Host '  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled'
+            Write-Host '  set remote-service <NAME> service <SERVICE> publication fqdn enabled|disabled'
+            Write-Host '  FQDN fields: destination, application http|https, hostname auto|NAME|FQDN, public-scheme http|https, tls server|passthrough, origin-host, origin-tls-name, origin-trust'
+            Write-Host '  A new web service is published by hostname unless publication port is given. The Server must answer.'
             Write-Host '  unset remote-service <NAME>'
         }
         'workflows' {
@@ -481,6 +545,11 @@ function Show-FrpClientInfo {
         $localPort = $item.local_port
         Write-Host ("{0} ({1})" -f $sid, $name)
         Write-Host ("  Target : {0}:{1}" -f $localIp, $localPort)
+        if (-not $remote -or $item.pending_allocation -or $item.publication_conflict) {
+            Write-Host ('  Public : {0}' -f $(if ($item.publication_conflict) { 'CONFLICT (review Server state)' } else { 'Pending allocation' }))
+            Write-Host ''
+            continue
+        }
         if ($preferred) {
             Write-Host ("  Public : {0}:{1}" -f $preferred, $remote)
             Write-Host ("  Fallback public : {0}:{1}" -f $server, $remote)
@@ -585,7 +654,12 @@ function Install-FrpProjectManagementFiles {
         Copy-Item -LiteralPath $srcCmd -Destination (Join-Path (Get-FrpToolsDir) 'frp-client.cmd') -Force
     }
     if (Test-Path -LiteralPath $srcDrlink) {
-        Copy-Item -LiteralPath $srcDrlink -Destination (Join-Path (Get-FrpToolsDir) 'drlink.cmd') -Force
+        $destDrlink = Join-Path (Get-FrpToolsDir) 'drlink.cmd'
+        if (Test-FrpIsWindowsHost) {
+            Install-FrpProjectLauncherDeferred -Source $srcDrlink -Destination $destDrlink
+        } else {
+            Copy-Item -LiteralPath $srcDrlink -Destination $destDrlink -Force
+        }
     }
     if (Test-Path -LiteralPath $srcAuto) {
         Copy-Item -LiteralPath $srcAuto -Destination (Join-Path (Get-FrpToolsDir) 'frp-autostart.cmd') -Force
@@ -637,6 +711,7 @@ function New-FrpProjectUpdateSnapshot {
 
 function Restore-FrpProjectUpdateSnapshot {
     param($Snapshot)
+    Clear-FrpLauncherUpdate  # or the launcher of the version that is taken back would follow
     foreach ($entry in $Snapshot.Entries) {
         if ($entry.Existed) {
             if ((Get-FrpSha256HexOfFile -Path $entry.Backup) -cne $entry.Sha) { throw 'ERROR: product rollback backup digest mismatch' }
@@ -646,6 +721,31 @@ function Restore-FrpProjectUpdateSnapshot {
             Remove-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
         }
     }
+}
+
+function Write-FrpProjectUpdateJournal {
+    param($Snapshot)
+    $path = Get-FrpProductUpdateJournalPath
+    [IO.File]::WriteAllText("$path.tmp", (ConvertTo-Json -Depth 4 -InputObject @{root=$Snapshot.Root;entries=@($Snapshot.Entries)}))
+    Restrict-FrpFileAcl -Path "$path.tmp"
+    Move-FrpFileIntoPlace -Source "$path.tmp" -Destination $path
+}
+
+function Restore-FrpUnfinishedProjectUpdate {
+    <# Files of two versions side by side: put the previous ones back. True when there was something to do. #>
+    $path = Get-FrpProductUpdateJournalPath
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    $journal = Read-FrpUtf8File $path | ConvertFrom-Json
+    $root = [IO.Path]::GetFullPath((Get-FrpWindowsRoot)) + [IO.Path]::DirectorySeparatorChar
+    foreach ($entry in @($journal.entries)) {
+        if (-not [IO.Path]::GetFullPath([string]$entry.Path).StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'ERROR: RECOVERY_REQUIRED: the journal of the product update names a file outside the product; preserve it.'
+        }
+    }
+    Restore-FrpProjectUpdateSnapshot -Snapshot ([pscustomobject]@{Root=$journal.root;Entries=@($journal.entries)})
+    Protect-FrpExecutionTree
+    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+    return $true
 }
 
 function Test-FrpIsInstalledProductTree {
@@ -774,9 +874,10 @@ function Invoke-FrpClientUpdate {
         $lifecycleTouched = $false
         $lifecycleWasPresent = $false
         try {
+            if (Restore-FrpUnfinishedProjectUpdate) { Write-Host 'An earlier product update stopped midway. The previous files were put back first.' }
             Assert-FrpProjectUpdateStateCompatible
             $beforeStatus = Get-FrpClientStatus
-            $lifecycleWasPresent = $beforeStatus.LifecycleEnabled
+            $lifecycleWasPresent = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
             if ($lifecycleWasPresent -and -not (Test-FrpLifecycleTaskHealthy)) {
                 throw 'ERROR: existing lifecycle task ownership could not be verified; no update applied'
             }
@@ -787,6 +888,7 @@ function Invoke-FrpClientUpdate {
             # Secure executable paths before reading/copying existing files or
             # persisting provenance. Do not undo this hardening on rollback.
             Protect-FrpExecutionTree
+            if (Repair-FrpAllocatorCaFile) { Write-Host 'Allocator CA: kept only the certificate of this Server.' }
             $snapshot = New-FrpProjectUpdateSnapshot -SrcRoot $src
             if ($env:FRP_WINDOWS_BOOTSTRAP_PATH) {
                 # Prior-stable bridge: verify the complete outer bootstrap
@@ -795,14 +897,23 @@ function Invoke-FrpClientUpdate {
                 $existingState = Read-FrpClientState
                 Confirm-FrpWindowsSourceProvenance -AllocatorUrl ([string]$existingState.allocator_url)
             }
+            Write-FrpProjectUpdateJournal -Snapshot $snapshot
             Install-FrpProjectManagementFiles -SrcRoot $src
             if ((Test-FrpIsEnrolled) -and $beforeStatus.RuntimeIntent -ne 'paused') {
                 $lifecycleTouched = $true
                 Install-FrpLifecycleTask | Out-Null
             }
+            Remove-Item -LiteralPath (Get-FrpProductUpdateJournalPath) -Force -ErrorAction Stop
+            Remove-FrpOldBackup -Prefix 'product-update'
             # PATH repair is nonfatal and only happens after the update transaction.
             try { Install-FrpCommandShim -Quiet | Out-Null } catch { }
-            Write-Host ("Project update complete from {0}" -f $src)
+            if ($null -ne (Get-FrpLauncherUpdate)) {
+                Write-Host ("Project update installed from {0}" -f $src)
+                Write-Host 'NOT COMPLETE YET: drlink.cmd is in use by this command and is replaced a few seconds after it ends.'
+                Write-Host 'The Agent checks that and repeats it when needed. See: drlink system diagnostics'
+            } else {
+                Write-Host ("Project update complete from {0}" -f $src)
+            }
             Write-Host 'Identity, ports, services, and CA trust were preserved.'
             Write-Host 'Restart this PowerShell session (or re-run drlink) to load updated CLI modules.'
             return 0
@@ -814,6 +925,7 @@ function Invoke-FrpClientUpdate {
                     Restore-FrpProjectUpdateSnapshot -Snapshot $snapshot
                     Protect-FrpExecutionTree
                     if ($lifecycleTouched -and $lifecycleWasPresent) { Install-FrpLifecycleTask | Out-Null }
+                    Remove-Item -LiteralPath (Get-FrpProductUpdateJournalPath) -Force -ErrorAction SilentlyContinue
                     Write-Host 'Product rollback restored prior management software and provenance.'
                 } catch {
                     Write-Host 'ERROR: product rollback incomplete. Preserve backup and recover before retrying.'
@@ -912,6 +1024,8 @@ function Invoke-FrpClientUpdate {
             Stop-FrpClient | Out-Null
             if ((Get-FrpClientStatus).Running) { throw 'ERROR: existing FRP process did not stop' }
         }
+        # Windows cannot replace a program that runs. The lifecycle worker starts it again.
+        Stop-FrpWebProcess
         $replacementStarted = $true
         Copy-Item -LiteralPath $candidate -Destination (Get-FrpFrpcPath) -Force -ErrorAction Stop
         if ((Get-FrpSha256HexOfFile -Path (Get-FrpFrpcPath)) -cne $candidateDigest) { throw 'ERROR: installed engine digest mismatch' }
@@ -936,6 +1050,11 @@ function Invoke-FrpClientUpdate {
             }
         }
         Remove-Item -LiteralPath $journalPath -Force -ErrorAction Stop
+        if ($before.RuntimeIntent -ne 'paused') {
+            try { Set-FrpWebConnectionPaused $false }
+            catch { Write-Host ('WARNING: the connection for published hostnames has not started yet; the Agent tries again: {0}' -f $_.Exception.Message) }
+        }
+        Remove-FrpOldBackup -Prefix 'update'
         Write-Host 'FRP engine update complete (identity and port reservations preserved).'
         return 0
     } catch {
@@ -949,6 +1068,7 @@ function Invoke-FrpClientUpdate {
             if ($replacementStarted) {
                 if ((Get-FrpClientStatus).Running) { Stop-FrpClient | Out-Null }
                 if ((Get-FrpClientStatus).Running) { throw 'ERROR: replacement still running' }
+                Stop-FrpWebProcess
                 foreach ($name in @('frpc.exe','version')) {
                     $dest = $snapshotMap[$name]
                     if ($hashes[$name]) {
@@ -991,7 +1111,6 @@ function Invoke-FrpClientUpdate {
         Exit-FrpClientLock
     }
 }
-
 
 function Invoke-FrpClientUninstall {
     # No lifecycle notification, runtime stop, registry mutation or file
@@ -1069,12 +1188,13 @@ function Invoke-FrpClientUninstallLocked {
     try {
         Uninstall-FrpAutostartTask | Out-Null
         Uninstall-FrpLifecycleTask | Out-Null
+        $null = Invoke-FrpWithWebLock { Remove-FrpWebConnection }
     } catch {
         Write-Host ("ERROR: failed to remove product scheduled task: {0}" -f $_.Exception.Message)
         Write-Host 'ERROR: leaving product files in place so task state can be recovered. Uninstall did not complete.'
         return 1
     }
-    if (Test-FrpAutostartTaskExists -or (Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName))) {
+    if ((Test-FrpAutostartTaskExists) -or (Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName))) {
         Write-Host 'ERROR: autostart task still present; leaving product files in place.'
         return 1
     }
@@ -1093,7 +1213,35 @@ function Invoke-FrpClientUninstallLocked {
     # launcher until its batch exits (deferred cleanup) so a successful uninstall
     # does not end with a cmd.exe "path not found" error and exit code 1.
     $deferLaunchers = ((Test-FrpIsWindowsHost) -and -not $env:FRP_WINDOWS_ROOT)
+    $keptLaunchers = @()
+    if ($deferLaunchers) { $keptLaunchers = @(Get-FrpLauncherFiles -Root $root) }
     Remove-FrpProductRoot -Root $root -DeferLaunchers:$deferLaunchers | Out-Null
+    $unexpected = @()
+    if (Test-Path -LiteralPath $root) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue)) {
+            $toolsPath = Join-Path $root 'tools'
+            if ($deferLaunchers -and [string]::Equals($item.FullName, $toolsPath, [StringComparison]::OrdinalIgnoreCase)) {
+                foreach ($child in @(Get-ChildItem -LiteralPath $toolsPath -Force -ErrorAction SilentlyContinue)) {
+                    if ($keptLaunchers -notcontains $child.FullName) { $unexpected += $child.FullName }
+                }
+            } elseif (-not ($deferLaunchers -and $keptLaunchers -contains $item.FullName)) {
+                $unexpected += $item.FullName
+            }
+        }
+    }
+    if ($unexpected.Count -gt 0 -and -not $deferLaunchers) {
+        Start-Sleep -Milliseconds 200
+        Remove-FrpProductRoot -Root $root | Out-Null
+        $unexpected = @()
+        if (Test-Path -LiteralPath $root) {
+            $unexpected = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+        }
+    }
+    if ($unexpected.Count -gt 0) {
+        Write-Host ('ERROR: failed to remove all product files; remaining: {0}' -f ($unexpected -join ', '))
+        Write-Host 'ERROR: uninstall did not complete.'
+        return 1
+    }
     Write-Host ("Removed: {0}" -f $root)
     return 0
 }
@@ -1105,6 +1253,17 @@ function Get-FrpClientDoctorReport {
     if (Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath)) {
         [void]$lines.Add('Engine update     : RECOVERY_REQUIRED (preserve transaction journal and backup; do not re-enroll)')
         $issues++
+    }
+    if (Test-Path -LiteralPath (Get-FrpProductUpdateJournalPath)) {
+        [void]$lines.Add('Product update    : RECOVERY_REQUIRED (it stopped midway; run system update product, which first puts the previous files back)')
+        $issues++
+    }
+    if ($null -ne (Get-FrpLauncherUpdate)) {
+        $left = Complete-FrpLauncherUpdate
+        if ($left) {
+            [void]$lines.Add(('Product update    : drlink.cmd is not replaced yet: {0}' -f $left))
+            $issues++
+        }
     }
     if (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) {
         [void]$lines.Add('Relay config      : RECOVERY_REQUIRED (run system synchronize before starting relay)')
@@ -1124,6 +1283,10 @@ function Get-FrpClientDoctorReport {
             [void]$lines.Add(("MISS {0}" -f $p))
             $issues++
         }
+    }
+    if ((Get-FrpCaCertificateCount) -gt 1) {
+        [void]$lines.Add('WARN The CA file holds more than one certificate, and the Agent trusts them all. Run drlink system update product, which keeps only the one of this Server.')
+        $issues++
     }
     if (Test-Path -LiteralPath (Get-FrpFrpcPath)) {
         [void]$lines.Add(("OK  {0}" -f (Get-FrpFrpcPath)))
@@ -1157,7 +1320,7 @@ function Get-FrpClientDoctorReport {
     [void]$lines.Add(("Agent runtime     : {0}" -f $st.RuntimeLevel))
     [void]$lines.Add(("Runtime detail    : {0}" -f $st.RuntimeState))
     [void]$lines.Add(("Autostart         : {0}" -f $(if ($st.AutostartEnabled) { 'enabled' } else { 'disabled' })))
-    [void]$lines.Add(("Lifecycle task    : {0}" -f $(if ($st.LifecycleEnabled) { 'enabled' } else { 'disabled' })))
+    [void]$lines.Add(("Lifecycle task    : {0}" -f $(if ($st.LifecycleStopped) { 'stopped' } elseif ($st.LifecycleEnabled) { 'enabled' } else { 'disabled' })))
     if ($st.RuntimeLevel -eq 'Critical') { $issues++ }
     if (Test-FrpIsWindowsHost) {
         if (Test-FrpExecutionTreeAcl) {
@@ -1194,6 +1357,9 @@ function Get-FrpClientDoctorReport {
             [void]$lines.Add('Management sync   : PASS (recent local receipt; Server verification separate)')
         } elseif ($receipt.Valid -and $receipt.Lifecycle -in @('SYNC_FAILED','INTEGRITY_FAILED','AUTH_OR_REQUEST_REJECTED','TRANSPORT_FAILED','WORKER_FAILED')) {
             [void]$lines.Add(('Management sync   : FAIL ({0}); run system synchronize and inspect the specific error.' -f $receipt.Lifecycle))
+            $issues++
+        } elseif ($receipt.Valid -and $receipt.Lifecycle -eq 'SERVER_BUSY') {
+            [void]$lines.Add('Management sync   : WAITING (the Server is busy; the Agent asks again by itself)')
             $issues++
         } else {
             [void]$lines.Add('Management sync   : NOT VERIFIED (no successful recent receipt)')
@@ -1234,6 +1400,10 @@ function Invoke-FrpClientSupportBundle {
         $dir = Join-Path $root 'support-bundles'
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $OutputPath = Join-Path $dir ("frp-support-{0}-{1}.zip" -f $hostName, $stamp)
+    }
+    if (Test-Path -LiteralPath $OutputPath) {
+        Write-Host ('ERROR: {0} exists already. Name a file that does not exist yet.' -f $OutputPath)
+        return 1
     }
     $tempRoot = [System.IO.Path]::GetTempPath()
     if ([string]::IsNullOrWhiteSpace($tempRoot)) { $tempRoot = $root }
@@ -1307,7 +1477,7 @@ function Invoke-FrpClientSupportBundle {
         $statePath = Get-FrpStatePath
         if (Test-Path -LiteralPath $statePath) {
             try {
-                $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+                $state = Read-FrpUtf8File -Path $statePath | ConvertFrom-Json
                 $machineId = $(if ($state.machine_id) { [string]$state.machine_id } else { [string]$state.client_id })
                 $svcOut = [ordered]@{}
                 if ($null -ne $state.services) {
@@ -1356,18 +1526,13 @@ function Invoke-FrpClientSupportBundle {
             try {
                 $lines = New-Object System.Collections.Generic.List[string]
                 foreach ($line in Get-Content -LiteralPath $tomlPath -ErrorAction Stop) {
-                    $stripped = $line.Trim()
-                    $lower = $stripped.ToLowerInvariant()
-                    if ($lower.StartsWith('auth.token') -or ($lower.Contains('token') -and $lower.Contains('='))) {
-                        $key = ($line -split '=', 2)[0].TrimEnd()
-                        [void]$lines.Add(('{0} = "<redacted>"' -f $key))
-                        continue
-                    }
-                    if ($lower.Contains('begin') -and $lower.Contains('private key')) {
-                        [void]$lines.Add('# <private key omitted>')
-                        continue
-                    }
-                    [void]$lines.Add($line)
+                    # Only values known to be harmless are copied. What is added later is left out by itself.
+                    if ($line -match '^\s*(\[|$)') { [void]$lines.Add($line); continue }
+                    if ($line -notmatch '^\s*([A-Za-z0-9_.]+)\s*=') { [void]$lines.Add('# <line omitted>'); continue }
+                    $key = $Matches[1]
+                    if ($key -in @('serverAddr','serverPort','auth.method','loginFailExit','transport.protocol','name','type','localIP','localPort','remotePort') -or
+                        $key -like 'transport.tls.*' -or $key -like 'log.*' -or $key -like 'healthCheck.*') { [void]$lines.Add($line) }
+                    else { [void]$lines.Add(('{0} = "<redacted>"' -f $key)) }
                 }
                 $genDir = Join-Path $stage 'generated'
                 New-Item -ItemType Directory -Force -Path $genDir | Out-Null
@@ -1418,7 +1583,6 @@ function Invoke-FrpClientSupportBundle {
         )
         Set-Content -LiteralPath (Join-Path $stage 'OMITTED_SECRETS.txt') -Value ($omitted -join "`n") -Encoding UTF8
 
-        if (Test-Path -LiteralPath $OutputPath) { Remove-Item -LiteralPath $OutputPath -Force }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $OutputPath)
         $size = (Get-Item -LiteralPath $OutputPath).Length
@@ -1448,6 +1612,7 @@ function Invoke-FrpClientAutostart {
     if ($Disable) {
         try {
             Uninstall-FrpAutostartTask -TaskName $taskName | Out-Null
+            Set-FrpAutostartIntent -Intent disabled
         } catch {
             Write-Host $_.Exception.Message
             return 1
@@ -1459,6 +1624,7 @@ function Invoke-FrpClientAutostart {
     if ($Enable) {
         try {
             Install-FrpAutostartTask -TaskName $taskName | Out-Null
+            Set-FrpAutostartIntent -Intent enabled
         } catch {
             Write-Host $_.Exception.Message
             return 1
@@ -1467,7 +1633,7 @@ function Invoke-FrpClientAutostart {
         Write-Host 'Runs as SYSTEM; no interactive login is required.'
         return 0
     }
-    if (Test-FrpAutostartTaskExists -TaskName $taskName) {
+    if ((Get-FrpClientStatus).AutostartEnabled) {
         Write-Host 'Autostart : enabled'
         Write-Host 'Supervisor: Scheduled Task'
     } else {
@@ -1476,6 +1642,19 @@ function Invoke-FrpClientAutostart {
         Write-Host 'Run: drlink system autostart enable'
     }
     return 0
+}
+
+function Test-FrpAdministrator {
+    if (-not (Test-FrpIsWindowsHost)) { return $true }
+    $who = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $who.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# The files of the Agent are closed to other accounts, so without this an enrolled host would
+# look like one that was never enrolled.
+if ($Command -notmatch '^(help|exit$)' -and -not $env:FRP_WINDOWS_ROOT -and -not (Test-FrpAdministrator)) {
+    Write-Host 'ERROR: this needs administrator rights. Open PowerShell with "Run as administrator" and run it again.'
+    exit 1
 }
 
 switch ($Command) {
@@ -1493,12 +1672,45 @@ switch ($Command) {
     'menu' { Invoke-FrpInteractiveMenu -Entry $PSCommandPath; exit 0 }
     'exit' { exit 0 }
     'show-agent' { exit (Show-FrpV24Agent) }
+    'proxy-show' { exit (Invoke-FrpCustomerProxyCommand -Action show) }
+    'proxy-set' { exit (Invoke-FrpCustomerProxyCommand -Action set -Url $Id) }
+    'proxy-unset' { exit (Invoke-FrpCustomerProxyCommand -Action unset) }
     'v24-list' { exit (Show-FrpV24RemoteServices) }
     'v24-show' { exit (Show-FrpV24RemoteService -Name $Id) }
     'v24-set' {
         $rc = Invoke-FrpWithClientLock {
             try {
+                $observedWeb = Resolve-FrpV24PendingWebForEdit -Name $Id
+                if ($observedWeb -and $script:V24Publication -eq 'port') {
+                    throw 'ERROR: pending FQDN to port migration requires separate review'
+                }
+                if (-not $observedWeb -and -not $script:V24Publication -and $script:V24Service -and $null -ne $script:V24Enabled -and
+                    (Test-FrpV24NewWebFqdnFirst -Name $Id -Service $script:V24Service -Fields $script:V24WebFields)) {
+                    $script:V24Publication = 'fqdn'
+                    Write-Host 'Publication: FQDN (default for a new Web service; use publication port for legacy Port)'
+                }
+                if ($script:V24Publication -eq 'fqdn' -or $observedWeb) {
+                    $fields = @{} + $script:V24WebFields
+                    if ($script:V24Destination) { $fields['destination'] = $script:V24Destination }
+                    if ($script:V24Service) { $fields['service'] = $script:V24Service }
+                    if ($null -ne $script:V24Enabled) { $fields['enabled'] = $script:V24Enabled }
+                    $reviewed=$null
+                    if ($observedWeb) {
+                        $reviewed=@{epoch=$observedWeb.server_epoch;version=(Get-FrpV24PendingWebVersion -Record $observedWeb)}
+                    }
+                    return (Invoke-FrpV24PendingWebChange -Name $Id -Fields $fields -Reviewed $reviewed -Connect)
+                }
+                if ($null -eq $script:V24Enabled -and $null -eq (Get-FrpV24RemoteRecord -Name $Id)) {
+                    throw "ERROR: a new Remote Service needs its state.`nMissing: enabled|disabled`n`nNo changes were applied."
+                }
                 $args = @{ Name = $Id }
+                $webFields = @($script:V24WebFields.Keys)
+                if ($webFields.Count -eq 1 -and $webFields[0] -eq 'hostname' -and $script:V24WebFields['hostname'] -ine 'auto') {
+                    # A Port service may have a DNS name of its own; none removes it.
+                    $args['PublicHostname'] = $(if ($script:V24WebFields['hostname'] -in @('none','off','clear')) { '' } else { $script:V24WebFields['hostname'] })
+                } elseif ($webFields.Count -gt 0) {
+                    throw 'ERROR: web publication fields require publication fqdn or an observed pending FQDN'
+                }
                 if ($script:V24Destination) { $args['Destination'] = $script:V24Destination }
                 if ($script:V24Service) { $args['Service'] = $script:V24Service }
                 if ($null -ne $script:V24Enabled) { $args['Enabled'] = $script:V24Enabled }
@@ -1512,7 +1724,14 @@ switch ($Command) {
     }
     'v24-unset' {
         $rc = Invoke-FrpWithClientLock {
-            try { return (Invoke-FrpV24UnsetRemoteService -Name $Id) }
+            try {
+                $observedWeb=Resolve-FrpV24PendingWebForEdit -Name $Id
+                if ($observedWeb) {
+                    $reviewed=@{epoch=$observedWeb.server_epoch;version=(Get-FrpV24PendingWebVersion -Record $observedWeb)}
+                    return (Invoke-FrpV24PendingWebChange -Name $Id -Cancel -Reviewed $reviewed)
+                }
+                return (Invoke-FrpV24UnsetRemoteService -Name $Id)
+            }
             catch { Write-Host $_.Exception.Message; return 1 }
         }
         exit [int]$rc
@@ -1542,8 +1761,17 @@ switch ($Command) {
             $st = Get-FrpClientStatus
             $autoOn = Test-FrpAutostartTaskExists
             $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
+            # Re-register only what is missing or unhealthy. Install-FrpAutostartTask ends the
+            # task before replacing it, and this command normally runs *as* that boot task:
+            # re-registering a healthy task would terminate the resume itself before frpc starts.
+            $autoHealthy = $autoOn -and (Test-FrpAutostartHealthy)
             if ($st.Running -and $autoOn -and $lifecycleOn) {
+                Set-FrpAutostartIntent -Intent enabled
                 Set-FrpClientRuntimeIntent -Intent active
+                try {
+                    if (-not $autoHealthy) { Install-FrpAutostartTask | Out-Null }
+                    Repair-FrpLifecycleTask
+                } catch { Write-Host $_.Exception.Message; exit 1 }
                 Write-Host 'Agent Host is already active.'
                 Write-Host 'Runtime    : active'
                 Write-Host 'Autostart  : enabled'
@@ -1551,13 +1779,16 @@ switch ($Command) {
                 exit 0
             }
             try {
-                Install-FrpAutostartTask | Out-Null
-                Install-FrpLifecycleTask | Out-Null
+                Set-FrpAutostartIntent -Intent enabled
+                if (-not $autoHealthy) { Install-FrpAutostartTask | Out-Null }
+                Repair-FrpLifecycleTask
             } catch {
                 Write-Host $_.Exception.Message
                 exit 1
             }
             Start-FrpClient -Force:$Force | Out-Null
+            try { Set-FrpWebConnectionPaused $false }
+            catch { Write-Host ('WARNING: the connection for published hostnames has not started yet; the Agent tries again: {0}' -f $_.Exception.Message) }
             Write-Host 'Agent Host resumed.'
             Write-Host 'Runtime    : active'
             Write-Host 'Autostart  : enabled'
@@ -1575,6 +1806,7 @@ switch ($Command) {
             $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
             if (-not $st.Running -and -not $autoOn -and -not $lifecycleOn) {
                 Set-FrpClientRuntimeIntent -Intent paused
+                Set-FrpWebConnectionPaused $true
                 Write-Host 'Agent Host is already paused.'
                 Write-Host 'Runtime is stopped and autostart is disabled.'
                 exit 0
@@ -1584,11 +1816,12 @@ switch ($Command) {
             try {
                 Uninstall-FrpAutostartTask | Out-Null
                 Uninstall-FrpLifecycleTask | Out-Null
+                Set-FrpClientRuntimeIntent -Intent paused
+                Set-FrpWebConnectionPaused $true
             } catch {
                 Write-Host $_.Exception.Message
                 exit 1
             }
-            Set-FrpClientRuntimeIntent -Intent paused
             Write-Host 'Agent Host paused.'
             Write-Host 'Runtime    : stopped'
             Write-Host 'Autostart  : disabled'
@@ -1606,6 +1839,10 @@ switch ($Command) {
             try { Assert-FrpEngineRecoveryReady } catch { Write-Host $_.Exception.Message; exit 1 }
             if (-not (Test-FrpIsEnrolled)) {
                 Write-Host 'ERROR: not enrolled; run install-client.ps1 -ZeroTouch first'
+                exit 1
+            }
+            if ((Get-FrpClientRuntimeIntent) -ceq 'paused') {
+                Write-Host 'ERROR: this Agent is paused, so its Remote Services stay closed. Start it with: drlink system resume'
                 exit 1
             }
             # The common restart path preflights launch before stopping the owned process.
@@ -1629,7 +1866,7 @@ switch ($Command) {
         Write-Host ("Runtime detail    : {0}" -f $st.RuntimeState)
         Write-Host ("Runtime intent    : {0}" -f $st.RuntimeIntent)
         Write-Host ("Autostart         : {0}" -f $(if ($st.AutostartEnabled) { 'enabled' } else { 'disabled' }))
-        Write-Host ("Lifecycle task    : {0}" -f $(if ($st.LifecycleEnabled) { 'enabled' } else { 'disabled' }))
+        Write-Host ("Lifecycle task    : {0}" -f $(if ($st.LifecycleStopped) { 'stopped' } elseif ($st.LifecycleEnabled) { 'enabled' } else { 'disabled' }))
         Write-Host ('AI executor       : {0}' -f (Get-FrpAiExecutorStatusText))
         if ($null -ne $st.Pid) { Write-Host ("pid={0}" -f $st.Pid) }
         if ($st.Server) { Write-Host ("server={0}" -f $st.Server) }
@@ -1655,6 +1892,11 @@ switch ($Command) {
         if ($head -notmatch '^[0-9a-f]{40}$') { $head = 'UNKNOWN' }
         if ($content -notmatch '^[0-9a-f]{40}$') { $content = 'UNKNOWN' }
         if ($engine -notmatch '^\d+\.\d+\.\d+$') { $engine = 'unknown' }
+        $installedEngine = Get-FrpInstalledEngineVersion
+        if ($installedEngine -and $installedEngine -ne $engine) {
+            if ($engine -eq 'unknown') { $engine = $installedEngine }
+            else { $engine = "$installedEngine (this release is qualified with $engine; next: drlink system update engine)" }
+        }
         $ref = ''
         try {
             $manifestPath = Join-Path (Get-FrpWindowsRoot) 'release-manifest.json'
@@ -1670,9 +1912,9 @@ switch ($Command) {
             $display = "$project-dev"
             if ($head -ne 'UNKNOWN') { $display += '+g' + $head.Substring(0,7).ToLowerInvariant() }
         } elseif ($project -ne 'unknown' -and $channel -eq 'preview') {
-            $rcNumber = 1
-            if ($ref -cmatch ('^v' + [regex]::Escape($project) + '-rc\.(\d+)$')) { $rcNumber = $Matches[1] }
-            $display = "$project-rc.$rcNumber"
+            $display = "$project-rc"
+            if ($ref -cmatch ('^v' + [regex]::Escape($project) + '-rc\.(\d+)$')) { $display += '.' + $Matches[1] }
+            elseif ($head -ne 'UNKNOWN') { $display += '+g' + $head.Substring(0,7).ToLowerInvariant() }
         }
         Write-Host ('Data Relay Link: {0}' -f $display)
         Write-Host ('Channel: {0}' -f $channel)
@@ -1692,6 +1934,13 @@ switch ($Command) {
     'uninstall' { exit (Invoke-FrpClientUninstall) }
     'doctor' { exit (Invoke-FrpClientDoctor) }
     'support-bundle' { exit (Invoke-FrpClientSupportBundle -OutputPath $Output) }
+    'execution' {
+        switch ($script:ExecutionAction) {
+            'configure' { exit (Set-FrpAiExecution) }
+            'withdraw' { exit (Clear-FrpAiExecution) }
+            default { Show-FrpAiExecution; exit 0 }
+        }
+    }
     'autostart' { exit (Invoke-FrpClientAutostart -Enable:$Enable -Disable:$Disable) }
     default { Show-FrpClientHelp; exit 1 }
 }

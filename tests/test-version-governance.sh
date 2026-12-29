@@ -14,6 +14,41 @@ trap 'rm -rf "$WORKDIR"' EXIT
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
+# Refusal after validation must not leave VERSION partially bumped. This runs
+# before repository-history checks so the fixture also works in proof archives.
+python3 - "$ROOT" <<'PY' || fail "FRP bump validation is non-mutating"
+import json, os, pathlib, re, shutil, subprocess, sys, tempfile
+source = pathlib.Path(sys.argv[1])
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    (root / "scripts").mkdir()
+    (root / "lib").mkdir()
+    (root / "windows/lib").mkdir(parents=True)
+    shutil.copy(source / "scripts/bump-frp-version.sh", root / "scripts/")
+    shutil.copy(source / "VERSION", root / "VERSION")
+    shutil.copy(source / "lib/frp-common.sh", root / "lib/frp-common.sh")
+    shutil.copy(source / "windows/lib/FrpPaths.ps1", root / "windows/lib/FrpPaths.ps1")
+    before = (root / "VERSION").read_bytes()
+    paths = root / "windows/lib/FrpPaths.ps1"
+    text = paths.read_text()
+    common = (root / "lib/frp-common.sh").read_text()
+    old_value = re.search(r'FRP_VERSION="\$\{FRP_VERSION:-([^}]+)\}"', common).group(1)
+    old_version = "return '" + old_value + "'"
+    paths.write_text(text.replace(old_version, "return 'broken-test-version'", 1))
+    report = root / "report.json"
+    digests = {"amd64": "a" * 64, "arm64": "b" * 64}
+    report.write_text(json.dumps({"result": "PASS", "target_frp_version": "0.72.0",
+        "artifacts": [{"architecture": key, "result": "PASS", "expected_sha256": value,
+                       "actual_sha256": value} for key, value in digests.items()]}))
+    env = dict(os.environ, FRP_COMPAT_REPORT=str(report), FRP_NEW_SHA256_DARWIN_ARM64="c" * 64,
+               FRP_NEW_SHA256_WINDOWS_AMD64="d" * 64)
+    run = subprocess.run(["bash", str(root / "scripts/bump-frp-version.sh"), "0.72.0", "--apply"],
+                         env=env, capture_output=True, text=True, timeout=20)
+    assert run.returncode != 0, "mismatched Windows version was accepted: " + run.stdout + run.stderr
+    assert (root / "VERSION").read_bytes() == before, "failed validation modified VERSION"
+PY
+pass "FRP_BUMP_VALIDATION_NONMUTATING"
+
 HEAD="$(git rev-parse HEAD)"
 SHORT="$(printf '%s' "$HEAD" | cut -c1-7)"
 # Isolate output from concurrent worktrees and avoid shared sticky /tmp files.
@@ -76,9 +111,21 @@ for rel in (
     end = text.index("\npermissions:", start)
     actual = text[start:end + 1]
     expected = EXPECTED_ON
+    if rel.endswith("lint.yml"):
+        expected += "    # A PR that leaves the draft state is a merge candidate: the complete suite runs on it.\n"
+    expected += "    types: [opened, synchronize, reopened, ready_for_review]\n"
     if rel in (".github/workflows/lint.yml", ".github/workflows/macos-client.yml"):
         # Both workflows retain their explicit manual qualification trigger.
         expected += "  workflow_dispatch:\n"
+    if rel == ".github/workflows/macos-client.yml":
+        # Artifact preparation is an explicit manual-only opt-in; it must
+        # never alter the normal PR, main, or tag qualification paths.
+        expected += """    inputs:
+      native_assets_only:
+        description: 'Build and test native target assets only (not release qualification)'
+        type: boolean
+        default: false
+"""
     if actual.strip() != expected.strip():
         raise SystemExit(f"{rel}: unexpected trigger block:\n{actual}")
 
@@ -151,14 +198,32 @@ for workflow in Path(".github/workflows").glob("*.y*ml"):
     if re.search(r"(?im)^\s*(?:container|services|portability-containers)\s*:|\b(?:docker|podman)\s+(?:run|compose|pull|build|exec|create)\b|\brun-(?:distro-matrix|portability-container)\.sh\b|\b(?:kubectl|kind|minikube|lxc|lxd)\s+(?:run|apply|create|launch|start)\b", workflow_text):
         raise SystemExit(f"{workflow} contains a forbidden test environment")
 
-# Explicit v2.4 integration PRs and qualification/ heads targeting main
-# are owner-requested full functional gates. Ordinary PRs remain bounded.
-v24_job = "  full-functional-v24:\n    if: github.event_name == 'pull_request' && (github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/')))\n"
+# Explicit v2.4 integration PRs, and PRs to main that are no longer a draft or come from
+# qualification/, run the complete suite. Drafts remain bounded.
+v24_job = "  full-functional-v24:\n    if: github.event_name == 'pull_request' && (github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && (!github.event.pull_request.draft || startsWith(github.head_ref, 'qualification/'))))\n"
 if v24_job not in lint or "run: bash tests/run-all.sh" not in lint:
     raise SystemExit("lint.yml missing scoped full functional v2.4 PR gate")
+for job_text in (lint.split(v24_job, 1)[0], lint.split(v24_job, 1)[1]):
+    suite = "run: bash tests/run-all.sh" if "|| 'v2.4 complete functionality' }}\n" in job_text else "run: ./tests/run-all.sh"
+    toolchain = "run: rustup toolchain install 1.75.0 --profile minimal --no-self-update"
+    if toolchain not in job_text or suite not in job_text or job_text.index(toolchain) > job_text.index(suite):
+        raise SystemExit("full regression requires pinned Rust toolchain before execution")
+full_script = Path("tests/run-all.sh").read_text(encoding="utf-8")
+for command in ('verify-native-mcp-server-assets.py --target "$mcp_target"',
+                'verify-native-runtime-assets.py --target "$mcp_target"',
+                'DRLINK_MCP_SERVER_BINARY="$ROOT/lib/native/$mcp_target/drlink-mcp-server"',
+                'DRLINK_MCP_NATIVE_LIBRARY="$ROOT/lib/native/$mcp_target/libdrlink_mcp_runtime.so"'):
+    if command not in full_script:
+        raise SystemExit("full regression must exercise verified native MCP package: " + command)
 
 macos = Path(".github/workflows/macos-client.yml").read_text(encoding="utf-8")
-if "  apple-silicon:\n    if: github.event_name != 'pull_request' || github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && startsWith(github.head_ref, 'qualification/'))\n" not in macos:
+asset_gate = "if: github.event_name != 'workflow_dispatch' || !inputs.native_assets_only"
+for marker in ("  portable:\n", "      - name: Verify client port\n", "      - name: Verify pinned FRP binary\n"):
+    if marker not in macos or macos.split(marker, 1)[1].splitlines()[0].strip() != asset_gate:
+        raise SystemExit("native asset-only skip must be limited to explicit manual dispatch: " + marker.strip())
+if macos.count("inputs.native_assets_only") != 3:
+    raise SystemExit("unexpected native asset-only skip scope")
+if "  apple-silicon:\n    if: github.event_name != 'pull_request' || github.base_ref == 'feature/v2.4.0-final-product-closure' || (github.base_ref == 'main' && (!github.event.pull_request.draft || startsWith(github.head_ref, 'qualification/')))\n" not in macos:
     raise SystemExit("macOS Apple Silicon qualification must be gated off ordinary PRs")
 windows = Path(".github/workflows/windows-client.yml").read_text(encoding="utf-8")
 # Native Windows qualification is scoped to source-impacting PRs, not
@@ -182,11 +247,11 @@ with tempfile.TemporaryDirectory() as tmp:
     git("init", "-b", "main")
     git("commit", "--allow-empty", "-m", "base")
     base = git("rev-parse", "HEAD")
-    def gate(event="pull_request", target="main", source="fix/example"):
+    def gate(event="pull_request", target="main", source="fix/example", draft="true"):
         output = Path(tmp, "gate-output")
         output.write_text("")
         subprocess.run(["bash", "-c", script], cwd=tmp, check=True,
-                       env=dict(env, EVENT_NAME=event, BASE_REF=target, HEAD_REF=source, GITHUB_OUTPUT=str(output)))
+                       env=dict(env, EVENT_NAME=event, BASE_REF=target, HEAD_REF=source, DRAFT=draft, GITHUB_OUTPUT=str(output)))
         return output.read_text().strip()
     for index, changed in enumerate(("docs/example.md", "dist/bootstrap-client.ps1", "windows/example.ps1", "tests/windows/example.ps1", "scripts/build-bundles.py", ".github/workflows/windows-client.yml", "VERSION")):
         git("checkout", "-B", "main", base)
@@ -199,6 +264,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert gate(source="qualification/example") == "required=true"
         assert gate(target="feature/v2.4.0-final-product-closure") == "required=true"
         assert gate(event="push") == "required=true"
+        assert gate(draft="false") == "required=true", "a PR to main that is no longer a draft"
     git("checkout", "--detach", base)
     assert gate() == "required=true", "ambiguous history must fail safe"
 if "  linux-pwsh-cross:\n" not in windows:
@@ -238,7 +304,7 @@ for rel in (
 print("OK")
 PYCI
 
-# Owner policy (2026-12-12): native Server/Agent installs and actual VMs only. No container
+# Owner policy (2026-12-12): native Server/Agent installs on registered hosts only. No container
 # runtime, image, orchestrator or container-based test environment anywhere in tracked source,
 # docs, tests, scripts or CI. Derived output (dist/), vendored third-party code and the
 # public-suffix data are not source. Every allowance below is a reviewed exception.
@@ -263,6 +329,9 @@ ps_folder_type = re.compile(r"-PathType\s+Container\b")
 allow = {
     "AGENTS.md": "owner native-only policy statement",
     "docs/FULL_USER_E2E_SCENARIOS.md": "owner native-only policy statement",
+    "docs/CLI_ONLY_E2E_SCENARIOS.md": "owner native-host policy statement",
+    "docs/E2E_EXECUTION_PROCEDURE.md": "owner native-host policy statement",
+    "tools/generate_cli_only_e2e_contract.py": "owner native-host policy statement in generated contract source",
     "lib/drlink_mcp_server_executor.py": "deny-list of root-equivalent groups (docker, lxd)",
     "tests/test-mcp-server-local-executor.py": "tests that deny-list",
     "tests/test-version-governance.sh": "this guard",
@@ -404,7 +473,18 @@ EOF
   grep -q "Source HEAD: ${HEAD}" "$out" || fail "head $role"
   grep -q "Relay Engine (FRP): ${FRP_VERSION}" "$out" || fail "engine $role"
   grep -q "Project version" "$out" && fail "legacy project version label still present"
+  # A product update leaves the engine alone: the installed binary counts, not the version file.
+  engine=frps; [[ "$role" == client ]] && engine=frpc
+  mkdir -p "$tree/usr/local/bin"
+  printf '#!/bin/sh\necho 0.61.0\n' >"$tree/usr/local/bin/$engine"
+  chmod 755 "$tree/usr/local/bin/$engine"
+  FRP_CTL_TEST_ROOT="$tree" FRP_DEPLOY_TEST_ROOT="$tree" "$ROOT/tools/drlink" system version >"$out" 2>&1 || fail "older engine $role"
+  grep -qF "Relay Engine (FRP): 0.61.0 (this release is qualified with ${FRP_VERSION}; next: sudo drlink system update engine)" "$out" \
+    || fail "older engine $role: $(cat "$out")"
 done
+note="$(frp_note_engine_of_release 0.61.0)"
+[[ "$note" == *"0.61.0 is installed"*"qualified with ${FRP_VERSION}"*"system update engine"* ]] || fail "engine note: $note"
+[[ -z "$(frp_note_engine_of_release "$FRP_VERSION")$(frp_note_engine_of_release unknown)" ]] || fail "engine note without a difference"
 tree="$WORKDIR/conflict"
 mkdir -p "$tree/etc/drlink" "$tree/etc/frp" "$tree/var/lib/drlink" "$tree/usr/local/lib/drlink"
 cp "$ROOT/lib/frp_version_identity.py" "$tree/usr/local/lib/drlink/"
@@ -447,7 +527,7 @@ assert ident["channel"] != "stable"
 bad = {
     "schema_version": 1,
     "project_version": "2.4.0",
-    "frp_version": "0.71.0",
+    "frp_version": "0.72.1",
     "channel": "stable",
     "git_ref": "v2.4.0",
     "source_head": "",
@@ -455,7 +535,9 @@ bad = {
     "artifacts": {"a": {"path": "x", "sha256": "a"*64}},
 }
 errs = validate_manifest_dict(bad)
-assert errs, errs
+assert "stable manifest requires source_head" in errs, errs
+errs = validate_manifest_dict(dict(bad, source_head="0" * 40))
+assert "stable manifest requires source_head" not in errs, errs
 print("OK")
 PY
 pass "FAIL_CLOSED_PROVENANCE"

@@ -4,17 +4,23 @@ Supported OS: **Windows 10 / 11 / Server 2019+** (amd64), Windows PowerShell **5
 
 This client reuses the existing Data Relay Link allocator protocol (bootstrap redeem, enroll, CA pin, PBKDF2 token wrap, ECDSA management identity). It does **not** introduce a Windows-only enrollment API.
 
-FRP pin: **0.71.0** Windows amd64 (`frp_0.71.0_windows_amd64.zip`).
+FRP pin: **0.72.1** Windows amd64 (`frp_0.72.1_windows_amd64_client.zip`: the unchanged `frpc.exe` of the official archive, without the server program).
+
+## Planned Native Runtime lifecycle improvement (NRA)
+
+The [integrated architecture roadmap](DATA_RELAY_ROADMAP.md) plans cross-platform executor and supervisor lifecycle improvements, preserving the Windows Agent's existing identity, permissions, install/recovery and Job Object semantics. A full native executor port is conditional on design evidence and separate scope approval; current PowerShell behavior remains supported. Final native Windows qualification is part of the integrated NRA-6 campaign.
+
+The expanded roadmap adds NRA-2B Agent transport and applicable NRA-4A bounded helper integration with Windows-compatible trust/proxy/account and Job Object contracts. Full Windows native executor (NRA-4B) remains conditional on actual evidence and separate scope, not a completed port. Preserve PowerShell installation/recovery; no claim of installed Windows qualification.
 
 ## Install layout
 
 ```text
 C:\ProgramData\drlink\
   bin\frpc.exe
-  config\frpc.toml
+  config\frpc.toml, config\services\<id>.toml
   state\client-state.json, client-id, client-identity.*
   certs\allocator-ca.crt
-  logs\frpc.log, frpc.pid
+  logs\frpc.log, frpc-<id>.log and their .pid files
   tools\FrpClient.ps1, drlink.cmd, frp-client.cmd
   version
 ```
@@ -26,15 +32,15 @@ For non-Windows test hosts (pwsh on Linux CI), set `FRP_WINDOWS_ROOT` (default `
 On the Server, select Windows and the enrollment profile. Send only the generated one-line command; the fixed target for administrator PowerShell is:
 
 ```powershell
-iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)
+$s=(curl.exe --ssl-no-revoke -fsS https://remote.xdr.ooo/A3xK9mP2)-join"`n";if(-join([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($s))|%{$_.ToString("x2")}) -ceq "9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c"){iex $s}else{throw "ERROR: this is not the installation script the Server issued. Nothing was run. Create a new command."}
 ```
 
-Issuance grants one automatic first-claim registration; share the short command privately. No separate certificate registration, installer filename, hash, enrollment ID or DataRelay prerequisite. Public/private HTTPS use the same form. This target requires native Windows qualification. `-k` disables initial peer certificate authentication; the later stages must retain artifact integrity, actual authenticated connections and automatic first-claim enrollment. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md).
+Issuance grants one automatic first-claim registration; share the short command privately. No separate certificate registration, installer file name, enrollment ID or DataRelay software is needed. The command checks the SHA-256 of the script before it runs it, and for a private certificate also the public key of the Server. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md).
 
 ### What zero-touch does
 
 1. Fetches `/ca.crt` with a **one-shot** TLS exception, then pins DER SHA-256 (`FRP_ALLOCATOR_CA_SHA256`). Later calls use the pinned CA only — **no permanent global TLS bypass**.
-2. Redeems the bootstrap ticket (`POST /bootstrap/redeem`).
+2. Registers its key for the one-time command (`POST /bootstrap/entry/request`, then `/bootstrap/entry/redeem`).
 3. Generates an ECDSA P-256 management identity (DPAPI-wrapped private key on Windows).
 4. Enrolls (`POST /enroll`) with enrollment HMAC + public key.
 5. Decrypts the FRP token (OpenSSL `Salted__` + PBKDF2-HMAC-SHA256 iter 200000 + AES-256-CBC).
@@ -43,7 +49,7 @@ Issuance grants one automatic first-claim registration; share the short command 
 
 ### ENROLL ONCE / RUN MANY TIMES
 
-Target retry behavior: the same entry command detects existing completed identity and config, reports success or resumes the existing service without redeeming a new credential. Port reservations and machine identity stay stable across restarts. This behavior requires implementation and native acceptance.
+The command is for one registration. On a host that is enrolled already it changes nothing: it prints `ERROR: this machine is already enrolled` and ends with code 2. Port reservations and machine identity stay stable across restarts.
 
 If enrollment finished but binary download/start did not (`install_status=enrolled_incomplete`), re-running the installer **resumes** with the same identity and reserved ports — it does not redeem a new ticket or mint a new management key.
 
@@ -53,7 +59,7 @@ When the redeemed ticket carries `services: []`, Windows keeps an empty service 
 
 ### TLS
 
-Pinned allocator CA verification and hostname/IP SAN checks both apply on the .NET HTTPS path. A trusted CA with the wrong hostname fails. Set `FRP_WINDOWS_FORCE_DOTNET_HTTP_HTTP=1` only in tests to exercise that path; production prefers `curl --cacert` when present.
+Pinned allocator CA verification and hostname/IP SAN checks both apply on the .NET HTTPS path. A trusted CA with the wrong hostname fails. Set `FRP_WINDOWS_FORCE_DOTNET_HTTP=1` only in tests to exercise that path; production prefers `curl --cacert` when present.
 
 ### Updates, PID, secrets
 
@@ -61,25 +67,40 @@ Pinned allocator CA verification and hostname/IP SAN checks both apply on the .N
 - `drlink system update product` obtains the enrolled Server-qualified Windows bootstrap over pinned HTTPS, checks channel, immutable source and SHA256SUMS, and verifies the downloaded SHA256 before invoking upgrade mode. No new enrollment is performed. `FRP_WINDOWS_PROJECT_SRC` remains an explicit reviewed offline source option. Native Windows qualification is required before release.
 - `drlink system version` prints both the installed candidate **Source HEAD** and the packaged **Content Source HEAD**. `Source HEAD: UNKNOWN` means verified candidate provenance is missing; do **not** edit `version` or provenance files to match the Server. To refresh management tools on an **already enrolled** Agent, run `drlink system update product` to obtain the verified Server artifact (or use an explicitly reviewed offline source package) as documented in `docs/UPGRADE.md`. **Do not rerun the Zero-Touch installer or re-enroll**; the installer intentionally rejects an existing enrollment. A successful local-source refresh does **not** itself prove Server-qualified source attestation. Recheck `system version` and keep exact-HEAD release qualification on HOLD while Source HEAD remains UNKNOWN or mismatched.
 - Check modes are distinct: `system update product -Check` checks the project-update path and `system update engine -Check` checks the Server-provided Relay Engine without applying it. `system update check-engine` is Server-only.
+- Every Remote Service has a `frpc.exe` of its own, with its own configuration (`config\services\<id>.toml`) and log (`logs\frpc-<id>.log`). Adding, changing, disabling or deleting one Remote Service, or one that cannot start, leaves the connections of the others alone. `config\frpc.toml` stays the one complete configuration that these files are made from.
+- When `drlink.cmd` itself is in use during `drlink system update product`, its replacement waits. The update then says that the launcher is not replaced yet and does not report completion; the lifecycle worker retries, and `drlink system diagnostics` shows it until it is done.
 - Stop kills only a PID whose recorded exe matches the managed `frpc.exe`.
 - Secret ACL application is fail-closed on Windows.
 - After upgrading a pre-v2.4 Windows Agent, run `drlink system synchronize` once. Existing enrolled services are promoted to canonical Remote Services with their existing public ports when the Server catalog provides an unambiguous matching Service Object. ConfigurationBundle export/apply fails closed until that convergence completes.
 - A Remote Service becomes `HEALTHY` only after the owned current `frpc.exe` process logs a successful proxy start in its current Server connection and the Server acknowledges the same endpoint through the signed status API. Old log entries, a replaced process/configuration, failed integrity verification, or a mismatched endpoint cannot establish health. Stable lifecycle heartbeats report status without restarting active Remote Services.
 - Server-managed Remote Service requests (`set managed-host <HOST> remote-service ...`) arrive in the signed lifecycle response and are applied by the lifecycle worker under the same client lock as local edits, through the ordinary `set`/`unset remote-service` operations. A request whose expected definition no longer matches the local one is rejected as `CONFLICT`, a request that was started but not recorded is reported `INTERRUPTED` and never retried, and the public endpoint, service ID, access policy and local settings are preserved. Results (`APPLIED` or `FAILED`) are reported on the next signed lifecycle exchange without raw error text.
 
-### Planned customer proxy support (IE/AP)
+### Customer proxy
 
-Use the Server-generated short command; if a proxy was selected, the native curl.exe downloader receives its proxy option from the first request. Credentials are entered safely on the local Host. The Agent retains the setting only for its DRLink installer/update, management and FRP control; no machine-wide proxy change. Required downloads use existing Server Egress with a scoped grant; existing Server-local artifacts and verification unchanged. See [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) and [CLI Reference](CLI_REFERENCE.md). Pending native Windows qualification.
+`drlink set proxy <http://host:port>`, `drlink show proxy` and `drlink unset proxy` are the same as on
+the Linux and macOS Agent (see [CLI Reference](CLI_REFERENCE.md)). The Agent uses the proxy for the
+management connection, updates and both `frpc` connections. The setting is `state\agent-proxy.json`,
+readable by SYSTEM and administrators only; no Windows, user or service proxy setting is read or
+changed. A setting that cannot be read stops the Agent's requests instead of making them direct. A
+change is checked against the proxy first and is undone when the Remote Services do not come back.
+
+During installation the proxy comes with the Server-issued command. When it asks for a user name and
+password, add `-U <user name>` after the proxy address; `curl.exe` asks for the password, and the
+installation asks once more.
 
 ## Windows native AI executor (candidate)
 
 Windows install/update protects the installed product root, bin, tools, lib and identified code/provenance files against untrusted write/replace, reparse-point and multiply-linked-file substitution. It preserves existing enrollment and local profile; OS ancestor ACLs are not changed. The local status distinguishes unsafe installed code ACL from absent/invalid execution opt-in. A verified upgrade repairs the product-owned tree, not a potentially compromised operating system. Verify the installed Agent version and Server-observed readiness after updating.
 
-The installed lifecycle worker does not automatically claim AI jobs merely because an AI Access Rule grants full management. The local operator must separately authorize the existing worker account and local file roots. No installation or upgrade creates or enables `state/ai-executor.json`; existing enrollment, policy and ports are unchanged. Local activation is a separate security-sensitive operation. The profile format is:
+The installed lifecycle worker does not automatically claim AI jobs merely because an AI Access Rule grants Run Commands & Manage Files. The local operator must separately authorize the existing worker account and local file roots. No installation or upgrade creates or enables `state/ai-executor.json`; existing enrollment, policy and ports are unchanged. Local activation is a separate security-sensitive operation. The profile format is:
 
 ```json
 {"enabled": true, "account_sid": "S-1-5-18", "allowed_roots": ["C:/ApprovedData"], "allow_command_exec": false}
 ```
+
+`drlink system execution` shows this approval; `drlink system execution configure` writes it after
+showing the account, the folders and whether commands are included; `drlink system execution withdraw`
+removes it. All three need an elevated shell, and a change needs a person at the terminal.
 
 The example SID is the existing SYSTEM lifecycle account, not a default grant. A local administrator must review the execution account, roots and optional command authority, and protect the profile and state using the existing product ACL contract. The profile, product code and its directories must have trusted administrative ownership and no untrusted effective write/replace rights. The worker fails closed on an absent, invalid, insecure or wrong-account profile. `system diagnostics` reports local opt-in separately from Server-observed executor readiness. Set `allow_command_exec` only after expressly approving the selected account's real OS authority; it is not a filesystem sandbox. File operations are bounded to 1 MiB and both policy and local roots. Existing-file writes use an exclusive verified handle to preserve ownership/ACL, restoring bounded prior bytes on ordinary write failure; an abrupt system failure is not an atomic-overwrite guarantee. Native command execution requires containment before delivery and is bounded to 30 seconds and capped output. Lifecycle synchronization and signed AI claims have independent retry clocks. A Remote Service sync failure does not disable a locally opted-in AI executor; the Server still authorizes each signed claim. Diagnostics show a bounded, timestamped local Worker receipt (no credentials or request bodies), including separate synchronization and AI failure classes. A missing or stale receipt is NOT TESTED, and even CLAIM_OK is not a substitute for Server-observed readiness. Candidate native OS tests and real installed-host E2E are required before qualification.
 
@@ -127,7 +148,7 @@ tools\drlink.cmd show status
 tools\drlink.cmd show agent
 tools\drlink.cmd show remote-services
 tools\drlink.cmd show remote-service <NAME>
-tools\drlink.cmd set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled
+tools\drlink.cmd set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <auto|NAME|FQDN|none> enabled|disabled
 tools\drlink.cmd unset remote-service <NAME>
 tools\drlink.cmd system info
 tools\drlink.cmd system pause
@@ -180,3 +201,19 @@ under `ProgramData` persists across reboot.
 - No secrets in `client-state.json` or status/info output
 - CA pin required for first enrollment
 - Identity private key: DPAPI on Windows; plain restricted file only under Linux test root (`FRP_WINDOWS_ROOT`) with a warning
+
+## UEI execution support boundary (target)
+
+Existing SYSTEM lifecycle identity is not an AI execution grant. Use an explicitly approved existing Windows account and actual token/SID/profile/OS rights, not password vault, inherited SYSTEM or user-name substitution. Reuse native Windows executor and Job Object, qualify token identity, profile, file ownership, descendant termination and restart on native Windows. No auto-grant on install/upgrade/rollback; until compatible and configured, deny AI execution while retaining connectivity.
+
+## Web services by hostname
+
+A new Remote Service whose Service Object has `application http` or `https` is published by hostname, as on Linux and
+macOS; `publication port` asks for a Port. The names, the states and the certificates are described in
+[CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md).
+
+These names have a connection of their own: `frpc.exe` with the configuration in `<product root>\web`, run by the
+Scheduled Task `DataRelayLinkWeb` as LOCAL SERVICE without raised privileges. It starts at boot, and the lifecycle worker
+starts it again when it stops. Its private key is made on this host and never leaves it. The certificate is renewed by
+replacing one file, without a restart. `system pause`, `system resume` and `system uninstall` stop, start and remove it with
+the Agent. An engine update stops it for the replacement of `frpc.exe` only.

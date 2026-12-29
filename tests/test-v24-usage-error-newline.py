@@ -30,7 +30,6 @@ SHOW_RESOURCES = (
     "service-group",
     "permission-object",
     "permission-group",
-    "enrollment",
     "ai-identity",
 )
 
@@ -66,6 +65,16 @@ class UsageErrorNewlineTests(unittest.TestCase):
                 self.assertIn("Usage: show %s" % res, text)
                 self.assertNotIn("\\n", text, "literal backslash-n in: %r" % text)
                 self.assertIn("\nFind an identifier: show ", text)
+
+    def test_show_enrollment_without_a_name_through_the_command(self):
+        # Enrollments are served by the command itself, not by the policy dispatcher.
+        import subprocess
+        done = subprocess.run(["bash", str(ROOT / "tools/frpctl"), "show", "enrollment"], text=True, timeout=120,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              env=dict(os.environ, FRP_CTL_TEST_ROOT=self.tmp, FRP_CTL_ROLE="server"))
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("show enrollment <", done.stdout)
+        self.assertNotIn("\\n", done.stdout)
 
 
 if __name__ == "__main__":

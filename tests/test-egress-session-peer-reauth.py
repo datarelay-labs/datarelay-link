@@ -118,6 +118,18 @@ class PeerReauthTests(unittest.TestCase):
         self.assertTrue(gw_module._session_still_authorized(gw, session))
         self.assertEqual(gw.generations, [("s-1", 7)])
 
+    def test_native_connect_revalidates_exact_peer_without_mutating_live_session(self):
+        gw_module = _load_gateway()
+        gw = _GwStub(FakeCache(allowed=[PEER_A]))
+        session = _session(policy_generation=6)
+        cp, up = ("10.0.0.5", 1234), (PEER_A, 443)
+        self.assertEqual(gw_module._native_connect_revision(gw, session, cp, up, 6), 7)
+        self.assertEqual(session["policy_generation"], 6)
+        self.assertIsNone(gw_module._native_connect_revision(gw, session, cp, up, 8))
+        self.assertIsNone(gw_module._native_connect_revision(gw, session, cp, (PEER_B, 443), 6))
+        self.assertIsNone(gw_module._native_connect_revision(gw, session, cp, (PEER_A, 444), 6))
+        self.assertFalse(gw.generations)
+
     def test_session_without_connected_peer_fails_closed(self):
         cache = FakeCache(allowed=[PEER_A, PEER_B])
         session = _session()

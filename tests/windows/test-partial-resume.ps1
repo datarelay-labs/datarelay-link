@@ -1,6 +1,12 @@
 # test-partial-resume.ps1 — enrolled_incomplete resumes without re-ticket
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot '_import.ps1')
+# The Server still has this Host.
+function Invoke-FrpHttpsJson {
+    param([string]$Method, [string]$Url, [string]$Body, [hashtable]$Headers, [string]$CaPath, [int]$TimeoutSec = 30)
+    if ($Url -like '*/v1/catalog') { return '{"remoteServices":[]}' }
+    throw "unexpected URL in test mock: $Url"
+}
 try {
     $id = New-FrpEcdsaIdentity
     Save-FrpIdentityKey -PrivatePem $id.PrivatePem | Out-Null
@@ -35,13 +41,13 @@ try {
     New-Item -ItemType Directory -Path (Get-FrpBinDir) -Force | Out-Null
     Set-Content -LiteralPath (Get-FrpFrpcPath) -Value 'dummy'
     $rc = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' `
-        -CaSha256 ('0' * 64) -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload
+        -CaSha256 ('0' * 64) -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload
     Assert-FrpEqual 0 $rc 'resume succeeds'
     Assert-FrpEqual 'installed' (Get-FrpInstallStatus) 'installed after resume'
     Assert-FrpEqual $mid (Get-FrpOrCreateClientId) 'same client id'
 
     $rc2 = Invoke-FrpZeroTouch -AllocatorUrl 'https://example.test/enroll' `
-        -CaSha256 ('0' * 64) -BootstrapTicket 'bt1.deadbeef.deadbeef' -SkipStart -SkipDownload
+        -CaSha256 ('0' * 64) -BootstrapLocator 'A3xK9mP2' -SkipStart -SkipDownload
     Assert-FrpEqual 2 $rc2 'refuse re-ticket when installed'
 
     Write-FrpTestPass 'test-partial-resume'

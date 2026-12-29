@@ -128,18 +128,6 @@ frp_doctor_journal() {
   journalctl -u "$unit" -n 20 --no-pager -o cat 2>/dev/null | tail -n 20 || true
 }
 
-frp_doctor_port_listening() {
-  local port="$1"
-  local raw
-  command -v ss >/dev/null 2>&1 || return 2
-  raw="$(ss -H -lnt 2>/dev/null || ss -lnt 2>/dev/null)" || return 2
-  printf '%s\n' "$raw" | awk -v wanted="$port" '
-    $1 ~ /^(State|Netid)$/ { next }
-    { p=$4; gsub(/\]$/, "", p); sub(/^.*:/, "", p); if (p == wanted) found=1 }
-    END { exit(found ? 0 : 1) }
-  '
-}
-
 frp_doctor_clock_status() {
   local detail="" status="unknown"
   if command -v timedatectl >/dev/null 2>&1; then
@@ -184,7 +172,7 @@ PY
 frp_doctor_collect_facts() {
   local facts_file="$1"
   local root py_ver openssl_ver systemd_ver kernel arch os_name os_id
-  local frps_a frps_e alloc_a alloc_e access_a access_e egress_a egress_e frpc_a frpc_e lifecycle_a lifecycle_e frontend_a frontend_e
+  local frps_a frps_e alloc_a alloc_e access_a access_e egress_a egress_e frpc_a frpc_e lifecycle_a lifecycle_e frontend_a frontend_e mcp_a mcp_e
   local clock_status clock_detail disk_mb macos_ver service_manager os_family
   local systemd_usable=0 skip_net=0 expect_root=1 have_systemctl=0
   root="$(frp_doctor_root)"
@@ -236,7 +224,10 @@ frp_doctor_collect_facts() {
     read -r egress_a egress_e <<<"$(frp_doctor_unit_state drlink-egress)"
     read -r frpc_a frpc_e <<<"$(frp_doctor_unit_state drlink-client)"
     read -r lifecycle_a lifecycle_e <<<"$(frp_doctor_unit_state drlink-lifecycle)"
+    read -r ai_a ai_e <<<"$(frp_doctor_unit_state drlink-ai-agent)"
+    read -r web_a web_e <<<"$(frp_doctor_unit_state drlink-web-client)"
     read -r frontend_a frontend_e <<<"$(frp_doctor_unit_state drlink-frontend)"
+    read -r mcp_a mcp_e <<<"$(frp_doctor_unit_state drlink-mcp-bridge)"
   else
     frps_a=unknown; frps_e=unknown
     alloc_a=unknown; alloc_e=unknown
@@ -244,7 +235,10 @@ frp_doctor_collect_facts() {
     egress_a=unknown; egress_e=unknown
     frpc_a=unknown; frpc_e=unknown
     lifecycle_a=unknown; lifecycle_e=unknown
+    ai_a=unknown; ai_e=unknown
+    web_a=unknown; web_e=unknown
     frontend_a=unknown; frontend_e=unknown
+    mcp_a=unknown; mcp_e=unknown
   fi
   if type frp_is_darwin >/dev/null 2>&1 && frp_is_darwin && type frp_macos_launchd_running >/dev/null 2>&1; then
     if frp_macos_launchd_running; then
@@ -252,14 +246,14 @@ frp_doctor_collect_facts() {
     else
       frpc_a=inactive
     fi
-    frpc_e=enabled
+    frpc_e="$(frp_macos_job_enabled "$FRP_MACOS_LAUNCHD_LABEL")"
     if type frp_macos_lifecycle_running >/dev/null 2>&1; then
       if frp_macos_lifecycle_running; then
         lifecycle_a=active
       else
         lifecycle_a=inactive
       fi
-      lifecycle_e=enabled
+      lifecycle_e="$(frp_macos_job_enabled "$FRP_MACOS_LIFECYCLE_LABEL")"
     fi
   fi
 
@@ -275,7 +269,8 @@ frp_doctor_collect_facts() {
     "$frpc_a" "$frpc_e" "$lifecycle_a" "$lifecycle_e" "$frontend_a" "$frontend_e" \
     "$clock_status" "$clock_detail" \
     "$os_name" "$os_id" "$kernel" "$arch" "$BASH_VERSION" "$py_ver" "$openssl_ver" "$systemd_ver" \
-    "$disk_mb" "${macos_ver}" "${service_manager}" "${os_family}" <<'PY'
+    "$disk_mb" "${macos_ver}" "${service_manager}" "${os_family}" \
+    "$ai_a" "$ai_e" "$web_a" "$web_e" "$mcp_a" "$mcp_e" <<'PY'
 import json, sys
 from pathlib import Path
 path = Path(sys.argv[1])
@@ -283,7 +278,7 @@ expect_root, systemd_usable, have_systemctl, skip_net = (sys.argv[i] == "1" for 
 (frps_a, frps_e, alloc_a, alloc_e, access_a, access_e, egress_a, egress_e, frpc_a, frpc_e,
  lifecycle_a, lifecycle_e, frontend_a, frontend_e, clock_status, clock_detail, os_name, os_id,
  kernel, arch, bash, py_ver, openssl_ver, systemd_ver, disk_mb, macos_ver, service_manager,
- os_family) = sys.argv[6:34]
+ os_family, ai_a, ai_e, web_a, web_e, mcp_a, mcp_e) = sys.argv[6:40]
 avail = int(disk_mb) if disk_mb.isdigit() else None
 facts = {
     "expect_root_owner": expect_root,
@@ -297,7 +292,10 @@ facts = {
         "drlink-egress": {"active": egress_a, "enabled": egress_e},
         "frpc": {"active": frpc_a, "enabled": frpc_e},
         "drlink-lifecycle": {"active": lifecycle_a, "enabled": lifecycle_e},
+        "drlink-ai-agent": {"active": ai_a, "enabled": ai_e},
+        "drlink-web-client": {"active": web_a, "enabled": web_e},
         "drlink-frontend": {"active": frontend_a, "enabled": frontend_e},
+        "drlink-mcp-bridge": {"active": mcp_a, "enabled": mcp_e},
     },
     "clock": {"status": clock_status, "detail": clock_detail},
     "platform": {
@@ -470,7 +468,7 @@ frp_doctor_main() {
   extra+=(--facts "$facts_file")
   extra+=(--format "$fmt")
   extra+=(--embedded-version "${PROJECT_VERSION:-}")
-  extra+=(--pinned-frp "${FRP_VERSION:-0.71.0}")
+  extra+=(--pinned-frp "${FRP_VERSION:-0.72.1}")
   if [[ "$verbose" == "1" ]]; then
     extra+=(--verbose)
   fi

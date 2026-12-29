@@ -4,18 +4,19 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `6c21e546f9711cf0833243de384febc48b2a580add2770b79f35b109ae4367e2`
+> **Canonical Full User E2E SHA256:** `fe346402b6fd3be19f4b2296b6164f42a5f10ee6db5d044ef61eace2042d7c64`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
+> **2026-12-24 execution revision:** [Runbook](FULL_USER_E2E_RUNBOOK.md) and [complete execution matrix](CLI_E2E_EXECUTION_MATRIX.md) govern new runs; 359 criterion groups retain all 102 original IDs. For all CLI features, complete the companion ledger as well. Keep actual AI/MCP acceptance separate.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
-> **Test environment:** Use authorized native OS hosts and actual VMs only (owner decision 2026-12-12); isolated local processes provide supporting evidence only. Only existing native test hosts explicitly mapped from the dev-drlink SSH Config and the private inventory are used; never install a runtime or provision another VM/cloud host for E2E.
+> **Test environment:** Use owner-registered native OS hosts, including existing owner-assigned KVM guests. Do not create VMs or use containers as test hosts; isolated local processes provide supporting evidence only. Use only existing hosts mapped from the dev-drlink SSH Config and private inventory.
 
 ## 1. Scope and complete original-ID traceability
 
 - **Canonical parent:** 116 scenarios (13 U, 15 O, 20 A, 20 S, 15 C, 24 P, 9 X).
 - **CLI-only:** 102 retained original IDs, including the direct CLI and Bundle workflows O-013/O-014 and mixed IDs with only the specifically excluded AI/MCP substeps removed.
 - **Excluded AI/MCP-only:** U-007, U-011, A-006, C-006, P-011, X-001, X-002, X-003, X-004, X-005, X-007, X-008, X-009, X-010. Record `EXCLUDED_AI_MCP`, **never PASS**.
-- **Mixed IDs, non-AI parts mandatory:** U-009, U-013, A-004, A-007, A-009, A-011, A-012, A-016, S-017, S-024, C-015, P-023, P-024.
+- **Mixed IDs, non-AI parts mandatory:** A-001, A-004, A-007, A-009, A-011, A-012, A-016, C-015, P-023, P-024, S-017, S-024, U-003, U-009, U-013.
 - The existing `tools/cli_only_e2e_inventory.py` is the authoritative 116-ID ledger initializer. Every scenario heading and applicable requirement from the parent is retained below, not only linked indirectly. The precise excluded substeps are described at the affected headings; no other steps may be excused for being in a mixed ID.
 - Direct CLI, help/`?`, menu, REPL, Tab and wizard UX, installers/upgrade/uninstall, configuration bundle, Remote/Internet Access, real SSH/SCP/HTTP/HTTPS/TCP, proxy application traffic, host lifecycles, policy ALLOW/DENY, failure/recovery, all available-host concurrency and real performance remain in scope.
 - Each direct-user PASS needs **actual public** drlink command, observed effects, truthful exit codes and full evidence. CLI-only evidence never grants full 116-scenario User E2E PASS or a v2.4.0 release gate. Full User E2E still requires genuine AI/MCP tests, full release gates and two complete same-HEAD passes.
@@ -43,6 +44,7 @@
 - **Reuse the existing test estate:** A busy or previously tested host is not missing. Finish its current scenario, clean/reset its disposable product state, reinstall the required native role where needed, then reuse it. Queue conflicting operations; do not ask for another host or create a substitute merely to avoid cleanup. Exhaust mapped compatible alternatives and cleanup/reuse before declaring a concrete host capability unavailable.
 - **Standing destructive test-host authorization:** No separate sandbox, pre-test backup, snapshot, rollback plan, restoration of old disposable test settings/data, or repeated owner approval for designated test machines. Delete stale test data and create the next scenario's required state. Preserve the management path, unrelated/other-actor state and immutable evidence. Backup/restore, rollback, identity-preservation and security assertions remain when they are the product behavior being tested. Actual current platform/tool denials remain binding for the denied effect.
 - **Finish-first execution (owner 2026-12-06):** For each started original ID, complete all applicable criterion groups, negative/recovery steps, native variants and repeats before releasing its resources. Record interim progress as IN_PROGRESS. Do not close as PARTIAL because runnable work was deferred or only an easy substep was tested. A terminal PARTIAL requires actual PASS evidence for completed groups and concrete BLOCKED_* evidence for every remaining affected group; a product assertion failure stays FAIL. If no criterion ran successfully, report its actual blocker, not PARTIAL. Unknown numeric SLO follows the existing separate numeric qualification disposition. Do not re-run a denied effect via another route.
+- **Suspension (2026-12-24):** when a required platform is not available, clean the leased hosts and run `cli_only_e2e_inventory.py suspend` with the next user goal. The scenario stays IN_PROGRESS and its hosts are free. The [runbook](FULL_USER_E2E_RUNBOOK.md) shows the commands.
 - Use `python3 tools/e2e_scenario_lifecycle.py begin --run-root <RUN_ID> --scenario-id <ID> --targets <semicolon-separated canonical aliases> --namespace <unique-name>` before actual actions. Reserve the shared Server plus actual Agent/target resources; independent namespaced lanes may overlap on distinct guests, while shared Server/global policy/restore/outage/load cases reserve an exclusive window. Keep required race/parallel/Soak actors inside their scenario. The short controller-local coordinator tracks conflicting resources across cooperating RUN_IDs, not external actors or real execution. RESOURCE_BUSY is a queue condition; use available to select free candidates and resume the same namespace without extra approval. Check existing owner scopes and preserve frozen evidence.
 - Record each criterion result using the existing `record-criterion` action. Complete all runnable groups; for a genuine dependency failure, record its actual attempted operation/evidence and affected groups. Close the parent after all runnable groups are dispositioned; use the existing action receipt when it contains cleanup, or pass `--cleanup-evidence <relative receipt>` when separate evidence is useful. For cleanup, stop owned processes/traffic/helpers, remove temporary owned publications/objects/files, clear disposable settings/policy/ports/proxy and build the next scenario baseline; preserve/restore old state only when a product assertion, management path or another active lane requires it, and confirm the required post-scenario state with relevant public readback/traffic; preserve deliberate shared fixtures and management infrastructure. Record no-owned-resources with evidence when applicable. A failed cleanup quarantines affected resources; recover with verified receipt using `tools/e2e_scenario_lifecycle.py recover`. Continue other independent lanes, not a blanket global stop. Resume unfinished leases via `status` rather than starting unrelated work on the same resources.
 - Record per action `RUN_ID`, scenario/substep/repeat, actual host and role, Source/Installed HEAD, public exact command, stdout/stderr (redacted), exit code, UTC start/end, observed service/traffic effect, SHA256 of receiver payload if applicable, and run-owned cleanup result.
@@ -177,6 +179,8 @@ Same-run evidence reuse is required when all of the following hold:
 4. the earlier evidence still describes compatible, unchanged product/test state for the overlapping assertion;
 5. the reused evidence is linked explicitly from the later scenario disposition.
 
+New runs save each action once as a proof receipt (`tools/e2e_proof.py`). The ledger also compares host, platform, time of the lease, Server lock, background load and repeat number before another scenario may use it, and only for the criteria that `tools/e2e_execution_plan.py` names. A difference in any of them needs a new action.
+
 Do **not** repeat equivalent destructive, enrollment, restore, or load work solely to attach a second scenario label. Independent assertions that need distinct mutation, timing, or recovery proof still require their own evidence.
 
 Performance and function-under-load stop/continuation rules:
@@ -259,10 +263,10 @@ External client verification:
 - Custom TCP transfers application data in both directions during an ordinary full-duplex session;
 - wrong endpoint/port does not accidentally reach another target.
 
-For v2.4, do not use an EOF-response protocol that requires client write-half-close preservation as the required Custom TCP acceptance client. The pinned official FRP 0.71.0 does not support that response-after-EOF semantic through its TCP proxy:
+For v2.4, do not use an EOF-response protocol that requires client write-half-close preservation as the required Custom TCP acceptance client. The pinned official FRP 0.72.1 does not support that response-after-EOF semantic through its TCP proxy:
 
 ~~~text
-CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0
+CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1
 ~~~
 
 This is a scoped transport limitation, not a waiver of the mandatory ordinary Custom TCP real-traffic test above.
@@ -306,10 +310,12 @@ Also verify:
 
 ~~~text
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 set remote-access enabled
 ~~~
 
-Remote Access enforcement disable must preserve Mode/Rules and temporarily yield effective ALLOW ALL according to the canonical Remote Access contract.
+`disabled` stops Remote Access: Mode/Rules stay, the effective result is DENY ALL and open connections end. `enforcement bypass` keeps it on without its Rules: Mode/Rules stay, the effective result is ALLOW ALL. `enforcement enforce` and `enabled` return to the Rules.
 
 ### Optional Rule expiry check (UX-06)
 
@@ -486,7 +492,7 @@ When a public DNS hostname is configured, verify entirely through the public CLI
 
 - Enrollment HTTPS output uses the configured public hostname;
 - Zero-Touch bootstrap output uses the configured public hostname;
-- the generated command contains only the canonical OS-native downloader, download options, HTTPS protocol, Server authority, eight-character root-path Bootstrap filename and OS execution wrapper; public/private HTTPS use the same fields, with no client-side prerequisite or extra argument;
+- the generated command uses the canonical OS-native downloader, download options, HTTPS protocol, Server authority, eight-character root-path Bootstrap filename and OS execution wrapper; verify its embedded script SHA-256 and Server public-key pin before execution, and refuse mismatched bytes or key; public/private HTTPS use the same fields;
 - public IP is shown only as the supported fallback/alternative, not as an unexplained replacement for the configured hostname;
 - Remote Service endpoint presentation uses the configured public hostname where the current product contract says it should;
 - clearing an optional hostname returns to the documented default/fallback behavior.
@@ -521,7 +527,7 @@ The guided flow must not require knowledge of hidden backend commands, must not 
 
 ## U-012 — Internet Access protocol/application coverage — MANDATORY
 
-Use the same `dev-drproxy`/AT Secu KVM topology for real Egress protocol and ALLOW/DENY checks, including actual policy-visible source and destination evidence. Existing functional Server coverage remains required. Test proxy-only application traffic, not a claim that all IP protocols are routed via HTTP CONNECT.
+On the assigned Agent, exercise `set proxy <URL>`, `show proxy`, and `unset proxy`; verify the saved setting, application traffic through the approved customer proxy, failure when the required proxy path is removed, and clean restoration of only the run-added setting. Use the same `dev-drproxy`/AT Secu KVM topology for real Egress protocol and ALLOW/DENY checks, including actual policy-visible source and destination evidence. Existing functional Server coverage remains required. Test proxy-only application traffic, not a claim that all IP protocols are routed via HTTP CONNECT.
 
 
 In addition to U-006, explicitly exercise every currently supported Internet Access data path claimed by the candidate:
@@ -568,7 +574,7 @@ Continuously look for and record:
 - wording that forces the operator to infer hidden implementation concepts rather than product concepts;
 - ambiguous subject such as “it”, “host”, “service”, “policy”, “server”, or “client” where multiple candidates exist in the current workflow;
 - a public CLI command emitting an implementation traceback when stdout closes early (for example a normal pipeline such as `show ... | head`); broken-pipe/EPIPE handling must terminate cleanly without a Python traceback;
-- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, cancel the current Wizard/text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`);
+- navigation keys that behave differently between surfaces: `?` must show the help for the **current** menu or Wizard step and keep the operator on it; `0` must go to the previous menu in a submenu, go one step back in a Wizard and cancel it at its first step (`cancel` always cancels), cancel the current text entry, and never exit or loop at a top menu (it states that this is the top menu and names the exit number); an error that advertises a key that does not exist at that prompt; end of input (Ctrl-D) that loops instead of leaving the menu (see "Menu and Wizard navigation contract (U-013)" in `docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`);
 - the sentence "This command is destructive." shown for a command that only changes settings (it is reserved for irreversible or policy-reset/system-restore commands; every other state-changing command must print an exact `Impact:` line), or a destructive command that does not carry it;
 - Server inventory reporting a host or service as connected/HEALTHY when independently observable product control/data-path state contradicts it; keep test-management reachability separate from product reachability.
 
@@ -629,7 +635,7 @@ Verify the user can reach the major product jobs from public discovery alone and
 
 ## O-002 — Zero-Touch enrollment — MANDATORY
 
-**IE/AP proxy installation and remote-control extension (only once implemented, no prior PASS):** use `dev-drproxy` as the external customer proxy and `frp-e2e-server` as the Agent's enrollment/management/FRP destination. Allow only the target DRLink Server endpoints through the customer proxy; run actual generated Zero-Touch command on an assigned native guest, including missing dependencies via the target Server's existing scoped Egress engine. For Direct and single-443 test no proxy / proxy / Basic-auth proxy where supported, real management and SSH/HTTP/HTTPS remote traffic, reboot/update, change/remove proxy, invalid/expired grant and no direct external fallback. If current proxy cannot transport native FRP TCP, record the actual result; do not weaken policy/TLS. Preserve unrelated guests, existing management routes, OS settings and Agent identity/ports. Retain exact installed HEAD, real traffic and denial evidence. No newly invented test host or fixture substitute.
+**IE/AP proxy installation and remote-control qualification (source implemented; no prior PASS):** use `dev-drproxy` as the external customer proxy and `frp-e2e-server` as the Agent's enrollment/management/FRP destination. Allow only the target DRLink Server endpoints through the customer proxy; run actual generated Zero-Touch command on an assigned native guest, including missing dependencies via the target Server's existing scoped Egress engine. For Direct and single-443 test no proxy / proxy / Basic-auth proxy where supported, real management and SSH/HTTP/HTTPS remote traffic, reboot/update, change/remove proxy, invalid/expired grant and no direct external fallback. If current proxy cannot transport native FRP TCP, record the actual result; do not weaken policy/TLS. Preserve unrelated guests, existing management routes, OS settings and Agent identity/ports. Retain exact installed HEAD, real traffic and denial evidence. No newly invented test host or fixture substitute.
 
 
 Server:
@@ -653,7 +659,10 @@ Verify:
 - successful enrollment is not disconnected merely because the ticket later expires;
 - an initial Remote Service seeded by bootstrap is not reported HEALTHY merely because its local target socket is reachable;
 - before real relay/proxy verification, the seeded service remains truthfully DEGRADED/runtime-pending;
-- after actual relay verification succeeds, the same service/endpoint transitions to HEALTHY without endpoint identity drift.
+- after actual relay verification succeeds, the same service/endpoint transitions to HEALTHY without endpoint identity drift;
+- the Wizard selects SSH and HTTPS at once; its Review names a Port address for SSH and `https://<host>-https.<publication domain>` for HTTPS, with DNS and certificate state, and the enrolled host gets exactly these;
+- a custom name, a name that is already used, a wrong value, `?`, `0`, Edit and Cancel: nothing that was entered is lost, and Cancel issues nothing;
+- `set managed-host <HOST>` adds, changes and deletes a service, starts, finishes and cancels a move from a Port to a hostname, and changes groups; the Port answers until the move is finished.
 
 
 ## O-003 — Manual and bulk enrollment — MANDATORY
@@ -707,6 +716,7 @@ show managed-host <HOST> remote-services
 set managed-host <HOST> remote-service <NAME> disabled
 set managed-host <HOST> remote-service <NAME> enabled
 unset managed-host <HOST> remote-service <NAME>
+show managed-services
 ~~~
 
 Verify host-level Tab discovery, reviewed Wizard cancellation, authenticated
@@ -715,6 +725,28 @@ preservation, unchanged access policy, actual HTTPS traffic and confirmed
 deletion/release. Verify that conflicting local changes are not overwritten
 and another Agent cannot receive or acknowledge the host's request.
 Record any unsupported Agent implementation explicitly; do not count it as PASS.
+
+Publication by hostname substep:
+
+~~~text
+set server publication-domain <FQDN>
+set server web-publishing enabled review
+set server web-publishing enabled
+set managed-host <HOST> remote-service <NAME> move start hostname auto
+show managed-host <HOST> remote-services moves
+set managed-host <HOST> remote-service <NAME> move finish
+set managed-host <HOST> remote-service <NAME> move cancel
+set server web-publishing disabled
+~~~
+
+Create a Remote Service whose Service Object has application http or https and
+verify that it gets a hostname. Compare the DNS record that the CLI names with the
+answer of public DNS. Open the hostname from a client outside the network and verify
+the certificate. Before DNS or the certificate is in place, the CLI must show the
+service as not yet reachable from outside, and move finish must refuse to release the
+Port. After an outside check, finish releases the Port and cancel keeps it.
+Disabling web publishing must end the connections of published names and leave Port
+services untouched.
 
 
 ## O-005 — Server outage, offline Agent edit, and synchronization — MANDATORY
@@ -966,7 +998,7 @@ unset managed-host-group <GROUP>
 unset managed-host <HOST>
 ~~~
 
-Verify Managed Host Group membership add/remove changes inventory membership only and preserves Managed Host identity, Remote Services, and public ports. Verify a Managed Host Group is not treated as a Network Group. Verify group deletion requires interactive y/N confirmation and does not teach or accept public `--yes`. Finally, verify bare Managed Host removal is reference-safe and displays impact before destructive cleanup.
+Verify Managed Host Group membership add/remove preserves Managed Host identity, Remote Services, and public ports. Verify a Managed Host Group is not treated as a Network Group. Verify group deletion asks y/N and changes nothing without an answer; `--yes` at the end answers it. Finally, verify bare Managed Host removal is reference-safe and displays impact before destructive cleanup.
 
 
 ## A-002 — Network Objects and Groups — MANDATORY
@@ -1019,6 +1051,8 @@ show remote-access <RULE>
 set remote-access <RULE>
 set remote-access enabled
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 unset remote-access <RULE>
 unset remote-access policy
 test remote-access source <SOURCE> destination <DESTINATION> service <SERVICE>
@@ -1035,7 +1069,8 @@ Verify:
 - deleting last rule preserves Mode;
 - last WHITELIST rule removal yields DENY ALL;
 - last BLACKLIST rule removal yields ALLOW ALL;
-- Remote Access policy reset removes Mode and Rules and returns No Policy / ALLOW; Internet Access reset return No Policy / DENY;
+- before the first Rule nobody can connect (No Policy / DENY), and `enforcement bypass` is the explicit way to allow everyone;
+- the reset of any plane removes Mode and Rules and returns No Policy / DENY;
 - direct BLACKLIST <-> WHITELIST conversion is not silently performed.
 
 
@@ -1140,6 +1175,20 @@ system clear
 system update product
 system update check-engine
 system update engine
+system certificate remote-service status
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service issue <FQDN> [auto-renew]
+system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
+system certificate remote-service rollback <SCOPE> <REVISION>
+system certificate remote-service revoke <SCOPE> <REVISION>
+system certificate remote-service import-origin-trust <NAME> <CA>
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+system execution [status|configure|withdraw]
+system execution exception [status|approve <HOST>|withdraw <HOST>]
 system support-bundle
 ~~~
 
@@ -1205,6 +1254,7 @@ Prove:
 - uninstall/preserve behavior matches the documented contract;
 - purge/destructive removal, when supported and explicitly selected, removes only product-owned state according to contract;
 - reinstall creates or restores the correct authoritative state;
+- a Server in Enterprise single-443 mode enrolls Agents and carries real SSH and HTTPS traffic, and returns to Direct mode;
 - real User E2E traffic is revalidated after recovery.
 
 
@@ -1298,14 +1348,14 @@ After each relevant change, regenerate or inspect:
 - Remote Service endpoint presentation where applicable;
 - diagnostics/version/support evidence.
 
-Verify no change to an optional friendly hostname silently changes control/allocator identity unless the current product contract explicitly says so. Verify Linux and Windows onboarding receive the intended platform-specific installer URL and that clearing optional overrides returns to the supported default. After cleanup, verify the actual restored Zero-Touch launcher matches the fixed eight-character root-path entry target (ZT-P0-CONTRACT-20261026, owner revision 2026-11-25): one OS-native invocation, one HTTPS authority and one eight-character locator, identical for public/private certificates. No extra configuration or inline verifier. Verify retry, downstream authenticated installation and automatic first-claim enrollment; the unauthenticated initial fetch is not a security PASS.
+Verify no change to an optional friendly hostname silently changes control/allocator identity unless the current product contract explicitly says so. Verify Linux and Windows onboarding receive the intended platform-specific installer URL and that clearing optional overrides returns to the supported default. After cleanup, verify the actual restored Zero-Touch launcher matches the fixed eight-character root-path entry target (ZT-P0-CONTRACT-20261026, owner revision 2026-11-25): one OS-native invocation, one HTTPS authority and one eight-character locator, identical for public/private certificates. Verify embedded script SHA-256 and Server public-key pin before execution; a mismatch must refuse execution. Verify retry, downstream authenticated installation and automatic first-claim enrollment; the unauthenticated initial fetch is not a security PASS.
 
 
 ## A-019 — Current-line update to candidate — MANDATORY when an upgrade path is claimed
 
 The owner retired v2.3.0 → 2.4 validation on 2026-11-30. Do not stage v2.3.0 for this scenario.
 
-On each applicable real platform, start from the actual deployed 2.4 development baseline (see VERSION_POLICY.md) and update using only the supported public CLI/install path.
+On each applicable real platform, use `system update product` from the actual deployed 2.4 development baseline (see VERSION_POLICY.md), then use `system update check-rollback` and the documented `system update rollback` path where eligible. Verify the actual package/engine version, state and traffic through the public CLI; do not stage v2.3.0.
 
 An empty baseline Server is **insufficient** for full PASS. Before upgrade, the baseline fixture must contain meaningful non-empty state created or freshly staged for this RUN_ID, including at least:
 
@@ -1334,7 +1384,7 @@ If only an empty baseline install is initially staged, create meaningful non-emp
 
 ## A-020 — Update failure and recovery — MANDATORY on disposable environment
 
-Initiate the supported product update through public CLI and inject/observe representative failures such as unavailable artifact, integrity mismatch, activation failure, restart failure, and an interrupted installer/lifecycle session where the harness can safely reproduce them.
+Use `system update check-rollback` to inspect eligibility, `system update rollback` for the supported rollback, and verify the prior candidate identity and real traffic after recovery. Initiate the supported product update through public CLI and inject/observe representative failures such as unavailable artifact, integrity mismatch, activation failure, restart failure, and an interrupted installer/lifecycle session where the harness can safely reproduce them.
 
 For interruption testing, include at least one loss of the invoking SSH/TTY or deliberate termination while an install/update is between preparation and final commit. Track only RUN_ID-owned test processes and do not hand-edit product lock/transaction state to recover.
 
@@ -1440,7 +1490,7 @@ For Relay-to-target interruption and target restart: when target health_check is
 
 ## S-017 — DNS, TLS, and public-hostname failure/recovery — MANDATORY
 
-Exercise unresolvable hostname, unexpected resolved address, TLS/certificate mismatch that causes the documented connection failure, public-hostname change/removal, and bootstrap/public-hostname disagreement. Verify explicit connection failure and successful recovery after restoring the expected configuration.
+Exercise remote-service certificate status/import/issue/renew/rollback/revoke and origin-trust import on run-owned disposable FQDN state, plus wildcard set/status/check/renew/remove; verify real DNS-01/TLS traffic and the prior serving certificate after rollback/revoke. Also exercise unresolvable hostname, unexpected resolved address, TLS/certificate mismatch that causes the documented connection failure, public-hostname change/removal, and bootstrap/public-hostname disagreement. Verify explicit connection failure and successful recovery after restoring the expected configuration.
 
 
 ## S-018 — ConfigurationBundle schema/patch corner cases — MANDATORY
@@ -1464,10 +1514,10 @@ Inject representative failure after validation, during authoritative mutation/ru
 
 Exercise long-lived connections, normal close, abrupt close, one-way silence, and idle-then-resume where supported. Verify cleanup, no endpoint leakage, no session mix-up/corruption, and correct behavior for new connections.
 
-Half-close remains mandatory on any release surface that claims it. For v2.4 Custom TCP, the response-after-EOF write-half-close subcase is NOT_APPLICABLE by explicit product contract because the pinned official FRP 0.71.0 TCP proxy does not preserve that semantic.
+Half-close remains mandatory on any release surface that claims it. For v2.4 Custom TCP, the response-after-EOF write-half-close subcase is NOT_APPLICABLE by explicit product contract because the pinned official FRP 0.72.1 TCP proxy does not preserve that semantic.
 
 ~~~text
-CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0
+CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1
 CUSTOM_TCP_HALF_CLOSE_E2E=NOT_APPLICABLE
 ~~~
 
@@ -1703,6 +1753,9 @@ The current product documents do not define universal numeric throughput/CPS/lat
 - if no numeric thresholds are defined, report PERFORMANCE_NUMERIC_QUALIFICATION=MEASURED_NOT_QUALIFIED rather than inventing a PASS threshold;
 - functional failures under load are always FAIL regardless of numeric SLO.
 
+One numeric profile is approved (owner decision of 2026-12-25). P-011 names it and its limits; it applies to P-011 and to
+the same calls in P-013, and to no other scenario.
+
 Required performance evidence:
 
 ~~~text
@@ -1747,6 +1800,8 @@ WARMUP=60s
 STEADY_STATE_EACH_CASE=300s
 SOAK=3600s
 ~~~
+
+The three point samples of section 1.3.2 are taken after the warm-up inside this 300 s window, at least one in each third. They are not three separate windows. Each separate load case has its own warm-up and window.
 
 The mandatory soak is a quality gate, but it is **not a serial end-of-run wait**. Start it as soon as a stable representative traffic/topology baseline exists and overlap independent persona, recovery, read-only, isolated-load lanes whenever state isolation permits. Do not leave runnable work idle merely because the soak clock is running.
 
@@ -2243,7 +2298,7 @@ Public DNS and hostname behavior must include U-009/A-018. Enterprise single-443
 
 This section mirrors the public v2.4 CLI Reference. It is a coverage checklist, not a second grammar authority.
 
-CLI_ONLY_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage.
+CLI_ONLY_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage. `tests/test-e2e-execution-plan.py` fails when a public command path is missing here.
 
 ## 14.1 Server show
 
@@ -2251,10 +2306,12 @@ CLI_ONLY_E2E requires every applicable entry below to be executed through the pu
 show status
 
 show managed-hosts
+show managed-services
 show managed-host <HOST>
 show managed-host <HOST> agent
 show managed-host <HOST> addresses
 show managed-host <HOST> remote-services
+show managed-host <HOST> remote-services moves
 
 show managed-host-groups
 show managed-host-group <GROUP>
@@ -2299,9 +2356,15 @@ set enrollment bulk
 
 set server public-hostname <value>
 set server bootstrap-hostname <value>
+set server publication-domain <FQDN>
+set server web-publishing <enabled|disabled> [review]
 
 set managed-host-group <GROUP>
 set managed-host <HOST> group <GROUP>
+set managed-host <HOST> remote-service <NAME>
+set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]
+set managed-host <HOST> remote-service <NAME> move finish
+set managed-host <HOST> remote-service <NAME> move cancel
 
 set network-object <OBJECT>
 set network-group <GROUP>
@@ -2312,6 +2375,8 @@ set service-group <GROUP>
 set remote-access <RULE>
 set remote-access enabled
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 
 set internet-access <RULE>
 set internet-access enabled
@@ -2326,10 +2391,12 @@ set internet-access disabled
 ~~~text
 unset managed-host <HOST>
 unset managed-host <HOST> group <GROUP>
+unset managed-host <HOST> remote-service <NAME>
 unset managed-host-group <GROUP>
 unset enrollment <ENROLLMENT>
 unset server public-hostname
 unset server bootstrap-hostname
+unset server publication-domain
 
 unset network-object <OBJECT>
 unset network-group <GROUP>
@@ -2369,18 +2436,36 @@ system diff <REVISION_A> <REVISION_B>
 system rollback <REVISION>
 
 system backup
+system backup [FILE] encrypted
 system backup validate <FILE>
 system restore <FILE>
+system restore <FILE> withdraw-execution
 
 system export configuration <FILE>
 system diff configuration <FILE|->
 system apply configuration <FILE|->
 
 
+system certificate remote-service status
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service issue <FQDN> [auto-renew]
+system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
+system certificate remote-service rollback <SCOPE> <REVISION>
+system certificate remote-service revoke <SCOPE> <REVISION>
+system certificate remote-service import-origin-trust <NAME> <CA>
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+system execution [status|configure|withdraw]
+system execution exception [status|approve <HOST>|withdraw <HOST>]
 
 system update product
 system update engine
 system update check-engine
+system update check-rollback
+system update rollback
 
 
 system support-bundle
@@ -2400,6 +2485,10 @@ show remote-service <NAME>
 
 set remote-service <NAME>
 unset remote-service <NAME>
+set proxy <URL>
+show proxy
+unset proxy
+system execution [status|configure|withdraw]
 
 system info
 system pause

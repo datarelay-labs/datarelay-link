@@ -6,6 +6,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
+install_class() {
+  if frp_client_has_existing_install; then echo complete; elif frp_client_has_partial_install; then echo partial; else echo none; fi
+}
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
@@ -48,6 +51,10 @@ assert_server_zero_residue() {
   if [[ -d "${tree}/usr/local/lib/drlink" ]]; then
     fail "$label leftover library directory"
   fi
+}
+
+client_programs() {
+  grep -oE '"usr/local/s?bin/[^:"]+' "$ROOT/lib/frp-client-common.sh" | tr -d '"' | sort -u
 }
 
 assert_client_zero_residue() {
@@ -148,7 +155,19 @@ seed_client() {
     "$tree/usr/local/sbin/frp-client" "$tree/usr/local/bin/drlink" \
     "$tree/usr/bin/drlink" "$tree/usr/local/bin/frpctl"
   echo 'common' >"$tree/usr/local/lib/drlink/frp-client-common.sh"
-  echo 'lifecycle' >"$tree/usr/local/lib/drlink/drlink_agent_lifecycle.py"
+  # Says when the Server is told: the worker that reports "connected" must be gone by then.
+  cat >"$tree/usr/local/lib/drlink/drlink_agent_lifecycle.py" <<'EOF'
+import os, sys
+unit = os.path.join(sys.argv[sys.argv.index("--root") + 1], "etc/systemd/system/drlink-lifecycle.service")
+with open(os.environ["LIFECYCLE_SEEN"], "a") as seen:
+    seen.write("%s worker=%s\n" % (sys.argv[1], "present" if os.path.exists(unit) else "stopped"))
+EOF
+  # Every program that the Agent installer puts on the path.
+  local program
+  while read -r program; do
+    mkdir -p "$(dirname "$tree/$program")"
+    printf '#!/bin/true\n' >"$tree/$program"
+  done < <(client_programs)
   cp "$ROOT/lib/frp_doctor.py" "$tree/usr/local/lib/drlink/frp_doctor.py"
   cat >"$tree/etc/systemd/system/drlink-client.service" <<'EOF'
 [Unit]
@@ -225,11 +244,18 @@ TREE="$WORKDIR/client"
 seed_client "$TREE"
 export FRP_UNINSTALL_TEST_ROOT="$TREE"
 export FRP_CLIENT_TEST_ROOT="$TREE"
+export LIFECYCLE_SEEN="$WORKDIR/lifecycle-seen"; : >"$LIFECYCLE_SEEN"
 if ! "$ROOT/uninstall-client.sh" >"$WORKDIR/c.out" 2>"$WORKDIR/c.err"; then
   fail "client uninstall: $(cat "$WORKDIR/c.err")"
 fi
 assert_client_zero_residue "$TREE" "client"
-[[ "$(frp_client_install_class)" == "none" ]] || fail "post-uninstall class=$(frp_client_install_class)"
+[[ "$(client_programs | wc -l)" -ge 3 ]] || fail "the list of installed Agent programs was not found"
+while read -r program; do
+  assert_absent "$TREE/$program" "Agent program"
+done < <(client_programs)
+[[ "$(cat "$LIFECYCLE_SEEN")" == "disconnect worker=stopped" ]] \
+  || fail "the Server is told of the removal while the lifecycle worker still reports: $(cat "$LIFECYCLE_SEEN")"
+[[ "$(install_class)" == "none" ]] || fail "post-uninstall class=$(install_class)"
 pass "CLIENT_UNINSTALL_ZERO_RESIDUE"
 pass "POST_UNINSTALL_CLASSIFICATION"
 
@@ -237,7 +263,7 @@ if ! "$ROOT/uninstall-client.sh" >"$WORKDIR/c2.out" 2>"$WORKDIR/c2.err"; then
   fail "second client uninstall: $(cat "$WORKDIR/c2.err")"
 fi
 assert_client_zero_residue "$TREE" "second client"
-[[ "$(frp_client_install_class)" == "none" ]] || fail "second uninstall class=$(frp_client_install_class)"
+[[ "$(install_class)" == "none" ]] || fail "second uninstall class=$(install_class)"
 
 # ---------------------------------------------------------------------------
 # Conflicting role state refuses either role uninstall before mutation.

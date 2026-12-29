@@ -8,8 +8,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
 
 
 def load(name, rel):
@@ -24,6 +26,80 @@ GRAMMAR = load("frp_ctl_grammar", "lib/frp_ctl_grammar.py")
 
 
 class CompletionInventoryTests(unittest.TestCase):
+    def test_quote_token_round_trips_shell_metacharacters_backslashes_and_paths(self):
+        for value in ("/home/**", r"a\b", "R&D", "x$y", "a;b", "a|b", "(x)", "a?b", r"C:\Data"):
+            with self.subTest(value=value):
+                self.assertEqual(GRAMMAR.tokenize(GRAMMAR.quote_token(value)), [value])
+
+    def test_fallback_completion_replaces_the_whole_quoted_or_escaped_token(self):
+        inventory = {"objects": ["test machine"]}
+        cases = {
+            'show network-object "test ma"': 'show network-object "test machine" ',
+            "show network-object 'test ma'": 'show network-object "test machine" ',
+            r"show network-object test\ ma": 'show network-object "test machine" ',
+            "show network-object te": 'show network-object "test machine" ',
+            'show network-object "test ma': 'show network-object "test machine" ',
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(GRAMMAR.complete_line(line, "server", [], {}, [], inventory=inventory), expected)
+
+    def test_existing_service_permission_and_nested_access_selectors_complete(self):
+        inv = {"service-object-names": ["tcp-web"], "service-objects": ["tcp-web"], "service-groups": ["web-services"],
+               "permission-objects": ["read-files"], "permission-groups": ["safe-ops"],
+               "objects": ["office"], "object-groups": ["office-net"],
+               "ai-principals": ["automation-ai"], "ai-access-rules": ["allow-read"], "clients": ["host-a"]}
+        cases = {
+            "show service-object tcp": ["tcp-web"],
+            "show service-group web": ["web-services"],
+            "show permission-object read": ["read-files"],
+            "show permission-group safe": ["safe-ops"],
+            "set ai-access allow-read source auto": ["automation-ai"],
+            "set ai-access allow-read destination off": ["office", "office-net"],
+            "set ai-access allow-read permission read": ["read-files"],
+            "test ai-access source ": ["automation-ai"],
+            "test ai-access source automation-ai destination office permission ": ["read-files", "safe-ops"],
+            "test remote-access source ": ["office", "office-net"],
+            "test internet-access source office destination office-net service ": ["tcp-web", "web-services"],
+            "system execution exception ": ["status", "approve", "withdraw"],
+            "system execution exception approve ": ["host-a"],
+        }
+        for line, expected in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(GRAMMAR.completion_candidates(line, "server", [], {}, [], inventory=inv), expected)
+
+    def test_nested_help_keeps_catalog_summaries_and_group_errors_show_property_usage(self):
+        text = GRAMMAR.help_text(["system", "update"], "server")
+        self.assertIn("Update Data Relay Link management software", text)
+        self.assertIn("Update Relay Engine (FRP)", text)
+        for line in ("set managed-host-group edge name", "set managed-host-group edge bogus x"):
+            result = GRAMMAR.match(GRAMMAR.tokenize(line), "server")
+            self.assertIn("<VALUE>", result["message"], line)
+            self.assertNotIn("Usage:\n  set managed-host-group <GROUP>\n", result["message"], line)
+        for line, action in (('set managed-host-group edge description ""', "set_group"),
+                             ("set managed-host-group edge name far", "set_group"),
+                             ("set managed-host-group edge --description lab", "create_group")):
+            self.assertEqual(GRAMMAR.match(GRAMMAR.tokenize(line), "server").get("action"), action, line)
+
+    def test_yes_confirmation_text_matches_public_command_support(self):
+        for path in (("unset", "mcp-server", "purge"), ("unset", "remote-service")):
+            command = GRAMMAR.CATALOG.find(path)
+            help_text = GRAMMAR.CATALOG.command_help(command)
+            self.assertIn("Without --yes", help_text)
+            self.assertIn("non-interactive use fails closed", help_text)
+
+    def test_removed_backend_exemption_constant_has_no_consumer(self):
+        import frp_cli_catalog
+        self.assertFalse(hasattr(frp_cli_catalog, "BACKEND_SURFACE_EXEMPT"))
+
+    def test_removed_enrollment_commands_point_to_current_public_entry(self):
+        for words, replacement in ((["create", "enrollment", "--yes"], "set enrollment zero-touch"),
+                                   (["delete", "enrollment", "abc", "--yes"], "unset enrollment <ENROLLMENT-ID>"),
+                                   (["zero-touch", "create", "--yes"], "set enrollment zero-touch")):
+            with self.subTest(words=words):
+                result = GRAMMAR.public_option_rejection(words)
+                self.assertIn(replacement, result["message"])
+
     def test_named_object_and_rule_fields(self):
         cases = {
             "set network-object office ": ["type", "value"],
@@ -32,7 +108,7 @@ class CompletionInventoryTests(unittest.TestCase):
             "set network-object office type cidr ": ["value"],
             "set network-object office value type ": ["type"],
             "set network-object office type cidr value 192.0.2.0/24 ": [],
-            "set service-object database ": ["type", "port"],
+            "set service-object database ": ["type", "port", "application"],
             "set service-object database type ": ["tcp", "udp", "fixed-tcp"],
             "set service-object database type tcp port ": [],
             "set remote-access office ": ["mode", "source", "destination", "service", "expires", "enabled", "disabled"],
@@ -46,7 +122,9 @@ class CompletionInventoryTests(unittest.TestCase):
             with self.subTest(line=line):
                 hits = GRAMMAR.completion_candidates(line, "server", [], {}, [])
                 self.assertEqual(hits, expected)
-                self.assertEqual(GRAMMAR.completion_candidates(line, "agent", [], {}, []), [])
+                self.assertEqual(GRAMMAR.completion_candidates(line, "client", [], {}, []), [])
+        # The Agent role does complete its own commands, so the empty lists above say something.
+        self.assertIn("remote-service", GRAMMAR.completion_candidates("set ", "client", [], {}, []))
 
     def test_named_field_help_and_partial_values(self):
         for resource, field in (("network-object", "value"), ("service-object", "port"), ("remote-access", "source")):
@@ -65,8 +143,9 @@ class CompletionInventoryTests(unittest.TestCase):
             "permission-group": ["members"],
             "permission-object": ["permissions"],
             "internet-access": ["mode", "source", "destination", "service", "expires", "enabled", "disabled"],
-            "ai-access": ["source", "destination", "permission", "paths", "accounts", "default-account", "expires", "enabled", "disabled"],
-            "remote-service": ["destination", "service", "enabled", "disabled"],
+            "ai-access": ["source", "destination", "permission", "paths", "accounts", "default-account", "execution", "job-timeout", "expires", "enabled", "disabled"],
+            "remote-service": ["destination", "service", "hostname", "publication", "application", "public-scheme", "tls",
+                               "origin-host", "origin-tls-name", "origin-trust", "enabled", "disabled"],
         }.items():
             role = "client" if resource == "remote-service" else "server"
             line = "set %s example " % resource
@@ -82,14 +161,33 @@ class CompletionInventoryTests(unittest.TestCase):
         for resource in ("internet-access",):
             self.assertEqual(GRAMMAR.completion_candidates(
                 "set %s example mode " % resource, "server", [], {}, []), ["whitelist"])
+        # After `enabled` only the documented optional web-intent fields remain.
         self.assertEqual(GRAMMAR.completion_candidates(
             "set remote-service example destination this-host service ssh enabled ",
-            "client", [], {}, []), [])
+            "client", [], {}, []),
+            ["hostname", "publication", "application", "public-scheme", "tls",
+             "origin-host", "origin-tls-name", "origin-trust"])
         line = "set remote-access example "
         rendered = GRAMMAR.format_tab_candidates(line,
             GRAMMAR.completion_candidates(line, "server", [], {}, []), "server")
         self.assertNotIn("Remote Services", rendered)
         self.assertNotIn("System", rendered)
+
+    def test_completion_fields_match_documented_cli_contract(self):
+        """Every field Tab offers for the fields added after the original inventory must
+        be documented in CLI_REFERENCE.md / AI_ACCESS_MCP.md, so a field cannot appear
+        in the grammar without its documented contract (and vice versa for the tests)."""
+        cli = (ROOT / "docs/CLI_REFERENCE.md").read_text(encoding="utf-8")
+        ai = (ROOT / "docs/AI_ACCESS_MCP.md").read_text(encoding="utf-8")
+        self.assertIn("set service-object <NAME> application <tcp|http|https>", cli)
+        for field in ("hostname", "application", "public-scheme", "tls",
+                      "origin-host", "origin-tls-name", "origin-trust", "publication fqdn"):
+            with self.subTest(field=field):
+                self.assertIn(field, cli)
+        self.assertIn("execution", ai)
+        offered = set(GRAMMAR.completion_candidates("set remote-service example ", "client", [], {}, []))
+        self.assertTrue({"hostname", "application", "public-scheme", "tls", "origin-host",
+                         "origin-tls-name", "origin-trust"} <= offered)
 
     def test_managed_host_completion(self):
         hits = GRAMMAR.completion_candidates(
@@ -148,6 +246,20 @@ class CompletionInventoryTests(unittest.TestCase):
 
 
 class GrammarPayloadInventoryTests(unittest.TestCase):
+    def test_cross_name_collision_is_not_offered_for_wrong_host(self):
+        from drlink_control_plane import ControlPlane
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        plane = ControlPlane(tmp.name)
+        self.addCleanup(plane.close)
+        a, b = "a" * 32, "b" * 32
+        plane.upsert_client(a, label="alpha", hostname="node-a")
+        plane.upsert_client(b, label="beta", hostname="alpha")
+        inventory = GRAMMAR.read_only_completion_inventory("server", root=tmp.name)
+        self.assertNotIn("alpha", inventory["clients"][0]["selectors"])
+        self.assertNotIn("alpha", inventory["clients"][1]["selectors"])
+        self.assertNotIn("alpha", inventory["services"])
+
     def test_payload_loads_state_inventory(self):
         tmp = tempfile.TemporaryDirectory()
         tree = Path(tmp.name) / "root"

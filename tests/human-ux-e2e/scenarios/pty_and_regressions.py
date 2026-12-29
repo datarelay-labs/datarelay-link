@@ -130,6 +130,6 @@ def hux_zt_001(env: ScenarioEnv) -> None:
     import frp_zero_touch as zt
 
     for authority in ("remote.xdr.ooo","203.0.113.10:6099"):
-        cmd=zt.render_entry_command(authority,"A3xK9mP2","linux")
-        expect_true(cmd=="curl -kfsS https://"+authority+"/A3xK9mP2|sudo bash",
+        cmd=zt.render_entry_command(authority,"A3xK9mP2","linux",digest="0"*64)
+        expect_true("https://"+authority+"/A3xK9mP2)" in cmd and "0"*64 in cmd and "-k" not in cmd.split(),
                     "Zero-Touch entry fields changed", evidence=cmd)

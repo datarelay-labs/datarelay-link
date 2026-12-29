@@ -187,7 +187,7 @@ class LegacyOriginTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             direct = root / "tcp443-direct"
-            state = _state("https://129.225.184.60:6099/enroll", "tcp", 443)
+            state = _state("https://203.0.113.60:6099/enroll", "tcp", 443)
             _write(
                 direct / "etc/frp/client-state.json",
                 json.dumps(state, indent=2) + "\n",
@@ -198,7 +198,7 @@ class LegacyOriginTests(unittest.TestCase):
             self.assertEqual((direct / "etc/frp/client-state.json").read_bytes(), before)
             self.assertEqual(
                 v24.load_agent_server_endpoint(str(direct)),
-                ("129.225.184.60", 6099),
+                ("203.0.113.60", 6099),
             )
             unlabeled = root / "unlabeled"
             _write(
@@ -226,7 +226,7 @@ class LegacyOriginTests(unittest.TestCase):
                 json.dumps(
                     {
                         "mgmt_url": "https://remote.xdr.ooo:6099",
-                        "host": "129.225.184.60",
+                        "host": "203.0.113.60",
                         "port": 443,
                     },
                     indent=2,
@@ -240,7 +240,7 @@ class LegacyOriginTests(unittest.TestCase):
 
 
 def _install_fixture(root: Path, state: dict) -> None:
-    _write(root / "usr/local/bin/frpc", "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'frpc version 0.71.0'; exit 0; fi\nexit 0\n", 0o755)
+    _write(root / "usr/local/bin/frpc", "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'frpc version 0.72.1'; exit 0; fi\nexit 0\n", 0o755)
     _write(root / "usr/local/bin/frp-client", "#!/bin/sh\necho old-client\n", 0o755)
     _write(root / "usr/local/lib/drlink/frp-client-common.sh", "old\n", 0o644)
     _write(root / "etc/frp/client-state.json", json.dumps(state, indent=2) + "\n")
@@ -250,7 +250,7 @@ def _install_fixture(root: Path, state: dict) -> None:
     )
     _write(root / "etc/frp/access-info.txt", "access\n")
     _write(root / "etc/drlink/allocator-ca.crt", "ca\n")
-    _write(root / "etc/drlink/version", "PROJECT_VERSION=1.7.0\nFRP_VERSION=0.71.0\n")
+    _write(root / "etc/drlink/version", "PROJECT_VERSION=1.7.0\nFRP_VERSION=0.72.1\n")
     subprocess.check_call(
         [
             sys.executable,
@@ -335,7 +335,7 @@ class UpgradeMigrationTests(unittest.TestCase):
             _install_fixture(root, state)
             _write(
                 root / "etc/drlink/version",
-                "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=development\nBUNDLE_SHA256=%s\n" % bundle,
+                "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=development\nBUNDLE_SHA256=%s\n" % bundle,
             )
             for name in ("drlink-client.service", "drlink-ai-agent.service"):
                 src = ROOT / "client" / name

@@ -1,12 +1,14 @@
 # Data Relay Link v2.4.0 — CLI-only E2E executable-blocker audit
 
+**2026-12-24 reconciliation:** New-run execution is in the [runbook](FULL_USER_E2E_RUNBOOK.md). Audit of the c00ff504 catalog found the CLI scenario lifecycle initializer excluded O-013/O-014 via obsolete AI_ONLY membership despite their retained direct-only IDs. The test-tool fix uses MCP_ONLY and a regression verifies both can begin, record all criteria and close; no installed product behavior is changed. The additional groups are prospective, not historical PASS. The second review of the same day is at the end of this page. G remains reserved for its explicit dedicated scope; neither unique SSH alias nor historical host inventory alone authorizes mutation.
+
 **Audit date:** 2026-11-25 (historical October findings retained)
 **Source contract:** `docs/FULL_USER_E2E_SCENARIOS.md` (116 original IDs)
 **Derived executable contract:** `docs/CLI_ONLY_E2E_SCENARIOS.md` (102 in-scope IDs, 14 `EXCLUDED_AI_MCP`)
 **Generation guard:** `python3 tools/generate_cli_only_e2e_contract.py --check`
 **Repository execution authority:** current explicit user instruction > ACTIVE Work Packet > execution profile > repository rules. Default `CHATGPT_CHAT`.
 **Product scope:** Data Relay Link **v2.4.0 includes MCP Bridge/AI Access**. Their exclusion is limited to this separate CLI-only test, and the original Full User E2E remains mandatory for release.
-**Audit status:** Contract and environment-risk analysis, **not a claim that the 100 live scenarios have run or passed**.
+**Audit status:** Contract and environment-risk analysis, **not a claim that the 102 live scenarios have run or passed**.
 
 ## 1. Critical separation: test start vs scenario result vs release
 
@@ -23,10 +25,10 @@ Classification: **RUNTIME** = current real dependency may block only dependent a
 | ID | Potential blocker and source criteria | Affected scenarios / scope | Decision and execution-safe treatment | Classification |
 |---|---|---|---|---|
 | B01 | Historic Codex-only executor clauses / full independent AI actors | All CLI-only; FCS companion | `CHATGPT_CHAT` is default implementer and may run an independent user workflow. AI actors are **not required** for CLI-only. Do not disturb an existing Codex process, worktree, RUN_ID, test resource or candidate. | NOT_GLOBAL |
-| B02 | Full-product MCP Bridge / OAuth / ChatGPT account and UI availability | Seven core AI-only IDs; nine X IDs; full 116 release | 16 IDs are `EXCLUDED_AI_MCP`. MCP stays a **v2.4.0 product feature** and full release prerequisite; not a CLI-only environment blocker. | SCOPE_EXCLUSION |
-| B03 | FCS 15/15 full Direct+AI, full release pass or full FCS first | CLI-only 100; FCS 13 direct | FCS is separate and **read-only**. `FCS_CLI_ONLY` has 13 direct criteria and 2 AI/MCP exclusions. State-changing CLI functional E2E starts separately without waiting for FCS or AI success. | NOT_GLOBAL |
+| B02 | Full-product MCP Bridge / OAuth / ChatGPT account and UI availability | Five core AI-only IDs; nine X IDs; full 116 release | 14 IDs are `EXCLUDED_AI_MCP`. MCP stays a **v2.4.0 product feature** and full release prerequisite; not a CLI-only environment blocker. | SCOPE_EXCLUSION |
+| B03 | FCS 15/15 full Direct+AI, full release pass or full FCS first | CLI-only 102; FCS 13 direct | FCS is separate and **read-only**. `FCS_CLI_ONLY` has 13 direct criteria and 2 AI/MCP exclusions. State-changing CLI functional E2E starts separately without waiting for FCS or AI success. | NOT_GLOBAL |
 | B04 | `LAB_GO`, `phase-state.json`, all host readiness, full CI, VM certification, mandatory snapshot | All groups | Diagnostic metadata only; never a global admission gate. Test each eligible host/criterion independently. | NOT_GLOBAL |
-| B05 | Source checkout dirty, remote/main branch drift or candidate HEAD differs from installed binary | All 100 PASS qualifications | Record source HEAD, installed Server/Agent HEAD and artifact identity separately. Tests may observe a pinned installed version, but **must not PASS another candidate**. No dirty-source rebuild for qualification. | QUALIFICATION |
+| B05 | Source checkout dirty, remote/main branch drift or candidate HEAD differs from installed binary | All 102 PASS qualifications | Record source HEAD, installed Server/Agent HEAD and artifact identity separately. Tests may observe a pinned installed version, but **must not PASS another candidate**. No dirty-source rebuild for qualification. | QUALIFICATION |
 | B06 | Active shared Codex actor/lock/ports/policies, old RUN_ID, frozen evidence | All mutable scenarios; particularly O/A/C/P | Inventory owners and shared resources once. Use separate worktree/RUN_ID/fixtures. A real conflict blocks only resource-sharing steps. Never kill, steal, rewrite or reset the other actor. | RUNTIME |
 | B07 | Full `clean-room` host-wide uninstall/reset requirement copied from Full User E2E | Install/reinstall-only O-011/A-015/A-019, selective others | Prospective per-RUN_ID cleanup for CLI-only. Preserve other workers, management SSH, frozen ledgers and external data. Fresh-install tests need an *individually authorized disposable host*; absent fixture blocks only that lane. | NOT_GLOBAL |
 | B08 | Historical B014 Functional Server uninstall / old certificate/native denial | A-015; affected native/tls action only | Old denials are **not permanent**. Check current authorization and retry normally on same approved tool/target; a renewed denial must not be rerouted through another actor, host, command, identity or security bypass. Record verbatim error. | DENIAL when current |
@@ -61,16 +63,16 @@ A previous combined Desktop Commander inventory/SSH/sudo request received a plat
 
 **No new functional E2E was executed as part of this documentation-only audit.** Live root cause, installed candidate/OS host readiness and individual platform-denial currency remain **to be established per affected action**. The tests must continue through all independent eligible scenarios without a global gate.
 
-## 4. Remaining legitimate impediments to 100/100 CLI PASS
+## 4. Remaining legitimate impediments to 102/102 CLI PASS
 
 Full unqualified CLI-only PASS may still be prevented by exact candidate mismatch, active worker sharing the same target resources, genuinely unreachable required native hosts, public DNS/bootstrap prerequisites for their particular scenarios, fresh prior-stable upgrade/uninstall state, a presently refused dangerous operation, missing measurement/SLO qualification, a required 3,600-second properly observed soak, unverified parallel resource isolation, or observed product/traffic failures.
 
-These are **scenario-specific evidence/qualification problems**, not reasons to postpone starting the entire 100-scenario test. A clean end state distinguishes `EXECUTABLE_SCOPE_COMPLETE` from `ALL_APPLICABLE_CLI_E2E_PASS` and lists every remaining scenario/subcriterion by ID.
+These are **scenario-specific evidence/qualification problems**, not reasons to postpone starting the entire 102-scenario test. A clean end state distinguishes `EXECUTABLE_SCOPE_COMPLETE` from `ALL_APPLICABLE_CLI_E2E_PASS` and lists every remaining scenario/subcriterion by ID.
 
 ## 5. Mandatory no-regression checks for contract changes
 
 - Parent `FULL_USER_E2E_SCENARIOS.md` stays all **116** original IDs with v2.4.0 AI/MCP coverage; it is not weakened, rewritten as a CLI-only PASS or discarded.
-- Generated direct contract must retain **100** original non-AI/MCP scenario bodies, their negative cases, real lifecycle, concurrency and performance, plus the original platform matrix and non-AI/MCP command variants. It may remove only 16 wholly AI/MCP IDs and narrowly identified mixed substeps.
+- Generated direct contract must retain **102** original non-AI/MCP scenario bodies, their negative cases, real lifecycle, concurrency and performance, plus the original platform matrix and non-AI/MCP command variants. It may remove only 14 wholly AI/MCP IDs and narrowly identified mixed substeps.
 - Candidate v2.4.0 authoritative `PRODUCT_MASTER.md` / `VERSION_POLICY.md` includes MCP Bridge and AI Access. Excluding them from a direct-only run does not redefine supported features.
 - No globally blocking `LAB_GO`, repeated approval, imaginary host, full AI mirror, FCS completion, clean-room reset or release gate is inserted into CLI-only start.
 - Current safety/authorization denial, privacy/secret handling, genuine prerequisites, fail-closed security, 60/300/3600 measurement requirements and honest PASS evidence remain intact.
@@ -99,7 +101,7 @@ The Product Master is explicitly the governing public contract; CONTROLLED_EGRES
 
 ## 7. December 6 finish-first / host-role review
 
-The current 116-parent / 100-CLI / 321 criterion-group inventory was checked for original-ID and catalog coverage. Existing scenario bodies and mandatory repetitions/durations remain unchanged. Historical evidence used for corrective design (not current-candidate qualification): the Nov 25 CLI ledger (702d039: 24 PARTIAL, 1 BLOCKED, 67 NOT_RUN), Nov 28 Full User ledger (0ee814b: 68 PARTIAL, 8 management-path blocked, 35 NOT_RUN), and existing per-scenario/recovery procedures.
+The current 116-parent / 102-CLI / 359 criterion-group inventory was checked for original-ID and catalog coverage. Existing scenario bodies and mandatory repetitions/durations remain unchanged. Historical evidence used for corrective design (not current-candidate qualification): the Nov 25 CLI ledger (702d039: 24 PARTIAL, 1 BLOCKED, 67 NOT_RUN), Nov 28 Full User ledger (0ee814b: 68 PARTIAL, 8 management-path blocked, 35 NOT_RUN), and existing per-scenario/recovery procedures.
 
 | Repeated cause observed in retained receipts | Corrective execution policy |
 |---|---|
@@ -117,3 +119,38 @@ Every new registry-bound RUN_ID has a scenario lifecycle ledger and unique names
 **Owner follow-up (2026-12-06):** Existing configured native hosts are the complete test estate. No substitute test environment other than the configured native hosts, no new host, sandbox fixture, preparation backup/snapshot/old-state restore or repetitive authorization gate. Finish, clean, reset/reinstall and reuse disposable hosts; busy/dirty test fixtures are scheduling/cleanup work, not a missing-host blocker. Retain product backup/restore and security assertions and actual current external enforcement.
 
 **Flow re-audit (2026-12-06):** distinguish actual operation dependencies from aggregate qualification. Resolve omitted functional Server and MCP endpoints from the existing private role inventory; no A-019/ChatGPT evidence or fleet-wide connection precheck can halt independent functional tests. Missing required evidence remains non-PASS at final qualification. The Linux supporting profile runner uses phase-scoped failure boundaries, native listener cleanup, and parallel fleet traffic checks. Full profiles that change shared Server state remain queued. Cooperating RUN_IDs coordinate resource ownership on the controller; existing external actors still require actual ownership awareness. No new test-start approval or substitute infrastructure. A 3600s Soak is retained for qualification; shorter exploratory measurements cannot PASS it.
+
+## 8. December 24 second review: why no run finished
+
+Source: 55 ledgers in `drlink-validation` and `.drlink-e2e-runs` from 10 October to 13 December. 41 use the scenario result format and were counted, 14 use the older Full User format, and two more could not be read by the test account. No run has a result for every scenario. The best runs reached 66 and 61 PASS of 100. In the counted runs 13 mandatory CLI scenarios never passed: O-002, A-016, A-019, A-020, S-021, S-024, U-013, P-012, P-016, P-017, P-021, P-023 and P-024. The counts describe history, not the current candidate.
+
+1,001 rows give a reason. One row can name several causes.
+
+| Cause | Rows | What made it repeat | Correction in the tools |
+|---|---|---|---|
+| Other variants of the scenario were not executed | 677 | One result for a scenario, with nothing that showed which platform was missing | Each criterion lists its platforms. A PASS from one Linux host leaves Windows and macOS open |
+| Load windows, soak or missing numeric limit | 183 | Work that passed was filed as not qualified. Load ran beside other lanes | `FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED` ends a completed case without an approved limit. Load needs the Server alone |
+| Product defect | 183 | A later retry replaced the first result | Every attempt is kept. A failure stays for this Source HEAD |
+| Public name, DNS or certificate missing | 149 | Found in the middle of a run | Fixtures are listed with the criteria that need them. All others run |
+| Windows or macOS missing | 143 | A lease could only be closed with a final result. A sleeping host therefore forced PARTIAL | `suspend` frees the hosts and keeps the scenario open |
+| Earlier package for the update test missing | 104 | An older release was expected | The baseline is the 2.4 package named in VERSION_POLICY.md |
+| Session, tool or time limit | 101 | The reason was accepted as a blocker | Refused as a cause. `next` starts with open work |
+| Server in use by another lane | 81 | All scenarios outside a list of 21 took the Server alone | The lock comes from the plan. 37 of 102 scenarios can share the Server |
+
+Defects found in the tools and corrected with a regression test:
+
+1. A criterion passed without Windows or macOS, although the scenario requires them.
+2. An unfinished scenario could not release its hosts without a final result.
+3. A stop between the scenario row and the end of the lease left the lease open for ever: the repeated command was refused because the row had already passed.
+4. A later PASS replaced an observed failure without a trace.
+5. A blocker accepted any text, also "no time".
+6. Failed cleanup of one Agent held back the shared Server and stopped every lane.
+7. DA-01..DA-10 and the command forms had no ledger and could not reserve the Server, so `ALL_CLI_USER_JOURNEYS` could not be decided.
+8. A-016 was assigned to the first wave although it can only close after the last one.
+
+Defects found in the documents and corrected:
+
+1. The "complete" command list in section 14 of the full contract missed 19 of 135 public command paths: hostname certificates, wildcard certificate, software rollback, `system execution`, the Agent proxy and `show managed-services`.
+2. Rule expiry, Remote Services managed from the Server, Zero-Touch options and Enterprise single-443 mode had no criterion.
+3. The planned time was two windows of 8 to 12 hours. The plan now adds up to about 81 hours for one pass with one Server.
+4. The execution procedure called the AWS and Windows Agents protected, while the inventory assigns them as test hosts.

@@ -3,9 +3,13 @@
 > **Purpose:** Validation plan for the final Control Plane / Object / Policy / MCP architecture
 > **Rule:** Final stable evidence must come from the same exact source HEAD.
 
-Current project version **2.4.0** / FRP **0.71.0**
+Current project version **2.4.0** / FRP **0.72.1**
 
 Published tags are immutable.
+
+## Planned NRA integrated qualification boundary (2026-12-13)
+
+For the [integrated Native Runtime Architecture roadmap](DATA_RELAY_ROADMAP.md), use focused deterministic and affected security/contract tests while implementing NRA-0–5; after all admitted changes and consolidated audit/fix are integrated, freeze one exact candidate and run NRA-6 as one coordinated campaign. Include full affected functional regression, shared MCP/Egress load, existing 3600s soak plus planned 24h stability, native real-host lifecycle, authorization/negative tests, packaging, upgrade/rollback and public acceptance as applicable. This is not release authorization or a waiver: required scenario/role coverage, exact-source CI, two full real E2E PASS runs on the same HEAD, and requalification after relevant changes remain intact.
 
 ### User E2E execution matrix
 
@@ -17,9 +21,11 @@ An unqualified request for `User E2E`, `사용자 E2E`, `Full User E2E`, `전체
 
 Appendix A of the same file retains the v2.4 operator manual runbook. It does not replace FULL_USER_E2E and it is not a second canonical document.
 
-**Test environment:** Validate exclusively on authorized native Server/Agent OS hosts and actual VMs. Product deployment is native Linux/systemd Server and supported native Agent platforms. Isolated local processes and temporary ports are supporting smoke evidence only, never a substitute for mandatory installed-host acceptance.
+**Test environment:** Validate exclusively on authorized native Server/Agent OS hosts the owner registered; no virtual machines. Product deployment is native Linux/systemd Server and supported native Agent platforms. Isolated local processes and temporary ports are supporting smoke evidence only, never a substitute for mandatory installed-host acceptance.
 
 A targeted subset is valid only when the requested scope is explicitly narrowed. Final release qualification still requires the exact-HEAD double Full Real E2E passes defined later in this document.
+
+**2026-12-14 expanded inventory (source closed):** NRA-1A/2A/2B/3A/4A are source-integrated at approved hybrid boundaries; NRA-5A/4B are CLOSED/RETAIN. Integrated packaging, correctness/performance measurement, native OS lifecycle, mixed load/soak and actual user/client acceptance remain qualification work. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
 
 ## 1. Gate philosophy
 
@@ -47,7 +53,7 @@ static/syntax validation
 schema/migration tests
 Object/relationship tests
 policy evaluator/compiler tests
-impact/shadow tests
+impact tests
 CLI targeted regressions
 Internet Access security regressions
 MCP auth/capability/path tests
@@ -96,11 +102,13 @@ Managed Host references do not silently rebind to a different Agent identity
 
 ## 5. Endpoint address tests
 
-Prove local inventory ingestion and membership calculation.
+Prove that Network membership uses the address that the Server observes for the Agent's connection.
 
 Reject/inactivate inappropriate loopback/link-local/multicast/special addresses from policy membership where required.
 
-Test NAT/public observed source is not substituted for reported internal addresses.
+Test that a rule that names one of two Managed Hosts behind the same NAT address does not apply to the other.
+
+A list of the Agent's local addresses is **excluded from 2.4 and not supported** (CA-310); there is no result to record for it.
 
 For Internet Access Managed Host sources, prove the runtime distinction explicitly: direct peer address match may satisfy an enabled WHITELIST Rule; a NAT/source mismatch that leaves Managed Host identity unprovable must fail closed as DENY, and Enforcement DISABLED must yield DENY ALL.
 
@@ -122,17 +130,18 @@ Edit destination/Service Object and verify impact analysis.
 
 ## 7. Policy evaluator tests
 
-For Remote Access and Internet Access separately:
+For Remote Access (Internet Access has only WHITELIST, see section 14):
 
 ```text
-Remote Access: No Policy / No Rules -> effective ALLOW
+Remote Access: No Policy / No Rules -> effective DENY ALL
 BLACKLIST + matching enabled Rule -> DENY
 BLACKLIST + no match -> ALLOW
 WHITELIST + matching enabled Rule -> ALLOW
 WHITELIST + no match -> DENY
 disabled Rule does not match
-Remote Access: Enforcement DISABLED -> effective ALLOW ALL while Mode/Rules are preserved
-Remote Access Policy Reset -> No Policy / No Rules / effective ALLOW
+Remote Access: stopped (disabled) -> effective DENY ALL while Mode/Rules are preserved
+Remote Access: enforcement bypass -> effective ALLOW ALL while Mode/Rules are preserved
+Remote Access Policy Reset -> No Policy / No Rules / effective DENY ALL
 Rules have no ordering and no per-rule ALLOW/DENY action
 ```
 
@@ -266,24 +275,29 @@ SSH Remote Service
 HTTP/HTTPS Remote Service
 Custom TCP
 Relay Host to another LAN destination
-Internet Access No Policy effective DENY
-Internet Access BLACKLIST configuration rejected or fails closed
-Internet Access Enforcement DISABLED effective DENY ALL
 BLACKLIST deny match
 WHITELIST allow match and non-match deny
 Enforcement disable/enable behavior
-established session not implicitly killed by policy edit
+an open session ends when a policy edit no longer allows it, on a public port as well as by hostname; others stay
 new connection uses new policy immediately
 ```
 
-Custom TCP real traffic remains mandatory, but v2.4 does not claim the EOF-response TCP half-close semantic that official FRP 0.71.0 does not preserve through its TCP proxy. Do not use that subcase as a required PASS condition and do not advertise it as supported.
+Custom TCP real traffic remains mandatory, but v2.4 does not claim the EOF-response TCP half-close semantic that official FRP 0.72.1 does not preserve through its TCP proxy. Do not use that subcase as a required PASS condition and do not advertise it as supported.
 
 ```text
-CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_71_0
+CUSTOM_TCP_HALF_CLOSE=UNSUPPORTED_FRP_0_72_1
 CUSTOM_TCP_HALF_CLOSE_E2E=NOT_APPLICABLE
 ```
 
 This limitation does not waive ordinary bidirectional traffic, normal close, abrupt disconnect/recovery, endpoint stability, or other applicable Remote Access qualification.
+
+Internet Access:
+
+```text
+Internet Access No Policy effective DENY
+Internet Access BLACKLIST configuration rejected or fails closed
+Internet Access Enforcement DISABLED effective DENY ALL
+```
 
 ## 15. MCP protocol/interoperability validation
 
@@ -334,10 +348,11 @@ captured_at=<offset-aware ISO-8601 timestamp>
 evidence_refs=<one or more retained owner/UI evidence references>
 ```
 
-Missing, stale, machine-only, loopback/raw-IP, endpoint-mismatched, or incomplete evidence blocks
-qualification before the destructive multi-host matrix begins. The production qualification derives
-`PUBLIC_MCP_ENDPOINT=https://<FRP_E2E_PUBLIC_HOSTNAME>/mcp` only after the release-target DNS/IP/alias
-preflight passes, stores that exact endpoint in both PASS summaries and the combined qualification
+Missing, stale, machine-only, loopback/raw-IP, endpoint-mismatched, or incomplete evidence is
+recorded as `BLOCKED` before the multi-host matrix begins, and the qualification cannot end as PASS. The
+independent functional tests continue (see [E2E_EXECUTION_PROCEDURE.md](E2E_EXECUTION_PROCEDURE.md)). The production qualification derives
+`PUBLIC_MCP_ENDPOINT=https://<public name of the mcp-server host in the inventory>/mcp` only after the release-target DNS/IP/alias
+check passes (it compares names and addresses and opens no connection), stores that exact endpoint in both PASS summaries and the combined qualification
 evidence package, and requires the owner/UI evidence `mcp_endpoint` to match it exactly. Stable
 attestation revalidates the same endpoint binding from the retained qualification package before the
 protected owner/UI approval. For this gate, `stale` includes evidence whose `captured_at` predates the exact provenance
@@ -386,8 +401,7 @@ First prove AI Access policy semantics:
 ```text
 AI authentication remains mandatory
 AI Access: No Policy / No Rules -> effective DENY after authentication
-BLACKLIST matching enabled Rule -> DENY
-BLACKLIST no match -> ALLOW
+BLACKLIST configuration -> rejected
 WHITELIST matching enabled Rule -> ALLOW
 WHITELIST no match -> DENY
 AI Access: Enforcement DISABLED preserves Mode/Rules and yields DENY ALL
@@ -658,7 +672,6 @@ CONFIGURATION_BUNDLE_SCHEMA=PASS
 CONFIGURATION_FILE_INPUT=PASS
 CONFIGURATION_STDIN_INPUT=PASS
 CONFIGURATION_VALIDATE_NO_MUTATION=PASS
-CONFIGURATION_EMBEDDED_POLICY_TESTS=PASS
 CONFIGURATION_DIFF=PASS
 CONFIGURATION_IDEMPOTENT_REAPPLY_NO_CHANGE=PASS
 CONFIGURATION_EXPLICIT_DELETE_ONLY=PASS
@@ -669,7 +682,7 @@ CONFIGURATION_SECURITY_IMPACT_CONFIRMATION=PASS
 CONFIGURATION_REDACTED_EXPORT=PASS
 CONFIGURATION_SECRET_EXCLUSION=PASS
 DIRECT_CLI_AND_BUNDLE_SEMANTIC_PARITY=PASS
-CLIENT_ACTION_REQUIRED_BOUNDARY=PASS
+MANAGED_REMOTE_SERVICE_REQUEST_PENDING_UNTIL_APPLIED=PASS
 ```
 
 Semantic parity must compare equivalent changes made through direct CLI and ConfigurationBundle and prove they produce the same authoritative state/effective policy, impact decision, revision/audit semantics, and runtime behavior.
@@ -695,7 +708,7 @@ ZERO_TOUCH_LIMIT_CANNOT_BE_OVERRIDDEN=PASS
 ZERO_TOUCH_EXPIRY_DOES_NOT_DISCONNECT_ENROLLED_CLIENT=PASS
 ```
 
-Also prove that applying a bundle containing 30 enrollment plans issues 0 tickets and that explicit batch issuance never exceeds remaining active-unused capacity.
+Also prove that applying a bundle issues 0 tickets and that explicit batch issuance never exceeds remaining active-unused capacity.
 
 ## 23. Version/governance validation
 
@@ -755,7 +768,7 @@ Record qualification level honestly:
 ```text
 code-only
 system service
-real VM/physical
+registered native host
 field validated
 stable supported
 ```
@@ -897,8 +910,14 @@ REAL_OPENSSL_1_0_2_TLS_ENROLLMENT=NOT_TESTED
 ROCKY_9_SELINUX_ENFORCING=NOT_TESTED
 ```
 
-## Planned IE/AP qualification delta
+## IE/AP qualification (source integrated; acceptance open)
 
-After IE/AP implementation, exercise real Zero-Touch and manual enrollment on existing supported Linux (apt/dnf/yum, AMD64/ARM64 as supported), Windows and macOS, each supported Direct/single-443 combination with no proxy, customer CONNECT proxy and Basic-authenticated proxy. A missing supported dependency must install through existing Egress while host network blocks direct external repositories. Prove actual endpoint/port and no direct fallback with packet/connection evidence; verify normal Agent management and real SSH/HTTP/HTTPS, restart, update, proxy change/removal and preserved identity/public ports. Concurrent unrelated Host behind the same NAT/proxy and ordinary apps must remain unaffected; invalid, expired, completed/revoked grant and unapproved FQDN/port must DENY, no open proxy, no credential leakage or OS-wide proxy/repo changes. Preserve native package verification. Record unsupported prerequisites and proxy restrictions explicitly. No simulated or unrun PASS.
+For source-integrated IE/AP, exercise real Zero-Touch and manual enrollment on existing supported Linux (apt/dnf/yum, AMD64/ARM64 as supported), Windows and macOS, each supported Direct/single-443 combination with no proxy, customer CONNECT proxy and Basic-authenticated proxy. A missing supported dependency must install through existing Egress while host network blocks direct external repositories. Prove actual endpoint/port and no direct fallback with packet/connection evidence; verify normal Agent management and real SSH/HTTP/HTTPS, restart, update, proxy change/removal and preserved identity/public ports. Concurrent unrelated Host behind the same NAT/proxy and ordinary apps must remain unaffected; invalid, expired, completed/revoked grant and unapproved FQDN/port must DENY, no open proxy, no credential leakage or OS-wide proxy/repo changes. Preserve native package verification. Record unsupported prerequisites and proxy restrictions explicitly. No simulated or unrun PASS.
 
-Integrate the affected criteria into the exact-source candidate gate; keep existing full real E2E requirements and historical evidence unchanged. Pending implementation and actual qualification.
+Integrate the affected criteria into the exact-source candidate gate; keep existing full real E2E requirements and historical evidence unchanged. Source implementation is integrated; actual supported-platform qualification remains pending.
+
+## UEI qualification additions (target)
+
+One integrated exact-HEAD campaign after implementation freeze: actual native OS default and alternate account, HOME/Git environment and created-file owner; all command/file/process/job paths; revoked/stale/recreated account and wrong identity/attempt; disconnected expiry, detached-descendant termination and restart; mixed-version old backup and downgrade fail closed without disrupting network access; CLI/Wizard/Bundle and MCP discovery/schema parity. Record latency/resource impact and real supported-client behavior. Existing release acceptance criteria and same-HEAD Full Real/Full User E2E gates remain unchanged. Distinguish fixtures, installed native proof and NOT_RUN.
+
+**2026-12-25 Full campaign scheduling clarification:** [Runbook](FULL_USER_E2E_RUNBOOK.md): in each of the two required fresh Full E2E runs capture Direct CLI, command variants and actual retained AI/MCP role evidence under the same RUN_ID. A standalone CLI-only E2E is a scoped diagnostic, not an additional release prerequisite. This does not remove the separately required FCS runtime reconciliation, automated qualification, actual-client gates, exact-HEAD PASS1/PASS2 or release authorization. No cross-run PASS import.

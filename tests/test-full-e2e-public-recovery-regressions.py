@@ -57,24 +57,18 @@ frpctl_lib_candidate() { printf '%s/%s' "$LIB" "$1"; }
         output=[]
         io=wizard.ScriptedIO(['c'],out=output)
         with mock.patch.object(wizard,'_io',return_value=io), mock.patch.object(wizard.v24,'get_service_object',return_value=None):
-            self.assertEqual(wizard.run_service_object_wizard(mock.Mock(),'cancelled-probe'),0)
+            self.assertEqual(wizard.run_service_object_wizard(mock.MagicMock(),'cancelled-probe'),0)
         message='\n'.join(output)
         self.assertIn('destination service port',message)
         self.assertIn('public port from the Fixed TCP pool',message)
         self.assertNotIn('equal to the service port',message)
 
-    def test_every_named_create_menu_acquires_name_and_empty_cancels(self):
+    def test_every_named_create_menu_leaves_the_name_to_the_wizard(self):
+        # The Wizard lists what exists and validates a new name; the menu types nothing for it.
         for resource in ('network-object', 'network-group', 'service-object', 'service-group', 'permission-object', 'permission-group', 'remote-access', 'internet-access', 'ai-access', 'ai-identity'):
-            for name in ('owned name with spaces', ''):
-                script = 'frpctl_read() { printf "%s" "$ANSWER"; }; ' + READ_HELPERS + ' frpctl_dispatch() { printf "ARG:<%s>\\n" "$@"; };\n' + shell_function('frpctl_nav_dispatch_command') + '\nfrpctl_nav_dispatch_command "$COMMAND"'
-                result = subprocess.run(['bash', '-c', script], env=dict(os.environ, ANSWER=name, COMMAND='set '+resource), capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                if name:
-                    self.assertIn('ARG:<'+name+'>', result.stdout)
-                    self.assertEqual(result.stdout.count('ARG:'), 3)
-                else:
-                    self.assertIn('No changes were applied', result.stdout)
-                    self.assertNotIn('ARG:', result.stdout)
+            script = 'frpctl_read() { echo ASKED >&2; return 1; }; ' + READ_HELPERS + ' frpctl_dispatch() { printf "ARG:<%s>\\n" "$@"; };\n' + shell_function('frpctl_nav_dispatch_command') + '\nfrpctl_nav_dispatch_command "$COMMAND"'
+            result = subprocess.run(['bash', '-c', script], env=dict(os.environ, COMMAND='set '+resource), capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, 'ARG:<set>\nARG:<%s>\n' % resource, ''))
 
     def test_invalid_archive_preflight_fails_before_confirmation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -88,14 +82,21 @@ frpctl_lib_candidate() { printf '%s/%s' "$LIB" "$1"; }
             self.assertIn('restore preflight failed', result.stderr)
             self.assertNotIn('Continue with restore?', result.stdout+result.stderr)
 
-    def test_rule_create_menu_never_dispatches_enforcement_names(self):
-        for resource in ('remote-access','internet-access','ai-access'):
-            for name in ('enabled','disabled','ENABLED',' disabled '):
-                script='frpctl_read() { printf "%s" "$ANSWER"; }; ' + READ_HELPERS + ' frpctl_dispatch() { printf "DISPATCHED"; };\n'+shell_function('frpctl_nav_dispatch_command')+'\nfrpctl_nav_dispatch_command "$COMMAND"'
-                result=subprocess.run(['bash','-c',script],env=dict(os.environ,ANSWER=name,COMMAND='set '+resource),capture_output=True,text=True)
-                self.assertEqual(result.returncode,1)
-                self.assertNotIn('DISPATCHED',result.stdout)
-                self.assertIn('No changes were applied',result.stderr)
+    def test_a_new_rule_never_gets_the_name_of_an_enforcement_word(self):
+        import drlink_v24_wizard as wizard
+        import drlink_ai_access_setup as access
+        plane=mock.MagicMock()
+        plane.conn.execute.return_value.fetchone.return_value=None
+        for name in ('enabled','disabled','ENABLED',' disabled ','policy'):
+            for resource in ('remote-access','internet-access'):
+                io=wizard.ScriptedIO([name,'office'])
+                with mock.patch.object(wizard,'_stored_names',return_value=[]):
+                    self.assertEqual(wizard._name_step(None,io,resource),'office')
+                self.assertIn('ERROR:',''.join(io.out))
+                self.assertNotIn('No changes were applied',''.join(io.out))
+            io=wizard.ScriptedIO([name,'office'])
+            self.assertEqual(access._new_rule_name_step(plane,io,'present'),'office')
+            self.assertIn('ERROR:',''.join(io.out))
 
     def test_agent_bad_scope_advertises_only_runtime(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -106,26 +107,19 @@ frpctl_lib_candidate() { printf '%s/%s' "$LIB" "$1"; }
             self.assertIn('Scopes: runtime',result.stderr)
             self.assertNotIn('Scopes: control-plane',result.stderr)
 
-    def test_agent_guided_create_empty_name_cancels_like_server(self):
+    def test_agent_guided_create_cancels_like_server(self):
         # User-visible Server and Agent guided Create must give the same
-        # non-mutating empty-name cancellation guidance (U-013/O-015).
-        for answer in ('', '   '):
-            script = (
-                'frpctl_read() { printf "%s" "$ANSWER"; }; ' + READ_HELPERS + ' '
-                'frpctl_dispatch() { printf "DISPATCHED"; };\n'
-                + shell_function('frpctl_nav_prompt_id')
-                + shell_function('frpctl_nav_workflow')
-                + '\nfrpctl_nav_workflow create_remote_service'
-            )
-            result = subprocess.run(
-                ['bash', '-c', script],
-                env=dict(os.environ, ANSWER=answer), capture_output=True, text=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn('Cancelled.', result.stdout)
-            self.assertIn('No changes were applied.', result.stdout)
-            self.assertNotIn('DISPATCHED', result.stdout)
-            self.assertNotIn('ERROR: value is required', result.stderr)
+        # non-mutating cancellation guidance (U-013/O-015).
+        import contextlib, io as streams
+        import drlink_v24_wizard as wizard
+        for resource in ('network-object', 'remote-service'):
+            out = streams.StringIO()
+            plane = mock.MagicMock()
+            plane.current_revision.return_value = 1
+            with mock.patch.object(wizard, '_stored_names', return_value=[]), contextlib.redirect_stdout(out), \
+                    mock.patch.object(wizard, '_WIZARD_IO', wizard.ScriptedIO(['', '0'])):
+                self.assertEqual(wizard.run_wizard(plane, resource, None), 0)
+            self.assertIn('No changes were applied.', out.getvalue())
 
     def test_server_verification_reconciliation_must_not_force_healthy_frpc_restart(self):
         import drlink_agent_lifecycle as lifecycle

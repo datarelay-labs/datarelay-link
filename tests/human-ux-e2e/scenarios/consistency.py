@@ -1,6 +1,8 @@
 """Consistency scenarios HUX-CONS-001..008."""
 from __future__ import annotations
 
+import re
+
 from framework.assertions import expect_contains, expect_true
 from framework.command_validator import validate_output_guidance, validate_remediation_block
 from framework.consistency import (
@@ -159,11 +161,12 @@ def hux_cons_005(env: ScenarioEnv) -> None:
     s = CliSession(root=h.agent_root, context=ExecutionContext.AGENT_HOST, recorder=env.recorder)
     status = s.run("show", "status")
     diag = s.run("system", "diagnostics")
-    overall = "FAIL" if "FAIL" in diag.combined.split("overall", 1)[-1][:80] else "PASS"
-    if "healthy" in status.combined.lower() and "setup complete" in status.combined.lower():
-        raise_if_findings(
-            assert_success_compatible_with_doctor(status.combined, diag.combined, doctor_overall=overall)
-        )
+    # Exit code 1 of system diagnostics is its FAIL.
+    overall = "PASS" if diag.rc == 0 else "FAIL"
+    claims = [line for line in status.combined.splitlines()
+              if re.match(r"\s*(Agent Runtime|Server)\s*:\s*(Healthy|Running|Active|Connected)\b", line, re.I)]
+    env.recorder.note("diagnostics=%s; status claims=%s" % (overall, claims))
+    raise_if_findings(assert_success_compatible_with_doctor("\n".join(claims), diag.combined, doctor_overall=overall))
 
 
 @scenario(
@@ -195,8 +198,8 @@ def hux_cons_006(env: ScenarioEnv) -> None:
         release_channel = "development"
         source_ref = "c2d1792dd5f75a1a69b56ae749633262eff2f4e5"
         source_head = "c2d1792dd5f75a1a69b56ae749633262eff2f4e5"
-        frp_version = "0.71.0"
-        pinned_frp = "0.71.0"
+        frp_version = "0.72.1"
+        pinned_frp = "0.72.1"
         bundle_sha256 = "not applicable"
         display = {}
         checks = [
@@ -242,9 +245,9 @@ def hux_cons_007(env: ScenarioEnv) -> None:
         expected_port=42022,
     )
     raise_if_findings(findings)
-    # Source contract for optional username
-    src = (env.repo / "lib" / "frp-client-common.sh").read_text(encoding="utf-8")
-    expect_contains(src, "or '<username>'")
+    from drlink_v24_cli import _connection_display
+
+    expect_true(_connection_display("remote.xdr.ooo", 42022, "ssh") + "\n" == sample, "the product prints another hint")
 
 
 @scenario(
@@ -260,6 +263,6 @@ def hux_cons_008(env: ScenarioEnv) -> None:
     import frp_zero_touch as zt
 
     for authority in ("remote.xdr.ooo","203.0.113.10:6099"):
-        cmd=zt.render_entry_command(authority,"A3xK9mP2","linux")
-        expect_true(cmd=="curl -kfsS https://"+authority+"/A3xK9mP2|sudo bash",
+        cmd=zt.render_entry_command(authority,"A3xK9mP2","linux",digest="0"*64)
+        expect_true("https://"+authority+"/A3xK9mP2)" in cmd and "0"*64 in cmd and "-k" not in cmd.split(),
                     "Zero-Touch entry fields changed", evidence=cmd)

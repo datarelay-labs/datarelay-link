@@ -68,7 +68,7 @@ def manifest(channel: str, git_ref: str, source_head: str, version: str = "1.2.3
         {
             "schema_version": 1,
             "project_version": version,
-            "frp_version": "0.71.0",
+            "frp_version": "0.72.1",
             "channel": channel,
             "git_ref": git_ref,
             "source_head": source_head,
@@ -90,7 +90,7 @@ def init_repo(repo: Path, channel: str = "development") -> None:
     write(
         repo,
         "VERSION",
-        "PROJECT_VERSION=1.2.3\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=%s\n" % channel,
+        "PROJECT_VERSION=1.2.3\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=%s\n" % channel,
     )
     write(repo, "lib/product.sh", "echo product\n")
     write(repo, "release-manifest.json", manifest(channel, "0" * 40, "0" * 40))
@@ -301,7 +301,7 @@ def test_stable_and_rc_tags_point_at_provenance_commit() -> None:
         write(
             repo,
             "VERSION",
-            "PROJECT_VERSION=1.2.3\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=stable\n",
+            "PROJECT_VERSION=1.2.3\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=stable\n",
         )
         provenance = stamp(repo, "stable", "v1.2.3", content)
         git(repo, "tag", "v1.2.3", provenance)
@@ -351,7 +351,7 @@ def test_validated_stable_tag_exposes_effective_channel() -> None:
         write(
             repo,
             "VERSION",
-            "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=development\n",
+            "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=development\n",
         )
         git(repo, "add", "-A")
         git(repo, "commit", "-m", "set product version")
@@ -605,21 +605,27 @@ def test_release_qualification_evidence_binding() -> None:
         }
 
     def summary(pass_name: str) -> dict:
+        gates = {
+            "FROZEN_HEAD": head,
+            f"{pass_name}_HEAD": head,
+            "END_HEAD": head,
+            "HEAD_UNCHANGED": "YES",
+            "UPGRADE_NATIVE_AGENT_COHORT": "PASS",
+            "FUNCTIONAL_FULL_MATRIX": "PASS",
+            "MCP_REAL_E2E": "PASS",
+            "SERVER_REBOOT_RECOVERY": "PASS",
+            "ACCESS_FAIL_CLOSED": "PASS",
+            "BACKUP_RESTORE_REAL_FLEET": "PASS",
+            "RUN_ALL": "PASS",
+            pass_name: "PASS",
+        }
+        gates.update({gate: "PASS" for gate in qualification.mandatory_pass_gate_names(ROOT)})
         return {
             "schema_version": 1,
             "pass_name": pass_name,
             "git_head": head,
             "public_mcp_endpoint": "https://drlink.example.com/mcp",
-            "gates": {
-                "FROZEN_HEAD": head,
-                f"{pass_name}_HEAD": head,
-                "END_HEAD": head,
-                "HEAD_UNCHANGED": "YES",
-                "UPGRADE_NATIVE_AGENT_COHORT": "PASS",
-                "FUNCTIONAL_FULL_MATRIX": "PASS",
-                "RUN_ALL": "PASS",
-                pass_name: "PASS",
-            },
+            "gates": gates,
             "evidence_paths": {
                 "summary.txt": True,
                 "matrix.log": True,
@@ -675,6 +681,21 @@ def test_release_qualification_evidence_binding() -> None:
         if ok.returncode != 0 or "QUALIFICATION_EVIDENCE=PASS" not in ok.stdout:
             fail("valid qualification evidence rejected: %s" % ok.stderr)
 
+        for gate in LIVE_GATES:
+            missing_gate = json.loads(json.dumps(evidence))
+            missing_gate["pass1_summary"]["gates"].pop(gate)
+            missing_gate["pass1_summary_sha256"] = digest(missing_gate["pass1_summary"])
+            rejected = check(missing_gate)
+            if rejected.returncode == 0 or ("gate " + gate + " must be PASS") not in rejected.stderr:
+                fail("missing mandatory gate %s was accepted: %s" % (gate, rejected.stderr))
+
+        unknown_gate = json.loads(json.dumps(evidence))
+        unknown_gate["pass1_summary"]["gates"]["MCP_REAL_E2E"] = "SKIPPED"
+        unknown_gate["pass1_summary_sha256"] = digest(unknown_gate["pass1_summary"])
+        rejected = check(unknown_gate)
+        if rejected.returncode == 0 or "gate MCP_REAL_E2E must be PASS" not in rejected.stderr:
+            fail("unknown mandatory gate status was accepted: %s" % rejected.stderr)
+
         mismatched_endpoint = json.loads(json.dumps(evidence))
         mismatched_endpoint["pass2_summary"]["public_mcp_endpoint"] = "https://other.example.com/mcp"
         mismatched_endpoint["pass2_summary_sha256"] = digest(mismatched_endpoint["pass2_summary"])
@@ -683,27 +704,29 @@ def test_release_qualification_evidence_binding() -> None:
             fail("mismatched qualification MCP endpoint was accepted: %s" % rejected.stderr)
 
         # Required native cohort must be present in both bound summaries.
-        for mutation in (
-            lambda d: d.pop("native_agent_upgrade"),
-            lambda d: d["native_agent_upgrade"].update(baseline_version="2.3.0"),
-            lambda d: d["native_agent_upgrade"]["agents"]["windows"].update(installed_before_source_head="0" * 40),
-            lambda d: d["native_agent_upgrade"]["agents"].pop("macos"),
-            lambda d: d["native_agent_upgrade"]["agents"]["windows"]["cases"]["execution_block_recovery"].update(status="NOT_RUN"),
-            lambda d: d["native_agent_upgrade"]["agents"]["linux"]["after"].update(identity="0" * 64),
-            lambda d: d["native_agent_upgrade"]["agents"]["macos"].update(after_boot_sha256="a" * 64),
-            lambda d: d["native_agent_upgrade"]["agents"]["windows"].update(candidate_artifact_sha256="0" * 64),
-            lambda d: d["native_agent_upgrade"].update(execution_mode="FIXTURE"),
-            lambda d: d["native_agent_upgrade"].update(candidate_head="0" * 40),
+        for mutation, reason in (
+            (lambda d: d.pop("native_agent_upgrade"), "native Agent upgrade"),
+            (lambda d: d["native_agent_upgrade"].update(baseline_version="2.3.0"), "baseline_version"),
+            (lambda d: d["native_agent_upgrade"]["agents"]["windows"].update(installed_before_source_head="0" * 40), "windows: installed_before_source_head mismatch"),
+            (lambda d: d["native_agent_upgrade"]["agents"].pop("macos"), "requires linux, windows, macos receipts"),
+            (lambda d: d["native_agent_upgrade"]["agents"]["windows"]["cases"]["execution_block_recovery"].update(status="NOT_RUN"), "windows"),
+            (lambda d: d["native_agent_upgrade"]["agents"]["linux"]["after"].update(identity="0" * 64), "linux: identity not preserved"),
+            (lambda d: d["native_agent_upgrade"]["agents"]["macos"].update(after_boot_sha256="a" * 64), "macos: real reboot evidence required"),
+            (lambda d: d["native_agent_upgrade"]["agents"]["windows"].update(candidate_artifact_sha256="0" * 64), "windows: candidate_artifact_sha256 mismatch"),
+            (lambda d: d["native_agent_upgrade"].update(execution_mode="FIXTURE"), "execution_mode"),
+            (lambda d: d["native_agent_upgrade"].update(candidate_head="0" * 40), "candidate_head"),
         ):
+            # The same change in both passes: a difference between them is refused for another reason.
             bad = json.loads(json.dumps(evidence))
-            target = bad["pass2_summary"]
-            mutation(target)
-            target["native_agent_upgrade_sha256"] = hashlib.sha256(
-                qualification.canonical_json_bytes(target.get("native_agent_upgrade"))).hexdigest()
-            bad["pass2_summary_sha256"] = digest(target)
+            for part in ("pass1_summary", "pass2_summary"):
+                target = bad[part]
+                mutation(target)
+                target["native_agent_upgrade_sha256"] = hashlib.sha256(
+                    qualification.canonical_json_bytes(target.get("native_agent_upgrade"))).hexdigest()
+                bad[part + "_sha256"] = digest(target)
             rejected = check(bad)
-            if rejected.returncode == 0:
-                fail("invalid native Agent cohort was accepted")
+            if rejected.returncode == 0 or reason not in rejected.stderr:
+                fail("invalid native Agent cohort was not refused for %r: %s" % (reason, rejected.stderr))
         # Local gate verifies actual retained receipt file bytes.
         for agent in cohort["agents"].values():
             for receipt in agent["cases"].values():
@@ -740,6 +763,34 @@ def test_release_qualification_evidence_binding() -> None:
     print("PASS RELEASE_QUALIFICATION_EVIDENCE_BINDING")
 
 
+LIVE_GATES = ("MCP_REAL_E2E", "FUNCTIONAL_FULL_MATRIX", "SERVER_REBOOT_RECOVERY",
+              "ACCESS_FAIL_CLOSED", "BACKUP_RESTORE_REAL_FLEET")
+
+
+def test_qualification_requires_every_live_gate() -> None:
+    spec = importlib.util.spec_from_file_location("qualification_gate_contract", QUALIFICATION_SCRIPT)
+    qualification = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(qualification)
+    head = "a" * 40
+    gates = {"FROZEN_HEAD": head, "PASS1_HEAD": head, "END_HEAD": head,
+             "HEAD_UNCHANGED": "YES", "UPGRADE_NATIVE_AGENT_COHORT": "PASS", "PASS1": "PASS"}
+    summary = {"schema_version": 1, "pass_name": "PASS1", "git_head": head,
+               "final_status": "PASS", "public_mcp_endpoint": "https://drlink.example.com/mcp",
+               "gates": gates, "evidence_paths": {"summary.txt": True, "matrix.log": True}}
+    errors = qualification.validate_summary(summary, "PASS1", head,
+                                            "https://drlink.example.com/mcp", ROOT)
+    for gate in LIVE_GATES:
+        if not any("gate %s must be PASS" % gate in error for error in errors):
+            fail("missing mandatory gate %s was accepted" % gate)
+    summary["gates"].update({gate: "PASS" for gate in LIVE_GATES})
+    summary["gates"]["MCP_REAL_E2E"] = "SKIPPED"
+    errors = qualification.validate_summary(summary, "PASS1", head,
+                                            "https://drlink.example.com/mcp", ROOT)
+    if not any("gate MCP_REAL_E2E must be PASS" in error for error in errors):
+        fail("unknown qualification gate value was accepted")
+    print("PASS QUALIFICATION_REQUIRES_ALL_LIVE_GATES")
+
+
 def test_self_reference_is_rejected() -> None:
     head = "a" * 40
     parent = "b" * 40
@@ -770,6 +821,7 @@ def test_self_reference_is_rejected() -> None:
 
 
 def main() -> int:
+    test_qualification_requires_every_live_gate()
     test_workflow_uses_checker()
     test_development_provenance_commit()
     test_rejects_product_diff_and_mutable_ref()

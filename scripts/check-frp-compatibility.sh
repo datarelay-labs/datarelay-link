@@ -73,9 +73,9 @@ trusted_digest_for() {
       fi
       ;;
   esac
-  if [[ -f "$STAGE/frp_sha256_checksums" ]]; then
+  if [[ -f "$STAGE/frp_sha256_checksums.txt" ]]; then
     awk -v n="$name" '$2 == n { print $1; found=1 } END { exit found ? 0 : 1 }' \
-      "$STAGE/frp_sha256_checksums" && return 0
+      "$STAGE/frp_sha256_checksums.txt" && return 0
   fi
   if [[ "$CANDIDATE" == "$FRP_VERSION" ]]; then
     case "$arch" in
@@ -116,9 +116,9 @@ else
   # Official checksum file is the preferred trusted digest source for a new
   # candidate (not yet pinned in VERSION).
   curl -fL --retry 3 --connect-timeout 10 --max-time 60 \
-    -o "$STAGE/frp_sha256_checksums" \
-    "$BASE_URL/frp_sha256_checksums" \
-    || fail_closed "official frp_sha256_checksums download failed"
+    -o "$STAGE/frp_sha256_checksums.txt" \
+    "$BASE_URL/frp_sha256_checksums.txt" \
+    || fail_closed "official frp_sha256_checksums.txt download failed"
   download "frp_${CANDIDATE}_linux_amd64.tar.gz"
   download "frp_${CANDIDATE}_linux_arm64.tar.gz"
 fi

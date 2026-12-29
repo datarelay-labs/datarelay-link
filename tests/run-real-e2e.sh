@@ -8,6 +8,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="${FRP_E2E_PROFILE:-baseline-linux}"
 # shellcheck source=lib/require-release-target.sh
 source "$ROOT/tests/lib/require-release-target.sh"
+source "$ROOT/tests/lib/zero_touch_input.sh"
 frp_require_release_target || exit 1
 SERVER_ALIAS="$FRP_E2E_SERVER_ALIAS"
 CLIENT_ALIAS="${FRP_E2E_CLIENT_ALIAS:-}"
@@ -428,7 +429,7 @@ cleanup_http_fixture() {
   if [[ "${HTTP_FIXTURE_STARTED:-0}" == 1 ]]; then
     # Only the PIDs and native fixture directory created by this scenario.
     # A failed teardown remains a concrete failure, not a fabricated PASS.
-    run_client fixture-cleanup "set -e; d='$HTTP_FIXTURE_DIR'; for f in \"\$d\"/*.pid; do [ -f \"\$f\" ] || continue; p=\$(cat \"\$f\"); case \"\$p\" in *[!0-9]*|'') exit 1;; esac; if kill -0 \"\$p\" 2>/dev/null; then ps -p \"\$p\" -o args= | grep -F -- \"\$d/\" >/dev/null || exit 1; kill \"\$p\"; for i in 1 2 3 4 5; do kill -0 \"\$p\" 2>/dev/null || break; sleep 1; done; if kill -0 \"\$p\" 2>/dev/null; then ps -p \"\$p\" -o stat= | grep -q '^Z' || exit 1; fi; fi; done; rm -rf -- \"\$d\"; test ! -e \"\$d\"" || return 1
+    run_client fixture-cleanup "set -e; d='$HTTP_FIXTURE_DIR'; if [ -f \"\$d/tls/tls.pid\" ]; then sudo kill \$(cat \"\$d/tls/tls.pid\") 2>/dev/null || true; sleep 1; fi; for f in \"\$d\"/*.pid; do [ -f \"\$f\" ] || continue; p=\$(cat \"\$f\"); case \"\$p\" in *[!0-9]*|'') exit 1;; esac; if kill -0 \"\$p\" 2>/dev/null; then ps -p \"\$p\" -o args= | grep -F -- \"\$d/\" >/dev/null || exit 1; kill \"\$p\"; for i in 1 2 3 4 5; do kill -0 \"\$p\" 2>/dev/null || break; sleep 1; done; if kill -0 \"\$p\" 2>/dev/null; then ps -p \"\$p\" -o stat= | grep -q '^Z' || exit 1; fi; fi; done; rm -rf -- \"\$d\"; test ! -e \"\$d\"" || return 1
     HTTP_FIXTURE_STARTED=0
   fi
   return 0
@@ -457,20 +458,31 @@ server_install_env() {
   local env=(
     "FRP_PUBLIC_IP=$SERVER_IP"
     "FRP_INTERNAL_IP=$SERVER_IP"
-    "FRP_DEPLOYMENT_MODE=direct"
-    "FRP_CONTROL_PUBLIC_PORT=443"
-    "FRP_CONTROL_LISTEN_PORT=443"
-    "FRP_ALLOCATOR_PUBLIC_PORT=6099"
-    "FRP_ALLOCATOR_LISTEN_PORT=6099"
+    "FRP_DEPLOYMENT_MODE=${FRP_E2E_DEPLOYMENT_MODE:-direct}"
     "FRP_PORT_START=6000"
     "FRP_PORT_END=6098"
-    "FRP_ALLOCATOR_PUBLIC_URL=https://$SERVER_IP:6099/enroll"
     "FRP_CLIENT_INSTALLER_URL=https://raw.githubusercontent.com/datarelay-labs/datarelay-link/${INSTALLER_SHA:-$HEAD_SHA}/dist/bootstrap-client.sh"
   )
+  if [[ "${FRP_E2E_DEPLOYMENT_MODE:-direct}" == single443 ]]; then
+    # single443 owns shared TCP/443 with the project frontend; control and allocator
+    # ports come from the installer defaults, and the mode switch is explicit.
+    env+=("FRP_CONFIRM_MODE_SWITCH=yes")
+  else
+    env+=("FRP_CONTROL_PUBLIC_PORT=443" "FRP_CONTROL_LISTEN_PORT=443"
+      "FRP_ALLOCATOR_PUBLIC_PORT=6099" "FRP_ALLOCATOR_LISTEN_PORT=6099"
+      "FRP_ALLOCATOR_PUBLIC_URL=https://$SERVER_IP:6099/enroll")
+  fi
   if [[ -n "$PUBLIC_HOSTNAME" ]]; then
     env+=("FRP_PUBLIC_HOSTNAME=$PUBLIC_HOSTNAME")
   fi
   printf '%s ' "${env[@]}"
+}
+
+# A new Server lets nobody in until an Access Rule allows it, and the guided enrollment asks who may connect.
+# This run tests the connections, so it opens Remote Access with the public command first. The enrollment does
+# not ask then. run-access-control-e2e.sh tests the Rules themselves.
+open_remote_access() {
+  run_server 06b-remote-access-open "printf 'y\\n' | sudo /usr/local/bin/drlink set remote-access enforcement bypass; sudo /usr/local/bin/drlink show remote-access | tee /tmp/real-e2e-remote-access.txt; grep -qi 'bypass' /tmp/real-e2e-remote-access.txt"
 }
 
 create_zero_touch() {
@@ -479,7 +491,7 @@ create_zero_touch() {
   start="$(date +%s)"
   set +e
   # Public guided Zero-Touch onboarding:
-  #   set enrollment zero-touch → platform → name → note → customer proxy (blank = Direct) → SSH only → port
+  #   set enrollment zero-touch → platform → name → note → customer proxy (blank = Direct) → lifetime → SSH → port → Apply
   # Platform: 1=Linux, 3=macOS (same bash installer path).
   case "$PLATFORM_KIND" in
     macos) platform_choice=3 ;;
@@ -487,19 +499,19 @@ create_zero_touch() {
   esac
   # Guided create under sudo use_pty cannot consume a pipe. Deliver answers via
   # FRP_CTL_TEST_INPUT using base64 so remote /bin/sh does not mangle newlines.
-  payload="$(printf '%s\n' "$platform_choice" "$CLIENT_LABEL" "$note_text" '' '1' '22' | base64 -w0 2>/dev/null || printf '%s\n' "$platform_choice" "$CLIENT_LABEL" "$note_text" '' '1' '22' | base64)"
+  payload="$(zero_touch_wizard_payload "$platform_choice" "$CLIENT_LABEL" "$note_text")"
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" \
     "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
     >"$out" 2>&1
   rc=$?
   set -uo pipefail
   if [[ "$rc" -eq 0 ]]; then
-    python3 - "$out" "$cmd_out" <<'PY'
-import re, sys
+    PYTHONPATH="$ROOT/tests/lib" python3 - "$out" "$cmd_out" <<'PY'
+import sys, entry_command
 text = open(sys.argv[1], encoding="utf-8").read()
 # Only the fixed owner-approved entry fields.
 commands = [line for line in text.splitlines()
-            if re.fullmatch(r"curl -kfsS https://[^/\s]+/[A-Za-z0-9_-]{8}\|sudo bash",line)]
+            if entry_command.parse(line)]
 if len(commands) != 1:
     raise SystemExit("missing or ambiguous current Zero-Touch command")
 open(sys.argv[2], "w", encoding="utf-8").write(commands[0] + "\n")
@@ -521,8 +533,8 @@ create_zero_touch_windows() {
   local start rc=0 payload
   start="$(date +%s)"
   set +e
-  # Windows Zero-Touch SSH: set enrollment zero-touch → Windows → name → note → customer proxy (blank = Direct) → SSH only → port
-  payload="$(printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '2' '22' | base64 -w0 2>/dev/null || printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '2' '22' | base64)"
+  # Windows Zero-Touch SSH: set enrollment zero-touch → Windows → name → note → customer proxy (blank = Direct) → lifetime → SSH → port → Apply
+  payload="$(zero_touch_wizard_payload 2 "$CLIENT_LABEL" "$note_text")"
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" \
     "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
     >"$out" 2>&1
@@ -615,6 +627,14 @@ verify_qualified_installer_urls() {
   run_server qualified-installer-sources "sudo /usr/local/bin/drlink system status | tee /dev/stderr | grep -q '/artifacts/agent/bootstrap-client.sh' && sudo /usr/local/bin/drlink system status | grep -q '/artifacts/agent/bootstrap-client.ps1'"
 }
 
+windows_uninstall_release() {
+  run_client 52-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"foreach(\$i in 1..36){ \$o = (& 'C:\\ProgramData\\drlink\\tools\\drlink.cmd' system uninstall --yes 2>&1 | Out-String); Write-Output \$o; if(\$o -notmatch 'already running'){ break }; Start-Sleep 10 }; 1..30 | ForEach-Object { if (Test-Path 'C:\\ProgramData\\drlink') { Start-Sleep 1 } }; if (Test-Path 'C:\\ProgramData\\drlink') { exit 1 }; Write-Output UNINSTALL_OK\"" || { fail_stop; return 1; }
+  # Local uninstall preserves server reservations by design; release so matrix fleet
+  # DNS does not probe a dead Windows proxy after the profile completes.
+  run_server 53-release-client "printf 'y\n' | sudo /usr/local/bin/drlink unset managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
+  return 0
+}
+
 scenario_windows_full() {
   # Minimal Real E2E for Windows client: enroll + published SSH + uninstall.
   # Full Linux service/reboot/backup matrix is not portable to Windows OpenSSH/cmd.
@@ -630,6 +650,7 @@ scenario_windows_full() {
   record 05-server-install SKIP 0 0
   MATRIX_INSTALL=PASS
 
+  open_remote_access || { fail_stop; return 1; }
   create_zero_touch_windows "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch.enc" 07-zero-touch-create "automated-real-e2e-$PROFILE" || { fail_stop; return 1; }
   local enc
   enc="$(tr -d '\n\r' <"$OUT_DIR/07-zero-touch.enc")"
@@ -652,11 +673,138 @@ scenario_windows_full() {
     MATRIX_UNINSTALL=SKIP
     return 0
   fi
-  run_client 52-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:\\ProgramData\\drlink\\tools\\drlink.cmd' system uninstall --yes; 1..30 | ForEach-Object { if (Test-Path 'C:\\ProgramData\\drlink') { Start-Sleep 1 } }; if (Test-Path 'C:\\ProgramData\\drlink') { exit 1 }; Write-Output UNINSTALL_OK\"" || { fail_stop; return 1; }
-  # Local uninstall preserves server reservations by design; release so matrix fleet
-  # DNS does not probe a dead Windows proxy after the profile completes.
-  run_server 53-release-client "printf 'y\n' | sudo /usr/local/bin/drlink unset managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
+  windows_uninstall_release || return 1
   MATRIX_UNINSTALL=PASS
+}
+
+# Windows recovery: the enrolled Agent must survive its own process being killed, its
+# autostart task being restarted, a Server restart and a full OS reboot, with the
+# published SSH endpoint answering again after each. The reverse test tunnel
+# (FRPE2EReverseSSH) is owned by the host and is never touched.
+WIN_RECOVER_REBOOT_TIMEOUT="${FRP_E2E_WIN_REBOOT_TIMEOUT:-900}"
+
+# The recovery script is too long for one Windows command line once encoded, so it is
+# streamed to the host's temp directory and run with -File.
+WIN_REC_REMOTE='%TEMP%\drlink-e2e-recovery.ps1'
+
+win_ps_upload() {
+  # A just-rebooted host can accept the connection and then never deliver stdin EOF; a bounded
+  # call lets the caller retry instead of hanging the whole scenario.
+  timeout 90 ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" 'powershell.exe -NoProfile -NonInteractive -Command "[IO.File]::WriteAllText($env:TEMP + \"\drlink-e2e-recovery.ps1\", [Console]::In.ReadToEnd())"' \
+    <"$ROOT/tests/lib/real_e2e_windows_recovery.ps1"
+}
+
+win_ps() {
+  local label="$1" action="$2"
+  win_ps_upload >"$OUT_DIR/$label-upload.log" 2>&1 || { record "$label" FAIL 1 0; note "FAIL_CMD=$label upload"; return 1; }
+  run_client "$label" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $WIN_REC_REMOTE -Action $action"
+}
+
+win_ps_raw() {
+  local label="$1" action="$2"
+  win_ps_upload >/dev/null 2>&1 || return 1
+  timeout 120 ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $WIN_REC_REMOTE -Action $action" 2>/dev/null | tr -d '\r'
+}
+
+windows_reboot_cycle() {
+  local before after start now ok=0
+  win_ps winrec-r4-boot-before boot-id || return 1
+  before="$(grep -ao 'BOOT_ID=[0-9T:.+-]*' "$OUT_DIR/winrec-r4-boot-before.log" | head -1)"
+  [[ -n "$before" ]] || { record winrec-r4-boot-before-parse FAIL 1 0; return 1; }
+  win_ps winrec-r4-reboot reboot || return 1
+  start="$(date +%s)"
+  sleep 20
+  while :; do
+    if ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" hostname >/dev/null 2>&1; then
+      after="$(win_ps_raw winrec-r4-boot-poll boot-id | grep -ao 'BOOT_ID=[0-9T:.+-]*' | head -1)"
+      if [[ -n "$after" && "$after" != "$before" ]]; then ok=1; break; fi
+    fi
+    now="$(date +%s)"
+    (( now - start >= WIN_RECOVER_REBOOT_TIMEOUT )) && break
+    sleep 10
+  done
+  now="$(date +%s)"
+  if (( ok )); then
+    record winrec-r4-host-back-new-boot PASS 0 "$((now - start))"
+  else
+    record winrec-r4-host-back-new-boot FAIL 1 "$((now - start))"
+    note "WINDOWS_REBOOT_RECOVERY=FAIL host did not return with a new boot id within ${WIN_RECOVER_REBOOT_TIMEOUT}s"
+    return 1
+  fi
+  # the Agent must come back by itself (autostart/lifecycle); no manual start
+  start="$(date +%s)"; ok=0
+  while :; do
+    if win_ps_raw winrec-r4-state-poll state | grep -aq WINDOWS_AGENT_STATE_OK; then ok=1; break; fi
+    now="$(date +%s)"
+    (( now - start >= 300 )) && break
+    sleep 10
+  done
+  now="$(date +%s)"
+  if (( ok )); then record winrec-r4-agent-recovered PASS 0 "$((now - start))"
+  else record winrec-r4-agent-recovered FAIL 1 "$((now - start))"; return 1; fi
+  wait_external_ssh winrec-r4-external-ssh 60 5 || return 1
+  return 0
+}
+
+scenario_windows_recovery() {
+  local keep="$SKIP_UNINSTALL" WINDOWS_SUPERVISION=PASS
+  # A previous run that kept the client enrolled leaves a Server reservation; a local
+  # uninstall keeps it by design and the next bootstrap ticket is refused. Release only the
+  # reservation named for this profile.
+  run_server winrec-pre-release "id=\$(sudo /usr/local/bin/drlink show managed-hosts | awk '\$2==\"real-e2e-$PROFILE\"{print \$1}'); if [ -n \"\$id\" ]; then printf 'y\\n' | sudo /usr/local/bin/drlink unset managed-host \"\$id\"; else echo NO_PREVIOUS_RESERVATION; fi" || { fail_stop; return 1; }
+  SKIP_UNINSTALL=1
+  scenario_windows_full || { SKIP_UNINSTALL="$keep"; return 1; }
+  SKIP_UNINSTALL="$keep"
+  # Right after install/enroll the Agent may still be applying the first published configuration
+  # (a deliberate frpc restart ~30 s later). Let it settle before the recorded state check; the
+  # check itself stays strict.
+  for _settle in $(seq 1 24); do
+    win_ps_raw winrec-00-settle-poll state | grep -aq WINDOWS_AGENT_STATE_OK && break
+    sleep 5
+  done
+  win_ps winrec-00-state state || { fail_stop; return 1; }
+  wait_external_ssh winrec-00-external-ssh || { fail_stop; return 1; }
+
+  # r1: Agent process killed (not paused). The lifecycle worker supervises frpc and must
+  # restart it without manual action; a missing respawn is a FAIL.
+  win_ps winrec-r1-kill-agent kill-agent || { fail_stop; return 1; }
+  grep -aq AGENT_RESPAWNED_BY_SUPERVISOR "$OUT_DIR/winrec-r1-kill-agent.log" || { fail_stop; return 1; }
+  note "WINDOWS_AGENT_PROCESS_SUPERVISION=PASS killed Agent respawned without manual action"
+  wait_external_ssh winrec-r1-external-ssh 40 3 || { fail_stop; return 1; }
+  win_ps winrec-r1-state state || { fail_stop; return 1; }
+
+  # r2: Agent (re)started through its autostart task
+  win_ps winrec-r2-restart-task restart-task || { fail_stop; return 1; }
+  wait_external_ssh winrec-r2-external-ssh 40 3 || { fail_stop; return 1; }
+  win_ps winrec-r2-state state || { fail_stop; return 1; }
+
+  # r3: Server restart -> the Agent reconnects and the endpoint answers again
+  run_server winrec-r3-server-restart "sudo systemctl restart drlink-server && sleep 2 && systemctl is-active drlink-server" || { fail_stop; return 1; }
+  wait_external_ssh winrec-r3-external-ssh 60 3 || { fail_stop; return 1; }
+  win_ps winrec-r3-state state || { fail_stop; return 1; }
+
+  # r4: full OS reboot. Opt-in only: the host's own reverse test tunnel must come back too,
+  # so a reboot is requested explicitly with FRP_E2E_WIN_REBOOT=1.
+  if [[ "${FRP_E2E_WIN_REBOOT:-0}" == "1" ]]; then
+    windows_reboot_cycle || { fail_stop; return 1; }
+    win_ps winrec-r4-state state || { fail_stop; return 1; }
+    note "WINDOWS_RECOVERY=PASS autostart-task restart, server restart and OS reboot each recovered the published SSH endpoint; process supervision=$WINDOWS_SUPERVISION"
+    MATRIX_REBOOT=PASS
+  else
+    record winrec-r4-os-reboot SKIP 0 0
+    note "WINDOWS_OS_REBOOT=NOT_RUN set FRP_E2E_WIN_REBOOT=1 to reboot the Windows host"
+    note "WINDOWS_RECOVERY=PASS autostart-task restart and server restart recovered the published SSH endpoint; OS reboot NOT_RUN; process supervision=$WINDOWS_SUPERVISION"
+    MATRIX_REBOOT=SKIP
+  fi
+
+  if [[ "$SKIP_UNINSTALL" == "1" ]]; then
+    note "SKIP_UNINSTALL=1 keeping Windows client enrolled for live fleet"
+    MATRIX_UNINSTALL=SKIP
+    return 0
+  fi
+  windows_uninstall_release || { fail_stop; return 1; }
+  MATRIX_UNINSTALL=PASS
+  return 0
 }
 
 scenario_macos_full() {
@@ -671,6 +819,7 @@ scenario_macos_full() {
   record 05-server-install SKIP 0 0
   MATRIX_INSTALL=PASS
 
+  open_remote_access || { fail_stop; return 1; }
   create_zero_touch "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch-command.sh" 07-zero-touch-create "automated-real-e2e-$PROFILE" || { fail_stop; return 1; }
   run_local 08-zero-touch-run bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'bash -s' < '$OUT_DIR/07-zero-touch-command.sh'" || { fail_stop; return 1; }
   redact "$OUT_DIR/08-zero-touch-run.log"
@@ -772,6 +921,7 @@ scenario_install() {
   verify_qualified_installer_urls || { fail_stop; return 1; }
   MATRIX_INSTALL=PASS
 
+  open_remote_access || { fail_stop; return 1; }
   create_zero_touch "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch-command.sh" 07-zero-touch-create "automated-real-e2e-$PROFILE" || { fail_stop; return 1; }
   run_local 08-zero-touch-run bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'bash -s' < '$OUT_DIR/07-zero-touch-command.sh'" || { fail_stop; return 1; }
   redact "$OUT_DIR/08-zero-touch-run.log"
@@ -782,7 +932,7 @@ scenario_install() {
 }
 
 scenario_services() {
-  local service_object="real-e2e-http"
+  local service_object="real-e2e-http-$PROFILE"  # one for each host: the others keep theirs
   local remote_service="web"
 
   HTTP_FIXTURE_DIR="/tmp/drlink-real-e2e-$RUN_ID"; HTTP_FIXTURE_STARTED=1
@@ -805,7 +955,7 @@ scenario_services() {
 
   # Edit the referenced Service Object, synchronize catalog, and re-apply the
   # same Remote Service. Endpoint allocation must stay coherent.
-  run_server 13-http-object-edit "sudo /usr/local/bin/drlink set service-object '$service_object' port 18081 && sudo /usr/local/bin/drlink show service-object '$service_object'" || { fail_stop; return 1; }
+  run_server 13-http-object-edit "sudo /usr/local/bin/drlink set service-object '$service_object' port 18081 --yes && sudo /usr/local/bin/drlink show service-object '$service_object'" || { fail_stop; return 1; }
   run_client 13b-http-sync "sudo /usr/local/bin/drlink system synchronize" || { fail_stop; return 1; }
   run_client 13c-http-edit "sudo /usr/local/bin/drlink set remote-service '$remote_service' service '$service_object' enabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || { fail_stop; return 1; }
   run_server 14-http-external-edited "curl -fsS 'http://127.0.0.1:$http_port' | grep -q web-b" || { fail_stop; return 1; }
@@ -879,13 +1029,14 @@ scenario_backup_repeat() {
   local marker="real-e2e-restore-marker"
   for i in $(seq 1 "$BACKUP_REPEAT"); do
     run_server "39-backup-clean-$i" "printf 'y\n' | sudo /usr/local/bin/drlink unset network-object '$marker' >/dev/null 2>&1 || true" || { fail_stop; return 1; }
-    run_server "40-backup-$i" "sudo /usr/local/bin/drlink system backup /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz" || { fail_stop; return 1; }
+    run_server "40-backup-$i" "sudo rm -f /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz; sudo /usr/local/bin/drlink system backup /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz" || { fail_stop; return 1; }
 
     # Mutate canonical v2.4 control-plane state after the backup. A successful
     # restore must remove this post-backup marker while preserving the Managed Host.
     run_server "41-mutate-$i" "sudo /usr/local/bin/drlink set network-object '$marker' type ip value 198.51.100.10 && sudo /usr/local/bin/drlink show network-object '$marker'" || { fail_stop; return 1; }
-    run_local "42-restore-$i" bash -lc "cat '$ROOT/tools/frp-restore' | ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo tee /tmp/frp-restore >/dev/null && sudo chmod 755 /tmp/frp-restore'; cat '$ROOT/tools/frp-backup' | ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo tee /tmp/frp-backup >/dev/null && sudo chmod 755 /tmp/frp-backup'; ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo python3 /tmp/frp-restore /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz'" || { fail_stop; return 1; }
-    run_server "43-restore-verify-$i" "! sudo /usr/local/bin/drlink show network-object '$marker' >/tmp/restore-marker.txt 2>&1; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; echo ====; sudo /usr/local/bin/drlink system diagnostics; echo ====; sudo test ! -f /var/lib/drlink/server-update-pending.json && sudo test ! -f /var/lib/drlink/client-update-pending.json && echo PENDING_MARKER_CLEARED=YES; echo ====; sudo python3 -c \"import json; c=json.load(open('/etc/drlink/config.json')); print('public_hostname='+str(c.get('public_hostname') or ''))\"" || { fail_stop; return 1; }
+    # The restore of the installed product, not a copy without the modules beside it.
+    run_server "42-restore-$i" "sudo python3 /usr/local/lib/drlink/frp-restore --yes --withdraw-execution /var/lib/drlink/backups/real-e2e-backup-$i.tar.gz" || { fail_stop; return 1; }
+    run_server "43-restore-verify-$i" "set -euo pipefail; marker_rc=0; sudo /usr/local/bin/drlink show network-object '$marker' >/tmp/restore-marker.txt 2>&1 || marker_rc=\$?; test \"\$marker_rc\" -ne 0; grep -Eiq 'not found|does not exist' /tmp/restore-marker.txt; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'; sudo /usr/local/bin/drlink system diagnostics; sudo test ! -f /var/lib/drlink/server-update-pending.json; sudo test ! -f /var/lib/drlink/client-update-pending.json; sudo python3 -c \"import json; c=json.load(open('/etc/drlink/config.json')); print('public_hostname='+str(c.get('public_hostname') or ''))\"" || { fail_stop; return 1; }
     wait_external_ssh "44-restore-ssh-$i" || { fail_stop; return 1; }
   done
 }
@@ -894,7 +1045,7 @@ scenario_uninstall_reinstall() {
   run_server 50-pre-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   run_client 51-pre-uninstall-client "sudo /usr/local/bin/drlink show remote-services; sudo /usr/local/bin/drlink show status" || { fail_stop; return 1; }
   run_local 52-client-uninstall bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'sudo bash -s --' < '$ROOT/dist/uninstall-client.sh'" || { fail_stop; return 1; }
-  run_client 53-post-uninstall-local "echo frpc=\$(systemctl is-active drlink-client 2>/dev/null || echo inactive); ls /etc/frp 2>/dev/null || echo NO_ETC_FRP; ls /usr/local/bin/frp* 2>/dev/null || echo NO_FRP_BIN; test ! -f /etc/frp/client-state.json && echo CLIENT_STATE_GONE=YES || echo CLIENT_STATE_GONE=NO; ps -eo comm= | grep -E '^(frpc|frp-client)\$' || echo NO_FRP_PROCESS" || { fail_stop; return 1; }
+  run_client 53-post-uninstall-local "set -euo pipefail; echo frpc=\$(systemctl is-active drlink-client 2>/dev/null || echo inactive); ls /etc/frp 2>/dev/null || echo NO_ETC_FRP; ls /usr/local/bin/frp* 2>/dev/null || echo NO_FRP_BIN; test ! -f /etc/frp/client-state.json; if systemctl is-active --quiet drlink-client; then echo REMNANT_UNIT; exit 1; fi; if ps -eo comm= | grep -E '^(frpc|frp-client)\$'; then echo REMNANT_PROCESS; exit 1; fi; for f in frpc frp-client drlink frpctl; do if test -e \"/usr/local/bin/\$f\"; then echo \"REMNANT_FILE \$f\"; exit 1; fi; done; echo NO_REMNANTS" || { fail_stop; return 1; }
   run_server 54-post-uninstall-server "sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   # Local uninstall leaves the Server registry record bound to the old key; release it
   # (same step as the other scenarios) so zero-touch re-enrollment is not rejected.
@@ -908,6 +1059,209 @@ scenario_uninstall_reinstall() {
   run_server 58-post-reinstall-server "sudo /usr/local/bin/drlink show managed-hosts; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
   wait_external_ssh 59-reinstall-ssh || { fail_stop; return 1; }
   MATRIX_UNINSTALL=PASS
+}
+
+# ---------------------------------------------------------------------------
+# Direct/Control coexistence and supervisor-restart traffic recovery.
+#
+# Each mode is verified by itself and reported separately.  An individual mode
+# success is never counted as coexistence: COEXIST_RESULT is PASS only when the
+# single443 shared-443 phase proves Control, the allocated-port endpoint and the
+# SNI route carry traffic at the same time and recover together after restarts.
+# Direct mode is recorded as the product reports it (preflight topology_readiness).
+# ---------------------------------------------------------------------------
+COEXIST_HTTP_PORT=""
+COEXIST_SNI_HOST=""
+COEXIST_SNI_PORT=""
+COEXIST_RECOVER_TIMEOUT="${FRP_E2E_COEXIST_RECOVER_TIMEOUT:-180}"
+COEXIST_RESULT="NOT_RUN"
+
+coexist_probe_raw() {
+  local sni="$1"
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "curl -fsS --max-time 8 'http://127.0.0.1:$COEXIST_HTTP_PORT' | grep -q coexist-web" >/dev/null 2>&1 || return 1
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "timeout 6 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$SSH_PUBLIC_PORT; head -c 4 <&3 | grep -q SSH-'" >/dev/null 2>&1 || return 1
+  if [[ -n "$sni" ]]; then
+    ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "curl -ksS --max-time 10 --resolve '$COEXIST_SNI_HOST:443:127.0.0.1' 'https://$COEXIST_SNI_HOST/' | grep -q coexist-tls" >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
+
+coexist_probe() {
+  local label="$1" sni="${2:-}"
+  run_server "$label-http" "curl -fsS --max-time 8 'http://127.0.0.1:$COEXIST_HTTP_PORT' | grep -q coexist-web" || return 1
+  wait_external_ssh "$label-external-ssh" || return 1
+  run_server "$label-ssh-banner" "timeout 6 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$SSH_PUBLIC_PORT; head -c 4 <&3 | grep -q SSH-'" || return 1
+  if [[ -n "$sni" ]]; then
+    run_server "$label-sni-content" "curl -ksS --max-time 10 --resolve '$COEXIST_SNI_HOST:443:127.0.0.1' 'https://$COEXIST_SNI_HOST/' | grep -q coexist-tls" || return 1
+    run_server "$label-sni-cert" "echo | openssl s_client -connect 127.0.0.1:443 -servername '$COEXIST_SNI_HOST' 2>/dev/null | openssl x509 -noout -subject | tee /dev/stderr | grep -q '$COEXIST_SNI_HOST'" || return 1
+    run_server "$label-sni-unknown-closed" "! curl -ksS --max-time 6 --resolve 'unknown-sni.invalid:443:127.0.0.1' 'https://unknown-sni.invalid/' >/dev/null 2>&1" || return 1
+  fi
+  return 0
+}
+
+coexist_wait_recover() {
+  local label="$1" sni="${2:-}" start now
+  start="$(date +%s)"
+  while :; do
+    if coexist_probe_raw "$sni"; then
+      now="$(date +%s)"
+      record "$label-recovered" PASS 0 "$((now - start))"
+      return 0
+    fi
+    now="$(date +%s)"
+    if (( now - start >= COEXIST_RECOVER_TIMEOUT )); then
+      record "$label-recovered" FAIL 1 "$((now - start))"
+      return 1
+    fi
+    sleep 3
+  done
+}
+
+# kill the supervised children of a unit's MainPID; the supervisor itself must stay and respawn them
+coexist_kill_children() {
+  local label="$1" runner="$2" alias="$3" unit="$4" script="$OUT_DIR/coexist-kill.sh"
+  cat >"$script" <<'KILL'
+#!/bin/bash
+# Supervisor-restart proof.  If the unit's MainPID has supervised children, kill them and
+# require the same supervisor PID to respawn all of them.  If the unit's MainPID is itself
+# the service process (frps under drlink-server), kill it and require systemd to start a
+# new MainPID.  Either way the unit must end active.
+unit="$1"
+p="$(systemctl show -p MainPID --value "$unit")"
+before="$(pgrep -P "$p" | sort)"
+echo "main=$p"; echo "children_before=$(echo $before)"
+if [ -n "$before" ]; then
+  echo MODE=children
+  for c in $before; do kill -KILL "$c"; done
+  for i in $(seq 1 90); do
+    [ "$(systemctl show -p MainPID --value "$unit")" = "$p" ] || { echo SUPERVISOR_PID_CHANGED; exit 2; }
+    after="$(pgrep -P "$p" | sort)"
+    if [ -n "$after" ] && [ -z "$(comm -12 <(echo "$before") <(echo "$after"))" ]; then
+      echo "children_after=$(echo $after)"; echo CHILDREN_RESPAWNED_BY_SUPERVISOR; exit 0
+    fi
+    sleep 1
+  done
+  echo TIMEOUT_NO_RESPAWN; exit 3
+fi
+echo MODE=mainpid
+[ -n "$p" ] && [ "$p" != 0 ] || { echo NO_MAINPID; exit 1; }
+kill -KILL "$p"
+for i in $(seq 1 90); do
+  n="$(systemctl show -p MainPID --value "$unit")"
+  if [ -n "$n" ] && [ "$n" != 0 ] && [ "$n" != "$p" ] && systemctl is-active --quiet "$unit"; then
+    echo "main_after=$n"; echo MAINPID_RESPAWNED_BY_SYSTEMD; exit 0
+  fi
+  sleep 1
+done
+echo TIMEOUT_NO_RESPAWN; exit 3
+KILL
+  run_local "$label-push" bash -lc "ssh ${SSH_OPTS[*]} '$alias' 'cat >/tmp/coexist-kill.sh' < '$script'" || return 1
+  "$runner" "$label" "sudo bash /tmp/coexist-kill.sh $unit" || return 1
+}
+
+coexist_restart_matrix() {
+  local tag="$1" sni="${2:-}"
+  run_server "$tag-r1-server-restart" "sudo systemctl restart drlink-server && sleep 1 && systemctl is-active drlink-server" || return 1
+  coexist_wait_recover "$tag-r1-server" "$sni" || return 1
+  coexist_probe "$tag-r1-after" "$sni" || return 1
+
+  run_client "$tag-r2-agent-restart" "sudo systemctl restart drlink-client && sleep 1 && systemctl is-active drlink-client" || return 1
+  coexist_wait_recover "$tag-r2-agent" "$sni" || return 1
+  coexist_probe "$tag-r2-after" "$sni" || return 1
+
+  coexist_kill_children "$tag-r3-server-supervised" run_server "$SERVER_ALIAS" drlink-server || return 1
+  coexist_wait_recover "$tag-r3-server" "$sni" || return 1
+  coexist_probe "$tag-r3-after" "$sni" || return 1
+
+  coexist_kill_children "$tag-r4-agent-supervised" run_client "$CLIENT_ALIAS" drlink-client || return 1
+  coexist_wait_recover "$tag-r4-agent" "$sni" || return 1
+  coexist_probe "$tag-r4-after" "$sni" || return 1
+
+  run_server "$tag-r5-both-server" "sudo systemctl restart drlink-server" || return 1
+  run_client "$tag-r5-both-agent" "sudo systemctl restart drlink-client" || return 1
+  coexist_wait_recover "$tag-r5-both" "$sni" || return 1
+  coexist_probe "$tag-r5-after" "$sni" || return 1
+  return 0
+}
+
+coexist_http_fixture() {
+  local service_object="coexist-http" remote_service="coexist-web"
+  HTTP_FIXTURE_DIR="/tmp/drlink-real-e2e-$RUN_ID"; HTTP_FIXTURE_STARTED=1
+  run_client co-10-fixture "set -e; d='$HTTP_FIXTURE_DIR'; mkdir -p \"\$d/web\"; printf 'coexist-web\n' >\"\$d/web/index.html\"; nohup python3 -m http.server 18090 --bind 127.0.0.1 -d \"\$d/web\" >\"\$d/web.log\" 2>&1 </dev/null & echo \$! >\"\$d/web.pid\"; sleep 1; curl -fsS http://127.0.0.1:18090 | grep -q coexist-web" || return 1
+  run_server co-11-object "sudo /usr/local/bin/drlink set service-object '$service_object' type tcp port 18090 && sudo /usr/local/bin/drlink show service-object '$service_object'" || return 1
+  run_client co-11b-sync "sudo /usr/local/bin/drlink system synchronize" || return 1
+  run_client co-11c-add "sudo /usr/local/bin/drlink set remote-service '$remote_service' destination this-host service '$service_object' enabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || return 1
+  COEXIST_HTTP_PORT="$(ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" "sudo /usr/local/bin/drlink show remote-service '$remote_service' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)\$/\\1/p' | tail -n1" | tr -d '\r\n')"
+  [[ -n "$COEXIST_HTTP_PORT" ]] || { record co-11d-endpoint-port FAIL 1 0; return 1; }
+  note "COEXIST_HTTP_PORT=$COEXIST_HTTP_PORT"
+}
+
+coexist_http_cleanup() {
+  run_client co-89-tls-fixture-stop "d='$HTTP_FIXTURE_DIR'; if [ -f \"\$d/tls/tls.pid\" ]; then sudo kill \$(cat \"\$d/tls/tls.pid\") 2>/dev/null || true; fi; sleep 1; sudo rm -rf \"\$d/tls\"" || true
+  run_client_confirm_yes co-90-remote-service-cleanup "sudo /usr/local/bin/drlink unset remote-service coexist-web >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink unset remote-service coexist-tls >/dev/null 2>&1 || true" || true
+  run_server co-91-object-cleanup "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object coexist-http >/dev/null 2>&1 || true" || true
+  cleanup_http_fixture || true
+}
+
+scenario_coexistence_direct() {
+  discover_client_identity || return 1
+  run_server codir-00-preflight "! sudo /usr/local/bin/drlink set server web-publishing enabled > /tmp/coexist-direct-web.txt 2>&1; cat /tmp/coexist-direct-web.txt; grep -q 'requires the single443 deployment mode' /tmp/coexist-direct-web.txt" || return 1
+  note "DIRECT_SHARED_FRONTEND_COEXISTENCE=GAP product reports DIRECT_SHARED_FRONTEND_UNAVAILABLE/FRPS_OWNS_443; not counted as coexistence"
+  run_server codir-01-listeners "sudo ss -ltnp | grep -E ':(443|6099) '; sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));assert c['deployment_mode']=='direct';print('MODE',c['deployment_mode'],c.get('frp_control_public_port'))\"" || return 1
+  coexist_http_fixture || return 1
+  coexist_probe codir-02-baseline "" || return 1
+  coexist_restart_matrix codir "" || return 1
+  coexist_http_cleanup
+  note "DIRECT_RESTART_RECOVERY=PASS (Direct control + allocated-port traffic only; not coexistence)"
+}
+
+scenario_coexistence_single443() {
+  if [[ -z "$PUBLIC_HOSTNAME" ]]; then
+    note "SINGLE443_COEXISTENCE=NOT_RUN reason=no-control-hostname"
+    record co443-skipped SKIP 0 0
+    return 0
+  fi
+  COEXIST_SNI_HOST="e2e-sni.$PUBLIC_HOSTNAME"
+  FRP_E2E_DEPLOYMENT_MODE=single443
+  scenario_install || return 1
+  run_server co443-00-mode "sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));print({k:c.get(k) for k in ('deployment_mode','frp_transport','frp_control_public_port','frp_control_listen_port','remote_service_sni_enabled')});assert c['deployment_mode']=='single443'\"; systemctl is-active --quiet drlink-frontend && systemctl is-active --quiet drlink-server" || return 1
+  run_server co443-01-web-publishing "set -o pipefail; printf 'y\ny\ny\n' | sudo /usr/local/bin/drlink set server web-publishing enabled && systemctl is-active --quiet drlink-frontend && systemctl is-active --quiet drlink-server" || return 1
+  coexist_http_fixture || return 1
+
+  # TLS service on the Agent: the backend terminates TLS with its own certificate.
+  run_client co443-10-tls-fixture "set -e; d='$HTTP_FIXTURE_DIR'; sudo mkdir -p \"\$d/tls\"; cd \"\$d/tls\"; sudo openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 2 -subj '/CN=$COEXIST_SNI_HOST' -addext 'subjectAltName=DNS:$COEXIST_SNI_HOST' >/dev/null 2>&1; printf 'coexist-tls\n' | sudo tee index.html >/dev/null; sudo tee srv.py >/dev/null <<'PY'
+import http.server, os, ssl
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+open('tls.pid', 'w').write(str(os.getpid()))
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 443), http.server.SimpleHTTPRequestHandler)
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain('c.pem', 'k.pem')
+s.socket = c.wrap_socket(s.socket, server_side=True); s.serve_forever()
+PY
+sudo chown -R \"\$(id -un)\" \"\$d/tls\"; sudo sh -c \"nohup python3 \$d/tls/srv.py >\$d/tls/srv.log 2>&1 </dev/null &\"; sudo chown -R \"\$(id -un)\" \"\$d/tls\"; ok=0; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; if curl -ksS --max-time 5 https://127.0.0.1:443 2>/dev/null | grep -q coexist-tls; then ok=1; break; fi; done; test \"\$ok\" = 1" || return 1
+  run_client co443-12-tls-service "sudo /usr/local/bin/drlink set remote-service coexist-tls destination this-host service https hostname '$COEXIST_SNI_HOST' tls passthrough enabled && sudo /usr/local/bin/drlink show remote-service coexist-tls" || return 1
+  run_server co443-13-sni-routes "sudo ss -ltnp | grep -E ':443 ' | cut -c1-140; sudo grep -n -E 'stream|ssl_preread|$COEXIST_SNI_HOST' /etc/drlink/frontend.conf | head; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX' remote-services" || true
+
+  coexist_probe co443-20-baseline sni || return 1
+  coexist_restart_matrix co443 sni || return 1
+
+  # frontend (shared 443) restart as an additional supervisor/service
+  run_server co443-30-frontend-restart "sudo systemctl restart drlink-frontend && sleep 1 && systemctl is-active drlink-frontend" || return 1
+  coexist_wait_recover co443-30-frontend sni || return 1
+  coexist_probe co443-31-after sni || return 1
+  COEXIST_RESULT=PASS
+  note "SINGLE443_COEXISTENCE=PASS control+port endpoint+published name concurrently, recovery after server/agent/supervised-child/frontend restarts"
+}
+
+scenario_coexistence() {
+  local failed=0
+  run_profile_phase coexist-direct "" scenario_coexistence_direct || failed=1
+  run_profile_phase coexist-single443 "" scenario_coexistence_single443 || { failed=1; COEXIST_RESULT=FAIL; }
+  [[ -d "$OUT_DIR" ]] && cp -a "$OUT_DIR" "${OUT_DIR}-single443-evidence" 2>/dev/null || true
+  # restore the designated Server to its Direct baseline
+  FRP_E2E_DEPLOYMENT_MODE=direct
+  run_profile_phase coexist-restore-direct "" scenario_install || failed=1
+  note "COEXISTENCE_RESULT=$COEXIST_RESULT"
+  finish "$failed"
 }
 
 scenario_groups_probe() {
@@ -985,6 +1339,9 @@ main() {
       full|install)
         scenario_windows_full
         ;;
+      recovery)
+        scenario_windows_recovery
+        ;;
       *)
         note "windows scenario '$SCENARIO' not implemented; use full"
         finish 2
@@ -1039,6 +1396,9 @@ main() {
       ;;
     uninstall) discover_client_identity || fail_stop; scenario_uninstall_reinstall ;;
     dns) scenario_dns_only ;;
+    coexistence) scenario_coexistence ;;
+    coexistence-direct) scenario_coexistence_direct; finish "$?" ;;
+    coexistence-single443) scenario_coexistence_single443; finish "$?" ;;
     *)
       note "unknown scenario $SCENARIO"
       finish 2

@@ -4,8 +4,10 @@
 Both limits below failed intermittently on loaded GitHub runners while passing
 in ~3 s locally, so they are pinned here to stop them from being tightened again:
 
-* ``stop_endpoint_workers`` documents that an in-flight AgentLoop request can
-  take up to urllib's 10 s timeout; a caller must not join for less than that.
+* Surviving signed-management AgentLoop fixtures use non-held claims (8 s)
+  and signed completion requests (15 s). Their teardown must allow at least
+  the longer request bound. The retired Python public MCP fixtures are not
+  the active test surface.
 * the headless Chromium run in the HSI isolation test needs head-room well
   above its 8 s virtual-time budget on a slow runner.
 """
@@ -15,39 +17,50 @@ import unittest
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
-URLLIB_BOUND = 10.0
+SIGNED_REQUEST_BOUND = 15.0
+AGENT_FIXTURES = ("test-v24-ai-job-safety.py", "test-v24-real-managed-host-executor.py")
 CHROMIUM_MIN_TIMEOUT = 90
 
 
-def join_timeout_overrides(path):
+def agent_teardown_joins(path):
     tree = ast.parse(path.read_text(encoding="utf-8"))
     found = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            name = getattr(node.func, "id", getattr(node.func, "attr", ""))
-            if name == "stop_endpoint_workers":
-                for kw in node.keywords:
-                    if kw.arg == "join_timeout" and isinstance(kw.value, ast.Constant):
-                        found.append((node.lineno, float(kw.value.value)))
+    for teardown in ast.walk(tree):
+        if not isinstance(teardown, ast.FunctionDef) or teardown.name != "tearDown":
+            continue
+        for loop in ast.walk(teardown):
+            if (not isinstance(loop, ast.For) or not isinstance(loop.iter, ast.Attribute)
+                    or loop.iter.attr != "_threads" or not isinstance(loop.iter.value, ast.Name)
+                    or loop.iter.value.id != "self"):
+                continue
+            for node in ast.walk(loop):
+                if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                    continue
+                if (node.func.attr == "join" and isinstance(node.func.value, ast.Name)
+                        and isinstance(loop.target, ast.Name) and node.func.value.id == loop.target.id):
+                    timeout = next((kw.value for kw in node.keywords if kw.arg == "timeout"), None)
+                    found.append((node.lineno, timeout.value if isinstance(timeout, ast.Constant) else None))
     return found
 
 
 class CiTimingBounds(unittest.TestCase):
     def test_detector_flags_a_short_override(self):
-        tmp = TESTS / ".ci-timing-probe.tmp"
-        try:
-            tmp.write_text("stop_endpoint_workers(a, b, join_timeout=5.0)\n", encoding="utf-8")
-            self.assertEqual(join_timeout_overrides(tmp), [(1, 5.0)])
-        finally:
-            tmp.unlink(missing_ok=True)
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d) / "fixture.py"
+            tmp.write_text("def tearDown(self):\n    for thread in self._threads:\n        thread.join(timeout=5.0)\n", encoding="utf-8")
+            self.assertEqual(agent_teardown_joins(tmp), [(3, 5.0)])
 
     def test_agent_worker_join_is_not_shorter_than_request_bound(self):
-        for name in ("test-ai-access-mcp-e2e.py", "test-mcp-public-endpoint-e2e.py"):
-            for line, value in join_timeout_overrides(TESTS / name):
+        for name in AGENT_FIXTURES:
+            joins = agent_teardown_joins(TESTS / name)
+            self.assertTrue(joins, "no signed AgentLoop teardown joins found: " + name)
+            for line, value in joins:
+                self.assertIsInstance(value, (int, float), "%s:%d missing explicit join timeout" % (name, line))
                 self.assertGreaterEqual(
-                    value, URLLIB_BOUND,
-                    "%s:%d joins AgentLoop workers for %.1fs, below the %.0fs request bound"
-                    % (name, line, value, URLLIB_BOUND),
+                    value, SIGNED_REQUEST_BOUND,
+                    "%s:%d joins AgentLoop workers for %.1fs, below the %.0fs signed request bound"
+                    % (name, line, value, SIGNED_REQUEST_BOUND),
                 )
 
     def test_chromium_run_has_runner_headroom(self):

@@ -23,12 +23,13 @@ if [[ "$(id -u)" -ne 0 ]] || ! getent passwd drlink-egress >/dev/null 2>&1; then
 fi
 
 WORKDIR="$(mktemp -d)"
+chmod 0755 "$WORKDIR"  # as "/" is: the services without root have to come through
 trap 'rm -rf "$WORKDIR"' EXIT
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 cat >"$WORKDIR/frps" <<'DUMMY'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "--version" ]]; then echo "frps version 0.71.0"; exit 0; fi
+if [[ "${1:-}" == "--version" ]]; then echo "frps version 0.72.1"; exit 0; fi
 exit 0
 DUMMY
 chmod 0755 "$WORKDIR/frps"
@@ -52,26 +53,8 @@ if ! frp_server_main >"$WORKDIR/out" 2>"$WORKDIR/err"; then
 fi
 
 # drlink-egress must be able to read the SQLite SSOT and the Internet Access
-# runtime projection: named-user ACL (r) or owning group drlink-egress with g+r.
-egress_can_read() {
-  python3 - "$1" <<'PY'
-import grp, os, stat, subprocess, sys
-path = sys.argv[1]
-st = os.stat(path)
-gid = grp.getgrnam("drlink-egress").gr_gid
-if st.st_gid == gid and stat.S_IMODE(st.st_mode) & stat.S_IRGRP:
-    raise SystemExit(0)
-try:
-    out = subprocess.check_output(["getfacl", "-p", path], text=True,
-                                  stderr=subprocess.DEVNULL)
-except (OSError, subprocess.CalledProcessError):
-    raise SystemExit(1)
-for line in out.splitlines():
-    if line.startswith("user:drlink-egress:") and "r" in line.split("#", 1)[0].split(":", 2)[-1]:
-        raise SystemExit(0)
-raise SystemExit(1)
-PY
-}
+# runtime projection. Ask the account itself, whatever grants the right.
+egress_can_read() { runuser -u drlink-egress -- cat -- "$1" >/dev/null; }
 
 DB="$SRV/var/lib/drlink/drlink.db"
 [[ -f "$DB" ]] || fail "control DB missing after fresh install"

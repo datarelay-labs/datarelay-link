@@ -38,7 +38,8 @@ def discovery_blob(role):
 
 for role in ("server", "client"):
     blob = discovery_blob(role)
-    for path in catalog.parity_paths(role):
+    for path in [" ".join(cmd["path"]) for cmd in catalog.COMMANDS
+             if catalog.role_allows(cmd["roles"], role) and not cmd.get("hidden")]:
         parts = path.split()
         root = parts[0]
         action = parts[1] if len(parts) > 1 else ""
@@ -93,14 +94,9 @@ print("CLI_CATALOG_PARITY=PASS")
 assert hasattr(catalog, "NAVIGATION_TREE")
 assert hasattr(catalog, "GUIDED_MENU")
 assert hasattr(catalog, "render_guided_menu")
-assert hasattr(catalog, "guided_menu_action")
 for role in ("server", "client"):
     text = catalog.render_guided_menu(role)
-    entries = catalog.guided_menu_entries(role)
-    assert entries and text
-    assert catalog.guided_menu_action(role, "1") == entries[0][1]
-    assert catalog.guided_menu_action(role, str(len(entries))) == "exit"
-assert catalog.guided_menu_entries("both") == []
+    assert text
 assert catalog.render_guided_menu("both") == ""
 # Server guided menu follows product-domain IA (not parser verbs / old roots).
 server_menu = catalog.render_guided_menu("server")
@@ -110,8 +106,6 @@ for label in ("Controlled Egress", "Organize", "Operate"):
     assert label not in server_menu, label
 # Fixed TCP is a Service Object subtype, not a top-level menu domain.
 assert "9) Fixed TCP" not in server_menu and "\nFixed TCP\n" not in server_menu
-assert not any(e[0] == "Fixed TCP" or (len(e) > 1 and e[1] == "Fixed TCP") for e in catalog.guided_menu_entries("server"))
-assert "server_hosts" in [e[1] for e in catalog.guided_menu_entries("server")]
 frpctl = Path("tools/frpctl").read_text(encoding="utf-8")
 assert "frpctl_render_nav_menu" in frpctl or "frpctl_render_guided_menu" in frpctl
 assert 'echo "17) Exit"' not in frpctl
@@ -129,7 +123,8 @@ for tokens, needle in (
 # Lifecycle confirmation / risk metadata on Managed Host removal.
 unset_host = catalog.find(["unset", "managed-host"])
 assert unset_host is not None
-assert unset_host.get("destructive") or unset_host.get("confirmation") in ("y_n", "typed_token", "none")
+assert unset_host["destructive"] is True
+assert unset_host["confirmation"] == "y_n", unset_host["confirmation"]
 
 # Canonical internet/remote test surfaces remain present when catalogued.
 ra = catalog.find(["test", "remote-access"], include_aliases=True)
@@ -140,116 +135,6 @@ PY
 pass "CLI_CATALOG_PARITY"
 pass "CLI_MENU_CATALOG_PARITY"
 pass "CLI_STRICT_AND_METADATA"
-
-python3 - <<'PY' || fail "backend catalog reverse parity"
-"""ARCH-AUDIT-001: backend public argparse surfaces ⊆ catalog (or exempt)."""
-import argparse
-import ast
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path("lib").resolve()))
-import frp_cli_catalog as catalog
-
-ROOT = Path(".").resolve()
-
-def catalog_flags_for(path):
-    cmd = catalog.find(list(path), include_aliases=True)
-    if cmd is None:
-        return None
-    return {f["name"] for f in cmd["flags"]} | {
-        f["name"] for f in cmd["flags"] if True
-    }
-
-# Map backend (tool, subcommand) → catalog path.
-# Obsolete frp-access/frp-egress/frp-profile tools are no longer current
-# public catalog surfaces. Reverse parity tracks remaining current tools only.
-SURFACES = {}
-
-def parse_tool_flags(tool_path, subcommand):
-    """Best-effort: collect add_argument('--…') under a subparser or root."""
-    text = Path(tool_path).read_text(encoding="utf-8")
-    flags = set()
-    if subcommand is None:
-        for line in text.splitlines():
-            if "add_argument(" not in line:
-                continue
-            for quote in ("'", '"'):
-                parts = line.split(quote)
-                for part in parts:
-                    if part.startswith("--"):
-                        flags.add(part.split()[0].split("=")[0])
-        return flags
-    # Match add_parser("name" or add_parser(\n        "name"
-    patterns = (
-        'add_parser("%s"' % subcommand,
-        "add_parser('%s'" % subcommand,
-        'add_parser(\n        "%s"' % subcommand,
-        "add_parser(\n        '%s'" % subcommand,
-    )
-    start = -1
-    for pat in patterns:
-        start = text.find(pat)
-        if start >= 0:
-            break
-    if start < 0:
-        # Fallback: search for quoted subcommand near add_parser
-        idx = 0
-        while True:
-            hit = text.find('"%s"' % subcommand, idx)
-            if hit < 0:
-                hit = text.find("'%s'" % subcommand, idx)
-            if hit < 0:
-                break
-            window = text[max(0, hit - 40):hit]
-            if "add_parser" in window:
-                start = hit
-                break
-            idx = hit + 1
-    if start < 0:
-        raise SystemExit("missing subparser %s in %s" % (subcommand, tool_path))
-    rest = text[start:]
-    nxt = rest.find("add_parser(", 10)
-    block = rest if nxt < 0 else rest[:nxt]
-    for line in block.splitlines():
-        if "add_argument(" not in line:
-            continue
-        for quote in ("'", '"'):
-            parts = line.split(quote)
-            for part in parts:
-                if part.startswith("--"):
-                    flags.add(part.split()[0].split("=")[0])
-    return flags
-
-missing = []
-for (tool, sub), path in SURFACES.items():
-    tool_path = ROOT / "tools" / tool
-    flags = parse_tool_flags(tool_path, sub)
-    cmd = catalog.find(list(path), include_aliases=True)
-    if cmd is None:
-        missing.append("%s %s → catalog %s missing" % (tool, sub, path))
-        continue
-    if cmd.get("surface") in ("legacy_only", "internal_only", "hidden_compat"):
-        continue
-    cat_flags = {f["name"] for f in cmd["flags"]}
-    for flag in sorted(flags):
-        key = (tool, sub or "*", flag)
-        if key in catalog.BACKEND_SURFACE_EXEMPT:
-            continue
-        if flag.startswith("-") and not flag.startswith("--"):
-            # short options may be exempt / unadvertised
-            if (tool, sub or "*", flag) in catalog.BACKEND_SURFACE_EXEMPT:
-                continue
-            continue
-        if flag not in cat_flags and flag not in ("--help",):
-            # release/revoke --force must be present; others too
-            missing.append("%s %s flag %s not in catalog %s" % (tool, sub, flag, " ".join(path)))
-
-if missing:
-    raise SystemExit("reverse parity gaps:\n  " + "\n  ".join(missing))
-print("BACKEND_CATALOG_REVERSE_PARITY=PASS")
-PY
-pass "BACKEND_CATALOG_REVERSE_PARITY"
 
 python3 - <<'PY' || fail "packaging parity"
 from pathlib import Path
@@ -266,7 +151,6 @@ for name in (
     "drlink_runtime_policy.py",
     "drlink_upgrade_reconcile.py",
     "public_suffix_list.dat",
-    "egress-recipes/https-api.json",
 ):
     if name not in manifest:
         raise SystemExit("server manifest missing %s" % name)
@@ -281,7 +165,6 @@ for name in (
     "lib/drlink_runtime_policy.py",
     "lib/drlink_upgrade_reconcile.py",
     "lib/data/public_suffix_list.dat",
-    "lib/data/egress-recipes/https-api.json",
     "server/drlink-tcp-egress.py",
     "server/drlink-tcp-egress.service",
 ):

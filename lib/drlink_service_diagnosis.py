@@ -119,7 +119,7 @@ def remote_service_stages(
         stages.append(
             Stage("Tunnel/Agent", FAILED, OBSERVED,
                   "Server management identity could not be verified",
-                  "system diagnostics; show managed-hosts")
+                  "system diagnostics; on the Server: show managed-hosts")
         )
     elif effective_status != "HEALTHY":
         stages.append(
@@ -207,7 +207,8 @@ def ai_access_stages(
                             "enabled rules could not be read"))
     elif str(mode).lower() == "whitelist" and enabled_rules == 0:
         stages.append(Stage("Effective permission", FAILED, CONFIGURED,
-                            "no enabled allow Rule; all requests are denied", "set ai-access"))
+                            "no Rule is in effect (each one is disabled or expired, or there is none); "
+                            "all requests are denied", "set ai-access"))
     else:
         stages.append(Stage("Effective permission", OK, CONFIGURED))
     if executor_readiness is None:
@@ -215,6 +216,12 @@ def ai_access_stages(
                             "executor profile could not be read"))
     elif executor_readiness == "Configured":
         stages.append(Stage("Executor readiness", OK, CONFIGURED))
+    elif str(executor_readiness).strip().lower() == "unknown":
+        # A stored approval that nothing here exercised is untested, not a failure.
+        stages.append(Stage("Executor readiness", NOT_TESTED, CONFIGURED,
+                            "executor profile is Unknown (not verified; nothing here says it "
+                            "cannot run commands). Query it read-only first",
+                            "system diagnostics mcp"))
     else:
         stages.append(Stage("Executor readiness", FAILED, CONFIGURED,
                             "executor profile is %s" % executor_readiness,
@@ -224,17 +231,20 @@ def ai_access_stages(
 
 def collect_executor_readiness(plane) -> Optional[str]:
     try:
-        return str(plane.native_mcp_runtime_status().get("readiness"))
+        status = plane.native_mcp_runtime_status()
+        readiness = str(status.get("readiness"))
+        return "%s (%s)" % (readiness, status.get("reason")) if readiness == "Not ready" else readiness
     except Exception:
         return None
 
 
 def enabled_rule_count(plane, table: str) -> Optional[int]:
-    if table not in ("ai_policy_rules", "internet_access_rules", "remote_access_rules"):
+    """Rules that decide now; one whose time is over allows nothing (drlink_rule_expiry)."""
+    from drlink_rule_expiry import rule_in_effect
+
+    if table != "ai_policy_rules":
         raise ValueError(table)
     try:
-        return int(
-            plane.conn.execute("SELECT COUNT(*) FROM %s WHERE enabled = 1" % table).fetchone()[0]
-        )
+        return sum(rule_in_effect(row) for row in plane.conn.execute("SELECT * FROM " + table))
     except Exception:
         return None

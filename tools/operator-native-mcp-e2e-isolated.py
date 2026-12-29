@@ -17,6 +17,7 @@ Code, ChatGPT Web and Claude Web is performed by the owner (see --checklist).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import os
 import platform
@@ -189,10 +190,31 @@ def preflight(expected: str) -> None:
     print("LIVE_SERVICES_TOUCHED=NONE\nPREFLIGHT=PASS")
 
 
+def _snapshot_is(expected: str, dest: Path) -> bool:
+    """Whether an existing release directory holds exactly the files of this commit."""
+    listing = subprocess.check_output(
+        ["git", "-c", f"safe.directory={SOURCE}", "-C", str(SOURCE), "ls-tree", "-r", expected, "lib", "server", "VERSION"],
+        text=True)
+    wanted = {}
+    for line in listing.splitlines():
+        meta, name = line.split("\t", 1)
+        wanted[name] = meta.split()[2]
+    present = {p.relative_to(dest).as_posix(): p for p in dest.rglob("*") if p.is_file() and "__pycache__" not in p.parts}
+    if set(present) != set(wanted):
+        return False
+    for name, path in present.items():
+        data = path.read_bytes()
+        if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != wanted[name]:
+            return False
+    return True
+
+
 def snapshot(expected: str) -> Path:
     dest = ROOT_INSTALL / expected
     if dest.exists():
-        raise RuntimeError("immutable snapshot already exists; refusing overwrite")
+        if not _snapshot_is(expected, dest):
+            raise RuntimeError(f"{dest} differs from the commit it is named after; remove it")
+        return dest
     ROOT_INSTALL.mkdir(parents=True, exist_ok=True, mode=0o755)
     archive = subprocess.check_output(
         ["git", "-c", f"safe.directory={SOURCE}", "-C", str(SOURCE), "archive", "--format=tar",

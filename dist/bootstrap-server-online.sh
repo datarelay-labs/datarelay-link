@@ -44,16 +44,20 @@ drlink_online_install() (
       fail "SHA256 mismatch: $rel"
   }
   core_rel='dist/bootstrap-server-core.tar'
-  core_sha='a38ecba63529b4a5e0213f9f5b9a6e32198c1745de965a85a6aa2b783e8b6e9f'; core_size='21391360'
+  core_sha='b99c1ef956bd936229812ef51e6d4e97ed3d72799c2bf89b2bc6df9c1f8f4b22'; core_size='15718400'
   rows=(
-    "lib/native/aarch64-unknown-linux-gnu/drlink-mcp-server|bd5d5bcb07c46ea6acc855e4369978dbb78f62b8ab932f019c4ec807b77a22f0|1378792"
-    "lib/native/aarch64-unknown-linux-gnu/mcp-server-build.json|ea17452b29796fd42205be4b3d65c068200601a1ffb579e2d63af7ab329b0a52|828"
-    "lib/native/x86_64-unknown-linux-gnu/drlink-mcp-server|f2e233e2a43f4658fc9432b4b54c586715f6f5655818ace254e1dd588b5b6022|1542744"
-    "lib/native/x86_64-unknown-linux-gnu/mcp-server-build.json|0a0da2427686f0329c6431a5dfe66205c115a5d9ec1f3455960a193aa1642f04|827"
-    "third_party/frp/v0.71.0/binaries/frp_0.71.0_darwin_arm64.tar.gz|45be02b186860d375ed49a8941ae9569628a54bf14e67fc36b29c98c99dabcc6|12680181"
-    "third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_amd64.tar.gz|84f27e39f11169f7adcef8e8b70c9329de17747b1f14dad9fb95eef5682ea716|13932092"
-    "third_party/frp/v0.71.0/binaries/frp_0.71.0_linux_arm64.tar.gz|f33c293c275d8fc68c654b6fba8f10b2551d6463d09a9fc9cffb7227eae82266|12375716"
-    "third_party/frp/v0.71.0/binaries/frp_0.71.0_windows_amd64.zip|9e5062e3e5cf07e67144a3a4acf175ef6a2486f3605dd6cf288bae34ab39819f|13933256"
+    "lib/native/aarch64-unknown-linux-gnu/drlink-egress-worker|4c2d7e6a00ab6fb8ab9d70156f4033fae960f4423b6ed198f662f580273e6b06|1084608"
+    "lib/native/aarch64-unknown-linux-gnu/drlink-relay|554aa3c49fcbb4c8f284fdf7420e957149f484d6e7b1f9a651399f592fbd50fa|2705256"
+    "lib/native/x86_64-unknown-linux-gnu/drlink-egress-worker|598535465fa20f4b4d5717be6898aa92b0fd0cfe187313c282af82b9acce5707|1130832"
+    "lib/native/x86_64-unknown-linux-gnu/drlink-relay|a8b17ea2a61ab757fde18cc4b13f9ea4a4699ba82b1ded2c6f3c46a870b7c337|3073720"
+    "lib/native/aarch64-unknown-linux-gnu/drlink-mcp-server|61a81e78b8fcaa04ead82dae9002add2130b7d4bac55542855fa8ce17cf2dfe4|1535488"
+    "lib/native/aarch64-unknown-linux-gnu/mcp-server-build.json|acb7ca3d5f0a6ab7e2f21d292f0e180db27b3e5bb5c838f784acfa8c375f5d77|1643"
+    "lib/native/x86_64-unknown-linux-gnu/drlink-mcp-server|c9c753d0add876dda6b1f7818a58ba9a41711e65dcd221fcc2ef6c96896b3569|1724368"
+    "lib/native/x86_64-unknown-linux-gnu/mcp-server-build.json|8ee29459e998ab07870f2e0e15d7e55d68ed8326f5b9f34c10f117e2898611e2|1641"
+    "third_party/frp/v0.72.1/binaries/frp_0.72.1_darwin_arm64.tar.gz|05b04f1b23ada78c1bd683f510914e4631e8726a3c069a2ab0327600b0aea6cc|13219871"
+    "third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_amd64.tar.gz|2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394|14564462"
+    "third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_arm64.tar.gz|3e871c34999cc25a20078fe3ccd3e58c6bdd339abe7a07320c5431cb08f0ce2d|12931461"
+    "third_party/frp/v0.72.1/binaries/frp_0.72.1_windows_amd64_client.zip|c48ac9352585a8c5ce625aefcbf0a3f566fc5c7b9ded36c287035df1d05aa717|6538212"
   )
   echo "Data Relay Link Server online installation: $(uname -m), $ref"
   fetch "$core_rel" "$core_sha" "$core_size" "$work/core.tar"
@@ -90,16 +94,16 @@ drlink_online_install() (
     for row in "${rows[@]}"; do
       IFS='|' read -r rel digest size <<< "$row"
       cat "$work/core/part-$index"
-      base64 --wrap=76 "$work/${rel//\//__}"
+      base64 --wrap=4096 "$work/${rel//\//__}"
       index=$((index + 1))
     done
     cat "$work/core/part-$index"
   } >"$bundle" || fail 'Installer reconstruction failed.'
-  printf '%s  %s\n' 'ff321050b9e8b1e95970c3c2cde05a10e2bef1078bccc1f5e76a2dac2a5c2510' "$bundle" | sha256sum --check --status ||
+  printf '%s  %s\n' '22754952952a59fa6ed3eda9d8126f6f62c08c5c55924506a8dfc731bb4dc846' "$bundle" | sha256sum --check --status ||
     fail 'Reconstructed installer differs from the qualified offline bundle.'
   echo 'Installer verified. Starting installation...'
   export FRP_EXPECTED_SOURCE_REF="$ref"
-  export FRP_BUNDLE_SHA256='ff321050b9e8b1e95970c3c2cde05a10e2bef1078bccc1f5e76a2dac2a5c2510'
+  export FRP_BUNDLE_SHA256='22754952952a59fa6ed3eda9d8126f6f62c08c5c55924506a8dfc731bb4dc846'
   bash "$bundle" "$@"
 )
 drlink_online_install "$@"

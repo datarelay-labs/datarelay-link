@@ -32,6 +32,7 @@ try {
     $script:running = $true
     $script:stops = 0
     $script:starts = 0
+    $script:allowPausedInstall = $false
     $script:denyCandidate = $true
     $script:denyRestore = $false
     function Get-FrpClientStatus { return @{Running=$script:running;Pid=42;RuntimeIntent='active'} }
@@ -46,7 +47,7 @@ try {
     }
     function Install-FrpWindowsBinary {
         param($DownloadUrl, $ExpectedSha256, $StageDirectory)
-        Assert-FrpTrue $script:running 'download and extraction happen before stop'
+        Assert-FrpTrue ($script:running -or $script:allowPausedInstall) 'download and extraction happen before stop'
         Assert-FrpTrue ([bool]$StageDirectory) 'candidate must be staged separately'
         $path=Join-Path $StageDirectory 'frpc.exe'
         Set-Content -LiteralPath $path -Value 'NEW_BINARY'
@@ -134,11 +135,13 @@ try {
     # the rollback; restoring only snapshotted files would leave the failed replacement behind.
     # The recovered engine above is removed to model a host whose engine file did not exist;
     # force the post-replacement failure again so the rollback path runs.
+    $script:allowPausedInstall = $true
     $env:FRP_WINDOWS_FAIL_AFTER_BINARY_REPLACE = '1'
     Remove-Item -LiteralPath (Get-FrpFrpcPath) -Force
     Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpFrpcPath))) 'precondition: frpc.exe absent before the update'
-    $rc = Invoke-FrpClientUpdate
-    Assert-FrpEqual 1 $rc 'update on a host without an engine returns failure'
+    $result = @(Invoke-FrpClientUpdate 6>&1)
+    Assert-FrpEqual 1 $result[-1] 'update on a host without an engine returns failure'
+    Assert-FrpTrue (($result | Out-String) -match 'simulated failure after binary replace') 'absent engine fixture reaches actual replacement'
     Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpFrpcPath))) 'rollback removes the engine file that did not exist before'
     Assert-FrpTrue (-not (Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath))) 'rollback of an absent engine clears the journal'
     $env:FRP_WINDOWS_FAIL_AFTER_BINARY_REPLACE = '0'

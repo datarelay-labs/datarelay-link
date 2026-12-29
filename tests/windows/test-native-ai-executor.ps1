@@ -13,6 +13,10 @@ try {
     Assert-FrpTrue (-not (Test-FrpAiWindowsPathScope 'C:/Data/a.txt' @('/Data/**'))) 'no POSIX scope reinterpretation'
     # Compile Win32 helper declarations on every PS engine; only execute on Windows.
     $source=Get-Content -LiteralPath (Join-Path $script:WindowsLib 'FrpAiExecutor.ps1') -Raw
+    Assert-FrpTrue ($source -match '(?s)\$claimStarted = \[System\.Diagnostics\.Stopwatch\]::StartNew\(\).*?/v1/ai-jobs/claim.*?\$claimElapsedMs = \$claimStarted\.ElapsedMilliseconds') 'AI claim deadline uses monotonic request elapsed time'
+    Assert-FrpTrue ($source -match '\$job\.deadline_at = \[DateTimeOffset\]::UtcNow\.AddMilliseconds\(\$remainingMs\)') 'AI job deadline is bounded from claim request start'
+    $continuePreference = '$' + 'ErrorActionPreference=' + "'Continue'"
+    Assert-FrpTrue ($source.Contains($continuePreference)) 'user command resets wrapper error preference before invocation'
     foreach($match in [regex]::Matches($source,"(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@ -ErrorAction Stop")) {
         Add-Type -TypeDefinition $match.Groups[1].Value -ErrorAction Stop
     }
@@ -66,16 +70,22 @@ try {
                 Assert-FrpEqual 0 $result.exit_status ("native bounded shell exit ("+$encoding.WebName+"): "+$result.stderr)
                 Assert-FrpTrue ($result.stdout -match 'fixture') 'native shell output'
             }
+            $stderrCommand = 'cmd.exe /d /c "echo first 1>&2 & echo second 1>&2" 2>&1; Write-Output after'
+            $result=Invoke-FrpNativeAiJob (Job 'exec' @{command=$stderrCommand}) $profile
+            Assert-FrpEqual 0 $result.exit_status ('redirected native stderr exit: '+$result.stderr)
+            $shown=' (stdout: '+$result.stdout+' | stderr: '+$result.stderr+')'
+            Assert-FrpTrue ($result.stdout -match 'after') ('redirected native stderr does not stop later commands'+$shown)
+            # Windows PowerShell itself decides on which stream it shows the merged lines.
+            foreach ($text in @('first','second')) { Assert-FrpTrue (($result.stdout+$result.stderr) -match $text) ('redirected native stderr is kept: '+$text+$shown) }
         } finally { [Console]::InputEncoding=$savedEncoding }
         $expired=Job 'write_file' @{path=$path;content='late'}
         $expired.deadline_at=[DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o')
-        Assert-FrpEqual 'DENY' (Invoke-FrpNativeAiJob $expired $profile).result 'expired job rejected'
+        Assert-FrpTrue ((Invoke-FrpNativeAiJob $expired $profile).error -like 'EXPIRED:*') 'expired job rejected'
         Assert-FrpTrue (-not (Test-Path -LiteralPath (Join-Path $dir 'sample.txt'))) 'expired job has no effect'
         Write-FrpTestPass 'native AI Windows filesystem and execution'
     } else { Write-Host 'NATIVE_OS_TESTS=NOT_RUN (non-Windows compile/path checks only)' }
-    # Async Managed Host jobs use a different Agent protocol. The native
-    # Windows executor must reject them explicitly and must never fall through
-    # to its synchronous 30-second shell path.
+    # Long jobs have a supervisor of their own (test-native-ai-jobs.ps1). One that cannot
+    # start must say so and never fall through to the synchronous 30-second shell path.
     $script:unsupportedNativeCommandCalls=0
     function Invoke-FrpNativeAiCommand {
         param($Command,$TimeoutMs,$Profile)
@@ -86,7 +96,8 @@ try {
     $unsupportedJob=@{capability='exec';arguments=@{op='job_start';job_command='must-not-run';command='must-not-run'};
         timeout=30;deadline_at=[DateTimeOffset]::UtcNow.AddSeconds(30).ToString('o')}
     $unsupportedResult=Invoke-FrpNativeAiJob $unsupportedJob $unsupportedProfile
-    Assert-FrpEqual 'UNSUPPORTED' $unsupportedResult.result 'async Managed Host jobs are explicit on Windows'
+    Assert-FrpEqual 'DENY' $unsupportedResult.result 'a long job that cannot start is refused'
+    Assert-FrpTrue ($unsupportedResult.error -cmatch '^job_start rejected: [a-z_]+$') ('with a fixed reason: '+$unsupportedResult.error)
     Assert-FrpEqual 0 $script:unsupportedNativeCommandCalls 'async job never enters synchronous executor'
     # The worker never claims without opt-in. Once a signed job is claimed,
     # revoke local authority before execution and acknowledge the DENY once.
@@ -139,6 +150,20 @@ try {
     $cycle=Invoke-FrpLifecycleWorkerCycle -AiDue
     Assert-FrpEqual 'INTEGRITY_FAILED' $cycle.Ai 'bounded error class'
     Assert-FrpTrue (($cycle | ConvertTo-Json -Compress) -notmatch 'SECRET_FIXTURE') 'no raw exception or credentials in worker status'
+    $working=${function:Invoke-FrpNativeAiWorkerStep}
+    function Invoke-FrpNativeAiWorkerStep { throw 'ERROR: Server management request failed: server is busy; retry later' }
+    Assert-FrpEqual 'SERVER_BUSY' (Invoke-FrpLifecycleWorkerCycle -AiDue).Ai 'a refusal under load is not a failure'
+    ${function:Invoke-FrpNativeAiWorkerStep}=$working
+    foreach ($refused in 1..12) {
+        $longest=[Math]::Min(5000, 250*[Math]::Pow(2,[Math]::Min(10,$refused-1)))
+        $wait=Get-FrpBusyRetryMilliseconds -Refused $refused
+        Assert-FrpTrue ($wait -ge [int]($longest/2) -and $wait -le $longest) "busy retry $refused waits $wait ms"
+    }
+    Assert-FrpTrue (Test-FrpClaimAgainSoon -Result 'SERVER_BUSY' -Refused 50) 'a busy Server is always asked again soon'
+    foreach ($lost in 0..3) { Assert-FrpTrue (Test-FrpClaimAgainSoon -Result 'TRANSPORT_FAILED' -Refused $lost) "lost connection $lost in a row" }
+    foreach ($result in @('TRANSPORT_FAILED','INTEGRITY_FAILED','AUTH_OR_REQUEST_REJECTED','WORKER_FAILED','CLAIM_OK')) {
+        Assert-FrpTrue (-not (Test-FrpClaimAgainSoon -Result $result -Refused 4)) "$result keeps its own pause"
+    }
     $script:cycleProfile=$false
     $cycle=Invoke-FrpLifecycleWorkerCycle -AiDue
     Assert-FrpEqual 'LOCAL_PROFILE_UNAVAILABLE' $cycle.Ai 'missing local grant fails closed'
@@ -157,14 +182,14 @@ try {
     Assert-FrpEqual 'CLAIM_OK' $cycle.Ai 'separately signed claim remains independently authenticated'
     # Receipt contains only fixed classifications; never arbitrary exception text.
     function Test-FrpAiProfileAcl { param($Path) return $true }
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'NOT TESTED') 'missing receipt not readiness'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'NOT TESTED') 'missing receipt not readiness'
     Write-FrpWorkerStatus -Lifecycle 'SYNC_FAILED' -Ai 'CLAIM_OK'
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'Lifecycle=SYNC_FAILED; AI=CLAIM_OK') 'fresh receipt reports distinct channels'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'Lifecycle=SYNC_FAILED; AI=CLAIM_OK') 'fresh receipt reports distinct channels'
     Write-FrpWorkerStatus -Lifecycle 'SYNC_OK' -Ai 'INTEGRITY_FAILED'
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'Lifecycle=SYNC_OK; AI=INTEGRITY_FAILED') 'receipt replaces previous status'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'Lifecycle=SYNC_OK; AI=INTEGRITY_FAILED') 'receipt replaces previous status'
     Write-FrpWorkerStatus -Lifecycle 'SYNC_OK' -Ai 'SECRET_FIXTURE'
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -notmatch 'SECRET_FIXTURE') 'reject arbitrary receipt values'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -notmatch 'SECRET_FIXTURE') 'reject arbitrary receipt values'
     @{timestamp=[DateTimeOffset]::UtcNow.AddMinutes(-3).ToString('o');lifecycle='SYNC_OK';ai='CLAIM_OK'} | ConvertTo-Json | Set-Content -LiteralPath (Get-FrpWorkerStatusPath)
-    Assert-FrpTrue ((Get-FrpWorkerStatusText) -match 'stale') 'old successful receipt cannot imply live readiness'
+    Assert-FrpTrue ((Get-FrpWorkerReceipt).Text -match 'stale') 'old successful receipt cannot imply live readiness'
     Write-FrpTestPass 'test-native-ai-executor'
 } finally { Remove-FrpWindowsTestRoot }

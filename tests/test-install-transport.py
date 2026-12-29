@@ -25,6 +25,29 @@ class InstallTransport(unittest.TestCase):
             with self.subTest(value=bad), self.assertRaises(transport.TransportError):
                 transport.parse_authority(bad)
 
+    def test_a_server_with_an_ipv6_address_is_reached(self):
+        with tempfile.NamedTemporaryFile() as ca:
+            config = {"management_only": True, "server_host": "2001:db8::1", "server_port": 6099, "server_ca": ca.name}
+            transport.validate_config(config)
+            target = transport.parse_authority("[2001:DB8:0::1]:6099", allow_ip=True)
+            with mock.patch.object(transport.socket, "create_connection", return_value="socket") as dial:
+                self.assertEqual(transport._management_tunnel_connect(config, target), "socket")
+                self.assertEqual(dial.call_args[0][0][1], 6099)
+            with self.assertRaises(transport.TransportError):
+                transport._management_tunnel_connect(config, ("2001:db8::2", 6099))
+            for bad in ("[2001:db8::1]", "[::1", "[abc]:443", "2001:db8::1:443"):
+                with self.subTest(bad), self.assertRaises(transport.TransportError):
+                    transport.parse_authority(bad, allow_ip=True)
+            with self.assertRaises(transport.TransportError):  # a repository is always a name
+                transport.parse_authority("[2001:db8::1]:443")
+            sent = []
+            proxied = dict(config, customer_proxy={"host": "proxy.example", "port": 3128})
+            sock = mock.Mock(sendall=sent.append)
+            with mock.patch.object(transport.socket, "create_connection", return_value=sock), \
+                    mock.patch.object(transport, "_read_headers", return_value=b"HTTP/1.1 200 OK\r\n\r\n"):
+                transport._management_tunnel_connect(proxied, target)
+            self.assertIn(b"\r\nHost: [2001:db8::1]:6099\r\n", sent[0].replace(b"db8:0::1", b"db8::1"))
+
     def test_only_bounded_bodyless_connect_requests_are_accepted(self):
         request = (b"CONNECT repo.example.test:443 HTTP/1.1\r\n"
                    b"Host: repo.example.test:443\r\n\r\n")
@@ -85,16 +108,56 @@ class InstallTransport(unittest.TestCase):
         endpoint = "http://127.0.0.1:43127"
         self.assertEqual(
             transport.scoped_command(["/usr/bin/apt-get", "install", "curl"], endpoint),
-            ["/usr/bin/apt-get", "-o", "Acquire::http::Proxy=" + endpoint,
+            ["/usr/bin/apt-get", "-o", "Acquire::Queue-Mode=access", "-o", "Acquire::Retries=3",
+             "-o", "Acquire::http::Proxy=" + endpoint,
              "-o", "Acquire::https::Proxy=" + endpoint, "install", "curl"],
         )
         for manager in ("dnf", "yum"):
             with self.subTest(manager=manager):
                 self.assertEqual(
                     transport.scoped_command([manager, "install", "curl"], endpoint),
-                    [manager, "--setopt=*.proxy=" + endpoint, "install", "curl"],
+                    [manager, "--setopt=*.proxy=" + endpoint, "--setopt=max_parallel_downloads=2", "install", "curl"],
                 )
         self.assertEqual(transport.scoped_command(["/bin/true"], endpoint), ["/bin/true"])
+
+    def test_official_lists_of_mirrors_are_read_from_the_origin(self):
+        rocky = ("[baseos]\nname=Rocky Linux $releasever - BaseOS\n"
+                 "mirrorlist=https://mirrors.rockylinux.org/mirrorlist?arch=$basearch&repo=BaseOS-$releasever$rltype\n"
+                 "#baseurl=http://dl.rockylinux.org/$contentdir/$releasever/BaseOS/$basearch/os/\n"
+                 "gpgcheck=1\nenabled=1\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Rocky-9\n\n")
+        fedora = ("[fedora]\nname=Fedora\n#baseurl=http://download.example/pub/fedora/linux/releases/$releasever/Everything/$basearch/os/\n"
+                  "metalink=https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch\ngpgcheck=1\n")
+        alma = ("[appstream]\nname=AlmaLinux\nmirrorlist=https://mirrors.almalinux.org/mirrorlist/$releasever/appstream\n"
+                "# baseurl=https://repo.almalinux.org/almalinux/$releasever/AppStream/$basearch/os/\nenabled=1\n")
+        own = "[own]\nname=Own\nbaseurl=https://mirror.example.test/9/\n"
+        other = "[epel]\nmetalink=https://mirrors.fedoraproject.org/metalink?repo=epel-9\n#baseurl=https://elsewhere.example/epel/\n"
+        import configparser
+
+        def section(text, name):
+            parsed = configparser.ConfigParser(interpolation=None)
+            parsed.read_string(text)
+            return dict(parsed[name])
+
+        for text, name, url in (
+                (rocky, "baseos", "https://dl.rockylinux.org/$contentdir/$releasever/BaseOS/$basearch/os/"),
+                (fedora, "fedora", "https://dl.fedoraproject.org/pub/fedora/linux/releases/$releasever/Everything/$basearch/os/"),
+                (alma, "appstream", "https://repo.almalinux.org/almalinux/$releasever/AppStream/$basearch/os/")):
+            new = section(transport._with_official_origins(own + text + other), name)
+            self.assertEqual(new["baseurl"], url)
+            self.assertFalse({"mirrorlist", "metalink"} & set(new))
+            before = section(text, name)
+            self.assertEqual(new.get("gpgcheck"), before.get("gpgcheck"))  # packages are checked as before
+            self.assertEqual(new.get("gpgkey"), before.get("gpgkey"))
+        self.assertEqual(transport._with_official_origins(own + other), own + other)
+        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as target, \
+                mock.patch.object(transport, "YUM_MORE_REPOSITORIES", (source + "/none", source)):
+            Path(source, "own.repo").write_text(own)
+            self.assertEqual(transport.official_repositories(target, source), [])
+            Path(source, "rocky.repo").write_text(rocky)
+            self.assertEqual(transport.official_repositories(target, source), ["--setopt=reposdir=%s,%s" % (target, source)])
+            self.assertEqual(Path(target, "own.repo").read_text(), own)
+            self.assertEqual(Path(source, "rocky.repo").read_text(), rocky)  # the host keeps its files
+        self.assertEqual(transport.official_repositories("/nonexistent", "/nonexistent"), [])
 
     def test_package_manager_arguments_cannot_override_the_grant_proxy(self):
         endpoint = "http://127.0.0.1:43127"
@@ -129,15 +192,23 @@ class InstallTransport(unittest.TestCase):
                     transport.validate_config(bad)
 
     def test_customer_proxy_must_be_complete_and_credential_pairs_match(self):
+        ca = tempfile.NamedTemporaryFile(suffix=".pem")
+        self.addCleanup(ca.close)
         base = {"server_host": "management.example.test", "server_port": 443,
-                "server_ca": "/unused", "grant_id": "ig_0123456789abcdef",
+                "server_ca": ca.name, "grant_id": "ig_0123456789abcdef",
                 "session_secret": "one-time-session-secret"}
-        for proxy in (
-            {"host": "proxy.example.test", "port": 8080, "username": "u"},
-            {"host": "", "port": 8080},
-            {"host": "proxy.example.test", "port": 0},
+        good = {"host": "proxy.example.test", "port": 8080}
+        # These pass, so each refusal below is about the one field that it changes.
+        for proxy in (good, dict(good, username="u", password="p"), dict(good, host="2001:db8::1")):
+            transport.validate_config(dict(base, customer_proxy=proxy))
+        endpoint, credentials = "proxy endpoint is invalid", "proxy credentials are incomplete"
+        for proxy, message in (
+            (dict(good, username="u"), credentials), (dict(good, password="p"), credentials),
+            (dict(good, host=""), endpoint), (dict(good, host="u:p@proxy.example.test"), endpoint),
+            (dict(good, host="http://proxy.example.test"), endpoint),
+            (dict(good, port=0), endpoint), (dict(good, port=65536), endpoint), (dict(good, port="x"), endpoint),
         ):
-            with self.subTest(proxy=proxy), self.assertRaises(transport.TransportError):
+            with self.subTest(proxy=proxy), self.assertRaisesRegex(transport.TransportError, message):
                 transport.validate_config(dict(base, customer_proxy=proxy))
 
     def test_management_connect_uses_grant_authenticated_upgrade_tunnel(self):

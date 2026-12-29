@@ -23,7 +23,7 @@ seed_state() {
     >"$tree/etc/drlink/config.json"
   cat >"$tree/etc/drlink/version" <<EOF
 PROJECT_VERSION=2.1.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 RELEASE_CHANNEL=dev
 SOURCE_REF=main
 BUNDLE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -185,6 +185,16 @@ seed_state "$TREE" mutated
 printf '%s\n' '{"schema_version":1,"vhosts":[{"hostname":"changed.example.test","certificate":"/etc/cert.pem","private_key":"/etc/key.pem","backend_port":18544}]}' >"$TREE/etc/drlink/frontend-external-vhosts.json"
 printf 'stale\n' >"$TREE/etc/drlink/frontend.conf"
 RESTORE_STDOUT="$WORKDIR/restore.stdout"
+LOCAL_INTENT="$TREE/etc/drlink/frontend-external-vhosts.json"
+LOCAL_BEFORE="$(sha256sum "$LOCAL_INTENT" "$TREE/etc/drlink/frontend.conf" "$TREE/etc/drlink/config.json")"
+if python3 "$ROOT/tools/frp-restore" "$BACKUP" >"$RESTORE_STDOUT" 2>"$WORKDIR/restore-conflict.stderr"; then
+  fail "restore silently removed a local external service"
+fi
+grep -q 'restore would discard or change local external ingress' "$WORKDIR/restore-conflict.stderr" || fail "local ingress conflict diagnostic"
+[[ "$(sha256sum "$LOCAL_INTENT" "$TREE/etc/drlink/frontend.conf" "$TREE/etc/drlink/config.json")" == "$LOCAL_BEFORE" ]] || fail "local ingress conflict mutated state"
+pass "RESTORE_EXTERNAL_INTENT_LOSS_REJECTED_WITHOUT_MUTATION"
+# Explicitly retire the synthetic local service before testing exact recovery.
+printf '%s\n' '{"schema_version":1,"vhosts":[]}' >"$LOCAL_INTENT"
 python3 "$ROOT/tools/frp-restore" "$BACKUP" >"$RESTORE_STDOUT" \
   || fail "exact restore"
 grep -q '"marker":"original"' "$TREE/etc/drlink/config.json" || fail "config restore"
@@ -212,10 +222,11 @@ grep -q 'original-enrollment' "$TREE/var/lib/drlink/enrollments/ticket.json" \
   || fail "enrollment restore"
 grep -q 'original-bootstrap' "$TREE/var/lib/drlink/bootstrap/ticket.json" \
   || fail "bootstrap restore"
-grep -q '"marker":"original"' "$TREE/var/log/drlink/audit.jsonl" \
-  || fail "audit.jsonl restore"
-grep -q '"marker":"original"' "$TREE/var/log/drlink/audit.jsonl.1" \
-  || fail "rotated audit restore"
+# The records of what happened since the backup stay; those of the backup do not replace them.
+grep -q '"marker":"mutated"' "$TREE/var/log/drlink/audit.jsonl" \
+  || fail "audit.jsonl of this Server was replaced"
+grep -q '"marker":"mutated"' "$TREE/var/log/drlink/audit.jsonl.1" \
+  || fail "rotated audit of this Server was replaced"
 [[ ! -f "$TREE/etc/drlink/frontend.conf" ]] || fail "absent optional file not removed"
 [[ "$(mode_of "$TREE/etc/frp/server_token")" == "0o600" ]] || fail "token mode"
 [[ "$(mode_of "$TREE/etc/drlink/pki")" == "0o700" ]] || fail "PKI directory mode"
@@ -273,7 +284,7 @@ python3 "$ROOT/tools/frp-backup" "$WORKDIR/cross.tar.gz" >/dev/null
 # Simulate newer installed product while backup remains older.
 cat >"$CROSS/etc/drlink/version" <<EOF
 PROJECT_VERSION=2.1.2
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 RELEASE_CHANNEL=dev
 SOURCE_REF=main
 BUNDLE_SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb

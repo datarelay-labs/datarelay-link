@@ -435,6 +435,15 @@ fi
 if printf '%s\n' "${MISSING_PYTHON_PACKAGES[@]}" | grep -qx python39-pyyaml; then
   fail "live Rocky8 python3.11 must not select python39-pyyaml"
 fi
+# A Server signs with cryptography; it must import under the same interpreter.
+FRP_DEPENDENCY_ROLE=server
+frp_collect_missing_python_packages
+printf '%s\n' "${MISSING_PYTHON_PACKAGES[@]}" | grep -qx python3.11-cryptography || fail "EL8 server needs the versioned cryptography package"
+if printf '%s\n' "${MISSING_PYTHON_PACKAGES[@]}" | grep -qx python3-cryptography; then
+  fail "EL8 server must not select platform python3-cryptography"
+fi
+frp_is_optional_acme_python_package python3.11-cryptography || fail "versioned cryptography is optional like the platform package"
+FRP_DEPENDENCY_ROLE=client
 pass "client yaml package mapping"
 
 # Live Rocky 8: active python3 is Python 3.11. python3-pyyaml is the platform

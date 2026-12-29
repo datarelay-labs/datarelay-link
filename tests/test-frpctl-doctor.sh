@@ -12,6 +12,11 @@ unset FRP_TEST_UNAME_S FRP_TEST_UNAME_M FRP_TEST_MACOS_PRODUCT_VERSION \
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
+# The healthy-Server fixtures are checked by the real Server execution
+# configuration reader, which requires every parent directory to be root-owned.
+# Fail clearly instead of surfacing a misleading "healthy server" diagnostic.
+[[ "$(id -u)" == 0 ]] || fail "requires root (run via sudo): Server execution config authority is root-owned"
+
 chmod +x "$ROOT/tools/frpctl" "$ROOT/tools/drlink"
 CTL="$ROOT/tools/drlink"
 # shellcheck disable=SC1091
@@ -24,7 +29,7 @@ export HOME="$WORKDIR/home"
 mkdir -p "$HOME"
 
 write_dummy_bin() {
-  local dest="$1" name="$2" version="${3:-0.71.0}"
+  local dest="$1" name="$2" version="${3:-0.72.1}"
   mkdir -p "$(dirname "$dest")"
   cat >"$dest" <<EOF
 #!/usr/bin/env bash
@@ -187,7 +192,7 @@ import json, sys
 from pathlib import Path
 Path(sys.argv[1]).write_text(json.dumps({
     "policy_healthy": True,
-    "policy_generation": 1,
+    "policy_generation": 0,  # the revision of the new database
     "max_concurrent": 64,
     "per_source_limit": 16,
     "dns_pending_limit": 32,
@@ -198,7 +203,7 @@ import json, sys
 from pathlib import Path
 Path(sys.argv[1]).write_text(json.dumps({
     "healthy": True,
-    "policy_generation": 1,
+    "policy_generation": 0,  # the revision of the new database
 }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
   : >"$tree/var/log/drlink/audit.jsonl"
@@ -301,6 +306,8 @@ PY
     >"$tree/var/lib/drlink/service-profiles.json"
   chmod 600 "$tree/var/lib/drlink/service-profiles.json"
   chmod 700 "$tree/var/log/drlink" "$tree/var/log/drlink/access" "$tree/var/log/drlink/egress"
+  # As the installer does. Where the account exists, the doctor asks for its right to write there.
+  ! id drlink-access >/dev/null 2>&1 || chown drlink-access "$tree/var/log/drlink/access"
   echo '{"schema_version":1,"nonces":{"abc":1}}' >"$tree/var/lib/drlink/mgmt-nonces.json"
   chmod 600 "$tree/var/lib/drlink/mgmt-nonces.json"
 }
@@ -793,7 +800,7 @@ pass "DOCTOR_FRP_UPDATE_GUIDANCE"
 VM="$WORKDIR/ver-mis"
 cp -a "$CL" "$VM"
 echo 'PROJECT_VERSION=1.2.0' >"$VM/etc/drlink/version"
-echo 'FRP_VERSION=0.71.0' >>"$VM/etc/drlink/version"
+echo 'FRP_VERSION=0.72.1' >>"$VM/etc/drlink/version"
 run_json "$VM" "$WORKDIR/ver.json" || true
 [[ "$(check_status "$WORKDIR/ver.json" project_version)" == "FAIL" ]] || fail "project version mismatch"
 grep -q 'drlink system update product' "$WORKDIR/ver.json" || fail "version recovery"
@@ -916,7 +923,8 @@ pass "DOCTOR_NO_SERVICE_RESTART"
 if grep -nE 'POST /enroll|/revoke|/release|method=.POST|Request\(.*, *data=' "$ROOT/lib/frp_doctor.py" "$ROOT/lib/frp-doctor-common.sh"; then
   fail "doctor source contains mutation HTTP"
 fi
-if grep -nE 'systemctl (start|stop|restart|enable|disable|daemon-reload)' "$ROOT/lib/frp_doctor.py" "$ROOT/lib/frp-doctor-common.sh"; then
+# A command that is run, not one that an answer advises.
+if grep -nE "['\"]systemctl['\"], *['\"](start|stop|restart|enable|disable|daemon-reload)|^[[:space:]]*systemctl (start|stop|restart|enable|disable|daemon-reload)" "$ROOT/lib/frp_doctor.py" "$ROOT/lib/frp-doctor-common.sh"; then
   fail "doctor source restarts services"
 fi
 pass "DOCTOR_NO_MANAGEMENT_MUTATION"

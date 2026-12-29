@@ -78,7 +78,6 @@ export FRP_RELEASE_CHANNEL=stable
 # shellcheck source=install-server.sh
 # Source only the migration helpers by extracting behavior via a mini check.
 MAIN_URL="https://raw.githubusercontent.com/datarelay-labs/datarelay-link/main/dist/bootstrap-client.sh"
-frp_is_official_main_installer_url "$MAIN_URL" || fail "main URL not recognized"
 STABLE_URL="$(frp_default_client_installer_url)"
 [[ "$STABLE_URL" != "$MAIN_URL" ]] || fail "stable default still main"
 [[ "$STABLE_URL" == *"v${PROJECT_VERSION}"* ]] || fail "stable default missing tag"
@@ -97,23 +96,17 @@ EOF
 chmod 0755 "$MOCKBIN/curl"
 export PATH="$MOCKBIN:$PATH" MOCK_CURL_LOG="$WORKDIR/curl.log"
 : >"$MOCK_CURL_LOG"
-export FRP_CLIENT_UPDATE_URL="http://example.invalid/bootstrap-client.sh"
-if frp_client_fetch_and_upgrade >"$WORKDIR/http.out" 2>"$WORKDIR/http.err"; then
-  fail "non-enrolled external update should be refused"
-fi
-grep -qi 'no external download' "$WORKDIR/http.err" || fail "external download refusal missing"
-[[ ! -s "$MOCK_CURL_LOG" ]] || fail "non-enrolled update invoked curl"
+for update_url in "http://example.invalid/bootstrap-client.sh" \
+  "https://raw.githubusercontent.com/datarelay-labs/datarelay-link/main/dist/bootstrap-client.sh"; do
+  export FRP_CLIENT_UPDATE_URL="$update_url"
+  export FRP_CLIENT_UPDATE_METADATA_URL="${update_url%/dist/*}/SHA256SUMS"
+  if frp_client_fetch_and_upgrade >"$WORKDIR/external.out" 2>"$WORKDIR/external.err"; then
+    fail "non-enrolled external update should be refused: $update_url"
+  fi
+  grep -qi 'no external download' "$WORKDIR/external.err" || fail "external download refusal missing: $update_url"
+  [[ ! -s "$MOCK_CURL_LOG" ]] || fail "non-enrolled update invoked curl: $update_url"
+done
 pass "NON_ENROLLED_EXTERNAL_UPDATE_REFUSED"
-
-# A stable client also rejects mutable refs even when transport is HTTPS.
-export FRP_CLIENT_UPDATE_URL="https://raw.githubusercontent.com/datarelay-labs/datarelay-link/main/dist/bootstrap-client.sh"
-export FRP_CLIENT_UPDATE_METADATA_URL="https://raw.githubusercontent.com/datarelay-labs/datarelay-link/main/SHA256SUMS"
-if frp_client_fetch_and_upgrade >"$WORKDIR/main.out" 2>"$WORKDIR/main.err"; then
-  fail "stable update should reject mutable main"
-fi
-grep -qi 'no external download' "$WORKDIR/main.err" || fail "external download refusal missing"
-[[ ! -s "$MOCK_CURL_LOG" ]] || fail "non-enrolled mutable-ref update invoked curl"
-pass "STABLE_MUTABLE_EXTERNAL_UPDATE_REFUSED"
 
 # Artifact SHA verification rejects a tampered payload when expected hash is set.
 GOOD="$FRP_CLIENT_TEST_ROOT/good.sh"
@@ -262,9 +255,12 @@ fi
 [[ ! -f "$failure_root/var/lib/drlink/install-txn.json" ]] || fail "artifact failure started mutation"
 pass "UNPUBLISHED_ARTIFACT_FAILS_WITH_RECOVERY_BEFORE_MUTATION"
 
-if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse v2.1.0 >/dev/null 2>&1; then
-  git -C "$ROOT" rev-parse v2.1.0 >/dev/null
+# The published tag object; a checkout without tags cannot answer.
+if v210="$(git -C "$ROOT" rev-parse --verify --quiet refs/tags/v2.1.0)"; then
+  [[ "$v210" == f4ccd32cfa206aacd3f58a5a268c7d23ddb898f6 ]] || fail "published tag v2.1.0 was moved: $v210"
+  pass "V210_TAG_UNTOUCHED"
+else
+  echo "NOT_RUN V210_TAG_UNTOUCHED (this checkout has no tag v2.1.0)"
 fi
-pass "V210_TAG_UNTOUCHED"
 
 echo "IMMUTABLE_RELEASE_CHANNEL_TEST=PASS"

@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import functools
 import hashlib
 import hmac
 import json
@@ -64,9 +65,11 @@ from functools import lru_cache
 
 try:
     from cryptography.exceptions import InvalidSignature as _NativeInvalidSignature
+    from cryptography.exceptions import UnsupportedAlgorithm as _NativeUnsupportedAlgorithm
     from cryptography.hazmat.backends import default_backend as _native_default_backend
     from cryptography.hazmat.primitives import hashes as _NATIVE_HASHES
     from cryptography.hazmat.primitives.asymmetric import ec as _NATIVE_EC
+    from cryptography.hazmat.primitives.serialization import Encoding as _NativeEncoding, PublicFormat as _NativePublicFormat
     from cryptography.hazmat.primitives.serialization import load_pem_public_key as _native_load_public_key
     from cryptography.hazmat.primitives.serialization import load_pem_private_key as _native_load_private_key
 except ImportError:
@@ -81,6 +84,7 @@ MGMT_OP_CATALOG_READ = 'catalog.read'
 MGMT_OP_REMOTE_SERVICE_SET = 'remote-service.set'
 MGMT_OP_REMOTE_SERVICE_DELETE = 'remote-service.delete'
 MGMT_OP_REMOTE_SERVICE_STATUS = 'remote-service.status'
+MGMT_OP_WEB_CONNECTION = 'web.connection'
 MGMT_OP_AGENT_LIFECYCLE = 'agent.lifecycle'
 MGMT_OP_AI_JOB_CLAIM = 'ai-job.claim'
 MGMT_OP_AI_JOB_COMPLETE = 'ai-job.complete'
@@ -197,17 +201,6 @@ def extract_machine_id(headers):
         or header_get(headers, 'X-Machine-ID')
         or ''
     ).strip()
-
-
-def parse_mgmt_timestamp(headers):
-    raw = str(
-        header_get(headers, HEADER_TIMESTAMP)
-        or header_get(headers, 'X-Mgmt-Timestamp')
-        or ''
-    ).strip()
-    if raw == '':
-        raise ValueError('missing timestamp')
-    return int(raw)
 
 
 def _run_openssl(args, input_bytes=None, extra_env=None):
@@ -353,29 +346,27 @@ def canonicalize_pubkey_from_private(key_path):
 
 
 def canonicalize_pubkey_pem(pem):
-    text = str(pem or '').replace('\r\n', '\n').strip() + '\n'
+    return _canonicalize_pubkey_text(str(pem or '').replace('\r\n', '\n').strip() + '\n')
+
+
+# A public key's canonical form and DER never change. Each miss runs OpenSSL
+# twice or more; request verification and relay supervision repeat the same
+# few enrolled keys. A refusal raises and is not remembered.
+@functools.lru_cache(maxsize=1024)
+def _canonicalize_pubkey_text(text):
     if len(text) > MAX_PUBKEY_PEM_LEN:
         raise ValueError('public key is too large')
     if 'PRIVATE KEY' in text.upper():
         raise ValueError('private key material is not allowed')
     if not text.startswith('-----BEGIN PUBLIC KEY-----'):
         raise ValueError('public key must be a PUBLIC KEY PEM')
-    fd, tmp_in = tempfile.mkstemp(prefix='frp-pubkey.', suffix='.pem')
-    os.close(fd)
-    try:
-        os.chmod(tmp_in, 0o600)
-        Path(tmp_in).write_text(text, encoding='utf-8')
-        out = _run_openssl(['pkey', '-pubin', '-in', tmp_in, '-pubout'])
-        canon = out.decode('utf-8').replace('\r\n', '\n')
-        if not canon.endswith('\n'):
-            canon += '\n'
-        _assert_p256_public(tmp_in)
-        return canon
-    finally:
-        try:
-            os.unlink(tmp_in)
-        except OSError:
-            pass
+    with tempfile.TemporaryDirectory(prefix='frp-pubkey.') as work:
+        path = Path(work) / 'key.pem'
+        path.write_text(text, encoding='utf-8')
+        out = _run_openssl(['pkey', '-pubin', '-in', str(path), '-pubout'])
+        _assert_p256_public(path)
+    canon = out.decode('utf-8').replace('\r\n', '\n')
+    return canon if canon.endswith('\n') else canon + '\n'
 
 
 def _assert_p256_public(pub_path):
@@ -390,29 +381,19 @@ def _assert_p256_public(pub_path):
 
 
 def pubkey_der(pem):
-    canon = canonicalize_pubkey_pem(pem)
-    fd, tmp_in = tempfile.mkstemp(prefix='frp-pubkey.', suffix='.pem')
-    os.close(fd)
-    try:
-        os.chmod(tmp_in, 0o600)
-        Path(tmp_in).write_text(canon, encoding='utf-8')
-        return _run_openssl(['pkey', '-pubin', '-in', tmp_in, '-outform', 'DER'])
-    finally:
-        try:
-            os.unlink(tmp_in)
-        except OSError:
-            pass
+    return _pubkey_der_text(canonicalize_pubkey_pem(pem))
+
+
+@functools.lru_cache(maxsize=1024)
+def _pubkey_der_text(canon):
+    with tempfile.TemporaryDirectory(prefix='frp-pubkey.') as work:
+        path = Path(work) / 'key.pem'
+        path.write_text(canon, encoding='utf-8')
+        return _run_openssl(['pkey', '-pubin', '-in', str(path), '-outform', 'DER'])
 
 
 def pubkey_fingerprint(pem):
     return hashlib.sha256(pubkey_der(pem)).hexdigest()
-
-
-def fingerprint_display(fingerprint_hex):
-    text = str(fingerprint_hex or '').strip().lower()
-    if not text:
-        return ''
-    return 'sha256:' + text[:16]
 
 
 def validate_private_key(key_path):
@@ -499,6 +480,25 @@ def _validated_verification_public_key(pem):
     or private key material. A replaced key uses a different cache key; invalid
     keys are not cached. ECDSA still verifies every message below.
     """
+    # The registry normally contains the canonical named-curve SPKI emitted
+    # by enrollment. Validate it with the same native crypto backend used for
+    # ECDSA verification, requiring an exact canonical serialization. This
+    # avoids two OpenSSL child processes for a cold, already-canonical key.
+    # Noncanonical, unsupported or invalid inputs retain the legacy parser
+    # and its error behavior. No authentication decision is cached.
+    if (_NATIVE_EC is not None and len(pem) <= MAX_PUBKEY_PEM_LEN
+            and PUBKEY_PEM_RE.fullmatch(pem)):
+        try:
+            key = _native_load_public_key(
+                pem.encode("ascii"), backend=_native_default_backend())
+            if (isinstance(key, _NATIVE_EC.EllipticCurvePublicKey)
+                    and isinstance(key.curve, _NATIVE_EC.SECP256R1)
+                    and key.public_bytes(_NativeEncoding.PEM, _NativePublicFormat.SubjectPublicKeyInfo)
+                    == pem.encode("ascii")):
+                return pem
+        except (ValueError, TypeError, _NativeUnsupportedAlgorithm):
+            # Compatibility parser must independently validate or reject.
+            return canonicalize_pubkey_pem(pem)
     return canonicalize_pubkey_pem(pem)
 
 
@@ -561,49 +561,6 @@ def verify_signature(pub_pem, message, signature_b64):
                 os.unlink(tmp)
             except OSError:
                 pass
-
-
-def verify_signed_mgmt_request(
-    pub_pem,
-    machine_id,
-    headers,
-    body,
-    *,
-    op,
-    method=None,
-    path=None,
-    now=None,
-    max_skew=MGMT_MAX_CLOCK_SKEW,
-):
-    """Verify timestamp, nonce syntax, operation binding, body hash, and ECDSA signature.
-
-    Does not look up enrollment status or consume the nonce store.
-    Returns (error_message_or_None, ts, nonce).
-    """
-    try:
-        ts = parse_mgmt_timestamp(headers)
-    except Exception:
-        return 'invalid timestamp', None, None
-    nonce = str(header_get(headers, HEADER_NONCE) or '').strip().lower()
-    signature = str(header_get(headers, HEADER_SIGNATURE) or '').strip()
-    if not signature:
-        return 'missing signature', None, None
-    if now is None:
-        now = int(time.time())
-    if abs(int(now) - ts) > int(max_skew):
-        return 'request timestamp outside allowed window', None, None
-    if not MGMT_NONCE_RE.fullmatch(nonce or ''):
-        return 'invalid nonce', None, None
-    message = signed_message(
-        machine_id, body, ts, nonce, op=op, method=method, path=path
-    )
-    try:
-        ok = verify_signature(pub_pem, message, signature)
-    except ValueError as exc:
-        return str(exc), None, None
-    if not ok:
-        return 'invalid signature', None, None
-    return None, ts, nonce
 
 
 def parse_args(argv=None):

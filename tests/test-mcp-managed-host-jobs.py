@@ -18,6 +18,7 @@ import base64
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -32,6 +33,7 @@ import drlink_agent_jobs as job_runtime  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 from drlink_agent_jobs import JobSupervisor  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 from drlink_mcp_bridge import MCPBridge, TOOL_DEFS  # noqa: E402
 
 JOB_TOOLS = ("job_start", "job_poll", "job_input", "job_stop")
@@ -98,6 +100,47 @@ class _JobFixture(DispatchFixture):
         self.assertFalse(is_error, payload)
         return payload
 
+    def test_get_host_exposes_execution_accounts_and_job_start_schema_accepts_run_as(self):
+        v24.set_permission_object(self.plane, "host-info", permissions=["host-info"], oneshot=True)
+        v24.set_ai_access_rule(self.plane, "ops-host-info", mode="whitelist", source="ops",
+                               destination=HOST, permission="host-info", enabled=True, oneshot=True)
+        self.plane.conn.execute(
+            "UPDATE clients SET ai_execution_version=1, ai_execution_profile_json='{}', "
+            "ai_execution_enrollment='fixture' WHERE id=?", (MACHINE,))
+        self.plane.commit_if_autonomous()
+        profile = {"accounts": {"allowed": {}, "denied": {}}}
+        def grant(_plane, *, identity, principal_id, destination, capability, run_as,
+                  local_accounts, approved_profile):
+            self.assertEqual((identity, destination, capability), ("ops", HOST, "exec"))
+            self.assertEqual(local_accounts, ["allowed", "denied"])
+            return {"action": "ALLOW" if run_as == "allowed" else "DENY"}
+        with mock.patch.object(v24, "normalize_approved_execution_profile", return_value=profile), \
+             mock.patch.object(v24, "resolve_ai_execution_grant", side_effect=grant):
+            is_error, host = self.call("get_host", endpoint=HOST)
+        self.assertFalse(is_error, host)
+        self.assertEqual(host["execution_accounts"], ["allowed"])
+        descriptor = next(item for item in TOOL_DEFS if item[0] == "job_start")
+        self.assertIn("run_as", descriptor[3]["properties"])
+
+    def test_legacy_job_start_refuses_run_as_without_protocol_support(self):
+        is_error, result = self.call("job_start", endpoint=HOST, command="true", run_as="nobody")
+        self.assertTrue(is_error)
+        self.assertIn("run_as requires an account-bound", result["text"])
+
+    def test_account_bound_job_start_rechecks_requested_account(self):
+        grant = {"account": "alice", "client": MACHINE,
+                 "identity": {"generation": "fixture"}, "operand": "/"}
+        with mock.patch.object(self.plane, "_uei_job_authority", return_value=grant) as authorize, \
+             mock.patch.object(self.bridge, "_reserve_managed_job", return_value=True), \
+             mock.patch.object(self.bridge, "_granted_uid", return_value=1000), \
+             mock.patch.object(self.plane, "enqueue_uei_job") as enqueue, \
+             mock.patch.object(self.plane, "record_ai_activity"):
+            self.bridge._uei_managed_job_start(self.principal, {"id": "ep", "name": HOST},
+                                               {"id": MACHINE}, "true", 30, run_as="alice")
+        args = authorize.call_args[0][-1]
+        self.assertEqual(args["run_as"], "alice")
+        self.assertEqual(enqueue.call_args.kwargs["arguments"]["run_as"], "alice")
+
     def test_job_timeout_cap_uses_min_server_agent_rule_and_audits_deny(self):
         self.supervisor.max_execution_seconds = 12
         config = Path(self.tmp, "etc/drlink/config.json")
@@ -134,6 +177,97 @@ class _JobFixture(DispatchFixture):
         self.assertFalse(is_error, started)
         completed, _out, _err = self.wait_done(started["job_id"], principal=self.other)
         self.assertEqual(completed["state"], "DONE")
+
+    def test_a_lost_answer_leads_back_to_the_same_job(self):
+        seen = Path(self.tmp, "runs")
+        request = dict(endpoint=HOST, command="echo run >> %s; echo out; sleep 60" % seen, execution_timeout=90)
+        first = self.start(request["command"], execution_timeout=90, request_id="request-0001")
+        # The caller never saw ``first``: it only knows what it asked for.
+        is_error, again = self.call("job_start", request_id="request-0001", **request)
+        self.assertFalse(is_error, again)
+        self.assertEqual(again["job_id"], first["job_id"])
+        self.assertTrue(again["repeated_request"])
+        until = time.monotonic() + 10
+        while not base64.b64decode(again.get("stdout", {}).get("data_b64", "")) and time.monotonic() < until:
+            again = self.call("job_start", request_id="request-0001", **request)[1]
+        self.assertEqual(base64.b64decode(again["stdout"]["data_b64"]), b"out\n")
+        self.assertEqual(seen.read_text(), "run\n")
+        self.assertEqual(self._active_reservations(), 1)
+        # Not for another request, and unknown to another identity: that one gets a job of its own.
+        is_error, denied = self.call("job_start", request_id="request-0001", **dict(request, command="true"))
+        self.assertTrue(is_error)
+        self.assertIn("already used", denied["text"])
+        is_error, other = self.call("job_start", principal=self.other, request_id="request-0001",
+                                    endpoint=HOST, command="true", execution_timeout=30)
+        self.assertFalse(is_error, other)
+        self.assertNotEqual(other["job_id"], first["job_id"])
+        self.assertTrue(self.call("job_poll", principal=self.other, job_id=first["job_id"])[0])
+        # Without the right to run it there is no answer about it, and the job ends.
+        is_error, stopped = self.call("job_stop", job_id=again["job_id"])
+        self.assertFalse(is_error, stopped)
+        self.wait_done(first["job_id"])
+        v24.set_ai_access_rule(self.plane, "ops-run", enabled=False)
+        is_error, refused = self.call("job_start", request_id="request-0001", **request)
+        self.assertTrue(is_error, refused)
+        self.assertNotIn("stdout", refused)
+        self.assertEqual(seen.read_text(), "run\n")
+
+    def test_concurrent_repeats_start_one_job(self):
+        seen, answers = Path(self.tmp, "runs"), []
+
+        def call():
+            with self.plane.request_scope():  # as the MCP service does for each request
+                answers.append(self.call("job_start", endpoint=HOST, command="echo run >> %s" % seen,
+                                         execution_timeout=30, request_id="request-0002"))
+        threads = [threading.Thread(target=call) for _ in range(6)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual({answer[1].get("job_id") for answer in answers}, {answers[0][1]["job_id"]}, answers)
+        self.wait_done(answers[0][1]["job_id"])
+        self.assertEqual(seen.read_text(), "run\n")
+
+    def test_a_repeat_while_the_first_call_still_starts_the_job(self):
+        entered, go, first = threading.Event(), threading.Event(), []
+        real = self.bridge._reserve_managed_job
+
+        def slow(*a, **k):
+            entered.set()
+            go.wait(20)
+            return real(*a, **k)
+        request = dict(endpoint=HOST, command="true", execution_timeout=30, request_id="request-0004")
+        with mock.patch.object(self.bridge, "_reserve_managed_job", slow):
+            def start():
+                with self.plane.request_scope():
+                    first.append(self.call("job_start", **request))
+            thread = threading.Thread(target=start)
+            thread.start()
+            self.assertTrue(entered.wait(20))
+            is_error, again = self.call("job_start", **request)
+            self.assertFalse(is_error, again)
+            self.assertEqual((again["state"], again["repeated_request"]), ("STARTING", True))
+            self.assertIn("not started yet", self.call("job_stop", job_id=again["job_id"])[1]["text"])
+            self.assertIn("not_found", self.call("job_poll", principal=self.other, job_id=again["job_id"])[1]["text"])
+            go.set()
+            thread.join()
+        self.assertEqual(first[0][1]["job_id"], again["job_id"])
+        self.wait_done(again["job_id"])
+        # One that never came to its end does not look like a job for ever.
+        self.plane.claim_ai_job_request(self.principal["id"], "request-0005", "f", "mhj_" + "0" * 32)
+        self.plane.conn.execute("UPDATE ai_job_requests SET created_at='2026-01-01T00:00:00Z' WHERE request_id='request-0005'")
+        self.assertIn("another request_id", self.call("job_poll", job_id="mhj_" + "0" * 32)[1]["text"])
+
+    def test_a_request_that_started_nothing_can_be_repeated(self):
+        for bad in ("short", "with space 1", "x" * 129, 12345678):
+            self.assertTrue(self.call("job_start", endpoint=HOST, command="true", request_id=bad)[0], bad)
+        with mock.patch.object(self.bridge, "_reserve_managed_job", return_value=False):
+            self.assertTrue(self.call("job_start", endpoint=HOST, command="true", request_id="request-0003")[0])
+        self.assertNotIn("repeated_request", self.start("true", execution_timeout=3600, request_id="request-0003"))
+
+    def test_accepted_input_can_be_read_back(self):
+        job = self.start("cat", execution_timeout=30)["job_id"]
+        self.assertFalse(self.call("job_input", job_id=job, data_b64=base64.b64encode(b"12345").decode())[0])
+        self.assertEqual(self.call("job_poll", job_id=job)[1]["stdin_accepted_bytes"], 5)
+        self.call("job_stop", job_id=job)
 
     def test_malformed_persisted_rule_timeout_cap_denies_without_queue_or_reservation(self):
         v24.set_ai_access_rule(self.plane, "other-run", job_timeout_seconds=15)
@@ -480,8 +614,8 @@ class ManagedHostJobTests(_JobFixture):
         """Make the Bridge see no result for one op, as if the Agent link dropped."""
         original = type(self.bridge)._await_job_result
 
-        def lost(bridge, job_id, client_id, capability, arguments, patterns, timeout):
-            result = original(bridge, job_id, client_id, capability, arguments, patterns, timeout)
+        def lost(bridge, job_id, client_id, capability, arguments, patterns, timeout, **options):
+            result = original(bridge, job_id, client_id, capability, arguments, patterns, timeout, **options)
             if arguments.get("op") == op:
                 return {"result": status, "error": "agent did not complete the job"}
             return result
@@ -596,7 +730,10 @@ class ManagedHostJobTests(_JobFixture):
     def test_sweeper_stops_unattended_job_after_grant_revocation_once(self):
         kept = self.start("sleep 60")["job_id"]
         revoked_job = self.start("sleep 61")["job_id"]
+        count = lambda: self.plane.conn.execute("SELECT COUNT(*) FROM ai_activity").fetchone()[0]
+        before = count()
         self.assertEqual(self.bridge.sweep_managed_jobs(), 0)  # nothing revoked yet
+        self.assertEqual(count(), before, "looking after a job is no activity of the AI")
         # Revoke the whole grant: both of this principal's jobs lose authorization.
         v24.set_ai_access_rule(self.plane, "ops-run", mode="whitelist", source="ops",
                                destination=HOST, permission="run", enabled=False, oneshot=True)
@@ -632,6 +769,15 @@ class ManagedHostJobTests(_JobFixture):
         self.assertEqual(self.bridge.sweep_managed_jobs(), 0)
         time.sleep(0.5)
         self.assertEqual(self._supervisor_state(job_id), "RUNNING")
+        # Nobody asked for these looks, so the log of what the AI did does not list them.
+        def recorded():
+            return self.plane.conn.execute("SELECT COUNT(*) FROM ai_activity").fetchone()[0]
+        before = recorded()
+        for _ in range(3):
+            self.assertEqual(self.bridge.sweep_managed_jobs(), 0)
+        self.assertEqual(recorded(), before)
+        self.call("job_poll", job_id=job_id, stdout_cursor=0, stderr_cursor=0, wait_ms=0)
+        self.assertGreater(recorded(), before)
         self.call("job_stop", job_id=job_id)
 
     def test_sweeper_observes_terminal_authorized_job_and_releases_server_quota(self):
@@ -651,6 +797,38 @@ class ManagedHostJobTests(_JobFixture):
                                           stderr_cursor=0, wait_ms=0)
         self.assertFalse(is_error, caller_poll)
         self.assertIn(b"TERMINAL_SWEEP_OK", base64.b64decode(caller_poll["stdout"]["data_b64"]))
+
+    def test_sweeper_leaves_jobs_of_an_identity_connected_by_oauth_alone(self):
+        self.plane.conn.execute("UPDATE ai_principals SET credential_status = 'verified' WHERE name = 'ops'")
+        self.plane.commit_if_autonomous()
+        self.principal = self.plane.get_principal("ops")
+        job_id = self.start("sleep 60")["job_id"]
+        self.assertEqual(self.bridge.sweep_managed_jobs(), 0)
+        self.assertEqual(self._supervisor_state(job_id), "RUNNING")
+        self.call("job_stop", job_id=job_id)
+
+    def test_the_control_service_releases_finished_jobs_nobody_asks_about(self):
+        job_id = self.start("true")["job_id"]
+        self.plane.conn.execute(
+            "UPDATE ai_jobs SET status='done', payload_json=json_set(payload_json, '$.authz.execution', "
+            "json('{\"execution_timeout\": 30}')) WHERE json_extract(payload_json, '$.arguments.job_key') = ? "
+            "AND json_extract(payload_json, '$.arguments.op') = 'job_start'", (job_id,))
+        self.plane.commit_if_autonomous()
+        with tempfile.TemporaryDirectory(prefix="drlink-ctl-") as folder:
+            service = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().parents[1] / "lib/drlink_mcp_control.py"), "--socket", folder + "/c.sock", "--root", self.tmp],
+                env={**os.environ, "DRLINK_MCP_JOB_SWEEP_SECONDS": "0.2"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                end = time.monotonic() + 15
+                state = None
+                while state is None and time.monotonic() < end and service.poll() is None:
+                    time.sleep(0.1)
+                    state = self.plane.conn.execute(
+                        "SELECT terminal_state FROM managed_job_reservations WHERE job_id=?", (job_id,)).fetchone()[0]
+            finally:
+                service.terminate()
+                output = service.communicate(timeout=15)[0]
+        self.assertEqual(state, "RECONCILED", output[-500:])
 
     def test_sweeper_stops_jobs_of_a_disabled_principal(self):
         job_id = self.start("sleep 60")["job_id"]

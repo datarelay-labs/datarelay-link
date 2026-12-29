@@ -41,6 +41,22 @@ try {
     Assert-FrpTrue ($cmdline -match 'del /f /q') 'cleanup deletes the launchers'
     Assert-FrpTrue ($cmdline -match 'rmdir') 'cleanup removes now-empty directories only'
     Assert-FrpTrue ($cmdline -notmatch 'rmdir /s') 'cleanup never recurses'
+
+    # The cleanup must not end with the SSH or WinRM session of the command.
+    if (Test-FrpIsWindowsHost) {
+        $null = Remove-FrpProductRoot -Root $root -DeferLaunchers
+        for ($i = 0; $i -lt 60 -and (Test-Path -LiteralPath $root); $i++) { Start-Sleep -Milliseconds 500 }
+        Assert-FrpTrue (-not (Test-Path -LiteralPath $root)) 'deferred cleanup removes the launchers and the empty root'
+    }
+    $script:detached = @(); $script:ordinary = 0; $script:answer = 0
+    function Start-FrpDetachedProcess { param($CommandLine, $WorkingDirectory) $script:detached += $CommandLine; return [pscustomobject]@{ ReturnValue = $script:answer } }
+    function Start-Process { $script:ordinary++ }
+    Start-FrpDeferredCommand -CommandLine 'del /f /q "C:\a b\drlink.cmd"'
+    Assert-FrpTrue ($script:detached[0].EndsWith('/d /s /c "del /f /q "C:\a b\drlink.cmd""')) 'the detached start gets the whole command line'
+    Assert-FrpEqual 0 $script:ordinary 'no start inside the session when the detached one works'
+    $script:answer = 2
+    Start-FrpDeferredCommand -CommandLine 'x'
+    Assert-FrpEqual 1 $script:ordinary 'the ordinary start is used when the host refuses the detached one'
     Write-FrpTestPass 'test-uninstall-defers-running-launcher'
 } finally {
     Remove-FrpWindowsTestRoot
