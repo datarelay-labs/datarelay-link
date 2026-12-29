@@ -1022,6 +1022,40 @@ def customer_proxy(paths):
     return load_customer_proxy(paths.root or None)
 
 
+def access_revocation_check(body):
+    """(status, message, detail, action): do open connections end when their access is withdrawn?"""
+    try:
+        state = json.loads(body.decode('utf-8'))['revocation']
+        word, reason = state['state'], str(state.get('reason') or '')
+    except (ValueError, KeyError, TypeError, AttributeError):
+        word, reason = 'unknown', 'the access service does not report it'
+    if word == 'ok':
+        return PASS, 'open connections end when their access is withdrawn', '', ''
+    if word == 'unavailable':
+        return (WARN, 'open connections do not end when their access is withdrawn', reason,
+                'New connections are still decided by the policy. To end the open ones after a change, restart '
+                'drlink-frps; this interrupts every Remote Service.')
+    return (WARN, 'it is not verified that open connections end when their access is withdrawn', reason,
+            'Look at: journalctl -u drlink-access')
+
+
+def rule_expiry_check(path, now=None):
+    """(status, message, detail, action): is every Rule expiry recorded, so that an earlier clock cannot undo it?"""
+    action = 'Look at: journalctl -u drlink-allocator'
+    try:
+        with open(path, encoding='utf-8') as handle:
+            state = json.load(handle)
+        age = (time.time() if now is None else now) - float(state['at'])
+        error = str(state.get('error') or '')
+    except (OSError, ValueError, KeyError, TypeError):
+        return WARN, 'it is not known whether Rule expiries are recorded', path, action
+    if error:
+        return WARN, 'Rule expiries cannot be recorded; after a clock change an expired Rule could count again', error, action
+    if age > 120:
+        return WARN, 'Rule expiries have not been recorded lately', 'last %d seconds ago' % age, action
+    return PASS, 'Rule expiries are recorded when they pass', '', ''
+
+
 def https_healthz(url, ca_path, timeout=NETWORK_TIMEOUT, proxy=None):
     parsed = urlparse(url)
     if parsed.scheme != 'https':
@@ -1956,12 +1990,14 @@ def check_access_control(report, paths, facts, cfg):
         try:
             with direct_opener().open(health_url, timeout=NETWORK_TIMEOUT) as resp:
                 code = int(getattr(resp, 'status', 0) or resp.getcode())
+                body = resp.read(65536)
             if code == 200:
                 report.add(
                     'access_plugin_health', PASS,
                     'access plugin GET /healthz succeeded',
                     health_url, '', 'runtime',
                 )
+                report.add('access_revocation', *access_revocation_check(body), 'runtime')
             else:
                 report.add(
                     'access_plugin_health', FAIL,
@@ -1984,6 +2020,9 @@ def check_access_control(report, paths, facts, cfg):
             'access plugin /healthz was not tested (network skipped)',
             '', '', 'runtime',
         )
+
+    if access_active and not skip_network:
+        report.add('rule_expiry_record', *rule_expiry_check('/run/drlink/rule-expiry.json'), 'runtime')
 
     log_rel = '/var/log/drlink/access/connections.jsonl'
     if isinstance(cfg, dict):

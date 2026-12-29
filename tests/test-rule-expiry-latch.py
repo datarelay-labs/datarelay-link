@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -150,6 +151,24 @@ class ExpiryLatch(unittest.TestCase):
         self.tick(BACK + timedelta(seconds=1), 6)
         self.assertEqual(self.keeper.error, "")
         self.assertFalse(self.allowed("remote", BACK))
+
+
+
+class KeeperIsVisible(unittest.TestCase):
+    def test_diagnostics_reads_what_the_keeper_did(self):
+        import frp_doctor as doctor
+        with tempfile.TemporaryDirectory(prefix="drl-keeper-") as root:
+            Path(root, "run/drlink").mkdir(parents=True)
+            path = str(Path(root, "run/drlink/rule-expiry.json"))
+            self.assertEqual(doctor.rule_expiry_check(path)[0], "WARN", "no keeper")
+            keeper = relay.ExpiryKeeper(root)
+            keeper.publish()
+            self.assertEqual(doctor.rule_expiry_check(path)[0], "PASS")
+            self.assertEqual(doctor.rule_expiry_check(path, now=time.time() + 600)[0], "WARN", "a keeper that stopped")
+            keeper.error = "disk full"
+            keeper.publish()
+            status, _message, detail, _action = doctor.rule_expiry_check(path)
+            self.assertEqual((status, detail), ("WARN", "disk full"))
 
 
 if __name__ == "__main__":

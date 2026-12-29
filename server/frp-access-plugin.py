@@ -581,6 +581,7 @@ class AccessCallbacks:
         self._health_slots = threading.BoundedSemaphore(self.HEALTH_CHECKS)
         self._refused, self._report_at = Counter(), 0.0
         self.open_connections = None  # set by main(): it acts on the frps of this machine
+        self.not_watched = "open connections are not watched"
 
     def attach(self, server):
         self._server = server
@@ -701,11 +702,13 @@ class AccessCallbacks:
                 except Exception:
                     load_error = load_error or "control DB unhealthy"
             ok = load_error is None and plane is not None
+            revocation = self.open_connections.status() if self.open_connections is not None else {
+                "state": "unavailable", "reason": self.not_watched, "checked_at": None}
+            # New connections are decided whatever happens to the open ones, so that alone is no 503.
             return 200 if ok else 503, {
                 "ok": ok, "error": load_error, "clients": int(state.get("clients") or 0),
                 "published_services": int(state.get("services") or 0), "authority": "sqlite",
-                "open_connections": getattr(self.open_connections, "problem", None) or "ended when access is withdrawn"
-                if self.open_connections is not None else "not watched"}
+                "degraded": revocation["state"] != "ok", "revocation": revocation}
         finally:
             _release_plane(self._cache, plane)
 
@@ -885,9 +888,11 @@ class OpenConnections:
     """
     POLL_SECONDS = 1.0
     FULL_SECONDS = 15.0
+    LATE_SECONDS = 15.0
 
     def __init__(self, cache, sockets):
         self._cache, self._sockets = cache, sockets
+        self._checked_at, self._checked, self._failure = None, time.monotonic(), None
         self._seen, self._revision, self._looked_at, self._warned = None, None, 0.0, None
         self.problem = sockets.problem()
         if self.problem:
@@ -908,8 +913,26 @@ class OpenConnections:
                     self._warned = str(exc)
                     _LOG.warning("open connections could not be checked: %s", exc)
 
+    def status(self):
+        """Whether withdrawn access really ends. ``checked_at`` is when the last complete comparison began: every
+        change that was stored before it has been applied to the open connections."""
+        late = time.monotonic() - self._checked > self.LATE_SECONDS
+        reason = self.problem or self._failure or ("the last comparison is too long ago" if late else "")
+        return {"state": "unavailable" if self.problem else "degraded" if reason else "ok",
+                "reason": reason, "checked_at": self._checked_at}
+
     def look(self):
         """One comparison; returns how many connections were ended. What fails is tried again the next time."""
+        began = time.time()
+        try:
+            ended = self._look()
+        except Exception as exc:
+            self._failure = str(exc) or type(exc).__name__
+            raise
+        self._checked_at, self._checked, self._failure = began, time.monotonic(), None
+        return ended
+
+    def _look(self):
         root = RP.root_from_cfg(json.loads(self._cache.config_path.read_text(encoding="utf-8")))
         seen = self._cache._db_fingerprint(root)  # taken first: a commit during the work causes another look
         if seen == self._seen:
@@ -930,8 +953,13 @@ class OpenConnections:
             _release_plane(self._cache, plane)
         if withdrawn is None:
             raise RuntimeError("the policy cannot be read now")
-        ended = Counter(key for key, handle in (((port, source), handle) for port, source, handle in open_now)
-                        if key in withdrawn and self._sockets.end(handle))
+        lost = [((port, source), handle) for port, source, handle in open_now if (port, source) in withdrawn]
+        ended = Counter(key for key, handle in lost if self._sockets.end(handle))
+        if lost:
+            still = {handle for _port, _source, handle in self._sockets.open()}
+            left = sum(handle in still for _key, handle in lost)
+            if left:
+                raise RuntimeError("%d open connection(s) without access could not be ended" % left)
         self._seen, self._revision, self._looked_at = seen, revision, time.monotonic()
         if ended and ACL is not None:
             ACL.emit_conn_logs([dict(
@@ -995,6 +1023,7 @@ def main():
         try:
             handler.open_connections = OpenConnections(cache, TcpSockets(pwd.getpwnam("drlink-frps").pw_uid)).start()
         except Exception as exc:  # new connections are decided whatever happens here
+            handler.not_watched = str(exc) or type(exc).__name__
             _LOG.warning("open connections stay when their access is withdrawn: %s", exc)
     print("drlink-access listening on http://%s:%s%s" % (host, port, plugin_path), flush=True)
     try:

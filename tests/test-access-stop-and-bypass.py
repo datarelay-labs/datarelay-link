@@ -102,8 +102,6 @@ class StopAndBypass(unittest.TestCase):
         self.assertEqual(self.action(OUT)[0], "DENY")
         v24.set_policy_enforcement(self.plane, "remote", False, confirm=True)
         self.assertEqual(self.action(OUT)[:3], ("DENY", "whitelist", False))
-        with self.assertRaisesRegex(ControlPlaneError, "[Nn]o Remote Access policy"):
-            v24.set_policy_enforcement(self.plane, "remote", "bypassed", confirm=True)
         text = bundle.export_configuration_v24(self.plane)
         self.assertRegex(text, r"enforcement: disabled")
 

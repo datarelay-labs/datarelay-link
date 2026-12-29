@@ -26,6 +26,7 @@ from urllib.parse import quote
 
 LOG = logging.getLogger("drlink.expiry_relay")
 SOCKET_NAME = "rule-expiry-relay.sock"
+STATUS_NAME = "rule-expiry.json"
 ACCOUNTS = ("drlink-access", "drlink-egress")
 GROUP = "drlink-state"
 _MAX_REQUEST_BYTES = 4096
@@ -47,6 +48,7 @@ class ExpiryKeeper:
         self.error = ""
         self._anchor = None  # (wall, monotonic) that agree with each other
         self._known = frozenset()
+        self._published = None  # (monotonic, error)
 
     def _pending(self) -> frozenset:
         import sqlite3
@@ -97,9 +99,26 @@ class ExpiryKeeper:
                 LOG.error("Rule expiry could not be recorded: %s", exc)
             self.error = str(exc) or type(exc).__name__
 
+    def publish(self) -> None:
+        """What ``system diagnostics`` reads: the time and result of the last tick. Rewritten on a change and twice a
+        minute, so that a keeper that stopped does not look like one that works."""
+        now = time.monotonic()
+        if self._published is not None and self._published[1] == self.error and now - self._published[0] < 30:
+            return
+        path = Path(self.root or "/") / "run" / "drlink" / STATUS_NAME
+        try:
+            fresh = path.with_name(path.name + ".new")
+            fresh.write_text(json.dumps({"at": time.time(), "error": self.error}), encoding="utf-8")
+            os.chmod(fresh, 0o644)
+            os.replace(fresh, path)
+            self._published = (now, self.error)
+        except OSError as exc:
+            LOG.debug("Rule expiry status could not be written: %s", exc)
+
     def run(self) -> None:
         while True:
             self.tick()
+            self.publish()
             time.sleep(self.TICK_SECONDS)
 
 

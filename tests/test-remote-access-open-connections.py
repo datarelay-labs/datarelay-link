@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 os.environ["DRLINK_SKIP_ACTIVATION"] = "1"
 
 import drlink_mgmt_sync as mgmt  # noqa: E402
+import frp_doctor as doctor  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 
@@ -79,6 +80,7 @@ class Withdrawal(unittest.TestCase):
         config.write_text(json.dumps({"control_plane_root": self.root, "access_conn_log_file": str(self.log)}))
         self.sockets = Sockets()
         self.watch = plugin.OpenConnections(plugin.PolicyCache(config), self.sockets)
+        v24.set_policy_enforcement(self.plane, "remote", "bypassed", confirm=True)  # rule() enforces
         self.active()
 
     def active(self):
@@ -90,6 +92,7 @@ class Withdrawal(unittest.TestCase):
         self.plane.conn.commit()
 
     def rule(self, name="r", destination="agent-a", source="office", **kw):
+        v24.set_policy_enforcement(self.plane, "remote", True, confirm=True)
         v24.set_access_rule(self.plane, "remote", name, mode="whitelist", source=source, destination=destination,
                             service="ssh", enabled=True, oneshot=True, confirm=True, **kw)
         self.active()
@@ -102,18 +105,26 @@ class Withdrawal(unittest.TestCase):
     def test_only_what_lost_its_access_ends(self):
         a, b = self.ports["agent-a"], self.ports["agent-b"]
         everything = ((a, IN), (a, OUT), (b, IN), (b, OUT))
-        self.assertEqual(self.after_change(*everything), set(), "no policy allows everything")
+        self.assertEqual(self.after_change(*everything), set())
+        v24.set_policy_enforcement(self.plane, "remote", True, confirm=True)
+        self.active()
+        self.assertEqual(self.after_change(*everything), set(everything), "no policy allows nobody")
         self.rule()
         self.assertEqual(self.after_change(*everything), {(a, OUT), (b, IN), (b, OUT)})
         self.assertEqual(self.sockets.now, [(a, IN)])
         self.assertEqual(self.watch.look(), 0, "nothing changed")
 
-        v24.set_policy_enforcement(self.plane, "remote", False, confirm=True)
+        v24.set_policy_enforcement(self.plane, "remote", "bypassed", confirm=True)
         self.active()
         self.assertEqual(self.after_change(*everything), set())
         v24.set_policy_enforcement(self.plane, "remote", True, confirm=True)
         self.active()
         self.assertEqual(self.after_change(*everything), {(a, OUT), (b, IN), (b, OUT)})
+        v24.set_policy_enforcement(self.plane, "remote", False, confirm=True)
+        self.active()
+        self.assertEqual(self.after_change(*everything), set(everything), "a stopped plane keeps nobody")
+        v24.set_policy_enforcement(self.plane, "remote", True, confirm=True)
+        self.active()
         v24.set_network_object(self.plane, "office", value=OUT, oneshot=True, confirm=True)
         self.active()
         self.assertEqual(self.after_change((a, IN), (a, OUT)), {(a, IN)})
@@ -164,6 +175,37 @@ class Withdrawal(unittest.TestCase):
         self.plane.conn.execute("UPDATE runtime_generations SET status='active' WHERE plane='remote'")
         self.plane.conn.commit()
         self.assertEqual(self.watch.look(), 1)
+
+    def test_health_says_whether_withdrawn_access_really_ended(self):
+        a = self.ports["agent-a"]
+        self.rule()
+        self.assertEqual(self.watch.status()["checked_at"], None)
+        before = time.time()
+        self.assertEqual(self.after_change((a, OUT)), {(a, OUT)})
+        state = self.watch.status()
+        self.assertEqual((state["state"], state["reason"]), ("ok", ""))
+        self.assertGreaterEqual(state["checked_at"], before)
+
+        # The kernel says yes and the connection is still there.
+        v24.set_policy_enforcement(self.plane, "remote", False, confirm=True)
+        self.active()
+        self.sockets.now, self.sockets.end = [(a, IN)], lambda handle: True
+        with self.assertRaisesRegex(RuntimeError, "could not be ended"):
+            self.watch.look()
+        failed = self.watch.status()
+        self.assertEqual((failed["state"], failed["checked_at"]), ("degraded", state["checked_at"]))
+        self.assertIn("1 open connection", failed["reason"])
+        del self.sockets.end
+        self.assertEqual(self.watch.look(), 1, "it is tried again")
+        self.assertEqual(self.watch.status()["state"], "ok")
+
+        self.watch.LATE_SECONDS = -1
+        self.assertEqual(self.watch.status()["state"], "degraded")
+        self.watch.problem = "no capability"
+        self.assertEqual(self.watch.status()["state"], "unavailable")
+        self.assertEqual(doctor.access_revocation_check(json.dumps({"revocation": self.watch.status()}).encode())[0], "WARN")
+        self.assertEqual(doctor.access_revocation_check(b'{"ok": true}')[0], "WARN", "an older service is no proof")
+        self.assertEqual(doctor.access_revocation_check(json.dumps({"revocation": state}).encode())[0], "PASS")
 
     def test_an_unchanged_revision_is_compared_again_after_a_while(self):
         a = self.ports["agent-a"]

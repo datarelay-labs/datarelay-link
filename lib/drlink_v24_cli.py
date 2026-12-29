@@ -110,14 +110,32 @@ def _verify_access_rule_runtime(
             port = int(addr.rsplit(":", 1)[-1])
             if not (1 <= port <= 65535):
                 return "access plugin health port is invalid"
-            with urllib.request.urlopen(
-                "http://127.0.0.1:%d/healthz" % port, timeout=2
-            ) as response:
-                if response.getcode() != 200:
-                    return "access plugin /healthz returned %s" % response.getcode()
+
+            def health():
+                with urllib.request.urlopen("http://127.0.0.1:%d/healthz" % port, timeout=2) as response:
+                    if response.getcode() != 200:
+                        raise OSError(response.getcode())
+                    return json.loads(response.read().decode("utf-8"))
+
+            seen = health()
+            if after is None:
+                return None
+            # New connections follow the change at once. The open ones do when a comparison that began later is done.
+            import time
+            until = time.monotonic() + max(0.0, max_freshness_wait_seconds)
+            while True:
+                state = seen.get("revocation") or {}
+                if state.get("state") == "unavailable":
+                    return "open connections that lost their access may continue (%s)" % state.get("reason")
+                if state.get("state") == "ok" and (state.get("checked_at") or 0) >= after:
+                    return None
+                if time.monotonic() >= until:
+                    return "open connections that lost their access may continue (%s)" % (
+                        state.get("reason") or "they were not compared with the change in time")
+                time.sleep(0.25)
+                seen = health()
         except Exception:
             return "access plugin /healthz failed"
-        return None
 
     # Systemd being active is not proof of a bound listener or healthy policy:
     # tcp-egress intentionally keeps its supervisor alive after an individual
@@ -196,7 +214,7 @@ def policy_change_result(plane: ControlPlane, resources, what: str) -> int:
         idle = str(policy["enforcement"]).lower() != "enabled" or not plane.conn.execute(
             "SELECT 1 FROM policy_rules WHERE plane = ? AND enabled = 1", (family,)).fetchone()
         reason = _verify_access_rule_runtime(
-            plane, resource, after=after if resource == "internet-access" else None,
+            plane, resource, after=after,
             expected_revision=plane.current_revision() if resource == "internet-access" else None,
             idle_ok=idle)
         if reason:
@@ -214,7 +232,8 @@ def _access_rule_activation_result(plane: ControlPlane, resource: str, name: str
         import time
         reason = _verify_access_rule_runtime(plane, resource, after=time.time())
     else:
-        reason = _verify_access_rule_runtime(plane, resource)
+        import time
+        reason = _verify_access_rule_runtime(plane, resource, after=time.time())
     if reason:
         sys.stderr.write(
             "ERROR: %s rule '%s' was saved, but live activation was NOT verified: %s.\n"
