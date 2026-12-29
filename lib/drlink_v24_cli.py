@@ -193,7 +193,7 @@ def policy_change_result(plane: ControlPlane, resources, what: str) -> int:
             continue  # read from the database for every request
         family = "internet" if resource == "internet-access" else "remote"
         policy = v24.get_access_policy(plane, family)
-        idle = str(policy["enforcement"]).lower() == "disabled" or not plane.conn.execute(
+        idle = str(policy["enforcement"]).lower() != "enabled" or not plane.conn.execute(
             "SELECT 1 FROM policy_rules WHERE plane = ? AND enabled = 1", (family,)).fetchone()
         reason = _verify_access_rule_runtime(
             plane, resource, after=after if resource == "internet-access" else None,
@@ -1325,12 +1325,18 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
     if len(rest) == 1:
         sys.stdout.write("%s\n%s\n\n" % (title, "=" * len(title)))
         if pol["mode"] is None:
-            sys.stdout.write("Mode        : No Policy\nEnforcement : -\nUnmatched   : %s\n" % ("DENY" if family == "internet" else "ALLOW"))
+            state = str(pol["enforcement"]).lower()
+            sys.stdout.write("Mode        : No Policy\n%sUnmatched   : %s\n" % (
+                "Access      : ON\nEnforcement : -\n" if state == "enabled" else v24.access_state_lines(state),
+                {"enabled": "DENY", "bypassed": "ALLOW ALL"}.get(state, "DENY ALL")))
+            if family == "remote" and state == "enabled":
+                sys.stdout.write("\nNobody can connect to a Remote Service yet. Allow sources: "
+                                 "sudo drlink set remote-access <RULE>\n")
         else:
             # unmatched / default action when no rule matches
             eff = v24.effective_policy_result(pol["mode"], pol["enforcement"], False, plane=family)
-            if str(pol["enforcement"]).lower() == "disabled":
-                eff = "DENY ALL" if family == "internet" else "ALLOW ALL"
+            if str(pol["enforcement"]).lower() != "enabled":
+                eff = "ALLOW ALL" if eff == "ALLOW" else "DENY ALL"
             elif pol["mode"] == "whitelist":
                 # With zero rules, whitelist is DENY ALL
                 count = v24._count_blocking_rules(plane, family)
@@ -1340,10 +1346,8 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
                 count = v24._count_blocking_rules(plane, family)
                 if int(count or 0) == 0:
                     eff = "ALLOW ALL"
-            sys.stdout.write(
-                "Mode        : %s\nEnforcement : %s\nUnmatched   : %s\n"
-                % (pol["mode"].upper(), str(pol["enforcement"]).upper(), eff)
-            )
+            sys.stdout.write("Mode        : %s\n%sUnmatched   : %s\n" % (
+                pol["mode"].upper(), v24.access_state_lines(pol["enforcement"]), eff))
         if family == "internet":
             import json
             from pathlib import Path
@@ -1432,10 +1436,8 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
             count = v24._count_blocking_rules(plane, "ai")
             if pol["mode"] == "whitelist" and int(count or 0) == 0 and str(pol["enforcement"]).lower() != "disabled":
                 eff = "DENY ALL"
-            sys.stdout.write(
-                "Mode        : %s\nEnforcement : %s\nUnmatched   : %s\n"
-                % (pol["mode"].upper(), str(pol["enforcement"]).upper(), eff)
-            )
+            sys.stdout.write("Mode        : %s\n%sUnmatched   : %s\n" % (
+                pol["mode"].upper(), v24.access_state_lines(pol["enforcement"]), eff))
         readiness, recovery = v24.restricted_policy_readiness(
             "ai", pol["mode"], pol["enforcement"]
         )
@@ -1882,31 +1884,36 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         sys.stdout.write("Remote Service request: %s (PENDING Agent application)\n"
                          "Inspect: show managed-host %s remote-services\n" % (result["id"], host_selector))
         return 0
-    # Policy enable/disable without rule name
-    if res in ("remote-access", "internet-access", "ai-access") and len(rest) == 2 and rest[1] in ("enabled", "disabled"):
+    # The state of a whole plane: stopped, on, or (Remote Access) on without its Rules.
+    if res in ("remote-access", "internet-access", "ai-access") and (
+            len(rest) == 2 and rest[1] in ("enabled", "disabled") or len(rest) >= 2 and rest[1] == "enforcement"):
         _require_server(plane, _policy_resource_label(res))
         from drlink_control_cli import _run
 
-        result = _run(v24.set_policy_enforcement, plane, res, rest[1] == "enabled")
+        title = _title(res)
+        state = rest[1]
+        if state == "enforcement":
+            if res != "remote-access":
+                raise ControlPlaneError(
+                    "Only Remote Access can bypass its Rules. To stop %s, run: set %s disabled\n\n"
+                    "No changes were applied." % (title, res))
+            state = {"bypass": "bypassed", "enforce": "enabled"}.get(rest[2] if len(rest) == 3 else "")
+            if state is None:
+                raise ControlPlaneError("Usage: set remote-access enforcement bypass|enforce")
+            if state == "enabled" and v24.get_access_policy(plane, res)["enforcement"] == "disabled":
+                raise ControlPlaneError(
+                    "Remote Access is stopped. To start it with its Rules, run: set remote-access enabled\n\n"
+                    "No changes were applied.")
+        result = _run(v24.set_policy_enforcement, plane, res, state)
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
-        title = _title(res)
         pol = v24.get_access_policy(plane, res)
-        sys.stdout.write(
-            "%s\n%s\n\nMode        : %s\nEnforcement : %s\nUnmatched   : %s\n\nSaved rules remain unchanged.\n"
-            % (
-                title,
-                "=" * len(title),
-                (pol["mode"] or "-").upper(),
-                str(pol["enforcement"]).upper(),
-                "DENY ALL" if res in ("internet-access", "ai-access") else "ALLOW ALL",
-            )
-            if rest[1] == "disabled" and str(pol["enforcement"]).lower() == "disabled"
-            else "%s enforcement enabled.\n" % title
-            if rest[1] == "enabled"
-            else "Cancelled.\nNo changes were applied.\n"
-        )
-        return policy_change_result(plane, [res], "The enforcement was changed")
+        if pol["enforcement"] != state:
+            sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+            return 1
+        sys.stdout.write("%s\n%s\n\nMode        : %s\n%s\nSaved rules remain unchanged.\n" % (
+            title, "=" * len(title), (pol["mode"] or "No Policy").upper(), v24.access_state_lines(state)))
+        return policy_change_result(plane, [res], "The access state was changed")
     if res == "network-object":
         _require_server(plane, "Network Objects")
         if len(rest) < 2:

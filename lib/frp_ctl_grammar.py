@@ -2444,6 +2444,11 @@ def _match_set(tokens, role, names=None):
         if len(tokens) == 2 or (len(tokens) == 4 and tokens[2] in ("hostname", "mode", "contact-email", "acme-environment", "acme-directory")):
             return _control_plane_ok(tokens)
         return incomplete("Invalid MCP setting.", ["set mcp-server", "set mcp-server <SETTING> <VALUE>"], ["hostname", "mode", "contact-email", "acme-environment", "acme-directory"])
+    if resource == "remote-access" and tokens[2:3] == ["enforcement"] and tokens[3:] not in (["bypass"], ["enforce"]):
+        if not server:
+            return {"status": "role", "need": "server", "command": "set remote-access"}
+        return incomplete("Say whether the Rules are bypassed or enforced.",
+                          ["set remote-access enforcement bypass|enforce"], ["bypass", "enforce"])
     if resource in CONTROL_PLANE_MUTATE:
         return _control_plane_ok(tokens)
     if resource == "group":
@@ -3017,7 +3022,7 @@ def format_tab_candidates(line, matches, role, names=None, clients=None):
         return "\n".join([
             "No existing %s matches this prefix." % title,
             "Type a new Rule name to create it; an existing name edits that Rule.",
-            "The reserved names enabled and disabled control global enforcement.",
+            "The reserved names enabled and disabled start and stop %s." % title,
         ])
     if not matches:
         return ""
@@ -3027,18 +3032,19 @@ def format_tab_candidates(line, matches, role, names=None, clients=None):
         title = access_rule_titles[resource]
         if resource == "remote-access":
             toggle_help = {
-                "enabled": "Global enforcement ON; saved mode and Rules apply",
-                "disabled": "Global enforcement OFF (ALLOW ALL)",
+                "enabled": "Start Remote Access; saved mode and Rules apply",
+                "disabled": "Stop Remote Access (DENY ALL)",
+                "enforcement": "bypass or enforce the saved Rules; bypass means ALLOW ALL",
             }
         elif resource == "internet-access":
             toggle_help = {
-                "enabled": "Global enforcement ON; saved WHITELIST Rules apply",
-                "disabled": "Global enforcement OFF (DENY ALL)",
+                "enabled": "Start Internet Access; saved WHITELIST Rules apply",
+                "disabled": "Stop Internet Access (DENY ALL)",
             }
         else:
             toggle_help = {
-                "enabled": "Global enforcement ON; this does not create or enable a Rule",
-                "disabled": "Global enforcement OFF (DENY ALL)",
+                "enabled": "Start AI Access; this does not create or enable a Rule",
+                "disabled": "Stop AI Access (DENY ALL)",
             }
         return "\n".join([
             "<Enter>  Create or configure %s" % title,
@@ -3270,10 +3276,8 @@ def _catalog_candidates(
             "ai-access": CATALOG.C_AI_RULE,
         }[probe[1]]
         rules = list((inventory or {}).get(rule_pool) or [])
-        candidates = ["enabled", "disabled"] + [
-            name for name in rules
-            if str(name).casefold() not in {"enabled", "disabled"}
-        ]
+        words = ["enabled", "disabled"] + (["enforcement"] if probe[1] == "remote-access" else [])
+        candidates = words + [name for name in rules if str(name).casefold() not in words]
         return [item for item in candidates if item.casefold().startswith(prefix.casefold())]
     if probe in (["unset", "remote-access"], ["unset", "internet-access"], ["unset", "ai-access"]):
         rule_pool = {
@@ -3382,6 +3386,8 @@ def _catalog_candidates(
             pos += 2
         if probe[2] in ("enabled", "disabled") and cmd["path"] == ("set", "remote-access"):
             return []
+        if probe[2] == "enforcement" and cmd["path"] == ("set", "remote-access"):
+            return _filter(["bypass", "enforce"], prefix) if len(probe) == 3 else []
         if "enabled" in used or "disabled" in used:
             used.update(("enabled", "disabled"))
         return _filter([field for field in fields if field not in used], prefix)

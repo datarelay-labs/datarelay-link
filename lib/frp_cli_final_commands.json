@@ -1530,8 +1530,8 @@
     ],
     "roles": "server",
     "category": "Remote Access",
-    "summary": "Enable Remote Access enforcement",
-    "detail": "Re-enable Remote Access enforcement using the saved mode and Rules. This can narrow currently reachable Remote Services. The explicit command is sufficient approval; no additional confirmation prompt is required.",
+    "summary": "Start Remote Access",
+    "detail": "Start Remote Access with its saved Rules. A y/N confirmation is required when this allows what is denied now.",
     "examples": [
       "set remote-access enabled"
     ],
@@ -1539,10 +1539,10 @@
     "tail": null,
     "internal": null,
     "aliases": [],
-    "destructive": false,
+    "destructive": true,
     "hidden": false,
-    "risk": "security_change",
-    "confirmation": "none",
+    "risk": "security_widening",
+    "confirmation": "conditional_y_n",
     "surface": "",
     "flags": []
   },
@@ -1554,8 +1554,8 @@
     ],
     "roles": "server",
     "category": "Remote Access",
-    "summary": "Disable Remote Access enforcement",
-    "detail": "Disable Remote Access enforcement while preserving saved mode and Rules. Effective result becomes ALLOW ALL. A y/N confirmation is required when the transition broadens access.",
+    "summary": "Stop Remote Access",
+    "detail": "Stop Remote Access: every request is denied (DENY ALL). Its open connections end. The saved mode and Rules are kept. A y/N confirmation is required.",
     "examples": [
       "set remote-access disabled"
     ],
@@ -1565,7 +1565,57 @@
     "aliases": [],
     "destructive": true,
     "hidden": false,
+    "risk": "outage",
+    "confirmation": "conditional_y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "set",
+      "remote-access",
+      "enforcement",
+      "bypass"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "Bypass the Remote Access Rules",
+    "detail": "Keep Remote Access on but ignore its Rules: every request is allowed (ALLOW ALL). The saved mode and Rules are kept. A y/N confirmation is required. To stop access instead: set remote-access disabled",
+    "examples": [
+      "set remote-access enforcement bypass"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
     "risk": "security_widening",
+    "confirmation": "conditional_y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "set",
+      "remote-access",
+      "enforcement",
+      "enforce"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "Enforce the Remote Access Rules",
+    "detail": "Make the saved Rules decide again after a bypass. Open connections that they do not allow end. A y/N confirmation is required when this narrows access.",
+    "examples": [
+      "set remote-access enforcement enforce"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "security_change",
     "confirmation": "conditional_y_n",
     "surface": "",
     "flags": []
@@ -1621,7 +1671,7 @@
     ],
     "roles": "server",
     "category": "Internet Access",
-    "summary": "Enable Internet Access enforcement",
+    "summary": "Start Internet Access",
     "detail": "Re-enable WHITELIST Internet Access enforcement using saved Rules. Existing matches may become ALLOW again, so a y/N confirmation is required when the transition broadens access.",
     "examples": [
       "set internet-access enabled"
@@ -1645,8 +1695,8 @@
     ],
     "roles": "server",
     "category": "Internet Access",
-    "summary": "Disable Internet Access enforcement",
-    "detail": "Disable Internet Access enforcement while preserving saved WHITELIST Rules. Effective result becomes DENY ALL. A y/N confirmation is required because this can cause an access outage.",
+    "summary": "Stop Internet Access",
+    "detail": "Stop Internet Access: every request is denied (DENY ALL). The saved mode and Rules are kept. A y/N confirmation is required.",
     "examples": [
       "set internet-access disabled"
     ],
@@ -1721,7 +1771,7 @@
     ],
     "roles": "server",
     "category": "AI Access",
-    "summary": "Enable AI Access enforcement",
+    "summary": "Start AI Access",
     "detail": "Re-enable WHITELIST AI Access enforcement using saved Rules. Existing matches may authorize AI operations again, so a y/N confirmation is required when the transition broadens access.",
     "examples": [
       "set ai-access enabled"
@@ -1745,8 +1795,8 @@
     ],
     "roles": "server",
     "category": "AI Access",
-    "summary": "Disable AI Access enforcement",
-    "detail": "Disable AI Access enforcement while preserving saved WHITELIST Rules. Effective result becomes DENY ALL. A y/N confirmation is required because this can interrupt AI/MCP operations.",
+    "summary": "Stop AI Access",
+    "detail": "Stop AI Access: every request is denied (DENY ALL). The saved mode and Rules are kept. A y/N confirmation is required.",
     "examples": [
       "set ai-access disabled"
     ],
@@ -1799,7 +1849,7 @@
     "roles": "server",
     "category": "Remote Access",
     "summary": "Reset the Remote Access policy",
-    "detail": "Remove the Remote Access mode and all rules. Effective access becomes ALLOW. This always requires explicit y/N confirmation.",
+    "detail": "Remove the Remote Access mode and all rules. Without a policy Remote Access denies everything (DENY ALL). This always requires explicit y/N confirmation.",
     "examples": [
       "unset remote-access policy"
     ],
@@ -1809,7 +1859,7 @@
     "aliases": [],
     "destructive": true,
     "hidden": false,
-    "risk": "security_widening",
+    "risk": "outage",
     "confirmation": "y_n",
     "surface": "",
     "flags": []

@@ -274,7 +274,8 @@ def _policy(family):
             for rule in plane.list_rules(family)]
         if name is not None:
             return _found(next((rule for rule in rules if rule["name"].casefold() == name.casefold()), None), "Rule", name)
-        return {"mode": policy["mode"], "enforcement": policy["enforcement"], "rules": rules}
+        return {"mode": policy["mode"], "enforcement": policy["enforcement"], "rules": rules,
+                "access": "stopped" if policy["enforcement"] == "disabled" else "on"}
     return show
 
 

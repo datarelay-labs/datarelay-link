@@ -941,7 +941,7 @@ class BundleBuilder:
                 # Invalid stored text is not exported (it may contain secrets).
                 mode = mode if mode in ("", "blacklist", "whitelist") else "invalid"
                 enforcement = str(row["enforcement"] or "enabled").lower() if row else "enabled"
-                if enforcement not in ("enabled", "disabled"):
+                if enforcement not in ("enabled", "disabled") and (family, enforcement) != ("remote", "bypassed"):
                     raise ValueError("invalid policy enforcement metadata")
                 if family == "ai":
                     counts = conn.execute(

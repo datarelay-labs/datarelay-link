@@ -196,14 +196,16 @@ def _materialize_enabled(item: dict, existing_enabled: Optional[bool]) -> bool:
     return True
 
 
-def _parse_enforcement(value: Any) -> str:
+def _parse_enforcement(value: Any, *, family: str) -> str:
+    """enabled: the Rules decide. disabled: the plane is stopped. bypassed: Remote Access without its Rules."""
+    accepted = v24.ACCESS_STATES if family == "remote" else ("enabled", "disabled")
     if not isinstance(value, str):
-        _bundle_error("enforcement must be the string 'enabled' or 'disabled'.")
+        _bundle_error("enforcement must be one of the strings %s." % ", ".join(accepted))
     token = value.strip().lower()
-    if token in ("enabled", "disabled"):
+    if token in accepted:
         return token
     _bundle_error(
-        "Invalid enforcement value '%s'.\n\nAccepted values: enabled, disabled." % value
+        "Invalid enforcement value '%s'.\n\nAccepted values: %s." % (value, ", ".join(accepted))
     )
     raise AssertionError("unreachable")
 
@@ -720,7 +722,7 @@ def _validate_access_section(section: Any, *, key: str, family: str) -> dict:
     if "mode" in section:
         out["mode"] = _parse_mode(section.get("mode"), family=family)
     if section.get("enforcement") is not None:
-        out["enforcement"] = _parse_enforcement(section["enforcement"])
+        out["enforcement"] = _parse_enforcement(section["enforcement"], family=family)
     if "rules" in section:
         if not isinstance(section["rules"], list):
             _bundle_error("%s.rules must be a list." % key)
@@ -1021,11 +1023,11 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
             continue
         pol = v24.get_access_policy(plane, family)
         if section.get("state") == "absent" and pol.get("mode") is not None:
-            effective = "DENY ALL" if family in ("internet", "ai") else "ALLOW"
+            effective = "DENY ALL"
             add(
                 "WARNING: This change resets %s.\nBefore: mode=%s enforcement=%s\nAfter: mode removed / rules removed / Effective: %s"
                 % (title, pol.get("mode"), pol.get("enforcement"), effective),
-                broaden=family == "remote", narrow=family in ("internet", "ai"),
+                narrow=True,
             )
             continue
         want_enf = section.get("enforcement")
@@ -1039,11 +1041,15 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
                     narrow=True,
                 )
             else:
-                add(
-                    "WARNING: This change broadens %s.\nBefore:\n  %s\n  Enforcement: ENABLED\n  Effective blocking rules: %s\nAfter:\n  %s\n  Enforcement: DISABLED\n  Effective result: ALLOW ALL"
-                    % (title, str(pol.get("mode") or "-").upper(), count, str(section.get("mode") or pol.get("mode") or "-").upper()),
-                    broaden=True,
-                )
+                change = v24.enforcement_impact(plane, family, want_enf, mode=section.get("mode"))
+                if change:
+                    add("WARNING: %s\nBefore:\n  %s\nAfter:\n  %s" % (change["warning"], change["before"], change["after"]),
+                        broaden=change["access_broadened"], narrow=change["access_narrowed"])
+        elif family == "remote" and want_enf and want_enf != current_enf:
+            change = v24.enforcement_impact(plane, family, want_enf, mode=section.get("mode"))
+            if change:
+                add("WARNING: %s\nBefore:\n  %s\nAfter:\n  %s" % (change["warning"], change["before"], change["after"]),
+                    broaden=change["access_broadened"], narrow=change["access_narrowed"])
         elif want_enf == "enabled" and current_enf == "disabled" and family in ("internet", "ai"):
             count = v24._count_blocking_rules(plane, family)
             if str(section.get("mode") or pol.get("mode") or "").lower() == "whitelist" and count:
@@ -1082,27 +1088,10 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
                 )
         # whitelist → zero enabled rules after merge with authoritative state
         want_mode = section.get("mode") or pol.get("mode")
-        if (want_mode == "whitelist" and pol.get("mode") in (None, "allow")
-                and str(section.get("enforcement") or "enabled").lower() != "disabled"):
-            enabled_before = v24._count_blocking_rules(plane, family)
-            enabled_after = enabled_before
-            rules = section.get("rules") or []
-            for rule in rules:
-                name = str(rule.get("name") or "").strip()
-                if not name:
-                    continue
-                if rule.get("state") == "absent" or rule.get("enabled") is False:
-                    enabled_after -= 1
-                else:
-                    row = (plane.conn.execute(
-                        "SELECT enabled FROM ai_policy_rules WHERE name = ? COLLATE NOCASE", (name,)
-                    ).fetchone() if family == "ai" else plane._get_rule(family, name))
-                    if not row or not bool(row["enabled"]):
-                        enabled_after += 1
-            add(
-                "WARNING: This change narrows %s by changing the default ALLOW policy to WHITELIST; %d Rule(s) will allow access and other traffic will be denied."
-                % (title, max(0, enabled_after)), narrow=True,
-            )
+        if (family == "remote" and want_mode == "blacklist" and pol.get("mode") is None
+                and str(section.get("enforcement") or current_enf).lower() == "enabled"):
+            change = v24.first_blacklist_impact()
+            add("WARNING: %s\nBefore: %s\nAfter: %s" % (change["warning"], change["before"], change["after"]), broaden=True)
         if want_mode == "whitelist":
             rules = section.get("rules")
             if rules is not None:
@@ -1939,7 +1928,8 @@ def prepare_v24_plan(
             enforcement = section.get("enforcement")
             rules = section.get("rules")
             present = v24.get_access_policy(plane, family)
-            if enforcement is not None and mode is None and present["mode"] is None:
+            if (enforcement is not None and mode is None and present["mode"] is None
+                    and family != "remote"):
                 _bundle_error("%s.enforcement needs a policy, and none is configured yet.\n\nAdd %s.mode." % (key, key))
             # Only a rollback goes back to another mode: the policy starts anew with what the revision had.
             replaced = bool(allow_legacy_hostname_restore and mode and present["mode"]
@@ -2772,11 +2762,10 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
             if change.get("mode"):
                 v24.ensure_policy_mode(plane, family, change["mode"], oneshot=True)
             if change.get("enforcement"):
-                en = str(change["enforcement"]).lower() == "enabled"
-                # Only set enforcement if policy exists
+                # Only Remote Access can be stopped before it has a policy.
                 pol = v24.get_access_policy(plane, family)
-                if pol["mode"] is not None:
-                    v24.set_policy_enforcement(plane, family, en, confirm=True)
+                if pol["mode"] is not None or family == "remote":
+                    v24.set_policy_enforcement(plane, family, str(change["enforcement"]).lower(), confirm=True)
     elif kind.endswith("-access-rule"):
         family = kind.replace("-access-rule", "")
         if op == "DELETE":
@@ -3273,6 +3262,8 @@ def _export_configuration_v24_snapshot(plane, *, live_pending, require_current_p
         for family, key in (("remote", "remoteAccess"), ("internet", "internetAccess")):
             pol = v24.get_access_policy(plane, family)
             if pol["mode"] is None:
+                if pol["enforcement"] != "enabled":
+                    body[key] = {"enforcement": pol["enforcement"]}
                 continue
             rules = []
             for rule in plane.conn.execute(

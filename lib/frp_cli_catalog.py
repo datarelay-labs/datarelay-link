@@ -1099,9 +1099,11 @@ def domain_help(topic, role):
             "  show remote-access\n"
             "  set remote-access <RULE>\n"
             "  set remote-access enabled|disabled\n"
+            "  set remote-access enforcement bypass|enforce\n"
             "A Rule name creates/edits one Rule; Rule-local enabled|disabled changes only that Rule.\n"
-            "The root enabled|disabled form controls global enforcement; disabled means ALLOW ALL.\n"
-            "The reserved global tokens enabled and disabled cannot be Rule names.\n"
+            "The root enabled|disabled form starts and stops Remote Access; disabled means DENY ALL.\n"
+            "enforcement bypass keeps it on without its Rules: ALLOW ALL. enforce makes the Rules decide again.\n"
+            "The reserved words enabled, disabled and enforcement cannot be Rule names.\n"
             "  test remote-access source <SRC> destination <DST> service <SVC>\n"
         )
     if topic == "managed-services":
@@ -1169,8 +1171,8 @@ def domain_help(topic, role):
             "  set internet-access <RULE>\n"
             "  set internet-access enabled|disabled\n"
             "A Rule name creates/edits one Rule; Rule-local enabled|disabled changes only that Rule.\n"
-            "The root enabled|disabled form controls global enforcement; disabled means DENY ALL.\n"
-            "The reserved global tokens enabled and disabled cannot be Rule names.\n"
+            "The root enabled|disabled form starts and stops Internet Access; disabled means DENY ALL.\n"
+            "The reserved words enabled and disabled cannot be Rule names.\n"
             "  test internet-access source <SRC> destination <DST> service <SVC>\n"
         )
     if topic == "mcp-server":
@@ -1212,7 +1214,7 @@ def domain_help(topic, role):
             "  set ai-access <RULE> execution host-default\n"
             "  set ai-access <RULE> job-timeout <seconds|inherit>\n"
             "  set ai-access enabled|disabled\n"
-            "The final enabled|disabled form controls global enforcement; it does not create or change a Rule.\n"
+            "The final enabled|disabled form starts and stops AI Access; it does not create or change a Rule.\n"
             "The Rule-local enabled|disabled form changes only that Rule. Reserved global tokens enabled and disabled cannot be Rule names.\n"
             "  test ai-access source <IDENTITY> destination <DEST> permission <PERM>\n"
             "  show ai-access\n"
@@ -1524,24 +1526,31 @@ _IMPACT_BY_PATH = {
         "interrupt connections that use it."
     ),
     ("set", "remote-access", "disabled"): (
-        "Turns Remote Access enforcement off; the saved mode and rules are "
-        "kept, but effective access becomes ALLOW ALL until it is enabled "
-        "again."
+        "Stops Remote Access: every request is denied (DENY ALL) and its open "
+        "connections end. The saved mode and rules are kept."
+    ),
+    ("set", "remote-access", "enabled"): (
+        "Starts Remote Access with its saved rules; traffic that matches them "
+        "may be allowed again."
+    ),
+    ("set", "remote-access", "enforcement", "bypass"): (
+        "Keeps Remote Access on but ignores its rules: effective access becomes "
+        "ALLOW ALL until the rules are enforced again."
     ),
     ("set", "internet-access", "enabled"): (
-        "Turns Internet Access enforcement back on using the saved rules; "
+        "Starts Internet Access with its saved rules; "
         "traffic that matches them may be allowed again."
     ),
     ("set", "internet-access", "disabled"): (
-        "Turns Internet Access enforcement off; saved rules are kept, but "
+        "Stops Internet Access; saved rules are kept, but "
         "effective access becomes DENY ALL, which can cause an access outage."
     ),
     ("set", "ai-access", "enabled"): (
-        "Turns AI Access enforcement back on using the saved rules; "
+        "Starts AI Access with its saved rules; "
         "operations that match them may be authorized again."
     ),
     ("set", "ai-access", "disabled"): (
-        "Turns AI Access enforcement off; saved rules are kept, but "
+        "Stops AI Access; saved rules are kept, but "
         "effective access becomes DENY ALL, which can interrupt AI/MCP "
         "operations."
     ),
@@ -2251,10 +2260,12 @@ NAVIGATION_TREE = {
     ),
     "server.remote": (
         ("server_ra_list", "Rules", "List Remote Access Rules and their Rule-local state.", "command", "show remote-access"),
-        ("server_ra_create", "Create Remote Access rule", "Create or edit one Remote Access Rule; this does not change global enforcement.", "command", "set remote-access"),
+        ("server_ra_create", "Create Remote Access rule", "Create or edit one Remote Access Rule; this does not start or stop the whole plane.", "command", "set remote-access"),
         ("server_ra_delete", "Delete Remote Access rule", "Delete one Remote Access Rule after a review of what changes.", "command", "unset remote-access"),
-        ("server_ra_enable", "Enable Enforcement", "Enable global Remote Access enforcement; requests are evaluated against the saved Rules again.", "command", "set remote-access enabled"),
-        ("server_ra_disable", "Disable Enforcement (ALLOW ALL)", "Disable global Remote Access enforcement; this means ALLOW ALL: every Remote Access request is allowed and saved Rules are kept but ignored. To turn off one Rule only: set remote-access <RULE> disabled.", "command", "set remote-access disabled"),
+        ("server_ra_enable", "Start Remote Access", "Start Remote Access; requests are evaluated against the saved Rules.", "command", "set remote-access enabled"),
+        ("server_ra_disable", "Stop Remote Access (DENY ALL)", "Stop Remote Access; this means DENY ALL: every request is blocked, its open connections end, and saved Rules are kept but ignored. To turn off one Rule only: set remote-access <RULE> disabled", "command", "set remote-access disabled"),
+        ("server_ra_bypass", "Bypass Rules (ALLOW ALL)", "Keep Remote Access on but ignore its Rules; this means ALLOW ALL: every request is allowed and saved Rules are kept but ignored.", "command", "set remote-access enforcement bypass"),
+        ("server_ra_enforce", "Enforce Rules", "Make the saved Rules decide again after a bypass.", "command", "set remote-access enforcement enforce"),
         ("server_ra_test", "Test / Explain", "Evaluate a Remote Access request against current policy.", "command", "test remote-access"),
         ("back", "Back", "", "back", None),
     ),
@@ -2264,11 +2275,11 @@ NAVIGATION_TREE = {
         ("server_ai_connect", "Connect or manage AI Identity", "Connect and authenticate an AI client identity.", "command", "set ai-identity"),
         ("server_ai_identity_delete", "Delete AI Identity", "Delete one AI Identity with its credentials.", "command", "unset ai-identity"),
         ("server_ai_rules", "Access Rules", "List AI Access Rules and their Rule-local state.", "command", "show ai-access"),
-        ("server_ai_create_rule", "Create or edit Access Rule", "Create or edit one AI Access Rule; this does not change global enforcement.", "command", "set ai-access"),
+        ("server_ai_create_rule", "Create or edit Access Rule", "Create or edit one AI Access Rule; this does not start or stop the whole plane.", "command", "set ai-access"),
         ("server_ai_delete_rule", "Delete Access Rule", "Delete one AI Access Rule after a review of what changes.", "command", "unset ai-access"),
         ("server_ai_permissions", "Permission Objects / Groups", "Review the permission sets available to AI Access Rules.", "submenu", "server.ai.permissions"),
-        ("server_ai_enable", "Enable Enforcement", "Enable global AI Access enforcement; existing Rules remain unchanged.", "command", "set ai-access enabled"),
-        ("server_ai_disable", "Disable Enforcement (DENY ALL)", "Disable global AI Access enforcement; this means DENY ALL: every AI Access request is blocked and saved Rules are kept but ignored. This does not edit a Rule. To turn off one Rule only: set ai-access <RULE> disabled.", "command", "set ai-access disabled"),
+        ("server_ai_enable", "Start AI Access", "Start AI Access; requests are evaluated against the saved Rules.", "command", "set ai-access enabled"),
+        ("server_ai_disable", "Stop AI Access (DENY ALL)", "Stop AI Access; this means DENY ALL: every request is blocked and saved Rules are kept but ignored. To turn off one Rule only: set ai-access <RULE> disabled", "command", "set ai-access disabled"),
         ("server_ai_log", "Access Log", "Review recorded AI Access decisions.", "command", "show ai-access-log"),
         ("server_ai_test", "Test / Explain", "Evaluate an AI Access request against current policy.", "command", "test ai-access"),
         ("back", "Back", "", "back", None),
@@ -2292,10 +2303,10 @@ NAVIGATION_TREE = {
     ),
     "server.internet": (
         ("server_ia_list", "Rules", "List Internet Access Rules and their Rule-local state.", "command", "show internet-access"),
-        ("server_ia_create", "Create Internet Access rule", "Create or edit one Internet Access Rule; this does not change global enforcement.", "command", "set internet-access"),
+        ("server_ia_create", "Create Internet Access rule", "Create or edit one Internet Access Rule; this does not start or stop the whole plane.", "command", "set internet-access"),
         ("server_ia_delete", "Delete Internet Access rule", "Delete one Internet Access Rule after a review of what changes.", "command", "unset internet-access"),
-        ("server_ia_enable", "Enable Enforcement", "Enable global Internet Access enforcement; requests are evaluated against the saved Rules again.", "command", "set internet-access enabled"),
-        ("server_ia_disable", "Disable Enforcement (DENY ALL)", "Disable global Internet Access enforcement; this means DENY ALL: every Internet Access request is blocked and saved Rules are kept but ignored. To turn off one Rule only: set internet-access <RULE> disabled.", "command", "set internet-access disabled"),
+        ("server_ia_enable", "Start Internet Access", "Start Internet Access; requests are evaluated against the saved Rules.", "command", "set internet-access enabled"),
+        ("server_ia_disable", "Stop Internet Access (DENY ALL)", "Stop Internet Access; this means DENY ALL: every request is blocked and saved Rules are kept but ignored. To turn off one Rule only: set internet-access <RULE> disabled", "command", "set internet-access disabled"),
         ("server_ia_test", "Test / Explain", "Evaluate an Internet Access request against current policy.", "command", "test internet-access"),
         ("back", "Back", "", "back", None),
     ),

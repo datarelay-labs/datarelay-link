@@ -4077,14 +4077,16 @@ class ControlPlane:
             elif unproven:
                 ambiguous.append(view["name"])
         action = effective_policy_result(pol["mode"], pol["enforcement"], bool(matched), plane="remote")
-        if ambiguous and pol["mode"] == "blacklist" and str(pol["enforcement"]).lower() != "disabled":
+        if ambiguous and pol["mode"] == "blacklist" and str(pol["enforcement"]).lower() != "bypassed":
             action = "DENY"  # it may be the Host that the Rule blocks
         winner = matched[0] if matched else None
         published = self._published_for_destination(dest_ip, proto, port, dest_obj)
-        if pol["mode"] is None:
-            reason = "No Policy (ALLOW)"
-        elif str(pol["enforcement"]).lower() == "disabled":
-            reason = "Policy enforcement DISABLED (ALLOW ALL)"
+        if str(pol["enforcement"]).lower() == "disabled":
+            reason = "Remote Access is stopped (DENY ALL)"
+        elif str(pol["enforcement"]).lower() == "bypassed":
+            reason = "Remote Access Rules are bypassed (ALLOW ALL)"
+        elif pol["mode"] is None:
+            reason = "No Policy (DENY)"
         elif matched:
             reason = "Remote Access matched rule(s): %s" % ", ".join(m["name"] for m in matched)
         elif ambiguous:
@@ -4124,10 +4126,12 @@ class ControlPlane:
         from drlink_v24 import get_access_policy, rule_matches_service
 
         policy = get_access_policy(self, "remote")
-        if policy["mode"] is None:
-            closed = self._legacy_unmigrated("remote")
-            return {"policy": "whitelist" if closed else "open", "sources": []}
-        if str(policy["enforcement"]).strip().lower() == "disabled":
+        state = str(policy["enforcement"]).strip().lower()
+        if state not in ("enabled", "bypassed"):
+            return {"policy": "whitelist", "sources": []}
+        if policy["mode"] is None and (state != "bypassed" or self._legacy_unmigrated("remote")):
+            return {"policy": "whitelist", "sources": []}
+        if state == "bypassed":
             return {"policy": "open", "sources": []}
         mode = str(policy["mode"]).strip().lower()
         if mode not in ("whitelist", "blacklist"):

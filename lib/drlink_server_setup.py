@@ -657,7 +657,8 @@ def _service_change_step(plane, io, draft, service, chosen) -> None:
 
 def _enrollment_edit_step(plane, io, draft, chosen) -> None:
     services = {"Service %s (%s, port %s)" % (s["name"], s["kind"].upper(), s["local_port"]): s for s in draft["services"]}
-    fields = ["Managed Host name", "Description", "Customer proxy", "How long the command is valid", "Add a service"] + list(services)
+    fields = ["Managed Host name", "Description", "Customer proxy", "How long the command is valid", "Add a service"] + (
+        ["Who may connect"] if draft["services"] and _nobody_may_connect(plane) else []) + list(services)
     field = _ask_choice(io, "Change which value?", fields)
     if field == "Managed Host name":
         draft["name"] = _host_name_step(io, draft["name"])
@@ -667,6 +668,8 @@ def _enrollment_edit_step(plane, io, draft, chosen) -> None:
         draft["proxy"] = _proxy_step(io, draft["proxy"])
     elif field == "How long the command is valid":
         draft["ttl"] = _lifetime_step(io, draft["ttl"])
+    elif field == "Who may connect":
+        draft["everyone"] = _who_step(plane, io, draft.get("everyone"))
     elif field == "Add a service":
         service = _new_service(io, _ask_choice(io, "Kind of service", _kinds(draft)), {s["name"] for s in draft["services"]})
         _web_readiness_step(plane, io, [service], chosen)
@@ -757,11 +760,46 @@ def _enrollment_review(plane, enrollment, draft) -> list:
         else:
             lines += ["    Address     : %s" % _connect_example(plane, service),
                       "                  The Server assigns the port when the host enrolls, and it stays."]
-    policy = v24.get_access_policy(plane, "remote")
-    return lines + ["", "Who may connect  : %s" % (
-        "everyone who reaches the address; no Remote Access policy is set" if policy["mode"] is None or str(policy["enforcement"]).lower() == "disabled" else
-        "as the Remote Access policy says (%s). An enrollment does not change it." % str(policy["mode"]).upper())]
+    return lines + ["", "Who may connect  : %s" % _who_line(plane, draft.get("everyone"))]
 
+
+NAMED, EVERYONE = "Only sources that an Access Rule allows", "Everyone who reaches the address"
+
+
+def _nobody_may_connect(plane) -> bool:
+    policy = v24.get_access_policy(plane, "remote")
+    return policy["mode"] is None and str(policy["enforcement"]).lower() == "enabled"
+
+
+def _who_step(plane, io, everyone=False):
+    """True for everyone. Asked only while Remote Access has no policy, so that no answer can undo an existing one."""
+    if not _nobody_may_connect(plane):
+        return False
+    return _ask_choice(io, "Who may connect to Remote Services?", [NAMED, EVERYONE],
+                       default=EVERYONE if everyone else NAMED) == EVERYONE
+
+
+def _who_line(plane, everyone=False) -> str:
+    policy = v24.get_access_policy(plane, "remote")
+    state = str(policy["enforcement"]).lower()
+    if state == "disabled":
+        return "nobody; Remote Access is stopped. To start it: sudo drlink set remote-access enabled"
+    if state == "bypassed":
+        return "everyone who reaches the address; the Remote Access Rules are bypassed"
+    if policy["mode"] is not None:
+        return "as the Remote Access policy says (%s). This does not change it." % str(policy["mode"]).upper()
+    if everyone:
+        return "everyone who reaches the address, for all Remote Services of this Server"
+    return "nobody until an Access Rule allows it: sudo drlink set remote-access <RULE>"
+
+
+def _open_to_everyone(plane) -> int:
+    """After the change that the Review showed; the Review was the confirmation."""
+    from drlink_v24_cli import policy_change_result
+    if not _nobody_may_connect(plane):
+        return 0  # somebody configured Remote Access in the meantime; that decides
+    v24.set_policy_enforcement(plane, "remote", "bypassed", confirm=True)
+    return policy_change_result(plane, ["remote-access"], "Remote Access was opened to everyone")
 
 def _same_application(services):
     seen = {}
@@ -825,6 +863,8 @@ def run_enrollment_wizard(plane, io=None) -> int:
         for service in draft["services"]:
             if service["publication"] == "fqdn":
                 origin_step(plane, io, service)
+        if draft["services"]:
+            draft["everyone"] = _who_step(plane, io)
         while True:
             lines = _enrollment_review(plane, enrollment, draft)
             action = wizard._review_menu(io, WizardSession("enrollment", draft["name"], "create"), lines)
@@ -841,6 +881,8 @@ def run_enrollment_wizard(plane, io=None) -> int:
                 else:
                     settle(io)
                     code = _issue(plane, draft, answers)
+                    if code == 0 and draft.get("everyone"):
+                        code = _open_to_everyone(plane)
                     if code == 0 or not wizard.is_terminal(io):
                         return draft, code
                     _emit(io, "Nothing was issued. Edit what the error names, or Cancel.")
@@ -988,16 +1030,20 @@ def _add_service(plane, io, client, chosen) -> None:
     destination = _destination_step(plane, io)
     if service["publication"] == "fqdn":
         _publication_step(plane, io, service, chosen)
+    everyone = _who_step(plane, io)
     with _objects_for(plane, destination, service) as (target, name, drafts):
         if service["publication"] == "fqdn":
             wizard._reviewed_web_wizard(plane, io, service["name"], client=client, initial={
                 "destination": target, "service": name, "enabled": True}, new_objects=drafts)
+            if everyone:
+                _open_to_everyone(plane)
+            _emit(io, "Who may connect: %s" % _who_line(plane))
             return
         action = wizard._review_menu(io, WizardSession("remote-service", service["name"], "create"), [
             "Managed Host : %s" % (client["label"] or client["id"]), "Name         : %s" % service["name"],
             "Runs         : %s, port %s" % ("on the host itself" if target == "this-host" else "on %s" % destination, service["local_port"]),
             "Address      : %s" % _connect_example(plane, service), "               The Server assigns the port, and it stays.",
-            "Who may connect: Remote Access decides; adding a service changes no Rule."])
+            "Who may connect: %s" % _who_line(plane, everyone)])
         if action == "edit":
             wizard.back(io)
         if action != "apply":
@@ -1005,6 +1051,8 @@ def _add_service(plane, io, client, chosen) -> None:
         settle(io)
         result = v24.queue_managed_remote_service(plane, client["id"], service["name"], destination=target,
                                                   service=name, enabled=True, new_objects=drafts)
+    if everyone:
+        _open_to_everyone(plane)
     _await_request(plane, io, client, result)
     _show_one(plane, io, client, service["name"])
 

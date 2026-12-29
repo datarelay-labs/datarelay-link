@@ -27,7 +27,7 @@ from drlink_control_db import ControlPlaneError, NoOpMutation, reserve_public_po
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
 _LOG = logging.getLogger(__name__)
 _UNSET_JOB_TIMEOUT = object()
-RESERVED_TOKENS = frozenset({"enabled", "disabled", "policy"})
+RESERVED_TOKENS = frozenset({"enabled", "disabled", "policy", "enforcement"})
 # As the destination of a Remote Service these mean the host itself, never a Network Object.
 THIS_HOST_NAMES = frozenset({"this-host", "this_host", "self"})
 
@@ -543,6 +543,11 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
         # catalog without performing a configuration write during a read.
         if conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone() is None:
             conn.execute("INSERT INTO server_epoch(id,epoch) VALUES(1,?)", (secrets.token_hex(8),))
+        # Remote Access without a policy denies. A database from before that rule keeps the access it had, and says so.
+        if conn.execute("SELECT 1 FROM system_meta WHERE key='remote_access_denies_by_default'").fetchone() is None:
+            conn.execute("INSERT INTO system_meta(key,value) VALUES ('remote_access_denies_by_default','1')")
+            conn.execute("UPDATE access_policies SET enforcement='bypassed', row_version=row_version+1, updated_at=? "
+                         "WHERE plane='remote' AND (enforcement='disabled' OR mode IS NULL AND enforcement='enabled')", (now,))
         for plane in POLICY_PLANES:
             row = conn.execute("SELECT plane FROM access_policies WHERE plane = ?", (plane,)).fetchone()
             if not row:
@@ -1249,99 +1254,105 @@ def _plane_key(family: str) -> str:
     raise ControlPlaneError("Unknown access policy family: %s" % family)
 
 
-def set_policy_enforcement(plane_db, family: str, enabled: bool, *, confirm: Optional[bool] = None) -> dict:
-    plane = _plane_key(family)
+# What ``access_policies.enforcement`` says about a plane. An unknown value denies.
+#   enabled   the plane is on and its Rules decide
+#   disabled  the plane is stopped: DENY ALL on every plane
+#   bypassed  the plane is on and its Rules are ignored: ALLOW ALL. Remote Access only; for the others it would
+#             be an open proxy or an AI client without limits.
+ACCESS_STATES = ("enabled", "disabled", "bypassed")
+
+
+def enforcement_impact(plane_db, plane: str, state: str, *, mode: Optional[str] = None) -> Optional[dict]:
+    """What changing the state of a whole plane does; None when nothing gets more or less access."""
     pol = get_access_policy(plane_db, plane)
-    title = {
-        "remote": "Remote Access",
-        "internet": "Internet Access",
-        "ai": "AI Access",
-    }[plane]
-    if pol["mode"] is None:
+    title = _access_family_title(plane)
+    current = str(pol["enforcement"] or "enabled").lower()
+    rules = _count_blocking_rules(plane_db, plane)
+    mode = mode or pol["mode"]
+    # A plane that decides by its Rules is taken to allow something, except a WHITELIST without any.
+    openness = {"disabled": 0, "bypassed": 2}
+    here, there = (openness.get(x, 0 if mode is None or str(mode).lower() == "whitelist" and not rules else 1)
+                   for x in (current, state))
+    if here == there:
+        return None
+    rule_only = "To turn off one Rule only, run: set %s-access <RULE> disabled" % plane
+    warning = {
+        "disabled": "This stops %s: every request is denied (DENY ALL)%s. "
+                    "Saved Rules are kept but ignored. %s" % (
+                        title, " and its open connections end" if plane == "remote" else "", rule_only),
+        "bypassed": "Bypassing the Rules of Remote Access makes every enabled Remote Service reachable from any "
+                    "network source that can reach its public endpoint (ALLOW ALL). Saved Rules are kept but "
+                    "ignored. To stop access instead, run: set remote-access disabled. %s" % rule_only,
+        "enabled": "The saved Rules of %s decide again. %s" % (
+            title, "They may allow flows or operations that are denied now." if there > here
+            else "Open connections that they do not allow end."),
+    }[state]
+    return {
+        "access_broadened": there > here, "access_narrowed": there < here, "requires_confirmation": True,
+        "before": _policy_effective_label(mode, current, rules, plane=plane),
+        "after": _policy_effective_label(mode, state, rules, plane=plane),
+        "warning": warning,
+    }
+
+
+def first_blacklist_impact() -> dict:
+    """Remote Access goes from denying everything to allowing everything that no Rule blocks."""
+    return {
+        "access_broadened": True, "access_narrowed": False, "requires_confirmation": True,
+        "before": "No Policy / DENY ALL", "after": "BLACKLIST / unmatched ALLOW",
+        "warning": "A BLACKLIST policy allows every source that no Rule blocks. Remote Access has no policy now and "
+                   "denies everything. To allow named sources only, use mode whitelist.",
+    }
+
+
+def set_policy_enforcement(plane_db, family: str, state, *, confirm: Optional[bool] = None) -> dict:
+    """Set the state of a whole plane: True/"enabled", False/"disabled" or, for Remote Access, "bypassed"."""
+    plane = _plane_key(family)
+    state = {True: "enabled", False: "disabled"}.get(state, state)
+    if state not in ACCESS_STATES:
+        raise ControlPlaneError("Unknown access state: %s" % state)
+    pol = get_access_policy(plane_db, plane)
+    title = _access_family_title(plane)
+    if state == "bypassed" and plane != "remote":
         raise ControlPlaneError(
-            cli_error(
-                "No %s policy is configured yet." % title
-            )
-        )
+            "Only Remote Access can bypass its Rules. %s always decides by its Rules, or is stopped.\n\n"
+            "No changes were applied." % title)
+    if pol["mode"] is None and plane != "remote":
+        raise ControlPlaneError(cli_error("No %s policy is configured yet." % title))
     if plane in ("internet", "ai") and str(pol.get("mode") or "").lower() != "whitelist":
         raise ControlPlaneError(
             "%s contains an unsupported policy mode and is fail-closed. "
             "Reset the policy before changing enforcement.\n\nNo changes were applied." % title
         )
-
-    current_enforcement = str(pol["enforcement"] or "enabled").lower()
-    desired_enforcement = "enabled" if enabled else "disabled"
-    if current_enforcement == desired_enforcement:
-        return {
-            "entity": {"type": "%s-access" % plane, "id": plane, "name": plane},
-            "operation": "enable" if enabled else "disable",
-            "revision": plane_db.current_revision(),
-            "no_change": True,
-        }
+    operation = {"enabled": "enable", "disabled": "disable", "bypassed": "bypass"}[state]
+    entity = {"type": "%s-access" % plane, "id": plane, "name": plane}
+    if str(pol["enforcement"] or "enabled").lower() == state:
+        return {"entity": entity, "operation": operation, "revision": plane_db.current_revision(), "no_change": True}
 
     def write():
         plane_db.conn.execute(
             "UPDATE access_policies SET enforcement = ?, row_version = row_version + 1, updated_at = ? WHERE plane = ?",
-            ("enabled" if enabled else "disabled", utc_now_iso(), plane),
+            (state, utc_now_iso(), plane),
         )
-        return {
-            "entity": {"type": "%s-access" % plane, "id": plane, "name": plane},
-            "operation": "enable" if enabled else "disable",
-        }
-
-    impact = None
-    enabled_rules = _count_blocking_rules(plane_db, plane)
-    if not enabled and current_enforcement == "enabled":
-        if plane in ("internet", "ai"):
-            impact = {
-                "access_broadened": False,
-                "access_narrowed": True,
-                "requires_confirmation": True,
-                "before": "%s / Enforcement ENABLED / Effective enabled rules: %s"
-                % (str(pol["mode"]).upper(), enabled_rules),
-                "after": "%s / Enforcement DISABLED / Effective result: DENY ALL"
-                % str(pol["mode"]).upper(),
-                "warning": (
-                    "Disabling %s enforcement disables all access on this plane (DENY ALL). "
-                    "Saved Rules are kept but ignored. To turn off one Rule only, run: "
-                    "set %s-access <RULE> disabled"
-                ) % (title, plane),
-            }
-        else:
-            impact = {
-                "access_broadened": True,
-                "access_narrowed": False,
-                "requires_confirmation": True,
-                "before": "%s / Enforcement ENABLED / Effective blocking rules: %s"
-                % (str(pol["mode"]).upper(), enabled_rules),
-                "after": "%s / Enforcement DISABLED / Effective result: ALLOW ALL"
-                % str(pol["mode"]).upper(),
-                "warning": (
-                    "Disabling Remote Access enforcement makes every enabled Remote Service "
-                    "reachable from any network source that can reach its public endpoint. "
-                    "Saved Rules are kept but ignored. To turn off one Rule only, run: "
-                    "set remote-access <RULE> disabled"
-                ),
-            }
-    elif enabled and current_enforcement == "disabled" and plane in ("internet", "ai"):
-        if str(pol.get("mode") or "").lower() == "whitelist" and enabled_rules:
-            impact = {
-                "access_broadened": True,
-                "access_narrowed": False,
-                "requires_confirmation": True,
-                "before": "WHITELIST / Enforcement DISABLED / Effective result: DENY ALL",
-                "after": "WHITELIST / Enforcement ENABLED / matching enabled Rules may ALLOW",
-                "warning": "Enabling %s enforcement may allow flows or operations matched by existing Rules."
-                % title,
-            }
+        return {"entity": entity, "operation": operation}
 
     return plane_db._mutate(
-        "set %s-access %s" % (plane if plane != "ai" else "ai", "enabled" if enabled else "disabled"),
+        "set %s-access %s" % (plane, "enforcement bypass" if state == "bypassed" else state),
         "policy enforcement",
         write,
         confirm=confirm,
-        impact=impact,
+        impact=enforcement_impact(plane_db, plane, state),
     )
+
+
+def access_state_lines(enforcement) -> str:
+    """The two facts about a plane, apart from each other: is it on, and do its Rules decide."""
+    state = str(enforcement or "enabled").lower()
+    if state == "disabled":
+        return "Access      : STOPPED (DENY ALL)\nEnforcement : - (no request is evaluated)\n"
+    if state == "bypassed":
+        return "Access      : ON\nEnforcement : BYPASSED (ALLOW ALL; saved Rules are ignored)\n"
+    return "Access      : ON\nEnforcement : %s\n" % state.upper()
 
 
 def _count_blocking_rules(plane_db, plane: str) -> int:
@@ -1842,8 +1853,10 @@ def _policy_restrictiveness_rank(
         if enf != "enabled" or mode_l != "whitelist" or enabled_rules <= 0:
             return 3  # DENY ALL
         return 2      # selective ALLOW
-    if mode_l is None or enf == "disabled":
+    if enf == "bypassed":
         return 0      # ALLOW ALL
+    if enf != "enabled" or mode_l is None:
+        return 3      # DENY ALL
     if mode_l == "blacklist":
         return 1
     if mode_l == "whitelist":
@@ -1862,17 +1875,19 @@ def _policy_effective_label(
             return "No Policy / DENY ALL"
         mode_u = str(mode).upper()
         if enf != "enabled":
-            return "%s / Enforcement DISABLED / DENY ALL" % mode_u
+            return "%s / Access STOPPED / DENY ALL" % mode_u
         if mode_l != "whitelist":
             return "%s / unsupported mode / DENY ALL" % mode_u
         if enabled_rules <= 0:
             return "WHITELIST / Enforcement ENABLED / 0 enabled Rules / DENY ALL"
         return "WHITELIST / Enforcement ENABLED / %s enabled Rule(s) / unmatched DENY" % enabled_rules
-    if mode_l is None:
-        return "No Policy / unmatched ALLOW"
-    mode_u = str(mode).upper()
+    mode_u = str(mode).upper() if mode_l else "No Policy"
     if enf == "disabled":
-        return "%s / Enforcement DISABLED / ALLOW ALL" % mode_u
+        return "%s / Access STOPPED / DENY ALL" % mode_u
+    if enf == "bypassed":
+        return "%s / Enforcement BYPASSED / ALLOW ALL" % mode_u
+    if mode_l is None:
+        return "No Policy / DENY ALL"
     if mode_l not in ("blacklist", "whitelist"):
         return "%s / invalid mode / DENY ALL" % mode_u
     unmatched = "DENY" if mode_l == "whitelist" else "ALLOW"
@@ -2854,35 +2869,16 @@ def reset_access_policy(plane_db, family: str, *, confirm: Optional[bool] = None
         )
         return {"entity": {"type": "%s-access" % plane, "id": plane, "name": "policy"}, "operation": "reset"}
 
-    if plane in ("internet", "ai"):
-        impact = {
-            "warning": (
-                "This will remove the %s policy mode and all %s rules. "
-                "This plane will fail closed after reset (DENY ALL)."
-            ) % (title, title),
-            "effective": "DENY",
-            "access_broadened": False,
-            "access_narrowed": True,
-            "requires_confirmation": True,
-            "before": "mode=%s rules=%s enforcement=%s"
-            % (pol.get("mode") or "none", rule_count, pol.get("enforcement")),
-            "after": "mode removed / rules removed / effective result after reset: DENY",
-        }
-    else:
-        impact = {
-            "warning": (
-                "This will remove the Remote Access policy mode and all Remote Access rules. "
-                "Every enabled Remote Service will then be reachable from any network source "
-                "that can reach its public endpoint."
-            ),
-            "effective": "ALLOW",
-            "access_broadened": True,
-            "access_narrowed": False,
-            "requires_confirmation": True,
-            "before": "mode=%s rules=%s enforcement=%s"
-            % (pol.get("mode") or "none", rule_count, pol.get("enforcement")),
-            "after": "mode removed / rules removed / effective result after reset: ALLOW",
-        }
+    impact = {
+        "warning": "This will remove the %s policy mode and all %s rules. Without a policy this plane denies "
+                   "everything (DENY ALL)." % (title, title),
+        "effective": "DENY",
+        "access_broadened": False,
+        "access_narrowed": True,
+        "requires_confirmation": True,
+        "before": "mode=%s rules=%s enforcement=%s" % (pol.get("mode") or "none", rule_count, pol.get("enforcement")),
+        "after": "mode removed / rules removed / effective result after reset: DENY",
+    }
     return plane_db._mutate(
         "unset %s-access policy" % ("ai" if plane == "ai" else plane),
         "reset policy",
@@ -2947,10 +2943,10 @@ def effective_policy_result(
 ) -> str:
     """Return the effective decision for one policy plane.
 
-    Remote Access preserves its historical opt-in publication semantics: no
-    policy or disabled enforcement means ALLOW. Internet Access and AI Access
-    are privileged/restricted planes and are fail-closed: only an enabled
-    WHITELIST rule match can ALLOW. Unknown state always DENYs.
+    A plane that is stopped (``disabled``) denies everything, on every plane.
+    Without a policy every plane denies. Internet Access and AI Access ALLOW
+    only by an enabled WHITELIST rule match; Remote Access also when its Rules
+    are bypassed. Unknown state always DENYs.
     """
     plane_n = _plane_key(plane)
     mode_n = str(mode or "").strip().lower() or None
@@ -2961,10 +2957,10 @@ def effective_policy_result(
         if mode_n != "whitelist":
             return "DENY"
         return "ALLOW" if matched else "DENY"
-    if mode_n is None:
+    if enforcement_n == "bypassed":
         return "ALLOW"
-    if enforcement_n == "disabled":
-        return "ALLOW"
+    if enforcement_n != "enabled":
+        return "DENY"
     if mode_n == "blacklist":
         return "DENY" if matched else "ALLOW"
     if mode_n == "whitelist":
@@ -4893,6 +4889,10 @@ def set_access_rule(
             expires=None if expires_restore else expires,
         )
 
+    policy = get_access_policy(plane_db, plane)
+    if (plane == "remote" and str(mode or "").lower() == "blacklist" and policy["mode"] is None
+            and policy["enforcement"] == "enabled"):
+        impact = first_blacklist_impact()
     return plane_db._mutate(
         "set %s-access %s" % (plane, name),
         "set access rule",
@@ -11946,8 +11946,8 @@ def format_show_status(role: str, plane_db=None) -> str:
             pol = get_access_policy(plane_db, family)
             title = {"remote": "Remote Access", "internet": "Internet Access", "ai": "AI Access"}[family]
             if pol["mode"] is None:
-                default = "ALLOW" if family == "remote" else "DENY"
-                policies.append("  %s: No Policy (%s)" % (title, default))
+                policies.append("  %s: No Policy (%s)" % (title, {
+                    "disabled": "STOPPED, DENY", "bypassed": "BYPASSED, ALLOW ALL"}.get(pol["enforcement"], "DENY")))
             else:
                 configured = True
                 mode = str(pol["mode"] or "").lower()

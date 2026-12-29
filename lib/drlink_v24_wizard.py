@@ -1634,9 +1634,9 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
                     session.policy_mode = mode
                 else:
                     _emit(io, "No access policy is configured yet. The mode applies to all Rules:\n"
-                              "  blacklist  Allow by default. Rules define what to block.\n"
-                              "  whitelist  Deny by default. Rules define what to allow.")
-                    mode = _ask_choice(io, "Policy Mode", ["blacklist", "whitelist"])
+                              "  whitelist  Deny by default. Rules define what to allow.\n"
+                              "  blacklist  Allow by default. Rules define what to block.")
+                    mode = _ask_choice(io, "Policy Mode", ["whitelist", "blacklist"])
                     session.policy_mode = mode
             else:
                 mode = session.policy_mode or pol["mode"]
@@ -1662,8 +1662,9 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
             reviewed_definitions = v24.review_definitions(plane, [
                 ("network", source), ("network", destination), ("service", service)])
             enforcement = pol.get("enforcement", True)
-            if enforcement is False or str(enforcement).strip().lower() in ("disabled", "off", "0", "false"):
-                effect = "Current enforcement is off; effective access is %s regardless of this Rule." % (
+            if str(enforcement).strip().lower() in ("disabled", "bypassed"):
+                effect = "%s; effective access is %s regardless of this Rule." % (
+                    "Access is stopped" if enforcement == "disabled" else "The Rules are bypassed",
                     v24.effective_policy_result(mode, enforcement, enabled, plane=plane_key))
             elif not enabled:
                 effect = "This Rule is disabled; it has no effect. Current policy applies."
@@ -2909,7 +2910,7 @@ def _name_step(plane, io: WizardIO, resource: str) -> str:
             v24.validate_public_name(value)
         except ControlPlaneError as exc:
             return str(exc)
-        if resource in ("remote-access", "internet-access") and value.casefold() in ("enabled", "disabled", "policy"):
+        if resource in ("remote-access", "internet-access") and value.casefold() in v24.RESERVED_TOKENS:
             return "This word stands for the policy itself. Enter another name."
         if value.casefold() in {name.casefold() for name in names}:
             return "%s exists already. Enter another name, or 0 to go back and choose it." % value

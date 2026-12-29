@@ -1217,7 +1217,7 @@ def unresolved_references(conn: sqlite3.Connection) -> list:
     ``widens`` is true and no decision may be made from this database.
     """
     row = conn.execute("SELECT mode, enforcement FROM access_policies WHERE plane='remote'").fetchone()
-    widens = bool(row) and str(row[0] or "").lower() == "blacklist" and str(row[1] or "").lower() != "disabled"
+    widens = bool(row) and str(row[0] or "").lower() == "blacklist" and str(row[1] or "").lower() not in ("disabled", "bypassed")
     found = []
     for part, table, one, many in (
             ("source", "rule_sources", "objects", "object_groups"),
