@@ -655,54 +655,86 @@ PY
   return "$fail"
 }
 
+# Internet Access admits a limited number of open connections of one source address, and of the whole Server.
+# Agents behind one NAT share one source address, so the hosts of a lab can not show the limit of the Server.
+PQ_PER_SOURCE=32
+PQ_TOTAL=256
+
+# probe_capacity LABEL HOST ADDRESS ARGS... : hold tunnels from HOST and compare with the expected numbers.
+probe_capacity() {
+  local label="$1" host="$2" address="$3" rc=0
+  shift 3
+  pq_ssh "$host" "python3 - $address $EGRESS_PORT $*" <"$ROOT/tests/lib/connection-capacity-probe.py" \
+    >"$OUT/extended/capacity-${label}.log" 2>&1 || rc=$?
+  pq_note "CAPACITY_${label} rc=$rc $(tail -n 1 "$OUT/extended/capacity-${label}.log")"
+  return "$rc"
+}
+
+# local_sources N: N loopback addresses, each one a separate source for a probe that runs on the Server.
+local_sources() {
+  local i list=""
+  for ((i = 2; i < $1 + 2; i++)); do list+="${list:+,}127.0.0.$i"; done
+  printf '%s' "$list"
+}
+
+wait_capacity_held() {
+  local i
+  for ((i = 0; i < 60; i++)); do
+    grep -q '^HELD ' "$OUT/extended/capacity-$1.log" 2>/dev/null && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
 phase_connection_scale() {
   pq_note "==== CONNECTION SCALE ===="
   ensure_egress_listener || true
   start_resource_sampler
-  local max_stable=0
-  local n status
-  for n in 1 10 25 50 100 250 500; do
+  # 1. Real Agent hosts together, up to the limit of the one address that they may share.
+  local n multi=PASS max_stable=0
+  for n in 1 10 25 $((PQ_PER_SOURCE - ${#LINUX_CLIENTS[@]})); do
     if run_connect_load "$n" "c$n"; then
-      pq_note "CONNECTION_${n}=PASS"
-      max_stable=$n
-      case "$n" in
-        100) pq_gate CONNECTION_100 PASS ;;
-        250) pq_gate CONNECTION_250 PASS ;;
-        500) pq_gate CONNECTION_500 PASS ;;
-      esac
+      pq_note "MULTI_HOST_${n}=PASS"
     else
-      pq_note "CONNECTION_${n}=FAIL"
-      case "$n" in
-        100) pq_gate CONNECTION_100 FAIL ;;
-        250)
-          # 250 is headroom regression, not primary product capacity (1–50).
-          if [[ "$max_stable" -ge 50 ]]; then
-            pq_gate CONNECTION_250 HEADROOM_LIMIT
-            pq_note "CONNECTION_250=HEADROOM_LIMIT (product range already stable at $max_stable)"
-          else
-            pq_gate CONNECTION_250 FAIL
-          fi
-          ;;
-        500) pq_gate CONNECTION_500 HEADROOM_LIMIT ;;
-      esac
-      # Continue to discover headroom; do not abort suite.
-      if [[ "$n" -ge 100 && "$max_stable" -lt 100 ]]; then
-        :
-      fi
+      pq_note "MULTI_HOST_${n}=FAIL"
+      multi=FAIL
     fi
     pq_sample_server_resources "$OUT/resources/after-c${n}.json" || true
   done
-  echo "MAX_STABLE_CONNECTIONS=$max_stable" | tee -a "$PROD_QUAL_GATES"
-  # exploratory 1000
-  if [[ "$max_stable" -ge 500 ]]; then
-    run_connect_load 1000 "c1000" || pq_note "CONNECTION_1000=HEADROOM_EXPLORATORY_FAIL"
-  fi
-  # Product multi-host load gate: primary range is 1–50; 100 is stress.
-  if [[ "$max_stable" -ge 50 ]]; then
-    pq_gate MULTI_HOST_CONNECTION_LOAD PASS
+  pq_gate MULTI_HOST_CONNECTION_LOAD "$multi"
+  # 2. One address: its limit is exact, and another address still gets through at that moment.
+  local held rc=0
+  probe_capacity per_source "$PQ_BASELINE" "$SERVER_IP" --each $((PQ_PER_SOURCE + 8)) --hold 15 \
+    --expect-open "$PQ_PER_SOURCE" &
+  held=$!
+  wait_capacity_held per_source || rc=1
+  probe_capacity other_source "$SERVER" 127.0.0.1 --sources 127.0.0.2 --each 1 --expect-open 1 || rc=1
+  wait "$held" || rc=1
+  pq_gate_from_rc CONNECTION_PER_SOURCE_LIMIT "$rc"
+  # 3. The whole Server, from enough separate addresses on the Server itself.
+  for n in 100 250; do
+    if probe_capacity "c$n" "$SERVER" 127.0.0.1 --sources "$(local_sources 10)" --each $((n / 10)) --expect-open "$n"; then
+      max_stable=$n
+      pq_gate "CONNECTION_$n" PASS
+    else
+      pq_gate "CONNECTION_$n" FAIL
+    fi
+    pq_sample_server_resources "$OUT/resources/after-c${n}.json" || true
+  done
+  # 4. The limit of the Server is exact: a new address is refused, the open tunnels stay, and it recovers.
+  rc=0
+  probe_capacity total "$SERVER" 127.0.0.1 --sources "$(local_sources $((PQ_TOTAL / PQ_PER_SOURCE)))" \
+    --each "$PQ_PER_SOURCE" --extra-source 127.0.0.100 --expect-extra 503 --hold 5 --expect-open "$PQ_TOTAL" || rc=1
+  if [[ "$rc" -eq 0 ]]; then max_stable=$PQ_TOTAL; fi
+  pq_gate_from_rc CONNECTION_TOTAL_LIMIT "$rc"
+  # 500 attempts at once: as many as the limit open, and every other one gets a plain refusal.
+  if probe_capacity c500 "$SERVER" 127.0.0.1 --sources "$(local_sources 20)" --each 25 --expect-open "$PQ_TOTAL"; then
+    pq_gate CONNECTION_500 HEADROOM_LIMIT
+    pq_note "CONNECTION_500=HEADROOM_LIMIT (the Server admits $PQ_TOTAL open connections)"
   else
-    pq_gate MULTI_HOST_CONNECTION_LOAD FAIL
+    pq_gate CONNECTION_500 FAIL
   fi
+  echo "MAX_STABLE_CONNECTIONS=$max_stable" | tee -a "$PROD_QUAL_GATES"
   stop_resource_sampler
 }
 
@@ -712,17 +744,21 @@ phase_connection_scale() {
 phase_noisy_neighbor() {
   pq_note "==== NOISY NEIGHBOR ===="
   ensure_egress_listener || true
-  # Stress ubuntu client with 200 concurrent CONNECTs in background
-  (
-    run_connect_load 200 "noisy" || true
-  ) &
-  local noisy_pid=$!
-  sleep 2
-  local fails=0
-  # Victim checks
-  if pq_ssh "$PQ_ROCKY" 'echo rocky-ok' >/dev/null 2>&1; then
-    pq_note "NOISY_VICTIM_ROCKY_SSH_MGMT=PASS"
+  # One address holds all that it may have and keeps asking for more.
+  probe_capacity noisy "$PQ_BASELINE" "$SERVER_IP" --each 200 --hold 60 --expect-open "$PQ_PER_SOURCE" &
+  local noisy_pid=$! fails=0 victim
+  wait_capacity_held noisy || fails=$((fails + 1))
+  if probe_capacity noisy_victim "$SERVER" 127.0.0.1 --sources "$(local_sources 4)" --each 5 --expect-open 20; then
+    pq_note "NOISY_VICTIM_INTERNET_ACCESS=PASS"
   else
+    pq_note "NOISY_VICTIM_INTERNET_ACCESS=FAIL"
+    fails=$((fails + 1))
+  fi
+  victim="$PQ_RECOVERY"
+  if [[ "$victim" != "$PQ_BASELINE" ]] && pq_ssh "$victim" 'sudo drlink show status >/dev/null'; then
+    pq_note "NOISY_VICTIM_AGENT_STATUS=PASS"
+  else
+    pq_note "NOISY_VICTIM_AGENT_STATUS=FAIL"
     fails=$((fails + 1))
   fi
   # External SSH to AWS client if port known
@@ -875,8 +911,9 @@ drlink set network-object "$blackhole_obj" type ip value 198.51.100.1
 drlink set internet-access "$blackhole_rule" source pq-any-source destination "$blackhole_obj" service pq-https enabled
 EOF
   pq_sample_server_resources "$OUT/resources/fail-before.json" || before_rc=$?
-  # Generate ~250 concurrent failed connections across hosts
-  run_connect_load 250 "failstorm" || load_rc=$?
+  # 250 connections to an address that never answers, from enough separate source addresses. None may open.
+  probe_capacity failstorm "$SERVER" 127.0.0.1 --sources "$(local_sources 10)" --each 25 --target 198.51.100.1:443 \
+    --timeout 60 --expect-open 0 --failure-load || load_rc=$?
   # Point CONNECT at blackhole port via raw sockets already used example:443 — additionally hit port 81
   local host
   for host in "${LINUX_CLIENTS[@]}"; do

@@ -640,7 +640,7 @@ function Install-FrpProjectLauncherDeferred {
     Copy-Item -LiteralPath $Source -Destination $staged -Force
     try {
         $cmd = 'ping -n 4 127.0.0.1 >nul & move /y "{0}" "{1}" >nul' -f $staged, $Destination
-        Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -ArgumentList @('/d', '/s', '/c', ('"{0}"' -f $cmd)) | Out-Null
+        Start-FrpDeferredCommand -CommandLine $cmd
     } catch {
         Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
         throw 'ERROR: could not schedule the Windows launcher replacement after the current command exits.'

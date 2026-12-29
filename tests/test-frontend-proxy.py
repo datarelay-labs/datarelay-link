@@ -1263,7 +1263,8 @@ def test_native_include_migration_and_live_sni():
                     try:
                         response.begin()
                         assert response.status==200 and response.read(1)==b'A'
-                        assert stream_ready.is_set()
+                        # The server sets this only after its first byte is on the way.
+                        assert stream_ready.wait(5)
                         frp_frontend.reload_frontend_generation(base)
                         assert not frp_frontend.verify_external_ingress_after(base,baseline)['regressions']
                         stream_release.set()

@@ -22,6 +22,10 @@ HTTPS proxy through `net/http`.
 | GO-2026-7051 | a hostname from an attacker for a `net/http` client | no, the only client calls the local access plugin |
 | GO-2026-7052 | `httputil.ReverseProxy` in front of a hostile backend | no |
 
+Checked again on December 29, 2026 with the source and the running program: the `frps` configuration of Data Relay Link
+refuses an `http` proxy, because no virtual host port is set, and closes an HTTP request that is not the FRP WebSocket
+handshake. A customer proxy is used through its `http://` address and CONNECT, not through a `net/http` client.
+
 Take the next FRP release that is built with Go 1.26.12 or later when it is out. Check these entries again before a
 change turns on an HTTP virtual host, the dashboard or the SSH gateway of `frps`.
 

@@ -71,7 +71,7 @@ function Remove-FrpProductRoot {
     $cmdline = New-FrpDeferredRemovalCommandLine -Root $Root -Launchers $keep
     if (-not $NoSpawn) {
         try {
-            Start-Process -FilePath ($env:ComSpec) -WindowStyle Hidden -ArgumentList @('/d', '/s', '/c', ('"{0}"' -f $cmdline)) | Out-Null
+            Start-FrpDeferredCommand -CommandLine $cmdline
         } catch {
             Write-Warning ('Deferred launcher cleanup could not be started; remove "{0}" manually. {1}' -f $Root, $_.Exception.Message)
         }

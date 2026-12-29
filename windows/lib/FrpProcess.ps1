@@ -254,6 +254,22 @@ function Start-FrpDetachedProcess {
     } -ErrorAction Stop)
 }
 
+function Start-FrpDeferredCommand {
+    <#
+    .SYNOPSIS
+      Runs a cmd.exe command line that has to outlive this command. Start-Process stays in the
+      job object of an SSH or WinRM session and ends with it; the detached start does not.
+    #>
+    param([Parameter(Mandatory = $true)][string]$CommandLine)
+    $created = $null
+    try {
+        $created = Start-FrpDetachedProcess -CommandLine ('"{0}" /d /s /c "{1}"' -f $env:ComSpec, $CommandLine) -WorkingDirectory $env:SystemRoot
+    } catch { $created = $null }
+    if ($null -ne $created -and [int]$created.ReturnValue -eq 0) { return }
+    # A policy of the host can refuse this way; at a local console the ordinary start is enough.
+    Start-Process -FilePath $env:ComSpec -WindowStyle Hidden -ArgumentList @('/d', '/s', '/c', ('"{0}"' -f $CommandLine)) | Out-Null
+}
+
 # Verify the installed engine can actually execute under the current account.
 # File presence and ACLs alone cannot detect application-control/AV denial.
 # The short-lived version probe has no tunnel or configuration side effects.
