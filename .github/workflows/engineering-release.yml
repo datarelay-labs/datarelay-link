@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   release-contract:
-    uses: datarelay-labs/engineering-system/.github/workflows/release-contract.yml@1e12573f5d24f93d5498dea3580f2a87bcb518d6
+    uses: datarelay-labs/engineering-system/.github/workflows/release-contract.yml@2f2c94eb2dd466afb7ac9677d58e0cd2362bef00
     with:
       expected_sha: ${{ inputs.expected_sha }}
       phase: ${{ inputs.phase }}
