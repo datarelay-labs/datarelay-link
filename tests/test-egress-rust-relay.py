@@ -20,7 +20,11 @@ elif sys.platform.startswith("linux") and platform.machine() in ("aarch64", "arm
     NATIVE_TARGET, NATIVE_EXTENSION = "aarch64-unknown-linux-gnu", "so"
 else:
     NATIVE_TARGET, NATIVE_EXTENSION = "x86_64-unknown-linux-gnu", "so"
-LIBRARY = ROOT / f"lib/native/{NATIVE_TARGET}/libdrlink_egress.{NATIVE_EXTENSION}"
+EXPLICIT_LIBRARY = os.environ.get("DRLINK_EGRESS_NATIVE_LIBRARY")
+LIBRARY = (Path(EXPLICIT_LIBRARY) if EXPLICIT_LIBRARY else
+           ROOT / f"lib/native/{NATIVE_TARGET}/libdrlink_egress.{NATIVE_EXTENSION}")
+if EXPLICIT_LIBRARY and not LIBRARY.is_file():
+    raise SystemExit("explicit native Egress test library does not exist")
 os.environ["DRLINK_EGRESS_RUNTIME"] = "rust"
 os.environ["DRLINK_EGRESS_NATIVE_LIBRARY"] = str(LIBRARY)
 spec = importlib.util.spec_from_file_location(
@@ -95,7 +99,12 @@ class RustRelayTests(unittest.TestCase):
             sock.sendall(b"response")
             sock.shutdown(socket.SHUT_WR)
 
+        before = runtime.relay_runtime_snapshot()
         outcome, _, _ = self._run(lambda: True, client_action, upstream_action)
+        after = runtime.relay_runtime_snapshot()
+        self.assertEqual(after["rust_started"] - before["rust_started"], 1)
+        self.assertEqual(after["rust_finished"] - before["rust_finished"], 1)
+        self.assertEqual(after["rust_failed"] - before["rust_failed"], 0)
         self.assertEqual(client_result, b"response")
         self.assertEqual(outcome, runtime.EG.AUDIT_UPSTREAM_CLOSED)
 
@@ -269,6 +278,49 @@ class RustRelayTests(unittest.TestCase):
 
 
 class RuntimeSelectionTests(unittest.TestCase):
+    def _selection_delta(self, mode):
+        before = runtime.relay_runtime_snapshot()
+        client, client_peer = socket.socketpair()
+        upstream, upstream_peer = socket.socketpair()
+        try:
+            client_peer.shutdown(socket.SHUT_WR)
+            upstream_peer.shutdown(socket.SHUT_WR)
+            with mock.patch.dict(os.environ, {"DRLINK_EGRESS_RUNTIME": mode}):
+                with mock.patch.object(runtime, "_native_relay", return_value=None):
+                    outcome = runtime.relay_bidirectional(
+                        client, upstream, authorize_fn=lambda: True, idle_timeout=0.2,
+                    )
+            after = runtime.relay_runtime_snapshot()
+            return outcome, {key: after[key] - before[key] for key in before}
+        finally:
+            for sock in (client, client_peer, upstream, upstream_peer):
+                sock.close()
+
+    def test_selection_counts_explicit_python_separately_from_auto_fallback(self):
+        for mode, expected in (("python", "python_explicit_started"),
+                               ("auto", "python_auto_fallback_started")):
+            with self.subTest(mode=mode):
+                outcome, delta = self._selection_delta(mode)
+                self.assertNotEqual(outcome, runtime.EG.AUDIT_RELAY_FAILURE)
+                self.assertEqual(delta[expected], 1)
+                self.assertEqual(sum(delta.values()), 1)
+
+    def test_explicit_missing_rust_is_counted_without_fallback(self):
+        outcome, delta = self._selection_delta("rust")
+        self.assertEqual(outcome, runtime.EG.AUDIT_RELAY_FAILURE)
+        self.assertEqual(delta["rust_required_unavailable"], 1)
+        self.assertEqual(sum(delta.values()), 1)
+
+    def test_snapshot_is_detached_and_uses_fixed_nonsecret_counters(self):
+        snapshot = runtime.relay_runtime_snapshot()
+        self.assertEqual(set(snapshot), {
+            "rust_started", "rust_finished", "rust_failed",
+            "python_explicit_started", "python_auto_fallback_started",
+            "rust_required_unavailable",
+        })
+        snapshot["rust_started"] = -1
+        self.assertGreaterEqual(runtime.relay_runtime_snapshot()["rust_started"], 0)
+
     def test_invalid_runtime_selector_is_rejected_instead_of_falling_back(self):
         with mock.patch.dict(os.environ, {"DRLINK_EGRESS_RUNTIME": "ruts"}):
             with self.assertRaisesRegex(ValueError, "must be auto, python or rust"):

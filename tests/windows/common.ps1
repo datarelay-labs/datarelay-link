@@ -16,7 +16,8 @@ function Assert-FrpTrue {
 
 function Assert-FrpEqual {
     param($Expected, $Actual, [string]$Message)
-    if ($Expected -ne $Actual) {
+    if (($Expected -is [string] -and $Actual -is [string] -and $Expected -cne $Actual) -or
+        (-not ($Expected -is [string] -and $Actual -is [string]) -and $Expected -ne $Actual)) {
         throw "ASSERT: $Message (expected='$Expected' actual='$Actual')"
     }
 }

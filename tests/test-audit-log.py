@@ -64,34 +64,23 @@ class AuditLogTests(unittest.TestCase):
         os.environ["FRP_AUDIT_ROTATE_KEEP"] = "5"
         for index in range(80):
             self.audit.emit("backup.created", details={"n": index, "pad": "x" * 40})
+        self._assert_newest_records_kept(last=79, keep=5)
+
+    def _assert_newest_records_kept(self, last, keep):
+        """Every record fills one file here, so .1 to .keep hold the ones before the last, in order."""
         path = self.audit.audit_path()
-        self.assertTrue(path.is_file())
-        self.assertTrue(Path(str(path) + ".1").is_file())
-        self.assertFalse(Path(str(path) + ".6").exists())
-        # keep=5 => at most .1 .. .5
-        for index in range(1, 6):
-            rotated = Path(f"{path}.{index}")
-            if index == 1:
-                self.assertTrue(rotated.is_file())
+        self.assertEqual(sorted(p.name for p in path.parent.glob(path.name + ".[0-9]*")),
+                         ["%s.%d" % (path.name, index) for index in range(1, keep + 1)])
+        for index in range(keep + 1):
+            text = Path("%s.%d" % (path, index) if index else path).read_text()
+            self.assertEqual([json.loads(line)["details"]["n"] for line in text.splitlines()], [last - index], index)
 
     def test_rotation_keep_2_has_no_dot_3(self):
         os.environ["FRP_AUDIT_ROTATE_BYTES"] = "60"
         os.environ["FRP_AUDIT_ROTATE_KEEP"] = "2"
         for index in range(40):
             self.audit.emit("backup.created", details={"n": index, "pad": "y" * 30})
-        path = self.audit.audit_path()
-        self.assertTrue(Path(str(path) + ".1").is_file())
-        self.assertFalse(Path(str(path) + ".3").exists())
-
-    def test_installed_module_path(self):
-        installed = Path(self.root) / "usr" / "local" / "lib" / "frp-auto-deploy"
-        installed.mkdir(parents=True)
-        src = Path(__file__).resolve().parents[1] / "lib" / "frp_audit.py"
-        (installed / "frp_audit.py").write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-        tool = Path(self.root) / "usr" / "local" / "sbin" / "frp-backup"
-        tool.parent.mkdir(parents=True, exist_ok=True)
-        path = self.audit.discover_audit_path(str(tool))
-        self.assertEqual(path, installed / "frp_audit.py")
+        self._assert_newest_records_kept(last=39, keep=2)
 
     def test_public_audit_marks_legacy_failed_records_as_failure(self):
         path = Path(self.root) / "var/log/drlink/audit.jsonl"

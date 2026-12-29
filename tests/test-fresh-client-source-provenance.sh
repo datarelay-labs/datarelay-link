@@ -71,7 +71,7 @@ fi
 export FRP_CLIENT_TEST_ROOT="$WORK/root"
 FRP_INSTALLER_URL="$saved_installer"
 mkdir -p "$WORK/version"
-frp_write_version_file "$WORK/version/installed-version" client 2.4.0 0.71.0
+frp_write_version_file "$WORK/version/installed-version" client 2.4.0 0.72.1
 grep -q "SOURCE_HEAD=$candidate" "$WORK/version/installed-version"
 grep -q "$content" "$WORK/source/release-manifest.json"
 export FRP_EXPECTED_RELEASE_CHANNEL=stable

@@ -37,7 +37,7 @@ from pathlib import Path
 # SHA256SUMS. Keep in sync with scripts/update-sha256sums.sh and
 # scripts/verify-sha256sums.sh.
 METADATA_PATHS = frozenset(
-    {"SHA256SUMS", "SOURCE_STAMP", "release-manifest.json", "dist/sbom.spdx.json"}
+    {"SHA256SUMS", "SHA256SUMS.sig", "SOURCE_STAMP", "release-manifest.json", "dist/sbom.spdx.json"}
 )
 EVIDENCE_PREFIXES = ("run-logs/",)
 
@@ -121,6 +121,14 @@ NATIVE_BUILD_SH = "scripts/build-native-runtime-assets.sh"
 
 def _spdx_token(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9.-]+", "-", text).strip("-")
+
+
+def _file_id(kind: str, name: str) -> str:
+    """An SPDX ID (letters, digits, '.' and '-') that no other name gets, however similar or long it is."""
+    token = _spdx_token(name)
+    if token != name or len(token) > 120:
+        token = "%s-%s" % (token[:100].strip("-"), hashlib.sha256(name.encode("utf-8")).hexdigest()[:12])
+    return "SPDXRef-%s-%s" % (kind, token)
 
 
 def _read_declaration(root: Path, rel: str) -> str:
@@ -345,6 +353,28 @@ def dependency_inventory(root: Path):
         }
     )
     rel("SPDXRef-Package-Build-rustc", "BUILD_DEPENDENCY_OF", ROOT_SPDXID)
+    policy_rel = "scripts/native-linux-build-policy.json"
+    if (root / "scripts/build-native-linux-assets.py").is_file() or (root / policy_rel).exists():
+        try:
+            policy = json.loads(_read_declaration(root, policy_rel))
+            version = policy["zig"]
+            if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+                raise ValueError("invalid Zig version")
+            if policy["rustc"] != _build_toolchain(root):
+                raise ValueError("Rust toolchain declarations disagree")
+            if set(policy["archives"]) != {"x86_64", "aarch64"}:
+                raise ValueError("missing Zig build host archive")
+            for archive in policy["archives"].values():
+                if not re.fullmatch(r"[0-9a-f]{64}", archive["sha256"]):
+                    raise ValueError("invalid Zig archive hash")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SbomInventoryError("invalid Linux build policy: %s" % exc) from exc
+        packages.append({
+            "SPDXID": "SPDXRef-Package-Build-zig", "name": "zig",
+            "versionInfo": version, "downloadLocation": "https://ziglang.org/download/",
+            "filesAnalyzed": False, "comment": "scope=build; source=" + policy_rel,
+        })
+        rel("SPDXRef-Package-Build-zig", "BUILD_DEPENDENCY_OF", ROOT_SPDXID)
     return packages, relationships
 
 
@@ -449,8 +479,7 @@ def build_sbom(root: Path, source_commit: str | None = None) -> dict:
     # Release artifacts + SHA256SUMS inventory as files/packages.
     file_ids = []
     for digest, rel in _parse_sha256sums(root / "SHA256SUMS"):
-        safe = rel.replace("/", "-").replace(".", "_").replace(" ", "_")
-        fid = "SPDXRef-File-%s" % safe[:120]
+        fid = _file_id("File", rel)
         # Prefer package-like entries for top-level release artifacts.
         packages.append(
             {
@@ -487,7 +516,7 @@ def build_sbom(root: Path, source_commit: str | None = None) -> dict:
                 digest = _sha256_file(path)
             else:
                 continue
-        spid = "SPDXRef-Artifact-%s" % name.replace(".", "_")
+        spid = _file_id("Artifact", name)
         if any(p.get("SPDXID") == spid for p in packages):
             continue
         packages.append(

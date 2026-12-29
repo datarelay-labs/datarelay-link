@@ -188,6 +188,49 @@ def test_retention_tombstone_transaction():
     pass_('RETENTION_TOMBSTONE_RECOVERY')
 
 
+def test_an_interrupted_pair_delete_is_finished_as_a_pair():
+    """Cut off after each rename, the next cleanup leaves nothing of the enrollment, and a ticket that
+    an earlier version left alone can be purged."""
+    now = 2_000_000_000
+    locator = 'ab' * 32
+    names = ('enrollments/%s.json', 'bootstrap/%s.json', 'bootstrap/entry-locators/' + locator + '.json')
+    for renamed in range(4):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'enrollments').mkdir()
+            (root / 'bootstrap/entry-locators').mkdir(parents=True)
+            records = {}
+            for eid, tid in (('a' * 12, 'b' * 12), ('c' * 12, 'd' * 12)):
+                done = {'created_at': '2020-01-01T00:00:00Z', 'expires_at': 1}
+                index = locator if eid[0] == 'a' else 'cd' * 32
+                for name, value in (
+                        ('enrollments/%s.json' % eid, dict(done, id=eid)),
+                        ('bootstrap/%s.json' % tid, dict(done, id=tid, enrollment_id=eid, entry_locator_hash=index)),
+                        ('bootstrap/entry-locators/%s.json' % index, dict(expires_at=now * 2, ticket_id=tid))):
+                    (root / name).write_text(json.dumps(value))
+                    records[name] = eid[0]
+            mine = [name for name, owner in records.items() if owner == 'a']
+            for name in mine[:renamed]:
+                (root / name).rename(root / (name + '.purging'))
+            ELC.reconcile_stale_tombstones(root / 'enrollments', root / 'bootstrap')
+            left = {str(p.relative_to(root)) for p in root.rglob('*') if p.is_file()}
+            want = set(records) if not renamed else set(records) - set(mine)
+            if left != want:
+                fail('after %d renames: %s' % (renamed, sorted(left ^ want)))
+            findings, _status = ELC.doctor_scan_enrollment_lifecycle(root / 'enrollments', root / 'bootstrap', 3650, now)
+            if [row for row in findings if row[0] == 'invalid_pairing']:
+                fail('diagnostics report the finished deletion: %s' % findings)
+            other = root / ('enrollments/%s.json' % ('c' * 12))
+            other.unlink()
+            if [row for row in ELC.collect_logical_enrollments(root / 'enrollments', root / 'bootstrap', now)
+                    if row['id'] == 'd' * 12 and row['pair_error']]:
+                fail('a finished ticket without its record cannot be purged')
+            ELC.purge_enrollment_by_id('d' * 12, root / 'enrollments', root / 'bootstrap', root / 'registry.json', now=now)
+            if (root / ('bootstrap/%s.json' % ('d' * 12))).exists():
+                fail('the ticket is still there')
+    pass_('INTERRUPTED_PAIR_DELETE_FINISHED')
+
+
 class EnrollEnv:
     def __init__(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -424,6 +467,7 @@ def test_redeem_nested_lock_bounded():
 def main():
     test_retention_nested_lock()
     test_retention_tombstone_transaction()
+    test_an_interrupted_pair_delete_is_finished_as_a_pair()
     test_enrollment_one_time()
     test_redeem_nested_lock_bounded()
     print()

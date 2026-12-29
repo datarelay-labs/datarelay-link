@@ -129,12 +129,58 @@ class DbChangeWatcherTests(unittest.TestCase):
         self.assertFalse(self.watcher.running)
 
     def test_watcher_never_writes_to_the_database(self):
-        before = self.db.stat().st_mtime_ns
-        time.sleep(0.2)
-        conn = sqlite3.connect(str(self.db))
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM t").fetchone()[0], 0)
-        conn.close()
-        self.assertEqual(self.db.stat().st_mtime_ns, before)
+        # In WAL mode a write stays out of the main file, so its time says nothing. data_version
+        # moves when any other connection commits, also in a table that this test does not know.
+        conn = sqlite3.connect(str(self.db), isolation_level=None)
+        self.addCleanup(conn.close)
+        def state():
+            return conn.execute("PRAGMA data_version").fetchone()[0], list(conn.iterdump())
+        before, checks = state(), self.watcher.stats["data_version_checks"]
+        self.watcher.wait(self.watcher.generation, timeout=0.3)
+        time.sleep(0.3)
+        self.assertGreater(self.watcher.stats["data_version_checks"], checks)
+        self.assertEqual(state(), before)
+        self._commit_later(0.0).join()
+        self.assertNotEqual(state(), before, "this check must see a write of another connection")
+
+
+    def test_idle_backoff_and_active_subscription_interval(self):
+        import drlink_db_watch as W
+        self.assertEqual(self.watcher._wait_interval(), W.IDLE_INTERVAL_SECONDS)
+        before = self.watcher.stats["data_version_checks"]
+        time.sleep(0.35)
+        idle = self.watcher.stats["data_version_checks"] - before
+        self.assertLessEqual(idle, 6)
+        with self.watcher.subscribe("job", "fixture"):
+            self.assertEqual(self.watcher._wait_interval(), 0.01)
+            before = self.watcher.stats["data_version_checks"]
+            time.sleep(0.35)
+            active = self.watcher.stats["data_version_checks"] - before
+            self.assertGreater(active, idle * 2)
+        self.assertEqual(self.watcher._wait_interval(), W.IDLE_INTERVAL_SECONDS)
+
+    def test_atomic_database_replacement_without_missing_path_reopens_watcher(self):
+        self.watcher.stop()
+        # A real atomic replace with no outstanding WAL file. Production
+        # backup/restore must quiesce writers; this fixture is disposable.
+        db = self.tmp / "replace.db"
+        replacement = self.tmp / "replacement.db"
+        for path in (db, replacement):
+            with sqlite3.connect(path) as c:
+                c.execute("CREATE TABLE t(v)")
+        self.watcher = DbChangeWatcher(db).start()
+        self.addCleanup(self.watcher.stop)
+        before = self.watcher.generation
+        replacement.replace(db)
+        self.assertGreater(self.watcher.wait(before, timeout=2.5), before)
+        deadline = time.monotonic() + 2
+        while not self.watcher.ready and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(self.watcher.ready)
+        before = self.watcher.generation
+        with sqlite3.connect(db) as c:
+            c.execute("INSERT INTO t VALUES ('new')")
+        self.assertGreater(self.watcher.wait(before, timeout=2), before)
 
     def test_notify_retains_signal_when_close_clears_subscription_field(self):
         class Signal:
@@ -157,6 +203,7 @@ class DbChangeWatcherTests(unittest.TestCase):
         signal = Signal()
         object.__setattr__(subscription, "_event", threading.Event())
         object.__setattr__(subscription, "_native_signal", signal)
+        object.__setattr__(subscription, "_on_signal", None)
 
         subscription._signal()
 

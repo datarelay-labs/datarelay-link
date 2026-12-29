@@ -31,9 +31,9 @@ FORBIDDEN_DOC_PATTERNS = [
     r"(?i)use\s+`?help legacy`?",
     r"(?i)(?<!rejects top-level )(?<!rejects )\bdrlink access\b",
     r"(?i)(?<!rejects top-level )(?<!rejects )\bdrlink egress\b",
-    r"(?i)^\s*set service-profile\s*$",
-    r"(?i)^\s*set internet-profile\s*$",
-    r"(?i)^\s*set acl\b",
+    r"(?im)^[ \t]*(?:sudo +)?(?:drlink +)?set service-profile\b",
+    r"(?im)^[ \t]*(?:sudo +)?(?:drlink +)?set internet-profile\b",
+    r"(?im)^[ \t]*(?:sudo +)?(?:drlink +)?set acl\b",
     r"(?i)\bshow version\b",
     r"(?i)\bshow info\b",
     r"(?i)\bshow audit\b",
@@ -312,7 +312,12 @@ class LegacyReintroductionGate(unittest.TestCase):
         for target in ('product', 'engine'):
             result = grammar.match(['system', 'update', target, '--source', '/tmp/verified-candidate'], role='server')
             self.assertEqual(result.get('status'), 'error')
-            self.assertIn('Run:\n  system update %s\n' % target, result['message'])
+            # Audit P0-2: a wrong option on a service-interrupting command never advises the
+            # option-less update (which would run it); it states that nothing changed and
+            # points at the read-only help for that command.
+            self.assertIn('Nothing was changed.', result['message'])
+            self.assertIn('help system update %s' % target, result['message'])
+            self.assertNotIn('Run:\n  system update %s\n' % target, result['message'])
             self.assertNotIn('/tmp/verified-candidate', result['message'])
             self.assertEqual(grammar.match(['system','update',target], role='server')['status'], 'ok')
 
@@ -326,6 +331,15 @@ class LegacyReintroductionGate(unittest.TestCase):
             result = grammar.match(tokens, role="server")
             self.assertEqual(result.get("status"), "ok", tokens)
             self.assertEqual(result.get("action"), "control_plane", tokens)
+
+    def test_every_forbidden_pattern_finds_its_command_inside_a_document(self):
+        commands = ["help legacy", "use `help legacy`", "sudo drlink access", "sudo drlink egress",
+                    "  set service-profile", "set internet-profile", "sudo drlink set acl office",
+                    "show version", "show info", "show audit", "show upstream", "show backups"]
+        self.assertEqual(len(commands), len(FORBIDDEN_DOC_PATTERNS))
+        for pat, command in zip(FORBIDDEN_DOC_PATTERNS, commands):
+            with self.subTest(pattern=pat):
+                self.assertRegex("# Title\n\n```bash\n%s\n```\nmore\n" % command, pat)
 
     def test_normative_docs_have_no_legacy_instructions(self):
         failures = []
@@ -411,7 +425,7 @@ class LegacyReintroductionGate(unittest.TestCase):
 
     def test_windows_agent_never_creates_or_forwards_ssh_login_metadata(self):
         current_windows = (
-            'windows/lib/FrpDraft.ps1', 'windows/lib/FrpState.ps1',
+            'windows/lib/FrpState.ps1',
             'windows/lib/FrpBootstrap.ps1', 'windows/install-client.ps1',
             'windows/tools/FrpClient.ps1',
         )

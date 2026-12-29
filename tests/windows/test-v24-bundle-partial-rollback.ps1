@@ -8,6 +8,10 @@ try {
     function Read-FrpV24AgentBundle { param($Path) return [pscustomobject]@{} }
     function Get-FrpV24BundlePlan {
         param($Bundle)
+        if ($script:map.Contains('partial')) {
+            return @([pscustomobject]@{op='UPDATE'; name='partial'; before=$script:map['partial']
+                item=[pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true; publicHostname=''}})
+        }
         return @(
             [pscustomobject]@{op='CREATE'; name='partial'; before=$null
                 item=[pscustomobject]@{destination='this-host'; service='ssh'; enabled=$true}}
@@ -18,10 +22,14 @@ try {
     function Update-FrpV24Runtime { }
     function Get-FrpV24RemoteRecord { param($Name) foreach ($k in @($script:map.Keys)) { if ([string]$k -ieq $Name) { return $script:map[$k] } } return $null }
     function Invoke-FrpV24SetRemoteService {
-        param([string]$Name, [string]$Destination, [string]$Service, $Enabled = $null, [switch]$SkipRuntime, [switch]$Quiet)
+        param([string]$Name, [string]$Destination, [string]$Service, $Enabled = $null, [switch]$SkipRuntime, [switch]$Quiet,
+            [AllowEmptyString()][string]$PublicHostname)
         # The mutation lands before the failure, exactly like a Server/engine step that throws late.
         $script:map[$Name.ToLowerInvariant()] = [pscustomobject]@{id=$Name; destination=$Destination; service_object=$Service; enabled=[bool]$Enabled}
-        if ($script:failOn -eq $Name) { throw 'ERROR: simulated failure after local mutation' }
+        if ($PSBoundParameters.ContainsKey('PublicHostname')) {
+            $script:map[$Name.ToLowerInvariant()] | Add-Member -NotePropertyName public_hostname -NotePropertyValue $PublicHostname
+        }
+        if ($script:failOn -eq $Name) { $script:failOn=''; throw 'ERROR: simulated failure after local mutation' }
         return 0
     }
     function Invoke-FrpV24UnsetRemoteService {
@@ -36,5 +44,11 @@ try {
     Assert-FrpEqual 0 $script:map.Count 'the failing operation is compensated; nothing remains after the rollback'
     Assert-FrpTrue ($text -match 'Previous configuration was restored') 'rollback is reported only after the state is really restored'
 
+    $script:map['partial']=[pscustomobject]@{id='partial';destination='this-host';service_object='ssh';enabled=$true;public_hostname='old.example.com'}
+    $script:failOn='partial'
+    $result = & { Invoke-FrpV24AgentBundleApply -Path 'unused.json' } 6>&1
+    $text = (@($result) | ForEach-Object { [string]$_ }) -join "`n"
+    Assert-FrpEqual 'old.example.com' $script:map['partial'].public_hostname 'rollback restores prior hostname after explicit clear failed'
+    Assert-FrpTrue ($text -match 'Previous configuration was restored') 'hostname compensation verified'
     Write-FrpTestPass 'v24-bundle-partial-rollback'
 } finally { Remove-FrpWindowsTestRoot }

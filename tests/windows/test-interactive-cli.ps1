@@ -6,6 +6,10 @@ $exe = (Get-Process -Id $PID).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ('frp-interactive-' + [guid]::NewGuid().ToString('N'))
 $env:FRP_WINDOWS_ROOT = $root
 try {
+    $interactiveSource = Get-Content -LiteralPath (Join-Path $script:WindowsLib 'FrpInteractive.ps1') -Raw
+    $clientSource = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'windows/tools/FrpClient.ps1') -Raw
+    Assert-FrpTrue ($interactiveSource -match 'Read-FrpUtf8File -Path \$cache') 'completion reads catalog as UTF-8'
+    Assert-FrpTrue ($clientSource -match 'Read-FrpUtf8File -Path \$statePath') 'support bundle reads client state as UTF-8'
     $words = @(Split-FrpInteractiveLine 'system export configuration "C:\a b\bundle.yaml"')
     Assert-FrpEqual 4 $words.Count 'quoted path token count'
     Assert-FrpEqual 'C:\a b\bundle.yaml' $words[3] 'quoted path is literal'

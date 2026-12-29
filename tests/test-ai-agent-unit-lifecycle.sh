@@ -26,11 +26,14 @@ grep -q 'systemctl enable drlink-client' "$ROOT/install-client.sh" || fail "clie
 python3 - "$ROOT/install-client.sh" <<'PY' || fail "lifecycle activation is not on the common post-state path"
 import sys
 text = open(sys.argv[1], encoding="utf-8").read()
-state_commit = text.index("frp_pending_enroll_clear")
+state_commit = text.index('frp_write_client_state "$(frp_client_state_path)" "$ALLOCATOR_URL"')
 intent = text.index("frp_client_set_lifecycle_intent running", state_commit)
 lifecycle = text.index("frp_client_converge_lifecycle_unit", intent)
 remote_promote = text.index("frp_client_activate_enrolled_services", lifecycle)
-assert state_commit < intent < lifecycle < remote_promote
+# An interrupted installation resumes until its last step has run.
+finished = text.index("frp_pending_enroll_clear", remote_promote)
+assert state_commit < intent < lifecycle < remote_promote < finished
+assert text.count("frp_pending_enroll_clear") == 1
 PY
 pass "INSTALL_CALLS_INDEPENDENT_LIFECYCLE_AND_AI_CONVERGE"
 
@@ -53,7 +56,7 @@ install_tree() {
   cat >"$tree/usr/local/bin/frpc" <<'EOF'
 #!/bin/sh
 if [ "$1" = verify ]; then exit 0; fi
-if [ "$1" = --version ]; then echo "frpc version 0.71.0"; exit 0; fi
+if [ "$1" = --version ]; then echo "frpc version 0.72.1"; exit 0; fi
 exit 0
 EOF
   chmod 0755 "$tree/usr/local/bin/frpc"
@@ -93,7 +96,7 @@ EOF
   chmod 600 "$tree/etc/frp/client-identity.mac"
   cat >"$tree/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.7.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
 }
 
@@ -292,7 +295,7 @@ write_current() {
   local tree="$1"
   cat >"$tree/etc/drlink/version" <<EOF
 PROJECT_VERSION=${CURRENT}
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 BUNDLE_SHA256=${BUNDLE}
 EOF
 }

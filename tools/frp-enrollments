@@ -138,6 +138,20 @@ def collect_rows(enrollments_dir, bootstrap_dir, now):
     return rows
 
 
+def storage():
+    """The configuration and its two stores; ValueError or OSError when it does not name them."""
+    cfg = json.loads(CONFIG.read_text(encoding='utf-8'))
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('enrollments_dir'), str) or not cfg['enrollments_dir'].strip():
+        raise ValueError("missing enrollment storage configuration")
+    enrollments = remap(cfg['enrollments_dir'])
+    bootstrap = remap(cfg.get('bootstrap_dir') or str(Path(cfg['enrollments_dir']).parent / 'bootstrap'))
+    return cfg, enrollments, bootstrap
+
+
+def stored_rows():
+    return collect_rows(*storage()[1:], int(time.time()))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description='List issued enrollment credentials (never displays secrets)'
@@ -151,11 +165,7 @@ def main(argv=None):
     if args.state_only and not args.id:
         parser.error('--state-only requires an enrollment ID')
     try:
-        cfg = json.loads(CONFIG.read_text(encoding='utf-8'))
-        if not isinstance(cfg, dict) or not isinstance(cfg.get('enrollments_dir'), str) or not cfg['enrollments_dir'].strip():
-            raise ValueError("missing enrollment storage configuration")
-        enrollments = remap(cfg['enrollments_dir'])
-        bootstrap = remap(cfg.get('bootstrap_dir') or str(Path(cfg['enrollments_dir']).parent / 'bootstrap'))
+        cfg, enrollments, bootstrap = storage()
     except (OSError, ValueError, TypeError):
         raise SystemExit("ERROR: Enrollment storage configuration is unavailable.\nRun: sudo drlink system diagnostics\nNo changes were applied.") from None
     rows = collect_rows(enrollments, bootstrap, int(time.time()))
@@ -178,6 +188,11 @@ def main(argv=None):
         if row['type'] == 'zero-touch' and re.fullmatch(r'[0-9a-f]{16}', target):
             try:
                 record = json.loads((bootstrap / (target + '.json')).read_text(encoding='utf-8'))
+                for service in record.get('services') or []:
+                    print('Service : %s, port %s, by Port' % (terminal_safe(service.get('id')), terminal_safe(service.get('local_port'))))
+                for service in record.get('web_services') or []:
+                    print('Service : %s, port %s, %s://%s' % tuple(terminal_safe(service.get(key), limit=253) for key in (
+                        'name', 'local_port', 'public_scheme', 'hostname')))
                 approval = record.get('entry_approval')
                 if isinstance(approval, dict):
                     print('Platform: %s' % terminal_safe(approval.get('platform')))

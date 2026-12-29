@@ -150,7 +150,8 @@ class WorkflowGrammarTests(unittest.TestCase):
             ("server.hosts","show managed-services"),
             ("server.system","server.system.configuration"),
             ("server.system","server.system.revisions"),
-            ("server.system","server.system.certificates"),
+            ("server.system","system certificate"),
+            ("server.system","set server"),
             ("client.agent","client.agent.autostart"),
             ("client.agent","system synchronize"),
         ):

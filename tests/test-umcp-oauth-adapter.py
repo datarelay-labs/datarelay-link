@@ -12,6 +12,71 @@ import drlink_mcp_bridge as bridge  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 
 
+class BoundedControlTransportTests(unittest.TestCase):
+    def test_worker_pool_refuses_unadmitted_connection_and_reuses_workers(self):
+        import socket
+        import socketserver
+        import tempfile
+        import threading
+        import time
+        from unittest.mock import patch
+        import drlink_mcp_control as adapter
+
+        entered = threading.Event()
+        release = threading.Event()
+        handled = []
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                item = self.rfile.readline()
+                handled.append((item, threading.get_ident()))
+                if item == b"hold\n":
+                    entered.set()
+                    if not release.wait(3):
+                        return
+                self.wfile.write(b"ok\n")
+
+        with tempfile.TemporaryDirectory(prefix="drlink-control-pool-") as root:
+            path = str(Path(root)/"control.sock")
+            with patch.object(adapter,"CONTROL_WORKERS",1):
+                server = adapter.BoundedControlServer(path,Handler)
+            thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01})
+            thread.start()
+            def connect():
+                sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+                sock.settimeout(2)
+                sock.connect(path)
+                return sock
+            try:
+                with connect() as first:
+                    first.sendall(b"hold\n")
+                    self.assertTrue(entered.wait(2))
+                    with connect() as refused:
+                        try:
+                            refused.sendall(b"must-not-run\n")
+                            self.assertEqual(refused.recv(16),b"")
+                        except (BrokenPipeError,ConnectionResetError):
+                            pass
+                    self.assertEqual([item for item,_ in handled],[b"hold\n"])
+                    release.set()
+                    self.assertEqual(first.recv(16),b"ok\n")
+                # Wait for the first authority worker to release its slot.
+                deadline=time.monotonic()+2
+                while not server._slots.acquire(blocking=False):
+                    self.assertLess(time.monotonic(),deadline)
+                    time.sleep(.005)
+                server._slots.release()
+                with connect() as again:
+                    again.sendall(b"next\n")
+                    self.assertEqual(again.recv(16),b"ok\n")
+                self.assertEqual([item for item,_ in handled],[b"hold\n",b"next\n"])
+                self.assertEqual(handled[0][1],handled[1][1])
+            finally:
+                release.set()
+                server.shutdown()
+                thread.join(2)
+                server.server_close()
+
+
 class OAuthAdapterSourceBoundaryTests(unittest.TestCase):
     def test_only_a_direct_loopback_client_can_use_auto_approval(self):
         allow = bridge.oauth_auto_approval_allowed

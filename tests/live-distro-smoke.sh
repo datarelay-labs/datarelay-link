@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Non-destructive live-distro smoke collector for a systemd host.
-# Collects version info, unit state, listeners, allocator health, and frpctl
+# Collects version info, unit state, listeners, allocator health, and drlink
 # status. Does not create/release/revoke objects, print secrets, or reset state.
 set -euo pipefail
 
@@ -147,10 +147,10 @@ unit_probe() {
 HOST_ROLE=uninstalled
 SERVER_PRESENT=no
 CLIENT_PRESENT=no
-if unit_present drlink-allocator || [[ -f /etc/drlink/config.json ]]; then
+if unit_present drlink-server || unit_present drlink-allocator || [[ -f /etc/drlink/config.json ]]; then
   SERVER_PRESENT=yes
 fi
-if unit_present frpc || [[ -f /etc/frp/client-state.json ]]; then
+if unit_present drlink-client || [[ -f /var/lib/drlink/client-state.json || -f /etc/frp/client-state.json ]]; then
   CLIENT_PRESENT=yes
 fi
 if [[ "$SERVER_PRESENT" == yes && "$CLIENT_PRESENT" == yes ]]; then
@@ -163,20 +163,26 @@ fi
 echo "HOST_ROLE=${HOST_ROLE}"
 
 if [[ "$SERVER_PRESENT" == yes ]]; then
-  unit_probe frps required
+  unit_probe drlink-server required
   unit_probe drlink-allocator required
+  for unit in drlink-access drlink-egress drlink-tcp-egress drlink-frontend drlink-relay \
+      drlink-web-authority drlink-web-manager drlink-mcp-bridge drlink-mcp-tls-renew; do
+    unit_probe "$unit" optional
+  done
 else
-  unit_probe frps optional
+  unit_probe drlink-server optional
   unit_probe drlink-allocator optional
 fi
 if [[ "$CLIENT_PRESENT" == yes ]]; then
-  unit_probe frpc required
+  unit_probe drlink-client required
 else
-  unit_probe frpc optional
+  unit_probe drlink-client optional
 fi
 
 if have systemctl; then
-  for unit in frps drlink-allocator frpc; do
+  for unit in drlink-server drlink-allocator drlink-access drlink-egress drlink-tcp-egress \
+      drlink-frontend drlink-relay drlink-web-authority drlink-web-manager drlink-mcp-bridge \
+      drlink-mcp-tls-renew drlink-client drlink-ai-agent drlink-web-client drlink-lifecycle; do
     if unit_present "$unit"; then
       echo "----- systemctl cat ${unit} -----"
       systemctl cat "$unit" 2>/dev/null | grep -viE 'token|secret|private.?key|mac.?key' || true
@@ -324,15 +330,15 @@ print("CLIENT_HAS_ALLOCATOR_URL=%s" % ("yes" if d.get("allocator_url") else "no"
 PY
 fi
 
-if have frpctl; then
-  echo "----- frpctl status -----"
-  if frpctl status 2>"$WORKDIR/frpctl.err" | redact_status; then
-    pass "frpctl_status"
+if have drlink; then
+  echo "----- drlink show status -----"
+  if drlink show status 2>"$WORKDIR/drlink-status.err" | redact_status; then
+    pass "drlink_status"
   else
-    fail "frpctl_status"
-    redact_status <"$WORKDIR/frpctl.err"
+    fail "drlink_status"
+    redact_status <"$WORKDIR/drlink-status.err"
   fi
-  echo "----- frpctl doctor (read-only) -----"
+  echo "----- drlink system diagnostics (read-only) -----"
   set +e
   drlink system diagnostics >"$WORKDIR/doctor.out" 2>"$WORKDIR/doctor.err"
   doctor_rc=$?
@@ -341,29 +347,18 @@ if have frpctl; then
   redact_status <"$WORKDIR/doctor.err"
   echo "DOCTOR_EXIT=${doctor_rc}"
   if [[ "$doctor_rc" -eq 0 ]]; then
-    pass "frpctl_doctor"
+    pass "drlink_diagnostics"
   elif [[ "$doctor_rc" -eq 1 ]]; then
-    note "frpctl doctor reported FAIL findings (collector is non-mutating)"
+    note "drlink diagnostics reported FAIL findings (collector is non-mutating)"
   else
-    fail "frpctl_doctor (exit ${doctor_rc})"
+    fail "drlink_diagnostics (exit ${doctor_rc})"
   fi
 else
   if [[ "$HOST_ROLE" == uninstalled ]]; then
-    not_installed "frpctl"
+    not_installed "drlink"
   else
-    fail "frpctl_missing"
+    fail "drlink_missing"
   fi
-fi
-
-if have frpc && [[ -f /etc/frp/frpc.toml ]]; then
-  if frpc verify -c /etc/frp/frpc.toml >"$WORKDIR/frpc-verify.out" 2>"$WORKDIR/frpc-verify.err"; then
-    pass "frpc_verify"
-  else
-    fail "frpc_verify"
-    redact_status <"$WORKDIR/frpc-verify.err"
-  fi
-else
-  not_applicable "frpc_verify"
 fi
 
 echo "LIVE_DISTRO_SMOKE=end"

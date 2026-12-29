@@ -62,7 +62,7 @@ function Test-FrpAutostartTaskProductOwned {
     #>
     param([Parameter(Mandatory = $true)][string]$TaskName)
     if (-not (Test-FrpAutostartTaskExists -TaskName $TaskName)) { return $false }
-    return (Test-FrpAutostartHealthy -TaskName $TaskName)
+    return (Test-FrpAutostartHealthy -TaskName $TaskName -AllowDisabled)
 }
 
 function Move-FrpAutostartLegacyTaskIfPresent {
@@ -107,7 +107,11 @@ function New-FrpAutostartTaskXml {
         [Parameter(Mandatory = $true)][string]$Command,
         [AllowEmptyString()][string]$Arguments = '',
         [int]$DelaySeconds = 30,
-        [string]$ExecutionTimeLimit = 'PT10M'
+        [string]$ExecutionTimeLimit = 'PT10M',
+        [string]$UserId = 'S-1-5-18',
+        [string]$RunLevel = 'HighestAvailable',
+        [int]$RestartCount = 3,
+        [string]$Description = 'Data Relay Link client runtime autostart (product-owned). Starts frpc at boot as SYSTEM.'
     )
     $delay = 'PT{0}S' -f [Math]::Max(0, [int]$DelaySeconds)
     $cmdEsc = [System.Security.SecurityElement]::Escape($Command)
@@ -121,7 +125,7 @@ function New-FrpAutostartTaskXml {
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Data Relay Link client runtime autostart (product-owned). Starts frpc at boot as SYSTEM.</Description>
+    <Description>$Description</Description>
   </RegistrationInfo>
   <Triggers>
     <BootTrigger>
@@ -131,8 +135,8 @@ function New-FrpAutostartTaskXml {
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>S-1-5-18</UserId>
-      <RunLevel>HighestAvailable</RunLevel>
+      <UserId>$UserId</UserId>
+      <RunLevel>$RunLevel</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -147,7 +151,7 @@ function New-FrpAutostartTaskXml {
     <Priority>7</Priority>
     <RestartOnFailure>
       <Interval>PT1M</Interval>
-      <Count>3</Count>
+      <Count>$RestartCount</Count>
     </RestartOnFailure>
   </Settings>
   <Actions Context="Author">
@@ -236,7 +240,7 @@ function Install-FrpAutostartTask {
     }
     $tmp = "$marker.tmp"
     ($payload | ConvertTo-Json) | Set-Content -LiteralPath $tmp
-    Move-Item -LiteralPath $tmp -Destination $marker -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $marker
     if (-not (Test-FrpAutostartHealthy -TaskName $TaskName)) {
         throw 'ERROR: autostart task exists but is not a SYSTEM boot task at the installed product path'
     }
@@ -287,7 +291,7 @@ function Test-FrpLifecycleTaskHealthy {
         $workerMatch = ($xml -match [regex]::Escape($expectedWorker)) -or
             ($workerEsc -and $xml -match [regex]::Escape($workerEsc))
         return ($xml -match 'S-1-5-18' -and $xml -match 'BootTrigger' -and
-            $workerMatch -and $xml -match '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>')
+            $xml -notmatch '<Enabled>\s*false\s*</Enabled>' -and $workerMatch -and $xml -match '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>')
     }
     try {
         $raw = Get-Content -LiteralPath (Get-FrpAutostartMarkerPath -TaskName $TaskName) -Raw | ConvertFrom-Json
@@ -296,6 +300,34 @@ function Test-FrpLifecycleTaskHealthy {
             [bool]$raw.lifecycle -and
             [string]$raw.run -match [regex]::Escape($expectedWorker))
     } catch { return $false }
+}
+
+function Get-FrpTaskState {
+    <#
+    .SYNOPSIS
+      The state of a Scheduled Task as a number, since what schtasks prints is translated:
+      1 = disabled, 3 = ready (enabled and not running), 4 = running; 0 = not known.
+    #>
+    param([Parameter(Mandatory = $true)][string]$TaskName)
+    if (-not (Test-FrpIsWindowsHost)) { return 0 }
+    try {
+        $service = New-Object -ComObject Schedule.Service
+        $service.Connect()
+        return [int]$service.GetFolder('\').GetTask($TaskName).State
+    } catch { return 0 }
+}
+
+function Repair-FrpLifecycleTask {
+    <#
+    .SYNOPSIS
+      Registers a missing or changed task, and starts one that is right but not running. A task
+      that runs is left alone: the caller can be that very worker.
+    #>
+    if (-not (Test-FrpLifecycleTaskHealthy)) { Install-FrpLifecycleTask | Out-Null; return }
+    $name = Get-FrpLifecycleTaskName
+    if ((Get-FrpTaskState -TaskName $name) -ne 3) { return }
+    $run = Invoke-FrpSchtasks -ArgString ('/Run /TN "{0}"' -f $name)
+    if ($run.ExitCode -ne 0) { throw 'ERROR: failed to start lifecycle task' }
 }
 
 function Uninstall-FrpLifecycleTask {
@@ -325,9 +357,10 @@ function Test-FrpAutostartHealthy {
     <#
     .SYNOPSIS
       True only when the product autostart task exists, runs as SYSTEM, has a
-      boot trigger, and invokes the installed frp-autostart.cmd wrapper.
+      boot trigger, invokes the installed frp-autostart.cmd wrapper, and is
+      enabled. -AllowDisabled asks only whether the task is the product's own.
     #>
-    param([string]$TaskName = (Get-FrpAutostartTaskName))
+    param([string]$TaskName = (Get-FrpAutostartTaskName), [switch]$AllowDisabled)
     if (-not (Test-FrpAutostartTaskExists -TaskName $TaskName)) { return $false }
     $expectedCmd = Get-FrpAutostartRunCommand
     if (Test-FrpIsWindowsHost) {
@@ -336,6 +369,7 @@ function Test-FrpAutostartHealthy {
         $xml = [string]$result.Output
         if ($xml -notmatch 'S-1-5-18') { return $false }
         if ($xml -notmatch 'BootTrigger') { return $false }
+        if (-not $AllowDisabled -and $xml -match '<Enabled>\s*false\s*</Enabled>') { return $false }
         $cmdEsc = [System.Security.SecurityElement]::Escape($expectedCmd)
         if ($xml -notmatch [regex]::Escape($expectedCmd) -and ($cmdEsc -and $xml -notmatch [regex]::Escape($cmdEsc))) {
             return $false
@@ -376,7 +410,7 @@ function Uninstall-FrpAutostartTask {
             if (-not (Test-FrpAutostartTaskExists -TaskName $name)) { continue }
             # Only delete when ownership validation passes (or marker path on
             # non-Windows). Legacy names that are not product-owned are left alone.
-            if ($name -ne $TaskName -and -not (Test-FrpAutostartHealthy -TaskName $name)) {
+            if ($name -ne $TaskName -and -not (Test-FrpAutostartHealthy -TaskName $name -AllowDisabled)) {
                 continue
             }
             $argString = '/Delete /F /TN "{0}"' -f $name

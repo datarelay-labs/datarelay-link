@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tarfile
 import tempfile
@@ -286,12 +287,66 @@ def main() -> int:
         except mod.RestoreError as exc:
             msg = str(exc).lower()
             if "database" not in msg and "integrity" not in msg and "control" not in msg:
-                print("unexpected dangling error: %s" % exc, file=sys.stderr)
+                print("unexpected corrupt database error: %s" % exc, file=sys.stderr)
                 return 1
-            print("RESTORE_PREFLIGHT_ACCESS_XREF=PASS")
+            print("RESTORE_PREFLIGHT_CORRUPT_DB=PASS")
         else:
-            print("RESTORE_PREFLIGHT_ACCESS_XREF=FAIL", file=sys.stderr)
+            print("RESTORE_PREFLIGHT_CORRUPT_DB=FAIL", file=sys.stderr)
             return 1
+
+        # A readable DB whose AI Access rule names an identity that does not exist.
+        broken = staging / "broken-reference-payload"
+        shutil.copytree(payload, broken)
+        with contextlib.closing(sqlite3.connect(str(broken / "var/lib/drlink/drlink.db"))) as conn:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute(
+                "INSERT INTO ai_access_rules(id, name, principal_id, position, created_at, updated_at) "
+                "VALUES ('rule-1', 'broken-reference', 'missing-identity', 1, "
+                "'2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+            conn.commit()
+            assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        broken_stage = staging / "broken-reference-stage"
+        broken_stage.mkdir(exist_ok=True)
+        broken_archive = build_archive(broken_stage, broken)
+        try:
+            mod.validate_to_temp(broken_archive)
+        except mod.RestoreError as exc:
+            if "foreign key check failed" not in str(exc).lower():
+                print("unexpected broken reference error: %s" % exc, file=sys.stderr)
+                return 1
+            print("RESTORE_PREFLIGHT_BROKEN_REFERENCE=PASS")
+        else:
+            print("RESTORE_PREFLIGHT_BROKEN_REFERENCE=FAIL", file=sys.stderr)
+            return 1
+
+        # A Remote Access rule whose source is gone: no foreign key covers it. A WHITELIST
+        # only gets narrower; a BLACKLIST would let that source through, so it is refused.
+        for mode, refused in (("whitelist", False), ("blacklist", True)):
+            dangling = staging / ("dangling-%s-payload" % mode)
+            shutil.copytree(payload, dangling)
+            now = "2026-01-01T00:00:00Z"
+            with contextlib.closing(sqlite3.connect(str(dangling / "var/lib/drlink/drlink.db"))) as conn:
+                conn.execute("INSERT OR REPLACE INTO access_policies(plane,mode,enforcement,updated_at) "
+                             "VALUES ('remote',?,'enabled',?)", (mode, now))
+                conn.execute("INSERT INTO policy_rules(id,plane,name,position,action,enabled,created_at,updated_at) "
+                             "VALUES ('r1','remote','block-office',1,'deny',1,?,?)", (now, now))
+                conn.execute("INSERT INTO rule_sources VALUES ('r1','object','gone')")
+                conn.commit()
+            stage = staging / ("dangling-%s-stage" % mode)
+            stage.mkdir()
+            notes = io.StringIO()
+            error = ""
+            try:
+                with contextlib.redirect_stderr(notes):
+                    mod.validate_to_temp(build_archive(stage, dangling))
+            except mod.RestoreError as exc:
+                error = str(exc)
+            seen = error if refused else notes.getvalue()
+            if bool(error) != refused or "block-office has a source that no longer exists" not in seen:
+                print("dangling rule source in a %s: %r %r" % (mode, error, notes.getvalue()), file=sys.stderr)
+                return 1
+        print("RESTORE_PREFLIGHT_DANGLING_RULE_SOURCE=PASS")
 
         # Contradictory legacy JSON must not fail validation (non-authoritative).
         legacy = staging / "legacy-payload"
@@ -317,7 +372,7 @@ def main() -> int:
         except mod.RestoreError as exc:
             print("legacy JSON should not block DR validation: %s" % exc, file=sys.stderr)
             return 1
-        print("RESTORE_PREFLIGHT_EGRESS_ENTRY_ID=PASS")
+        print("RESTORE_PREFLIGHT_LEGACY_JSON_IGNORED=PASS")
     return 0
 
 

@@ -127,7 +127,8 @@ def hux_svc_005(env: ScenarioEnv) -> None:
     env.recorder.output(text)
     try:
         expect_true(rc == 0, "Custom TCP wizard failed", evidence=text)
-        expect_true(row is not None and int(row["port"]) == 8443, "Custom TCP port not applied", evidence=text)
+        expect_true(row is not None and int(row["port"]) == 8443 and row["type"] == "tcp",
+                    "Custom TCP was not stored as tcp on port 8443", evidence=text)
         expect_contains(text.lower().replace("fixed tcp", ""), "tcp")  # soft
     finally:
         _done(tmp, plane)
@@ -151,8 +152,8 @@ def hux_svc_006(env: ScenarioEnv) -> None:
         expect_contains(text, "Custom TCP")
         expect_true(row is not None, "Fixed TCP object missing")
         row_d = dict(row)
-        t = str(row_d.get("type") or "").lower()
-        expect_true("fixed" in t or int(row_d["port"]) == 1521, "Fixed TCP type/port unclear", evidence=str(row_d))
+        expect_true(row_d.get("type") == "fixed-tcp" and int(row_d["port"]) == 1521,
+                    "Fixed TCP was not stored as fixed-tcp on port 1521", evidence=str(row_d))
     finally:
         _done(tmp, plane)
 

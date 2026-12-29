@@ -7,7 +7,7 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 entry_locator() {
-  sed -nE 's~^curl -kfsS https://[^/]+/([A-Za-z0-9_-]{8})\|sudo bash$~\1~p' "$1"
+  python3 "$ROOT/tests/lib/entry_command.py" "$1"
 }
 entry_id() {
   awk '/^Enrollment ID:/{print $3;exit}' "$1"
@@ -108,7 +108,7 @@ for name, platform, arch in (("bootstrap-client.sh","linux","any"),("bootstrap-c
     p.write_text("# isolated fixture\n")
     items.append(dict(artifact_type="agent-installer",platform=platform,architecture=arch,
                       relative_path="agent/"+name,source_head=head,sha256=hashlib.sha256(p.read_bytes()).hexdigest()))
-(root/"manifest.json").write_text(json.dumps(dict(drlink_version="2.4.0",frp_version="0.71.0",source_head=head,immutable_source_ref=head,channel="development",qualification_status="PASS",artifacts=items)))
+(root/"manifest.json").write_text(json.dumps(dict(drlink_version="2.4.0",frp_version="0.72.1",source_head=head,immutable_source_ref=head,channel="development",qualification_status="PASS",artifacts=items)))
 PYART
 export FRP_DEPLOY_TEST_ROOT="$TREE"
 export FRP_AUDIT_LOG="$TREE/var/log/drlink/audit.jsonl"
@@ -126,7 +126,7 @@ pass "BOOTSTRAP_HOSTNAME_SET"
 
 python3 "$ROOT/tools/frp-server-set" bootstrap-hostname --unset >/dev/null
 python3 "$ROOT/tools/frp-create-client" --one-line --client-name no-override >"$WORKDIR/ip.out"
-grep -Eq '^curl -kfsS https://203\.0\.113\.10:[0-9]+/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/ip.out" || fail "numeric IP command"
+python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/ip.out" --command | grep -q 'https://203\.0\.113\.10:[0-9]*/' || fail "numeric IP command"
 pass "DEFAULT_NO_SILENT_LONG_COMMAND"
 if python3 "$ROOT/tools/frp-create-client" --one-line --long-bootstrap --client-name rejected-old-mode >"$WORKDIR/legacy.out" 2>"$WORKDIR/legacy.err"; then
   fail "removed long-form issuance option was accepted"
@@ -148,17 +148,17 @@ JSON
 OUT_MULTI="$WORKDIR/multi.out"
 issue --services-file "$SERVICES" --client-name short-multi >"$OUT_MULTI"
 for f in "$OUT_MGMT" "$OUT_SSH" "$OUT_MULTI"; do
-  grep -Eq '^curl -kfsS https://bootstrap\.example\.com/[A-Za-z0-9_-]{8}\|sudo bash$' "$f"
-  ! grep -Eq 'bt1\.|zt1\.|/i/' "$f"
+  python3 "$ROOT/tests/lib/entry_command.py" "$f" --authority bootstrap.example.com --platform linux >/dev/null
+  ! grep -Eq 'bt1\.|zt1\.|/i/' "$f" || fail "retired bootstrap form in $f"
 done
 pass "MANAGEMENT_ONLY_SHORT_URL"
 pass "SSH_ONLY_SHORT_URL"
 pass "MULTI_SERVICE_SHORT_URL"
 OUT_WINDOWS="$WORKDIR/windows.out"
 issue --platform windows --rdp --client-name short-rdp >"$OUT_WINDOWS"
-grep -Eq '^iex\(curl\.exe -kfsS https://bootstrap\.example\.com/[A-Za-z0-9_-]{8}\|Out-String\)$' "$OUT_WINDOWS"
-! grep -Eq 'bt1\.|zt1\.|/i/' "$OUT_WINDOWS"
-WIN_LOCATOR="$(sed -nE 's~^iex\(curl\.exe -kfsS https://[^/]+/([A-Za-z0-9_-]{8})\|Out-String\)$~\1~p' "$OUT_WINDOWS")"
+python3 "$ROOT/tests/lib/entry_command.py" "$OUT_WINDOWS" --authority bootstrap.example.com --platform windows >/dev/null
+! grep -Eq 'bt1\.|zt1\.|/i/' "$OUT_WINDOWS" || fail "retired bootstrap form in the Windows command"
+WIN_LOCATOR="$(entry_locator "$OUT_WINDOWS")"
 pass "WINDOWS_ONE_LINE"
 TICKET="$(entry_locator "$OUT_SSH")"
 TICKET_ID="$(entry_id "$OUT_SSH")"
@@ -204,11 +204,11 @@ curl -fsSk -A 'WindowsPowerShell/5.1' "$ORIGIN/$TICKET" -o "$WORKDIR/script2.sh"
 cmp "$SCRIPT1" "$WORKDIR/script2.sh"
 grep -q '^#!/bin/bash' "$SCRIPT1"
 grep -q 'FRP_BOOTSTRAP_LOCATOR=' "$SCRIPT1"
-! grep -Eq '^FRP_BOOTSTRAP_TICKET=|bt1\.|PACKAGE=|curl -k|curl --insecure' "$SCRIPT1"
+! grep -Eq '^FRP_BOOTSTRAP_TICKET=|bt1\.|PACKAGE=|curl -k|curl --insecure' "$SCRIPT1" || fail "Linux entry script carries a ticket or skips TLS verification"
 curl -fsSk "$ORIGIN/$WIN_LOCATOR" -o "$WORKDIR/windows.ps1"
 grep -q 'Get-FileHash -Algorithm SHA256' "$WORKDIR/windows.ps1"
 grep -q 'FRP_BOOTSTRAP_LOCATOR' "$WORKDIR/windows.ps1"
-! grep -Eq 'bt1\.|--insecure' "$WORKDIR/windows.ps1"
+! grep -Eq 'bt1\.|--insecure' "$WORKDIR/windows.ps1" || fail "Windows entry script carries a ticket or skips TLS verification"
 curl -sSk -o /dev/null -w '%{http_code}' "$ORIGIN/$TICKET?platform=windows" | grep -qx 404
 pass "WINDOWS_AND_LINUX_DISPATCH"
 python3 - "$TICKET_FILE" <<'PYSTATE'
@@ -225,16 +225,16 @@ done
 pass "GET_NO_CONSUME"
 curl -sSk -o "$WORKDIR/bad.txt" -w '%{http_code}' "$ORIGIN/ZT000000" | grep -qx 404
 grep -qx 'bootstrap unavailable' "$WORKDIR/bad.txt"
-! grep -qiE 'secret|token|private|traceback|/var/lib' "$WORKDIR/bad.txt"
+! grep -qiE 'secret|token|private|traceback|/var/lib' "$WORKDIR/bad.txt" || fail "the answer to an unknown locator shows internals"
 pass "GET_INVALID_SAFE"
 sleep 0.2
-! grep -F "$TICKET" "$ALLOC_LOG"
+! grep -F "$TICKET" "$ALLOC_LOG" || fail "the locator is in the allocator log"
 grep -q 'GET /<redacted>' "$ALLOC_LOG"
 pass "URL_LOG_REDACTION"
 # Public locator is never a credential; direct legacy redemption must fail.
 python3 - "$TICKET" "$ORIGIN" <<'PYREDEEM'
 import json,ssl,sys,urllib.request,urllib.error
-req=urllib.request.Request(sys.argv[2]+'/bootstrap/redeem',data=json.dumps({
+req=urllib.request.Request(sys.argv[2]+'/bootstrap/entry/redeem',data=json.dumps({
     'ticket':sys.argv[1],'machine_id':'machine-a','hostname':'host-a'}).encode(),
     headers={'Content-Type':'application/json'})
 try:
@@ -272,7 +272,7 @@ p=Path(sys.argv[1]);d=json.loads(p.read_text());d['client_installer_url']=sys.ar
 PYCFG
 issue --client-name reload-test >"$WORKDIR/reload.out"
 curl -fsSk "$ORIGIN/$(entry_locator "$WORKDIR/reload.out")" -o "$WORKDIR/reload.sh"
-! grep -Fq "$NEW_INSTALLER" "$WORKDIR/reload.sh"
+! grep -Fq "$NEW_INSTALLER" "$WORKDIR/reload.sh" || fail "the entry script uses the legacy installer override"
 grep -Fq "/artifacts/agent/bootstrap-client.sh" "$WORKDIR/reload.sh"
 pass "LEGACY_INSTALLER_OVERRIDE_IGNORED_WITHOUT_RESTART"
 PYTHONPATH="$ROOT/lib" python3 - "$TICKET" <<'PYREDACT'

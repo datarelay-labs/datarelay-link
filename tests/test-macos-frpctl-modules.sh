@@ -26,6 +26,8 @@ install -m 0644 "$ROOT/lib/frp_ctl_grammar.py" "$TMP/state/lib/frp_ctl_grammar.p
 install -m 0644 "$ROOT/lib/frp_cli_catalog.py" "$TMP/state/lib/frp_cli_catalog.py"
 install -m 0644 "$ROOT/lib/frp_cli_final_commands.json" "$TMP/state/lib/frp_cli_final_commands.json"
 install -m 0644 "$ROOT/lib/frp_ctl_repl.py" "$TMP/state/lib/frp_ctl_repl.py"
+install -m 0644 "$ROOT/lib/drlink_cli.py" "$TMP/state/lib/drlink_cli.py"
+install -m 0644 "$ROOT/lib/drlink_cli_json.py" "$TMP/state/lib/drlink_cli_json.py"
 
 # Client marker so role detection is client, not unknown.
 python3 - "$TMP/state/client-state.json" <<'PY'

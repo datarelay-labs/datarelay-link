@@ -111,7 +111,8 @@ class OfflineTombstoneDuplicate(unittest.TestCase):
             )
 
     def test_deleted_routed_tombstone_does_not_block_new_mapping(self):
-        address = "192.0.2.45"
+        address = "lan-host"
+        v24.set_network_object(self.plane, address, type="ip", value="192.0.2.45", oneshot=True)
         self.set_offline("old-route", destination=address, service="local-ssh")
         self.tombstone("old-route")
         candidate = self.set_offline(

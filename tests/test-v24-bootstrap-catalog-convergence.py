@@ -46,6 +46,95 @@ class BootstrapCatalogConvergenceTests(unittest.TestCase):
         finally:
             agent.conn.execute('ROLLBACK')
 
+    def _withdraw_approval_during_apply(self, restart_side_effect):
+        state_path = Path(self.agent_tmp) / 'etc/frp/client-state.json'
+        approved = {'machine_id': MACHINE, 'generation': 'a' * 64, 'profile': {'fixture': 'approved'}}
+        withdrawn = {'machine_id': MACHINE, 'generation': 'b' * 64, 'profile': None}
+        state = json.loads(state_path.read_text())
+        state.update(frp_server_port=443, execution_identity=approved)
+        state_path.write_text(json.dumps(state))
+        (state_path.parent / 'frpc.toml').write_text(
+            'serverAddr = "203.0.113.10"\nauth.token = "fixture-token"\n')
+        agent = ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        v24.project_enrolled_services_into_agent_catalog(agent, root=self.agent_tmp)
+
+        def withdraw():
+            live = json.loads(state_path.read_text())
+            live['execution_identity'] = withdrawn
+            state_path.write_text(json.dumps(live))
+
+        with mock.patch.object(V24R, 'runtime_should_apply', return_value=True), \
+                mock.patch.object(V24R, '_current_runtime_ready', return_value=True), \
+                mock.patch.object(V24R, '_restart_frpc', side_effect=restart_side_effect):
+            result = V24R.apply_agent_runtime(
+                agent, root=self.agent_tmp, force_reapply=True, before_generation_change=withdraw)
+        return result, json.loads(state_path.read_text())['execution_identity'], withdrawn
+
+    def test_runtime_apply_keeps_approval_withdrawn_while_it_ran(self):
+        result, after, withdrawn = self._withdraw_approval_during_apply(None)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(after, withdrawn)
+
+    def test_runtime_rollback_keeps_approval_withdrawn_while_it_ran(self):
+        result, after, withdrawn = self._withdraw_approval_during_apply(RuntimeError('fixture restart failure'))
+        self.assertFalse(result['ok'], result)
+        self.assertEqual(after, withdrawn)
+
+    def test_upgrade_recovery_snapshot_keeps_approval_withdrawn_after_it(self):
+        import drlink_mgmt_sync as mgmt
+        state_path = Path(self.agent_tmp) / 'etc/frp/client-state.json'
+        snapshot = Path(self.agent_tmp) / 'mgmt-origin-snapshot'
+        approved = {'machine_id': MACHINE, 'generation': 'a' * 64, 'profile': {'fixture': 'approved'}}
+        withdrawn = {'machine_id': MACHINE, 'generation': 'b' * 64, 'profile': None}
+        missing = object()
+
+        def write(value, **changes):
+            state = json.loads(state_path.read_text())
+            state.pop('execution_identity', None)
+            if value is not missing:
+                state['execution_identity'] = value
+            state.update(changes)
+            state_path.write_text(json.dumps(state))
+
+        for saved, live in ((approved, withdrawn), (missing, withdrawn), (approved, missing)):
+            write(saved)
+            mgmt.snapshot_mgmt_origin_state(self.agent_tmp, str(snapshot))
+            write(live, hostname='changed-after-snapshot')
+            mgmt.restore_mgmt_origin_state(self.agent_tmp, str(snapshot))
+            state = json.loads(state_path.read_text())
+            self.assertEqual(state.get('execution_identity', missing), live)
+            self.assertNotEqual(state.get('hostname'), 'changed-after-snapshot')
+            self.assertTrue(mgmt.mgmt_origin_state_matches(self.agent_tmp, str(snapshot)))
+        write(withdrawn, hostname='unrestored-drift')
+        self.assertFalse(mgmt.mgmt_origin_state_matches(self.agent_tmp, str(snapshot)))
+
+    def test_approval_writer_and_runtime_state_writer_share_one_lock(self):
+        import fcntl
+        state_path = Path(self.agent_tmp) / 'etc/frp/client-state.json'
+        held = []
+
+        def probe(path, data, **_kwargs):
+            fd = os.open(str(state_path.with_name('client-execution-approval.lock')), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(fd)
+            Path(path).write_text(json.dumps(data))
+
+        def read(_root):
+            return state_path, json.loads(state_path.read_text()), MACHINE
+
+        with mock.patch.object(V24R.os, 'geteuid', return_value=0), \
+                mock.patch.object(V24R, '_read_protected_execution_state', side_effect=read), \
+                mock.patch.object(V24R, '_atomic_write_json', side_effect=probe):
+            V24R.persist_approved_agent_execution(self.agent_tmp, None, expected_generation=None)
+            V24R._write_agent_state_keeping_approval(state_path, json.loads(state_path.read_text()))
+        self.assertEqual(held, [True, True])
+
     def test_runtime_apply_lock_timeout_fails_without_activation(self):
         from frp_control_locks import LockTimeout
 
@@ -658,6 +747,50 @@ class BootstrapCatalogConvergenceTests(unittest.TestCase):
         self.assertNotIn("Unknown show resource", agent_view)
         return status, listed, agent_view
 
+    def test_enrollment_web_presets_keep_application_without_reinterpreting_ports(self):
+        agent=ControlPlane(self.agent_tmp)
+        server=ControlPlane(self.server_tmp)
+        self.addCleanup(agent.close)
+        self.addCleanup(server.close)
+        for plane in (agent,server):
+            for preset,port,application in (("http",18080,"http"),("https",18443,"https"),("tcp",18443,"tcp")):
+                obj=v24.ensure_enrolled_service_object(plane,preset,port)
+                self.assertEqual((obj["type"],obj["port"],obj["application"]),("tcp",port,application))
+            # Existing unclassified/custom definitions are not rewritten.
+            v24.set_service_object(plane,"enrolled-https-18444",type="tcp",port=18444,oneshot=True)
+            old=v24.get_service_object(plane,"enrolled-https-18444")
+            new=v24.ensure_enrolled_service_object(plane,"https",18444)
+            self.assertEqual(new["id"],old["id"])
+            self.assertEqual(new["application"],old["application"])
+        state={"services":{"portal":{"id":"portal","preset":"https","local_ip":"127.0.0.1",
+                    "local_port":18443,"remote_port":6091,"enabled":True}},
+               "frp_server":"fixture.example.com"}
+        result=v24.project_enrolled_services_into_agent_catalog(agent,root=self.agent_tmp,state=state)
+        self.assertEqual(result[0]["view"]["endpoint_port"],6091)
+        desired=V24R.build_desired_runtime_services(agent,state,root=self.agent_tmp)
+        self.assertEqual(desired["rs-portal"]["remote_port"],6091)
+        self.assertNotIn("portal",desired)
+        self.assertEqual(v24.get_service_object(agent,"enrolled-https-18443")["application"],"https")
+
+    def test_pending_fqdn_suppresses_historical_enrollment_seed_and_wire_proxy(self):
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        state={"services":{"portal":{"id":"portal","preset":"https","local_ip":"127.0.0.1",
+                   "local_port":18443,"remote_port":6091,"enabled":True},
+                 "unrelated":{"id":"unrelated","preset":"tcp","local_ip":"127.0.0.1",
+                   "local_port":19000,"remote_port":6092,"enabled":True}},
+               "frp_server":"fixture.example.com"}
+        with agent.batch():
+            agent.conn.execute("INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES(?,?,?,?)",
+                ("pending-web-publication","portal",json.dumps({"name":"portal"}),"fixture"))
+        agent.commit_if_autonomous()
+        results=v24.project_enrolled_services_into_agent_catalog(agent,root=self.agent_tmp,state=state)
+        self.assertEqual([item["view"]["name"] for item in results],["unrelated"])
+        desired=V24R.build_desired_runtime_services(agent,state,root=self.agent_tmp)
+        self.assertNotIn("portal",desired)
+        self.assertNotIn("rs-portal",desired)
+        self.assertEqual(desired["rs-unrelated"]["remote_port"],6092)
+
     def test_bootstrap_ssh_catalog_and_server_liveness(self):
         cli_src = (ROOT / "lib" / "drlink_v24_cli.py").read_text(encoding="utf-8")
         plane_src = (ROOT / "lib" / "drlink_control_plane.py").read_text(encoding="utf-8")
@@ -799,7 +932,7 @@ class BootstrapCatalogConvergenceTests(unittest.TestCase):
         self.assertEqual(reported["services"][0]["endpoint_port"], 6000)
         healthy = self._show(self.server_tmp, "show", "managed-host", "real-e2e-ubuntu24", "remote-services")
         self.assertIn("ssh", healthy)
-        self.assertIn(":6000", healthy)
+        self.assertIn("ssh -p 6000 <username>@203.0.113.10", healthy)
         self.assertIn("HEALTHY", healthy)
 
         server.set_published_service_enabled(MACHINE, "ssh", False)
@@ -1121,7 +1254,7 @@ class BootstrapCatalogConvergenceTests(unittest.TestCase):
         self.assertNotEqual(reported["services"][0]["status"], "HEALTHY")
         shown = self._show(self.server_tmp, "show", "managed-host", "real-e2e-ubuntu24", "remote-services")
         self.assertIn("ssh", shown)
-        self.assertIn(":6000", shown)
+        self.assertIn("ssh -p 6000 <username>@203.0.113.10", shown)
         self.assertIn("DEGRADED", shown)
         self.assertNotIn("HEALTHY", shown)
         server.close()

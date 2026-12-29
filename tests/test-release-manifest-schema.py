@@ -22,7 +22,7 @@ def base_manifest(**overrides):
     data = {
         "schema_version": 1,
         "project_version": "2.4.0",
-        "frp_version": "0.71.0",
+        "frp_version": "0.72.1",
         "channel": "development",
         "git_ref": "0123456789abcdef0123456789abcdef01234567",
         "source_head": "0123456789abcdef0123456789abcdef01234567",

@@ -212,6 +212,10 @@ if ! FRP_UNINSTALL_TEST_ROOT="$TREE" FRP_UNINSTALL_HOOK_SKIP_SYSTEMD=1 \
   cat "$WORK/purge-alias.err" >&2
   fail "uninstall --purge alias should succeed without FRP_PURGE_CONFIRM"
 fi
+for gone in usr/local/lib/drlink/frp-common.sh usr/local/lib/drlink/server-project-files.manifest \
+  etc/drlink/config.json var/lib/drlink/registry.json var/lib/drlink/enrollments var/lib/drlink/bootstrap; do
+  [[ ! -e "$TREE/$gone" ]] || fail "uninstall --purge left $gone"
+done
 pass "PURGE_COMPAT_ALIAS"
 
 # Conflicting Server and Agent identity must refuse uninstall without mutation.
@@ -249,7 +253,8 @@ for need in frp_mgmt_auth.py frp_pki.py frp_client_registry.py \
   done
   [[ "$found" == "1" ]] || fail "allocator helper missing: $need"
 done
-pass "ALLOCATOR_RUNTIME_DEPENDENCY_RESTART"
+# tests/test-upgrade-restart-closure.py proves the restart itself.
+pass "ALLOCATOR_RUNTIME_HELPERS_LISTED"
 
 # --- Working-tree artifact identity (dev/main or stable/vVERSION) ---
 want_channel="$(python3 -c 'import json; print(json.load(open("'"$ROOT"'/release-manifest.json"))["channel"])')"
@@ -261,7 +266,27 @@ ref="$(printf '%s' "$meta" | awk -F'\t' '{print $3}')"
 [[ "$channel" == "$want_channel" ]] || fail "channel=$channel want=$want_channel"
 [[ "$ref" == "$want_ref" ]] || fail "ref=$ref want=$want_ref"
 pass "TREE_ARTIFACT_IDENTITY"
-pass "STABLE_IMMUTABLE_CHANNEL (stable defaults remain vPROJECT_VERSION)"
+
+# A stable candidate is identified by its version tag and by nothing else.
+stable_tree="$WORK/stable-candidate"
+mkdir -p "$stable_tree"
+cp "$ROOT/VERSION" "$stable_tree/VERSION"
+stable_ref="v$PROJECT_VERSION"
+write_stable_manifest() {
+  printf '{"project_version":"%s","channel":"stable","git_ref":"%s"}\n' "$PROJECT_VERSION" "$1" \
+    >"$stable_tree/release-manifest.json"
+}
+write_stable_manifest "$stable_ref"
+[[ "$(frp_validate_release_source_metadata "$stable_tree" "" stable)" == "$PROJECT_VERSION"$'\t'stable$'\t'"$stable_ref" ]] \
+  || fail "stable candidate with its version tag refused"
+for mutable in main "$(printf 'a%.0s' {1..40})"; do
+  write_stable_manifest "$mutable"
+  if frp_validate_release_source_metadata "$stable_tree" "" stable >/dev/null 2>"$WORK/stable.err"; then
+    fail "stable candidate accepted with source $mutable"
+  fi
+  grep -q 'channel/ref disagreement' "$WORK/stable.err" || fail "stable candidate refused for another reason"
+done
+pass "STABLE_IMMUTABLE_CHANNEL"
 
 echo
 echo "CORE_CORRECTNESS_LIFECYCLE_TEST=PASS"

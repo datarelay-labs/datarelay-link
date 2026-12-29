@@ -177,6 +177,33 @@ Duplicate-key errors report a line number without echoing supplied values.
 
 A resource with `state: absent` cannot also describe desired present-state fields.
 
+For Agent Remote Services, an optional `publication: fqdn` or `publication: port`
+identifies the kind to remove; it does not request a migration. For example,
+`name: portal`, `state: absent`, and `publication: fqdn` cancel only the exact
+reviewed pending hostname, never a Port publication with the same name. FQDN
+absence requires a fresh authenticated catalog, including when it is already
+absent. Generated Linux Agent rollback Bundles pin the original kind of each
+extra service they remove. Historical Bundles without the mode are still valid.
+
+Rollback pins the local revision from the same database snapshot as the
+configuration it compares. If that revision changes during review, start the
+rollback review again; nothing is applied and the CLI does not report a no-op
+from the stale review. A normal export may include last-observed FQDNs when the
+Server is offline, but rollback with known pending FQDNs requires the live
+authenticated catalog.
+When the Server advertises pending-FQDN support, rollback also compares the
+Agent's complete signed pending-FQDN inventory across review and apply, even
+if the first inventory was empty. A concurrent Server-side addition, withdrawal
+or edit outside the rollback batch requires a fresh review. When a late
+conflict follows an acknowledged write, existing compensation restores only
+the rollback's own verified effects; it does not remove the concurrent edit.
+Port writes in the same protected rollback require the existing signed Port
+review and an acknowledged prior binding for exact compensation.
+
+
+
+
+
 Invalid example:
 
 ```yaml
@@ -241,7 +268,7 @@ configurationBundle:
         enabled: true
 ```
 
-The target account binding defined in [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract) must round-trip with the rule in CLI and ConfigurationBundle. Canonical YAML field for server:self account-bearing permissions (implemented storage and round-trip; target executor qualification remains required): `execution: {default: aella, accounts: [aella, ubuntu, root]}`. Root is explicit in the account list and independently locally approved; importing a Bundle never silently grants local root eligibility. Omitted `execution` on an existing rule preserves the existing binding; invalid or ambiguous defaults fail closed. This field is implemented in the candidate schema and CLI round-trip. It is not proof that the target executor can use the account. Read-only has no selectable shell account. Managed Host Rules must not contain execution bindings; retain central permission/path settings and existing Agent execution.
+The target account binding defined in [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract) must round-trip with the rule in CLI and ConfigurationBundle. Canonical YAML field for server:self account-bearing permissions (implemented storage and round-trip; target executor qualification remains required): `execution: {default: aella, accounts: [aella, ubuntu, root]}`. Root is explicit in the account list and independently locally approved; importing a Bundle never silently grants local root eligibility. Omitted `execution` on an existing rule preserves the existing binding; invalid or ambiguous defaults fail closed. This field is implemented in the candidate schema and CLI round-trip. It is not proof that the target executor can use the account. Read-only has no selectable shell account. Historical Server-self-only schema is not the UEI target. UEI requires one versioned rule representation for qualified Managed Hosts and Server-self, including a host-default reference and optional explicit account restrictions. Bundle test/diff/apply/export must distinguish stored intent from host-local verified eligibility. Unsupported or restored old execution models fail closed; never auto-approve root/SYSTEM or import credentials. The Linux UEI development source implements the explicit and host-default forms in the existing schema and grammar; installed candidate qualification remains pending.
 
 If `paths` is omitted on an existing AI Access rule, existing path scopes are preserved. An explicit empty `paths: []` clears scopes. Missing scopes remain fail-closed for file capabilities.
 
@@ -332,8 +359,9 @@ A rule may reference an Object created elsewhere in the same bundle.
 A missing reference, duplicate public selector, invalid group member, unsupported transport, or wrong CLI context rejects the complete change set.
 
 Agent Test and Diff validate against the current local synchronized catalog and
-desired state using the same dependency checks as Apply. They never contact the
-Server or activate runtime state. Server availability, current allocations and
+desired state using the same dependency checks as Apply. When the Server can be
+reached they read its current catalog first; they change nothing there and never
+activate runtime state. Server availability, current allocations and
 concurrent changes are checked again during Apply; VALID does not promise that
 those external conditions will remain unchanged.
 
@@ -379,7 +407,9 @@ An optional `publicHostname` is a canonical fully qualified DNS name. It must
 be unique among active Server Remote Services; DNS and the backend TLS
 certificate are operator-managed. The Server allocated port remains in use.
 Omitting the field preserves an existing assignment; set it to `null` to clear
-it.
+it (an empty string is the legacy equivalent). Ordinary merge omission remains
+a no-op. Exact Agent revision rollback materializes an unset alias from a
+canonical historical snapshot as an explicit clear.
 
 Supported:
 
@@ -399,6 +429,45 @@ CIDR or multi-target Network Group destination
 Fixed TCP defines the destination TCP port in the Service Object. The public endpoint port is allocated separately from the Fixed TCP endpoint pool.
 
 An existing Remote Service cannot be edited in-place between normal TCP and Fixed TCP endpoint-pool classes.
+
+### Web services by hostname
+
+Service Objects take an optional `application: tcp|http|https` (ordinary TCP only). The Remote Service fields below have the meaning of [CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md) on Linux, macOS and Windows Agents.
+
+| CLI field | Bundle field | Values |
+|---|---|---|
+| application | application | http/https; the Service Object's value when left out |
+| publication | publication | fqdn/port |
+| hostname | hostnameIntent, publicHostname | `auto`, one label below the publication domain, or a full DNS name |
+| public-scheme | publicScheme | http/https |
+| tls | tlsMode | server/passthrough; none for http |
+| origin-host | originHost | HTTP Host for the target |
+| origin-tls-name | originTlsName | TLS name of the target |
+| origin-trust | originTrustRef | name of a CA stored on the Server; never certificate bytes |
+
+```yaml
+configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      service: web8080
+      enabled: true
+    - name: shop
+      service: web8080
+      destination: branch-web
+      publicHostname: shop
+      enabled: true
+```
+
+- A new item that leaves `publication` out and names an http or https Service Object is published by hostname, as on the command line. `publication: port` asks for a Port.
+- Left-out fields keep what is set. `null` clears an origin field. A hostname publication always has a name.
+- `hostnameIntent: auto` without a name asks the Server for one. An export records the assigned name with its intent; applying it again keeps exactly that name or fails.
+- Test and diff reserve nothing. Apply checks again that the Server state is the reviewed one, and refuses otherwise. A hostname needs a Server that answers; it is never queued.
+- When a later item fails, only the writes of this apply that were acknowledged are taken back. An unknown outcome is reported as `RECOVERY_REQUIRED`, never as success.
+- A Bundle does not move a service between Port and hostname. Use `move start` on the Server.
+- The publication domain, certificates and the DNS provider's API token belong to the Server's infrastructure and are never part of a Bundle.
+
+The existing `publicHostname` field is now implemented in the Python and Windows Bundle paths, with explicit clear, omission preservation, export and affected rollback regressions. Windows persists the Server's canonical hostname, and its reconnect Catalog carries the authoritative hostname and generation. A new Unicode hostname requires live Server IDNA validation on Windows; offline Unicode intent is not silently rewritten. Existing ASCII hostname changes retain the offline publication CAS contract. The publication fields above exist on Linux, macOS and Windows Agents.
 
 ## 12. Agent operation while the Server is unavailable
 
@@ -568,9 +637,9 @@ Omitted secret material leaves existing secrets unchanged when a configuration i
 
 A display placeholder such as `REDACTED` is never interpreted as a new secret.
 
-### Planned Agent-local transport settings boundary
+### Agent-local transport settings
 
-The IE/AP customer proxy is an Agent-local lifecycle/connection setting, not an Internet Access rule, remote service, or exported shared ConfigurationBundle resource. Do not serialize its credentials in export/diff/support bundle or AI inputs. Configuration apply/synchronize must preserve local proxy selection and existing identity/ports. Older state defaults to direct. No new bundle schema in minimum scope; see CLI Reference (planned).
+The customer proxy (`set proxy`, `unset proxy`) is a setting of one Agent, not an Internet Access rule, a Remote Service or part of a ConfigurationBundle. Export, diff and support bundles never contain its credentials. Apply and synchronize keep the proxy, the identity and the ports. An Agent without the setting connects directly.
 
 ## 20. Zero-Touch boundary
 
@@ -584,7 +653,7 @@ set enrollment manual
 set enrollment bulk
 ```
 
-Enrollment ticket rules remain server-enforced:
+The Server enforces these limits for Zero-Touch tickets (`zero-touch` and `bulk`):
 
 ```text
 maximum per issuance request     10
@@ -595,6 +664,8 @@ use count                       1
 raw enrollment credential       confidential; separate from entry filename
 persistent credential           verifier/hash only
 ```
+
+They do not apply to a manual Enrollment Code (`set enrollment manual`). Its default TTL is 600 seconds, its maximum TTL is 30 days, and it can also be used once only.
 
 ConfigurationBundle must not be used as a channel for raw enrollment secrets.
 
@@ -659,3 +730,7 @@ direct runtime JSON editing
 ## 24. Authority rule
 
 When this document conflicts with the current CLI Master or actual canonical v2.4 parser contract, the conflict must be fixed here. Do not revive legacy development schemas or intermediate public nouns as an alternate supported ConfigurationBundle format.
+
+## Target account-binding shape
+
+Preserve the existing `execution: {default: NAME, accounts: [...]}` representation for explicit target-account choices. A new explicit `execution: {mode: host-default}` form is the form for a rule referencing the reviewed nonadministrative host default. It is distinct from a missing legacy field and cannot authorize an alternate or administrator. These two forms are mutually exclusive; reject unknown keys, null, ambiguous defaults and mixed shapes. Each target resolves its own approved default; explicit target account names do not become cross-host identities. Existing rule edits preserve omitted execution intent only if destination and authority stay valid; retargeting needs a complete review. Export, test, diff and apply must round-trip the selected representation and report verified readiness separately from stored intent. Import or restore never creates local OS eligibility. Strict validation, plan/apply and export implement this shape. Explicit names require server:self or one negotiated Managed Host with a reported approved profile; host-default intent never grants a local account. No local approval records or credentials are imported.

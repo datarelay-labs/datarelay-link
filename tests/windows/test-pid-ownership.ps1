@@ -1,9 +1,24 @@
-# test-pid-ownership.ps1 — PID metadata + refuse kill on mismatched process
+﻿# test-pid-ownership.ps1 — PID metadata + refuse kill on mismatched process
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot '_import.ps1')
 try {
+    $caseSensitiveRejected = $false
+    try { Assert-FrpEqual 'Host-A' 'host-a' 'host ID comparison is case-sensitive' }
+    catch { $caseSensitiveRejected = $true }
+    Assert-FrpTrue $caseSensitiveRejected 'common equality assertion rejects case-only changes'
     if (Test-FrpIsWindowsHost) {
-        Write-Host 'SKIP test-pid-ownership on Windows host (uses fake sleep on Linux CI)'
+        $hostExe = (Get-Process -Id $PID).Path
+        $child = Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile','-Command','Start-Sleep -Seconds 60') -PassThru
+        try {
+            Write-FrpPidFile -ProcessId $child.Id -ExePath $hostExe
+            Assert-FrpTrue (Test-FrpProcessOwned -ProcessId $child.Id -ExpectedExe $hostExe) 'Windows child process owned by exact image path'
+            Assert-FrpTrue (Stop-FrpClient) 'Windows owned child can be stopped'
+            $child.Refresh()
+            Assert-FrpTrue $child.HasExited 'owned Windows child stopped'
+        } finally {
+            if ($child -and -not $child.HasExited) { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue }
+        }
+        Write-FrpTestPass 'test-pid-ownership'
         exit 0
     }
     $env:FRP_WINDOWS_ALLOW_FAKE_PROCESS = '1'

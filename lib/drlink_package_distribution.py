@@ -195,7 +195,12 @@ def download_verified(base_url: str, manifest: dict, package_path: str,
                     block = response.read(1024 * 1024)
                     if not block:
                         break
+                    offset = output.tell() + len(block)
+                    if offset > item["size"]:
+                        raise PackageError("package is larger than the pinned manifest says")
                     output.write(block)
+        if offset < item["size"]:
+            raise ConnectionError("the connection ended early")
         verify_file(partial, item)
         os.replace(partial, dest)
         return dest
@@ -205,7 +210,7 @@ def download_verified(base_url: str, manifest: dict, package_path: str,
             raise PackageError("package download redirect was refused") from exc
         raise PackageError("package download failed") from exc
     except (URLError, TimeoutError, OSError) as exc:
-        partial.unlink(missing_ok=True)
+        # What has arrived stays: the next attempt goes on from there, and the whole is verified.
         raise PackageError("package download failed") from exc
     except PackageError:
         # A failed verification leaves no candidate that could be mistaken for a package.

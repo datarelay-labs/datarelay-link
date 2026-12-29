@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import frp_bounded_server as BOUNDED  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 import drlink_control_plane as CP  # noqa: E402
+import product_fixtures  # noqa: E402,F401
 
 MACHINE_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 MACHINE_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

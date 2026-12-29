@@ -23,7 +23,7 @@ def legacy_files():
         'etc/frp-auto-deploy/config.json': json.dumps({'role':'server', 'deployment_mode':'direct',
             'public_ip':'203.0.113.10', 'port_start':6000, 'port_end':6098,
             'registry_file':'/var/lib/frp-auto-deploy/registry.json'}),
-        'etc/frp-auto-deploy/version':'PROJECT_VERSION=2.3.0\nFRP_VERSION=0.71.0\n',
+        'etc/frp-auto-deploy/version':'PROJECT_VERSION=2.3.0\nFRP_VERSION=0.72.1\n',
         'etc/frp/frps.toml':'bindPort=443\ntransport.tls.certFile="/etc/frp-auto-deploy/pki/server.crt"\n',
         'etc/frp/server_token':'preserved-token',
         'var/lib/frp-auto-deploy/registry.json':json.dumps({'schema_version':2, 'reserved':[6003],

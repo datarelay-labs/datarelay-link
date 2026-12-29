@@ -7,6 +7,7 @@ slots, threads, and sockets so the next request succeeds immediately.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -20,6 +21,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -85,9 +87,9 @@ class _Origin(threading.Thread):
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+            threading.Thread(target=self._answer, args=(conn,), daemon=True).start()
 
-    def _handle(self, conn: socket.socket):
+    def _answer(self, conn: socket.socket):
         conn.settimeout(2.0)
         try:
             while True:
@@ -453,6 +455,119 @@ class GatewayDenyPathNoDuplicateSnapshotTests(unittest.TestCase):
         self.assertEqual(decision["authorized_candidates"], [])
         self.assertEqual(cache.snapshot_count, 0)
         self.assertEqual(cfg, {})
+
+
+class DecisionCost(unittest.TestCase):
+    """A burst of new connections cut off sessions that were already open.
+
+    A connected session has to prove its authorization within a second. Each
+    decision scanned the database twice while other requests committed, asked
+    the database once per Network Object, and took the interpreter from the
+    decisions beside it, so the proof came too late and the session was reset.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.addCleanup(os.environ.pop, "FRP_DEPLOY_TEST_ROOT", None)
+        os.environ["FRP_DEPLOY_TEST_ROOT"] = str(self.root)
+        _seed_internet_allow(self.root)
+        config = self.root / "egress.json"
+        config.write_text(json.dumps({"control_plane_root": str(self.root)}))
+        import frp_egress_runtime
+        self.runtime = frp_egress_runtime
+        self.cache = frp_egress_runtime.PolicyCache(config)
+        self.addCleanup(self.cache._cp._close_cached_plane)
+
+    def decide(self, admitted=False):
+        return self.cache.authorize(source_ip="127.0.0.1", hostname="allowed.test", port=443, protocol="tcp",
+                                    candidate_ips=["203.0.113.5"], admitted=admitted)["decision"]
+
+    def commit(self):
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(self.cache.plane.db_file, timeout=10)) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS unrelated(x)")
+            conn.execute("INSERT INTO unrelated VALUES(1)")
+            conn.commit()
+
+    def test_a_commit_during_a_decision_does_not_repeat_the_scan(self):
+        import drlink_control_plane as control_plane
+        real_open, real_scan, scans = self.cache._cp.open_isolated, control_plane.decision_integrity_check, []
+
+        def commit_and_open(**kwargs):
+            self.commit()
+            return real_open(**kwargs)
+
+        def scan(conn):
+            scans.append(1)
+            return real_scan(conn)
+
+        with mock.patch.object(control_plane, "decision_integrity_check", scan), \
+                mock.patch.object(self.cache._cp, "open_isolated", commit_and_open):
+            self.commit()
+            for _ in range(3):
+                scans.clear()
+                self.assertEqual(self.decide(), "ALLOW")
+                self.assertEqual(len(scans), 1, "every change is still verified before the next decision")
+
+    def test_the_number_of_network_objects_does_not_multiply_the_queries(self):
+        import drlink_v24 as v24
+        from drlink_control_plane import ControlPlane
+
+        def queries():
+            seen = []
+            plane = ControlPlane(str(self.root), read_only=True)
+            try:
+                plane.conn.set_trace_callback(seen.append)
+                result = plane.evaluate_internet_access("127.0.0.1", "allowed.test", 443, "tcp",
+                                                        candidate_ips=["203.0.113.5"])
+            finally:
+                plane.close()
+            return len(seen), result
+
+        few, before = queries()
+        plane = ControlPlane(str(self.root))
+        try:
+            with plane.batch():
+                for i in range(60):
+                    v24.set_network_object(plane, "net-%02d" % i, type="ip", value="198.51.100.%d" % i, oneshot=True)
+                v24.set_network_object(plane, "same-host", type="ip", value="203.0.113.5", oneshot=True)
+            plane.upsert_client("a" * 32, label="agent", hostname="agent", connected=True)
+        finally:
+            plane.close()
+        many, after = queries()
+        self.assertEqual(many, few)
+        self.assertEqual(after["effective"], before["effective"])
+        self.assertEqual(sorted(after["destination_matches"]), ["allowed-host", "same-host"])
+        self.assertEqual(after["source_matches"], ["proxy-src"])
+
+    def test_an_open_session_is_decided_before_new_connections(self):
+        order, entered, go_on = [], threading.Event(), threading.Event()
+
+        def decision(*args):
+            admitted = args[-1]
+            order.append("session" if admitted else "new")
+            entered.set()
+            go_on.wait(10)
+            return {"decision": "ALLOW"}
+
+        with mock.patch.object(self.cache, "_authorize", decision):
+            threads = [threading.Thread(target=self.decide)]
+            threads[0].start()
+            self.assertTrue(entered.wait(5))
+            line = self.cache._decisions
+            for admitted in (False, False, False, True):
+                waiting = len(line._first) + len(line._later)
+                threads.append(threading.Thread(target=self.decide, args=(admitted,)))
+                threads[-1].start()
+                deadline = time.monotonic() + 5
+                while len(line._first) + len(line._later) == waiting and time.monotonic() < deadline:
+                    time.sleep(0.001)
+            go_on.set()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(order, ["new", "session", "new", "new", "new"])
 
 
 if __name__ == "__main__":

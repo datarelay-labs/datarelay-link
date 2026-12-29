@@ -140,6 +140,10 @@ cat >"$SERVER/etc/drlink/config.json" <<EOF
 EOF
 printf '%s\n' "$SECRET_TOKEN" >"$SERVER/etc/frp/server_token"
 chmod 600 "$SERVER/etc/frp/server_token"
+mkdir -m 700 -p "$SERVER/var/lib/drlink/tls/remote-service"
+printf '%s\n' '{"key_pem":"fixture-HSI-secret-never-in-support-bundle"}' > "$SERVER/var/lib/drlink/tls/remote-service/staged.json"
+chmod 600 "$SERVER/var/lib/drlink/tls/remote-service/staged.json"
+
 printf '%s\n' "$PRIVATE_KEY" >"$SERVER/etc/drlink/pki/ca.key"
 chmod 600 "$SERVER/etc/drlink/pki/ca.key"
 printf '%s\n' "$PRIVATE_KEY" >"$SERVER/etc/drlink/pki/server.key"
@@ -153,7 +157,8 @@ cat >"$SERVER/etc/frp/frps.toml" <<EOF
 bindPort = 7000
 auth.token = "$SECRET_TOKEN"
 EOF
-cat >"$SERVER/var/lib/drlink/registry.json" <<EOF
+mkdir -p "$SERVER/var/lib/drlink/runtime"
+cat >"$SERVER/var/lib/drlink/runtime/client-inventory.json" <<EOF
 {
   "schema_version": 2,
   "clients": {
@@ -229,7 +234,20 @@ snapshot_tree "$SERVER" "$WORKDIR/server.before"
 OUT_SERVER="$WORKDIR/out-server"
 mkdir -p "$OUT_SERVER"
 ARCHIVE_SERVER="$OUT_SERVER/bundle.tar.gz"
-FRP_DEPLOY_TEST_ROOT="$SERVER" python3 "$LIB" --output "$ARCHIVE_SERVER" \
+# A host where every service of the Server and the Agent runs, as ps shows it: the command, not the unit name.
+mkdir -p "$WORKDIR/ps-bin"
+{
+  echo 'USER PID COMMAND'
+  sed -n 's/^ExecStart=/root 100 /p' "$ROOT"/server/*.service
+  for agent in drlink_ai_agent.py drlink_frpc_supervisor.py 'drlink_agent_lifecycle.py worker'; do
+    echo "root 101 /usr/bin/python3 /usr/local/lib/drlink/$agent"
+  done
+  echo 'root 102 /usr/local/bin/frpc -c /etc/frp/frpc.toml'
+  echo 'root 103 /usr/sbin/unrelated-daemon --token should-not-be-listed'
+} >"$WORKDIR/ps.txt"
+printf '#!/bin/sh\ncat "%s"\n' "$WORKDIR/ps.txt" >"$WORKDIR/ps-bin/ps"
+chmod 0755 "$WORKDIR/ps-bin/ps"
+PATH="$WORKDIR/ps-bin:$PATH" FRP_DEPLOY_TEST_ROOT="$SERVER" python3 "$LIB" --output "$ARCHIVE_SERVER" \
   >"$WORKDIR/server.out" 2>"$WORKDIR/server.err" || {
   cat "$WORKDIR/server.out" "$WORKDIR/server.err" >&2
   fail "server support-bundle failed"
@@ -256,6 +274,10 @@ assert_member "$ARCHIVE_SERVER" "os-info.txt"
 
 # Secrets must be absent
 assert_absent_in_archive "$ARCHIVE_SERVER" "$SECRET_TOKEN" "server-token"
+assert_absent_in_archive "$ARCHIVE_SERVER" "fixture-HSI-secret-never-in-support-bundle" "staged-web-private-material"
+if extract_list "$ARCHIVE_SERVER" | grep -q 'remote-service/staged.json'; then
+  fail "staged certificate record in support archive"
+fi
 assert_absent_in_archive "$ARCHIVE_SERVER" "fakeprivatekeymaterial" "private-key-body"
 # Construct PEM header at runtime so this source file stays secret-scan clean.
 PEM_HDR="$(python3 -c 'print("BEGIN "+"RSA PRIVATE KEY")')"
@@ -296,13 +318,15 @@ tar -xOzf "$ARCHIVE_SERVER" logs/egress/connections.jsonl | grep -q "$ENROLL" \
   && fail "enrollment secret leaked in egress-conn log"
 tar -xOzf "$ARCHIVE_SERVER" egress-control-summary.json | grep -q 'security.ubuntu.com' \
   || fail "egress summary missing recent conn events"
-python3 - "$ARCHIVE_SERVER" <<'PY' || fail "process filter omitted drlink-egress pattern"
-import tarfile, sys
-from pathlib import Path
-# The process-info member is always present; with FRP_SKIP_SYSTEMD the live ps
-# filter may be empty, but the collector must still be wired for drlink-egress.
-# Presence of egress connections log + egress summary is the runtime evidence contract.
-print("ok")
+python3 - "$ARCHIVE_SERVER" "$WORKDIR/ps.txt" <<'PY' || fail "process list of the bundle"
+import sys, tarfile
+with tarfile.open(sys.argv[1]) as archive:
+    shown = archive.extractfile("process-info.txt").read().decode()
+running = open(sys.argv[2]).read().splitlines()[1:]
+assert len(running) > 10, running
+missing = [line for line in running if "unrelated-daemon" not in line and line not in shown]
+assert not missing, "product processes left out: %s" % missing
+assert "unrelated-daemon" not in shown, "a process of another product is listed"
 PY
 pass "EGRESS_RUNTIME_EVIDENCE_PRESENT"
 

@@ -52,6 +52,19 @@ SECRET_KEY_RE = re.compile(
 
 REDACTED = "<redacted>"
 
+# Every service of the product, on a Server or an Agent: status and journal are collected for those installed.
+PRODUCT_UNITS = (
+    "drlink-server", "drlink-allocator", "drlink-access", "drlink-egress", "drlink-tcp-egress", "drlink-frontend",
+    "drlink-relay", "drlink-web-authority", "drlink-web-manager", "drlink-mcp-bridge", "drlink-client", "drlink-web-client",
+    "drlink-lifecycle", "drlink-ai-agent", "drlink-mcp-tls-renew",
+)
+# One instance per Managed Host with published hostnames.
+TEMPLATE_UNITS = ("drlink-web-lane@",)
+MAX_TEMPLATE_INSTANCES = 20
+MACOS_LABELS = ("com.datarelay.drlink.frpc", "com.datarelay.drlink.lifecycle", "com.datarelay.drlink.web")
+# By path or program: ps shows no unit names.
+PRODUCT_PROCESS_RE = re.compile(r"\b(?:frps|frpc)\b|/(?:usr/local/lib|etc|run|var/lib)/drlink|/drlink/|drlink[-_]")
+
 
 def fail(message: str) -> "NoReturn":
     print("ERROR: %s" % message, file=sys.stderr)
@@ -159,6 +172,10 @@ def validate_output_path(raw: str) -> Path:
         path = Path.cwd() / path
     if ".." in path.parts or "\\" in raw:
         fail("refusing unsafe output path")
+    # macOS: /tmp, /var and /etc are links of the operating system.
+    top = Path(*path.parts[:2])
+    if _is_symlink(top) and os.lstat(top).st_uid == 0:
+        path = Path(os.path.realpath(top), *path.parts[2:])
     _reject_symlink_components(path, "output path")
     return path
 
@@ -252,14 +269,6 @@ def read_identity(path: Path) -> Dict[str, str]:
         }:
             result[key.lower()] = value
     return result
-
-
-def map_path(root: Path, abs_path: str) -> Path:
-    if abs_path.startswith("/"):
-        rel = abs_path[1:]
-    else:
-        rel = abs_path
-    return root / rel
 
 
 class BundleBuilder:
@@ -439,22 +448,25 @@ class BundleBuilder:
         self.stage_write("os-info.txt", "\n".join(chunks))
         self.add_section("os-info")
 
+    def _installed_units(self) -> List[str]:
+        """Installed services of the product, with the instances of its template units."""
+        units = [unit for unit in PRODUCT_UNITS if self.path("/etc/systemd/system/%s.service" % unit).is_file()]
+        for template in TEMPLATE_UNITS:
+            if not shutil.which("systemctl") or not self.path("/etc/systemd/system/%s.service" % template).is_file():
+                continue
+            _rc, out, _err = run_cmd(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--type=service",
+                                      template + "*"], timeout=8)
+            names = [line.split()[0] for line in out.splitlines() if line.split()]
+            names = [name[:-len(".service")] for name in names if name.startswith(template) and name.endswith(".service")]
+            units.extend(sorted(names)[:MAX_TEMPLATE_INSTANCES])
+            if len(names) > MAX_TEMPLATE_INSTANCES:
+                self.skip(template, "%d of %d instances collected" % (MAX_TEMPLATE_INSTANCES, len(names)))
+        return units
+
     def _write_service_status(self) -> None:
         lines: List[str] = []
-        units = [
-            "drlink-server",
-            "drlink-allocator",
-            "drlink-access",
-            "drlink-egress",
-            "drlink-tcp-egress",
-            "drlink-frontend",
-            "drlink-client",
-        ]
         if shutil.which("systemctl") and os.environ.get("FRP_SKIP_SYSTEMD") != "1":
-            for unit in units:
-                unit_path = self.path("/etc/systemd/system/%s.service" % unit)
-                if not unit_path.is_file():
-                    continue
+            for unit in self._installed_units():
                 lines.append("=== systemctl status %s ===" % unit)
                 rc, out, err = run_cmd(
                     ["systemctl", "show", unit, "-p", "ActiveState", "-p", "SubState", "-p", "UnitFileState"],
@@ -463,13 +475,14 @@ class BundleBuilder:
                 lines.append(out.strip() or err.strip() or ("exit=%s" % rc))
                 lines.append("")
         elif sys.platform == "darwin" or os.environ.get("FRP_TEST_UNAME_S") == "Darwin":
-            label = os.environ.get("FRP_MACOS_LAUNCHD_LABEL") or "com.datarelay.drlink.frpc"
-            lines.append("=== launchctl print system/%s ===" % label)
-            rc, out, err = run_cmd(["launchctl", "print", "system/%s" % label], timeout=8)
-            lines.append(redact_text(out.strip() or err.strip() or ("exit=%s" % rc)))
+            first = os.environ.get("FRP_MACOS_LAUNCHD_LABEL") or MACOS_LABELS[0]
+            for label in (first,) + MACOS_LABELS[1:]:
+                lines.append("=== launchctl print system/%s ===" % label)
+                rc, out, err = run_cmd(["launchctl", "print", "system/%s" % label], timeout=8)
+                lines.append(redact_text(out.strip() or err.strip() or ("exit=%s" % rc)))
         else:
             lines.append("service status probes skipped (no usable systemd/launchd in this environment)")
-            for unit in units:
+            for unit in PRODUCT_UNITS:
                 unit_path = self.path("/etc/systemd/system/%s.service" % unit)
                 if unit_path.is_file():
                     lines.append("=== %s (unit file present; status probe skipped) ===" % unit)
@@ -592,8 +605,12 @@ class BundleBuilder:
             "services": services_out,
         }
 
+    def _read_inventory(self):
+        """The Managed Hosts as the allocator uses them. The registry.json of 2.3 stays unread."""
+        return self.safe_read_json("/var/lib/drlink/runtime/client-inventory.json")
+
     def _write_registry_summary(self) -> None:
-        data, err = self.safe_read_json("/var/lib/drlink/registry.json")
+        data, err = self._read_inventory()
         if data is None:
             if self.role in ("server", "conflict", "partial_server"):
                 self.skip("registry-summary", err or "missing")
@@ -750,7 +767,7 @@ class BundleBuilder:
             if db_file.is_file():
                 conn = sqlite3.connect("file:%s?mode=ro" % db_file.as_posix(), uri=True)
                 conn.row_factory = sqlite3.Row
-                plane = ControlPlane(root, conn=conn)
+                plane = ControlPlane(root, read_only=True, conn=conn)
             try:
                 meta = mcp_tls.support_bundle_public_meta(plane, self.root)
             finally:
@@ -777,21 +794,7 @@ class BundleBuilder:
     def _write_logs(self) -> None:
         lines: List[str] = []
         if shutil.which("journalctl") and os.environ.get("FRP_SKIP_SYSTEMD") != "1":
-            units = (
-                "drlink-server",
-                "drlink-allocator",
-                "drlink-access",
-                "drlink-egress",
-                "drlink-tcp-egress",
-                "drlink-client",
-                "drlink-frontend",
-                "frps",
-                "frpc",
-            )
-            for unit in units:
-                unit_path = self.path("/etc/systemd/system/%s.service" % unit)
-                if unit not in ("frps", "frpc") and not unit_path.is_file():
-                    continue
+            for unit in self._installed_units() + ["frps", "frpc"]:
                 rc, out, err = run_cmd(
                     ["journalctl", "-u", unit, "-n", "80", "--no-pager", "-o", "short-iso"],
                     timeout=12,
@@ -870,15 +873,10 @@ class BundleBuilder:
                 continue
             filtered = []
             for line in out.splitlines():
-                if re.search(
-                    r"\b(frps|frpc|drlink-server|drlink-allocator|drlink-access|"
-                    r"drlink-egress|drlink-tcp-egress|drlink-client|drlink-frontend|frp-access|"
-                    r"frp-egress-gateway)\b",
-                    line,
-                ):
+                if PRODUCT_PROCESS_RE.search(line):
                     filtered.append(redact_text(line))
-            chunks.append("$ %s | grep frp*" % " ".join(args))
-            chunks.extend(filtered or ["(no matching FRP processes)"])
+            chunks.append("$ %s (processes of the product)" % " ".join(args))
+            chunks.extend(filtered or ["(no matching processes)"])
             chunks.append("")
             break
         self.stage_write("process-info.txt", "\n".join(chunks) + "\n")
@@ -1174,7 +1172,7 @@ class BundleBuilder:
             )
 
         if self.role in ("server", "conflict", "partial_server"):
-            registry, _rerr = self.safe_read_json("/var/lib/drlink/registry.json")
+            registry, _rerr = self._read_inventory()
             clients = (registry or {}).get("clients") if isinstance(registry, dict) else None
             if isinstance(clients, dict):
                 for mid, client in clients.items():
@@ -1246,6 +1244,8 @@ def create_support_bundle(root: Path, output: Path, *, secure_parent: bool) -> D
         fail("refusing to overwrite a symlink")
     if _lexists(output) and not output.is_file():
         fail("output must be a regular file path")
+    if _lexists(output):
+        fail("%s exists already and is not replaced; name another file" % output)
 
     builder = BundleBuilder(root)
     stage = builder.collect()
@@ -1341,16 +1341,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     if os.geteuid() != 0 and not test_root:
         fail("run with sudo")
     root = Path(test_root or "/")
-    if args.output:
-        output = validate_output_path(args.output)
-        parent = output.parent
-        if not parent.is_dir() or _is_symlink(parent):
-            fail("output parent directory does not exist")
-        result = create_support_bundle(root, output, secure_parent=False)
-    else:
-        output = default_output_path(root)
-        # In test roots, ensure parent exists with secure mode.
-        result = create_support_bundle(root, output, secure_parent=True)
+    output = None
+    try:
+        if args.output:
+            output = validate_output_path(args.output)
+            parent = output.parent
+            if not parent.is_dir() or _is_symlink(parent):
+                fail("output parent directory does not exist")
+            result = create_support_bundle(root, output, secure_parent=False)
+        else:
+            output = default_output_path(root)
+            # In test roots, ensure parent exists with secure mode.
+            result = create_support_bundle(root, output, secure_parent=True)
+    except OSError as exc:
+        fail("the support bundle could not be written to %s: %s. No bundle was created."
+             % (output or args.output, exc.strerror or exc))
+    except KeyboardInterrupt:
+        print("\nInterrupted. No support bundle was created; nothing else was changed.", file=sys.stderr)
+        return 130
     print_summary(result)
     return 0
 

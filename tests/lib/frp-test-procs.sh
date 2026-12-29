@@ -152,6 +152,17 @@ def is_tmp(cfg):
             return True
     return False
 
+run = os.environ.get('FRP_TEST_RUN')
+
+def ours(entry):
+    """Other tests, and other runs on the same machine, have allocators under /tmp as well."""
+    if not run:
+        return True
+    try:
+        return ('FRP_TEST_RUN=' + run).encode() in (entry / 'environ').read_bytes().split(b'\0')
+    except OSError:
+        return False
+
 pids = []
 proc = Path('/proc')
 if proc.is_dir():
@@ -173,7 +184,7 @@ if proc.is_dir():
             if arg.startswith('--config='):
                 cfg = arg.split('=', 1)[1]
                 break
-        if cfg and is_tmp(cfg):
+        if cfg and is_tmp(cfg) and ours(entry):
             pids.append(entry.name)
 print('\n'.join(pids))
 PY

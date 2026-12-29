@@ -343,6 +343,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/verify-native-runtime-assets.py
+          python3 scripts/verify-native-mcp-server-assets.py
+          python3 scripts/check-native-linux-abi.py
           ./scripts/build-bundles.sh
           cp -a dist dist-build1
           ./scripts/build-bundles.sh
@@ -446,17 +448,8 @@ jobs:
         id: attest
         uses: actions/attest-build-provenance@520d128f165991a6c774bcb264f323e3d70747f4
         with:
-          subject-path: |
-            release-subjects/bootstrap-client.sh
-            release-subjects/bootstrap-server.sh
-            release-subjects/bootstrap-server-online.sh
-            release-subjects/bootstrap-server-core.tar
-            release-subjects/bootstrap-client.ps1
-            release-subjects/uninstall-client.sh
-            release-subjects/uninstall-server.sh
-            release-subjects/sbom.spdx.json
-            release-subjects/SHA256SUMS
-            release-subjects/release-manifest.json
+          # Every file of the folder, as subject-list.txt lists them: a list written twice can differ.
+          subject-path: release-subjects/*
 
       # Authoritative: a verification failure fails the release-integrity gate.
       # There is no DEFERRED outcome and no soft-fail path.

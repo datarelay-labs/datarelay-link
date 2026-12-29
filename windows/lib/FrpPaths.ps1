@@ -1,4 +1,4 @@
-# FrpPaths.ps1 — filesystem layout for the Windows FRP client.
+﻿# FrpPaths.ps1 — filesystem layout for the Windows FRP client.
 # Dot-source only. Respects FRP_WINDOWS_ROOT for non-Windows / test hosts.
 
 if ((Test-Path variable:script:FrpPathsLoaded) -and $script:FrpPathsLoaded) { return }
@@ -71,12 +71,43 @@ function Remove-FrpProductRoot {
     $cmdline = New-FrpDeferredRemovalCommandLine -Root $Root -Launchers $keep
     if (-not $NoSpawn) {
         try {
-            Start-Process -FilePath ($env:ComSpec) -WindowStyle Hidden -ArgumentList @('/d', '/s', '/c', ('"{0}"' -f $cmdline)) | Out-Null
+            Start-FrpDeferredCommand -CommandLine $cmdline
         } catch {
             Write-Warning ('Deferred launcher cleanup could not be started; remove "{0}" manually. {1}' -f $Root, $_.Exception.Message)
         }
     }
     return $cmdline
+}
+
+function Read-FrpUtf8File {
+    <# Windows PowerShell 5.1 reads a file without a byte order mark in the code page of the system. #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath, (New-Object Text.UTF8Encoding($false)))
+}
+
+function Set-FrpStandardInputUtf8 {
+    <#
+    .SYNOPSIS
+      Reads a piped ConfigurationBundle as UTF-8; [Console]::In would use the code page of the
+      system. Not inside a piped interactive session: its reader already holds the next lines.
+    #>
+    if (-not [Console]::IsInputRedirected -or $global:FrpStandardInputInUse) { return }
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    [Console]::SetIn((New-Object IO.StreamReader([Console]::OpenStandardInput(), $utf8)))
+}
+
+function Move-FrpFileIntoPlace {
+    <#
+    .SYNOPSIS
+      Puts a finished file in the place of another one. Move-Item -Force deletes the old file
+      first: a stop in between, or a reader at that moment, would find none.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Source, [Parameter(Mandatory = $true)][string]$Destination)
+    $stream = [IO.File]::Open($Source, 'Open', 'ReadWrite', 'None')
+    try { $stream.Flush($true) } finally { $stream.Dispose() }
+    if ([IO.File]::Exists($Destination)) {
+        [IO.File]::Replace($Source, $Destination, [System.Management.Automation.Language.NullString]::Value)
+    } else { [IO.File]::Move($Source, $Destination) }
 }
 
 function Get-FrpWindowsRoot {
@@ -101,7 +132,24 @@ function Get-FrpWindowsRoot {
         $plainKey = Join-Path $candidate 'state/client-identity.key'
         if (-not ((Test-Path -LiteralPath $dpapiKey -PathType Leaf) -or
                   (Test-Path -LiteralPath $plainKey -PathType Leaf))) { $complete = $false }
-        if ($complete) { $enrolled += $candidate }
+        if ($complete) {
+            try {
+                $owner = Get-FrpDirectoryOwnerSid -Path $candidate
+            } catch {
+                if ([string]::Equals($candidate, $canonical, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw 'ERROR: cannot verify ownership of the canonical Windows product root.'
+                }
+                continue
+            }
+            if (-not (Test-FrpDirectoryOwnerTrusted -Sid $owner)) {
+                if ([string]::Equals($candidate, $canonical, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw 'ERROR: canonical Windows product root is not owned by a trusted account.'
+                }
+                Write-Warning 'Ignoring an enrolled legacy Windows root with an untrusted owner.'
+                continue
+            }
+            $enrolled += $candidate
+        }
     }
     if ($enrolled.Count -gt 1) {
         throw 'ERROR: multiple enrolled Windows product roots found; refusing to select or replace an identity.'
@@ -111,6 +159,15 @@ function Get-FrpWindowsRoot {
     # never fabricate a new install by redirecting FRP_WINDOWS_ROOT.
     if ($enrolled.Count -eq 1) { return $enrolled[0] }
     return $canonical
+}
+
+function Test-FrpTrustedWindowsRootOwnerSid {
+    param([Parameter(Mandatory = $true)][string]$Sid)
+    return ($Sid -cin @(
+        'S-1-5-18',
+        'S-1-5-32-544',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    ))
 }
 
 function Get-FrpBinDir { Join-Path (Get-FrpWindowsRoot) 'bin' }
@@ -163,6 +220,7 @@ function Get-FrpLogMaxBytes {
 }
 function Get-FrpVersionPath { Join-Path (Get-FrpWindowsRoot) 'version' }
 function Get-FrpEngineUpdateJournalPath { Join-Path (Get-FrpStateDir) 'engine-update-transaction.json' }
+function Get-FrpProductUpdateJournalPath { Join-Path (Get-FrpStateDir) 'product-update-transaction.json' }
 function Get-FrpRuntimeReconcileJournalPath { Join-Path (Get-FrpStateDir) 'runtime-reconcile-transaction.json' }
 
 function Get-FrpProjectVersion {
@@ -185,18 +243,39 @@ function Get-FrpProjectVersion {
     return '2.4.0'
 }
 
+# The installed frpc.exe says which engine it is; the version file names the engine of the release.
+function Get-FrpInstalledEngineVersion {
+    param([string]$Path = (Get-FrpFrpcPath))
+    if (-not (Test-FrpIsWindowsHost) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $Path
+    $info.Arguments = '--version'
+    $info.WorkingDirectory = [System.IO.Path]::GetDirectoryName($Path)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $info
+    try {
+        if (-not $proc.Start()) { return '' }
+        if (-not $proc.WaitForExit(10000)) { try { $proc.Kill() } catch { }; return '' }
+        if ($proc.StandardOutput.ReadToEnd() -match '(\d+\.\d+\.\d+)') { return $Matches[1] }
+        return ''
+    } catch { return '' } finally { $proc.Dispose() }
+}
+
 function Get-FrpUpstreamVersion {
     if ($env:FRP_VERSION -and $env:FRP_VERSION.Trim().Length -gt 0) {
         return $env:FRP_VERSION.Trim()
     }
-    return '0.71.0'
+    return '0.72.1'
 }
 
 function Get-FrpWindowsAmd64Sha256 {
     if ($env:FRP_SHA256_WINDOWS_AMD64 -and $env:FRP_SHA256_WINDOWS_AMD64.Trim().Length -gt 0) {
         return $env:FRP_SHA256_WINDOWS_AMD64.Trim().ToLowerInvariant()
     }
-    return '9e5062e3e5cf07e67144a3a4acf175ef6a2486f3605dd6cf288bae34ab39819f'
+    return 'c48ac9352585a8c5ce625aefcbf0a3f566fc5c7b9ded36c287035df1d05aa717'
 }
 
 function Get-FrpWindowsAmd64Url {
@@ -244,7 +323,7 @@ No changes were applied.
     if ($allocator -match '^https://') {
         $uri = [Uri]$allocator
         $origin = '{0}://{1}' -f $uri.Scheme, $uri.Authority
-        return "$origin/artifacts/frp/$ver/frp_${ver}_windows_amd64.zip"
+        return "$origin/artifacts/frp/$ver/frp_${ver}_windows_amd64_client.zip"
     }
     throw @"
 ERROR:
@@ -260,4 +339,30 @@ the required qualified artifacts.
 
 No changes were applied.
 "@
+}
+
+function Get-FrpDirectoryOwnerSid {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-FrpIsWindowsHost)) { return 'S-1-5-18' }
+    return (Get-Acl -LiteralPath $Path -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+}
+
+function Get-FrpAdministratorSids {
+    <# The account that runs this, and the administrators of this PC. #>
+    [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    try {
+        Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value }
+    } catch { }
+}
+
+function Test-FrpDirectoryOwnerTrusted {
+    <#
+    .SYNOPSIS
+      SYSTEM, Administrators, TrustedInstaller, or an administrator of this PC. The choice of the
+      product root and the installation ask the same question, so that no enrolled Agent is lost.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Sid)
+    if (Test-FrpTrustedWindowsRootOwnerSid -Sid $Sid) { return $true }
+    if (-not (Test-FrpIsWindowsHost)) { return $false }
+    return (@(Get-FrpAdministratorSids) -contains $Sid)
 }

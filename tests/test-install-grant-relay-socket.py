@@ -72,7 +72,7 @@ class GrantConnectSplice(unittest.TestCase):
 
         class Gateway:
             cache = Cache()
-            dns = type("DNS", (), {"resolve_validated": lambda _self, _host: ["93.184.216.34"]})()
+            dns = type("DNS", (), {"resolve_validated": lambda _self, _host, _source="": ["93.184.216.34"]})()
             def try_acquire(self): return True
             def try_acquire_source(self, _source): return True
             def bump_active(self, _delta): pass

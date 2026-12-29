@@ -11,7 +11,10 @@ import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -19,7 +22,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import drlink_v24 as v24  # noqa: E402
 import frp_cli_catalog as cli_catalog  # noqa: E402
 from frp_ctl_grammar import context_help  # noqa: E402
-from drlink_control_plane import ControlPlane  # noqa: E402
+from drlink_control_plane import ControlPlane, ControlPlaneError  # noqa: E402
 from drlink_v24_wizard import ScriptedIO, run_remote_service_wizard, set_wizard_io  # noqa: E402
 
 
@@ -92,6 +95,30 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
         )
         self.assertEqual(sorted(self._service_names()), before)
 
+    def test_agent_failure_does_not_commit_inline_service_object(self):
+        with mock.patch.object(v24, "set_remote_service_agent", side_effect=ControlPlaneError("sync lock busy")) as apply:
+            with self.assertRaises(ControlPlaneError):
+                _run(self.plane, ["this-host", "6", "lock-inline", "1", "8080", "none", "y", "1"])
+        self.assertIsNone(v24.get_service_object(self.plane, "lock-inline"))
+        drafts = apply.call_args.kwargs["new_objects"]
+        self.assertEqual([(d["kind"], d["name"], d["port"]) for d in drafts],
+                         [("service-object", "lock-inline", 8080)])
+
+    def test_interrupt_during_server_write_is_not_reported_as_no_changes(self):
+        out = StringIO()
+        with mock.patch.object(v24, "detect_server_reachable", return_value=True), \
+             mock.patch.object(v24, "set_remote_service_agent", side_effect=KeyboardInterrupt), \
+             mock.patch("drlink_v24_wizard.wizard_available", return_value=True), redirect_stdout(out):
+            set_wizard_io(ScriptedIO(["this-host", "ssh", "none", "y", "1"]))
+            try:
+                rc = run_remote_service_wizard(self.plane, "web-svc")
+            finally:
+                set_wizard_io(None)
+        self.assertEqual(rc, 1)
+        text = out.getvalue()
+        self.assertIn("may have changed", text)
+        self.assertNotIn("No changes were applied", text)
+
     def test_destination_prompt_help_lists_existing_network_objects(self):
         out: list = []
         set_wizard_io(ScriptedIO(["?", "this-host", "0"], out=out))
@@ -131,6 +158,18 @@ class RemoteServiceWizardUx02Tests(unittest.TestCase):
         self.assertIn("Editing existing Remote Service 'ssh'", text)
         self.assertIn("Before\n------", text)
         self.assertIn("After\n-----", text)
+
+    def test_review_says_who_may_connect_after_a_new_destination(self):
+        v24.set_network_object(self.plane, "lan-box", type="ip", value="192.168.219.125", oneshot=True)
+        v24.set_remote_service_agent(self.plane, "ssh", destination="this-host", service="ssh",
+                                     enabled=True, root=self.plane.root, server_reachable=False)
+        with mock.patch.object(v24, "managed_host_address_notice", return_value="Connections go to 198.51.100.8"):
+            _rc, text = _run(self.plane, ["lan-box", "5", "", "y", "3"], name="ssh")
+        self.assertIn("leads to lan-box (ssh) from now on, instead of this-host (ssh)", text)
+        self.assertIn("Who may connect follows the Remote Access Rules for the new destination", text)
+        self.assertIn("Connections go to 198.51.100.8", text)
+        _rc, text = _run(self.plane, ["", "5", "", "y", "3"], name="ssh")
+        self.assertNotIn("Who may connect", text)
 
     def test_unregistered_destination_cancel_leaves_authoritative_state_unchanged(self):
         before_services = self.plane.conn.execute(

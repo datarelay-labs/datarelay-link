@@ -8,13 +8,12 @@
   Reuses the existing allocator bootstrap/enroll protocol (no forked enrollment).
 
 .EXAMPLE
-  iex(curl.exe -kfsS https://frp.example/A3xK9mP2|Out-String)
+  the line that the Server printed (sudo drlink set enrollment zero-touch), in administrator PowerShell
 #>
 [CmdletBinding()]
 param(
     [string]$AllocatorUrl = $env:FRP_ALLOCATOR_URL,
     [string]$CaSha256 = $env:FRP_ALLOCATOR_CA_SHA256,
-    [string]$BootstrapTicket = $env:FRP_BOOTSTRAP_TICKET,
     [string]$BootstrapLocator = $env:FRP_BOOTSTRAP_LOCATOR,
     [switch]$ZeroTouch,
     [string]$Platform = 'windows',
@@ -33,7 +32,7 @@ function Show-FrpInstallHelp {
 Data Relay Link Windows Agent Host installer
 
 Zero-touch:
-  iex(curl.exe -kfsS https://HOST/A3xK9mP2|Out-String)
+  the line that the Server printed (sudo drlink set enrollment zero-touch), in administrator PowerShell
   Use the Server-issued locator. The first valid Agent claim is registered automatically.
 
 Existing enrolled Agent software upgrade:
@@ -64,7 +63,7 @@ After enrollment:
 
 Notes:
   - ENROLL ONCE: if already enrolled, refuse ticket re-use; use drlink system resume
-  - Initial entry HTTPS does not authenticate the TLS peer; downstream installer verification is separate.
+  - The command checks the identity of the Server and the SHA-256 of the script before it runs.
   - Does not modify Windows Firewall
 '@ | Write-Host
 }
@@ -73,8 +72,8 @@ if ($Help) { Show-FrpInstallHelp; exit 0 }
 
 $libDir = Join-Path $PSScriptRoot 'lib'
 foreach ($mod in @(
-        'FrpPaths.ps1', 'FrpLock.ps1', 'FrpCrypto.ps1', 'FrpTls.ps1', 'FrpState.ps1', 'FrpDraft.ps1',
-        'FrpConfig.ps1', 'FrpProcess.ps1', 'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1'
+        'FrpPaths.ps1', 'FrpLock.ps1', 'FrpCrypto.ps1', 'FrpTls.ps1', 'FrpState.ps1',
+        'FrpConfig.ps1', 'FrpProcess.ps1', 'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpCustomerProxy.ps1', 'FrpWeb.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1'
     )) {
     $path = Join-Path $libDir $mod
     if (-not (Test-Path -LiteralPath $path)) {
@@ -88,7 +87,7 @@ foreach ($mod in @(
 try { Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue | Out-Null } catch { }
 
 if ($Upgrade) {
-    if ($ZeroTouch -or $BootstrapTicket -or $BootstrapLocator) {
+    if ($ZeroTouch -or $BootstrapLocator) {
         Write-Host 'ERROR: -Upgrade does not enroll or accept a Bootstrap Ticket.'
         exit 2
     }
@@ -166,14 +165,14 @@ try {
             Write-Host 'ERROR: -CaSha256 / FRP_ALLOCATOR_CA_SHA256 is required'
             exit 1
         }
-        if (-not $BootstrapTicket -and -not $BootstrapLocator) {
+        if (-not $BootstrapLocator) {
             Write-Host 'ERROR: Bootstrap locator is required'
             exit 1
         }
     }
 
     $rc = Invoke-FrpZeroTouch -AllocatorUrl $AllocatorUrl -CaSha256 $CaSha256 `
-        -BootstrapTicket $BootstrapTicket -BootstrapLocator $BootstrapLocator -Platform $Platform -ServicesJson $ServicesJson `
+        -BootstrapLocator $BootstrapLocator -Platform $Platform -ServicesJson $ServicesJson `
         -Hostname $Hostname -SkipStart:$SkipStart -SkipDownload:$SkipDownload
     exit [int]$rc
 } finally {

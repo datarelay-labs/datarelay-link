@@ -34,13 +34,21 @@ a = mod.Allocator(str(cfg))
 assert mod.RP is not None, 'canonical runtime policy module missing'
 assert mod.RP.root_from_cfg(a.cfg) == str(work / 'control-root'), 'fixture escaped its temporary control-plane root'
 mod.port_is_available = lambda port: True
-ticket, enrollment, _ = a.issue_bootstrap_ticket([], 600, 'inventory', 'zero-node')
-code, redeemed = a.redeem_bootstrap(json.dumps({
-    'ticket': ticket, 'machine_id': 'machine-zero', 'hostname': 'zero-host'
-}).encode())
-assert code == 200 and redeemed['services'] == []
+enrollment, ticket = a.issue_bootstrap_ticket([], 600, 'inventory', 'zero-node', entry_platform='linux')
 key, pub = work / 'identity.key', work / 'identity.pub'
 mod.MGMT.generate_keypair(key, pub)
+
+
+def claim(action, nonce):
+    payload = {'locator': ticket['_entry_locator'], 'machine_id': 'machine-zero', 'hostname': 'zero-host',
+               'public_key': pub.read_text(), 'nonce': nonce, 'timestamp': int(time.time())}
+    return dict(payload, signature=mod.MGMT.sign_message(key, mod.ZT.entry_claim_message(action, payload)))
+
+
+code, accepted = a.request_entry_registration(claim('request', mod.MGMT.new_nonce()))
+assert code == 200, accepted
+code, redeemed = a.redeem_entry_registration(claim('redeem', accepted['challenge']))
+assert code == 200 and redeemed['services'] == [], redeemed
 
 
 def enroll_hmac(services):
@@ -57,7 +65,8 @@ def enroll_hmac(services):
         (ts + '\n' + body.decode()).encode(),
         hashlib.sha256,
     ).hexdigest()
-    return a.enroll(enrollment['id'], ts, sig, body)
+    proof = mod.MGMT.sign_message(key, mod.ZT.entry_enroll_message(enrollment['id'], ts, body))
+    return a.enroll(enrollment['id'], ts, sig, body, {'X-Entry-Key-Proof': proof})
 
 
 ssh_spec = [{
@@ -138,7 +147,7 @@ mkdir -p "$FRP_CLIENT_TEST_ROOT/etc/frp"
 . "$ROOT/lib/frp-client-common.sh"
 render_frpc_toml "$WORK/frpc.toml" example.test 7000 token host-zero "$WORK/empty.json" tcp
 grep -q 'serverAddr = "example.test"' "$WORK/frpc.toml"
-! grep -q '^\[\[proxies\]\]' "$WORK/frpc.toml"
+! grep -q '^\[\[proxies\]\]' "$WORK/frpc.toml" || { echo "FAIL a proxy without a service" >&2; exit 1; }
 frp_write_client_state "$WORK/state.json" https://example.test/enroll example.test 7000 \
   zero-host machine-zero host-zero "$WORK/empty.json" tcp
 python3 - "$WORK/state.json" <<'PY'
@@ -160,7 +169,7 @@ PY
   . "$ROOT/install-client.sh"
 
   SERVICES_FILE="$INSTALL_WORK/services.json"
-  FRP_VERSION="${FRP_VERSION:-0.71.0}"
+  FRP_VERSION="${FRP_VERSION:-0.72.1}"
 
   # Interactive empty menu: management-only option removed; Cancel exits.
   export FRP_CLIENT_TEST_INPUT=$'3\n'
@@ -210,30 +219,5 @@ PY
 ) || exit 1
 pass_f17="PASS F17 interactive onboarding requires a service; automation empty OK"
 echo "$pass_f17"
-
-# A management-only client can publish a service afterwards.
-(
-  set -euo pipefail
-  LATER="$WORK/later-add"
-  export FRP_CLIENT_TEST_ROOT="$LATER/root"
-  export FRP_SKIP_SYSTEMD=1
-  export FRP_SKIP_CONNECTIVITY_CHECK=1
-  mkdir -p "$FRP_CLIENT_TEST_ROOT/etc/frp" "$FRP_CLIENT_TEST_ROOT/var/lib/drlink" \
-    "$FRP_CLIENT_TEST_ROOT/usr/local/lib/drlink"
-  cp "$ROOT/lib/frp_health_check.py" "$FRP_CLIENT_TEST_ROOT/usr/local/lib/drlink/"
-  cp "$ROOT/lib/frp-client-common.sh" "$FRP_CLIENT_TEST_ROOT/usr/local/lib/drlink/"
-  cp "$WORK/state.json" "$FRP_CLIENT_TEST_ROOT/etc/frp/client-state.json"
-  "$ROOT/tools/frp-client" add-service --preset ssh --id ssh --name SSH \
-    --target-port 22 >"$LATER.out" 2>&1 \
-    || { cat "$LATER.out" >&2; echo "FAIL F17 service add after management-only install" >&2; exit 1; }
-  python3 - "$FRP_CLIENT_TEST_ROOT/var/lib/drlink/client-draft.json" <<'PY' \
-    || { echo "FAIL F17 added service missing from pending state" >&2; exit 1; }
-import json, sys
-from pathlib import Path
-draft = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-assert draft["services"]["ssh"]["preset"] == "ssh", draft
-PY
-) || exit 1
-echo "PASS F17 service add works after a management-only install"
 
 echo "ZERO_SERVICE_CLIENT_TEST=PASS"

@@ -3,6 +3,11 @@
 > **Status:** v2.4 operator/developer guide
 > **Authority:** Exact CLI behavior is defined by `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`.
 
+
+## Native Remote Access transport and Supervisor (NRA-3 / NRA-3A)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) retains the first-batch Python FRP supervisor lifecycle improvements, current service identity/reservations and official Go FRP. NRA-3A adds bounded native FRP Access Plugin HTTP callback reception/dispatch, including NewUserConn, without replacing FRP or duplicating Remote Access policy. Preserve current BLACKLIST/WHITELIST decisions, exact callback protocol/error behavior, policy revision and correlated audit, configured endpoints and recovery. No extra public port or grant. Implement together with other additional runtime work, then qualify overload, policy changes, real callback behavior and installed lifecycle on one candidate.
+
 ## 1. Two separate concepts
 
 ```text
@@ -15,9 +20,11 @@ Remote Access
 
 A policy Rule never creates a Remote Service.
 
+A published TCP port listens on the IPv4 addresses of the Server; UDP Remote Service publication is rejected. Visitors cannot reach these endpoints over IPv6. Port-published HTTPS remains TCP passthrough; hostname-published HTTPS uses the configured web-publishing TLS mode (Server termination by default).
+
 ## 2. Remote Service ownership
 
-Remote Service mutation is local to the owning Agent Host.
+A Remote Service belongs to the Agent Host that publishes it. It is changed there, or from the Server with `set managed-host <HOST> remote-service ...`: that sends a request, and the Agent applies it.
 
 Agent Host:
 
@@ -81,11 +88,15 @@ set remote-service internal-db-postgres destination internal-db service postgres
 HEALTHY
 DEGRADED
 DISABLED
+PAUSED
+INGRESS_READY
+UNVERIFIED
+PENDING_INGRESS
 ```
 
 `DEGRADED` means configuration remains valid but runtime connectivity, synchronization, destination reachability, or endpoint allocation is temporarily unavailable.
 
-`DISABLED` is deliberate operator state.
+`DISABLED` is deliberate operator state. `PAUSED` is the Agent-facing state while the Agent is paused. Hostname publication may show `INGRESS_READY`, `UNVERIFIED`, or `PENDING_INGRESS`; these describe ingress verification rather than port-service health. When a policy change withdraws access, open connections to a hostname-published or Fixed TCP service that lost it are ended and connections that are still allowed stay open. On a public port of an ordinary Remote Service the change applies to new connections; an open one is kept.
 
 ## 7. Endpoint stability
 
@@ -156,6 +167,20 @@ no enabled Rule match → DENY
 
 Rules are not ordered and do not carry a per-rule ALLOW/DENY action.
 
+### A Managed Host as source
+
+A Managed Host as source means this host and no other. A Remote Access connection shows the Server only the address that it comes from, so the Rule is stored only if that address proves the host:
+
+- the Server knows no address of the host yet, or another Managed Host has the same address: the Rule is refused, with the reason;
+- the Rule names every Managed Host of the address (for example with a Network Group): it is stored;
+- to allow an address with everything behind it, use an IP or CIDR Network Object.
+
+If another Managed Host appears at the address later, the Rule allows nothing from there any more (in a BLACKLIST the address is refused). `show status` and `test remote-access` name the Rule, the hosts and the address.
+
+### Open connections
+
+A change of the policy also ends the open connections that it no longer allows, on public ports normally within 2 seconds. [SECURITY.md](SECURITY.md) section 10 has the details and the limits.
+
 ## 10. Enforcement vs reset
 
 ```text
@@ -189,9 +214,9 @@ Remote Access permits the request
 
 A policy result of ALLOW does not imply that the target service is reachable.
 
-### Planned customer proxy transport (IE/AP)
+### Agent behind a customer proxy
 
-The optional per-Agent proxy affects only outbound DRLink management/control and installer/update connections, not the Agent-to-target LAN/localhost connection or operator-to-published endpoint. Existing Remote Service creation, policy, port allocation and SSH/HTTP/HTTPS connection commands are unchanged. Test direct and proxy Agents concurrently on the same Server, and preserve endpoint reservations across proxy changes/restart/update. Pending FRP TCP/WSS proxy qualification.
+The optional per-Agent proxy affects only outbound DRLink management/control and installer/update connections, not the Agent-to-target LAN/localhost connection or operator-to-published endpoint. Existing Remote Service creation, policy, port allocation and SSH/HTTP/HTTPS connection commands are unchanged. Public endpoints stay the same when the proxy of an Agent changes.
 
 ## 12. Troubleshooting
 
@@ -205,3 +230,7 @@ system diagnostics
 ```
 
 Policy-test output and Remote Service runtime status should be read separately: authorization can be ALLOW while connectivity is DEGRADED.
+
+## UEI separation from Remote Access (target)
+
+Unified Execution Identity changes AI execution authorization only. An unconfigured or incompatible AI executor must not disable existing Remote Services, Remote Access or enrollment. Remote Access is not proof of execution account eligibility and does not grant a shell through MCP.

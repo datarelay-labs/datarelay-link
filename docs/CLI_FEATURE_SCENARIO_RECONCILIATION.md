@@ -844,7 +844,7 @@ Required contract:
 - no mutation before any required confirmation;
 - automation-safe exit status.
 
-Do **not** invent a universal TTY-only rule for all destructive commands. For example, current canonical documentation explicitly makes `unset mcp-server purge` and `unset managed-host-group` interactive-only, while other y/N safety flows may accept documented stdin confirmation.
+Do **not** invent a universal TTY-only rule for all destructive commands. For example, `unset mcp-server purge` and `unset managed-host-group` require explicit confirmation and accept documented `--yes` automation; other y/N safety flows may accept documented stdin confirmation.
 
 Missing isolated regression coverage for a security-sensitive/destructive contract may itself be a finding.
 
@@ -1257,7 +1257,7 @@ For unreleased greenfield v2.4, every applicable gap/drift/legacy/duplicate/dead
 
 ## 25. PASS / FAIL
 
-PASS requires (selected profile only; full release PASS additionally requires all 15 FCS and AI/MCP mirrors):
+PASS requires (selected profile only; full release PASS additionally requires all 15 FCS and the retained AI/MCP evidence of FCS-003, FCS-007 and FCS-008):
 
 1. every supported feature has one actionable justified public CLI lifecycle;
 2. every runtime/public command maps to a current feature;
@@ -1273,7 +1273,7 @@ PASS requires (selected profile only; full release PASS additionally requires al
 12. active docs/generated guidance are canonical;
 13. `RUNTIME_MUTATION_ATTEMPT_COUNT=0`;
 14. In `FCS_FULL`, Direct Feature/FCS coverage = 100%, and retained AI/MCP feature/FCS coverage is 100% of the applicable inventory (`PERMISSION_OBJECTS`, `AI_IDENTITY_ACCESS`, `MCP_TLS_OAUTH`, FCS-003/007/008); other rows require reason-coded N/A. In `FCS_CLI_ONLY`, Direct coverage = 13/13 applicable and 2/15 `EXCLUDED_AI_MCP`;
-15. In `FCS_FULL` only: `FEATURES_WITHOUT_AI_SUPPORT_COUNT=0`, `FCS_WITHOUT_AI_SUPPORT_COUNT=0`, and all AI guidance drift/leak counters are zero. For `FCS_CLI_ONLY` these counters are `EXCLUDED_BY_SCOPE`, not zero/PASS;
+15. In `FCS_FULL` only: `FEATURES_WITHOUT_RETAINED_AI_MCP_EVIDENCE_COUNT=0`, `FCS_WITHOUT_RETAINED_AI_MCP_EVIDENCE_COUNT=0`, and all AI guidance drift/leak counters are zero. For `FCS_CLI_ONLY` these counters are `EXCLUDED_BY_SCOPE`, not zero/PASS;
 16. `USER_ROLE_EXECUTION=PASS`, `SCRIPTED_USER_SCENARIO_EXECUTION_COUNT=0`, and `AUTOMATED_HARNESS_USER_SUBSTITUTION_COUNT=0`;
 17. audit-owned temporary process/file residue is zero;
 18. `PARALLEL_EXECUTION=MAXIMUM_SAFE`, `SERIAL_IDLE_WITH_RUNNABLE_WORK=NO`, and `AVOIDABLE_SERIAL_WAIT_COUNT=0`;
@@ -1457,4 +1457,8 @@ Do not perform product-state mutation, host discovery, installation, upgrade, un
 
 ## Pending IE/AP surface reconciliation (owner 2026-12-11)
 
-Planned only: existing Enrollment guided workflow gains optional proxy choice; Agent-only set/show/unset proxy plus status/diagnostics, unchanged update/remote-service grammar; existing Egress engine reused for scoped installation/update without public Internet Access CLI change. Reconcile actual help/catalog/menu/completion, installer and scenario mappings on implementation, not by adding unimplemented commands to the current oracle. See roadmap and Full User E2E planned extension.
+Implemented in source: the Enrollment guided workflow supports optional proxy choice; Agent-only set/show/unset proxy plus status/diagnostics; and existing Egress is reused for scoped installation/update without a public Internet Access CLI change. Installed-package and supported-platform qualification remain separate. Reconcile the catalog and scenario mapping against the current source contract; see the roadmap for qualification status.
+
+## UEI feature-to-surface mapping (target)
+
+Map each actual UEI capability and configuration to existing role-correct CLI/Wizard, Bundle, Discovery, Doctor and Full User/native test evidence. No separate account policy engine or per-call approval workflow. Reconcile generated catalog/schema/examples and bilingual public documentation against the exact candidate; preserve existing mappings and original scenario IDs. New execution semantics are not current installed capability until verified.

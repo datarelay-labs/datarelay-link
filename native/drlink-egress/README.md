@@ -1,16 +1,22 @@
 # Data Relay Link native egress runtime
 
-This Rust library owns only bounded bidirectional socket I/O after Python has
-authorized and connected the client and upstream sockets. Python remains the
-sole authority for policy, DNS/SSRF validation, reauthorization and audit.
-The library exposes a narrow C ABI with an explicit Python reauthorization
-callback and fixed per-direction buffer bounds.
+The first-batch development candidate `c1414072` packages this Rust library
+and Linux asynchronous Egress Worker. The native worker owns bounded public
+TCP accept, private descriptor handoff and connected-socket relay; the shared
+library also provides bounded HTTP framing/exact body/spool I/O and the
+existing FFI relay compatibility path. Python remains the sole policy,
+DNS/SSRF validation, canonical protocol authorization, revalidation and audit
+authority. Legacy Egress is still the installed default/explicit rollback.
 
-The library is not yet included in an installer or release bundle. Product
-runtime selection is therefore automatic Python fallback unless an explicitly
-configured library is present. Packaging, supported architecture qualification,
-independent security review and real network E2E remain required before the
-native runtime can be enabled by default.
+The [expanded NRA roadmap](../../docs/DATA_RELAY_ROADMAP.md) requires NRA-1A
+native asynchronous validated-IP dial/Happy Eyeballs, bounded ClientHello
+framing and setup lifecycle integration; preserve exact peer, SNI, limits,
+TLS passthrough and fail-closed semantics. Existing Grant Relay TLS stays
+unchanged unless the conditional design meets its current boundary.
+Implement with the additional Management/Agent, File/Process Worker and
+FRP Access transport work before integrated qualification/tuning. See
+[NRA implementation ledger](NRA_IMPLEMENTATION.md). Packaged source is not
+installed activation or full-path performance qualification.
 
 Build with the repository's pinned Rust 1.75 toolchain:
 

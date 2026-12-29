@@ -37,7 +37,34 @@ class CatalogProgressTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), '')
 
 
+SERVICE_DEFINITION = {"destination": "this-host", "destination_client_id": None, "service_object": "http",
+                      "enabled": 0, "public_hostname": None, "delete_pending": 0}
+
+
+def legacy_service_plane():
+    plane = mock.Mock(root='/fixture')
+    def execute(sql, *args):
+        if "FROM agent_object_catalog" in sql:
+            return iter(())
+        if "FROM agent_remote_services" in sql:
+            if sql.startswith("SELECT destination, destination_client_id"):
+                row = dict(SERVICE_DEFINITION)
+            else:
+                row = None if "delete_pending=0" in sql else (1,)
+            return mock.Mock(fetchone=mock.Mock(return_value=row))
+        raise AssertionError("Unexpected fixture SQL: %s" % sql)
+    plane.conn.execute.side_effect = execute
+    return plane
+
+
 class RemoteServiceProgressTests(unittest.TestCase):
+    def setUp(self):
+        import drlink_v24
+        # The fixture has no Managed Host catalog to look the destination up in.
+        notice = mock.patch.object(drlink_v24, "managed_host_address_notice", return_value="")
+        notice.start()
+        self.addCleanup(notice.stop)
+
     def test_slow_terminal_operation_emits_heartbeat_then_stops(self):
         import drlink_v24_cli as cli
         output = Terminal()
@@ -72,7 +99,7 @@ class RemoteServiceProgressTests(unittest.TestCase):
 
     def test_offline_set_announces_before_reachability_and_runtime(self):
         import drlink_v24_cli as cli
-        output = Terminal(); plane = mock.Mock(root='/fixture')
+        output = Terminal(); plane = legacy_service_plane()
         def reachable(*args):
             self.assertIn('Updating Remote Service', output.getvalue())
             return False
@@ -89,7 +116,7 @@ class RemoteServiceProgressTests(unittest.TestCase):
     def test_cancelled_delete_does_not_announce_or_start_work(self):
         import drlink_v24_cli as cli
         import drlink_control_cli as control
-        output = Terminal(); plane = mock.Mock(root='/fixture')
+        output = Terminal(); plane = legacy_service_plane()
         with mock.patch.object(cli, '_require_agent'), mock.patch.object(control, '_stdin_is_interactive', return_value=True), \
              mock.patch.object(control, '_confirm_from_stdin', return_value=False), \
              mock.patch.object(cli.v24, 'detect_server_reachable') as reachable, \
@@ -100,7 +127,7 @@ class RemoteServiceProgressTests(unittest.TestCase):
     def test_confirmed_delete_announces_before_reachability(self):
         import drlink_v24_cli as cli
         import drlink_control_cli as control
-        output = Terminal(); plane = mock.Mock(root='/fixture')
+        output = Terminal(); plane = legacy_service_plane()
         def reachable(*args):
             self.assertIn('Removing Remote Service', output.getvalue())
             return False
@@ -110,11 +137,12 @@ class RemoteServiceProgressTests(unittest.TestCase):
              mock.patch.object(cli.v24, 'unset_remote_service_agent') as remove, \
              mock.patch.object(cli.sys, 'stderr', output), mock.patch.object(cli.sys, 'stdout', io.StringIO()):
             self.assertEqual(cli.handle_unset(plane, ['remote-service', 'web']), 0)
-        remove.assert_called_once_with(plane, 'web', root='/fixture', server_reachable=False)
+        remove.assert_called_once_with(plane, 'web', root='/fixture', server_reachable=False,
+                                       expected_definition=SERVICE_DEFINITION)  # what the question showed
 
     def test_nonterminal_set_preserves_normal_result_output(self):
         import drlink_v24_cli as cli
-        error_output = io.StringIO(); result_output = io.StringIO(); plane = mock.Mock(root='/fixture')
+        error_output = io.StringIO(); result_output = io.StringIO(); plane = legacy_service_plane()
         view = {'name': 'web', 'destination': 'this-host', 'service': 'http',
                 'status': 'DISABLED', 'endpoint': '203.0.113.1:6000'}
         with mock.patch.object(cli, '_require_agent'), \

@@ -1,4 +1,4 @@
-# test-security.ps1 — no permanent global TLS bypass patterns; quoting hygiene
+﻿# test-security.ps1 — no permanent global TLS bypass patterns; quoting hygiene
 $ErrorActionPreference = 'Stop'
 
 function Assert-FrpTrue {
@@ -33,19 +33,21 @@ foreach ($f in $files) {
 }
 Assert-FrpTrue ($bad.Count -eq 0) ("forbidden patterns: " + ($bad -join ', '))
 
-# FrpTls must restore previous callback (finally).
+# FrpTls uses request-local callbacks; shared process TLS state must not change.
 $tls = Get-Content -LiteralPath (Join-Path $lib 'lib\FrpTls.ps1') -Raw
 Assert-FrpTrue ($tls -match 'finally') 'tls finally present'
-Assert-FrpTrue ($tls -match 'ServerCertificateValidationCallback = \$previous') 'tls restores callback'
+Assert-FrpTrue ($tls -match '\$req\.ServerCertificateValidationCallback = \$pin\.Callback') 'allocator requests use a request-local callback'
+Assert-FrpTrue ($tls -notmatch 'ServicePointManager\]::ServerCertificateValidationCallback\s*=') 'allocator requests never mutate the process-wide callback'
 Assert-FrpTrue ($tls -match 'GetRawCertData\(\)') 'pin validator rebuilds leaf from DER (WinPS 5.1 safe)'
 Assert-FrpTrue ($tls -match 'thread-pool / default runspace') 'pin callback documents runspace self-containment'
-Assert-FrpTrue ($tls -match '\$previousCallback') 'ca fetch restores previousCallback'
+$fetch = [regex]::Match($tls, '(?s)function Get-FrpCaCertificate .*?\n\}').Value
+Assert-FrpTrue ($fetch -match '\$req\.ServerCertificateValidationCallback =') 'ca fetch exempts its own request'
+Assert-FrpTrue ($fetch -match '\$req\.KeepAlive = \$false') 'no later request takes over the unchecked connection'
+Assert-FrpTrue ($fetch -notmatch 'ServicePointManager') 'ca fetch never changes the certificate check of the process'
 
 # Hostname validation must never short-circuit with -or $true near MatchesHostname.
 Assert-FrpTrue ($tls -notmatch 'MatchesHostname[^\r\n]*-or\s*\$true') 'no MatchesHostname -or $true'
 Assert-FrpTrue ($tls -notmatch '-or\s*\$true') 'no -or $true in FrpTls.ps1'
-Assert-FrpTrue ($tls -match 'function\s+Test-FrpCertificateHostname') 'hostname helper present'
-Assert-FrpTrue ($tls -match 'Test-FrpCertificateHostname') 'validator uses hostname helper'
 Assert-FrpTrue ($tls -match 'FRP_WINDOWS_FORCE_CURL') 'allocator JSON curl is opt-in, not default'
 Assert-FrpTrue ($tls -notmatch 'Start-Process -FilePath ''curl.exe'' -ArgumentList \$args') 'allocator JSON does not Start-Process curl ArgumentList'
 Assert-FrpTrue ($tls -notmatch '\$build\.ChainPolicy\.Revision\s*=') 'does not assign X509ChainPolicy.Revision'

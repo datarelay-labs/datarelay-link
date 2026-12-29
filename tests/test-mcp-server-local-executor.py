@@ -2,6 +2,7 @@
 """Server-local MCP worker contract and privilege-boundary regressions."""
 from __future__ import annotations
 
+import errno
 import os
 import json
 import shutil
@@ -76,23 +77,29 @@ class ServerLocalWorkerTests(unittest.TestCase):
     def test_fail_closed_paths_symlink_special_and_secrets(self):
         (self.path / "good.txt").write_text("good")
         (self.path / "redirect").symlink_to(self.path)
-        out = Path(self.base).parent / "nonexistent-outside-file"
-        for path in (
-            self.path / "redirect" / "good.txt",
-            self.path / ".ssh" / "id_rsa",
-            self.path / ".git" / "config",
-            self.path / ".env",
-            self.path / "private.pem",
-            self.path / "nested" / ".." / "good.txt",
-            out,
+        outside = tempfile.NamedTemporaryFile(prefix="drlink-outside-")
+        self.addCleanup(outside.close)
+        # Every file exists: only the rule that names its cause can refuse it.
+        secrets = [self.path / name for name in (".ssh/id_rsa", ".git/config", ".env", "private.pem")]
+        for path in secrets:
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("secret")
+        for path, reason in (
+            *((path, "Protected or sensitive") for path in secrets),
+            (self.path / "nested" / ".." / "good.txt", "non-traversing"),
+            (outside.name, "outside server-local allowed roots"),
         ):
-            with self.assertRaises((ExecutorDenied, OSError), msg=str(path)):
-                self.run_worker("read_file", path=str(path))
-        with self.assertRaises((ExecutorDenied, OSError)):
-            self.run_worker("write_file", path=str(self.path / "redirect" / "escape.txt"), content="x")
-        with self.assertRaises((ExecutorDenied, OSError)):
-            self.run_worker("delete_file", path=str(self.path / "redirect" / "good.txt"))
+            for action, extra in (("read_file", {}), ("write_file", {"content": "x"}), ("delete_file", {})):
+                with self.subTest(path=str(path), action=action), self.assertRaisesRegex(ExecutorDenied, "(?i)" + reason):
+                    self.run_worker(action, path=str(path), **extra)
+        for action, name, extra in (("read_file", "good.txt", {}), ("write_file", "escape.txt", {"content": "x"}),
+                                    ("delete_file", "good.txt", {})):
+            with self.subTest(action=action), self.assertRaises(OSError) as refused:  # the open itself follows no link
+                self.run_worker(action, path=str(self.path / "redirect" / name), **extra)
+            self.assertIn(refused.exception.errno, (errno.ELOOP, errno.ENOTDIR))
         self.assertEqual((self.path / "good.txt").read_text(), "good")
+        self.assertEqual({path.read_text() for path in secrets}, {"secret"})
+        self.assertTrue(Path(outside.name).exists())
 
     def test_read_only_git_argv_strict(self):
         subprocess.run(["git", "init", "-q", self.base], check=True, capture_output=True)

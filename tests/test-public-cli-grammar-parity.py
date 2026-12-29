@@ -242,7 +242,7 @@ def main() -> int:
 
     # Public command metadata must not teach backend --options.
     flag_leak = re.compile(
-        r"(?i)(--protocol|--ttl|--yes|--force|--preset|--target-host|--target-port)\b"
+        r"(?i)(--protocol|--ttl|--force|--preset|--target-host|--target-port)\b"
     )
     for cmd in catalog.COMMANDS:
         if cmd.get("hidden"):

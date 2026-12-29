@@ -1,4 +1,4 @@
-# test-ca-pinning.ps1 — unit-level helpers
+﻿# test-ca-pinning.ps1 — unit-level helpers
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot '_import.ps1')
 try {
@@ -16,12 +16,10 @@ try {
         Assert-FrpTrue ($_.Exception.Message -match 'https') 'http rejected'
     }
 
-    try {
-        Normalize-FrpCaSha256 -Value 'deadbeef' | Out-Null
-        throw 'expected short fingerprint reject'
-    } catch {
-        Assert-FrpTrue ($_.Exception.Message -match 'fingerprint') 'short fp rejected'
-    }
+    $shortRejected = $false
+    try { Normalize-FrpCaSha256 -Value 'deadbeef' | Out-Null }
+    catch { $shortRejected = $_.Exception.Message -match 'fingerprint' }
+    Assert-FrpTrue $shortRejected 'short fp rejected'
 
     # Genuine X.509 pin + atomic replacement under the lifecycle lock.
     # The separate source-provenance test covers the real qualification
@@ -114,6 +112,21 @@ try {
             }
         }
         Write-FrpTestPass 'windows-orphan-ca-residue (10 cases)'
+
+        # What an earlier version stored: the checked certificate and another one behind it.
+        $strange = $req.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(3))
+        Save-FrpCaCertificate -Certificate $strange -Path $scratch
+        Save-FrpCaCertificate -Certificate $cert -Path $ca
+        [IO.File]::AppendAllText($ca, [IO.File]::ReadAllText($scratch))
+        Remove-Item -LiteralPath $scratch -Force
+        $strange.Dispose()
+        Assert-FrpEqual 2 (Get-FrpCaCertificateCount) 'two certificates before the update'
+        Assert-FrpTrue (Repair-FrpAllocatorCaFile) 'the update reduces the CA file'
+        Assert-FrpEqual 1 (Get-FrpCaCertificateCount) 'one certificate after the update'
+        $observed = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ca)
+        try { Assert-FrpEqual $pin (Get-FrpCertificateDerSha256 -Certificate $observed) 'the checked certificate stays' }
+        finally { $observed.Dispose() }
+        Assert-FrpTrue (-not (Repair-FrpAllocatorCaFile)) 'nothing to do the second time'
     } finally {
         Exit-FrpClientLock
         Remove-Item -LiteralPath $incoming -Force

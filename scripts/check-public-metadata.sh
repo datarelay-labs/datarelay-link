@@ -17,6 +17,7 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 python3 - "$ROOT" <<'PY'
+import ipaddress
 import os
 import re
 import sys
@@ -28,15 +29,22 @@ root = Path(sys.argv[1])
 HARD_GLOBS = (
     "docs/**/*.md",
     "README.md",
+    "README.ko.md",
     "GITHUB_SETUP.md",
     "CHANGELOG.md",
     "packaging/**/*",
     "dist/**/*",
+    "native/**/*",
+    "examples/**/*",
+    "schemas/**/*",
 )
 
 # Operational / test paths: scan for unexpected live metadata, but allow
 # explicit lab fixtures declared via environment or known placeholder nets.
 SOFT_GLOBS = (
+    "AGENTS.md",
+    ".engineering/**/*",
+    "experiments/**/*",
     "tests/**/*.{sh,py,ps1,json,yml,yaml}",
     "scripts/**/*.{sh,py}",
     "*.sh",
@@ -68,11 +76,34 @@ LAB_ALLOW_IPV4 = {
 TEST_ONLY_LAB_IPV4 = {
     "221.139.249.113",  # established Real E2E server fixture (env-overridable)
     "221.139.249.114",
+    "221.139.249.108",  # native proxy lane of the harness
+    "221.139.249.112",  # the server that the harness refuses to touch
     # The retired .110 lab address remains forbidden by secret-scan and must
     # never appear as a literal anywhere in the tracked tree.
 }
 
+# Tests of address checks need addresses that count as public. These belong to nobody here:
+# public resolvers, example.com, and the placeholder that everyone uses.
+TEST_ONLY_EXAMPLES = tuple(ipaddress.ip_network(n) for n in (
+    "8.8.4.4/32", "8.8.8.0/24", "1.1.1.1/32", "9.9.9.9/32", "1.2.3.4/32",
+    "93.184.215.0/24", "93.184.216.0/23", "2606:2800:220:1::/64",
+))
+# Data of the Rust unit tests of the source check: compiled into no shipped program. They also need the
+# addresses just outside a documentation range (192.0.3.x) and the IPv4 reading of 2001:db8:: (32.1.13.184).
+RUST_TEST_DATA = ("native/drlink-egress/src/router_tests.rs", "native/drlink-egress/src/router_source_cases.json")
+RUST_TEST_EXAMPLES = tuple(ipaddress.ip_network(n) for n in ("192.0.3.0/32", "192.0.3.9/32", "32.1.13.184/32"))
+SPECIAL_NETS = tuple(ipaddress.ip_network(n) for n in ("100.64.0.0/10", "198.18.0.0/15", "192.0.0.0/24"))
+
+
+def is_test_example(rel: str, ip) -> bool:
+    if rel in RUST_TEST_DATA:
+        return any(ip in net for net in TEST_ONLY_EXAMPLES + RUST_TEST_EXAMPLES)
+    return rel.startswith("tests/") and any(ip in net for net in TEST_ONLY_EXAMPLES)
+
+
 def is_doc_or_nonpublic(ip: str) -> bool:
+    if any(ipaddress.ip_address(ip) in net for net in SPECIAL_NETS):
+        return True
     parts = [int(x) for x in ip.split(".")]
     a, b = parts[0], parts[1]
     if ip.startswith("192.0.2.") or ip.startswith("198.51.100.") or ip.startswith("203.0.113."):
@@ -93,8 +124,11 @@ def is_doc_or_nonpublic(ip: str) -> bool:
         return True
     return False
 
+# A dotted-decimal token with more than four components (X.509/ASN.1 OIDs such as
+# 1.3.6.1.5.5.7.3.2) is not an IPv4 address, so a four-component window inside it
+# is not matched: no adjacent "digit." before or ".digit" after the candidate.
 ipv4_re = re.compile(
-    r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\b"
+    r"(?<![\d.])\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\b(?!\.\d)"
 )
 # IPv6 literals (compressed or full). Exclude pure hex without colons.
 ipv6_re = re.compile(
@@ -116,7 +150,13 @@ def expand(patterns):
     out = []
     for pat in patterns:
         if "*" in pat or "?" in pat or "[" in pat:
-            out.extend(sorted(root.glob(pat)))
+            # Path.glob does not know {a,b}. A pattern without any file would be a check that never runs.
+            head, brace, rest = pat.partition("{")
+            names, _, tail = rest.partition("}")
+            found = [p for name in (names.split(",") if brace else [""]) for p in root.glob(head + name + tail)]
+            if not found:
+                raise SystemExit("PUBLIC_METADATA_SCAN=FAIL no file matches %s" % pat)
+            out.extend(sorted(found))
         else:
             p = root / pat
             if p.is_file():
@@ -133,13 +173,25 @@ def classify_path(path: Path) -> str:
         return "soft"
     return "soft"
 
+def ignored_by_git():
+    """What git ignores is never published: build output, for one. Tracked files and new files are not in it."""
+    import subprocess
+    try:
+        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--others", "--ignored", "--exclude-standard"],
+                             capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return set()     # no git tree, so every file is checked
+    return {root / os.fsdecode(name) for name in out.split(b"\0") if name}
+
+
+ignored = ignored_by_git()
 targets = []
 seen = set()
 for path in expand(HARD_GLOBS) + expand(SOFT_GLOBS):
-    if not path.is_file():
+    if not path.is_file() or path in ignored:
         continue
-    if any(part in SKIP_DIR_NAMES for part in path.parts):
-        continue
+    if any(part in SKIP_DIR_NAMES for part in path.parts) or path == root / "scripts/check-public-metadata.sh":
+        continue        # this file lists what is allowed
     # Skip generated binary-ish or large checksums noise where needed
     if path.suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".gz", ".tgz", ".zip"}:
         continue
@@ -173,7 +225,10 @@ for path in targets:
     bucket = classify_path(path)
     for m in ipv4_re.finditer(text):
         ip = m.group(0)
-        if is_doc_or_nonpublic(ip):
+        try:
+            if is_doc_or_nonpublic(ip) or is_test_example(rel, ipaddress.ip_address(ip)):
+                continue
+        except ValueError:      # 01.2.3.4 is no address
             continue
         if ip in LAB_ALLOW_IPV4:
             live_ip_lab.append(f"{rel}:{ip}")
@@ -191,8 +246,11 @@ for path in targets:
         lit = m.group(0)
         if any(lit.lower().startswith(p) or lit.lower() == p.rstrip(":") for p in DOC_IPV6_PREFIXES):
             continue
-        # Ignore git SHAs mistaken via loose pattern by requiring >=2 colons.
-        if lit.count(":") < 2:
+        try:
+            address = ipaddress.ip_address(lit)
+        except ValueError:      # a time, an owner:group:mode, a fragment
+            continue
+        if not address.is_global or address.is_reserved or is_test_example(rel, address):
             continue
         ipv6_publicish.append(f"{rel}:{lit}")
     if bucket == "hard":

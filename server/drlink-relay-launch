@@ -1,0 +1,14 @@
+#!/bin/sh
+# Selects the relay built for this machine.
+set -eu
+root=/usr/local/lib/drlink
+case "$(uname -m)" in
+  x86_64) target=x86_64-unknown-linux-gnu ;;
+  aarch64|arm64) target=aarch64-unknown-linux-gnu ;;
+  *) echo "ERROR: unsupported web relay architecture" >&2; exit 1 ;;
+esac
+exec "$root/native/$target/drlink-relay" \
+  --inner-tls /run/drlink-frontend/web/web-tls.sock \
+  --publisher-uids "$(id -u drlink-web-authority)" \
+  --frontend-uids "$(id -u drlink-frontend)" \
+  --access-log /var/log/drlink-web/connections.jsonl

@@ -84,7 +84,7 @@ def seed_tree(root: Path, retention_days: int | None) -> None:
         cfg["enrollment_retention_days"] = retention_days
     (root / "etc/drlink/config.json").write_text(json.dumps(cfg) + "\n", encoding="utf-8")
     (root / "etc/drlink/version").write_text(
-        "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=dev\nSOURCE_REF=test\n",
+        "PROJECT_VERSION=2.4.0\nFRP_VERSION=0.72.1\nRELEASE_CHANNEL=dev\nSOURCE_REF=test\n",
         encoding="utf-8",
     )
     (root / "etc/frp/frps.toml").write_text("bindPort = 443\n", encoding="utf-8")
@@ -281,7 +281,7 @@ def test_module_never_substitutes_a_retention_default(tmp: Path) -> None:
         "'frp_port_allocator', sys.argv[1] + '/server/frp-port-allocator.py')\n"
         "alloc = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(alloc)\n"
-        "alloc.issue_bootstrap_ticket(sys.argv[2], sys.argv[3], [], 600, 'no-cfg')\n"
+        "alloc.issue_bootstrap_ticket(sys.argv[2], sys.argv[3], [], 600, 'no-cfg', entry_platform='linux')\n"
     )
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"

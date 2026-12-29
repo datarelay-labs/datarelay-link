@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_v24 as v24  # noqa: E402
+import drlink_v24_wizard  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 from drlink_v24_wizard import (  # noqa: E402
     ScriptedIO,
@@ -125,6 +126,33 @@ class ManagedRemoteServiceWizardTests(unittest.TestCase):
         rc, text = _run(self.plane, ["this-host", "6", "one-rev", "1", "8082", "y", "none", "1"])
         self.assertEqual(rc, 0, text)
         self.assertEqual(self.plane.current_revision(), rev + 1)
+
+    def test_fqdn_to_port_move_rechecks_reviewed_state_before_finish(self):
+        import drlink_web_publication as publication
+        import drlink_v24_cli as cli
+        both = {"to": "port", "state": "BOTH", "hostname": "portal.example.test", "port": 62443,
+                "id": "move-1", "name": "portal", "problem": ""}
+        with mock.patch.object(publication, "move_state", side_effect=[None, both]), \
+                mock.patch.object(publication, "start_move_to_port", return_value={"state": "OPENING"}), \
+                mock.patch.object(publication, "finish_move", return_value={"state": "FINISHED"}) as finish, \
+                mock.patch.object(cli, "_sync_web"):
+            rc = drlink_v24_wizard._move_publication_to_port(self.plane, ScriptedIO(["Check status", "Finish: keep the Port and release the hostname"]),
+                                           self.plane.require_client(MACHINE), "portal")
+        self.assertEqual(rc, 0)
+        self.assertEqual(finish.call_args.kwargs["reviewed"], both)
+
+    def test_fqdn_to_port_move_can_cancel_and_keep_the_hostname(self):
+        import drlink_web_publication as publication
+        import drlink_v24_cli as cli
+        opening = {"to": "port", "state": "OPENING", "hostname": "portal.example.test", "port": None,
+                   "id": "move-1", "name": "portal", "problem": "Agent is opening it"}
+        with mock.patch.object(publication, "move_state", return_value=opening), \
+                mock.patch.object(publication, "cancel_move", return_value={"state": "CANCELLED"}) as cancel, \
+                mock.patch.object(cli, "_sync_web"):
+            rc = drlink_v24_wizard._move_publication_to_port(self.plane, ScriptedIO(["Cancel move; keep hostname"]),
+                                           self.plane.require_client(MACHINE), "portal")
+        self.assertEqual(rc, 0)
+        self.assertEqual(cancel.call_args.kwargs["reviewed"], opening)
 
     def test_invalid_managed_public_hostname_is_rejected_before_review(self):
         with mock.patch.object(v24, "managed_request_capabilities", return_value=["hostname_v1"]):

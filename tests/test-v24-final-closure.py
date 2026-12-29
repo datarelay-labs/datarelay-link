@@ -23,6 +23,7 @@ from drlink_v24_bundle import (
     prepare_v24_plan,
 )
 import drlink_mgmt_sync as mgmt
+import product_fixtures  # noqa: E402,F401
 import frp_cli_catalog as catalog
 
 
@@ -132,8 +133,9 @@ class PublicGrammarClosure(unittest.TestCase):
             "permission",
             "read-only",
         )
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("AI Access Test", r.stdout)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("AI Identity 'ai' was not found", r.stderr)
+        self.assertIn("show ai-identities", r.stderr)
 
     def test_SYSTEM_UPDATE_AND_INFO_CANONICAL_PATHS(self):
         import frp_ctl_grammar as grammar

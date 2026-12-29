@@ -20,6 +20,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,7 +39,8 @@ def _is_ip_literal(value):
 MAX_HEADER = 16 * 1024
 CONNECT_TIMEOUT = 10.0
 RELAY_IDLE_TIMEOUT = 120.0
-_AUTHORITY_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):([0-9]{1,5})$")
+_AUTHORITY_RE = re.compile(
+    r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]{2,45}\]):([0-9]{1,5})$")
 _PROXY_HOST_RE = re.compile(
     r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
     r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
@@ -47,6 +49,24 @@ _PROXY_HOST_RE = re.compile(
 
 class TransportError(Exception):
     pass
+
+
+def _is_ipv6(host):
+    try:
+        return ipaddress.ip_address(host).version == 6
+    except ValueError:
+        return False
+
+
+def _url_host(host):
+    return "[%s]" % host if _is_ipv6(host) else host
+
+
+def _same_host(one, other):
+    def plain(host):
+        host = str(host).lower().rstrip(".")
+        return str(ipaddress.ip_address(host)) if _is_ip_literal(host) else host
+    return plain(one) == plain(other)
 
 
 class ProxyConfigError(ValueError):
@@ -106,10 +126,10 @@ def parse_proxy_url(text):
 
 def load_customer_proxy(root=None):
     base = Path(root) if root else Path("/")
-    candidates = [base / "etc/frp/agent-proxy.json", base / "etc/drlink/agent-proxy.json"]
+    # The last one is the state directory of the macOS Agent.
+    candidates = [base / directory / "agent-proxy.json"
+                  for directory in ("etc/frp", "etc/drlink", "Library/Application Support/drlink")]
     try:
-        for directory in (base / "Library/Application Support/DataRelayLink",):
-            candidates.append(directory / "agent-proxy.json")
         path = next((p for p in candidates if os.path.lexists(str(p))), None)
         if path is None:
             return None
@@ -147,6 +167,10 @@ def parse_authority(value, allow_ip=False):
     port = int(match.group(2))
     if port < 1 or port > 65535 or ".." in host or host.endswith("."):
         raise TransportError("package manager requested an invalid CONNECT target")
+    if host.startswith("["):
+        host = host[1:-1]
+        if not _is_ipv6(host):
+            raise TransportError("package manager requested an invalid CONNECT target")
     if not allow_ip:
         if _is_ip_literal(host):
             raise TransportError("package manager CONNECT target must be an approved FQDN")
@@ -245,7 +269,7 @@ def validate_config(config):
     if not isinstance(config, dict):
         raise TransportError("install transport configuration is invalid")
     host = str(config.get("server_host") or "").strip().lower()
-    if not host or any(c in host for c in "/:@?# \t\r\n"):
+    if not host or not _is_ipv6(host) and any(c in host for c in "/:@?# \t\r\n"):
         raise TransportError("DRLink management host is invalid")
     try:
         port = int(config.get("server_port"))
@@ -270,7 +294,8 @@ def validate_config(config):
             proxy_port = int(proxy.get("port"))
         except (TypeError, ValueError):
             proxy_port = 0
-        if not proxy_host or any(c in proxy_host for c in "/:@?# \t\r\n") or not 1 <= proxy_port <= 65535:
+        if not proxy_host or not _is_ipv6(proxy_host) and any(c in proxy_host for c in "/:@?# \t\r\n") or \
+                not 1 <= proxy_port <= 65535:
             raise TransportError("customer proxy endpoint is invalid")
         if ("username" in proxy) != ("password" in proxy):
             raise TransportError("customer proxy credentials are incomplete")
@@ -283,7 +308,7 @@ def _connect_management(config):
         sock = socket.create_connection(
             (proxy["host"], int(proxy["port"])), timeout=CONNECT_TIMEOUT
         )
-        authority = "%s:%d" % (config["server_host"], int(config["server_port"]))
+        authority = "%s:%d" % (_url_host(config["server_host"]), int(config["server_port"]))
         request = [
             "CONNECT %s HTTP/1.1" % authority,
             "Host: %s" % authority,
@@ -323,7 +348,7 @@ def _server_connect(config, target):
         "X-DRLink-Install-Target: %s\r\n"
         "Proxy-Authorization: Basic %s\r\n"
         "Connection: Upgrade\r\nUpgrade: drlink-install/1\r\n\r\n"
-        % (config["server_host"], authority, credential)
+        % (_url_host(config["server_host"]), authority, credential)
     )
     try:
         tls.sendall(request.encode("ascii"))
@@ -343,8 +368,7 @@ def _server_connect(config, target):
 
 def _management_tunnel_connect(config, target):
     host, port = target
-    if host.lower().rstrip(".") != str(config["server_host"]).lower().rstrip(".") or \
-            int(port) != int(config["server_port"]):
+    if not _same_host(host, config["server_host"]) or int(port) != int(config["server_port"]):
         raise TransportError("management-only transport refused a non-Server destination")
     proxy = config.get("customer_proxy")
     if not proxy:
@@ -352,7 +376,7 @@ def _management_tunnel_connect(config, target):
     sock = socket.create_connection(
         (proxy["host"], int(proxy["port"])), timeout=CONNECT_TIMEOUT
     )
-    authority = "%s:%d" % (host, port)
+    authority = "%s:%d" % (_url_host(host), port)
     request = [
         "CONNECT %s HTTP/1.1" % authority,
         "Host: %s" % authority,
@@ -455,6 +479,58 @@ def process_environment(base=None):
     return env
 
 
+YUM_REPOSITORIES = "/etc/yum.repos.d"
+YUM_MORE_REPOSITORIES = ("/etc/yum/repos.d", "/etc/distro.repos.d", "/usr/share/dnf5/repos.d")
+# The list of mirrors that a distribution enables -> its own origin. The list names servers all over
+# the world, which no Server can allow in advance; the origin has the same packages, signed the same.
+OFFICIAL_ORIGINS = {
+    "mirrors.rockylinux.org": "dl.rockylinux.org",
+    "mirrors.almalinux.org": "repo.almalinux.org",
+    "mirrors.fedoraproject.org": "dl.fedoraproject.org",
+}
+
+
+def _with_official_origins(text):
+    """One .repo file; every section that uses an official list of mirrors reads the origin instead."""
+    sections = re.split(r"(?m)^(?=\s*\[)", text)
+    for index, section in enumerate(sections):
+        mirrors = re.search(r"(?mi)^[ \t]*(?:mirrorlist|metalink)[ \t]*=[ \t]*https?://([^/\s:]+)", section)
+        origin = OFFICIAL_ORIGINS.get(mirrors.group(1).lower()) if mirrors else None
+        # The distributions leave the address of the origin in the file, as a comment.
+        base = re.search(r"(?mi)^[ \t]*#[ \t]*baseurl[ \t]*=[ \t]*https?://([^/\s:]+)(/\S*)", section)
+        if (origin is None or base is None or base.group(1).lower() not in (origin, "download.example")
+                or re.search(r"(?mi)^[ \t]*baseurl[ \t]*=", section)):
+            continue
+        section = re.sub(r"(?mi)^(?=[ \t]*(?:mirrorlist|metalink)[ \t]*=)", "#", section)
+        sections[index] = section.rstrip("\n") + "\nbaseurl=https://%s%s\n\n" % (origin, base.group(2))
+    return "".join(sections)
+
+
+def official_repositories(directory, source=None):
+    """Fill ``directory`` with the repositories for one run; the setting that uses it, or [].
+
+    The files of the host stay as they are. A host whose own files name no official list of mirrors
+    (its own mirror, a satellite, a subscription) is not changed at all.
+    """
+    changed = False
+    source = YUM_REPOSITORIES if source is None else source
+    try:
+        names = sorted(name for name in os.listdir(source) if name.endswith(".repo"))
+        for name in names:
+            with open(os.path.join(source, name), "r", encoding="utf-8") as stream:
+                text = stream.read()
+            new = _with_official_origins(text)
+            changed = changed or new != text
+            with open(os.path.join(directory, name), "w", encoding="utf-8") as stream:
+                stream.write(new)
+    except (OSError, UnicodeError) as exc:
+        _LOG.warning("the package repositories of this host are used as they are (%s)", type(exc).__name__)
+        return []
+    if not changed:
+        return []
+    return ["--setopt=reposdir=" + ",".join([directory] + [p for p in YUM_MORE_REPOSITORIES if os.path.isdir(p)])]
+
+
 def scoped_command(command, endpoint):
     """Force supported package managers to use this process's loopback relay."""
     args = list(command)
@@ -507,7 +583,11 @@ def main(argv=None):
     env.update({"http_proxy": endpoint, "https_proxy": endpoint,
                 "HTTP_PROXY": endpoint, "HTTPS_PROXY": endpoint})
     try:
-        return subprocess.call(scoped_command(command, endpoint), env=env)
+        scoped = scoped_command(command, endpoint)
+        with tempfile.TemporaryDirectory(prefix="drlink-repositories-") as directory:
+            if os.path.basename(scoped[0]).lower() in ("dnf", "yum"):
+                scoped[1:1] = official_repositories(directory)
+            return subprocess.call(scoped, env=env)
     finally:
         server.shutdown()
         server.server_close()

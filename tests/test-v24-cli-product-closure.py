@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_db import ControlPlaneError
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_control_cli as cli
 import drlink_v24 as v24
 from drlink_v24_bundle import apply_v24_plan, prepare_v24_plan
@@ -245,87 +247,6 @@ class AIIdentityOAuth(unittest.TestCase):
         ):
             os.environ.pop(k, None)
 
-    def _external_approve(self, session: dict, principal_name: str = "claude") -> str:
-        """TEST-only external authorization-server actor."""
-        # Immediate code delivery (not the production browser-continue path).
-        approved = self.plane.approve_oauth_pending(
-            session["pending_id"],
-            principal_name=principal_name,
-            retain_for_browser=False,
-        )
-        return approved["code"]
-
-    def test_authorization_code_without_external_approval_not_verified(self):
-        self.plane.set_ai_principal("claude", enabled=True)
-        with self.assertRaises(ControlPlaneError):
-            ai_id.verify_authorization_code(self.plane, "claude")
-        row = self.plane.get_principal("claude")
-        self.assertNotEqual(str(row["credential_status"]).lower(), "verified")
-
-    def test_authorization_code_success_with_external_approval(self):
-        self.plane.set_ai_principal("claude", enabled=True)
-        session = ai_id.begin_authorization_code(self.plane, "claude")
-        code = self._external_approve(session, "claude")
-        result = ai_id.verify_authorization_code(
-            self.plane,
-            "claude",
-            authorization_code=code,
-            code_verifier=session["verifier"],
-            state=session["state"],
-            redirect_uri=session["redirect_uri"],
-            resource=session["resource"],
-        )
-        self.assertEqual(result["auth"], "VERIFIED")
-        row = self.plane.get_principal("claude")
-        self.assertEqual(str(row["credential_status"]).lower(), "verified")
-        dumped = str(result)
-        self.assertNotIn("drauth_", dumped)
-        self.assertNotIn("drc_", dumped)
-
-    def test_authorization_code_wrong_pkce_fails(self):
-        self.plane.set_ai_principal("claude", enabled=True)
-        session = ai_id.begin_authorization_code(self.plane, "claude")
-        code = self._external_approve(session, "claude")
-        with self.assertRaises(ControlPlaneError):
-            ai_id.verify_authorization_code(
-                self.plane,
-                "claude",
-                authorization_code=code,
-                code_verifier="wrong-verifier-value-not-pkce",
-                redirect_uri=session["redirect_uri"],
-                resource=session["resource"],
-            )
-
-    def test_authorization_code_replay_fails(self):
-        self.plane.set_ai_principal("claude", enabled=True)
-        session = ai_id.begin_authorization_code(self.plane, "claude")
-        code = self._external_approve(session, "claude")
-        ai_id.verify_authorization_code(
-            self.plane,
-            "claude",
-            authorization_code=code,
-            code_verifier=session["verifier"],
-            redirect_uri=session["redirect_uri"],
-            resource=session["resource"],
-        )
-        with self.assertRaises(ControlPlaneError):
-            ai_id.verify_authorization_code(
-                self.plane,
-                "claude",
-                authorization_code=code,
-                code_verifier=session["verifier"],
-                redirect_uri=session["redirect_uri"],
-                resource=session["resource"],
-            )
-
-    def test_authorization_code_failure(self):
-        self.plane.set_ai_principal("claude", enabled=True)
-        with self.assertRaises(ControlPlaneError) as ctx:
-            ai_id.verify_authorization_code(self.plane, "claude", force_fail=True)
-        self.assertIn("verification failed", str(ctx.exception).lower())
-        row = self.plane.get_principal("claude")
-        self.assertNotEqual(str(row["credential_status"]).lower(), "verified")
-
     def test_client_credentials_without_secret_not_verified(self):
         self.plane.set_ai_principal("custom-ai", enabled=True)
         with self.assertRaises(ControlPlaneError):
@@ -408,16 +329,8 @@ class AIIdentityOAuth(unittest.TestCase):
                 oneshot=True,
             )
         self.assertIn("VERIFIED", str(ctx.exception))
-        session = ai_id.begin_authorization_code(self.plane, "claude")
-        code = self._external_approve(session, "claude")
-        ai_id.verify_authorization_code(
-            self.plane,
-            "claude",
-            authorization_code=code,
-            code_verifier=session["verifier"],
-            redirect_uri=session["redirect_uri"],
-            resource=session["resource"],
-        )
+        ai_id.verify_client_credentials(
+            self.plane, "claude", client_secret=self.plane.rotate_ai_credential("claude")["token"])
         v24.set_ai_access_rule(
             self.plane,
             "r1",
@@ -811,6 +724,87 @@ class PublicCliDispatch(unittest.TestCase):
         self.plane.close()
         for k in ("DRLINK_CONFIRM", "DRLINK_SKIP_ACTIVATION"):
             os.environ.pop(k, None)
+
+    def test_wildcard_remove_without_configured_provider_is_noop(self):
+        with mock.patch.object(cli.mcp_tls, "wildcard_status", return_value={"provider": None}), \
+             mock.patch.object(cli, "_confirm_from_stdin") as confirm, \
+             redirect_stdout(io.StringIO()) as output:
+            result = cli._wildcard_certificate(self.plane, ["remove"])
+        self.assertEqual(result, 0)
+        self.assertIn("No DNS provider is configured", output.getvalue())
+        confirm.assert_not_called()
+
+    def test_uninstalled_host_answers_context_help_locally(self):
+        import drlink_cli
+        with redirect_stdout(io.StringIO()) as output:
+            result = drlink_cli.answer(None, {"status": "ok", "action": "context_help", "message": "Commands"})
+        self.assertEqual(result, 0)
+        self.assertIn("Commands", output.getvalue())
+        with tempfile.TemporaryDirectory(prefix="drlink-uninstalled-") as root:
+            env = dict(os.environ, FRP_DEPLOY_TEST_ROOT=root)
+            env.pop("DRLINK_TEST_ROOT", None)
+            for words, code in ((["system", "version"], 0), (["show", "status"], 1), (["menu"], 1)):
+                proc = subprocess.run([str(ROOT / "tools/frpctl"), *words], env=env, stdin=subprocess.DEVNULL,
+                                      text=True, capture_output=True, timeout=60)
+                said = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, code, said)
+                self.assertIn("no completed DRLink installation", said)
+                self.assertIn("system diagnostics", said)
+                self.assertNotIn("Run this command on the DRLink Server", said)
+
+    def test_certificate_revoke_resolves_hostname_before_change(self):
+        scope = "a" * 64
+        revision = "b" * 64
+        record = {"scope_id": scope, "sans": ["web.example.com"], "revision": revision,
+                  "fingerprint_sha256": "fixture", "state": "active"}
+        with mock.patch.object(cli.mcp_tls, "remote_service_certificate_status", return_value=[record]), \
+             mock.patch.object(cli.mcp_tls, "change_remote_service_certificate", return_value=record) as change, \
+             mock.patch.object(cli, "_confirm_from_stdin", return_value=True), \
+             mock.patch.object(cli, "_serve_certificates"), \
+             mock.patch.object(cli.mcp_tls, "_audit"), \
+             redirect_stdout(io.StringIO()):
+            result = cli._remote_service_certificate(self.plane, ["revoke", "web.example.com", revision])
+        self.assertEqual(result, 0)
+        change.assert_called_once_with(self.tmp, scope=scope, revision=revision, operation="revoke")
+
+    def test_mcp_wizard_review_uses_configured_public_port(self):
+        import drlink_mcp_tls as tls
+        from drlink_v24_wizard import ScriptedIO
+        reviewed = []
+        def capture(_io, _session, lines):
+            reviewed.extend(lines)
+            return "cancel"
+        with mock.patch.object(tls, "require_public_frontend"), \
+             mock.patch.object(tls, "status_view", return_value={"frontend_available": False}), \
+             mock.patch.object(tls, "load_state", return_value={}), \
+             mock.patch.object(tls, "mcp_url", return_value="https://mcp.example.com:8443/mcp"), \
+             mock.patch("drlink_v24_wizard._ask_text", return_value="mcp.example.com"), \
+             mock.patch("drlink_v24_wizard._ask_choice", return_value="Automatic public certificate"), \
+             mock.patch("drlink_v24_wizard._review_menu", side_effect=capture):
+            result = cli._guide_mcp_server(self.plane, io=ScriptedIO([]))
+        self.assertEqual(result, 0)
+        self.assertIn("AI clients will use: https://mcp.example.com:8443/mcp", reviewed)
+
+    def test_certificate_status_uses_human_view_in_terminal(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        output = Terminal()
+        with mock.patch.object(cli.mcp_tls, "remote_service_certificate_status", return_value=[{"hostname": "web.example.com", "state": "VALID"}]), \
+             mock.patch.object(cli, "_certificates_in_use", side_effect=lambda _p, rows: rows), \
+             mock.patch.object(cli.mcp_tls, "wildcard_status", return_value={"name": None, "state": "not configured", "detail": "", "provider": {}, "certificate": {}}), \
+             mock.patch.object(cli.mcp_tls, "remote_service_origin_trust_status", return_value=[]), \
+             redirect_stdout(output):
+            self.assertEqual(cli._remote_service_certificate(self.plane, ["status"]), 0)
+        self.assertIn("web.example.com", output.getvalue())
+        self.assertNotIn('"purpose"', output.getvalue())
+
+    def test_unreachable_legacy_dispatch_branches_are_removed(self):
+        root = Path(__file__).resolve().parents[1]
+        control_source = (root / "lib/drlink_control_cli.py").read_text(encoding="utf-8")
+        v24_source = (root / "lib/drlink_v24_cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("plane.remove_client", control_source)
+        self.assertNotIn('if res == "enrollment":', v24_source)
 
     def test_public_dispatch_oneshot_and_wizard(self):
         out = io.StringIO()

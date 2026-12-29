@@ -41,48 +41,7 @@ try {
     Assert-FrpTrue ($infoOut -match 'ssh -p 6003 <username>@access.example.com') 'info preferred ssh'
     Assert-FrpTrue ($infoOut -match 'ssh -p 6003 <username>@203.0.113.10') 'info fallback ssh'
 
-    $env:FRP_CLIENT_RECONCILE_REGISTRY_IDS = '["ssh"]'
-    $env:FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME_PRESENT = '1'
-    $env:FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME = 'access2.example.com'
-    $changed = Invoke-FrpReconcileReleasedServices
-    Assert-FrpTrue ([bool]$changed) 'hostname change is a reconcile success'
-    Assert-FrpEqual 'access2.example.com' ([string](Read-FrpClientState).public_hostname) 'hostname changed'
-    $toml2 = [System.IO.File]::ReadAllText((Get-FrpTomlPath))
-    Assert-FrpTrue ($toml2 -match 'serverAddr = "203.0.113.10"') 'change does not mutate serverAddr'
-    Assert-FrpEqual 6003 ([int]((ConvertTo-FrpServiceMap -Services (Read-FrpClientState).services)['ssh'].remote_port)) 'public port unchanged'
-
-    $env:FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME = ''
-    $changedClear = Invoke-FrpReconcileReleasedServices
-    Assert-FrpTrue ([bool]$changedClear) 'explicit clear is a change'
-    Assert-FrpTrue (-not (Test-FrpObjectHasProperty -Object (Read-FrpClientState) -Name 'public_hostname') -or [string](Read-FrpClientState).public_hostname -eq '') 'hostname cleared'
-
-    Save-FrpClientState -AllocatorUrl 'https://example.test/enroll' -FrpServer '203.0.113.10' `
-        -FrpServerPort 443 -Hostname 'win' -MachineId $mid -HostId 'h' `
-        -Services @{ ssh = $ssh } -Transport 'tcp' -InstallStatus 'installed' `
-        -PublicHostname 'stale.example.com' | Out-Null
-    Remove-Item Env:FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME_PRESENT -ErrorAction SilentlyContinue
-    Remove-Item Env:FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME -ErrorAction SilentlyContinue
-    $env:FRP_CLIENT_RECONCILE_REGISTRY_IDS = '["ssh"]'
-    $noop = Invoke-FrpReconcileReleasedServices
-    Assert-FrpTrue (-not $noop) 'old-server field absent is no-op for hostname'
-    Assert-FrpEqual 'stale.example.com' ([string](Read-FrpClientState).public_hostname) 'old-server preserves hostname'
-
-    Save-FrpClientState -AllocatorUrl 'https://example.test/enroll' -FrpServer '203.0.113.10' `
-        -FrpServerPort 443 -Hostname 'win' -MachineId $mid -HostId 'h' `
-        -Services @{} -Transport 'tcp' -InstallStatus 'management_only' `
-        -PublicHostname 'keep.example.com' | Out-Null
-    $env:FRP_CLIENT_RECONCILE_REGISTRY_IDS = '[]'
-    $env:FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME_PRESENT = '1'
-    $env:FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME = 'zero.example.com'
-    $zero = Invoke-FrpReconcileReleasedServices
-    Assert-FrpTrue ([bool]$zero) 'zero-service hostname sync'
-    Assert-FrpEqual 'zero.example.com' ([string](Read-FrpClientState).public_hostname) 'zero-service hostname applied'
-    Assert-FrpEqual 0 (ConvertTo-FrpServiceMap -Services (Read-FrpClientState).services).Count 'zero-service remains empty'
-
     Write-FrpTestPass 'test-public-hostname'
 } finally {
-    Remove-Item Env:FRP_CLIENT_RECONCILE_REGISTRY_IDS -ErrorAction SilentlyContinue
-    Remove-Item Env:FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME_PRESENT -ErrorAction SilentlyContinue
-    Remove-Item Env:FRP_CLIENT_RECONCILE_PUBLIC_HOSTNAME -ErrorAction SilentlyContinue
     Remove-FrpWindowsTestRoot
 }

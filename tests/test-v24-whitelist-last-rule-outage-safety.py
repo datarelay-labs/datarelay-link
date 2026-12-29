@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ConfirmationRequired, ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_control_cli as cli
 import drlink_v24 as v24
 from drlink_v24_bundle import apply_v24_plan, prepare_v24_plan
@@ -84,6 +85,20 @@ class WhitelistLastRuleOutageSafety(unittest.TestCase):
                 enabled=True,
                 oneshot=True,
             )
+
+    def test_an_expired_rule_is_no_other_rule_that_still_allows(self):
+        self._seed_remote_whitelist("gone", "last")
+        self.plane.conn.execute("UPDATE policy_rules SET expires_at='2020-01-01T00:00:00Z' WHERE name='gone'")
+        self.plane.conn.commit()
+        impact = v24.last_enabled_rule_mutation_impact(self.plane, "remote", "last", disabling=True)
+        self.assertIn("DENY ALL", impact["after"])
+        self.assertIsNone(v24.last_enabled_rule_mutation_impact(self.plane, "remote", "gone"))
+        os.environ.pop("DRLINK_CONFIRM")
+        rc, out, _err = self._dispatch(["set", "remote-access", "last", "disabled"])
+        self.assertIn("effective result becomes DENY ALL", out)
+        self.assertTrue(v24._rule_is_enabled(self.plane, "remote", "last"))
+        with self.assertRaisesRegex(Exception, "Effective enabled rules: 1|blocking rules: 1"):
+            v24.set_policy_enforcement(self.plane, "remote", False)
 
     def _seed_internet_whitelist(self, rule="allow-https"):
         v24.set_network_object(
