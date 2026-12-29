@@ -1080,7 +1080,7 @@ def _add_service(plane, io, client, chosen) -> None:
 
 def _pick_service(io, services, title):
     if not services:
-        raise ControlPlaneError("This host has no such Remote Service.")
+        raise ControlPlaneError("This host has no Remote Service that can be chosen here.")
     labels = {"%s \u2014 %s, %s" % (s["name"], s["endpoint"], s["status"]): s for s in services}
     return labels[_ask_choice(io, title, list(labels))]
 

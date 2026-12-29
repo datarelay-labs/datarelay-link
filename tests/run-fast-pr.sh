@@ -181,6 +181,7 @@ python3 tests/test-access-plugin-newuserconn-burst.py
 python3 tests/test-access-plugin-fairness.py
 python3 tests/test-repl-live-inventory.py
 python3 tests/test-client-python-runtime.py
+python3 tests/test-agent-setup-through-server.py
 python3 tests/test-cli-reconciliation-role-parser-regression.py
 python3 tests/test-permission-dependency-recovery.py
 python3 tests/test-internet-access-recovery-guidance.py

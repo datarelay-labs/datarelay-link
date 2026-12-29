@@ -536,7 +536,13 @@ function Initialize-FrpNativeAiCommand {
 using System;
 using System.IO;
 using System.Text;
+using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 
@@ -568,13 +574,39 @@ namespace Drlink {
         static extern bool SetInformationJobObject(IntPtr job,int kind,IntPtr info,uint length);
         [DllImport("kernel32.dll", SetLastError=true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        static extern bool AssignProcessToJobObject(IntPtr job,IntPtr process);
+        internal static extern bool AssignProcessToJobObject(IntPtr job,IntPtr process);
         [DllImport("kernel32.dll", SetLastError=true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        static extern bool TerminateJobObject(IntPtr job,uint exitCode);
+        internal static extern bool TerminateJobObject(IntPtr job,uint exitCode);
         [DllImport("kernel32.dll", SetLastError=true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        static extern bool CloseHandle(IntPtr handle);
+        internal static extern bool CloseHandle(IntPtr handle);
+        [StructLayout(LayoutKind.Sequential)]
+        struct Accounting {
+            public long UserTime, KernelTime, PeriodUserTime, PeriodKernelTime;
+            public uint PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses;
+        }
+        [DllImport("kernel32.dll", SetLastError=true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool QueryInformationJobObject(IntPtr job,int kind,out Accounting info,uint length,IntPtr returned);
+        internal static uint ActiveProcesses(IntPtr job) {
+            Accounting info;
+            if(!QueryInformationJobObject(job,1,out info,(uint)Marshal.SizeOf(typeof(Accounting)),IntPtr.Zero))
+                throw new InvalidOperationException("Job state unavailable");
+            return info.ActiveProcesses;
+        }
+        internal static IntPtr NewJob() {
+            IntPtr job=CreateJobObject(IntPtr.Zero,null);
+            if(job==IntPtr.Zero) throw new InvalidOperationException("Job containment unavailable");
+            var limits=new Extended(); limits.Limits.Flags=0x2000; // KILL_ON_JOB_CLOSE
+            IntPtr buf=Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Extended)));
+            try {
+                Marshal.StructureToPtr(limits,buf,false);
+                if(SetInformationJobObject(job,9,buf,(uint)Marshal.SizeOf(typeof(Extended)))) return job;
+            } finally { Marshal.FreeHGlobal(buf); }
+            CloseHandle(job);
+            throw new InvalidOperationException("Job containment unavailable");
+        }
         public class Capture {
             public byte[] Bytes;
             public bool Truncated;
@@ -599,17 +631,11 @@ namespace Drlink {
         public static Outcome Run(string executable,string fixedArguments,string payload,int timeoutMs) {
             if (String.IsNullOrEmpty(payload) || payload.Length>32768 || timeoutMs<1 || timeoutMs>30000)
                 throw new InvalidOperationException("Invalid bounded command");
-            IntPtr job=CreateJobObject(IntPtr.Zero,null);
-            if(job==IntPtr.Zero) throw new InvalidOperationException("Job containment unavailable");
-            var limits=new Extended(); limits.Limits.Flags=0x2000; // KILL_ON_JOB_CLOSE
-            IntPtr buf=Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Extended)));
+            IntPtr job=NewJob();
             Process process=null;
             bool assigned=false;
             var timer=Stopwatch.StartNew();
             try {
-                Marshal.StructureToPtr(limits,buf,false);
-                if(!SetInformationJobObject(job,9,buf,(uint)Marshal.SizeOf(typeof(Extended))))
-                    throw new InvalidOperationException("Job containment unavailable");
                 var start=new ProcessStartInfo(executable,fixedArguments);
                 start.UseShellExecute=false; start.CreateNoWindow=true;
                 start.RedirectStandardInput=true; start.RedirectStandardOutput=true; start.RedirectStandardError=true;
@@ -648,7 +674,472 @@ namespace Drlink {
                     process.Dispose();
                 }
                 CloseHandle(job);
-                Marshal.FreeHGlobal(buf);
+            }
+        }
+    }
+    public sealed class NativeAiJobException : Exception {
+        public NativeAiJobException(string code) : base("drlink-job:"+code) {}
+    }
+    // Long jobs: the contract of lib/drlink_agent_jobs.py on Windows. Every job runs in a
+    // kill-on-close Job Object that this process owns, so none outlives its supervision. A
+    // record is written before the command is handed over; the command itself is never stored.
+    public static class NativeAiJobs {
+        public const int MaxCommand=65536, MaxInputChunk=65536, MaxInputTotal=1048576;
+        public const int OutputLimit=1048576, PageLimit=65536, MaxConcurrent=8, Retention=3600, MaxExecution=86400;
+        const int InputMs=5000, StartMs=20000;
+        // Without a signed answer of the Server for this long it could not have withdrawn a job.
+        public static int AuthorityMs=120000;
+        sealed class Job {
+            public string Key, Owner="", HostId="", Fingerprint="", State, Reason, Dir;
+            public long Started, Deadline, Finished, InputTotal;
+            public int Pid;
+            public long PidStarted;
+            public int? ExitStatus;
+            public bool StdinOpen, InputBusy;
+            public Process Process;
+            public IntPtr Handle;
+            public Stream Stdin;
+            public Stopwatch Clock;
+            public long LimitMs;
+            public byte[] Approval;
+            public int ApprovalErrors;
+            public volatile bool StopRequested, Overflow, OutputFault;
+            public readonly int[] Size=new int[2];
+            public Thread[] Drains;
+            public bool Active { get { return State=="STARTING" || State=="RUNNING"; } }
+        }
+        static readonly object Gate=new object();
+        static readonly Dictionary<string,Job> Jobs=new Dictionary<string,Job>(StringComparer.OrdinalIgnoreCase);
+        static string Root, ApprovalPath;
+        static FileStream Held;
+        static Stopwatch Contacted=Stopwatch.StartNew();
+        static DateTime Reaped=DateTime.MinValue;
+
+        static long Now() { return (long)(DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalSeconds; }
+        static NativeAiJobException Refuse(string code) { return new NativeAiJobException(code); }
+
+        // One process owns the records. While it lives nobody else reads or repairs them.
+        public static void Open(string root,string approvalPath) {
+            lock(Gate) {
+                if(Root!=null) {
+                    if(!String.Equals(Root,root,StringComparison.OrdinalIgnoreCase)) throw Refuse("configuration");
+                    return;
+                }
+                FileStream held;
+                try { held=new FileStream(Path.Combine(root,".owner"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None); }
+                catch(IOException) { throw Refuse("recovery_required"); }
+                try {
+                    foreach(string dir in Directory.GetDirectories(root,"j-*")) {
+                        Job job=Load(dir);
+                        Jobs[job.Key]=job;
+                    }
+                } catch { Jobs.Clear(); held.Dispose(); throw; }
+                Held=held; Root=root; ApprovalPath=approvalPath;
+                Contacted=Stopwatch.StartNew();
+            }
+        }
+
+        // A job without an end belonged to a process that is gone, and Windows ended it with that
+        // process. How far it came is not known, so it is never called done and never run again.
+        static Job Load(string dir) {
+            var job=new Job { Dir=dir,Key=Path.GetFileName(dir).Substring(2),State="UNKNOWN",Reason="record_unreadable",Finished=Now() };
+            var v=new Dictionary<string,string>(StringComparer.Ordinal);
+            try {
+                foreach(string line in File.ReadAllLines(Path.Combine(dir,"meta"),Encoding.UTF8)) {
+                    int at=line.IndexOf('=');
+                    if(at>0) v[line.Substring(0,at)]=line.Substring(at+1);
+                }
+                string state=v["state"], reason=v["reason"], exit=v["exit_status"];
+                string owner=Encoding.UTF8.GetString(Convert.FromBase64String(v["owner"]));
+                string host=Encoding.UTF8.GetString(Convert.FromBase64String(v["host_id"]));
+                long started=Number(v,"started_at"), deadline=Number(v,"deadline_at"), finished=Number(v,"finished_at");
+                long input=Number(v,"input_total"), pidStarted=Number(v,"pid_started");
+                int pid=(int)Number(v,"pid");
+                if(v["end"]!="1" || Array.IndexOf(new string[] {"STARTING","RUNNING","DONE","TIMEOUT","STOPPED","OUTPUT_LIMIT","UNKNOWN"},state)<0) return job;
+                int? code=null;
+                if(exit!="") code=Int32.Parse(exit,NumberStyles.AllowLeadingSign,CultureInfo.InvariantCulture);
+                job.Owner=owner; job.HostId=host; job.Fingerprint=v["fingerprint"]; job.State=state;
+                job.Reason=reason==""?null:reason; job.ExitStatus=code; job.Started=started; job.Deadline=deadline;
+                job.Finished=finished; job.InputTotal=input; job.Pid=pid; job.PidStarted=pidStarted;
+            } catch(Exception e) {
+                if(e is IOException || e is UnauthorizedAccessException || e is KeyNotFoundException || e is FormatException || e is OverflowException) return job;
+                throw;
+            }
+            if(job.Active) {
+                string reason="agent_restarted";
+                if(!EndLeftover(job)) reason="process_end_unconfirmed";
+                job.State="UNKNOWN"; job.Reason=reason; job.Finished=Now();
+                Save(job);
+            }
+            return job;
+        }
+        static long Number(Dictionary<string,string> v,string name) { return Int64.Parse(v[name],NumberStyles.None,CultureInfo.InvariantCulture); }
+        static bool EndLeftover(Job job) {
+            if(job.Pid==0) return true;
+            try {
+                using(var process=Process.GetProcessById(job.Pid)) {
+                    if(process.StartTime.ToUniversalTime().Ticks!=job.PidStarted) return true;
+                    process.Kill();
+                    return process.WaitForExit(5000);
+                }
+            } catch(ArgumentException) { return true; }
+            catch(InvalidOperationException) { return true; }
+            catch(System.ComponentModel.Win32Exception) { return false; }
+        }
+
+        static string Plain(string text) { return Convert.ToBase64String(Encoding.UTF8.GetBytes(text)); }
+        static void Save(Job job) {
+            var inv=CultureInfo.InvariantCulture;
+            string text=String.Join("\n",new string[] {
+                "state="+job.State,"reason="+(job.Reason??""),"owner="+Plain(job.Owner),"host_id="+Plain(job.HostId),
+                "fingerprint="+job.Fingerprint,"pid="+job.Pid.ToString(inv),"pid_started="+job.PidStarted.ToString(inv),
+                "started_at="+job.Started.ToString(inv),"deadline_at="+job.Deadline.ToString(inv),
+                "finished_at="+job.Finished.ToString(inv),"input_total="+job.InputTotal.ToString(inv),
+                "exit_status="+(job.ExitStatus.HasValue?job.ExitStatus.Value.ToString(inv):""),"end=1",""});
+            string path=Path.Combine(job.Dir,"meta"), next=path+".new";
+            for(int attempt=0;;attempt++) {
+                try {
+                    using(var file=new FileStream(next,FileMode.Create,FileAccess.Write,FileShare.None)) {
+                        byte[] data=Encoding.UTF8.GetBytes(text);
+                        file.Write(data,0,data.Length);
+                        file.Flush(true);
+                    }
+                    if(File.Exists(path)) File.Replace(next,path,null); else File.Move(next,path);
+                    return;
+                } catch(IOException) { if(attempt>=4) throw; }
+                catch(UnauthorizedAccessException) { if(attempt>=4) throw; }
+                Thread.Sleep(50);  // a scanner can hold a new file for a moment
+            }
+        }
+
+        static string CheckKey(string key) {
+            if(key==null || !Regex.IsMatch(key,"\\A[A-Za-z0-9][A-Za-z0-9_-]{0,127}\\z")) throw Refuse("invalid");
+            return key;
+        }
+        static Job Owned(string key,string owner) {
+            Job job;
+            if(Root==null) throw Refuse("configuration");
+            if(!Jobs.TryGetValue(CheckKey(key),out job) || String.IsNullOrEmpty(owner) || job.Owner!=owner || job.Key!=key) throw Refuse("not_found");
+            return job;
+        }
+        static Hashtable Public(Job job) {
+            var r=new Hashtable();
+            r["job_key"]=job.Key; r["state"]=job.State; r["reason"]=job.Reason; r["pgid"]=null; r["signal"]=null;
+            r["pid"]=job.Pid==0?null:(object)job.Pid;
+            r["exit_status"]=job.ExitStatus.HasValue?(object)job.ExitStatus.Value:null;
+            r["started_at"]=job.Started; r["deadline_at"]=job.Deadline;
+            r["finished_at"]=job.Finished==0?null:(object)job.Finished;
+            r["stdin_open"]=job.Active && job.StdinOpen; r["stdin_accepted_bytes"]=job.InputTotal;
+            return r;
+        }
+
+        public static Hashtable Start(string key,string command,string owner,string hostId,int timeout,int cap,string executable,string arguments) {
+            CheckKey(key);
+            if(String.IsNullOrEmpty(owner) || String.IsNullOrEmpty(hostId)) throw Refuse("invalid");
+            if(String.IsNullOrWhiteSpace(command) || Encoding.UTF8.GetByteCount(command)>MaxCommand) throw Refuse("invalid");
+            if(cap<1 || cap>MaxExecution) throw Refuse("configuration");
+            if(timeout<1 || timeout>cap) throw Refuse("invalid");
+            string fingerprint;
+            using(var sha=SHA256.Create())
+                fingerprint=BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(owner+"\0"+command))).Replace("-","").ToLowerInvariant();
+            lock(Gate) {
+                if(Root==null) throw Refuse("configuration");
+                Job job;
+                if(Jobs.TryGetValue(key,out job)) {
+                    if(job.Key!=key || job.Owner!=owner || job.Fingerprint!=fingerprint) throw Refuse("conflict");
+                    return Public(job);
+                }
+                int active=0;
+                foreach(Job other in Jobs.Values) if(other.Active) active++;
+                if(active>=MaxConcurrent) throw Refuse("quota");
+                byte[] approval;
+                try { approval=File.ReadAllBytes(ApprovalPath); }
+                catch(Exception) { throw Refuse("forbidden"); }
+                job=new Job { Key=key,Owner=owner,HostId=hostId,Fingerprint=fingerprint,State="STARTING",
+                    Dir=Path.Combine(Root,"j-"+key),Approval=approval,LimitMs=timeout*1000L };
+                if(Directory.Exists(job.Dir)) throw Refuse("recovery_required");
+                FileStream output=null, error=null;
+                bool assigned=false;
+                Directory.CreateDirectory(job.Dir);
+                try {
+                    job.Started=Now(); job.Deadline=job.Started+timeout;
+                    Save(job);
+                    output=new FileStream(Path.Combine(job.Dir,"stdout"),FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite|FileShare.Delete);
+                    error=new FileStream(Path.Combine(job.Dir,"stderr"),FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite|FileShare.Delete);
+                    job.Handle=NativeAiCommand.NewJob();
+                    var start=new ProcessStartInfo(executable,arguments);
+                    start.UseShellExecute=false; start.CreateNoWindow=true;
+                    start.RedirectStandardInput=true; start.RedirectStandardOutput=true; start.RedirectStandardError=true;
+                    job.Process=Process.Start(start);
+                    // The child waits for its command, so nothing of the caller runs before this.
+                    if(job.Process==null || !NativeAiCommand.AssignProcessToJobObject(job.Handle,job.Process.Handle))
+                        throw new InvalidOperationException("Job containment unavailable");
+                    assigned=true;
+                    job.Pid=job.Process.Id; job.PidStarted=job.Process.StartTime.ToUniversalTime().Ticks;
+                    job.Stdin=job.Process.StandardInput.BaseStream;
+                    job.StdinOpen=true; job.State="RUNNING"; job.Clock=Stopwatch.StartNew();
+                    Save(job);
+                } catch(Exception) {
+                    if(job.Process!=null && !assigned) { try { job.Process.Kill(); } catch {} }
+                    if(job.Handle!=IntPtr.Zero) { NativeAiCommand.TerminateJobObject(job.Handle,1); NativeAiCommand.CloseHandle(job.Handle); }
+                    if(output!=null) output.Dispose();
+                    if(error!=null) error.Dispose();
+                    try { if(job.Process!=null) { job.Process.WaitForExit(5000); job.Process.Dispose(); } } catch {}
+                    try { Directory.Delete(job.Dir,true); } catch {}
+                    throw Refuse("unavailable");
+                }
+                Jobs[key]=job;
+                job.InputBusy=true;
+                Run(()=>Deliver(job,command));
+                job.Drains=new Thread[] {
+                    Run(()=>Drain(job,0,job.Process.StandardOutput.BaseStream,output)),
+                    Run(()=>Drain(job,1,job.Process.StandardError.BaseStream,error)) };
+                Run(()=>Supervise(job));
+                return Public(job);
+            }
+        }
+        static Thread Run(ThreadStart body) {
+            var thread=new Thread(body); thread.IsBackground=true; thread.Start(); return thread;
+        }
+        static void Deliver(Job job,string command) {
+            bool done=false;
+            var stream=job.Process.StandardInput.BaseStream;
+            try {
+                byte[] line=Encoding.ASCII.GetBytes(Convert.ToBase64String(Encoding.UTF8.GetBytes(command))+"\n");
+                stream.Write(line,0,line.Length); stream.Flush();
+                done=true;
+            } catch(Exception) {}  // the shell ended before it read the command; its exit status says so
+            lock(Gate) {
+                job.InputBusy=false;
+                if(!done) CloseInput(job);
+                else if(job.Stdin==null) { try { stream.Dispose(); } catch(Exception) {} }
+                Monitor.PulseAll(Gate);
+            }
+        }
+        static void CloseInput(Job job) {
+            job.StdinOpen=false;
+            var stream=job.Stdin;
+            job.Stdin=null;
+            if(stream!=null && !job.InputBusy) { try { stream.Dispose(); } catch(Exception) {} }
+        }
+        static void Drain(Job job,int index,Stream source,FileStream file) {
+            var data=new byte[16384];
+            try {
+                using(file) {
+                    for(;;) {
+                        int read=source.Read(data,0,data.Length);
+                        if(read<=0) return;
+                        // What is over the limit is read and dropped until the job has ended.
+                        int take=Math.Min(read,OutputLimit-job.Size[index]);
+                        if(take>0 && !job.OutputFault) {
+                            try { file.Write(data,0,take); file.Flush(); }
+                            catch(IOException) { job.OutputFault=true; take=0; }
+                        }
+                        lock(Gate) { if(!job.OutputFault) job.Size[index]+=take; Monitor.PulseAll(Gate); }
+                        if(take<read && !job.OutputFault) job.Overflow=true;
+                    }
+                }
+            } catch(Exception) { job.OutputFault=true; }
+        }
+
+        // The approval of this host is a file. A job ends when the file is gone or says anything else.
+        static bool Approved(Job job) {
+            try {
+                byte[] now=File.ReadAllBytes(ApprovalPath);
+                job.ApprovalErrors=0;
+                if(now.Length!=job.Approval.Length) return false;
+                for(int i=0;i<now.Length;i++) if(now[i]!=job.Approval[i]) return false;
+                return true;
+            } catch(FileNotFoundException) { return false; }
+            catch(DirectoryNotFoundException) { return false; }
+            catch(Exception) { return ++job.ApprovalErrors<3; }
+        }
+        static void Supervise(Job job) {
+            string state="DONE", reason=null;
+            int? code=null;
+            long checkedAt=0;
+            try {
+                for(;;) {
+                    if(job.OutputFault) { state="UNKNOWN"; reason="output_unconfirmed"; break; }
+                    if(job.Overflow) { state="OUTPUT_LIMIT"; reason="output_limit"; break; }
+                    if(job.StopRequested) { state="STOPPED"; reason="stop_requested"; break; }
+                    long at=job.Clock.ElapsedMilliseconds;
+                    if(at>=job.LimitMs) { state="TIMEOUT"; reason="execution_deadline"; break; }
+                    if(at-checkedAt>=1000) {
+                        checkedAt=at;
+                        if(!Approved(job)) { state="STOPPED"; reason="authority_revoked"; break; }
+                        long quiet; lock(Gate) quiet=Contacted.ElapsedMilliseconds;
+                        if(quiet>AuthorityMs) { state="STOPPED"; reason="authority_unconfirmed"; break; }
+                    }
+                    if(job.Process.WaitForExit(100)) { code=job.Process.ExitCode; break; }
+                }
+            } catch(Exception) { state="UNKNOWN"; reason="supervision_failed"; }
+            bool ended=false, drained=true;
+            try {
+                // Also after a normal end of the shell: nothing it started stays behind.
+                NativeAiCommand.TerminateJobObject(job.Handle,1);
+                ended=job.Process.WaitForExit(5000);
+                for(int i=0;i<250 && NativeAiCommand.ActiveProcesses(job.Handle)!=0;i++) Thread.Sleep(20);
+                ended=ended && NativeAiCommand.ActiveProcesses(job.Handle)==0;
+                foreach(Thread drain in job.Drains) drained=drain.Join(5000) && drained;
+            } catch(Exception) { ended=false; }
+            NativeAiCommand.CloseHandle(job.Handle);
+            if(!ended) { state="UNKNOWN"; reason="process_end_unconfirmed"; code=null; }
+            else if(state=="DONE") {
+                if(job.OutputFault || !drained) { state="UNKNOWN"; reason="output_unconfirmed"; }
+                else if(job.Overflow) { state="OUTPUT_LIMIT"; reason="output_limit"; code=null; }
+            }
+            lock(Gate) {
+                CloseInput(job);
+                job.State=state; job.Reason=reason; job.ExitStatus=code; job.Finished=Now();
+                // If this cannot be written the job reads as UNKNOWN after a restart, never as done.
+                try { Save(job); } catch(Exception) {}
+                Monitor.PulseAll(Gate);
+            }
+            try { job.Process.Dispose(); } catch(Exception) {}
+        }
+
+        static Hashtable Page(Job job,int index,long cursor) {
+            int size=job.Size[index];
+            var data=new byte[0];
+            string path=Path.Combine(job.Dir,index==0?"stdout":"stderr");
+            if(job.Clock==null) {  // a record from before a restart
+                try { size=(int)Math.Min(OutputLimit,new FileInfo(path).Length); } catch(IOException) { size=0; }
+            }
+            if(cursor<size) {
+                try {
+                    using(var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
+                        file.Seek(cursor,SeekOrigin.Begin);
+                        data=new byte[Math.Min(PageLimit,size-(int)cursor)];
+                        int have=0, read;
+                        while(have<data.Length && (read=file.Read(data,have,data.Length-have))>0) have+=read;
+                        if(have!=data.Length) throw Refuse("recovery_required");
+                    }
+                } catch(IOException) { throw Refuse("recovery_required"); }
+            }
+            var r=new Hashtable();
+            r["data_b64"]=Convert.ToBase64String(data); r["next_cursor"]=cursor+data.Length;
+            r["size"]=size; r["truncated_before"]=0;
+            return r;
+        }
+        public static Hashtable Poll(string key,string owner,long stdoutCursor,long stderrCursor,int waitMs) {
+            if(stdoutCursor<0 || stderrCursor<0) throw Refuse("invalid");
+            var clock=Stopwatch.StartNew();
+            waitMs=Math.Max(0,Math.Min(waitMs,5000));
+            lock(Gate) {
+                Job job=Owned(key,owner);
+                while(job.Active && job.Size[0]<=stdoutCursor && job.Size[1]<=stderrCursor) {
+                    int left=waitMs-(int)clock.ElapsedMilliseconds;
+                    if(left<=0) break;
+                    Monitor.Wait(Gate,left);
+                }
+                var r=Public(job);
+                r["stdout"]=Page(job,0,stdoutCursor); r["stderr"]=Page(job,1,stderrCursor);
+                return r;
+            }
+        }
+
+        sealed class Writing { public int Written; public bool Done, Failed, Abandoned; }
+        public static Hashtable Input(string key,string owner,byte[] data,bool eof) {
+            if(data==null) data=new byte[0];
+            var clock=Stopwatch.StartNew();
+            lock(Gate) {
+                Job job=Owned(key,owner);
+                if(!job.Active || !job.StdinOpen) throw Refuse("closed");
+                // The shell itself needs a moment before it reads anything.
+                long limit=Math.Max(InputMs,StartMs-job.Clock.ElapsedMilliseconds);
+                while(job.InputBusy) {
+                    int left=(int)(limit-clock.ElapsedMilliseconds);
+                    if(left<=0) throw Refuse("busy");
+                    Monitor.Wait(Gate,left);
+                }
+                if(!job.Active || !job.StdinOpen) throw Refuse("closed");
+                if(data.Length>MaxInputChunk || job.InputTotal+data.Length>MaxInputTotal) throw Refuse("too_large");
+                var writing=new Writing();
+                if(data.Length>0) {
+                    var stream=job.Stdin;
+                    job.InputBusy=true;
+                    Run(()=>Write(job,stream,data,writing));
+                    while(!writing.Done) {
+                        int left=(int)(limit-clock.ElapsedMilliseconds);
+                        if(left<=0) break;
+                        Monitor.Wait(Gate,left);
+                    }
+                    job.InputTotal+=writing.Written;
+                    if(!writing.Done || writing.Failed) {
+                        // Input that was taken in part must not be sent again: the stream ends here.
+                        writing.Abandoned=true;
+                        CloseInput(job);
+                        if(job.Active) Save(job);
+                        throw Refuse(writing.Failed?"closed":"timeout");
+                    }
+                }
+                if(eof) CloseInput(job);
+                if(job.Active) Save(job);
+                return Public(job);
+            }
+        }
+        static void Write(Job job,Stream stream,byte[] data,Writing writing) {
+            bool failed=false;
+            try {
+                for(int at=0;at<data.Length;) {
+                    int take=Math.Min(4096,data.Length-at);
+                    lock(Gate) if(writing.Abandoned) break;
+                    stream.Write(data,at,take); stream.Flush();
+                    at+=take;
+                    lock(Gate) if(!writing.Abandoned) writing.Written=at;
+                }
+            } catch(Exception) { failed=true; }
+            lock(Gate) {
+                writing.Failed=failed; writing.Done=true; job.InputBusy=false;
+                if(job.Stdin==null) { try { stream.Dispose(); } catch(Exception) {} }
+                Monitor.PulseAll(Gate);
+            }
+        }
+
+        public static Hashtable Stop(string key,string owner) {
+            var clock=Stopwatch.StartNew();
+            lock(Gate) {
+                Job job=Owned(key,owner);
+                job.StopRequested=true;
+                while(job.Active) {
+                    int left=20000-(int)clock.ElapsedMilliseconds;
+                    if(left<=0) throw Refuse("recovery_required");
+                    Monitor.Wait(Gate,left);
+                }
+                return Public(job);
+            }
+        }
+
+        // A signed answer of the Server arrived, so it could have stopped any job until now.
+        public static void Contact() { lock(Gate) Contacted=Stopwatch.StartNew(); }
+
+        public static int Reap(long now) {
+            var gone=new List<Job>();
+            lock(Gate) {
+                if(Root==null) return 0;
+                foreach(Job job in Jobs.Values) if(!job.Active && job.Finished+Retention<=now) gone.Add(job);
+                foreach(Job job in gone) {
+                    try { Directory.Delete(job.Dir,true); Jobs.Remove(job.Key); }
+                    catch(IOException) {} catch(UnauthorizedAccessException) {}
+                }
+                Reaped=DateTime.UtcNow;
+            }
+            return gone.Count;
+        }
+        public static void ReapWhenDue() {
+            bool due; lock(Gate) due=Root!=null && (DateTime.UtcNow-Reaped).TotalSeconds>=60;
+            if(due) Reap(Now());
+        }
+        // Ends every job and gives the records back, as the end of this process does.
+        public static void Close() {
+            lock(Gate) {
+                foreach(Job job in Jobs.Values) job.StopRequested=true;
+                var clock=Stopwatch.StartNew();
+                foreach(Job job in new List<Job>(Jobs.Values))
+                    while(job.Active && clock.ElapsedMilliseconds<20000) Monitor.Wait(Gate,200);
+                Jobs.Clear(); Root=null;
+                if(Held!=null) { Held.Dispose(); Held=null; }
             }
         }
     }
@@ -656,11 +1147,12 @@ namespace Drlink {
 '@ -ErrorAction Stop
 }
 
-function Invoke-FrpNativeAiCommand {
-    param([string]$Command,[int]$TimeoutMs,$Profile)
-    if (-not $Profile.AllowCommandExec) { throw 'Local command execution is not opted in' }
-    if (-not $Command -or [Text.Encoding]::UTF8.GetByteCount($Command) -gt 16384) { throw 'Invalid command size' }
-    Initialize-FrpNativeAiCommand
+function Get-FrpNativeAiShell {
+    <#
+    .SYNOPSIS
+      The fixed Windows PowerShell that waits on its input for one command and then runs it.
+      What follows the command on that input is left for the command itself.
+    #>
     $exe = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell/v1.0/powershell.exe'
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Windows shell unavailable' }
     # Only the fixed waiting wrapper is in argv; the command arrives on stdin
@@ -675,7 +1167,7 @@ try {
     $buffer=New-Object IO.MemoryStream
     try {
         while (($byte=$inputStream.ReadByte()) -ge 0 -and $byte -ne 10) {
-            if ($buffer.Length -ge 32772) { throw 'Native input envelope too large' }
+            if ($buffer.Length -ge 87388) { throw 'Native input envelope too large' }
             $buffer.WriteByte([byte]$byte)
         }
         $bytes=$buffer.ToArray()
@@ -687,6 +1179,7 @@ try {
     $line=[Text.Encoding]::ASCII.GetString($bytes,$offset,$bytes.Length-$offset)
     if ($line -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Invalid native input envelope' }
     $command=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))
+    try { [Console]::InputEncoding=[Text.UTF8Encoding]::new($false) } catch { }
     # The wrapper uses Stop for its own protocol errors. Do not inherit that
     # policy in user commands: Windows PowerShell 5.1 turns redirected native
     # stderr lines into ErrorRecords, which would otherwise abort the command.
@@ -698,12 +1191,93 @@ try {
     exit 0
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 '@
-    $fixed = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
+    return @{Path=$exe; Encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))}
+}
+
+function Invoke-FrpNativeAiCommand {
+    param([string]$Command,[int]$TimeoutMs,$Profile)
+    if (-not $Profile.AllowCommandExec) { throw 'Local command execution is not opted in' }
+    if (-not $Command -or [Text.Encoding]::UTF8.GetByteCount($Command) -gt 16384) { throw 'Invalid command size' }
+    Initialize-FrpNativeAiCommand
+    $shell = Get-FrpNativeAiShell
     $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Command))
-    $result = [Drlink.NativeAiCommand]::Run($exe,$fixed,$payload,$TimeoutMs)
+    $result = [Drlink.NativeAiCommand]::Run($shell.Path,('-NoProfile -NonInteractive -EncodedCommand ' + $shell.Encoded),$payload,$TimeoutMs)
     return @{result=$(if ($result.TimedOut) {'TIMEOUT'} else {'ALLOW'});exit_status=$result.ExitStatus;
         duration_ms=$result.DurationMs;stdout=[Text.Encoding]::UTF8.GetString($result.Output.Bytes);
         stderr=[Text.Encoding]::UTF8.GetString($result.Error.Bytes);stdout_truncated=$result.Output.Truncated;stderr_truncated=$result.Error.Truncated}
+}
+
+function Get-FrpNativeAiJobsDir { Join-Path (Get-FrpStateDir) 'ai-jobs' }
+
+function Open-FrpNativeAiJobs {
+    <#
+    .SYNOPSIS
+      Takes the job records of this host for this process. A job that an earlier process left
+      without an end becomes UNKNOWN; nothing is run again.
+    #>
+    Initialize-FrpNativeAiCommand
+    $null = New-FrpProtectedDirectory -Path (Get-FrpNativeAiJobsDir)
+    [Drlink.NativeAiJobs]::Open((Get-FrpNativeAiJobsDir), (Get-FrpAiExecutorProfilePath))
+}
+
+function Get-FrpNativeAiJobLimit {
+    $text = [Environment]::GetEnvironmentVariable('DRLINK_AGENT_JOB_MAX_EXECUTION_SECONDS')
+    if (-not $text) { return [Drlink.NativeAiJobs]::MaxExecution }
+    if ($text -cnotmatch '^[1-9][0-9]{0,4}$' -or [int]$text -gt [Drlink.NativeAiJobs]::MaxExecution) { throw 'drlink-job:configuration' }
+    return [int]$text
+}
+
+function ConvertTo-FrpNativeAiJobNumber {
+    param($Value, [long]$Default = 0)
+    if ($null -eq $Value) { return $Default }
+    if ($Value -isnot [int] -and $Value -isnot [long]) { throw 'drlink-job:invalid' }
+    return [long]$Value
+}
+
+function Invoke-FrpNativeAiJobOperation {
+    <#
+    .SYNOPSIS
+      job_capabilities, job_start, job_poll, job_input and job_stop, as an Agent on Linux answers them.
+      The owner and the host come from the signed request of the Server, not from the AI.
+    #>
+    param([string]$Operation, $Arguments, $Profile)
+    if (-not $Profile.AllowCommandExec) { throw 'Local command execution is not opted in' }
+    try {
+        Open-FrpNativeAiJobs
+        $key = [string]$Arguments.job_key
+        $owner = [string]$Arguments.owner
+        switch -CaseSensitive ($Operation) {
+            'job_capabilities' {
+                return @{job_api=1;operations=@('start','poll','input','stop');pty=$false;stdin=$true
+                    output_limit_bytes=[Drlink.NativeAiJobs]::OutputLimit;page_limit_bytes=[Drlink.NativeAiJobs]::PageLimit
+                    max_execution_seconds=(Get-FrpNativeAiJobLimit);max_concurrent=[Drlink.NativeAiJobs]::MaxConcurrent;restart_recovery=$true}
+            }
+            'job_start' {
+                $shell = Get-FrpNativeAiShell
+                $seconds = ConvertTo-FrpNativeAiJobNumber $Arguments.execution_timeout
+                if ($seconds -lt 1 -or $seconds -gt [Drlink.NativeAiJobs]::MaxExecution) { throw 'drlink-job:invalid' }
+                # Without -InputFormat None the shell itself would read what is meant for the command.
+                return [Drlink.NativeAiJobs]::Start($key, [string]$Arguments.job_command, $owner, [string]$Arguments.host_id,
+                    [int]$seconds, (Get-FrpNativeAiJobLimit), $shell.Path,
+                    ('-NoProfile -NonInteractive -InputFormat None -EncodedCommand ' + $shell.Encoded))
+            }
+            'job_poll' {
+                $wait = [Math]::Max(0, [Math]::Min(5000, (ConvertTo-FrpNativeAiJobNumber $Arguments.wait_ms)))
+                return [Drlink.NativeAiJobs]::Poll($key, $owner, (ConvertTo-FrpNativeAiJobNumber $Arguments.stdout_cursor),
+                    (ConvertTo-FrpNativeAiJobNumber $Arguments.stderr_cursor), [int]$wait)
+            }
+            'job_input' {
+                try { [byte[]]$bytes = [Convert]::FromBase64String([string]$Arguments.data_b64) } catch { throw 'drlink-job:invalid' }
+                return [Drlink.NativeAiJobs]::Input($key, $owner, $bytes, ($Arguments.eof -is [bool] -and $Arguments.eof))
+            }
+            'job_stop' { return [Drlink.NativeAiJobs]::Stop($key, $owner) }
+        }
+    } catch {
+        $inner = $_.Exception
+        while ($null -ne $inner.InnerException) { $inner = $inner.InnerException }
+        $code = $(if ([string]$inner.Message -cmatch '^drlink-job:([a-z_]+)$') { $Matches[1] } else { 'unavailable' })
+        return @{result='DENY';error=('{0} rejected: {1}' -f $Operation, $code)}
+    }
 }
 
 function Invoke-FrpNativeAiJob {
@@ -736,7 +1310,7 @@ function Invoke-FrpNativeAiJob {
             'exec' {
                 $jobOp = [string]$Job.arguments.op
                 if (@('job_capabilities','job_start','job_poll','job_input','job_stop') -ccontains $jobOp) {
-                    return @{result='UNSUPPORTED';error='Asynchronous Managed Host jobs are not supported by this Windows Agent'}
+                    return (Invoke-FrpNativeAiJobOperation -Operation $jobOp -Arguments $Job.arguments -Profile $Profile)
                 }
                 $timeout = [Math]::Min(30,[Math]::Max(1,[int]$Job.timeout))*1000
                 return (Invoke-FrpNativeAiCommand -Command ([string]$Job.arguments.command) -TimeoutMs ([int][Math]::Min($timeout,$remaining)) -Profile $Profile)
@@ -802,6 +1376,8 @@ function Invoke-FrpNativeAiWorkerStep {
     $claimStarted = [System.Diagnostics.Stopwatch]::StartNew()
     $reply = Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/ai-jobs/claim' -Body @{platform='windows';limit=1;wait_ms=5000} -TimeoutSec 15
     $claimElapsedMs = $claimStarted.ElapsedMilliseconds
+    # Jobs run on while the Server answers; without an answer they end after two minutes.
+    if ('Drlink.NativeAiJobs' -as [type]) { [Drlink.NativeAiJobs]::Contact() }
     foreach ($job in @($reply.jobs)) {
         if ($null -eq $job) { continue }
         if ([string]$job.id -notmatch '^job_[0-9a-f]+$' -or
@@ -901,7 +1477,10 @@ function New-FrpAiLanes {
     param([Parameter(Mandatory = $true)][string[]]$Modules)
     # The type is shared by the whole process, so it is made once, before any lane needs it.
     if (Test-FrpIsWindowsHost) {
-        try { Initialize-FrpNativeAiCommand } catch { Write-Verbose $_.Exception.Message }
+        try {
+            Initialize-FrpNativeAiCommand
+            if (Test-Path -LiteralPath (Get-FrpNativeAiJobsDir)) { Open-FrpNativeAiJobs }
+        } catch { Write-Verbose $_.Exception.Message }
     }
     $turn = New-Object System.Threading.SemaphoreSlim(1, 1)
     return @{ Modules = $Modules; Lanes = @{}
@@ -931,6 +1510,7 @@ function Update-FrpAiLanes {
         }).AddArgument($Set.Modules).AddArgument($Set.Shared).AddArgument($number)
         $Set.Lanes[$number] = @{ Shell = $shell; Handle = $shell.BeginInvoke() }
     }
+    if ('Drlink.NativeAiJobs' -as [type]) { [Drlink.NativeAiJobs]::ReapWhenDue() }
     return $Set.Shared.Ai
 }
 
@@ -941,6 +1521,7 @@ function Stop-FrpAiLanes {
         if (-not $lane.Handle.AsyncWaitHandle.WaitOne(40000)) { $lane.Shell.Stop() }
         $lane.Shell.Dispose()
     }
+    if ('Drlink.NativeAiJobs' -as [type]) { [Drlink.NativeAiJobs]::Close() }
 }
 
 function Invoke-FrpLifecycleWorkerCycle {

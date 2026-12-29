@@ -112,6 +112,24 @@ A host with approved execution accounts runs every job in a systemd unit of its 
 - `reason` names every other end: `output_limit`, `authority_revoked`, `native_execution_deadline`, `stop_requested`.
   `exec` returns it with a sentence in `error`.
 
+### Windows
+
+The Windows Agent answers the same operations with the same states, limits and cursors; no command and no permission is
+new. A job runs under the account that is approved on the host for commands, in a Windows Job Object without breakaway:
+
+- Every end takes all processes of the job with it: its own end, `job_stop`, the time limit, the output limit, the
+  withdrawal of the approval and the end of the Agent. A process that a job starts through another service of Windows
+  (WMI, the task scheduler) is not one of its own.
+- The command is Windows PowerShell 5.1, as for `exec`, and may be 64 KiB long. It reads the input of `job_input` with
+  `[Console]::In`, and a program that it starts reads the same input. `Read-Host` needs a terminal and does not work.
+- `reason` names the end: `stop_requested`, `execution_deadline`, `output_limit`, `authority_revoked` (the approval of
+  the host was withdrawn or changed, noticed within a second), `authority_unconfirmed` (no signed answer of the Server
+  for two minutes, so the Server could not have stopped the job).
+- When the Agent is stopped, restarted or updated, Windows ends its jobs. Afterwards such a job is `UNKNOWN` with
+  `agent_restarted`; its output up to then can be read. It is never run again, also not for the same request.
+- Records are in `state\ai-jobs` of the product folder, readable by SYSTEM and Administrators, for one hour after the
+  end of the job. They hold the output and a checksum of the command, not the command.
+
 ## Clocks
 
 The clock of a Managed Host may differ from the Server by up to 300 seconds, as for every signed management request.
@@ -175,13 +193,12 @@ preventing excess execution over quickly reclaiming capacity when no caller poll
 
 ## Remaining qualification (tracked on #302)
 
-The rule-level execution cap is `job-timeout` of the AI Access Rule (see above). Optional PTY/ConPTY and real Windows/macOS/remote-host, transport
+The rule-level execution cap is `job-timeout` of the AI Access Rule (see above). Optional PTY/ConPTY is not part of the contract. Real macOS/remote-host, transport
 disconnect/reconnect and four-client
 evidence remain open. The Linux Bridge-to-Agent fixture covers command durations of 10, 29, 31,
 60 and 300 seconds; those local receipts do not establish cross-platform or actual-client behavior.
-The native Windows executor explicitly returns `UNSUPPORTED` for asynchronous Managed Host job
-operations before invoking its synchronous shell executor; this prevents accidental command
-execution but does not implement Windows long-job supervision or ConPTY.
+The Windows supervisor is covered by `tests/windows/test-native-ai-jobs.ps1` with real processes on
+Windows PowerShell 5.1 and PowerShell 7.
 
 ## UEI durable execution identity (source integrated; installed qualification open)
 

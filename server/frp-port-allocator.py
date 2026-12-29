@@ -4713,12 +4713,21 @@ def make_handler(allocator):
                 self._send_bootstrap_headers(503, 'text/plain; charset=utf-8', body.decode('utf-8'))
                 return True
             root = QA.installed_root()
-            try:
-                file_path = QA.resolve_http_path(root, path)
-            except QA.ArtifactError:
-                msg = QA.missing_artifact_error()
-                self._send_bootstrap_headers(404, 'text/plain; charset=utf-8', msg)
-                return True
+            runtime = path[len(QA.AGENT_RUNTIME_HTTP_PREFIX):] if path.startswith(QA.AGENT_RUNTIME_HTTP_PREFIX) else ''
+            if runtime in QA.AGENT_RUNTIMES:
+                file_path, reason = QA.agent_runtimes().get(runtime)
+                if file_path is None:
+                    # 503: it is on its way, ask again. 502: it cannot be had, and why.
+                    self._send_bootstrap_headers(502 if reason else 503, 'text/plain; charset=utf-8',
+                                                 QA.agent_runtime_unavailable(runtime, reason) if reason else '')
+                    return True
+            else:
+                try:
+                    file_path = QA.resolve_http_path(root, path)
+                except QA.ArtifactError:
+                    msg = QA.missing_artifact_error()
+                    self._send_bootstrap_headers(404, 'text/plain; charset=utf-8', msg)
+                    return True
             if not ALLOCATOR_ARTIFACT_DOWNLOADS.acquire(blocking=False):
                 with (BOUNDED.parked_slot() if BOUNDED is not None else nullcontext(True)) as waiting:
                     if not (waiting and ALLOCATOR_ARTIFACT_DOWNLOADS.acquire(timeout=20)):

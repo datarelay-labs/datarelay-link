@@ -303,6 +303,7 @@ python3 tests/test-repl-live-inventory.py
 ./tests/test-client-upgrade.sh
 python3 tests/test-agent-upgrade-runtime-preservation.py
 python3 tests/test-client-python-runtime.py
+python3 tests/test-agent-setup-through-server.py
 ./tests/test-client-upgrade-provenance.sh
 ./tests/test-ai-agent-unit-lifecycle.sh
 ./tests/test-safe-repo-copy.sh

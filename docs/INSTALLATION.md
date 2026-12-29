@@ -226,11 +226,32 @@ For manual enrollment, an Enrollment Code is also a one-time authorization for a
 
 ### Agent installation through the Server
 
-**Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust. One exception: a Mac without a compatible Python fetches the pinned Python runtime directly from its publisher (see [macOS Agent](MACOS_CLIENT.md)).
+**Mandatory in both Direct and Enterprise single-443:** every Agent product-related network download uses its configured DRLink Server, irrespective of general Internet reachability or customer proxy selection. There is no direct-upstream mode, opt-out, or fallback. Customer CONNECT proxy is an independent optional first hop to DRLink only. Reuse the configured management HTTPS endpoint for installation egress; Direct retains configured management/control ports (normally 6099/443), Enterprise uses 443. Do not introduce an extra public Egress port. Use one configured customer-facing FQDN for entry, management, artifacts and control where single-host deployment is required; detect and report inconsistent endpoint authorities rather than silently switching mode, host or trust.
 
 `sudo drlink set enrollment zero-touch` asks for an optional customer proxy (default none). For a proxy the command gets only the `-x` option of the first download; the user name and password are asked for on the Agent Host and are never part of the command. Manual enrollment uses the same installer. Use the command exactly as the Server prints it.
 
 Flow: Bootstrap via DRLink (customer proxy if selected) -> existing Installer checks OS prerequisites -> authenticated temporary install grant only if external dependencies are missing (Bootstrap/Enrollment before Python or Agent identity is required) -> existing apt/dnf/yum or native downloader uses scoped relay to existing Egress engine -> existing Server-local Agent/FRP artifacts -> enrollment -> save local Agent proxy -> start existing FRP -> close install grant. Native package manager resolves dependencies. No separate package catalog, mirror, cache, new proxy engine, or OS-wide settings. Customer only permits configured DRLink endpoints (Direct default management 6099/control 443; single-443 443); no new public port. Existing proxy and package settings outside installer processes remain unchanged. Reuse existing `show status`, `show managed-hosts`, `set remote-service` and `system update product`. `show proxy`, `set proxy` and `unset proxy` on the Agent change it later. If dependencies are already present, no installation grant is needed. A grant failure or missing qualified artifact stops installation with a clear error; no direct repository fallback, even on Internet-connected hosts. Use native package manager options scoped to the command, honor signature verification, prevent no_proxy and repository-specific settings from bypassing the relay; never rewrite global settings. macOS prerequisites must already be installed per supported platform policy.
+
+An Agent Host therefore needs no Internet access, only the Server. What each system needs, and where it comes from:
+
+| Agent Host | Needed before the installation | What the installation gets, and from where |
+|---|---|---|
+| Linux | `curl`, a package manager (`apt`, `dnf`, `yum`) | From the Server itself: the Agent and `frpc`. Through the Server, from the package repositories of the distribution, and only what is missing: `python3` (`python39` on EL8), `openssl`, `tar`, `ca-certificates` and other basic tools |
+| macOS (Apple Silicon) | `curl`, `openssl`, `tar`, `shasum` (part of macOS) | From the Server itself: the Agent, `frpc`, and Python when the Mac has none |
+| Windows | Windows PowerShell 5.1 (part of Windows) | From the Server itself: the Agent and `frpc` |
+
+A Linux host without Python or `openssl` cannot ask for packages yet. Its setup command brings along a Python from the Server and uses the OpenSSL library of the host until the package manager has installed both; what was brought is deleted when the command ends.
+
+The Server gets these Python files (26 to 30 MB each) once, when the first host asks, from `github.com` and `release-assets.githubusercontent.com`, compares them with the SHA-256 values that this release carries, and keeps them in `/var/lib/drlink/agent-runtimes`. For macOS it does so when you create the setup command, and says when it cannot. While the Server fetches a file, the host waits. If the Server cannot get it, the host shows the reason and what to do, installs nothing, and the same command can be run again.
+
+### A Server without Internet access
+
+`packages through the Server` means that the Server itself reaches the repositories and `github.com`. A Server that reaches neither still installs Agents on every host that already has the tools of the table above. For the others, prepare this:
+
+- Linux: point the package sources of the host and `install_repository_allowlist` to a mirror that the Server reaches, or install `python3`, `openssl` and `tar` from the installation medium first.
+- A Mac without Python: put the file that the message names into `/var/lib/drlink/agent-runtimes` on the Server. The Server accepts it only with the exact content.
+
+Without that preparation the setup stops with the missing tool or repository by name. It never looks for another source.
 
 The Server decides from which package repositories an Agent Host may install. `install_repository_allowlist` in `/etc/drlink/config.json` holds one list of `host:port` for each operating system (`ubuntu`, `debian`, `rocky`, `almalinux`, `fedora`, `amzn`, `rhel`; at most eight entries each). Without this setting the Server allows the official repositories of these systems. To use a mirror of your own, name it for the system and restart the allocator (`sudo systemctl restart drlink-allocator`):
 

@@ -477,7 +477,27 @@ def validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp):
     preflight_installer_url(
         installer, label='Agent installer URL', strict_https=not bool(_test_root()),
         ca_file=ca_file if zt.same_https_origin(installer, allocator) and not _test_root() else None)
+    if platform == 'macos' and not _test_root():
+        prepare_mac_runtime()
     return authority, pin
+
+
+def prepare_mac_runtime():
+    """A Mac without Python gets it from this Server. Say so now when the Server does not have it."""
+    qa = load_module(
+        'drlink_qualified_artifacts',
+        'lib/drlink_qualified_artifacts.py',
+        '/usr/local/lib/drlink/drlink_qualified_artifacts.py',
+    )
+    name = qa.agent_runtime_name('darwin', 'arm64')
+    store = qa.agent_runtimes()
+    if store.file(name) is not None:
+        return
+    sys.stderr.write('Getting Python for Macs that have none (once, 26 MB) ...\n')
+    reason = store.prepare(name, 90)
+    if reason:
+        sys.stderr.write('WARNING: a Mac without Python cannot be installed yet.\n'
+                         + qa.agent_runtime_unavailable(name, reason))
 
 
 def entry_script(alloc_mod, cfg, platform, locator, customer_proxy=''):

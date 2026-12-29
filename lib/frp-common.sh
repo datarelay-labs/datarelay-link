@@ -1778,6 +1778,19 @@ frp_prefer_newer_python() {
   return 1
 }
 
+frp_leave_bootstrap_tools() {
+  # The packages are installed: from here on only what stays on this host counts.
+  [[ -n "${FRP_BOOTSTRAP_TOOLS_DIR:-}" ]] || return 0
+  PATH=":$PATH:"
+  PATH="${PATH//":$FRP_BOOTSTRAP_TOOLS_DIR:"/:}"
+  PATH="${PATH#:}"
+  export PATH="${PATH%:}"
+  unset FRP_BOOTSTRAP_TOOLS_DIR _FRP_COMPAT_PYTHON_BIN
+  unset -f python3 2>/dev/null || true
+  hash -r 2>/dev/null || true
+  frp_select_compatible_python || true
+}
+
 frp_required_commands() {
   local role="${FRP_DEPENDENCY_ROLE:-client}"
   printf '%s\n' curl openssl python3 tar sha256sum timeout hostname install flock
@@ -1791,6 +1804,10 @@ frp_collect_missing_commands() {
   MISSING_COMMANDS=()
   while IFS= read -r cmd; do
     [[ -n "$cmd" ]] || continue
+    if [[ -n "${FRP_BOOTSTRAP_TOOLS_DIR:-}" && -e "$FRP_BOOTSTRAP_TOOLS_DIR/$cmd" ]]; then
+      MISSING_COMMANDS+=("$cmd")  # what the setup command brought along goes away with it
+      continue
+    fi
     if [[ "$cmd" == "python3" ]]; then
       if ! frp_python_version_ok; then
         MISSING_COMMANDS+=("$cmd")
@@ -2261,6 +2278,7 @@ ensure_dependencies() {
       done
     fi
   fi
+  frp_leave_bootstrap_tools
   frp_prefer_newer_python || true
   frp_collect_missing_commands
   frp_collect_missing_python_packages || { frp_print_unmapped_python_error; return 1; }

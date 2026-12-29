@@ -39,7 +39,8 @@ jobs:
           import sys
           sys.path.insert(0, 'lib')
           import frp_zero_touch
-          print(frp_zero_touch.MACOS_RUNTIME_URL)
+          import drlink_qualified_artifacts as qa
+          print(qa.AGENT_RUNTIME_RELEASE + qa.AGENT_RUNTIMES[frp_zero_touch.MACOS_RUNTIME][1].replace("+", "%2B"))
           print(frp_zero_touch.MACOS_RUNTIME_SHA256)
           PY
           )
@@ -345,7 +346,9 @@ jobs:
           FRP_CLIENT_TEST_ROOT="$RUNNER_TEMP/drlink-client-help" \
             bash "$out/dist/bootstrap-client.sh" --help
           if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
-            FRP_MACOS_RUNTIME_URL="${R2_PUBLIC_URL%/}/$R2_TEST_NAMESPACE/r2-package-runtime/macos-python-runtime.tar.gz" \
+            curl -fsS --proto '=https' --tlsv1.2 --max-redirs 0 --max-time 300 -o "$RUNNER_TEMP/macos-python-runtime.tar.gz" \
+              "${R2_PUBLIC_URL%/}/$R2_TEST_NAMESPACE/r2-package-runtime/macos-python-runtime.tar.gz"
+            DRLINK_TEST_RUNTIME_FILE="$RUNNER_TEMP/macos-python-runtime.tar.gz" \
               python3 tests/test-zero-touch-entry-fields.py EntryFields.test_native_macos_managed_runtime
           else
             echo "MACOS_MANAGED_RUNTIME_NATIVE=NOT_RUN (runner $(uname -s)/$(uname -m) is not Apple Silicon)"

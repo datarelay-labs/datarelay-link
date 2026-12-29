@@ -197,52 +197,17 @@ class EntryFields(unittest.TestCase):
             self.assertIn('neither publicly trusted for this name nor from this Server', errors.getvalue())
 
     @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'Bash required')
-    def test_posix_entry_dependency_setup(self):
-        """Missing/old Python handled before qualified manifest parsing.
-
-        Fake package manager is restricted to the disposable fixture. No host
-        packages or OS trust configuration are altered by this regression.
-        """
+    def test_posix_entry_uses_the_python_of_the_host(self):
+        """A supported interpreter is found under any name; test-agent-setup-through-server.py covers the others."""
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            def exe(name, body):
-                f = root / name
-                f.write_text('#!/bin/sh\n' + body + '\n')
-                f.chmod(0o755)
-            exe('uname', 'printf Linux')
-            exe('python3', 'exit 1')
-            exe('python3.9', 'exit 0')
-            exe('openssl', 'exit 0')
-            exe('apt-get', 'printf "%s\\n" "$*" >> "$TEST_ROOT/transactions"; exit 81')
-            env = dict(os.environ, PATH=d, TEST_ROOT=d)
-            script = zt._entry_posix_runtime_setup()
-            def run(tail):
-                return subprocess.run([shutil.which('bash'), '-ec', script + '\n' + tail],
-                                      env=env, capture_output=True, text=True, timeout=15)
-            existing = run('entry_ensure_openssl; entry_ensure_python; printf "%s" "$ENTRY_PYTHON"')
-            self.assertEqual(existing.returncode, 0, existing.stderr)
-            self.assertEqual(existing.stdout, str(root / 'python3.9'))
-            self.assertFalse((root/'transactions').exists())
-            (root/'python3.9').unlink()
-            failed = run('entry_ensure_python; echo EXECUTED')
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertNotIn('EXECUTED', failed.stdout)
-            self.assertIn('update -qq', (root/'transactions').read_text())
-            (root/'transactions').unlink()
-            (root/'openssl').unlink()
-            exe('apt-get', r'''printf "%s\n" "$*" >> "$TEST_ROOT/transactions"
-case "$*" in
-  *install*openssl*) printf "#!/bin/sh\nexit 0\n" > "$TEST_ROOT/openssl"; /bin/chmod +x "$TEST_ROOT/openssl" ;;
-  *install*python3*) printf "#!/bin/sh\nexit 0\n" > "$TEST_ROOT/python3"; /bin/chmod +x "$TEST_ROOT/python3" ;;
-esac''')
-            installed = run('entry_ensure_openssl; entry_ensure_python; printf "%s" "$ENTRY_PYTHON"')
-            self.assertEqual(installed.returncode, 0, installed.stderr)
-            self.assertEqual(installed.stdout, str(root / 'python3'))
-            self.assertIn('install -y --no-install-recommends openssl', (root/'transactions').read_text())
-            self.assertRegex((root/'transactions').read_text(),
-                             r'install -y --no-install-recommends python3(?:9)?(?:\n|$)')
-            choices = run('entry_linux_python_package rocky 8; printf " "; entry_linux_python_package rocky 9')
-            self.assertEqual(choices.stdout, 'python39 python3')
+            for name, body in (('uname', 'printf Linux'), ('python3', 'exit 1'), ('python3.9', 'exit 0'), ('openssl', 'exit 0')):
+                (root / name).write_text('#!/bin/sh\n' + body + '\n')
+                (root / name).chmod(0o755)
+            done = subprocess.run([shutil.which('bash'), '-ec', zt._entry_posix_runtime_setup() +
+                                   '\nentry_ensure_openssl; entry_ensure_python; printf "%s" "$ENTRY_PYTHON"'],
+                                  env=dict(os.environ, PATH=d), capture_output=True, text=True, timeout=15)
+            self.assertEqual((done.returncode, done.stdout), (0, str(root / 'python3.9')), done.stderr)
 
     @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'Bash required')
     def test_macos_runtime_of_an_earlier_release_is_replaced(self):
@@ -268,12 +233,13 @@ esac''')
 entry_os=Darwin
 uname() { [[ "$1" != -m ]] || echo arm64; }
 stat() { command stat -c '%u %a' "${@: -1}" 2>/dev/null || command stat -f '%u %Lp' "${@: -1}"; }
-shasum() { echo "''' + zt.MACOS_RUNTIME_SHA256 + r'''  archive"; }
-curl() { :; }
+entry_sha256() { echo "''' + zt.MACOS_RUNTIME_SHA256 + r'''"; }
+curl() { printf 200; }
 tar() { cp -R "$TEST_ROOT/fresh/python" "${@: -1}/"; }
 entry_macos_install_python "$TEST_ROOT/state" "$TEST_ROOT"
 '''
-                run = subprocess.run(['bash', '-c', script], env=dict(os.environ, TEST_ROOT=temp),
+                run = subprocess.run(['bash', '-c', script], env=dict(os.environ, TEST_ROOT=temp, FRP_ALLOCATOR_URL='https://server.test',
+                                              FRP_ALLOCATOR_CA_FILE='/dev/null'),
                                      capture_output=True, text=True, timeout=60)
                 self.assertEqual(run.returncode == 0, replaced, run.stderr)
                 self.assertEqual('refusing replacement' in run.stderr, not replaced)
@@ -285,17 +251,49 @@ entry_macos_install_python "$TEST_ROOT/state" "$TEST_ROOT"
     @unittest.skipUnless(sys.platform == 'darwin' and __import__('platform').machine() == 'arm64',
                          'native Apple Silicon runtime qualification')
     def test_native_macos_managed_runtime(self):
-        """Real pinned download/extract/execute, no system Python/CLT setup."""
+        """The real runtime from a DRLink Server, extracted and executed; no system Python/CLT setup."""
+        import drlink_qualified_artifacts as qa
+        import frp_pki
         with tempfile.TemporaryDirectory(prefix='drlink-macos-runtime-') as temp:
+            store = qa.AgentRuntimes(Path(temp) / 'server')
+            if os.environ.get('DRLINK_TEST_RUNTIME_FILE'):
+                store.directory.mkdir()
+                shutil.copyfile(os.environ['DRLINK_TEST_RUNTIME_FILE'], store.directory / zt.MACOS_RUNTIME)
+            self.assertEqual(store.prepare(zt.MACOS_RUNTIME, 300), '')
+            asked = []
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *_args):
+                    pass
+
+                def do_GET(self):
+                    asked.append(self.path)
+                    body = store.file(zt.MACOS_RUNTIME).read_bytes() if len(asked) > 1 else b''
+                    self.send_response(200 if body else 503)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            pki = frp_pki.ensure_pki(Path(temp) / 'pki', '127.0.0.1')
+            server = HTTPServer(('127.0.0.1', 0), Handler)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(pki['server_crt'], pki['server_key'])
+            server.socket = ctx.wrap_socket(server.socket, server_side=True)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
             base = Path(temp) / 'state'
             scratch = Path(temp) / 'scratch'
             scratch.mkdir(mode=0o700)
             env = dict(os.environ, TEST_STATE=str(base), TEST_SCRATCH=str(scratch),
+                       FRP_ALLOCATOR_URL='https://127.0.0.1:%d' % server.server_port,
+                       FRP_ALLOCATOR_CA_FILE=str(pki['ca_crt']),
                        PATH='/usr/bin:/bin:/usr/sbin:/sbin',
                        FRP_TEST_UNAME_S='Darwin', FRP_MACOS_STATE_ROOT='/state',
                        FRP_CLIENT_TEST_ROOT=temp,
                        TEST_COMMON=str(Path(__file__).resolve().parents[1]/'lib/frp-common.sh'))
             script = zt._entry_posix_runtime_setup() + r"""
+if curl -sS --max-time 20 -o /dev/null https://github.com/ 2>/dev/null; then echo 'the Internet is reachable' >&2; exit 9; fi
 entry_macos_install_python "$TEST_STATE" "$TEST_SCRATCH"
 managed="$(entry_macos_python_path "$TEST_STATE")"
 "$managed" -I -c 'import sys,ssl,sqlite3; print("MANAGED_PYTHON="+sys.version.split()[0])'
@@ -310,52 +308,16 @@ frp_select_compatible_python
 [[ "$(command -v python3)" == "$managed" ]]
 echo MACOS_MANAGED_RUNTIME_NATIVE=PASS
 """
-            run = subprocess.run(['/bin/bash', '-euo', 'pipefail', '-c', script],
+            # Like a Mac that reaches the Server and nothing else.
+            only_here = '(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))'
+            run = subprocess.run(['/usr/bin/sandbox-exec', '-p', only_here, '/bin/bash', '-euo', 'pipefail', '-c', script],
                                  env=env, capture_output=True, text=True, timeout=360)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn('MANAGED_PYTHON=3.11.18', run.stdout)
+            self.assertEqual(asked, ['/artifacts/runtime/' + zt.MACOS_RUNTIME] * 2)
             self.assertIn('MACOS_MANAGED_RUNTIME_NATIVE=PASS', run.stdout)
             self.assertEqual(list((base/'runtime').glob('.python-install.*')), [])
             print(run.stdout.strip())
-
-    @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'Bash required')
-    def test_macos_runtime_test_override_is_exact_and_no_redirect(self):
-        with tempfile.TemporaryDirectory(prefix='drlink-macos-runtime-url-') as temp:
-            root = Path(temp)
-            base = root / 'state'
-            scratch = root / 'scratch'
-            scratch.mkdir(mode=0o700)
-            curl_log = root / 'curl-args'
-            script = r'''uname() { case "$1" in -s) echo Darwin;; -m) echo arm64;; *) command uname "$@";; esac; }
-stat() { printf '%s 755' "$(id -u)"; }
-''' + zt._entry_posix_runtime_setup() + r'''
-curl() { printf '%s\n' "$@" > "$CURL_LOG"; return 77; }
-entry_macos_install_python "$TEST_STATE" "$TEST_SCRATCH"
-'''
-            valid = ('https://download.datarelay.run/test/pr-339/' + 'a' * 40 +
-                     '/12345/r2-package-runtime/macos-python-runtime.tar.gz')
-            env = dict(os.environ, TEST_STATE=str(base), TEST_SCRATCH=str(scratch),
-                       CURL_LOG=str(curl_log), PATH='/usr/bin:/bin:/usr/sbin:/sbin',
-                       FRP_TEST_UNAME_S='Darwin', FRP_MACOS_STATE_ROOT='/state',
-                       FRP_MACOS_RUNTIME_URL=valid)
-            result = subprocess.run(['/bin/bash', '-euo', 'pipefail', '-c', script],
-                                    env=env, capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            args = curl_log.read_text().splitlines()
-            self.assertIn('--max-redirs', args)
-            self.assertEqual(args[args.index('--max-redirs') + 1], '0')
-            self.assertEqual(args[args.index('--max-time') + 2], valid)
-            for invalid in (valid.replace('https://', 'http://'),
-                            valid.replace('download.datarelay.run', 'evil.example'),
-                            valid + '?redirect=1',
-                            valid.replace('/test/pr-339/', '/stable/')):
-                curl_log.unlink(missing_ok=True)
-                bad_env = dict(env, FRP_MACOS_RUNTIME_URL=invalid)
-                failed = subprocess.run(['/bin/bash', '-euo', 'pipefail', '-c', script],
-                                        env=bad_env, capture_output=True, text=True, timeout=10)
-                self.assertNotEqual(failed.returncode, 0)
-                self.assertIn('invalid TEST macOS runtime URL', failed.stderr)
-                self.assertFalse(curl_log.exists())
 
     def test_candidate_generation_skips_reserved(self):
         with patch.object(zt.secrets, "choice", side_effect=list("zt000000A3xK9mP2")):

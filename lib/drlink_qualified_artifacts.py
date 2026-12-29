@@ -14,6 +14,9 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
+import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -41,6 +44,26 @@ SUPPORTED = (
     ("windows", "amd64", "frp_0.72.1_windows_amd64_client.zip",
      "c48ac9352585a8c5ce625aefcbf0a3f566fc5c7b9ded36c287035df1d05aa717"),
 )
+
+# The interpreter for a new Agent Host that has none: for good on a Mac, on Linux only until the
+# package manager of the host has installed one. An Agent Host never goes to the publisher. This
+# Server fetches a file once, when the first host asks for it, and checks it against these values.
+AGENT_RUNTIME_VERSION = "3.11.18"
+AGENT_RUNTIME_RELEASE = "https://github.com/astral-sh/python-build-standalone/releases/download/20261123/"
+AGENT_RUNTIME_HOSTS = ("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
+AGENT_RUNTIME_DIR = "/var/lib/drlink/agent-runtimes"
+AGENT_RUNTIMES = {
+    "python-3.11.18-darwin-arm64.tar.gz": (
+        "macOS on Apple Silicon", "cpython-3.11.18+20261123-aarch64-apple-darwin-install_only.tar.gz",
+        27139797, "e1b27b6f634cf9c01722ebae87be0b08c98a21e5b123edbdf3a0e7bf4b57e0ee"),
+    "python-3.11.18-linux-amd64.tar.gz": (
+        "Linux x86_64", "cpython-3.11.18+20261123-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        30809935, "75b92c55bc6a5f58fe4d08fc5261c983b2b17930192d62946fe7c9cf6fd66316"),
+    "python-3.11.18-linux-arm64.tar.gz": (
+        "Linux ARM64", "cpython-3.11.18+20261123-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        31168662, "cc55f9298334bfd87f932368368dc33f88d608dacc01bd6602a05e01dc9e376f"),
+}
+AGENT_RUNTIME_HTTP_PREFIX = "/artifacts/runtime/"
 
 _SAFE_REL = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 _FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -313,6 +336,148 @@ def resolve_http_path(root, request_path):
     if not candidate.is_file():
         raise ArtifactError(missing_artifact_error(), "ARTIFACT_MISSING")
     return candidate
+
+
+class _PublisherRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlparse(newurl)
+        if target.scheme != "https" or target.hostname not in AGENT_RUNTIME_HOSTS or target.port not in (None, 443):
+            raise OSError("the publisher pointed to another address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class AgentRuntimes:
+    """The interpreters on this Server. A file that is not here is fetched once, in the background."""
+
+    FETCH_SECONDS = 600
+    RETRY_SECONDS = 30  # a failure is the answer for this long; the next request then tries again
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self._lock = threading.Lock()
+        self._checked = {}
+        self._fetching = {}
+        self._failed = {}
+
+    def file(self, name):
+        """The path of a complete file with the pinned content, or None."""
+        size, digest = AGENT_RUNTIMES[name][2:]
+        path = self.directory / name
+        try:
+            info = path.lstat()
+        except OSError:
+            return None
+        stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+        if self._checked.get(name) != stamp:
+            if not path.is_file() or path.is_symlink() or info.st_size != size or sha256_file(path) != digest:
+                return None
+            self._checked[name] = stamp
+        return path
+
+    def get(self, name):
+        """(path, "") when it is here, (None, "") while it is being fetched, (None, reason) after a failure."""
+        with self._lock:
+            path = self.file(name)
+            if path is not None:
+                return path, ""
+            failed = self._failed.get(name)
+            if failed and time.monotonic() - failed[0] < self.RETRY_SECONDS:
+                return None, failed[1]
+            if name not in self._fetching:
+                self._failed.pop(name, None)
+                self._fetching[name] = threading.Thread(target=self._fetch, args=(name,), daemon=True)
+                self._fetching[name].start()
+            return None, ""
+
+    def prepare(self, name, seconds):
+        """Wait until the file is here. Returns "" or the reason why it is not."""
+        end = time.monotonic() + seconds
+        while True:
+            path, reason = self.get(name)
+            if path is not None or reason:
+                return reason
+            if time.monotonic() >= end:
+                return "the download takes longer than %d seconds" % seconds
+            time.sleep(0.2)
+
+    def _fetch(self, name):
+        reason = ""
+        try:
+            self._download(name)
+        except Exception as exc:  # whatever it was, the host that asked gets an answer
+            cause = getattr(exc, "reason", None) or exc
+            reason = " ".join(str(cause).split())[:200] or type(exc).__name__
+        with self._lock:
+            self._fetching.pop(name, None)
+            if reason:
+                self._failed[name] = (time.monotonic(), reason)
+
+    def _download(self, name):
+        upstream, size, digest = AGENT_RUNTIMES[name][1:]
+        self.directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+        for left in self.directory.glob(".*.part"):  # of a process that was ended
+            if time.time() - left.stat().st_mtime > self.FETCH_SECONDS:
+                left.unlink()
+        part = self.directory / (".%s.%d.part" % (name, os.getpid()))
+        end = time.monotonic() + self.FETCH_SECONDS
+        opener = urllib.request.build_opener(_PublisherRedirects())
+        found = hashlib.sha256()
+        have = 0
+        try:
+            with opener.open(AGENT_RUNTIME_RELEASE + upstream.replace("+", "%2B"), timeout=20) as source, \
+                    open(part, "wb") as out:
+                while True:
+                    chunk = source.read(262144)
+                    if not chunk:
+                        break
+                    have += len(chunk)
+                    if have > size:
+                        break
+                    if time.monotonic() > end:
+                        raise OSError("the download took longer than %d seconds" % self.FETCH_SECONDS)
+                    found.update(chunk)
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            if have != size or found.hexdigest() != digest:
+                raise OSError("the file does not have the expected content")
+            os.chmod(part, 0o644)
+            os.replace(part, self.directory / name)
+        finally:
+            if part.exists():
+                part.unlink()
+
+
+_AGENT_RUNTIMES = {}
+
+
+def agent_runtimes():
+    """The interpreters of this Server, one object for the whole process."""
+    directory = os.environ.get("DRLINK_AGENT_RUNTIME_DIR", "").strip()
+    if not directory:
+        root = os.environ.get("FRP_SERVER_TEST_ROOT") or os.environ.get("FRP_DEPLOY_TEST_ROOT") or ""
+        directory = str(Path(root) / AGENT_RUNTIME_DIR.lstrip("/")) if root else AGENT_RUNTIME_DIR
+    return _AGENT_RUNTIMES.setdefault(directory, AgentRuntimes(directory))
+
+
+def agent_runtime_name(platform, architecture):
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(str(architecture), str(architecture))
+    name = "python-%s-%s-%s.tar.gz" % (AGENT_RUNTIME_VERSION, platform, arch)
+    return name if name in AGENT_RUNTIMES else ""
+
+
+def agent_runtime_unavailable(name, reason):
+    """What the operator can do; the host that asked shows it."""
+    system, upstream, _size, digest = AGENT_RUNTIMES[name]
+    return (
+        "This DRLink Server could not get Python for %s: %s.\n"
+        "On the Server, either allow HTTPS to %s,\n"
+        "or put the file %s\n"
+        "of the python-build-standalone release 20261123 there as\n"
+        "  %s/%s\n"
+        "  (SHA-256 %s)\n"
+        % (system, reason, " and ".join(AGENT_RUNTIME_HOSTS[:2]), upstream, AGENT_RUNTIME_DIR, name, digest)
+    )
 
 
 def _copy_file(src, dest, mode=0o644):

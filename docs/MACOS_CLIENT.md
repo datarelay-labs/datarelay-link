@@ -16,12 +16,12 @@ The first-batch native Apple Silicon assets passed build/runtime tests in 491801
 - Apple Silicon (`arm64`)
 - macOS 11 Big Sur or newer
 - `sudo`, launchd, `curl`, `openssl`, `tar`, and `shasum` (OS tools)
-- Network access to the Server and, when no compatible Python is present,
-  the pinned upstream Python Build Standalone release over authenticated HTTPS.
+- Network access to the Server, and to nothing else
 
 The Zero-Touch Bootstrap provisions a product-owned, SHA256-pinned Apple
 Silicon Python runtime when needed, without requiring Homebrew or Command
-Line Tools. It does not modify the system Python, enable Remote Login or change
+Line Tools. The Mac gets it from the Server
+([Agent installation through the Server](INSTALLATION.md#agent-installation-through-the-server)). It does not modify the system Python, enable Remote Login or change
 the firewall, and it creates no user. (The first service published by hostname
 creates the hidden account `_drlinkweb`, see below.) Manual installation still requires a
 compatible existing Python. The managed interpreter is under the Agent state

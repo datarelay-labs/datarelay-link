@@ -12,6 +12,7 @@ import json
 import re
 import secrets
 import shlex
+from pathlib import Path
 from urllib.parse import urlparse
 
 try:
@@ -48,9 +49,19 @@ BOOTSTRAP_RESERVED_LOCATORS = frozenset({'enroll', 'zt0000', 'zt000000', 'health
 
 # Product-local Apple Silicon interpreter, not an unpinned Homebrew/CLT
 # prerequisite. Pin the upstream release artifact rather than its mutable latest.
-MACOS_RUNTIME_URL = ('https://github.com/astral-sh/python-build-standalone/releases/download/20261123/'
-                     'cpython-3.11.18%2B20261123-aarch64-apple-darwin-install_only.tar.gz')
-MACOS_RUNTIME_SHA256 = 'e1b27b6f634cf9c01722ebae87be0b08c98a21e5b123edbdf3a0e7bf4b57e0ee'
+def _agent_runtimes():
+    """The pinned interpreters, from the module that hands them out."""
+    import importlib.util
+    path = Path(__file__).resolve().with_name('drlink_qualified_artifacts.py')
+    spec = importlib.util.spec_from_file_location('drlink_qualified_artifacts_pins', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {name: item[3] for name, item in module.AGENT_RUNTIMES.items()}
+
+
+AGENT_RUNTIMES = _agent_runtimes()
+MACOS_RUNTIME = 'python-3.11.18-darwin-arm64.tar.gz'
+MACOS_RUNTIME_SHA256 = AGENT_RUNTIMES[MACOS_RUNTIME]
 
 
 
@@ -315,34 +326,173 @@ def _private_ca_pin_shell(allocator_url, ca_sha256):
     ) % (shell_quote(ca_url), shell_quote(fp), fp)
 
 
+# A small installation of EL10 has the OpenSSL library, which its package manager needs, but not the
+# program. The program itself comes through the Server; the request for it already has to be signed.
+_OPENSSL_FROM_LIBRARY = r'''# The few openssl commands of this setup, for a host that has only the library.
+import base64, ctypes, os, sys
+P, by = ctypes.c_void_p, ctypes.byref
+P256 = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+def die(text):
+    sys.stderr.write("openssl (library): %s\n" % text)
+    raise SystemExit(1)
+for name in ("libcrypto.so.3", "libcrypto.so.1.1"):
+    try:
+        C = ctypes.CDLL(name)
+        break
+    except OSError:
+        pass
+else:
+    die("this host has no OpenSSL library")
+def ptr(name, *args):
+    function = getattr(C, name)
+    function.restype = P
+    return P(function(*args) or die(name + " failed"))
+def ok(name, *args):
+    if getattr(C, name)(*args) != 1:
+        die(name + " failed")
+def written(name, *args):
+    bio, data = ptr("BIO_new", ptr("BIO_s_mem")), P()
+    ok(name, bio, *args)
+    C.BIO_ctrl.restype = ctypes.c_long
+    return ctypes.string_at(data, C.BIO_ctrl(bio, 3, ctypes.c_long(0), by(data)))
+def read(kind, path):
+    data = open(path, "rb").read()
+    return ptr("PEM_read_bio_" + kind, ptr("BIO_new_mem_buf", data, len(data)), None, None, None)
+def der(pem):
+    return base64.b64decode(b"".join(pem.split(b"\n")[1:-2]))
+command, rest, option = sys.argv[1], sys.argv[2:], {}
+while rest:
+    word = rest.pop(0)
+    option[word] = rest.pop(0) if word in ("-in", "-out", "-outform", "-name", "-sign") and rest else True
+def put(data):
+    if "-out" in option:
+        with open(option["-out"], "wb") as out:
+            out.write(data)
+    else:
+        sys.stdout.buffer.write(data)
+if command == "rand" and set(option) == {"-hex", "16"}:
+    put(os.urandom(16).hex().encode() + b"\n")
+elif command == "ecparam" and option.get("-name") == "prime256v1" and "-genkey" in option:
+    context, key = ptr("EVP_PKEY_CTX_new_id", 408, None), P()
+    ok("EVP_PKEY_keygen_init", context)
+    ok("EVP_PKEY_CTX_ctrl_str", context, b"ec_paramgen_curve", b"prime256v1")
+    ok("EVP_PKEY_keygen", context, by(key))
+    put(written("PEM_write_bio_PrivateKey_traditional", key, None, None, 0, None, None))
+elif command in ("ec", "pkey") and "-in" in option:
+    key = read("PUBKEY" if "-pubin" in option else "PrivateKey", option["-in"])
+    public = written("PEM_write_bio_PUBKEY", key)
+    if "-text" in option:
+        if not der(public).startswith(P256):
+            die("not a P-256 key")
+        put(b"Public-Key: (256 bit)\nASN1 OID: prime256v1\nNIST CURVE: P-256\n")
+    elif "-pubin" in option or "-pubout" in option:
+        put(der(public) if option.get("-outform") == "DER" else public)
+    else:
+        die("unsupported command")
+elif command == "dgst" and "-sha256" in option and "-sign" in option:
+    data, size = sys.stdin.buffer.read(), ctypes.c_size_t()
+    state = ptr("EVP_MD_CTX_new")
+    ok("EVP_DigestSignInit", state, None, ptr("EVP_sha256"), None, read("PrivateKey", option["-sign"]))
+    ok("EVP_DigestSign", state, None, by(size), data, ctypes.c_size_t(len(data)))
+    signature = ctypes.create_string_buffer(size.value)
+    ok("EVP_DigestSign", state, signature, by(size), data, ctypes.c_size_t(len(data)))
+    put(signature.raw[:size.value])
+elif command == "x509" and "-in" in option:
+    certificate = written("PEM_write_bio_X509", read("X509", option["-in"]))
+    if "-noout" not in option:
+        put(der(certificate) if option.get("-outform") == "DER" else certificate)
+else:
+    die("unsupported command")
+'''
+
+
 def _entry_posix_runtime_setup():
-    """Provision missing Linux prerequisites via existing OS repository trust.
+    """Python for a host that has none, from the DRLink Server and from nowhere else.
 
     This is part of the downloaded entry, never a customer command field.
     Do not change repository configuration, trust anchors or system Python
-    links. Darwin can install the independently pinned portable runtime in
-    the product-owned directory, without installing CLT or Homebrew.
+    links. A Mac keeps the pinned runtime in the product-owned directory,
+    without CLT or Homebrew. Linux uses it only until the installer has got
+    the package of the distribution through the Server.
     """
-    return r"""entry_os="$(uname -s)"
-entry_linux_python_package() {
-  case "$1:$2" in
-    rhel:8|centos:8|rocky:8|almalinux:8|ol:8) printf '%s' python39 ;;
-    *) printf '%s' python3 ;;
-  esac
+    text = r"""entry_os="$(uname -s)"
+entry_sha256() {
+  local sum=(sha256sum)
+  type sha256sum >/dev/null 2>&1 || sum=(shasum -a 256)
+  "${sum[@]}" "$1" | awk '{print tolower($1)}'
 }
-entry_install_linux_packages() {
-  [[ "$entry_os" == Linux ]] || return 1
-  if command -v apt-get >/dev/null 2>&1; then
-    apt-get update -qq &&
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
-  elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y "$@"
-  elif command -v yum >/dev/null 2>&1; then
-    yum install -y "$@"
+entry_server_python() {
+  # The same Server, certificate and customer proxy as for the installer; no other address.
+  local name="$1" want="$2" archive="$3" code tries=0
+  echo "Getting Python from the DRLink Server ..." >&2
+  while :; do
+    code="$(curl -sS --proto "=https" --tlsv1.2 --max-redirs 0 --max-time 900 --cacert "$FRP_ALLOCATOR_CA_FILE" \
+      -o "$archive" -w '%{http_code}' "${FRP_ALLOCATOR_URL%/}/artifacts/runtime/$name")" || code=000
+    [[ "$code" != 200 ]] || break
+    if [[ "$code" == 503 && "$tries" -lt 120 ]]; then
+      # The Server is still fetching it, or serves many hosts at this moment.
+      tries=$((tries + 1)); sleep 5; continue
+    fi
+    echo "ERROR: this host has no Python 3.7 or newer, and the DRLink Server did not provide it (HTTP $code)." >&2
+    if [[ "$code" == 502 && -s "$archive" ]]; then head -c 1500 "$archive" | LC_ALL=C tr -cd '\n\40-\176' >&2; fi
+    echo "Nothing was installed. Correct the cause and run the same command again." >&2
+    return 1
+  done
+  [[ "$(entry_sha256 "$archive")" == "$want" ]] || {
+    echo "ERROR: managed Python archive SHA256 mismatch. Nothing was installed." >&2; return 1
+  }
+}
+entry_tools() {
+  # What this command brings along is found in one folder, which goes away with it. The installer
+  # does not count it as installed. A hardened host may not run programs from /tmp.
+  local dir
+  [[ -z "${FRP_BOOTSTRAP_TOOLS_DIR:-}" ]] || return 0
+  ENTRY_TOOLS_HOME="$(mktemp -d /var/lib/drlink-bootstrap.XXXXXX)" || return 1
+  for dir in "$WORKDIR" "$ENTRY_TOOLS_HOME"; do
+    mkdir -m 0700 "$dir/tools" && printf '#!/bin/sh\nexit 0\n' > "$dir/tools/probe" && chmod 0700 "$dir/tools/probe" || return 1
+    if "$dir/tools/probe" 2>/dev/null; then
+      rm -f "$dir/tools/probe"
+      export FRP_BOOTSTRAP_TOOLS_DIR="$dir/tools" PATH="$dir/tools:$PATH"
+      return 0
+    fi
+  done
+  echo "ERROR: this host runs no program from /tmp or /var/lib (mount option noexec). Nothing was installed." >&2
+  return 1
+}
+entry_unpack() {
+  # A small installation of RHEL and its relatives has no tar, but the Python of its package manager.
+  if command -v tar >/dev/null 2>&1; then
+    tar -xzf "$1" --no-same-owner -C "$2"
+  elif [[ -x /usr/libexec/platform-python ]]; then
+    /usr/libexec/platform-python -I -c 'import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2])' "$1" "$2"
   else
-    echo "ERROR: no supported OS package manager for Bootstrap dependencies" >&2
+    echo "ERROR: the program tar is missing on this host. Install it, then run the same command again." >&2
     return 1
   fi
+}
+entry_linux_python() {
+  # Only for the way to the package manager; it goes away with this script.
+  local name want dir
+  case "$(uname -m)" in
+    x86_64|amd64) name=@LINUX_AMD64@ want=@LINUX_AMD64_SHA@ ;;
+    aarch64|arm64) name=@LINUX_ARM64@ want=@LINUX_ARM64_SHA@ ;;
+    *) echo "ERROR: this host has no Python 3.7 or newer, and there is none for the processor $(uname -m)." >&2; return 1 ;;
+  esac
+  entry_server_python "$name" "$want" "$WORKDIR/python.tar.gz" || return 1
+  entry_tools || return 1
+  dir="${FRP_BOOTSTRAP_TOOLS_DIR%/tools}"
+  entry_unpack "$WORKDIR/python.tar.gz" "$dir" || {
+    echo "ERROR: Python could not be unpacked in $dir (150 MB of free space are needed). Nothing was installed." >&2; return 1
+  }
+  rm -f "$WORKDIR/python.tar.gz"
+  "$dir/python/bin/python3" -I -c 'import ssl, sqlite3' >/dev/null 2>&1 || {
+    echo "ERROR: the Python from the DRLink Server does not run on this host. Install python3 with the package manager of" >&2
+    echo "this host, then run the same command again. Nothing was installed." >&2
+    return 1
+  }
+  ln -s "$dir/python/bin/python3" "$FRP_BOOTSTRAP_TOOLS_DIR/python3" || return 1
+  hash -r
+  ENTRY_PYTHON="$FRP_BOOTSTRAP_TOOLS_DIR/python3"
 }
 entry_find_python() {
   local candidate bin
@@ -371,13 +521,19 @@ entry_find_python() {
 entry_ensure_openssl() {
   command -v openssl >/dev/null 2>&1 && return 0
   if [[ "$entry_os" == Linux ]]; then
-    entry_install_linux_packages openssl || return 1
+    entry_ensure_python || return 1
+    entry_tools || return 1
+    { printf '#!%s -I\n' "$(type -P "$ENTRY_PYTHON")"; cat <<'DRLINK_OPENSSL'
+@OPENSSL_FROM_LIBRARY@DRLINK_OPENSSL
+    } > "$FRP_BOOTSTRAP_TOOLS_DIR/openssl" || return 1
+    chmod 0700 "$FRP_BOOTSTRAP_TOOLS_DIR/openssl"
     hash -r
+    openssl rand -hex 16 >/dev/null && return 0
   fi
-  command -v openssl >/dev/null 2>&1 || {
-    echo "ERROR: Bootstrap cannot provision OpenSSL on this host" >&2
-    return 1
-  }
+  echo "ERROR: the program openssl is missing on this host; it makes the key this host identifies itself with." >&2
+  echo "Install the package openssl from the package source or installation medium of this system, then run the same" >&2
+  echo "command again. Nothing was installed." >&2
+  return 1
 }
 entry_owned_path() {
   local path="$1" meta owner mode
@@ -421,7 +577,7 @@ entry_macos_earlier_python() {
   [[ "$sha" =~ ^[0-9a-f]{64}$ && "$sha" != @MACOS_SHA@ ]]
 }
 entry_macos_install_python() (
-  local base="$1" scratch="$2" runtime="$1/runtime/python" stage="" archive got runtime_url test_runtime=0
+  local base="$1" scratch="$2" runtime="$1/runtime/python" stage="" archive
   [[ "$entry_os" == Darwin && "$(uname -m)" == arm64 ]] || {
     echo "ERROR: the managed runtime requires Apple Silicon macOS" >&2; return 1
   }
@@ -441,24 +597,7 @@ entry_macos_install_python() (
   stage="$(mktemp -d "$base/runtime/.python-install.XXXXXX")" || return 1
   trap 'rm -rf "$stage"' EXIT
   archive="$scratch/drlink-macos-python.tar.gz"
-  runtime_url='@MACOS_URL@'
-  if [[ -n "${FRP_MACOS_RUNTIME_URL:-}" ]]; then
-    runtime_url="$FRP_MACOS_RUNTIME_URL"
-    test_runtime=1
-    [[ "$runtime_url" =~ ^https://download\.datarelay\.run/test/pr-339/[0-9a-f]{40}/[1-9][0-9]*/r2-package-runtime/macos-python-runtime\.tar\.gz$ ]] || {
-      echo "ERROR: invalid TEST macOS runtime URL" >&2; return 1
-    }
-  fi
-  echo "Preparing Data Relay Link managed Python runtime ..." >&2
-  if [[ "$test_runtime" == 1 ]]; then
-    curl -fsS --proto '=https' --tlsv1.2 --max-redirs 0 --max-time 300 "$runtime_url" -o "$archive" || return 1
-  else
-    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 "$runtime_url" -o "$archive" || return 1
-  fi
-  got="$(shasum -a 256 "$archive" | awk '{print tolower($1)}')" || return 1
-  [[ "$got" == @MACOS_SHA@ ]] || {
-    echo "ERROR: managed Python archive SHA256 mismatch" >&2; return 1
-  }
+  entry_server_python @MACOS_NAME@ @MACOS_SHA@ "$archive" || return 1
   # Exact upstream archive was inspected; never extract before digest match.
   tar -xzf "$archive" --no-same-owner -C "$stage" || return 1
   [[ -d "$stage/python" && ! -L "$stage/python" && -x "$stage/python/bin/python3" ]] || return 1
@@ -479,7 +618,7 @@ entry_macos_install_python() (
   entry_macos_python_path "$base" >/dev/null || return 1
 )
 entry_ensure_python() {
-  local package ID="" VERSION_ID="" macbase='/Library/Application Support/drlink'
+  local macbase='/Library/Application Support/drlink'
   if [[ "$entry_os" == Darwin ]]; then
     if ENTRY_PYTHON="$(entry_macos_python_path "$macbase")"; then
       export PATH="${ENTRY_PYTHON%/*}:$PATH"
@@ -495,17 +634,15 @@ entry_ensure_python() {
     return 0
   fi
   entry_find_python && return 0
-  if [[ "$entry_os" == Linux ]]; then
-    if [[ -r /etc/os-release ]]; then . /etc/os-release; fi
-    package="$(entry_linux_python_package "$ID" "${VERSION_ID%%.*}")"
-    entry_install_linux_packages "$package" || return 1
-    hash -r
-    entry_find_python && return 0
-  fi
-  echo "ERROR: compatible Python runtime is not available to the Bootstrap" >&2
-  return 1
-}""".replace('@MACOS_SHA@', shell_quote(MACOS_RUNTIME_SHA256)).replace(
-        '@MACOS_URL@', shell_quote(MACOS_RUNTIME_URL))
+  entry_linux_python
+}"""
+    text = text.replace('@OPENSSL_FROM_LIBRARY@', _OPENSSL_FROM_LIBRARY)
+    for mark, name in (('MACOS', MACOS_RUNTIME), ('LINUX_AMD64', 'python-3.11.18-linux-amd64.tar.gz'),
+                       ('LINUX_ARM64', 'python-3.11.18-linux-arm64.tar.gz')):
+        digest = shell_quote(AGENT_RUNTIMES[name])
+        text = text.replace('@%s_SHA@' % mark, digest).replace(
+            '@%s@' % ('MACOS_NAME' if mark == 'MACOS' else mark), shell_quote(name))
+    return text
 
 
 def _qualified_linux_shell(installer_url, allocator_url, ca_file, bundle_file, workdir, *, entry=False):
@@ -741,16 +878,16 @@ def render_short_url_bootstrap_script(allocator_url, ca_sha256, installer_url, *
         'export FRP_ALLOCATOR_URL FRP_ALLOCATOR_CA_SHA256 FRP_BOOTSTRAP_LOCATOR',
         'export FRP_ZERO_TOUCH=1',
         'WORKDIR="$(mktemp -d /tmp/drlink-bootstrap.XXXXXX)"',
-        'cleanup() { rm -rf "$WORKDIR"; }',
+        'cleanup() { rm -rf "$WORKDIR" ${ENTRY_TOOLS_HOME:+"$ENTRY_TOOLS_HOME"}; }',
         'trap cleanup EXIT',
         'umask 077',
         *([_entry_posix_proxy(proxy_endpoint, allocator)] if proxy_endpoint else []),
         _entry_posix_runtime_setup(),
-        'entry_ensure_openssl',
         'FRP_ALLOCATOR_CA_FILE="$WORKDIR/allocator-ca.crt"',
         'printf %s %s > "$FRP_ALLOCATOR_CA_FILE"' % ('%s', shell_quote(ca_pem)),
+        'entry_ensure_openssl',
         'openssl x509 -in "$FRP_ALLOCATOR_CA_FILE" -outform DER -out "$WORKDIR/ca.der"',
-        '''CA_GOT="$(openssl dgst -sha256 "$WORKDIR/ca.der" | awk '{print tolower($NF)}')"''',
+        'CA_GOT="$(entry_sha256 "$WORKDIR/ca.der")"',
         '[[ "$CA_GOT" == "$FRP_ALLOCATOR_CA_SHA256" ]] || { echo "ERROR: CA fingerprint mismatch" >&2; exit 1; }',
         'export FRP_ALLOCATOR_CA_FILE',
         'SUMS_FILE="$WORKDIR/SHA256SUMS"',
