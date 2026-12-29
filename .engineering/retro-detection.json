@@ -317,7 +317,8 @@
      "RestartClosureTests.test_any_helper_changed_detects_a_changed_helper_only"
     ]
    },
-   "expect": "FAIL: RestartClosureTests.test_allocator_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_access_plugin_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_egress_gateway_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_tcp_egress_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_mcp_bridge_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_named_audit_gaps_are_restart_triggers|FAIL: RestartClosureTests.test_update_flow_restarts_each_service_from_its_list|FAIL: RestartClosureTests.test_any_helper_changed_detects_a_changed_helper_only"
+   "expect": "FAIL: RestartClosureTests.test_allocator_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_access_plugin_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_egress_gateway_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_tcp_egress_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_mcp_bridge_restarts_for_its_whole_import_closure|FAIL: RestartClosureTests.test_named_audit_gaps_are_restart_triggers|FAIL: RestartClosureTests.test_update_flow_restarts_each_service_from_its_list",
+   "note": "test_any_helper_changed_detects_a_changed_helper_only runs, but it is no evidence: the function that it calls came with the fix, so the defective commit answers command not found."
   },
   {
    "id": "IA-10",

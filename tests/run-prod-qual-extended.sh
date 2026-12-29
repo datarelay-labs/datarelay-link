@@ -496,7 +496,8 @@ PY
   set +e
   if [[ -n "$PQ_WINDOWS" ]]; then
     local windows_curl="curl.exe -sS -o NUL --max-time 25 -x http://${SERVER_IP}:${EGRESS_PORT}"
-    pq_ssh "$PQ_WINDOWS" "cmd.exe /V:OFF /C \"$windows_curl -w denied=%{http_code}; http://$windows_mark/& $windows_curl -w http=%{http_code}; http://example.com/& $windows_curl -w https=%{http_code}; https://example.com/\"" >"$OUT/extended/egress-windows.log" 2>&1
+    # Not pq_ssh: that is for hosts that the run changes. This only asks through the proxy and changes nothing there.
+    ssh "${PROD_QUAL_SSH_OPTS[@]}" "$PQ_WINDOWS" "cmd.exe /V:OFF /C \"$windows_curl -w denied=%{http_code}; http://$windows_mark/& $windows_curl -w http=%{http_code}; http://example.com/& $windows_curl -w https=%{http_code}; https://example.com/\"" >"$OUT/extended/egress-windows.log" 2>&1
     wrc=$?
   else
     printf "No assigned Windows fixture\n" >"$OUT/extended/egress-windows.log"

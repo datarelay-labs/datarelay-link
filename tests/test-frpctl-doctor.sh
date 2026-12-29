@@ -192,7 +192,7 @@ import json, sys
 from pathlib import Path
 Path(sys.argv[1]).write_text(json.dumps({
     "policy_healthy": True,
-    "policy_generation": 1,
+    "policy_generation": 0,  # the revision of the new database
     "max_concurrent": 64,
     "per_source_limit": 16,
     "dns_pending_limit": 32,
@@ -203,7 +203,7 @@ import json, sys
 from pathlib import Path
 Path(sys.argv[1]).write_text(json.dumps({
     "healthy": True,
-    "policy_generation": 1,
+    "policy_generation": 0,  # the revision of the new database
 }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
   : >"$tree/var/log/drlink/audit.jsonl"

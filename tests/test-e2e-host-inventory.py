@@ -187,6 +187,8 @@ pq_ssh() {
   fi
   return "$mock_rc"
 }
+PROD_QUAL_SSH_OPTS=(-o BatchMode=yes)
+ssh() { shift 2; pq_ssh "$@"; }
 run_case() {
 """+block+r"""
   echo "FAILS=$fails"
