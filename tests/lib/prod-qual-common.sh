@@ -249,8 +249,12 @@ after = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
 units_before, units_after = before.get("units") or {}, after.get("units") or {}
 if not units_before or set(units_before) != set(units_after):
     raise SystemExit("resource samples do not contain the same units")
+if not any(unit.get("pid", 1) for unit in units_after.values()):
+    raise SystemExit("resource samples contain no running unit")
 for unit, old in units_before.items():
     new = units_after[unit]
+    if old.get("pid") == 0 and new.get("pid") == 0:
+        continue  # not used by this Server, for example the frontend behind an existing web server
     for key, threshold, additive in (("VmRSS", 2, 50000), ("fds", 1, 200), ("Threads", 1, 50)):
         try:
             prior = int(str(old[key]).split()[0])

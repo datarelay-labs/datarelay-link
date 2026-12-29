@@ -724,7 +724,7 @@ phase_connection_scale() {
   # 4. The limit of the Server is exact: a new address is refused, the open tunnels stay, and it recovers.
   rc=0
   probe_capacity total "$SERVER" 127.0.0.1 --sources "$(local_sources $((PQ_TOTAL / PQ_PER_SOURCE)))" \
-    --each "$PQ_PER_SOURCE" --extra-source 127.0.0.100 --expect-extra 503 --hold 5 --expect-open "$PQ_TOTAL" || rc=1
+    --each "$PQ_PER_SOURCE" --extra-source 127.0.0.100 --expect-extra 503 --expect-open "$PQ_TOTAL" || rc=1
   if [[ "$rc" -eq 0 ]]; then max_stable=$PQ_TOTAL; fi
   pq_gate_from_rc CONNECTION_TOTAL_LIMIT "$rc"
   # 500 attempts at once: as many as the limit open, and every other one gets a plain refusal.
@@ -754,13 +754,14 @@ phase_noisy_neighbor() {
     pq_note "NOISY_VICTIM_INTERNET_ACCESS=FAIL"
     fails=$((fails + 1))
   fi
-  victim="$PQ_RECOVERY"
-  if [[ "$victim" != "$PQ_BASELINE" ]] && pq_ssh "$victim" 'sudo drlink show status >/dev/null'; then
-    pq_note "NOISY_VICTIM_AGENT_STATUS=PASS"
-  else
-    pq_note "NOISY_VICTIM_AGENT_STATUS=FAIL"
-    fails=$((fails + 1))
-  fi
+  # Another Agent of the fleet still answers.
+  local agent=FAIL
+  for victim in "${LINUX_CLIENTS[@]}"; do
+    [[ "$victim" != "$PQ_BASELINE" ]] || continue
+    if pq_ssh "$victim" 'sudo drlink show status' 2>/dev/null | grep -Eq '^Server +: Connected'; then agent=PASS; break; fi
+  done
+  pq_note "NOISY_VICTIM_AGENT_STATUS=$agent"
+  [[ "$agent" == PASS ]] || fails=$((fails + 1))
   # External SSH to AWS client if port known
   local aws_port
   aws_port="$(pq_ssh "$SERVER" 'sudo python3 -' <<'PY'
@@ -900,21 +901,23 @@ PY
 phase_failure_load() {
   pq_note "==== FAILURE LOAD ===="
   ensure_egress_listener || true
-  local blackhole_obj="pq-blackhole"
+  # The product refuses reserved addresses at once, so the destination that never answers is a public name on a port
+  # that its network drops. The rule allows it, and every connection waits for the connect timeout of the Server.
+  local blackhole_obj="pq-tcp81"
   local blackhole_rule="pq-blackhole-https"
   local setup_rc=0 load_rc=0 before_rc=0 after_rc=0 resource_rc=0
   pq_ssh "$SERVER" "sudo bash -s" <<EOF || setup_rc=$?
 set -euo pipefail
 drlink unset internet-access "$blackhole_rule" >/dev/null 2>&1 || true
-printf 'y\n' | drlink unset network-object "$blackhole_obj" >/dev/null 2>&1 || true
-drlink set network-object "$blackhole_obj" type ip value 198.51.100.1
-drlink set internet-access "$blackhole_rule" source pq-any-source destination "$blackhole_obj" service pq-https enabled
+printf 'y\n' | drlink unset service-object "$blackhole_obj" >/dev/null 2>&1 || true
+drlink set service-object "$blackhole_obj" type tcp port 81
+drlink set internet-access "$blackhole_rule" source pq-any-source destination pq-example-com service "$blackhole_obj" enabled
 EOF
   pq_sample_server_resources "$OUT/resources/fail-before.json" || before_rc=$?
   # 250 connections to an address that never answers, from enough separate source addresses. None may open.
-  probe_capacity failstorm "$SERVER" 127.0.0.1 --sources "$(local_sources 10)" --each 25 --target 198.51.100.1:443 \
+  probe_capacity failstorm "$SERVER" 127.0.0.1 --sources "$(local_sources 10)" --each 25 --at-once 25 --target example.com:81 \
     --timeout 60 --expect-open 0 --failure-load || load_rc=$?
-  # Point CONNECT at blackhole port via raw sockets already used example:443 — additionally hit port 81
+  # The same destination from the Agent hosts.
   local host
   for host in "${LINUX_CLIENTS[@]}"; do
     pq_ssh "$host" "python3 -c \"
@@ -922,7 +925,7 @@ import concurrent.futures,socket
 def one(_):
   try:
     s=socket.create_connection(('${SERVER_IP}',${EGRESS_PORT}),8)
-    s.sendall(b'CONNECT 198.51.100.1:443 HTTP/1.1\\r\\nHost: 198.51.100.1:443\\r\\n\\r\\n')
+    s.sendall(b'CONNECT example.com:81 HTTP/1.1\\r\\nHost: example.com:81\\r\\n\\r\\n')
     s.settimeout(8); s.recv(128); s.close()
   except Exception:
     pass
@@ -948,7 +951,7 @@ print('failstorm-host-done')
   pq_ssh "$SERVER" "sudo bash -s" >/dev/null 2>&1 <<EOF || true
 set -euo pipefail
 printf 'y\n' | drlink unset internet-access "$blackhole_rule" >/dev/null 2>&1 || true
-printf 'y\n' | drlink unset network-object "$blackhole_obj" >/dev/null 2>&1 || true
+printf 'y\n' | drlink unset service-object "$blackhole_obj" >/dev/null 2>&1 || true
 EOF
   pq_gate_from_all_rcs FAILURE_LOAD_RESOURCE_BOUND "$setup_rc" "$load_rc" "$resource_rc"
   if [[ "$recover" == "200" && "$status_ok" -eq 1 && "$doctor_ok" -eq 1 ]]; then

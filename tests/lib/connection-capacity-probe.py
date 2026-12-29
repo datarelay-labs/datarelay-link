@@ -25,6 +25,14 @@ def attempt(args, source):
     return status, None
 
 
+def still_open(tunnels):
+    """A readable tunnel was closed by the other side: it no longer counts."""
+    ended = set(select.select(tunnels, [], [], 0)[0]) if tunnels else set()
+    for channel in ended:
+        channel.close()
+    return [channel for channel in tunnels if channel not in ended]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("proxy")
@@ -32,8 +40,9 @@ def main():
     parser.add_argument("--target", default="example.com:443")
     parser.add_argument("--sources", default="")
     parser.add_argument("--each", type=int, required=True, help="attempts of every source")
+    parser.add_argument("--at-once", type=int, default=4, help="attempts of one source that run together")
     parser.add_argument("--extra-source", help="one more attempt from this address while all tunnels are open")
-    parser.add_argument("--hold", type=float, default=0)
+    parser.add_argument("--hold", type=float, default=0, help="seconds to keep the load of one source")
     parser.add_argument("--timeout", type=float, default=20)
     parser.add_argument("--expect-open", type=int, required=True)
     parser.add_argument("--expect-extra", default="200")
@@ -42,7 +51,7 @@ def main():
     sources = [item for item in args.sources.split(",") if item] or [None]
     jobs = [source for _ in range(args.each) for source in sources]
     started, tunnels, statuses, per_source = time.monotonic(), [], {}, {}
-    with concurrent.futures.ThreadPoolExecutor(min(32, 4 * len(sources))) as pool:
+    with concurrent.futures.ThreadPoolExecutor(args.at_once * len(sources)) as pool:
         for source, (status, channel) in zip(jobs, pool.map(lambda item: attempt(args, item), jobs)):
             statuses[status] = statuses.get(status, 0) + 1
             if channel:
@@ -54,11 +63,18 @@ def main():
         result["extra"], channel = attempt(args, args.extra_source)
         if channel:
             channel.close()
-    # A readable tunnel was closed by the other side: it no longer counts as open.
-    result["open"] = len(tunnels) - len(select.select(tunnels, [], [], 0)[0]) if tunnels else 0
+    result["open"] = len(still_open(tunnels))
     print("HELD " + json.dumps(result, sort_keys=True), flush=True)
-    time.sleep(args.hold)
-    result["open_after_hold"] = len(tunnels) - len(select.select(tunnels, [], [], 0)[0]) if tunnels else 0
+    # The destination closes a silent tunnel after some seconds. Open it again, so that the load stays.
+    ends, result["least_open_in_hold"] = time.monotonic() + args.hold, result["open"]
+    while time.monotonic() < ends:
+        time.sleep(1)
+        tunnels = still_open(tunnels)
+        result["least_open_in_hold"] = min(result["least_open_in_hold"], len(tunnels))
+        for _ in range(args.expect_open - len(tunnels)):
+            channel = attempt(args, sources[0])[1]
+            if channel:
+                tunnels.append(channel)
     for channel in tunnels:
         channel.close()
     time.sleep(2)
