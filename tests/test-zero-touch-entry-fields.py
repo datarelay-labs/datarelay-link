@@ -268,6 +268,8 @@ entry_macos_install_python "$TEST_ROOT/state" "$TEST_ROOT"
 
                 def do_GET(self):
                     asked.append(self.path)
+                    if self.path != qa.AGENT_RUNTIME_HTTP_PREFIX + zt.MACOS_RUNTIME:
+                        return self.send_error(404)
                     body = store.file(zt.MACOS_RUNTIME).read_bytes() if len(asked) > 1 else b''
                     self.send_response(200 if body else 503)
                     self.send_header('Content-Length', str(len(body)))
@@ -286,7 +288,7 @@ entry_macos_install_python "$TEST_ROOT/state" "$TEST_ROOT"
             scratch = Path(temp) / 'scratch'
             scratch.mkdir(mode=0o700)
             env = dict(os.environ, TEST_STATE=str(base), TEST_SCRATCH=str(scratch),
-                       FRP_ALLOCATOR_URL='https://127.0.0.1:%d' % server.server_port,
+                       FRP_ALLOCATOR_URL='https://127.0.0.1:%d/enroll' % server.server_port,
                        FRP_ALLOCATOR_CA_FILE=str(pki['ca_crt']),
                        PATH='/usr/bin:/bin:/usr/sbin:/sbin',
                        FRP_TEST_UNAME_S='Darwin', FRP_MACOS_STATE_ROOT='/state',

@@ -68,8 +68,8 @@ def open_install_grant_on_server(*, root=None, repositories=None, lifetime_sec=N
             "repositories": list(repositories),
             "proxy_url": "http://127.0.0.1:%s" % os.environ.get("IG_PORT", "18080")}
 
-def open_entry_install_grant_on_server(*, root=None, locator, machine_id, hostname, key_path, os_family=None):
-    _log("bootstrap " + machine_id + " " + str(os_family))
+def open_entry_install_grant_on_server(*, root=None, server_url, locator, machine_id, hostname, key_path, os_family=None):
+    _log("bootstrap " + machine_id + " " + str(os_family) + " " + server_url)
     if locator != "A3xK9mP2" or not os.path.isfile(key_path) or not hostname:
         raise MgmtSyncError("invalid test bootstrap claim")
     return {"grant_id": "ig_stub", "session_secret": "one-time-session-secret",
@@ -210,9 +210,9 @@ eval "$ORIGINAL_INSTALL_GRANT_RUN"
 : >"$CALLS"
 DRLINK_CUSTOMER_PROXY="http://zt-proxy.example.test:8080" \
 MACHINE_ID="aabbccddeeff00112233445566778899" \
-FRP_BOOTSTRAP_LOCATOR=A3xK9mP2 \
+FRP_BOOTSTRAP_LOCATOR=A3xK9mP2 FRP_ALLOCATOR_URL=https://server.example.test:6099/enroll \
   frp_client_install_grant_run __SERVER_DEFAULTS__ -- /bin/true
-grep -qx 'bootstrap aabbccddeeff00112233445566778899 ubuntu' "$CALLS" \
+grep -qx 'bootstrap aabbccddeeff00112233445566778899 ubuntu https://server.example.test:6099/enroll' "$CALLS" \
   || fail "pre-enrollment bootstrap grant path was not used"
 # Nothing is enrolled yet, so this host cannot sign a close: the Server ends the grant with the enrollment.
 ! grep -q '^close' "$CALLS" || fail "an unenrolled host tried to close its grant"

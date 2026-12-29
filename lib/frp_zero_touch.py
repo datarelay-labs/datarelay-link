@@ -424,10 +424,11 @@ entry_sha256() {
 entry_server_python() {
   # The same Server, certificate and customer proxy as for the installer; no other address.
   local name="$1" want="$2" archive="$3" code tries=0
+  local origin="${FRP_ALLOCATOR_URL%/enroll}"
   echo "Getting Python from the DRLink Server ..." >&2
   while :; do
     code="$(curl -sS --proto "=https" --tlsv1.2 --max-redirs 0 --max-time 900 --cacert "$FRP_ALLOCATOR_CA_FILE" \
-      -o "$archive" -w '%{http_code}' "${FRP_ALLOCATOR_URL%/}/artifacts/runtime/$name")" || code=000
+      -o "$archive" -w '%{http_code}' "$origin/artifacts/runtime/$name")" || code=000
     [[ "$code" != 200 ]] || break
     if [[ "$code" == 503 && "$tries" -lt 120 ]]; then
       # The Server is still fetching it, or serves many hosts at this moment.

@@ -188,7 +188,7 @@ class SetupCommand(Case):
                 'trap cleanup EXIT\n')
         return subprocess.run([shutil.which('bash'), '-c', head + text + '\n' + tail], capture_output=True, text=True, timeout=120,
                               env={'PATH': str(self.bin), 'TEST_ROOT': str(self.dir), 'WORKDIR': str(self.work),
-                                   'FRP_ALLOCATOR_URL': self.url, 'FRP_ALLOCATOR_CA_FILE': self.ca, 'HOME': str(self.dir)})
+                                   'FRP_ALLOCATOR_URL': self.url + '/enroll', 'FRP_ALLOCATOR_CA_FILE': self.ca, 'HOME': str(self.dir)})
 
     def assert_nothing_left(self):
         self.assertFalse((self.dir / 'direct').exists(), 'the package manager was used directly')

@@ -246,7 +246,7 @@ The Server gets these Python files (26 to 30 MB each) once, when the first host 
 
 ### A Server without Internet access
 
-`packages through the Server` means that the Server itself reaches the repositories and `github.com`. A Server that reaches neither still installs Agents on every host that already has the tools of the table above. For the others, prepare this:
+When packages come through the Server, the Server itself must reach the repositories and `github.com`. A Server that reaches neither still installs Agents on every host that already has the tools of the table above. For the others, prepare this:
 
 - Linux: point the package sources of the host and `install_repository_allowlist` to a mirror that the Server reaches, or install `python3`, `openssl` and `tar` from the installation medium first.
 - A Mac without Python: put the file that the message names into `/var/lib/drlink/agent-runtimes` on the Server. The Server accepts it only with the exact content.

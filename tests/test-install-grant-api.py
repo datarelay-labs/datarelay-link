@@ -285,20 +285,20 @@ class InstallGrantApi(unittest.TestCase):
         key, _pub, _mac = _write_identity(Path(self.tmp.name) / "entry", machine, name)
         other, _pub, _mac = _write_identity(Path(self.tmp.name) / "other", machine, name)
 
-        def post(_root, path, payload):
+        def post(_base, _root, path, payload):
             if path == "/bootstrap/entry/request":
                 return self.allocator.request_entry_registration(payload)[1]
             return self.allocator.open_bootstrap_install_grant(
                 json.dumps(payload).encode(), peer_host="203.0.113.77", plane=self.plane)[1]
 
         def grant(key_path=key, machine_id=machine, **patched):
-            with mock.patch.object(mgmt, "_bootstrap_post", patched.get("post", post)), \
-                    mock.patch.object(mgmt, "resolve_mgmt_base_url", return_value="https://server.example.test"):
-                return mgmt.open_entry_install_grant_on_server(locator=locator, machine_id=machine_id, hostname=name,
+            with mock.patch.object(mgmt, "_bootstrap_post", patched.get("post", post)):
+                return mgmt.open_entry_install_grant_on_server(server_url="https://server.example.test:6099/enroll", locator=locator, machine_id=machine_id, hostname=name,
                                                                key_path=key_path, os_family="ubuntu")
 
         opened = grant()
         self.assertEqual(opened["repositories"], ["mirror.example.test:443"])
+        self.assertEqual(opened["management_url"], "https://server.example.test:6099")
         ticket = next(iter(Path(self.allocator.bootstrap_dir).glob("*.json")))
         record = json.loads(ticket.read_text())
         self.assertIsNone(record.get("bound_machine_id") or None, "the command is not used up")
@@ -310,8 +310,8 @@ class InstallGrantApi(unittest.TestCase):
         with self.assertRaises(mgmt.MgmtSyncError):
             grant(machine_id="machine-entry-02")
 
-        def replayed(root, path, payload):
-            return post(root, path, payload) if path.endswith("request") else post(root, path, dict(payload, nonce="0" * 64))
+        def replayed(base, root, path, payload):
+            return post(base, root, path, payload) if path.endswith("request") else post(base, root, path, dict(payload, nonce="0" * 64))
         with self.assertRaises(mgmt.MgmtSyncError):
             grant(post=replayed)
         record["revoked_at"] = "2026-01-01T00:00:00Z"

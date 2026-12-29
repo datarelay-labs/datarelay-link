@@ -1367,7 +1367,10 @@ def report_agent_lifecycle_on_server(
 
 
 INSTALL_GRANT_NO_URL = (
-    "ERROR:\nNo Server management URL is configured for an installation grant.\n\n"
+    "ERROR:\nNo Server management URL is configured for an installation grant.\n"
+    "A host that is not enrolled gets packages through the Server only with a Zero-Touch setup command. "
+    "Install the missing packages with the package manager of this host, or create that command on the Server: "
+    "sudo drlink set enrollment zero-touch\n\n"
     "No changes were applied."
 )
 
@@ -1442,10 +1445,16 @@ def open_install_grant_on_server(
 
 
 def open_entry_install_grant_on_server(
-    *, root: Optional[str] = None, locator: str, machine_id: str, hostname: str, key_path,
+    *, root: Optional[str] = None, server_url: str, locator: str, machine_id: str, hostname: str, key_path,
     os_family: Optional[str] = None,
 ) -> dict:
-    """The grant before enrollment for a command with a locator: signed by the key that is being registered."""
+    """The grant before enrollment for a command with a locator: signed by the key that is being registered.
+
+    ``server_url`` is that of the setup command: the host has recorded none yet.
+    """
+    base = _origin_from_url(server_url)
+    if not base.startswith("https://"):
+        raise MgmtSyncError("Bootstrap installation transport requires management HTTPS")
     public = MGMT.canonicalize_pubkey_from_private(key_path)
 
     def claim(action, nonce):
@@ -1454,18 +1463,15 @@ def open_entry_install_grant_on_server(
         message = MGMT.canonical_json(dict(fields, domain="drlink-entry-v1", action=action))
         return dict(fields, signature=MGMT.sign_message(key_path, message))
 
-    registered = _bootstrap_post(root, "/bootstrap/entry/request", claim("request", MGMT.new_nonce()))
+    registered = _bootstrap_post(base, root, "/bootstrap/entry/request", claim("request", MGMT.new_nonce()))
     challenge = str(registered.get("challenge") or "")
     if registered.get("status") != "approved" or not re.fullmatch(r"[0-9a-f]{64}", challenge):
         raise MgmtSyncError("The Server did not accept the setup command (%s)" % (
             registered.get("error_class") or "no challenge"))
-    return _bootstrap_install_grant(root, claim("install-grant", challenge), os_family)
+    return _bootstrap_install_grant(base, root, claim("install-grant", challenge), os_family)
 
 
-def _bootstrap_post(root, path, payload) -> dict:
-    base = resolve_mgmt_base_url(root)
-    if not base:
-        raise MgmtSyncError(INSTALL_GRANT_NO_URL)
+def _bootstrap_post(base, root, path, payload) -> dict:
     url = base + path
     req = urllib.request.Request(
         url, data=json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
@@ -1489,16 +1495,14 @@ def _bootstrap_post(root, path, payload) -> dict:
     return answer if isinstance(answer, dict) else {}
 
 
-def _bootstrap_install_grant(root, payload, os_family) -> dict:
+def _bootstrap_install_grant(base, root, payload, os_family) -> dict:
     family = str(os_family or _install_os_family(root)).strip().lower()
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", family):
         raise MgmtSyncError("Invalid OS family for the bootstrap installation grant")
-    grant = _bootstrap_post(root, "/bootstrap/install-grant", dict(payload, os_family=family))
+    grant = _bootstrap_post(base, root, "/bootstrap/install-grant", dict(payload, os_family=family))
     if not grant.get("grant_id") or not grant.get("session_secret"):
         raise MgmtSyncError("The Server did not return an authenticated bootstrap grant")
-    parsed = urlparse(resolve_mgmt_base_url(root) or "")
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise MgmtSyncError("Bootstrap installation transport requires management HTTPS")
+    parsed = urlparse(base)
     grant["management_url"] = "https://%s:%d" % (parsed.hostname, parsed.port or 443)
     return grant
 

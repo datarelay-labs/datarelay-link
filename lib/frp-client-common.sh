@@ -5981,7 +5981,7 @@ frp_client_install_grant_open() {
   config="$(mktemp "${TMPDIR:-/tmp}/drlink-install-grant.XXXXXX")" || return 1
   chmod 600 "$config" || { rm -f "$config"; return 1; }
   if ! MACHINE_ID="${MACHINE_ID:-}" \
-      ENTRY_LOCATOR="$locator" ENTRY_KEY="$key" ENTRY_HOSTNAME="$name" \
+      ENTRY_SERVER="${ALLOCATOR_URL:-${FRP_ALLOCATOR_URL:-}}" ENTRY_LOCATOR="$locator" ENTRY_KEY="$key" ENTRY_HOSTNAME="$name" \
       "$python" - "$module" "$config" "$@" <<'PY'
 import importlib.util
 import json
@@ -6002,7 +6002,7 @@ try:
         repositories = None  # what the Server allows for this OS
     if os.environ.get("ENTRY_LOCATOR"):
         grant = module.open_entry_install_grant_on_server(
-            locator=os.environ["ENTRY_LOCATOR"], machine_id=os.environ["MACHINE_ID"],
+            server_url=os.environ["ENTRY_SERVER"], locator=os.environ["ENTRY_LOCATOR"], machine_id=os.environ["MACHINE_ID"],
             hostname=os.environ["ENTRY_HOSTNAME"], key_path=os.environ["ENTRY_KEY"],
             os_family=module._install_os_family(),
         )
