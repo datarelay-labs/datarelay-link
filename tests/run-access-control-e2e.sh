@@ -86,6 +86,8 @@ RESTORE_ARMED=1
 
 # Establish an isolated deny-by-default Remote Access policy for this test.
 sshx_confirm_yes "$SERVER" "sudo drlink unset remote-access policy" >/dev/null 2>&1 || true
+# A run before this one can have left the Rules bypassed; the captured state comes back at the end.
+sshx_confirm_yes "$SERVER" "sudo drlink set remote-access enforcement enforce" >/dev/null 2>&1 || true
 sshx "$SERVER" "sudo drlink set network-object '$SRC_A' type ip value '$SOURCE_A_IP'"
 sshx "$SERVER" "sudo drlink set network-object '$SRC_B' type ip value '$SOURCE_B_IP'"
 sshx "$SERVER" "sudo drlink set remote-access '$RULE' mode whitelist source '$SRC_A' destination '$HOST_NAME' service '$SERVICE_OBJECT' enabled"

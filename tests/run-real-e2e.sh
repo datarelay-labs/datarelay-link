@@ -478,6 +478,13 @@ server_install_env() {
   printf '%s ' "${env[@]}"
 }
 
+# A new Server lets nobody in until an Access Rule allows it, and the guided enrollment asks who may connect.
+# This run tests the connections, so it opens Remote Access with the public command first. The enrollment does
+# not ask then. run-access-control-e2e.sh tests the Rules themselves.
+open_remote_access() {
+  run_server 06b-remote-access-open "printf 'y\\n' | sudo /usr/local/bin/drlink set remote-access enforcement bypass; sudo /usr/local/bin/drlink show remote-access | tee /tmp/real-e2e-remote-access.txt; grep -qi 'bypass' /tmp/real-e2e-remote-access.txt"
+}
+
 create_zero_touch() {
   local out="$1" cmd_out="$2" name="$3" note_text="$4"
   local start rc=0 payload platform_choice=1
@@ -643,6 +650,7 @@ scenario_windows_full() {
   record 05-server-install SKIP 0 0
   MATRIX_INSTALL=PASS
 
+  open_remote_access || { fail_stop; return 1; }
   create_zero_touch_windows "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch.enc" 07-zero-touch-create "automated-real-e2e-$PROFILE" || { fail_stop; return 1; }
   local enc
   enc="$(tr -d '\n\r' <"$OUT_DIR/07-zero-touch.enc")"
@@ -811,6 +819,7 @@ scenario_macos_full() {
   record 05-server-install SKIP 0 0
   MATRIX_INSTALL=PASS
 
+  open_remote_access || { fail_stop; return 1; }
   create_zero_touch "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch-command.sh" 07-zero-touch-create "automated-real-e2e-$PROFILE" || { fail_stop; return 1; }
   run_local 08-zero-touch-run bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'bash -s' < '$OUT_DIR/07-zero-touch-command.sh'" || { fail_stop; return 1; }
   redact "$OUT_DIR/08-zero-touch-run.log"
@@ -912,6 +921,7 @@ scenario_install() {
   verify_qualified_installer_urls || { fail_stop; return 1; }
   MATRIX_INSTALL=PASS
 
+  open_remote_access || { fail_stop; return 1; }
   create_zero_touch "$OUT_DIR/07-zero-touch-create.log" "$OUT_DIR/07-zero-touch-command.sh" 07-zero-touch-create "automated-real-e2e-$PROFILE" || { fail_stop; return 1; }
   run_local 08-zero-touch-run bash -lc "ssh ${SSH_OPTS[*]} '$CLIENT_ALIAS' 'bash -s' < '$OUT_DIR/07-zero-touch-command.sh'" || { fail_stop; return 1; }
   redact "$OUT_DIR/08-zero-touch-run.log"
