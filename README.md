@@ -73,8 +73,8 @@ AI Access: WHITELIST only, deny-by-default
 ConfigurationBundle
 ```
 
-Initial policy state is plane-specific: Remote Access has effective access
-ALLOW with No Policy / No Rules; Internet Access and AI Access deny by default.
+Every plane denies by default: with No Policy / No Rules nobody gets access. The
+first guided publication asks who may connect to the Remote Services.
 Remote Access supports BLACKLIST and WHITELIST; Internet Access and AI Access
 support WHITELIST only. BLACKLIST means matching enabled Rules deny;
 WHITELIST means matching enabled Rules allow. Rules are not ordered and do not

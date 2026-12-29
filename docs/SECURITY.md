@@ -14,9 +14,9 @@ The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) changes runtime ownership, n
 
 ## 1. Security principle
 
-Data Relay Link fails closed on invalid, ambiguous, or unsafe state. Remote Access retains the v2.4 BLACKLIST / WHITELIST compatibility model, while Internet Access and AI Access are WHITELIST-only and deny-by-default.
+Data Relay Link fails closed on invalid, ambiguous, or unsafe state. All three planes deny by default. Remote Access has a BLACKLIST and a WHITELIST mode; Internet Access and AI Access are WHITELIST-only.
 
-Remote Access with no policy remains ALLOW because connectivity must first be explicitly published. Internet Access and AI Access with no policy, disabled enforcement, an unsupported mode, or no matching enabled Rule are DENY. AI authentication remains mandatory and is never sufficient authorization by itself.
+Remote Access is open to everyone only after an administrator chose it (`set remote-access enforcement bypass`), and every status shows it. Any plane with no policy or that is stopped, and Internet Access and AI Access with an unsupported mode or no matching enabled Rule are DENY. AI authentication remains mandatory and is never sufficient authorization by itself.
 
 The product has three policy planes:
 
@@ -140,15 +140,16 @@ A Network Object match alone does not create or expose connectivity. A Remote Se
 
 ```text
 Mode        BLACKLIST | WHITELIST
-Enforcement ENABLED | DISABLED
+Access      ON | STOPPED
+Enforcement ENABLED | BYPASSED
 Rules       enabled / disabled
 ```
 
 BLACKLIST: matching enabled Rule → DENY; no match → ALLOW.
 WHITELIST: matching enabled Rule → ALLOW; no match → DENY.
-No Policy / No Rules → effective ALLOW.
+No Policy / No Rules → effective DENY ALL.
 Rules are not ordered and do not carry per-rule ALLOW/DENY actions.
-Disabling enforcement preserves Mode/Rules but makes policy effective ALLOW ALL.
+Stopping Remote Access (`disabled`) preserves Mode/Rules and is effective DENY ALL. Bypassing its Rules (`enforcement bypass`) preserves Mode/Rules and is effective ALLOW ALL.
 
 A policy change applies at once to new connections. An open connection that it no longer allows is ended; the others are not touched. This holds for a changed, disabled or removed Rule, object or group, for changed enforcement, for a disabled Remote Service and for a removed Managed Host. The end of a rule's validity alone ends no connection.
 

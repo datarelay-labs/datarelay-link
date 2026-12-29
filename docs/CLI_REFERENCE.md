@@ -175,6 +175,8 @@ set service-group <GROUP>
 set remote-access <RULE>
 set remote-access enabled
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 
 set internet-access <RULE>
 set internet-access enabled
@@ -360,11 +362,13 @@ File permissions (`file-read` / `file-write` / `file-upload` / `file-download`) 
 
 For Remote Access and Internet Access, when Policy Mode already exists, `mode` may be omitted. A conflicting requested mode is rejected. AI Access accepts no mode field.
 
-Policy enforcement:
+Start and stop a plane. Remote Access can also bypass its Rules:
 
 ```text
 set remote-access enabled
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 set internet-access enabled
 set internet-access disabled
 set ai-access enabled
@@ -375,12 +379,12 @@ Rule disable excludes only that Rule from evaluation.
 
 ## 5. Policy semantics
 
-Remote Access initial state:
+Initial state of all three planes:
 
 ```text
 No Policy
 No Rules
-Effective = ALLOW
+Effective = DENY ALL
 ```
 
 Remote Access BLACKLIST:
@@ -398,8 +402,17 @@ no match → DENY
 ```
 
 Internet Access and AI Access support WHITELIST only. No Policy, No Rules,
-no match, disabled enforcement, and unsupported/invalid mode all mean DENY.
-Remote Access disabled enforcement means ALLOW ALL.
+no match, a stopped plane, and unsupported/invalid mode all mean DENY.
+
+Three states of Remote Access:
+
+```text
+Access ON, Enforcement ENABLED    the Rules decide
+Access STOPPED                    DENY ALL            set remote-access disabled
+Access ON, Enforcement BYPASSED   ALLOW ALL           set remote-access enforcement bypass
+```
+
+To let everyone connect to the Remote Services, choose it: `set remote-access enforcement bypass`.
 
 There is no public rule-order command and no per-rule `allow|deny` action field.
 

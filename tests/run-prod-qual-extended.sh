@@ -2036,24 +2036,33 @@ PY
 # ---------------------------------------------------------------------------
 # Soak
 # ---------------------------------------------------------------------------
+# soak_availability OK FAILED UNEXPLAINED : a failed probe counts against the product unless the same request, sent
+# by the Server itself without DRLink at that moment, failed as well (the Internet or the target was away).
+soak_availability() {
+  [[ "$1" -gt 0 && "$3" -eq 0 && "$2" -lt $(( $1 / 5 + 1 )) ]]
+}
+
 phase_soak() {
   pq_note "==== SOAK ${SOAK_SECONDS}s ===="
   ensure_egress_listener || true
   start_resource_sampler
   pq_sample_server_resources "$OUT/resources/soak-start.json"
   local end=$(( $(date +%s) + SOAK_SECONDS ))
-  local probe_ok=0 probe_fail=0
-  local soak_probe_log="$OUT/extended/soak-probes.env"
+  local probe_ok=0 probe_fail=0 probe_unexplained=0
+  local soak_probe_log="$OUT/extended/soak-probes.env" soak_failures="$OUT/extended/soak-failures.tsv"
   : >"$soak_probe_log"
+  printf 'utc\thost\tanswer\tserver_direct\n' >"$soak_failures"
   while [[ "$(date +%s)" -lt "$end" ]]; do
     local host pids=()
     for host in "${LINUX_CLIENTS[@]}"; do
       (
-        code="$(pq_ssh "$host" "curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/" 2>/dev/null || echo 000)"
-        if [[ "$code" == "200" ]]; then
-          exit 0
-        fi
-        exit 1
+        code="$(pq_ssh "$host" "curl -sS -o /dev/null -w '%{http_code} curl=%{exitcode} connect=%{time_connect} total=%{time_total}' --max-time 10 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ 2>&1" 2>/dev/null)" \
+          || code="${code:-no answer over ssh}"
+        [[ "$code" == 200\ * ]] && exit 0
+        direct="$(pq_ssh "$SERVER" "curl -sS -o /dev/null -w '%{http_code}' --max-time 10 http://example.com/" 2>/dev/null || echo 000)"
+        printf '%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$host" "$(tr '\t\n' '  ' <<<"$code")" "${direct:-none}" >>"$soak_failures"
+        [[ "$direct" == "200" ]] && exit 1
+        exit 3
       ) &
       pids+=($!)
     done
@@ -2069,12 +2078,14 @@ phase_soak() {
         probe_ok=$((probe_ok + 1))
       else
         probe_fail=$((probe_fail + 1))
+        [[ "$rc" -eq 3 ]] || probe_unexplained=$((probe_unexplained + 1))
       fi
     done
     sleep 5
   done
   echo "SOAK_PROBE_OK=$probe_ok" | tee -a "$soak_probe_log" "$PROD_QUAL_GATES"
   echo "SOAK_PROBE_FAIL=$probe_fail" | tee -a "$soak_probe_log" "$PROD_QUAL_GATES"
+  echo "SOAK_PROBE_UNEXPLAINED=$probe_unexplained" | tee -a "$soak_probe_log" "$PROD_QUAL_GATES"
   pq_sample_server_resources "$OUT/resources/soak-end.json"
   stop_resource_sampler
   echo "SOAK_DURATION=${SOAK_SECONDS}s" | tee -a "$PROD_QUAL_GATES"
@@ -2101,19 +2112,14 @@ PY
   set -uo pipefail
   # Require both availability and resource stability. Decisive probes must not be || true'd away.
   local avail_ok=0
-  if [[ "$probe_ok" -gt 0 ]]; then
-    # Fail closed when failures dominate successes (availability problem).
-    if [[ "$probe_fail" -eq 0 ]] || [[ "$probe_fail" -lt $((probe_ok / 5 + 1)) ]]; then
-      avail_ok=1
-    fi
-  fi
+  soak_availability "$probe_ok" "$probe_fail" "$probe_unexplained" && avail_ok=1
   if [[ "$SOAK_SECONDS" -lt 3600 ]]; then
     pq_note "SOAK_UNQUALIFIED: shorter development measurement; 3600s required"
     pq_gate SOAK_TEST NOT_RUN
   elif [[ "$resource_ok" -eq 1 && "$avail_ok" -eq 1 ]]; then
     pq_gate SOAK_TEST PASS
   else
-    pq_note "SOAK_FAIL resource_ok=$resource_ok avail_ok=$avail_ok probe_ok=$probe_ok probe_fail=$probe_fail"
+    pq_note "SOAK_FAIL resource_ok=$resource_ok avail_ok=$avail_ok probe_ok=$probe_ok probe_fail=$probe_fail unexplained=$probe_unexplained (see extended/soak-failures.tsv)"
     pq_gate SOAK_TEST FAIL
   fi
 }

@@ -133,14 +133,15 @@ Edit destination/Service Object and verify impact analysis.
 For Remote Access (Internet Access has only WHITELIST, see section 14):
 
 ```text
-Remote Access: No Policy / No Rules -> effective ALLOW
+Remote Access: No Policy / No Rules -> effective DENY ALL
 BLACKLIST + matching enabled Rule -> DENY
 BLACKLIST + no match -> ALLOW
 WHITELIST + matching enabled Rule -> ALLOW
 WHITELIST + no match -> DENY
 disabled Rule does not match
-Remote Access: Enforcement DISABLED -> effective ALLOW ALL while Mode/Rules are preserved
-Remote Access Policy Reset -> No Policy / No Rules / effective ALLOW
+Remote Access: stopped (disabled) -> effective DENY ALL while Mode/Rules are preserved
+Remote Access: enforcement bypass -> effective ALLOW ALL while Mode/Rules are preserved
+Remote Access Policy Reset -> No Policy / No Rules / effective DENY ALL
 Rules have no ordering and no per-rule ALLOW/DENY action
 ```
 

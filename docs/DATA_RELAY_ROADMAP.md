@@ -360,7 +360,7 @@ Implement the shared policy infrastructure and the Remote Access BLACKLIST / WHI
 Acceptance:
 
 ```text
-Remote Access: No Policy / No Rules = effective ALLOW
+Remote Access: No Policy / No Rules = effective DENY ALL
 Remote Access: BLACKLIST match DENY / no match ALLOW
 Remote Access: WHITELIST match ALLOW / no match DENY
 rule enable/disable

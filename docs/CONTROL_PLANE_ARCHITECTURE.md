@@ -605,7 +605,7 @@ A preset is only a creation convenience. It pre-fills values when a Remote Servi
 
 ## 20. Remote Access evaluation
 
-Match enabled rules using Source, Destination and Service selectors. In BLACKLIST mode, matching traffic is denied and unmatched traffic allowed. In WHITELIST mode, matching traffic is allowed and unmatched traffic denied. No Policy and disabled enforcement allow Remote Access; runtime service reachability remains independent. There is no public rule ordering.
+Match enabled rules using Source, Destination and Service selectors. In BLACKLIST mode, matching traffic is denied and unmatched traffic allowed. In WHITELIST mode, matching traffic is allowed and unmatched traffic denied. No Policy and a stopped plane (`disabled`) deny; only a bypass that an administrator chose (`bypassed`) allows without a Rule. Runtime service reachability remains independent. There is no public rule ordering.
 
 ## 21. Internet Access evaluation
 
@@ -634,13 +634,14 @@ Separate the enrollment/update-scoped grant from normal agentless Internet Acces
 
 ## 23. Current policy decision
 
-The policy planes share Object/Rule infrastructure but intentionally have different default-access semantics.
+The policy planes share Object/Rule infrastructure and deny by default. Remote Access alone also has a BLACKLIST mode and a bypass.
 
 ```text
 Remote Access
   Mode         BLACKLIST | WHITELIST
-  No Policy    ALLOW
-  Disabled     ALLOW ALL
+  No Policy    DENY
+  Disabled     DENY ALL
+  Bypassed     ALLOW ALL
 
 Internet Access
   Mode         WHITELIST only

@@ -143,16 +143,18 @@ Data Relay Link — DRLink Server
 │   ├── Rules
 │   ├── Create Remote Access rule
 │   ├── Delete Remote Access rule
-│   ├── Enable Enforcement
-│   ├── Disable Enforcement (ALLOW ALL)
+│   ├── Start Remote Access
+│   ├── Stop Remote Access (DENY ALL)
+│   ├── Bypass Rules (ALLOW ALL)
+│   ├── Enforce Rules
 │   └── Test / Explain
 │
 ├── 5. Internet Access
 │   ├── Rules
 │   ├── Create Internet Access rule
 │   ├── Delete Internet Access rule
-│   ├── Enable Enforcement
-│   ├── Disable Enforcement (DENY ALL)
+│   ├── Start Internet Access
+│   ├── Stop Internet Access (DENY ALL)
 │   └── Test / Explain
 │
 ├── 6. AI Access
@@ -170,8 +172,8 @@ Data Relay Link — DRLink Server
 │   │   ├── Permission Groups
 │   │   ├── Create Permission Group
 │   │   └── Delete Permission Group
-│   ├── Enable Enforcement
-│   ├── Disable Enforcement (DENY ALL)
+│   ├── Start AI Access
+│   ├── Stop AI Access (DENY ALL)
 │   ├── Access Log
 │   └── Test / Explain
 │
@@ -339,8 +341,8 @@ Policy semantics are plane-specific:
 ```text
 Remote Access
   Mode: BLACKLIST | WHITELIST
-  No Policy: ALLOW
-  Enforcement DISABLED: ALLOW ALL
+  No Policy / stopped: DENY ALL
+  Rules bypassed: ALLOW ALL
 
 Internet Access
   Mode: WHITELIST only
@@ -362,7 +364,7 @@ unset internet-access policy
 unset ai-access policy
 ```
 
-Policy Reset returns Remote Access to `No Policy / No Rules / ALLOW`, but Internet Access and AI Access to `No Policy / No Rules / DENY`.
+Policy Reset returns every plane to `No Policy / No Rules / DENY`.
 
 ## 10. Remote Service UX
 

@@ -1510,10 +1510,12 @@ Also verify:
 
 ~~~text
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 set remote-access enabled
 ~~~
 
-Remote Access enforcement disable must preserve Mode/Rules and temporarily yield effective ALLOW ALL according to the canonical Remote Access contract.
+`disabled` stops Remote Access: Mode/Rules stay, the effective result is DENY ALL and open connections end. `enforcement bypass` keeps it on without its Rules: Mode/Rules stay, the effective result is ALLOW ALL. `enforcement enforce` and `enabled` return to the Rules.
 
 ### Optional Rule expiry check (UX-06)
 
@@ -2293,6 +2295,8 @@ show remote-access <RULE>
 set remote-access <RULE>
 set remote-access enabled
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 unset remote-access <RULE>
 unset remote-access policy
 test remote-access source <SOURCE> destination <DESTINATION> service <SERVICE>
@@ -2309,7 +2313,8 @@ Verify:
 - deleting last rule preserves Mode;
 - last WHITELIST rule removal yields DENY ALL;
 - last BLACKLIST rule removal yields ALLOW ALL;
-- Remote Access policy reset removes Mode and Rules and returns No Policy / ALLOW; Internet Access and AI Access reset return No Policy / DENY;
+- before the first Rule nobody can connect (No Policy / DENY), and `enforcement bypass` is the explicit way to allow everyone;
+- the reset of any plane removes Mode and Rules and returns No Policy / DENY;
 - direct BLACKLIST <-> WHITELIST conversion is not silently performed.
 
 ## A-005 — Internet Access full policy lifecycle — MANDATORY
@@ -3667,6 +3672,8 @@ set service-group <GROUP>
 set remote-access <RULE>
 set remote-access enabled
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 
 set internet-access <RULE>
 set internet-access enabled

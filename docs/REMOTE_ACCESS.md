@@ -136,6 +136,8 @@ show remote-access <RULE>
 set remote-access <RULE>
 set remote-access enabled
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 
 unset remote-access <RULE>
 unset remote-access policy
@@ -148,8 +150,10 @@ Initial state:
 ```text
 No Policy
 No Rules
-Effective access = ALLOW
+Effective access = DENY ALL
 ```
+
+Nobody can connect to a published service before somebody says who may. The first guided publication asks: only the sources of an Access Rule, or everyone who reaches the address. "Everyone" is stored as `enforcement bypass` and shown as such.
 
 BLACKLIST:
 
@@ -179,21 +183,27 @@ If another Managed Host appears at the address later, the Rule allows nothing fr
 
 ### Open connections
 
-A change of the policy also ends the open connections that it no longer allows, on public ports normally within 2 seconds. [SECURITY.md](SECURITY.md) section 10 has the details and the limits.
+A change of the policy also ends the open connections that it no longer allows, on public ports normally within 2 seconds. The command that made the change waits for this and returns an error with the reason if it is not confirmed; `system diagnostics` shows the same state. [SECURITY.md](SECURITY.md) section 10 has the details and the limits.
 
-## 10. Enforcement vs reset
+## 10. Stop, bypass and reset
 
 ```text
 set remote-access disabled
 ```
 
-preserves Mode and Rules but makes the effective policy ALLOW ALL.
+stops Remote Access: every request is denied and open connections end. Mode and Rules are kept.
+
+```text
+set remote-access enforcement bypass
+```
+
+keeps Remote Access on but ignores its Rules: ALLOW ALL. Mode and Rules are kept; `enforcement enforce` uses them again.
 
 ```text
 unset remote-access policy
 ```
 
-removes Mode and all Remote Access Rules and returns the policy area to the initial no-policy ALLOW state.
+removes Mode and all Remote Access Rules and returns the policy area to the initial state without a policy, which denies everything.
 
 These are different operations.
 

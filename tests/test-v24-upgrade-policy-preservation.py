@@ -288,7 +288,8 @@ class UpgradePolicyPreservationTests(unittest.TestCase):
         def off():
             v24.set_policy_enforcement(self.plane, 'remote', False, confirm=True)
         for _ in self._after_operator(off):
-            self.assertEqual(self.plane.evaluate_remote_access('203.0.113.99', LABEL, 'tcp', 22)['action'], 'ALLOW')
+            self.assertEqual(self.plane.evaluate_remote_access('203.0.113.99', LABEL, 'tcp', 22)['action'], 'DENY')
+            self.assertEqual(v24.get_access_policy(self.plane, 'remote')['enforcement'], 'disabled')
 
     def test_shared_lan_destination_with_different_acl_fails_closed(self):
         for name, port in (('restricted', 6001), ('public', 6002)):

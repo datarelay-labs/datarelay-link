@@ -248,6 +248,7 @@ class V24MasterScenarios(unittest.TestCase):
             service="ssh",
             enabled=True,
             oneshot=True,
+            confirm=True,
         )
         v24.unset_access_rule(self.plane, "remote", "block-partner-ssh")
         pol = v24.get_access_policy(self.plane, "remote")
@@ -267,7 +268,7 @@ class V24MasterScenarios(unittest.TestCase):
         v24.set_policy_enforcement(self.plane, "remote", False, confirm=True)
         pol = v24.get_access_policy(self.plane, "remote")
         self.assertEqual(pol["enforcement"], "disabled")
-        self.assertEqual(v24.effective_policy_result(pol["mode"], pol["enforcement"], True), "ALLOW")
+        self.assertEqual(v24.effective_policy_result(pol["mode"], pol["enforcement"], False), "DENY")
         v24.set_policy_enforcement(self.plane, "remote", True, confirm=True)
         v24.reset_access_policy(self.plane, "remote", confirm=True)
         self.assertIsNone(v24.get_access_policy(self.plane, "remote")["mode"])

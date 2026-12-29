@@ -4,11 +4,13 @@ in another letter case never changes the stored object."""
 import contextlib
 import io
 import json
+import os
 import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -70,7 +72,9 @@ class Examples(unittest.TestCase):
                     continue
                 if "mode whitelist" in example and "remote-access" in example:
                     continue    # the policy of this test is a blacklist; the next test covers it
-                code, text = self.run_cli(example)
+                opens = "mode blacklist" in example  # allows what no Rule blocks, so it asks
+                with mock.patch.dict(os.environ, {"DRLINK_CONFIRM": "yes"} if opens else {}):
+                    code, text = self.run_cli(example)
                 self.assertEqual(code, 0, (example, text)); done += 1
         self.assertGreaterEqual(done, 9)
 

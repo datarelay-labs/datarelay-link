@@ -86,7 +86,7 @@ class CLIDerivationContractTest(unittest.TestCase):
         self.assertIn("116 original IDs, 102 CLI-only retained IDs, 359 criterion groups", matrix)
         # A3/A4 finalized the public catalog and added three examples; the
         # regenerated matrix must report the catalog's current total of 243.
-        self.assertIn("135 public command paths and 243 catalog example entries", matrix)
+        self.assertIn("137 public command paths and 245 catalog example entries", matrix)
 
     def test_every_public_command_path_is_in_both_user_contracts(self):
         catalog=json.loads((ROOT/"lib/frp_cli_final_commands.json").read_text(encoding="utf-8"))

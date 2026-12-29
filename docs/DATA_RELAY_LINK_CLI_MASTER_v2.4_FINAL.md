@@ -852,7 +852,7 @@ AI Access
 → decide what that authenticated identity may access
 ```
 
-An unauthenticated AI request does not become allowed because policy enforcement is disabled.
+An unauthenticated AI request is never allowed, whatever the state of the plane.
 
 ---
 
@@ -873,12 +873,16 @@ Remote Access   BLACKLIST | WHITELIST
 Internet Access WHITELIST only
 AI Access       WHITELIST only
 
+ACCESS
+├── ON
+└── STOPPED                (DENY ALL)
+
 ENFORCEMENT
 ├── ENABLED
-└── DISABLED
+└── BYPASSED               (ALLOW ALL; Remote Access only)
 ```
 
-Remote Access preserves compatibility with explicit service publication. Internet Access and AI Access are privileged/restricted planes: they remain deny-by-default even when enforcement is disabled, and unsupported/invalid policy modes fail closed.
+Every plane denies by default: without a policy, and while it is stopped. Remote Access can be opened to everyone, but only by an explicit bypass, and unsupported/invalid policy modes fail closed.
 
 ---
 
@@ -887,7 +891,7 @@ Remote Access preserves compatibility with explicit service publication. Interne
 Immediately after installation, before an Access Policy has been configured:
 
 ```text
-Remote Access   No Policy → ALLOW
+Remote Access   No Policy → DENY
 Internet Access No Policy → DENY
 AI Access       No Policy → DENY (authentication is still required)
 ```
@@ -900,7 +904,7 @@ Example first screen:
 Data Relay Link
 
 Access policies:
-  Remote Access   — no policy; Remote Services use compatibility ALLOW
+  Remote Access   — no policy; DENY ALL
   Internet Access — no policy; DENY ALL
   AI Access       — no policy; DENY ALL after authentication
 
@@ -1446,9 +1450,9 @@ Rule deletion and Policy Reset are different operations.
 
 ---
 
-# 28. Policy Enforcement disable/enable
+# 28. Stop a plane, or bypass its Rules
 
-Disable policy enforcement:
+Stop a plane:
 
 ```text
 set remote-access disabled
@@ -1456,23 +1460,30 @@ set internet-access disabled
 set ai-access disabled
 ```
 
-Effect is plane-specific:
+Ignore the Rules of Remote Access, and enforce them again:
 
 ```text
-Remote Access
-  Mode/Rules preserved
-  Enforcement DISABLED
-  Effective policy → ALLOW ALL
-
-Internet Access / AI Access
-  Mode/Rules preserved
-  Enforcement DISABLED
-  Effective policy → DENY ALL
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 ```
 
-Remote Access disable is an explicit access-broadening operation and requires a strong confirmation because every enabled Remote Service becomes reachable from any network source that can reach its public endpoint.
+Effect:
 
-For Internet Access and AI Access, `disabled` means the plane is shut fail-closed. Re-enabling a WHITELIST with enabled Rules may broaden access and therefore receives normal security-impact confirmation. Authentication remains mandatory for AI Access regardless of enforcement state.
+```text
+Stopped (every plane)
+  Mode/Rules preserved
+  Access STOPPED
+  Effective policy → DENY ALL
+
+Bypassed (Remote Access only)
+  Mode/Rules preserved
+  Access ON, Enforcement BYPASSED
+  Effective policy → ALLOW ALL
+```
+
+Stopping Remote Access also ends its open connections. The bypass is an explicit access-broadening operation and requires a strong confirmation because every enabled Remote Service becomes reachable from any network source that can reach its public endpoint.
+
+`disabled` means the plane is shut fail-closed. Re-enabling a WHITELIST with enabled Rules may broaden access and therefore receives normal security-impact confirmation. Authentication remains mandatory for AI Access regardless of enforcement state.
 
 ---
 
@@ -1494,12 +1505,12 @@ Effect:
 Mode  → removed
 Rules → removed
 
-Remote Access   → No Policy / ALLOW
+Remote Access   → No Policy / DENY ALL
 Internet Access → No Policy / DENY ALL
 AI Access       → No Policy / DENY ALL
 ```
 
-Reset is destructive and requires explicit confirmation. Remote Access reset is additionally access-broadening and the warning must state that every enabled Remote Service becomes reachable from any network source that can reach its public endpoint. Internet Access and AI Access reset fail closed.
+Reset is destructive and requires explicit confirmation. Every plane denies everything after a reset, and the open connections of Remote Access end.
 
 AI Access policy reset does not remove AI Identity authentication, but an authenticated identity has no authorized capabilities until an enabled WHITELIST Rule matches.
 
@@ -2762,6 +2773,8 @@ set service-group <GROUP>
 set remote-access <RULE>
 set remote-access enabled
 set remote-access disabled
+set remote-access enforcement bypass
+set remote-access enforcement enforce
 
 set internet-access <RULE>
 set internet-access enabled
@@ -2967,16 +2980,18 @@ Data Relay Link — DRLink Server
 │   ├── Rules
 │   ├── Create Remote Access rule
 │   ├── Delete Remote Access rule
-│   ├── Enable Enforcement
-│   ├── Disable Enforcement (ALLOW ALL)
+│   ├── Start Remote Access
+│   ├── Stop Remote Access (DENY ALL)
+│   ├── Bypass Rules (ALLOW ALL)
+│   ├── Enforce Rules
 │   └── Test / Explain
 │
 ├── 5. Internet Access
 │   ├── Rules
 │   ├── Create Internet Access rule
 │   ├── Delete Internet Access rule
-│   ├── Enable Enforcement
-│   ├── Disable Enforcement (DENY ALL)
+│   ├── Start Internet Access
+│   ├── Stop Internet Access (DENY ALL)
 │   └── Test / Explain
 │
 ├── 6. AI Access
@@ -2994,8 +3009,8 @@ Data Relay Link — DRLink Server
 │   │   ├── Permission Groups
 │   │   ├── Create Permission Group
 │   │   └── Delete Permission Group
-│   ├── Enable Enforcement
-│   ├── Disable Enforcement (DENY ALL)
+│   ├── Start AI Access
+│   ├── Stop AI Access (DENY ALL)
 │   ├── Access Log
 │   └── Test / Explain
 │
@@ -3545,7 +3560,7 @@ This means:
 ```text
 remove Remote Access Mode
 remove all Remote Access Rules
-return Remote Access to initial No Policy / ALLOW state
+return Remote Access to initial No Policy / DENY ALL state
 ```
 
 Equivalent forms apply to:
@@ -4502,18 +4517,18 @@ all unmatched      → DENY
 
 A WHITELIST appears to be blocking a connection.
 
-User temporarily disables enforcement:
+User temporarily bypasses the Rules:
 
 ```text
-set remote-access disabled
+set remote-access enforcement bypass
 ```
 
 Expected:
 
 ```text
 Mode        : WHITELIST
-Enforcement : DISABLED
-Effective   : ALLOW ALL
+Access      : ON
+Enforcement : BYPASSED (ALLOW ALL; saved Rules are ignored)
 
 Saved rules remain unchanged.
 ```
@@ -5453,8 +5468,7 @@ Wizard Cancel
 
 ```text
 No Policy
-→ Remote Access: ALLOW
-→ Internet Access and AI Access: DENY ALL
+→ DENY ALL on every plane
 ```
 
 ```text
@@ -5470,9 +5484,12 @@ WHITELIST
 ```
 
 ```text
-Policy Enforcement DISABLED
-→ Remote Access: ALLOW ALL
-→ Internet Access and AI Access: DENY ALL
+Plane stopped
+→ DENY ALL on every plane
+→ saved Mode/Rules preserved
+
+Remote Access Rules bypassed
+→ ALLOW ALL
 → saved Mode/Rules preserved
 ```
 
@@ -5480,8 +5497,7 @@ Policy Enforcement DISABLED
 Policy Reset
 → Mode removed
 → Rules removed
-→ Remote Access: ALLOW
-→ Internet Access and AI Access: DENY ALL
+→ DENY ALL on every plane
 ```
 
 ```text
@@ -5529,7 +5545,7 @@ A v2.4 CLI implementation is conformant only if the following can all be demonst
 ## First-use
 
 - `drlink` clearly identifies Server vs Agent Host role.
-- Initial Remote Access is understandable as ALLOW without requiring a Rule; Internet Access and AI Access start at DENY ALL until explicitly authorized by their WHITELIST Rules.
+- Every plane starts at DENY ALL. The first guided publication asks who may connect: the sources of an Access Rule, or everyone. Internet Access and AI Access start to allow only by their WHITELIST Rules.
 - Help/menu leads to Objects, Policies, Managed Hosts, and Agent functions correctly.
 
 ## Objects
@@ -5687,10 +5703,10 @@ test remote-access source office-admin destination ubuntu-prod service ssh
 
 ---
 
-## Temporarily disable Remote Access enforcement
+## Temporarily bypass the Remote Access Rules
 
 ```text
-set remote-access disabled
+set remote-access enforcement bypass
 ```
 
 Restore:

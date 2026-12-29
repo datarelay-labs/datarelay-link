@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Disabling global policy enforcement must say what it does, before and at confirmation.
+"""Stopping a plane must say what it does, before and at confirmation: DENY ALL on every plane.
 
-Remote Access: disabling enforcement means ALLOW ALL (access is widened).
-Internet Access / AI Access: disabling enforcement means DENY ALL (access is narrowed).
-Turning off ONE Rule is a different, Rule-local action.  Wording only: behavior and
-defaults are not changed here.
+Bypassing the Rules of Remote Access is another action with its own name and warning (test-access-stop-and-bypass.py).
+Turning off ONE Rule is a different, Rule-local action. Wording only.
 """
 from __future__ import annotations
 
@@ -23,7 +21,7 @@ import drlink_v24 as v24
 
 PLANES = (
     # menu key, entry id, plane, consequence, label marker, other consequence that must NOT appear
-    ("server.remote", "server_ra_disable", "remote", "ALLOW ALL", "DENY ALL"),
+    ("server.remote", "server_ra_disable", "remote", "DENY ALL", "ALLOW ALL"),
     ("server.internet", "server_ia_disable", "internet", "DENY ALL", "ALLOW ALL"),
     ("server.ai", "server_ai_disable", "ai", "DENY ALL", "ALLOW ALL"),
 )
@@ -40,7 +38,7 @@ class MenuWording(unittest.TestCase):
         for menu, action, _plane, consequence, other in PLANES:
             with self.subTest(menu=menu):
                 _a, label, description, kind, target = self._entry(menu, action)
-                self.assertIn("Disable Enforcement", label)
+                self.assertIn("Stop ", label)
                 self.assertIn("(%s)" % consequence, label)
                 self.assertNotIn(other, label)
                 self.assertNotIn(other, description)
@@ -61,7 +59,7 @@ class MenuWording(unittest.TestCase):
                 self.assertIn("one Rule only: set %s-access <RULE> disabled" % plane, description)
                 # That Rule-local form really is a public command spelling.
                 text = catalog.render_navigation_menu(menu)
-                self.assertIn("Disable Enforcement (", text)
+                self.assertIn("Access (DENY ALL)", text)
 
     def test_enable_entry_says_rules_are_evaluated_again(self):
         for menu, enable in (("server.remote", "server_ra_enable"), ("server.internet", "server_ia_enable")):
@@ -97,15 +95,15 @@ class ConfirmationWording(unittest.TestCase):
         return ctx.exception.impact
 
     def test_confirmation_shows_before_after_and_the_rule_local_alternative(self):
-        for plane, consequence, widened in (("remote", "ALLOW ALL", True), ("internet", "DENY ALL", False)):
+        for plane, consequence, widened in (("remote", "DENY ALL", False), ("internet", "DENY ALL", False)):
             with self.subTest(plane=plane):
                 impact = self._impact(plane)
                 self.assertEqual(impact["access_broadened"], widened)
                 self.assertEqual(impact["access_narrowed"], not widened)
                 self.assertIn("Enforcement ENABLED", impact["before"])
-                self.assertIn("Enforcement DISABLED", impact["after"])
+                self.assertIn("Access STOPPED", impact["after"])
                 self.assertIn(consequence, impact["after"])
-                self.assertIn(consequence if plane == "internet" else "reachable", impact["warning"])
+                self.assertIn(consequence, impact["warning"])
                 self.assertIn("kept but ignored", impact["warning"])
                 self.assertIn("set %s-access <RULE> disabled" % plane, impact["warning"])
 

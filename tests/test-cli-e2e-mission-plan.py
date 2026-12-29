@@ -37,7 +37,7 @@ class StaticTest(unittest.TestCase):
         # the MCP diagnostics invocation. Full form/cell diff:
         # docs/E1_FORM_AND_CELL_RECONCILIATION.md.
         self.assertEqual(plan["counts"],dict(scenarios=116,cli_scenarios=102,criteria=359,
-                             paths=135,forms=1009,form_cells=1654,da=10,steps=51))
+                             paths=137,forms=1023,form_cells=1672,da=10,steps=51))
         self.assertEqual(set(plan["scenario_owner"]),{s for s in execution.PLAN if not s.startswith("AI-")})
         for name,catalog in (("criteria",plan["criteria"]),("forms",plan["forms"]),("da",plan["da"])):
             assigned=[key for step in plan["steps"].values() for key in step[name]]

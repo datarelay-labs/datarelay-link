@@ -443,15 +443,13 @@ frpctl_nav_prompt_id 'Name: '
     def test_master_invariants_and_first_use_distinguish_policy_planes(self):
         text = (ROOT / "docs/DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md").read_text()
         section = text.split('# 104.', 1)[1].split('# 105.', 1)[0]
-        for name in ('No Policy', 'Policy Enforcement DISABLED', 'Policy Reset'):
+        for name in ('No Policy', 'Plane stopped', 'Policy Reset'):
             block = next(b for b in section.split('```text')[1:] if b.lstrip().startswith(name)).split('```', 1)[0]
-            self.assertIn('Remote Access', block)
-            self.assertIn('Internet Access and AI Access', block)
-            self.assertIn('DENY ALL', block)
+            self.assertIn('DENY ALL on every plane', block)
+        self.assertIn('Remote Access Rules bypassed\n→ ALLOW ALL', section)
         first = text.split('# 105.', 1)[1].split('## Objects', 1)[0]
-        self.assertIn('Initial Remote Access', first)
+        self.assertIn('Every plane starts at DENY ALL', first)
         self.assertIn('Internet Access and AI Access', first)
-        self.assertIn('DENY', first)
 
     def test_doctor_obsolete_egress_does_not_claim_current_policy_default(self):
         import frp_doctor as doctor
@@ -1613,11 +1611,9 @@ while True:
             self.assertEqual(rule["confirmation"], "conditional_y_n")
             reset = by_path[("unset", resource, "policy")]
             self.assertTrue(reset["destructive"])
-            expected_risk = "security_widening" if resource == "remote-access" else "security_change"
-            self.assertEqual(reset["risk"], expected_risk)
+            self.assertEqual(reset["risk"], "security_change")
             self.assertEqual(reset["confirmation"], "y_n")
-            if resource in ("internet-access", "ai-access"):
-                self.assertIn("DENY ALL", reset["detail"])
+            self.assertIn("DENY ALL", reset["detail"])
 
         for op in ("issue", "import", "renew"):
             row = by_path[("system", "certificate", op)]
@@ -1634,8 +1630,10 @@ while True:
         rows = json.loads((LIB / "frp_cli_final_commands.json").read_text(encoding="utf-8"))
         by_path = {tuple(row["path"]): row for row in rows}
         expected = {
-            ("set", "remote-access", "enabled"): ("security_change", "none", "saved mode and Rules"),
-            ("set", "remote-access", "disabled"): ("security_widening", "conditional_y_n", "ALLOW ALL"),
+            ("set", "remote-access", "enabled"): ("security_widening", "conditional_y_n", "saved Rules"),
+            ("set", "remote-access", "disabled"): ("outage", "conditional_y_n", "DENY ALL"),
+            ("set", "remote-access", "enforcement", "bypass"): ("security_widening", "conditional_y_n", "ALLOW ALL"),
+            ("set", "remote-access", "enforcement", "enforce"): ("security_change", "conditional_y_n", "saved Rules"),
             ("set", "internet-access", "enabled"): ("security_widening", "conditional_y_n", "may become ALLOW"),
             ("set", "internet-access", "disabled"): ("outage", "conditional_y_n", "DENY ALL"),
             ("set", "ai-access", "enabled"): ("security_widening", "conditional_y_n", "authorize AI operations"),

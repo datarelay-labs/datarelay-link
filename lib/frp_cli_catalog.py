@@ -1556,7 +1556,7 @@ _IMPACT_BY_PATH = {
     ),
     ("unset", "remote-access", "policy"): (
         "Removes the Remote Access mode and all of its rules; effective "
-        "access becomes ALLOW. Always asks for y/N confirmation."
+        "access becomes DENY ALL. Always asks for y/N confirmation."
     ),
     ("unset", "internet-access", "policy"): (
         "Removes the Internet Access mode and all of its rules; effective "

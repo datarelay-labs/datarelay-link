@@ -13,7 +13,7 @@ These are planning estimates for 111 work items (101 scenarios and 10 AI adminis
 | Shared proof where the plan names it | 66.4 h | 54.9 h |
 | Host work and recording outside the Server lock | 55.8 h | 46.4 h |
 | Waiting for people and DNS added | 55.8 h | 46.4 h |
-| Command forms added | 56.9 h | 47.7 h |
+| Command forms added | 57.0 h | 47.8 h |
 
 The last row still leaves out 60 minutes to clean the hosts and install the candidate. The next table includes them. The reserve of 25% is an assumption for failed steps, reinstalls and sleeping hosts.
 
@@ -22,9 +22,9 @@ The last row still leaves out 60 minutes to clean the hosts and install the cand
 | `CLI_ONLY_E2E` | no | 52 h | 65 h | 104 h | 130 h |
 | `CLI_ONLY_E2E` | yes | 43 h | 54 h | 87 h | 109 h |
 | `ALL_CLI_USER_JOURNEYS` | no | 58 h | 72 h | 116 h | 145 h |
-| `ALL_CLI_USER_JOURNEYS` | yes | 49 h | 61 h | 97 h | 122 h |
+| `ALL_CLI_USER_JOURNEYS` | yes | 49 h | 61 h | 98 h | 122 h |
 | `FULL_USER_E2E` | no | 55 h | 69 h | 110 h | 138 h |
-| `FULL_USER_E2E` | yes | 46 h | 57 h | 91 h | 114 h |
+| `FULL_USER_E2E` | yes | 46 h | 58 h | 92 h | 115 h |
 
 A release needs two passes of `FULL_USER_E2E` on one Source HEAD and nothing else from this table; its Direct part already holds the CLI work. Real AI clients, consent pages and the optional Plugin stack are outside the control of the plan.
 
@@ -182,25 +182,25 @@ One functional Server, the MCP Server beside it, no recovery Server. Hours count
 | 10.3 | 10.8 | FORMS-server (server) | functional | shared | — |
 | 10.4 | 11.2 | DA-05 | MCP | alone | debian12, ubuntu26 |
 | 10.4 | 10.8 | U-005 (linux) | functional | shared | ubuntu24, ubuntu22 |
-| 10.5 | 10.9 | FORMS-server (server) | functional | shared | — |
+| 10.5 | 11.0 | FORMS-server (server) | functional | shared | — |
 | 10.5 | 10.9 | FORMS-windows (windows) | functional | shared | windows |
 | 10.8 | 11.1 | S-008 (linux) | functional | shared | rocky8, ubuntu24 |
-| 10.8 | 11.2 | FORMS-server (server) | functional | shared | — |
+| 10.8 | 11.3 | FORMS-server (server) | functional | shared | — |
 | 10.9 | 11.3 | FORMS-windows (windows) | functional | shared | windows |
-| 10.9 | 11.4 | FORMS-server (server) | functional | shared | — |
+| 11.0 | 11.4 | FORMS-server (server) | functional | shared | — |
 | 11.1 | 11.9 | S-022 (linux) | functional | shared | ubuntu22, rocky8 |
 | 11.2 | 11.6 | X-005 | MCP | alone | rocky9 |
-| 11.2 | 11.7 | FORMS-server (server) | functional | shared | — |
+| 11.3 | 11.8 | FORMS-server (server) | functional | shared | — |
 | 11.3 | 11.7 | S-023 (windows) | functional | shared | windows |
 | 11.4 | 11.9 | FORMS-server (server) | functional | shared | — |
 | 11.6 | 12.4 | P-011 | MCP | alone | debian12, ubuntu24, ubuntu26 |
 | 11.7 | 12.0 | O-002 (platform:windows-10) | functional | shared | windows |
-| 11.7 | 12.2 | FORMS-server (server) | functional | shared | — |
+| 11.8 | 12.3 | FORMS-server (server) | functional | shared | — |
 | 11.9 | 12.3 | FORMS-linux (linux) | functional | shared | ubuntu22 |
 | 11.9 | 12.3 | FORMS-linux (linux) | functional | shared | rocky8 |
 | 12.0 | 12.2 | O-003 (windows) | functional | shared | windows |
 | 12.3 | 12.4 | S-023 (linux) | functional | shared | ubuntu22 |
-| 12.3 | 12.5 | A-007 (linux) | functional | shared | rocky8 |
+| 12.3 | 12.6 | A-007 (linux) | functional | shared | rocky8 |
 | 12.4 | 12.8 | O-003 (linux) | functional | shared | ubuntu22, ubuntu24 |
 | 12.4 | 12.9 | X-008 | MCP | alone | rocky9 |
 | 12.8 | 13.6 | U-003 | functional | alone | debian13, al2023 |
@@ -574,8 +574,10 @@ Every path and form needs its own receipt in the companion ledger (`tools/cli_e2
 | `show internet-access` | server | — | none | A-005 / U-006 |
 | `show ai-access` | server | — | none | A-006 / DA-01..DA-10 |
 | `set remote-access` | server | — | conditional_y_n | A-004 / U-003 |
-| `set remote-access enabled` | server | — | none | A-004 / U-003 |
+| `set remote-access enabled` | server | — | conditional_y_n | A-004 / U-003 |
 | `set remote-access disabled` | server | — | conditional_y_n | A-004 / U-003 |
+| `set remote-access enforcement bypass` | server | — | conditional_y_n | A-004 / U-003 |
+| `set remote-access enforcement enforce` | server | — | conditional_y_n | A-004 / U-003 |
 | `set internet-access` | server | — | conditional_y_n | A-005 / U-006 |
 | `set internet-access enabled` | server | — | conditional_y_n | A-005 / U-006 |
 | `set internet-access disabled` | server | — | conditional_y_n | A-005 / U-006 |
@@ -718,6 +720,8 @@ Each catalog example is a static seed, not a command to execute literally. Repla
 | `set remote-access` | RULE (required); tail=any; enumerate from installed help | set remote-access <RULE> ; set remote-access block-partner mode blacklist source partner-office destination ubuntu-prod service ssh enabled ; set remote-access allow-partner mode whitelist source partner-office destination ubuntu-prod service ssh enabled expires 24h ; set remote-access enabled ; set remote-access disabled |
 | `set remote-access enabled` | none | set remote-access enabled |
 | `set remote-access disabled` | none | set remote-access disabled |
+| `set remote-access enforcement bypass` | none | set remote-access enforcement bypass |
+| `set remote-access enforcement enforce` | none | set remote-access enforcement enforce |
 | `set internet-access` | RULE (required); tail=any; enumerate from installed help | set internet-access <RULE> ; set internet-access github-https mode whitelist source ubuntu-prod destination github service https enabled ; set internet-access github-https mode whitelist source ubuntu-prod destination github service https enabled expires 24h ; set internet-access enabled ; set internet-access disabled |
 | `set internet-access enabled` | none | set internet-access enabled |
 | `set internet-access disabled` | none | set internet-access disabled |
@@ -809,4 +813,4 @@ Each catalog example is a static seed, not a command to execute literally. Repla
 | `show proxy` | none | show proxy |
 | `unset proxy` | none | unset proxy |
 
-**Static inventory:** 116 original IDs, 102 CLI-only retained IDs, 359 criterion groups, 135 public command paths and 243 catalog example entries. All 10 Direct AI administration companion cells are additional requirements for the combined CLI campaign. Actual executed coverage remains NOT_RUN until installed-host receipts exist.
+**Static inventory:** 116 original IDs, 102 CLI-only retained IDs, 359 criterion groups, 137 public command paths and 245 catalog example entries. All 10 Direct AI administration companion cells are additional requirements for the combined CLI campaign. Actual executed coverage remains NOT_RUN until installed-host receipts exist.

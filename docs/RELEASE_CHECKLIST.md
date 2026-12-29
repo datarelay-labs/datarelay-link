@@ -119,15 +119,15 @@ DB_CORRUPTION_FAIL_CLOSED=
 
 ## 7. Remote Access policy
 
-- [ ] Remote Access initial state is No Policy / No Rules / effective ALLOW.
+- [ ] Remote Access initial state is No Policy / No Rules / effective DENY ALL.
 - [ ] Internet Access initial state is No Policy / No Rules / effective DENY.
 - [ ] AI Access initial state is No Policy / No Rules / effective DENY after authentication.
 - [ ] BLACKLIST: matching enabled Rule DENY; no match ALLOW.
 - [ ] WHITELIST: matching enabled Rule ALLOW; no match DENY.
 - [ ] Rules have no ordering and no per-rule ALLOW/DENY action.
-- [ ] Remote Access Policy Reset removes Mode/Rules and restores ALLOW; Internet Access / AI Access Policy Reset removes Mode/Rules and restores DENY ALL.
-- [ ] Remote Access Enforcement DISABLED preserves Mode/Rules and makes policy effective ALLOW ALL.
-- [ ] Internet Access / AI Access Enforcement DISABLED preserves Mode/Rules but is effective DENY ALL.
+- [ ] Policy Reset of every plane removes Mode/Rules and restores DENY ALL.
+- [ ] Remote Access `enforcement bypass` preserves Mode/Rules and makes policy effective ALLOW ALL.
+- [ ] A stopped plane (`disabled`) preserves Mode/Rules but is effective DENY ALL; stopping Remote Access ends its open connections.
 - [ ] Effective access also requires an enabled/reachable Remote Service.
 - [ ] Policy changes apply immediately to new connections.
 - [ ] An open connection that a policy change no longer allows ends, within the time that SECURITY.md section 10 gives for its way: public port, hostname, Internet Access and Fixed TCP, AI job. Connections that are still allowed stay.

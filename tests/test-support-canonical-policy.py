@@ -71,9 +71,12 @@ class CanonicalSupportPolicyTests(unittest.TestCase):
     def test_disabled_posture_uses_shared_policy_semantics(self):
         self.seed_rules(); self.plane.conn.execute("UPDATE access_policies SET enforcement='disabled'")
         result=self.capture()
-        self.assertIn('ALLOW ALL',result['planes']['remote']['effective_posture'])
-        for family in ('internet','ai'):
+        for family in ('remote','internet','ai'):
             self.assertIn('DENY ALL',result['planes'][family]['effective_posture'])
+
+    def test_bypassed_remote_access_is_reported(self):
+        self.seed_rules(); self.plane.conn.execute("UPDATE access_policies SET enforcement='bypassed' WHERE plane='remote'")
+        self.assertIn('BYPASSED / ALLOW ALL',self.capture()['planes']['remote']['effective_posture'])
 
     def test_stale_json_does_not_replace_sqlite_truth(self):
         for name in ('access-control.json','egress-control.json'):

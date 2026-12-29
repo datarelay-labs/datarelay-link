@@ -341,7 +341,12 @@ body = text[idx:end if end > 0 else idx + 3500]
 for line in body.splitlines():
     if "curl" in line and "example.com" in line:
         assert "|| true" not in line, line
-assert "SOAK_PROBE_OK" in body and "SOAK_PROBE_FAIL" in body
+assert "SOAK_PROBE_OK" in body and "SOAK_PROBE_FAIL" in body and "soak-failures.tsv" in body
+import re as _re, subprocess as _sp
+rule = _re.search(r"^soak_availability\(\) \{.*?^\}", text, _re.M | _re.S).group(0)
+for args, good in (("1648 0 0", True), ("1456 192 192", False), ("1647 1 1", False), ("1640 8 0", True), ("0 0 0", False), ("100 90 0", False)):
+    code = _sp.run(["bash", "-c", rule + "\nsoak_availability " + args]).returncode
+    assert (code == 0) is good, ("soak_availability", args, code)
 assert "avail_ok" in body
 print("ok")
 PY

@@ -130,10 +130,10 @@ class Campaign(unittest.TestCase):
     def test_one_run_holds_both_roles_and_never_declares_a_pass(self):
         state = json.loads(life.path(self.root).read_text())
         self.assertEqual((len(joint.derive(self.root)), len(state["plan"])), (116, 102 + 14 + 14 + 10))
-        # The joined A3/A4 catalog contains 1009 public-form variants with
-        # 1654 role cells; docs/E1_FORM_AND_CELL_RECONCILIATION.md records the
+        # The joined A3/A4 catalog contains 1023 public-form variants with
+        # 1672 role cells; docs/E1_FORM_AND_CELL_RECONCILIATION.md records the
         # full old/new form and cell diff.
-        self.assertEqual(sum(len(v) for k, v in companion.read(self.root)["results"].items() if k not in companion.ai_cells()), 1654)
+        self.assertEqual(sum(len(v) for k, v in companion.read(self.root)["results"].items() if k not in companion.ai_cells()), 1672)
         self.assertEqual(len(cli.read_criteria(self.root)["results"]), 359)
         for sid, rule in state["plan"].items():
             want = "mcp" if sid in life.MCP_ONLY or sid in life.AI_PARTS or sid in life.MCP_DA else "functional"

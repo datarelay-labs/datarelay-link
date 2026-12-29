@@ -339,14 +339,15 @@ Internet Access
 AI Access
 ```
 
-The three planes intentionally do **not** share the same default-access semantics.
+Every plane denies until somebody says who gets access.
 
-Remote Access preserves the publish-first compatibility model:
+Remote Access has two modes, and an explicit bypass for a Server that everyone may use:
 
 ```text
 Mode        BLACKLIST | WHITELIST
-No Policy   ALLOW
-Disabled    ALLOW ALL
+No Policy   DENY
+Disabled    DENY ALL
+Bypassed    ALLOW ALL
 ```
 
 Internet Access and AI Access are privileged/restricted planes and are fail-closed:

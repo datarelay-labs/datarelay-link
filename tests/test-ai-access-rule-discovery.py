@@ -106,7 +106,7 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
                 text = format_tab_candidates(line, candidates, "server")
                 self.assertIn("<RULE>", text)
                 self.assertIn("existing Rule to edit", text)
-                self.assertIn("global enforcement", text.lower())
+                self.assertIn("DENY ALL", text)
 
     def test_unset_completion_separates_single_rule_from_bulk_policy_reset(self):
         for resource, rule in (
@@ -143,14 +143,14 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
         self.assertIn("<RULE>", text)
         self.assertIn("Type a new Rule name to create", text)
         self.assertIn("existing-rule  Edit this AI Access Rule", text)
-        self.assertIn("Global enforcement ON", text)
+        self.assertIn("Start AI Access", text)
         self.assertIn("DENY ALL", text)
 
     def test_help_separates_global_and_rule_local_enabled_state(self):
         cases = (
-            (catalog.domain_help("ai-access", "server"), "global enforcement"),
-            (context_help(["set", "ai-access"], "server"), "global enforcement"),
-            (catalog.command_help(catalog.find(["set", "ai-access"])), "global enforcement"),
+            (catalog.domain_help("ai-access", "server"), "starts and stops AI Access"),
+            (context_help(["set", "ai-access"], "server"), "starts and stops AI Access"),
+            (catalog.command_help(catalog.find(["set", "ai-access"])), "starts and stops AI Access"),
             (catalog.domain_help("remote-access", "server"), "ALLOW ALL"),
             (catalog.domain_help("internet-access", "server"), "DENY ALL"),
         )
@@ -163,7 +163,7 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
 
     def test_unset_context_help_explains_rule_delete_vs_bulk_reset_impact(self):
         for resource, impact in (
-            ("remote-access", "effective access becomes ALLOW"),
+            ("remote-access", "effective access becomes DENY ALL"),
             ("internet-access", "effective access becomes DENY ALL"),
             ("ai-access", "effective access becomes DENY ALL"),
         ):

@@ -15,6 +15,8 @@ PY
 
 The current catalog has **1009 forms and 1654 role/platform cells**. The old list had **1007 forms and 1655 cells**. Semantic form changes remove 10 role cells (4 `system diagnostics control-plane`, 4 `system diagnostics mcp`, and one cell each for the old AI Access and Internet Access examples) and add 9 (4 `system diagnostics runtime`, plus five one-cell forms for updated AI Access, Internet Access and Managed Host usage/refusal). The net change is −1 cell. This is a source-catalog change, not a reason to drop coverage. Mission-plan tests assert all **116 scenario IDs**, all **359 criteria**, and every catalog form exactly once in the plan; document-parity tests require all **135 public command paths** in both Full and CLI-only contracts. These checks do not claim any live scenario PASS.
 
+**2026-12-29:** `set remote-access enforcement bypass` and `set remote-access enforcement enforce` add 14 forms and 18 cells: the catalog now has 1023 forms and 1672 cells for 137 command paths.
+
 ## Added form IDs
 
 | ID | Type/form | Cells | Scenario | Cause |
