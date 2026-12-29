@@ -730,7 +730,11 @@ class RuntimeApplyRemoveTests(unittest.TestCase):
         os.environ["DRLINK_SKIP_ACTIVATION"] = "1"
         os.environ["DRLINK_SERVER_REACHABLE"] = "1"
         os.environ["DRLINK_MGMT_MODE"] = "local"
-        v24.set_service_object(self.plane, "ssh", type="tcp", port=22, oneshot=True)
+        # The destination answers: nothing but the missing proof can make the service DEGRADED.
+        destination = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(destination.close)
+        port = destination.getsockname()[1]
+        v24.set_service_object(self.plane, "ssh", type="tcp", port=port, oneshot=True)
         # Without skip, runtime would be required; with skip unit tests still allocate.
         # Prove production helper refuses HEALTHY language without runtime when not skipped:
         os.environ["DRLINK_SKIP_ACTIVATION"] = "0"
@@ -742,7 +746,7 @@ class RuntimeApplyRemoveTests(unittest.TestCase):
         now = v24.utc_now_iso()
         self.plane.conn.execute(
             "INSERT OR REPLACE INTO agent_object_catalog(kind, name, payload, synced_at) VALUES (?,?,?,?)",
-            ("service-object", "ssh", '{"name":"ssh","type":"tcp","port":22}', now),
+            ("service-object", "ssh", json.dumps({"name": "ssh", "type": "tcp", "port": port}), now),
         )
         result = v24.set_remote_service_agent(
             self.plane,

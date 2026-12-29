@@ -744,8 +744,6 @@ def _await_services(root, changed: set, removed: set, *, timeout_seconds=60) -> 
     Services that it does not touch are neither waited for nor able to fail it. A service that the Server refuses
     is not waited for to the end: the supervisor goes on asking, and its status says why.
     """
-    if _injected_fault('RESTART', 'VERIFY'):
-        raise ControlPlaneError("Agent runtime activation failed (injected fault)")
     until, refused = time.monotonic() + timeout_seconds, {}
     while True:
         live, now = live_services(root), time.monotonic()
@@ -1085,6 +1083,8 @@ def _apply_agent_runtime_serialized(
     try:
         if not running:
             _restart_frpc(root)
+        if _injected_fault('RESTART', 'VERIFY'):
+            raise ControlPlaneError("Agent runtime activation failed (injected fault)")
         if real_runtime:
             failed, left = _await_services(root, changed, removed)
             if left:
