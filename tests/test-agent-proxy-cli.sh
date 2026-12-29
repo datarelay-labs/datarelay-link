@@ -123,14 +123,24 @@ EOF
 [[ -f "$D/agent-proxy.json" ]] || fail "installer proxy store missing"
 [[ "$(python3 -c 'import os,stat,sys;print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$D/agent-proxy.json")" == 0o600 ]] \
   || fail "installer proxy store mode"
-render_frpc_toml "$D/frpc.toml" "203.0.113.10" "443" "tok" "host-b" "$SERVICES" || fail "render with installer proxy"
+( frp_client_toml_path() { printf '%s\n' "$D/frpc.toml"; }
+  render_frpc_toml "$D/frpc.toml" "203.0.113.10" "443" "tok" "host-b" "$SERVICES" ) || fail "render with installer proxy"
 grep -qx "transport.proxyURL = \"http://127.0.0.1:$OK_PORT\"" "$D/frpc.toml" || fail "installer proxy not in frpc.toml"
 [[ ! -e "$D/agent-proxy.json.candidate" ]] || fail "installer left a candidate"
 pass "installer persists the carried proxy"
 
-# 10. A credential-bearing or malformed carried proxy fails closed.
+# 10. A login that Bootstrap asked for on this host is kept, readable by the owner only;
+#     a malformed proxy fails closed.
+DL="$WORKDIR/install-login"; mkdir -p "$DL"
+SEEN="$( ( DRLINK_CUSTOMER_PROXY="http://alice:s3%40cret@127.0.0.1:8080" frp_client_persist_customer_proxy "$DL" ) 2>&1 )" \
+  || fail "login from Bootstrap refused"
+[[ "$SEEN" != *cret* ]] || fail "login printed"
+[[ "$(python3 -c 'import os,stat,sys;print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$DL/agent-proxy.json")" == 0o600 ]] \
+  || fail "login store mode"
+grep -q 'alice:s3%40cret@127.0.0.1:8080' "$DL/agent-proxy.json" || fail "login not kept"
+pass "installer keeps the login Bootstrap asked for"
 D2="$WORKDIR/install-bad"; mkdir -p "$D2"
-for bad in "http://alice:s3cret@127.0.0.1:8080" "https://127.0.0.1:8080" "127.0.0.1:8080"; do
+for bad in "https://127.0.0.1:8080" "http://127.0.0.1" "127.0.0.1:8080"; do
   if ( DRLINK_CUSTOMER_PROXY="$bad" frp_client_persist_customer_proxy "$D2" >/dev/null 2>&1 ); then
     fail "carried proxy accepted: $bad"
   fi
@@ -220,7 +230,7 @@ python3 - "$ROOT/lib/frp-client-common.sh" <<'PY' || fail "rollback is not shiel
 import re, sys
 src = open(sys.argv[1], encoding="utf-8").read()
 body = src[src.index("frp_client_proxy_change() {"):]
-body = body[:body.index("\nfrp_print_state_services()")]
+body = body[:body.index("\n}\n")]
 def validate(text):
     executable = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
     roll = executable.index('python3 "$py" rollback --dir "$dir"')

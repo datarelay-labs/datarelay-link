@@ -210,9 +210,85 @@ class UpgradePolicyPreservationTests(unittest.TestCase):
             service=UR._service_object_name(18080), enabled=True, oneshot=True,
         )
         before = list(self.plane.conn.iterdump())
-        with self.assertRaisesRegex(ControlPlaneError, 'Operator modifications were preserved'):
-            self._apply()
-        self.assertEqual(before, list(self.plane.conn.iterdump()))
+        for marked in (True, False):  # also after a migration by a version that kept no record of it
+            with self.subTest(marked=marked):
+                if not marked:
+                    self._forget_migration()
+                self._apply()
+                self.assertEqual(self._rules(), self._rules(before_dump=before))
+
+    # --- the migration happens once; afterwards the operator's policy counts ------------------------
+    def _forget_migration(self):
+        self.plane.conn.execute("DELETE FROM system_meta WHERE key LIKE ?", (UR.LEGACY_POLICY_MARKER + '%',))
+        self.plane.conn.commit()
+
+    def _rules(self, before_dump=None):
+        dump = before_dump if before_dump is not None else list(self.plane.conn.iterdump())
+        return [line for line in dump if any(
+            'INSERT INTO "%s"' % table in line for table in (
+                'policy_rules', 'rule_sources', 'rule_destinations', 'rule_service_refs', 'access_policies'))]
+
+    def _after_operator(self, change, *, access=None, egress=None):
+        """The state after ``change`` stays through a restart, an update and a version without the record."""
+        for marked in (True, False):
+            with self.subTest(marked=marked):
+                self.tearDown()
+                self.setUp()
+                self._seed(access or _access(allow=True), egress)
+                self._apply()
+                change()
+                if not marked:
+                    self._forget_migration()
+                rules = self._rules()
+                self._apply()
+                self.assertEqual(self._rules(), rules)
+                self.assertTrue(self._apply()['skipped'], 'nothing is left to do')
+                yield
+
+    def _migrated_rule(self, family='remote'):
+        return self.plane.conn.execute("SELECT name FROM policy_rules WHERE plane=?", (family,)).fetchone()[0]
+
+    def test_a_disabled_or_deleted_migrated_rule_stays_away(self):
+        def disable():
+            v24.set_access_rule(self.plane, 'remote', self._migrated_rule(), enabled=False, oneshot=True, confirm=True)
+
+        def delete():
+            v24.unset_access_rule(self.plane, 'remote', self._migrated_rule())
+        for change in (disable, delete):
+            for _ in self._after_operator(change):
+                self.assertEqual(self.plane.evaluate_remote_access('198.51.100.10', LABEL, 'tcp', 22)['action'], 'DENY')
+
+    def test_a_disabled_internet_rule_stays_disabled(self):
+        def disable():
+            v24.set_access_rule(self.plane, 'internet', self._migrated_rule('internet'), enabled=False,
+                                oneshot=True, confirm=True)
+        for _ in self._after_operator(disable, egress=_egress(enabled=True)):
+            self.assertEqual(self.plane.evaluate_internet_access('10.20.30.5', 'example.com', 443, 'https')['action'], 'DENY')
+
+    def test_a_new_service_without_a_rule_stays_closed(self):
+        def add():
+            self.registry['clients'][CLIENT]['services']['rs-web'] = {
+                'id': 'web', 'name': 'web', 'preset': 'custom', 'protocol': 'tcp', 'pool_class': 'normal',
+                'v24_remote_service': True, 'local_ip': '127.0.0.1', 'local_port': 18080, 'remote_port': 6001,
+                'enabled': True}
+        for _ in self._after_operator(add):
+            self.assertEqual(self.plane.evaluate_remote_access('203.0.113.99', LABEL, 'tcp', 18080)['action'], 'DENY')
+            self.assertEqual(self.plane.evaluate_remote_access('198.51.100.10', LABEL, 'tcp', 22)['action'], 'ALLOW')
+
+    def test_a_rule_of_the_operator_does_not_stop_later_updates(self):
+        def add():
+            v24.set_network_object(self.plane, 'operator', type='ip', value='192.0.2.5', oneshot=True)
+            v24.set_service_object(self.plane, 'operator-service', type='tcp', port=8443, oneshot=True)
+            v24.set_access_rule(self.plane, 'remote', 'operator-rule', source='operator', destination=LABEL,
+                                service='operator-service', enabled=True, oneshot=True, confirm=True)
+        for _ in self._after_operator(add):
+            self.assertEqual(self.plane.evaluate_remote_access('192.0.2.5', LABEL, 'tcp', 8443)['action'], 'ALLOW')
+
+    def test_a_policy_the_operator_switched_off_stays_off(self):
+        def off():
+            v24.set_policy_enforcement(self.plane, 'remote', False, confirm=True)
+        for _ in self._after_operator(off):
+            self.assertEqual(self.plane.evaluate_remote_access('203.0.113.99', LABEL, 'tcp', 22)['action'], 'ALLOW')
 
     def test_shared_lan_destination_with_different_acl_fails_closed(self):
         for name, port in (('restricted', 6001), ('public', 6002)):

@@ -15,6 +15,8 @@ files=(
   "$ROOT/lib/frp-doctor-common.sh"
   "$ROOT/install-client.sh"
   "$ROOT/uninstall-client.sh"
+  "$ROOT/tools/frp-update"
+  "$ROOT/tools/frp-upstream"
 )
 
 missing=0
@@ -44,9 +46,10 @@ fi
 # Bash 3.2. The only permitted client-side use is the flock-guarded
 # FRP_CLIENT_LOCK_FD path, which never runs on Darwin: it is gated by
 # frp_client_flock_usable (checked below), so a Homebrew flock cannot enable it.
+# FRP_UPDATE_LOCK_FD of frp-update belongs to the Server role, which is Linux only.
 fd_hits="$(
   grep -nE 'exec[[:space:]]+\{[A-Za-z_][A-Za-z0-9_]*\}' "${files[@]}" \
-    | grep -v 'FRP_CLIENT_LOCK_FD' \
+    | grep -v 'FRP_CLIENT_LOCK_FD\|FRP_UPDATE_LOCK_FD' \
     || true
 )"
 if [[ -n "$fd_hits" ]]; then

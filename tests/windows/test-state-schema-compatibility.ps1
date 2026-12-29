@@ -39,12 +39,14 @@ try {
         }
     }
     $clientText=Get-Content -LiteralPath (Join-Path $script:RepoRoot 'windows/tools/FrpClient.ps1') -Raw
-    foreach ($fn in @('Assert-FrpProjectUpdateStateCompatible','Invoke-FrpClientUpdate')) {
+    foreach ($fn in @('Assert-FrpProjectUpdateStateCompatible','Restore-FrpUnfinishedProjectUpdate','Invoke-FrpClientUpdate')) {
         $match=[regex]::Match($clientText,('(?ms)^function '+$fn+' \{.*?
 \}'))
         Assert-FrpTrue $match.Success ('find '+$fn)
         Invoke-Expression $match.Value
     }
+    $updateFunction = [regex]::Match($clientText,'(?ms)^function Invoke-FrpClientUpdate \{.*?^\}')
+    Assert-FrpTrue ($updateFunction.Success -and $updateFunction.Value -match 'Assert-FrpProjectUpdateStateCompatible') 'product update invokes schema and recovery compatibility preflight'
     $script:FrpUpdateMode='project'
     function Resolve-FrpProjectSourceRoot { return 'fixture-source' }
     function Get-FrpClientStatus { throw 'unexpected installed runtime access' }
@@ -53,16 +55,25 @@ try {
     $state.schema_version=2
     [IO.File]::WriteAllText($path,($state | ConvertTo-Json -Depth 8))
     $hash=Get-FrpSha256HexOfFile -Path $path
+    $compatError = ''
+    try { Assert-FrpProjectUpdateStateCompatible } catch { $compatError = $_.Exception.Message }
+    Assert-FrpTrue ($compatError -match 'STATE_SCHEMA_UNSUPPORTED') 'future state failure class is reported'
     Assert-FrpEqual 1 (Invoke-FrpClientUpdate) 'future state rejects product update'
     Assert-FrpEqual $hash (Get-FrpSha256HexOfFile -Path $path) 'future state preserved'
     $state.schema_version=1
     [IO.File]::WriteAllText($path,($state | ConvertTo-Json -Depth 8))
     $queue=Get-FrpV24PendingDeletePath
     [IO.File]::WriteAllText($queue,'{"schema_version":2}')
+    $compatError = ''
+    try { Assert-FrpProjectUpdateStateCompatible } catch { $compatError = $_.Exception.Message }
+    Assert-FrpTrue ($compatError -match 'PENDING_DELETE_SCHEMA_UNSUPPORTED') 'future queue failure class is reported'
     Assert-FrpEqual 1 (Invoke-FrpClientUpdate) 'unknown delete queue rejects product update'
     Assert-FrpEqual '{"schema_version":2}' ([IO.File]::ReadAllText($queue)) 'future queue preserved'
     Remove-Item -LiteralPath $queue -Force
     Set-Content -LiteralPath (Get-FrpEngineUpdateJournalPath) -Value '{"phase":"RECOVERY_REQUIRED"}'
+    $compatError = ''
+    try { Assert-FrpProjectUpdateStateCompatible } catch { $compatError = $_.Exception.Message }
+    Assert-FrpTrue ($compatError -match 'RECOVERY_REQUIRED') 'transaction recovery class is reported'
     Assert-FrpEqual 1 (Invoke-FrpClientUpdate) 'pending engine transaction rejects product update'
     Assert-FrpEqual 0 $script:mutations 'no management file replacement'
     Remove-Item -LiteralPath (Get-FrpEngineUpdateJournalPath) -Force
@@ -70,5 +81,6 @@ try {
     $hash=Get-FrpSha256HexOfFile -Path $queue
     Assert-FrpProjectUpdateStateCompatible
     Assert-FrpEqual $hash (Get-FrpSha256HexOfFile -Path $queue) 'compatible versioned queue preserved during preflight'
+    Assert-FrpEqual 0 $script:mutations 'compatible schema permits the management file update path'
     Write-FrpTestPass 'test-state-schema-compatibility'
 } finally { Remove-FrpWindowsTestRoot }

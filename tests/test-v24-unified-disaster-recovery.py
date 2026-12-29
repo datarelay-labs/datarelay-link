@@ -302,10 +302,13 @@ class UnifiedDisasterRecoveryTests(unittest.TestCase):
 
     def test_05_activation_failure_rolls_back(self):
         archive = self._backup()
-        before_token = (self.tree / "etc/frp/server_token").read_text(encoding="utf-8")
-        before_label = self.plane.conn.execute(
-            "SELECT label FROM clients WHERE id='cccccccccccccccccccccccccccccccc'"
-        ).fetchone()[0]
+        # Everything below differs from the archive now, so a rollback that puts nothing back shows.
+        changed = {"etc/frp/server_token": "token-after\n", "etc/drlink/pki/ca.crt": "ca.crt-after\n",
+                   "etc/drlink/pki/ca.key": "ca.key-after\n", "etc/frp/frps.toml": "bindPort = 444\n"}
+        for name, text in changed.items():
+            (self.tree / name).write_text(text, encoding="utf-8")
+        self.plane.conn.execute("UPDATE clients SET label='after-the-backup'")
+        self.plane.conn.commit()
         proc = run_tool(
             RESTORE,
             str(archive),
@@ -313,13 +316,14 @@ class UnifiedDisasterRecoveryTests(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("previous state was restored", proc.stderr)
-        self.assertEqual((self.tree / "etc/frp/server_token").read_text(encoding="utf-8"), before_token)
+        for name, text in changed.items():
+            self.assertEqual((self.tree / name).read_text(encoding="utf-8"), text)
         self.plane.close()
         self.plane = ControlPlane(str(self.tree))
         label = self.plane.conn.execute(
             "SELECT label FROM clients WHERE id='cccccccccccccccccccccccccccccccc'"
         ).fetchone()[0]
-        self.assertEqual(label, before_label)
+        self.assertEqual(label, "after-the-backup")
         audit = self.tree / 'var/log/drlink/audit.jsonl'
         records = [json.loads(line) for line in audit.read_text().splitlines()]
         failed = [row for row in records if row.get('event') == 'restore.failed']

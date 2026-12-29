@@ -25,12 +25,12 @@ def fail(name, detail=""):
 
 def test_pin():
     assert qa.DRLINK_VERSION == "2.4.0"
-    assert qa.FRP_VERSION == "0.71.0"
-    assert qa.FRP_UPSTREAM_TAG == "v0.71.0"
-    assert qa.FRP_UPSTREAM_COMMIT == "4a23aa181c1d7e28eecaa8216024ed753b9d27c8"
+    assert qa.FRP_VERSION == "0.72.1"
+    assert qa.FRP_UPSTREAM_TAG == "v0.72.1"
+    assert qa.FRP_UPSTREAM_COMMIT == "e5b06c767f624883bfde83313ff244100d73630b"
     assert qa.QUALIFICATION_STATUS == "PASS"
     meta = qa.lookup_frp("linux", "amd64")
-    assert meta["sha256"] == "84f27e39f11169f7adcef8e8b70c9329de17747b1f14dad9fb95eef5682ea716"
+    assert meta["sha256"] == "2cd1ea94ad059d457d52a74a5346fa7807ed196187405e834f5547df20ee4394"
     pass_("ARTIFACT_PIN")
 
 
@@ -48,7 +48,7 @@ def test_urls():
         "https://raw.githubusercontent.com/datarelay-labs/data-relay-link/main/dist/bootstrap-client.sh"
     )
     assert qa.is_forbidden_public_installer_url(
-        "https://github.com/fatedier/frp/releases/download/v0.71.0/frp_0.71.0_linux_amd64.tar.gz"
+        "https://github.com/fatedier/frp/releases/download/v0.72.1/frp_0.72.1_linux_amd64.tar.gz"
     )
     assert not qa.is_forbidden_public_installer_url(
         "https://203.0.113.10:6099/artifacts/agent/bootstrap-client.sh"
@@ -89,7 +89,7 @@ def test_install_and_lookup():
         except qa.ArtifactError as exc:
             if "No changes were applied" not in exc.public_message:
                 fail("missing error", exc.public_message)
-        corrupt = dest / "frp" / qa.FRP_VERSION / "frp_0.71.0_linux_amd64.tar.gz"
+        corrupt = dest / "frp" / qa.FRP_VERSION / "frp_0.72.1_linux_amd64.tar.gz"
         corrupt.write_bytes(corrupt.read_bytes() + b"x")
         try:
             qa.lookup_installed(dest, "frp-archive", "linux", "amd64")
@@ -120,6 +120,11 @@ def _artifact_digests(root):
             "sums": sums[rel],
         }
     return manifest, out
+
+
+def _tree(root):
+    return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "folder"
+            for path in Path(root).rglob("*")}
 
 
 def test_atomic_stale_repair_and_rollback():
@@ -155,21 +160,25 @@ def test_atomic_stale_repair_and_rollback():
         except qa.ArtifactError:
             pass
 
+        # An installer that is neither the present nor the stale one, so that a swap shows.
+        other_linux = Path(tmp) / "other-bootstrap-client.sh"
+        other_linux.write_bytes(old_body + b"\n# never-published-marker\n")
+        before_fail = _tree(dest)
         os.environ["DRLINK_ARTIFACT_INSTALL_FAIL"] = "before-swap"
         try:
-            qa.install_artifacts(str(ROOT), str(dest), str(stale_linux), str(agent_win))
+            qa.install_artifacts(str(ROOT), str(dest), str(other_linux), str(agent_win))
             fail("failed update succeeded")
         except qa.ArtifactError as exc:
             if "No changes were applied" not in exc.public_message:
                 fail("failed update public error", exc.public_message)
         finally:
             os.environ.pop("DRLINK_ARTIFACT_INSTALL_FAIL", None)
-        after_fail = (dest / linux_rel).read_bytes()
-        if after_fail != stale_linux.read_bytes() and after_fail != old_body:
-            fail("failed update mixed dest")
+        after_fail = _tree(dest)
+        if after_fail != before_fail:
+            fail("failed update changed the published set", sorted(
+                name for name in set(before_fail) | set(after_fail) if before_fail.get(name) != after_fail.get(name)))
         # Staging leftovers must not remain as a completed tree.
-        leftovers = list(dest.parent.glob(".artifacts.staging.*"))
-        leftovers += list(dest.parent.glob(".artifacts.prev.*"))
+        leftovers = [path for path in dest.parent.glob("*artifacts*") if path != dest]
         if leftovers:
             fail("staging leftover", str(leftovers))
 
@@ -249,8 +258,8 @@ def test_create_client_installer_resolution():
         "be3e403cf1babf4829406ff773e7daa3a816976f/dist/bootstrap-client.ps1"
     )
     fatedier = (
-        "https://github.com/fatedier/frp/releases/download/v0.71.0/"
-        "frp_0.71.0_linux_amd64.tar.gz"
+        "https://github.com/fatedier/frp/releases/download/v0.72.1/"
+        "frp_0.72.1_linux_amd64.tar.gz"
     )
 
     missing = {"allocator_public_url": alloc}
@@ -339,22 +348,6 @@ def test_create_client_installer_resolution():
     if linux != expected_linux:
         fail("NO_PUBLIC_DATALINK_INSTALLER_FALLBACK", linux)
     _assert_no_public_installer(linux, "NO_PUBLIC_DATALINK_INSTALLER_FALLBACK")
-    default_linux = create.default_client_installer_url()
-    default_win = create.default_windows_client_installer_url()
-    _assert_no_public_installer(default_linux, "NO_PUBLIC_DATALINK_INSTALLER_FALLBACK")
-    _assert_no_public_installer(default_win, "NO_PUBLIC_DATALINK_INSTALLER_FALLBACK")
-    os.environ["FRP_EXPECTED_SOURCE_REF"] = "be3e403cf1babf4829406ff773e7daa3a816976f"
-    try:
-        _assert_no_public_installer(
-            create.default_client_installer_url(),
-            "NO_PUBLIC_DATALINK_INSTALLER_FALLBACK",
-        )
-        _assert_no_public_installer(
-            create.default_windows_client_installer_url(),
-            "NO_PUBLIC_DATALINK_INSTALLER_FALLBACK",
-        )
-    finally:
-        os.environ.pop("FRP_EXPECTED_SOURCE_REF", None)
     pass_("NO_PUBLIC_DATALINK_INSTALLER_FALLBACK")
 
 

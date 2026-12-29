@@ -19,6 +19,8 @@ import tempfile
 import time
 import subprocess
 import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "lib"))
+import entry_command  # noqa: E402
 
 START_HOSTS = ("frp-e2e-ubuntu24", "frp-e2e-rocky9")
 FOLLOWUP_HOSTS = ("frp-e2e-al2023", "frp-e2e-debian12", "frp-e2e-debian13",
@@ -136,8 +138,7 @@ def guest_script(server_ip, server_host, server_port, command_text, proxy_url, r
     if "fresh-install" in scenarios and not allow_reenroll:
         raise ValueError("fresh-install requires --allow-reenroll")
     if command_text and ("\n" in command_text or "\r" in command_text or
-            not command_text.startswith("curl -kfsS https://") or
-            not command_text.endswith("|sudo bash")):
+            entry_command.parse(command_text) is None):
         raise ValueError("bootstrap file does not contain the expected Zero-Touch command")
     proxy_rule = ""
     proxy_hosts_row = ""
@@ -192,17 +193,17 @@ def guest_script(server_ip, server_host, server_port, command_text, proxy_url, r
         raise ValueError("invalid remote-traffic marker")
     install_block = ": # re-enrollment scenario not selected"
     if "fresh-install" in scenarios:
-        install_block = r'''old_machine_id=$(cat /etc/frp/client-id 2>/dev/null || true)
-test -x /usr/local/lib/drlink/uninstall-client.sh
-/usr/local/lib/drlink/uninstall-client.sh
-test ! -e /etc/frp/client-state.json
-printf '%%s' "$BOOTSTRAP_COMMAND" > /run/drlink-ieap-bootstrap.sh
-chmod 0600 /run/drlink-ieap-bootstrap.sh
-bash /run/drlink-ieap-bootstrap.sh >/run/drlink-ieap-install.log 2>&1
-if grep -qi 'already installed' /run/drlink-ieap-install.log; then echo 'FRESH_INSTALL_FAILED already-installed response' >&2; exit 52; fi
-new_machine_id=$(cat /etc/frp/client-id 2>/dev/null || true)
+        install_block = r'''old_machine_id=$(cat "$IEAP_CLIENT_ID_FILE" 2>/dev/null || true)
+test -x "$IEAP_UNINSTALL_CLIENT"
+"$IEAP_UNINSTALL_CLIENT"
+test ! -e "$IEAP_CLIENT_STATE"
+printf '%s' "$BOOTSTRAP_COMMAND" > "$IEAP_RUN_DIR/drlink-ieap-bootstrap.sh"
+chmod 0600 "$IEAP_RUN_DIR/drlink-ieap-bootstrap.sh"
+bash "$IEAP_RUN_DIR/drlink-ieap-bootstrap.sh" >"$IEAP_RUN_DIR/drlink-ieap-install.log" 2>&1
+if grep -qi 'already installed' "$IEAP_RUN_DIR/drlink-ieap-install.log"; then echo 'FRESH_INSTALL_FAILED already-installed response' >&2; exit 52; fi
+new_machine_id=$(cat "$IEAP_CLIENT_ID_FILE" 2>/dev/null || true)
 test -n "$new_machine_id" && test "$new_machine_id" != "$old_machine_id"
-rm -f /run/drlink-ieap-bootstrap.sh /run/drlink-ieap-install.log
+rm -f "$IEAP_RUN_DIR/drlink-ieap-bootstrap.sh" "$IEAP_RUN_DIR/drlink-ieap-install.log"
 '''
     proxy_agent_block = ""
     if proxy_url:
@@ -222,22 +223,28 @@ fi
         lifecycle.append('repair_out=$(mktemp); drlink system update product >"$repair_out" 2>&1; grep -qi "not needed\\|same build\\|already current" "$repair_out"; rm -f "$repair_out"')
     lifecycle_block = "\n".join(lifecycle) if lifecycle else ": # lifecycle scenarios NOT_RUN"
     return r'''set -Eeuo pipefail
+IEAP_HOSTS_FILE=${DRLINK_E2E_HOSTS_FILE:-/etc/hosts}
+IEAP_RUN_DIR=${DRLINK_E2E_RUN_DIR:-/run}
+IEAP_CLIENT_STATE=${DRLINK_E2E_CLIENT_STATE:-/etc/frp/client-state.json}
+IEAP_CLIENT_ID_FILE=${DRLINK_E2E_CLIENT_ID_FILE:-/etc/frp/client-id}
+IEAP_UNINSTALL_CLIENT=${DRLINK_E2E_UNINSTALL_CLIENT:-/usr/local/lib/drlink/uninstall-client.sh}
+export IEAP_HOSTS_FILE IEAP_RUN_DIR IEAP_CLIENT_STATE IEAP_CLIENT_ID_FILE IEAP_UNINSTALL_CLIENT
 TABLE=inet\ drlink_ieap
 FAILSAFE=drlink-ieap-failsafe
 MARKER=%s
 cleanup() {
-  rm -f /run/drlink-ieap-bootstrap.sh /run/drlink-ieap-counters
+  rm -f "$IEAP_RUN_DIR/drlink-ieap-bootstrap.sh" "$IEAP_RUN_DIR/drlink-ieap-counters"
   nft delete table inet drlink_ieap 2>/dev/null || true
-  if [ -f /run/drlink-ieap-proxy-added ]; then
+  if [ -f "$IEAP_RUN_DIR/drlink-ieap-proxy-added" ]; then
     printf 'y\n' | drlink unset proxy >/dev/null 2>&1 || { echo PROXY_RESTORE_FAILED >&2; return 54; }
-    rm -f /run/drlink-ieap-proxy-added
+    rm -f "$IEAP_RUN_DIR/drlink-ieap-proxy-added"
   fi
-  sed -i "\\|$MARKER$|d" /etc/hosts
+  sed -i "\\|$MARKER$|d" "$IEAP_HOSTS_FILE"
   systemctl stop "$FAILSAFE.timer" "$FAILSAFE.service" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
-systemd-run --quiet --unit="$FAILSAFE" --on-active=45min /bin/bash -c 'nft delete table inet drlink_ieap 2>/dev/null || true; sed -i "\\|# drlink-ieap-run$|d" /etc/hosts'
-printf '%%s\\n' %s >> /etc/hosts
+systemd-run --quiet --unit="$FAILSAFE" --setenv=IEAP_HOSTS_FILE="$IEAP_HOSTS_FILE" --on-active=45min /bin/bash -c 'nft delete table inet drlink_ieap 2>/dev/null || true; sed -i "\\|# drlink-ieap-run$|d" "$IEAP_HOSTS_FILE"'
+printf '%%s\n' %s >> "$IEAP_HOSTS_FILE"
 nft add table inet drlink_ieap
 nft 'add chain inet drlink_ieap output { type filter hook output priority 0; policy drop; }'
 nft add rule inet drlink_ieap output oifname lo accept
@@ -257,16 +264,16 @@ BOOTSTRAP_COMMAND=%s
 %s
 %s
 systemctl is-active --quiet drlink-client
-state=/etc/frp/client-state.json
+state="$IEAP_CLIENT_STATE"
 test -s "$state"
-python3 -c 'import json; d=json.load(open("/etc/frp/client-state.json")); print("ENROLLED=" + str(bool(d.get("machine_id"))))' | grep -qx ENROLLED=True
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("ENROLLED=" + str(bool(d.get("machine_id"))))' "$state" | grep -qx ENROLLED=True
 %s
 if [ %s = yes ]; then
-mkdir -p /run/drlink-ieap-http
-printf '%%s\\n' %s > /run/drlink-ieap-http/index.html
-nohup python3 -m http.server 18080 --bind 127.0.0.1 --directory /run/drlink-ieap-http \\
-  >/run/drlink-ieap-http.log 2>&1 </dev/null &
-echo $! > /run/drlink-ieap-http.pid
+mkdir -p "$IEAP_RUN_DIR/drlink-ieap-http"
+printf '%%s\n' %s > "$IEAP_RUN_DIR/drlink-ieap-http/index.html"
+nohup python3 -m http.server 18080 --bind 127.0.0.1 --directory "$IEAP_RUN_DIR/drlink-ieap-http" \
+  >"$IEAP_RUN_DIR/drlink-ieap-http.log" 2>&1 </dev/null &
+echo $! > "$IEAP_RUN_DIR/drlink-ieap-http.pid"
 for attempt in 1 2 3 4 5; do
   curl -fsS http://127.0.0.1:18080/ >/dev/null && break
   sleep 1
@@ -274,14 +281,14 @@ done
 curl -fsS http://127.0.0.1:18080/ | grep -Fq %s
 drlink system synchronize
 drlink set remote-service %s destination this-host service %s enabled
-endpoint=$(drlink show remote-service %s | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1)
+endpoint=$(drlink show remote-service %s | sed -n 's/^Endpoint[[:space:]]*: .*:\([0-9][0-9]*\)$/\1/p' | tail -n1)
 case "$endpoint" in ''|*[!0-9]*) echo 'REMOTE_SERVICE_ENDPOINT_MISSING' >&2; exit 41;; esac
 echo "IEAP_REMOTE_ENDPOINT=$endpoint"
 fi
-nft -a list table inet drlink_ieap | sed -E 's/(token|secret|registration[^ ]*)=[^ ]+/\\1=[REDACTED]/Ig' > /run/drlink-ieap-counters
+nft -a list table inet drlink_ieap | sed -E 's/(token|secret|registration[^ ]*)=[^ ]+/\\1=[REDACTED]/Ig' > "$IEAP_RUN_DIR/drlink-ieap-counters"
 echo 'IEAP_COUNTERS_BEGIN'
-cat /run/drlink-ieap-counters
-rm -f /run/drlink-ieap-counters
+cat "$IEAP_RUN_DIR/drlink-ieap-counters"
+rm -f "$IEAP_RUN_DIR/drlink-ieap-counters"
 echo 'IEAP_GUEST_SCENARIOS_COMPLETE'
 ''' % (shlex.quote(MARKER), shlex.quote(hosts_row),
        server_rule_line.rstrip(), proxy_rule_line, proxy_export, host, server_port,

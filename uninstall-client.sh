@@ -129,6 +129,23 @@ frp_u_has_product_paths() {
   return 1
 }
 
+# Without the role diagnostics the role is read from what is left: a removal
+# that was cut off took the services and programs of the Agent first, and a
+# Server always has one of the others.
+frp_u_agent_removal_was_cut_off() {
+  local path
+  for path in /etc/systemd/system/drlink-client.service /etc/systemd/system/drlink-lifecycle.service \
+    /usr/local/bin/frpc /usr/local/bin/frp-client /usr/local/bin/drlink /usr/bin/drlink \
+    /etc/drlink/config.json /etc/drlink/pki /etc/frp/server_token /etc/frp/frps.toml \
+    /var/lib/drlink/registry.json /var/lib/drlink/runtime /var/lib/drlink/enrollments /usr/local/bin/frps \
+    /usr/local/lib/drlink/frp-port-allocator.py /usr/local/lib/drlink/uninstall-server.sh \
+    /etc/systemd/system/drlink-server.service /etc/systemd/system/drlink-allocator.service \
+    /etc/systemd/system/frps.service; do
+    path="$(frp_u_path "$path")"
+    [[ ! -e "$path" && ! -L "$path" ]] || return 1
+  done
+}
+
 frp_u_require_expected_role() {
   local expected="$1" root doctor role
   root="${FRP_UNINSTALL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-}}"
@@ -157,6 +174,10 @@ frp_u_require_expected_role() {
         FRP_UNINSTALL_NOOP=1
         return 0
       fi
+    fi
+    if frp_u_agent_removal_was_cut_off; then
+      echo "An earlier removal of the Agent did not finish; it is finished now."
+      return 0
     fi
     echo "ERROR: role diagnostics unavailable; refusing uninstall." >&2
     return 1
@@ -223,15 +244,6 @@ frp_u_rm_file() {
   rm -f "$path"
 }
 
-frp_u_pid_executable() {
-  local pid="$1"
-  if [[ -e "/proc/${pid}/exe" ]]; then
-    readlink -f "/proc/${pid}/exe" 2>/dev/null || true
-    return 0
-  fi
-  ps -p "$pid" -ww -o command= 2>/dev/null | awk '{print $1}'
-}
-
 frp_u_stop_owned_frpc() {
   local canonical pid exe still
   canonical="$(frp_u_path /usr/local/bin/frpc)"
@@ -266,7 +278,12 @@ frp_u_stop_owned_frpc() {
         exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
         if [[ "$exe" == "$canonical" || "$exe" == "${canonical} (deleted)" ]]; then
           kill -9 "$pid" 2>/dev/null || true
-          if kill -0 "$pid" 2>/dev/null; then
+          # Its entry stays until the kernel and its parent are done with it. A zombie has no program.
+          for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            [[ -n "$(readlink "/proc/${pid}/exe" 2>/dev/null || true)" ]] || break
+            sleep 0.25
+          done
+          if [[ -n "$(readlink "/proc/${pid}/exe" 2>/dev/null || true)" ]]; then
             echo "ERROR: failed to stop project-owned frpc pid ${pid}" >&2
             echo "FAILURE_CLASS=OWNED_PROCESS_STOP_FAILED" >&2
             return 1
@@ -336,10 +353,6 @@ frp_u_unit_is_active() {
   [[ "$st" == "active" || "$st" == "activating" || "$st" == "reloading" ]]
 }
 
-frp_u_legacy_unit_is_active() {
-  frp_u_unit_is_active frpc.service
-}
-
 frp_u_unit_owns_product_frpc() {
   local unit="$1"
   local main_pid="" exe=""
@@ -360,10 +373,6 @@ frp_u_unit_owns_product_frpc() {
     return 1
   fi
   return 0
-}
-
-frp_u_legacy_unit_owns_product_frpc() {
-  frp_u_unit_owns_product_frpc frpc.service
 }
 
 frp_u_retire_unit_fail_closed() {
@@ -435,6 +444,14 @@ frp_u_retire_ai_agent_unit() {
   unit_file="$(frp_u_path /etc/systemd/system/drlink-ai-agent.service)"
   [[ -f "$unit_file" ]] || return 0
   frp_u_retire_unit_fail_closed "$unit" "$unit_file" "product-owned drlink-ai-agent.service" "AI_AGENT_UNIT"
+}
+
+frp_u_retire_web_unit() {
+  local unit unit_file
+  unit=drlink-web-client.service
+  unit_file="$(frp_u_path /etc/systemd/system/drlink-web-client.service)"
+  [[ -f "$unit_file" ]] || return 0
+  frp_u_retire_unit_fail_closed "$unit" "$unit_file" "product-owned drlink-web-client.service" "WEB_CLIENT_UNIT"
 }
 
 frp_u_retire_lifecycle_unit() {
@@ -524,6 +541,23 @@ if ! frp_u_is_darwin && [[ -z "${FRP_UNINSTALL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT
   trap 'flock -u "$FRP_UNINSTALL_ROLE_LOCK_FD" 2>/dev/null || true; frp_u_close_role_lock_fd "$FRP_UNINSTALL_ROLE_LOCK_FD"' EXIT
 fi
 
+# Everything that can refuse the removal is checked before the first change.
+for _frp_u_dir in /usr/local/lib/drlink /etc/frp /etc/frp/backups /etc/drlink /var/lib/drlink \
+  /var/lib/drlink/client-upgrades /var/lib/drlink-web /var/log/drlink; do
+  _frp_u_dir="$(frp_u_path "$_frp_u_dir")"
+  if [[ -L "$_frp_u_dir" ]]; then
+    echo "ERROR: ${_frp_u_dir} is a symbolic link. Nothing was removed; replace the link with a directory or remove it, then run this again." >&2
+    echo "FAILURE_CLASS=SYMLINK_REFUSED" >&2
+    exit 1
+  fi
+  if [[ -e "$_frp_u_dir" && ! -d "$_frp_u_dir" ]]; then
+    echo "ERROR: ${_frp_u_dir} is not a directory. Nothing was removed." >&2
+    echo "FAILURE_CLASS=PATH_DELETION_REFUSED" >&2
+    exit 1
+  fi
+done
+unset _frp_u_dir
+
 if [[ "$SKIP_SYSTEMD" != "1" ]]; then
   if frp_u_is_darwin; then
     if ! frp_macos_launchd_set_enabled disable; then
@@ -534,16 +568,20 @@ if [[ "$SKIP_SYSTEMD" != "1" ]]; then
     frp_macos_launchd_bootout
     frp_macos_lifecycle_set_enabled disable || true
     frp_macos_lifecycle_bootout || true
+    if ! frp_macos_web_remove; then
+      echo 'FAILURE_CLASS=WEB_CLIENT_STOP_FAILED' >&2
+      exit 1
+    fi
   fi
 fi
-# Best-effort signed lifecycle notification. Offline uninstall must still
-# complete; heartbeat expiry is the server-side fallback.
-frp_u_best_effort_disconnect
 # Canonical supervisor must stop fail-closed before binary/config removal.
 if ! frp_u_retire_canonical_client_unit; then
   exit 1
 fi
 # Product-owned AI worker must not survive uninstall and respawn on reboot.
+if ! frp_u_retire_web_unit; then
+  exit 1
+fi
 if ! frp_u_retire_ai_agent_unit; then
   exit 1
 fi
@@ -551,6 +589,9 @@ fi
 if ! frp_u_retire_lifecycle_unit; then
   exit 1
 fi
+# Best-effort signed lifecycle notification, after the worker that reports "connected" has ended: its last report
+# must not undo this one. Offline uninstall must still complete; heartbeat expiry is the server-side fallback.
+frp_u_best_effort_disconnect
 # Historical product supervisor must not survive uninstall and respawn on reboot.
 if ! frp_u_retire_legacy_client_unit; then
   exit 1
@@ -561,39 +602,13 @@ frp_u_rm_file "$(frp_u_path /usr/local/bin/frpc)"
 frp_u_rm_file "$(frp_u_path /usr/local/bin/frp-client)"
 frp_u_rm_file "$(frp_u_path /usr/local/sbin/frp-client)"
 
-libdir="$(frp_u_path /usr/local/lib/drlink)"
 frp_u_rm_file "$(frp_u_path /usr/local/bin/drlink)"
 frp_u_rm_file "$(frp_u_path /usr/bin/drlink)"
 frp_u_rm_file "$(frp_u_path /usr/local/bin/frpctl)"
 frp_u_rm_file "$(frp_u_path /usr/local/bin/frp-support-bundle)"
-
-if [[ -d "$libdir" && ! -L "$libdir" ]]; then
-  # CLIENT_ONLY: always remove on client uninstall.
-  for f in frp-client-common.sh frp-macos.sh com.datarelay.drlink.frpc.plist \
-    com.datarelay.drlink.lifecycle.plist drlink-frpc-launch \
-    drlink_agent_lifecycle.py uninstall-client.sh; do
-    frp_u_rm_file "${libdir}/${f}"
-  done
-  for f in frp-common.sh frp_mgmt_auth.py frp_health_check.py \
-    frp-doctor-common.sh frp_doctor.py frp_support_bundle.py frp_ctl_grammar.py \
-    frp_cli_catalog.py frp_version_identity.py frp_cli_final_commands.json frp_service_profiles.py frp_ctl_repl.py frpctl; do
-    frp_u_rm_file "${libdir}/${f}"
-  done
-elif [[ -L "$libdir" ]]; then
-  echo "ERROR: refusing to delete symlink library directory" >&2
-  echo "FAILURE_CLASS=SYMLINK_REFUSED" >&2
-  echo "FAILURE_CLASS=UNINSTALL_PARTIAL" >&2
-  exit 1
-fi
+frp_u_rm_file "$(frp_u_path /usr/local/bin/frp-update)"
 
 etc_frp="$(frp_u_path /etc/frp)"
-if [[ -L "$etc_frp" ]]; then
-  echo "ERROR: refusing to delete through a symlink at ${etc_frp}" >&2
-  echo "FAILURE_CLASS=SYMLINK_REFUSED" >&2
-  echo "FAILURE_CLASS=UNINSTALL_PARTIAL" >&2
-  exit 1
-fi
-
 if [[ -d "$etc_frp" ]]; then
   for f in client-state.json frpc.toml access-info.txt client-id \
     client-identity.key client-identity.pub client-identity.mac \
@@ -629,11 +644,24 @@ frp_u_rm_file "$(frp_u_path /var/lib/drlink/update-actions.log)"
 frp_u_safe_rm_rf "$(frp_u_path /var/lib/drlink/client-upgrades)"
 
 frp_u_rm_file "$(frp_u_path /etc/drlink/version)"
-frp_u_safe_rm_rf "$(frp_u_path /usr/local/lib/drlink)"
 frp_u_safe_rm_rf "$(frp_u_path /etc/frp)"
 frp_u_safe_rm_rf "$(frp_u_path /etc/drlink)"
 frp_u_safe_rm_rf "$(frp_u_path /var/lib/drlink)"
+frp_u_safe_rm_rf "$(frp_u_path /var/lib/drlink-web)"
+if [[ -z "${FRP_UNINSTALL_TEST_ROOT:-}${FRP_CLIENT_TEST_ROOT:-}" && "$EUID" -eq 0 ]] && command -v userdel >/dev/null 2>&1; then
+  rm -rf -- /run/drlink-frpc
+  for acct in drlink-frpc drlink-web; do
+    if getent passwd "$acct" >/dev/null 2>&1 && (( $(id -u "$acct") > 0 && $(id -u "$acct") < 1000 )); then
+      userdel "$acct" >/dev/null 2>&1 || echo "WARNING: system account ${acct} was not removed" >&2
+    fi
+    if getent group "$acct" >/dev/null 2>&1; then
+      groupdel "$acct" >/dev/null 2>&1 || true
+    fi
+  done
+fi
 frp_u_safe_rm_rf "$(frp_u_path /var/log/drlink)"
+# Last: with the program files a removal that was cut off can tell the role again.
+frp_u_safe_rm_rf "$(frp_u_path /usr/local/lib/drlink)"
 
 if frp_u_use_systemd; then
   if ! frp_u_legacy_systemctl daemon-reload >/dev/null 2>&1; then

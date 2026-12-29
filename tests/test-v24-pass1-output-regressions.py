@@ -22,7 +22,9 @@ import drlink_v24_cli as cli
 class OutputRegressions(unittest.TestCase):
     def test_ai_log_destination_uses_persisted_endpoint_name(self):
         class Plane:
-            def list_ai_activity(self, principal=None, endpoint=None):
+            AI_ACTIVITY_LIMIT = 200
+
+            def list_ai_activity(self, principal=None, endpoint=None, capabilities=None):
                 self.arguments = (principal, endpoint)
                 return [{
                     "timestamp": "2026-10-09T03:00:00Z",
@@ -63,7 +65,7 @@ class OutputRegressions(unittest.TestCase):
                 "local_ip": "127.0.0.1", "local_port": 22,
             }]))
             proc = self._bash(
-                'frp_ux_intro; frp_ux_print_install_summary "$2" "0.71.0"',
+                'frp_ux_intro; frp_ux_print_install_summary "$2" "0.72.1"',
                 state,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)

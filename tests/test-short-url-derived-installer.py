@@ -86,20 +86,20 @@ class Env:
         self.allocator = MOD.Allocator(str(self.cfg))
         MOD.port_is_available = lambda port: True
 
-    def handle(self):
+    def locator(self):
         services = MOD.normalize_services([{
             'id': 'ssh', 'name': 'SSH', 'protocol': 'tcp',
             'local_ip': '127.0.0.1', 'local_port': 22,
             'preset': 'ssh'}])
-        _ticket, _enroll, record = self.allocator.issue_bootstrap_ticket(
-            services, 600, 'fixture')
-        return str(record.get('_short_handle') or '')
+        _enroll, record = self.allocator.issue_bootstrap_ticket(
+            services, 600, 'fixture', entry_platform='linux')
+        return record['_entry_locator']
 
-    def build(self, handle, platform='linux'):
+    def build(self, locator):
         original = MOD.PKI.fingerprint_from_cert_file
         MOD.PKI.fingerprint_from_cert_file = lambda path: 'cd' * 32
         try:
-            return self.allocator.build_short_url_script(handle, platform)
+            return self.allocator.build_entry_script(locator)
         finally:
             MOD.PKI.fingerprint_from_cert_file = original
 
@@ -128,7 +128,7 @@ def test_unconfigured_installer_is_derived_like_the_cli():
 
         MOD.QA = FakeQA
         try:
-            script = env.build(env.handle(), 'linux')
+            script = env.build(env.locator())
         finally:
             MOD.QA = original
         if not script:
@@ -137,7 +137,7 @@ def test_unconfigured_installer_is_derived_like_the_cli():
         if DERIVED_LINUX not in script and 'zt1.' not in script:
             fail('derived installer: script does not reference the derived installer')
             return
-        if calls != [(ALLOCATOR_URL, 'windows'), (ALLOCATOR_URL, 'linux')]:
+        if calls != [(ALLOCATOR_URL, 'linux')]:
             fail('derived installer: unexpected derivation calls', calls)
             return
         pass_('UNCONFIGURED_INSTALLER_DERIVED')
@@ -162,7 +162,7 @@ def test_configured_installer_ignored_in_favor_of_derivation():
 
         MOD.QA = FakeQA
         try:
-            script = env.build(env.handle(), 'linux')
+            script = env.build(env.locator())
         finally:
             MOD.QA = original
         if not script:
@@ -199,18 +199,18 @@ def test_derivation_failure_and_forbidden_url_fail_closed():
             def is_forbidden_public_installer_url(url):
                 return 'githubusercontent' in url
 
-        handle = env.handle()
+        locator = env.locator()
         for name, fake in (('derivation error', BrokenQA), ('forbidden public URL', PublicQA)):
             MOD.QA = fake
             try:
-                if env.build(handle, 'linux') is not None:
+                if env.build(locator) is not None:
                     fail('%s must fail closed' % name)
                     return
             finally:
                 MOD.QA = original
         MOD.QA = None
         try:
-            if env.build(handle, 'linux') is not None:
+            if env.build(locator) is not None:
                 fail('missing QA module must fail closed')
                 return
         finally:
@@ -237,7 +237,7 @@ def test_non_https_allocator_never_derives():
 
         MOD.QA = FakeQA
         try:
-            if env.build(env.handle(), 'linux') is not None:
+            if env.build(env.locator()) is not None:
                 fail('non-HTTPS allocator must fail closed')
                 return
         finally:

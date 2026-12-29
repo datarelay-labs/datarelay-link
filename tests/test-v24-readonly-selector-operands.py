@@ -13,6 +13,7 @@ workflow = import_module('test-v24-cli-workflow-semantic-parity')
 class SelectorOperands(workflow._Base):
     def setUp(self):
         super().setUp()
+        self.plane.set_ai_principal('alice', enabled=True)
         workflow.v24.set_network_object(self.plane, 'office', type='ip', value='198.51.100.10', oneshot=True)
         workflow.v24.set_network_group(self.plane, 'admins', members=['office'], oneshot=True)
         workflow.v24.set_service_group(self.plane, 'shell', members=['ssh'], oneshot=True)
@@ -67,6 +68,10 @@ class SelectorOperands(workflow._Base):
                 rc, out, err = self._run('show', 'ai-access-log', *args)
                 self.assertEqual(rc, 0, err)
                 self.assertIn('No AI Access Log entries found.', out)
+        # A name that does not exist is not an empty log.
+        rc, out, err = self._run('show', 'ai-access-log', 'identity', 'nobody')
+        self.assertIn("AI Identity 'nobody' is not known.", out + err)
+        self.assertNotIn('No AI Access Log entries found.', out)
 
     def test_managed_host_dependency_recovery(self):
         rc, out, err = self._run('show', 'managed-host', 'host-one', 'references')

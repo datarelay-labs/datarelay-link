@@ -30,6 +30,17 @@ manifest = json.loads(Path('release-manifest.json').read_text(encoding='utf-8'))
 artifacts = manifest.get('artifacts') or {}
 errors = []
 checked = 0
+required_artifacts = {
+    'bootstrap-client.sh', 'bootstrap-client.ps1', 'bootstrap-server.sh',
+    'uninstall-client.sh', 'uninstall-server.sh', 'bootstrap-server-online.sh',
+    'bootstrap-server-core.tar',
+}
+missing = sorted(required_artifacts - set(artifacts))
+unexpected = sorted(set(artifacts) - required_artifacts)
+if missing:
+    errors.append('missing required release artifacts: %s' % ', '.join(missing))
+if unexpected:
+    errors.append('unexpected release artifacts: %s' % ', '.join(unexpected))
 for name, meta in artifacts.items():
     if not isinstance(meta, dict):
         continue
@@ -59,6 +70,8 @@ for name, meta in artifacts.items():
     if not file_path.is_file():
         errors.append('%s: artifact file missing: %s' % (name, path))
         continue
+    if meta.get('size') is not None and meta['size'] != file_path.stat().st_size:
+        errors.append('%s: release-manifest size != file (%s vs %s)' % (name, meta['size'], file_path.stat().st_size))
     actual = hashlib.sha256(file_path.read_bytes()).hexdigest()
     if actual != want:
         errors.append(

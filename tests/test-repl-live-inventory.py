@@ -42,6 +42,9 @@ class ReplLiveInventoryTests(unittest.TestCase):
         }
         self.editor = REPL.LineEditor(self.payload)
 
+    def test_mutating_command_refresh_matches_case_insensitive_dispatch(self):
+        self.assertTrue(REPL._should_refresh_inventory(["SET", "network-object", "new-host", "type", "ip"]))
+
     def test_secret_classifier_failure_keeps_input_out_of_history(self):
         class BrokenGrammar:
             def looks_secret(self, _line):
@@ -302,6 +305,48 @@ class ReplLiveInventoryTests(unittest.TestCase):
         self.assertFalse(REPL._should_refresh_inventory(["system", "diff", "configuration", "bundle.yaml"]))
         self.assertFalse(REPL._should_refresh_inventory(["test", "configuration", "bundle.yaml"]))
 
+    def _press_tab(self, line, candidates):
+        """The line that readline leaves after one Tab, and what it was given."""
+        editor = REPL.LineEditor(dict(self.payload))
+        text = line[max(line.rfind(" "), line.rfind("\t")) + 1:]
+        asked = []
+
+        def names(asked_line, *_args, trailing=False, **_kwargs):
+            tokens = editor.grammar.tokenize(asked_line)
+            asked.append(asked_line)
+            prefix = "" if trailing else tokens[-1]
+            return [name for name in candidates if name.startswith(prefix)]
+
+        with patch.object(REPL, "readline", SimpleNamespace(get_line_buffer=lambda: line)), \
+                patch.object(editor.grammar, "completion_candidates", names):
+            matches = []
+            while True:
+                item = editor.completer(text, len(matches))
+                if item is None:
+                    break
+                matches.append(item)
+        kept = line[:len(line) - len(text)]
+        return [kept + item for item in matches]
+
+    def test_tab_completes_a_name_with_spaces_inside_and_outside_quotes(self):
+        one = ["Seoul Web 01"]
+        done = 'show network-object "Seoul Web 01" '
+        for typed in ("Seo", '"Seo', '"Seoul ', '"Seoul W', '"Seoul Web 0'):
+            with self.subTest(typed=typed):
+                self.assertEqual(self._press_tab("show network-object " + typed, one), [done])
+        # What several names share is completed too, and the quote stays open for the rest.
+        two = ["Seoul Web 01", "Seoul Web 02"]
+        for typed in ("Seo", '"Seo', '"Seoul W'):
+            with self.subTest(typed=typed, names=2):
+                self.assertEqual(self._press_tab("show network-object " + typed, two),
+                                 ['show network-object "Seoul Web 0'])
+        # Nothing more is shared: readline gets the whole list and keeps the line.
+        self.assertEqual(self._press_tab('show network-object "Seoul Web 0', two),
+                         ['show network-object "Seoul Web 01', 'show network-object "Seoul Web 02'])
+        # A name without spaces is completed as before.
+        self.assertEqual(self._press_tab("show network-object off", ["office"]),
+                         ["show network-object office "])
+
     def test_same_session_create_delete_and_menu_reload_completion_source(self):
         for via_menu in (False, True):
             with self.subTest(via_menu=via_menu):
@@ -400,6 +445,32 @@ class ReplLiveInventoryTests(unittest.TestCase):
         backend.assert_called_once()
         refresh.assert_called_once()
         self.assertEqual(refresh.call_args.kwargs["timeout"], 8)
+
+    def test_a_name_with_a_space_is_completed_however_it_was_begun(self):
+        def tab(names, line):
+            editor = REPL.LineEditor({"role": "server", "names": names, "clients": [], "services": {}, "inventory": {}})
+            cut = max(line.rfind(" "), line.rfind("\t")) + 1
+            with patch.object(REPL, "readline", SimpleNamespace(get_line_buffer=lambda: line)):
+                matches = []
+                while editor.completer(line[cut:], len(matches)) is not None:
+                    matches.append(editor.completer(line[cut:], len(matches)))
+            return line[:cut], matches, editor.grammar
+
+        begun = ("te", '"test ma', '"test ma"', "'test ma", "'test ma'", "test\\ ma", '"te"', "'te", "test\\ ")
+        for typed in begun:
+            with self.subTest(typed=typed, matches=1):
+                head, matches, grammar = tab(["test machine", "node-a"], "show managed-host " + typed)
+                self.assertEqual(len(matches), 1, matches)
+                self.assertTrue(matches[0].endswith(" "), matches)
+                self.assertEqual(grammar.tokenize(head + matches[0]), ["show", "managed-host", "test machine"])
+            with self.subTest(typed=typed, matches=2):
+                # What readline puts on the line: the part that all matches share. More can be typed on it.
+                head, matches, grammar = tab(["test machine", "test master", "node-a"], "show managed-host " + typed)
+                shared = matches[0]
+                while not all(item.startswith(shared) for item in matches):
+                    shared = shared[:-1]
+                self.assertEqual(grammar.tokenize_typed(head + shared), ["show", "managed-host", "test ma"], matches)
+                self.assertEqual(grammar.tokenize_typed(head + shared + "ster"), ["show", "managed-host", "test master"])
 
     def test_failed_remote_service_command_does_not_reload_inventory(self):
         with patch.object(REPL.LineEditor, "bind", return_value=True), \

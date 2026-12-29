@@ -4,6 +4,7 @@
 # unreachable, exits 2 as ENVIRONMENT_BLOCKER (does not fail the product).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/tests/lib/support-bundle-e2e.sh"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=12 -o StrictHostKeyChecking=accept-new)
 SERVER="${FRP_E2E_SERVER_ALIAS:-frp-e2e-server}"
 CLIENT="${FRP_E2E_CLIENT_ALIAS:-frp-e2e-aws}"
@@ -35,102 +36,41 @@ if ! sshx "$CLIENT" 'echo ok' >/dev/null 2>&1; then
   blocker "client unreachable ($CLIENT); local suite already passed"
 fi
 
-# Live hosts may predate this feature; sync the Support Bundle surface before
-# invoking `frpctl support-bundle` (same pattern as target-health / access-control).
-echo "=== sync support-bundle feature onto server ==="
-TMP_SRV=/tmp/frp-support-srv-$$
-sshx "$SERVER" "sudo rm -rf $TMP_SRV && sudo mkdir -p $TMP_SRV && sudo chmod 777 $TMP_SRV"
-for f in \
-  lib/frp_support_bundle.py \
-  lib/frp_ctl_grammar.py \
-  lib/frp_cli_catalog.py \
-  lib/frp_doctor.py \
-  tools/frp-support-bundle \
-  tools/frpctl \
-  tools/drlink
-do
-  scp -o BatchMode=yes -o ConnectTimeout=12 "$ROOT/$f" "$SERVER:$TMP_SRV/$(basename "$f")"
-done
-sshx "$SERVER" "sudo install -m 0644 $TMP_SRV/frp_support_bundle.py /usr/local/lib/drlink/frp_support_bundle.py
-sudo install -m 0644 $TMP_SRV/frp_ctl_grammar.py /usr/local/lib/drlink/frp_ctl_grammar.py
-sudo install -m 0644 $TMP_SRV/frp_cli_catalog.py /usr/local/lib/drlink/frp_cli_catalog.py
-sudo install -m 0644 $TMP_SRV/frp_doctor.py /usr/local/lib/drlink/frp_doctor.py
-sudo install -m 0755 $TMP_SRV/frp-support-bundle /usr/local/sbin/frp-support-bundle
-sudo install -m 0755 $TMP_SRV/frpctl /usr/local/lib/drlink/frpctl
-sudo install -m 0755 $TMP_SRV/drlink /usr/local/bin/drlink
-sudo rm -f /usr/local/sbin/frpctl /usr/local/bin/frpctl
-sudo rm -rf $TMP_SRV
-sudo drlink help 2>/dev/null | grep -q support-bundle
-sudo test -x /usr/local/sbin/frp-support-bundle"
+REMOTE_BUNDLE_HOSTS=()
+REMOTE_BUNDLE_PATHS=()
+cleanup_remote_bundles() {
+  local original_rc="${1:-0}" cleanup_rc=0 i
+  set +e
+  for i in "${!REMOTE_BUNDLE_HOSTS[@]}"; do
+    sshx "${REMOTE_BUNDLE_HOSTS[$i]}" "sudo rm -f '${REMOTE_BUNDLE_PATHS[$i]}'" || cleanup_rc=1
+  done
+  if [[ "$original_rc" -eq 0 && "$cleanup_rc" -ne 0 ]]; then return 1; fi
+  return "$original_rc"
+}
+trap 'cleanup_remote_bundles "$?"' EXIT
 
-echo "=== sync support-bundle feature onto client ==="
-TMP_CLI=/tmp/frp-support-cli-$$
-sshx "$CLIENT" "sudo rm -rf $TMP_CLI && sudo mkdir -p $TMP_CLI && sudo chmod 777 $TMP_CLI"
-for f in \
-  lib/frp_support_bundle.py \
-  lib/frp_ctl_grammar.py \
-  lib/frp_cli_catalog.py \
-  lib/frp_doctor.py \
-  tools/frp-support-bundle \
-  tools/frpctl \
-  tools/drlink
-do
-  scp -o BatchMode=yes -o ConnectTimeout=12 "$ROOT/$f" "$CLIENT:$TMP_CLI/$(basename "$f")"
+# The candidate must already expose the feature through its installed public
+# CLI. This E2E does not copy or install ad hoc tools onto either host.
+for host in "$SERVER" "$CLIENT"; do
+  grep -qi 'support-bundle' <<<"$(sshx "$host" 'sudo drlink help system')" \
+    || fail "installed support-bundle command missing on $host"
 done
-sshx "$CLIENT" "sudo install -m 0644 $TMP_CLI/frp_support_bundle.py /usr/local/lib/drlink/frp_support_bundle.py
-sudo install -m 0644 $TMP_CLI/frp_ctl_grammar.py /usr/local/lib/drlink/frp_ctl_grammar.py
-sudo install -m 0644 $TMP_CLI/frp_cli_catalog.py /usr/local/lib/drlink/frp_cli_catalog.py
-sudo install -m 0644 $TMP_CLI/frp_doctor.py /usr/local/lib/drlink/frp_doctor.py
-sudo install -m 0755 $TMP_CLI/frp-support-bundle /usr/local/bin/frp-support-bundle
-sudo install -m 0755 $TMP_CLI/frp-support-bundle /usr/local/sbin/frp-support-bundle
-sudo install -m 0755 $TMP_CLI/frpctl /usr/local/lib/drlink/frpctl
-sudo install -m 0755 $TMP_CLI/drlink /usr/local/bin/drlink
-# sudo secure_path often prefers sbin; keep both entrypoints in sync.
-sudo install -m 0755 $TMP_CLI/frpctl /usr/local/lib/drlink/frpctl
-sudo install -m 0755 $TMP_CLI/drlink /usr/local/bin/drlink
-sudo rm -rf $TMP_CLI
-sudo drlink help 2>/dev/null | grep -q support-bundle
-sudo test -x /usr/local/bin/frp-support-bundle"
-pass "REMOTE_FEATURE_SYNC"
+pass "INSTALLED_COMMAND_SURFACE"
 
 run_remote_bundle() {
   local host="$1" label="$2"
-  local remote_path="/tmp/frp-support-e2e-${label}.tar.gz"
-  sshx "$host" "sudo drlink system support-bundle ${remote_path} && sudo chmod a+r ${remote_path}" \
-    | tee "$OUT_DIR/${label}.create.log"
-  sshx "$host" "test -f ${remote_path} && tar -tzf ${remote_path} | head"
-  # shellcheck disable=SC2029
-  sshx "$host" "python3 - <<PY
-import tarfile
-path='${remote_path}'
-forbidden=(
-  'BEGIN '+'RSA PRIVATE KEY',
-  'BEGIN '+'PRIVATE KEY',
-  'BEGIN '+'OPENSSH PRIVATE KEY',
-  'Enrollment Code:',
-)
-with tarfile.open(path,'r:gz') as tf:
-  names=tf.getnames()
-  assert 'meta.json' in names, names
-  assert 'manifest.json' in names, names
-  for m in tf.getmembers():
-    if not m.isfile():
-      continue
-    data=tf.extractfile(m).read()
-    text=data.decode('utf-8','replace')
-    for bad in forbidden:
-      if bad in text:
-        raise SystemExit('secret pattern %r in %s' % (bad, m.name))
-    base=m.name.rsplit('/',1)[-1]
-    if base.endswith('.key') or base == 'server_token':
-      raise SystemExit('forbidden member %s' % m.name)
-print('ok', len(names), 'members')
-PY"
+  local remote_path="/tmp/frp-support-e2e-${label}-$$.tar.gz"
+  REMOTE_BUNDLE_HOSTS+=("$host")
+  REMOTE_BUNDLE_PATHS+=("$remote_path")
+  support_bundle_remote_roundtrip "$host" "$label" "$remote_path" "$OUT_DIR" \
+    || fail "remote bundle failed privacy/content checks on $host"
   pass "REMOTE_${label}_BUNDLE"
 }
 
 run_remote_bundle "$SERVER" "server"
 run_remote_bundle "$CLIENT" "client"
+cleanup_remote_bundles 0 || fail "remote bundle cleanup failed"
+trap - EXIT
 
 echo "TARGETED_REAL_E2E=PASS" >"$OUT_DIR/result.env"
 echo "ALL SUPPORT BUNDLE E2E CHECKS PASSED"

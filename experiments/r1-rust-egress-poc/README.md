@@ -40,6 +40,11 @@ backlog to 64.
 Raw source-hashed results from the owner-directed run are committed in
 `evidence/`. Reports record Python/Rust source hashes, Rust binary hash, tool
 versions, host, candidate ordering and process CPU/RSS measurements.
+`evidence/order-python-rust.json` records the Rust `src/main.rs` bytes from
+source commit `8ef23914` (SHA-256
+`972562db724d1be07a8878324d6778507cb1e7febb5531961446ef00f18e1110`). The
+current source changed in `43b11872`; these measurements describe the earlier
+source and are not measurements of the current file.
 
 ## Limits
 

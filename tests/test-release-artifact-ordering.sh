@@ -12,7 +12,7 @@ cd "$ROOT"
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
-HEAD_COMMIT="$(git rev-parse HEAD)"
+HEAD_COMMIT="$(git rev-parse HEAD 2>/dev/null || true)"
 TMPDIR_SBOM="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_SBOM"' EXIT
 
@@ -33,16 +33,43 @@ cp scripts/update-sha256sums.sh scripts/verify-sha256sums.sh \
   scripts/verify-release-manifest-artifacts.sh "$EVIDENCE_FIXTURE/scripts/"
 cp scripts/generate-evidence-manifest.py "$EVIDENCE_FIXTURE/scripts/"
 printf 'product-v1\n' >"$EVIDENCE_FIXTURE/product.txt"
-printf '{"artifacts":{}}\n' >"$EVIDENCE_FIXTURE/release-manifest.json"
+mkdir -p "$EVIDENCE_FIXTURE/dist"
+for artifact in bootstrap-client.sh bootstrap-client.ps1 bootstrap-server.sh uninstall-client.sh \
+  uninstall-server.sh bootstrap-server-online.sh bootstrap-server-core.tar; do
+  printf '%s\n' "$artifact" >"$EVIDENCE_FIXTURE/dist/$artifact"
+done
+python3 - "$EVIDENCE_FIXTURE" <<'PY'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+names = ('bootstrap-client.sh', 'bootstrap-client.ps1', 'bootstrap-server.sh', 'uninstall-client.sh',
+         'uninstall-server.sh', 'bootstrap-server-online.sh', 'bootstrap-server-core.tar')
+artifacts = {}
+for name in names:
+    path = root / 'dist' / name
+    artifacts[name] = {'path': path.relative_to(root).as_posix(), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+(root / 'release-manifest.json').write_text(json.dumps({'artifacts': artifacts}) + '\n')
+PY
 (
   cd "$EVIDENCE_FIXTURE"
   git init -q
   git config user.name 'Artifact test'
   git config user.email 'artifact-test@example.invalid'
-  git add scripts product.txt release-manifest.json
+  git add scripts product.txt release-manifest.json dist
   git -c commit.gpgsign=false commit -qm fixture
   candidate="$(git rev-parse HEAD)"
   ./scripts/update-sha256sums.sh >/dev/null
+  # A manifest that omits one shipped artifact must fail even when every
+  # artifact it does list is internally consistent.
+  cp release-manifest.json manifest.complete
+  python3 - <<'PY'
+import json
+path = 'release-manifest.json'
+doc = json.load(open(path))
+doc['artifacts'].pop('uninstall-client.sh')
+json.dump(doc, open(path, 'w'))
+PY
+  if ./scripts/verify-release-manifest-artifacts.sh >/dev/null 2>&1; then exit 26; fi
+  cp manifest.complete release-manifest.json
   cp SHA256SUMS checksums.before
   printf 'receipt-one\n' >run-logs/receipt.md
   git add run-logs/receipt.md
@@ -73,6 +100,12 @@ if git ls-files --error-unmatch dist/sbom.spdx.json >/dev/null 2>&1; then
   fail "SBOM_NOT_TRACKED: dist/sbom.spdx.json must be generated, not committed"
 fi
 pass "SBOM_NOT_TRACKED"
+
+if [[ -z "$HEAD_COMMIT" ]]; then
+  echo "SKIP SBOM_COMMIT_BINDING (test tree has no Git metadata)"
+  echo "RELEASE_ARTIFACT_ORDERING=PASS"
+  exit 0
+fi
 
 # --- SBOM generation is deterministic for a fixed commit ---------------------
 python3 ./scripts/generate-sbom.py -o "$TMPDIR_SBOM/a.json" --source-commit "$HEAD_COMMIT" >/dev/null

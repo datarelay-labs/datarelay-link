@@ -7,7 +7,6 @@ import json
 import os
 import resource
 import socket
-import statistics
 import sys
 import tempfile
 import threading
@@ -23,6 +22,33 @@ spec_eg = importlib.util.spec_from_file_location(
 )
 EG = importlib.util.module_from_spec(spec_eg)
 spec_eg.loader.exec_module(EG)
+import egress_state  # noqa: E402
+
+egress_state.attach(EG)
+
+
+def benchmark_passes(
+    failure_rate: float,
+    latencies_ms: list[float],
+    audit_drop_count: int,
+    audit_parse_errors: int,
+    negative_ok: bool,
+    churn: int,
+    churn_ok: int,
+    churn_fail: int,
+) -> bool:
+    churn_total = churn_ok + churn_fail
+    churn_okay = churn == 0 or (
+        churn_total > 0 and churn_ok > 0 and (churn_fail / float(churn_total)) < 0.05
+    )
+    return (
+        failure_rate < 0.05
+        and bool(latencies_ms)
+        and audit_drop_count == 0
+        and audit_parse_errors == 0
+        and negative_ok
+        and churn_okay
+    )
 
 
 def build_client_hello(sni: str) -> bytes:
@@ -471,6 +497,9 @@ def main() -> int:
         print("CHURN_TARGET_PER_SEC=%d" % churn)
         print("CHURN_OK=%d" % churn_ok)
         print("CHURN_FAIL=%d" % churn_fail)
+        churn_total = churn_ok + churn_fail
+        churn_failure_rate = churn_fail / float(churn_total) if churn_total else 1.0
+        print("CHURN_FAILURE_RATE=%.4f" % churn_failure_rate)
     print(
         "NOTES=local userspace gateway; DNS/connect stubbed; no production/network capacity claim"
     )
@@ -484,7 +513,16 @@ def main() -> int:
     os.environ.pop("FRP_DEPLOY_TEST_ROOT", None)
     negative_ok = (not negative_during_load or
                    (denied_correctly and not forbidden_origin_attempts and audit_denied_receipts == 1))
-    return 0 if failure_rate < 0.05 and latencies_ms and audit_drop_count == 0 and audit_parse_errors == 0 and negative_ok else 1
+    return 0 if benchmark_passes(
+        failure_rate,
+        latencies_ms,
+        audit_drop_count,
+        audit_parse_errors,
+        negative_ok,
+        churn,
+        churn_ok,
+        churn_fail,
+    ) else 1
 
 
 if __name__ == "__main__":

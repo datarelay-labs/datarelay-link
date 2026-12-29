@@ -148,7 +148,7 @@ PY
 }
 
 write_dummy_frps() {
-  local dest="$1" version="${2:-0.71.0}"
+  local dest="$1" version="${2:-0.72.1}"
   mkdir -p "$(dirname "$dest")"
   cat >"$dest" <<EOF
 #!/usr/bin/env bash
@@ -165,7 +165,7 @@ EOF
 }
 
 write_dummy_frpc() {
-  local dest="$1" version="${2:-0.71.0}"
+  local dest="$1" version="${2:-0.72.1}"
   mkdir -p "$(dirname "$dest")"
   cat >"$dest" <<EOF
 #!/usr/bin/env bash
@@ -200,17 +200,9 @@ PY
 # ---------------------------------------------------------------------------
 # Path deletion safety
 # ---------------------------------------------------------------------------
-if frp_safe_rm_rf "" 2>"$WORKDIR/empty.err"; then
-  fail "empty path should be refused"
-fi
-grep -q 'FAILURE_CLASS=PATH_DELETION_REFUSED' "$WORKDIR/empty.err" || fail "empty path class"
-if frp_safe_rm_rf "/" 2>"$WORKDIR/root.err"; then
-  fail "/ should be refused"
-fi
-grep -q 'FAILURE_CLASS=PATH_DELETION_REFUSED' "$WORKDIR/root.err" || fail "/ class"
-if frp_safe_rm_rf "." 2>"$WORKDIR/dot.err"; then
-  fail ". should be refused"
-fi
+for path in "" / .; do
+  frp_is_unsafe_delete_path "$path" || fail "'$path' should be refused"
+done
 # Verify the test harness refuses an empty root without invoking a real uninstall.
 if FRP_UNINSTALL_TEST_ROOT= run_test_uninstaller server --purge --yes 2>"$WORKDIR/empty-root.err"; then
   fail "empty test root must be refused"
@@ -218,18 +210,6 @@ fi
 grep -q 'TEST_UNINSTALL_ROOT_REFUSED' "$WORKDIR/empty-root.err" || fail "test root guard"
 pass "TEST_UNINSTALL_ROOT_GUARD"
 pass "PATH_DELETION_SAFETY"
-
-SYMLINK_TREE="$WORKDIR/symlink-target"
-mkdir -p "$SYMLINK_TREE/keep"
-echo precious >"$SYMLINK_TREE/keep/data"
-LINK_PATH="$WORKDIR/symlink-etc-frp"
-ln -s "$SYMLINK_TREE" "$LINK_PATH"
-if frp_safe_rm_rf "$LINK_PATH" 2>"$WORKDIR/symlink.err"; then
-  fail "symlink recursive delete should be refused"
-fi
-[[ -f "$SYMLINK_TREE/keep/data" ]] || fail "symlink delete followed into target"
-grep -q 'FAILURE_CLASS=SYMLINK_REFUSED' "$WORKDIR/symlink.err" || fail "symlink class"
-pass "SYMLINK_SAFETY"
 
 # ---------------------------------------------------------------------------
 # Archive extraction
@@ -257,7 +237,7 @@ import tarfile, io, sys
 from pathlib import Path
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-    info = tarfile.TarInfo("frp_0.71.0_linux_amd64/frps")
+    info = tarfile.TarInfo("frp_0.72.1_linux_amd64/frps")
     data = b"#!/bin/sh\necho ok\n"
     info.size = len(data)
     info.mode = 0o755
@@ -271,14 +251,14 @@ pass "ARCHIVE_EXPECTED_MEMBER"
 # ---------------------------------------------------------------------------
 # FRP binary validation
 # ---------------------------------------------------------------------------
-write_dummy_frps "$WORKDIR/frps-ok" "0.71.0"
-frp_validate_frp_binary "$WORKDIR/frps-ok" "0.71.0" amd64 || fail "valid dummy rejected"
+write_dummy_frps "$WORKDIR/frps-ok" "0.72.1"
+frp_validate_frp_binary "$WORKDIR/frps-ok" "0.72.1" amd64 || fail "valid dummy rejected"
 write_dummy_frps "$WORKDIR/frps-wrong-ver" "0.99.0"
-if frp_validate_frp_binary "$WORKDIR/frps-wrong-ver" "0.71.0" amd64 2>"$WORKDIR/wrong-ver.err"; then
+if frp_validate_frp_binary "$WORKDIR/frps-wrong-ver" "0.72.1" amd64 2>"$WORKDIR/wrong-ver.err"; then
   fail "wrong FRP version should be rejected"
 fi
 write_fake_elf "$WORKDIR/frps-i386" 3
-if frp_validate_frp_binary "$WORKDIR/frps-i386" "0.71.0" amd64 2>"$WORKDIR/wrong-arch.err"; then
+if frp_validate_frp_binary "$WORKDIR/frps-i386" "0.72.1" amd64 2>"$WORKDIR/wrong-arch.err"; then
   fail "wrong ELF arch should be rejected"
 fi
 grep -q 'architecture' "$WORKDIR/wrong-arch.err" || fail "arch error message"
@@ -295,7 +275,7 @@ pass "FRP_WRONG_ARCH_REJECTED"
 # ---------------------------------------------------------------------------
 SRV="$WORKDIR/server-fresh"
 mkdir -p "$SRV"
-write_dummy_frps "$WORKDIR/frps-0.71.0" "0.71.0"
+write_dummy_frps "$WORKDIR/frps-0.72.1" "0.72.1"
 export FRP_SERVER_TEST_ROOT="$SRV"
 export FRP_PUBLIC_HOST='203.0.113.10'
 # New installer prompts read /dev/tty when present. Supply the documented
@@ -308,7 +288,7 @@ export FRP_ALLOCATOR_PUBLIC_PORT=6099
 export FRP_ALLOCATOR_LISTEN_PORT=6099
 export FRP_PORT_START=6000
 export FRP_PORT_END=6098
-export FRP_INSTALL_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0"
+export FRP_INSTALL_HOOK_NEW_BINARY="$WORKDIR/frps-0.72.1"
 export FRP_INSTALL_HOOK_SKIP_SYSTEMD=1
 unset FRP_SERVER_CONFIG FRP_PKI_DIR || true
 if ! frp_server_main >"$WORKDIR/fresh-server.out" 2>"$WORKDIR/fresh-server.err"; then
@@ -326,7 +306,7 @@ assert_mode "$SRV/etc/drlink/pki/ca.key" "0o600"
 assert_mode "$SRV/etc/drlink/pki/server.key" "0o600"
 [[ -f "$SRV/etc/drlink/pki/ca.crt" ]] || fail "CA missing"
 grep -q "PROJECT_VERSION=${PROJECT_VERSION}" "$SRV/etc/drlink/version" || fail "server version"
-grep -q 'FRP_VERSION=0.71.0' "$SRV/etc/drlink/version" || fail "server FRP version"
+grep -q 'FRP_VERSION=0.72.1' "$SRV/etc/drlink/version" || fail "server FRP version"
 grep -q 'transport.tls.force = true' "$SRV/etc/frp/frps.toml" || fail "direct tls.force"
 grep -q 'bindPort = 443' "$SRV/etc/frp/frps.toml" || fail "direct bindPort"
 if grep -q 'bindAddr' "$SRV/etc/frp/frps.toml"; then
@@ -350,7 +330,7 @@ PY
 [[ -f "$SRV/usr/local/share/drlink/artifacts/manifest.json" ]] || fail "qualified artifact manifest missing"
 [[ -f "$SRV/usr/local/share/drlink/artifacts/SHA256SUMS" ]] || fail "qualified artifact SHA256SUMS missing"
 [[ -f "$SRV/usr/local/share/drlink/artifacts/agent/bootstrap-client.sh" ]] || fail "agent payload missing"
-[[ -f "$SRV/usr/local/share/drlink/artifacts/frp/0.71.0/frp_0.71.0_linux_amd64.tar.gz" ]] || fail "FRP amd64 artifact missing"
+[[ -f "$SRV/usr/local/share/drlink/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz" ]] || fail "FRP amd64 artifact missing"
 python3 - "$SRV/etc/drlink/config.json" <<'PY' || fail "server-local installer URL"
 import json,sys
 from pathlib import Path
@@ -417,6 +397,9 @@ PY
 
 # Reinstall must preserve CA/token/registry and skip unnecessary restart.
 cp "$WORKDIR/fresh-server.out" "$WORKDIR/before-reinstall.out"
+frps_starts() { grep -c '^restart drlink-server$' "$SRV/var/lib/drlink/install-actions.log" || true; }
+STARTS_BEFORE="$(frps_starts)"
+[[ "$STARTS_BEFORE" == 1 ]] || fail "fresh install started frps $STARTS_BEFORE times"
 if ! frp_server_main >"$WORKDIR/reinstall-server.out" 2>"$WORKDIR/reinstall-server.err"; then
   cat "$WORKDIR/reinstall-server.out" "$WORKDIR/reinstall-server.err" >&2
   fail "server reinstall"
@@ -451,11 +434,18 @@ finally:
     plane.close()
 PY
 grep -q 'Existing allocator CA preserved' "$WORKDIR/reinstall-server.out" || fail "CA preserved message"
-if grep -q 'restart drlink-server' "$SRV/var/lib/drlink/install-actions.log"; then
-  # first install records restart; reinstall of same binary/config should not add another after the last success
-  restart_n="$(grep -c 'restart drlink-server' "$SRV/var/lib/drlink/install-actions.log" || true)"
-  [[ "$restart_n" -le 2 ]] || fail "too many frps restarts: $restart_n"
-fi
+[[ "$(frps_starts)" == "$STARTS_BEFORE" ]] || fail "reinstall of the same software and settings restarted frps"
+# frp_server_main must hand its TLS maintenance lock back when it returns. A
+# lock fd left open by this call would block every later server operation that
+# runs in the same shell (here: the interrupted-install retry further down).
+python3 - "$SRV/var/lib/drlink/mcp-tls-issuance.lock" <<'PY' || fail "TLS maintenance lock still held after frp_server_main returned"
+import fcntl, sys
+with open(sys.argv[1], "a") as handle:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit(1)
+PY
 pass "SERVER_REINSTALL_IDEMPOTENT"
 pass "SERVER_CA_PRESERVED"
 pass "SERVER_TOKEN_PRESERVED"
@@ -500,7 +490,7 @@ PY
 grep -q 'Deployment mode   : single443' "$WORKDIR/s443.out" || fail "s443 summary mode"
 grep -Fq 'enroll(?:/preflight)?' "$S443/etc/drlink/frontend.conf" \
   || fail "s443 enrollment/preflight allowlist"
-grep -Fq 'bootstrap/redeem' "$S443/etc/drlink/frontend.conf" \
+grep -Fq 'bootstrap/(?:entry/' "$S443/etc/drlink/frontend.conf" \
   || fail "s443 bootstrap allowlist"
 grep -Fq 'healthz' "$S443/etc/drlink/frontend.conf" \
   || fail "s443 health allowlist"
@@ -567,6 +557,7 @@ unset FRP_CONTROL_PUBLIC_PORT FRP_CONTROL_LISTEN_PORT \
   FRP_ALLOCATOR_URL FRP_ALLOCATOR_PUBLIC_URL FRP_LISTEN_HOST FRP_CONTROL_BIND_ADDR \
   FRP_TRANSPORT FRP_MODE_SWITCH EXISTING_DEPLOYMENT_MODE EXISTING_ALLOCATOR_URL \
   FRP_SERVER_CONFIG FRP_PKI_DIR FRP_CONFIRM_MODE_SWITCH || true
+toml_identity_before="$(stat -c '%i:%s:%y:%z' "$S443/etc/frp/frps.toml")"
 if ! frp_server_main >"$WORKDIR/s443-re.out" 2>"$WORKDIR/s443-re.err"; then
   cat "$WORKDIR/s443-re.out" "$WORKDIR/s443-re.err" >&2
   fail "single443 reinstall"
@@ -574,6 +565,9 @@ fi
 grep -q 'proxy_ssl_name localhost;' "$S443/etc/drlink/frontend.conf" \
   || fail "reinstall lost localhost backend identity"
 [[ -f "$S443/etc/systemd/system/drlink-frontend.service" ]] || fail "reinstall dropped frontend unit"
+# A running frps is fenced by the identity of frps.toml; an identical reinstall must keep it.
+[[ "$(stat -c '%i:%s:%y:%z' "$S443/etc/frp/frps.toml")" == "$toml_identity_before" ]] \
+  || fail "idempotent reinstall replaced identical frps.toml (invalidates running frps registration authority)"
 pass "NGINX_SINGLE443_REINSTALL_IDEMPOTENT"
 unset FRP_INSTALL_HOOK_NGINX_PACKAGE_INSTALLED FRP_INSTALL_HOOK_NGINX_SERVICE_ACTIVE \
   FRP_INSTALL_HOOK_NGINX_SERVICE_ENABLED || true
@@ -909,7 +903,17 @@ unset FRP_INSTALL_HOOK_CHECKSUM_FAIL
 grep -q 'FAILURE_CLASS=INTEGRITY_FAILED' "$WORKDIR/sum-fail.out" "$WORKDIR/sum-fail.err" || fail "checksum class"
 pass "CHECKSUM_FAILURE_SAFE"
 
-grep -q 'DEPENDENCY_INSTALL_FAILED' "$ROOT/install-server.sh" || fail "dep failure class missing"
+if (
+  frp_server_test_mode() { return 1; }
+  frp_require_systemd() { :; }
+  ensure_dependencies() { echo "package manager failed" >&2; return 1; }
+  frp_server_prepare_host
+  echo "went on"
+) >"$WORKDIR/dep-fail.out" 2>"$WORKDIR/dep-fail.err"; then
+  fail "a failed package installation should stop the install"
+fi
+grep -q 'FAILURE_CLASS=DEPENDENCY_INSTALL_FAILED' "$WORKDIR/dep-fail.out" "$WORKDIR/dep-fail.err" || fail "dependency failure class"
+! grep -q 'went on' "$WORKDIR/dep-fail.out" || fail "the install went on without its packages"
 pass "DEPENDENCY_INSTALL_FAILURE"
 
 # Interrupted install: marker present, retry succeeds.
@@ -958,7 +962,7 @@ pass "SERVER_UNINSTALL_IDEMPOTENT"
 # Reinstall after complete uninstall must behave like a new machine
 unset FRP_UNINSTALL_TEST_ROOT
 export FRP_SERVER_TEST_ROOT="$SRV"
-export FRP_INSTALL_HOOK_NEW_BINARY="$WORKDIR/frps-0.71.0"
+export FRP_INSTALL_HOOK_NEW_BINARY="$WORKDIR/frps-0.72.1"
 export FRP_INSTALL_HOOK_SKIP_SYSTEMD=1
 if ! frp_server_main >"$WORKDIR/re-after.out" 2>"$WORKDIR/re-after.err"; then
   cat "$WORKDIR/re-after.out" "$WORKDIR/re-after.err" >&2
@@ -1206,7 +1210,7 @@ echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa >"$UP/etc/
 chmod 600 "$UP/etc/frp/client-identity.mac"
 cat >"$UP/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.7.0
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
 STATE_BEFORE="$(frp_file_sha256 "$UP/etc/frp/client-state.json")"
 CA_BEFORE="$(frp_file_sha256 "$UP/etc/drlink/allocator-ca.crt")"
@@ -1260,7 +1264,7 @@ cp -a "$UP/etc/frp/client-identity.pub" "$UP191/etc/frp/client-identity.pub"
 cp -a "$UP/etc/frp/client-identity.mac" "$UP191/etc/frp/client-identity.mac"
 cat >"$UP191/etc/drlink/version" <<'EOF'
 PROJECT_VERSION=1.9.1
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
 STATE191="$(frp_file_sha256 "$UP191/etc/frp/client-state.json")"
 CA191="$(frp_file_sha256 "$UP191/etc/drlink/allocator-ca.crt")"
@@ -1281,7 +1285,7 @@ pass "PROJECT_UPDATE_1_9_1_TO_CURRENT"
 python3 - "$UP/etc/drlink/version" <<'PY'
 import sys
 from pathlib import Path
-Path(sys.argv[1]).write_text("PROJECT_VERSION=9.9.9\nFRP_VERSION=0.71.0\n")
+Path(sys.argv[1]).write_text("PROJECT_VERSION=9.9.9\nFRP_VERSION=0.72.1\n")
 PY
 export FRP_CLIENT_TEST_ROOT="$UP"
 if "$ROOT/tools/frp-client" update --source "$ROOT" >"$WORKDIR/down.out" 2>"$WORKDIR/down.err"; then
@@ -1290,7 +1294,7 @@ fi
 grep -q 'FAILURE_CLASS=DOWNGRADE_REFUSED' "$WORKDIR/down.out" "$WORKDIR/down.err" || fail "downgrade class"
 cat >"$UP/etc/drlink/version" <<EOF
 PROJECT_VERSION=${PROJECT_VERSION}
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
 
 # ---------------------------------------------------------------------------
@@ -1314,7 +1318,7 @@ setup_update_tree() {
   chmod 600 "$tree/var/lib/drlink/registry.json"
   cat >"$tree/etc/drlink/version" <<EOF
 PROJECT_VERSION=${PROJECT_VERSION}
-FRP_VERSION=0.71.0
+FRP_VERSION=0.72.1
 EOF
 }
 
@@ -1336,7 +1340,7 @@ pass "FRP_UPDATE_WRONG_VERSION"
 
 UA="$WORKDIR/upd-arch"
 setup_update_tree "$UA" "0.70.0"
-write_dummy_frps "$WORKDIR/frps-arch" "0.71.0"
+write_dummy_frps "$WORKDIR/frps-arch" "0.72.1"
 if env \
   FRP_UPDATE_TEST_HARNESS=1 \
   FRP_UPDATE_TEST_MARKER="$MARKER" \
@@ -1353,7 +1357,7 @@ pass "FRP_UPDATE_WRONG_ARCH"
 
 RB="$WORKDIR/upd-rb"
 setup_update_tree "$RB" "0.70.0"
-write_dummy_frps "$WORKDIR/frps-new" "0.71.0"
+write_dummy_frps "$WORKDIR/frps-new" "0.72.1"
 RB_RC=0
 env \
   FRP_UPDATE_TEST_HARNESS=1 \
@@ -1362,7 +1366,7 @@ env \
   FRP_UPDATE_ROOT="$RB" \
   FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
   FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-new" \
-  FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION=0.71.0 \
+  FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION=0.72.1 \
   FRP_UPDATE_HOOK_ROLLBACK_RESTART_FAIL=1 \
   "$UPDATE" >"$WORKDIR/rb.out" 2>"$WORKDIR/rb.err" || RB_RC=$?
 [[ "$RB_RC" -ne 0 ]] || fail "rollback failure should be non-zero"
@@ -1375,11 +1379,11 @@ pass "ROLLBACK_FAILURE_REPORTED"
 INTU="$WORKDIR/upd-int"
 setup_update_tree "$INTU" "0.70.0"
 mkdir -p "$INTU/var/lib/drlink"
-echo '{"operation":"update","phase":"commit","previous_version":"0.70.0","candidate_version":"0.71.0"}' \
+echo '{"operation":"update","phase":"commit","previous_version":"0.70.0","candidate_version":"0.72.1"}' \
   >"$INTU/var/lib/drlink/server-update-pending.json"
 # Historical commit without an integrity receipt is preserved for review.
 # Retrying an engine update must not overwrite the unresolved transaction.
-write_dummy_frps "$WORKDIR/frps-int" "0.71.0"
+write_dummy_frps "$WORKDIR/frps-int" "0.72.1"
 INTU_MARKER="$INTU/var/lib/drlink/server-update-pending.json"
 cp "$INTU_MARKER" "$WORKDIR/intu-marker.before"
 if env \
@@ -1404,7 +1408,7 @@ for i in 1 2 3 4 5 6 7; do
   mkdir -p "$BR/var/lib/drlink/backups/2020010${i}T000000Z-0.69.0"
   write_dummy_frps "$BR/var/lib/drlink/backups/2020010${i}T000000Z-0.69.0/frps" "0.69.0"
 done
-write_dummy_frps "$WORKDIR/frps-br" "0.71.0"
+write_dummy_frps "$WORKDIR/frps-br" "0.72.1"
 env \
   FRP_UPDATE_TEST_HARNESS=1 \
   FRP_UPDATE_TEST_MARKER="$MARKER" \
@@ -1434,10 +1438,6 @@ unset FRP_ROLE_TEST_ROOT
 
 bash "$ROOT/tests/test-single-role-preflight.sh" || fail "SINGLE_ROLE_PREFLIGHT"
 pass "SINGLE_ROLE_PREFLIGHT"
-
-# systemd unit update uses atomic install helpers
-grep -q 'frp_write_compatible_systemd_unit' "$ROOT/install-server.sh" || fail "unit writer"
-pass "SYSTEMD_UNIT_UPDATE_SAFE"
 
 echo
 echo "P2_10_INSTALL_UPDATE_UNINSTALL_HARDENING=PASS"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# U-013: legacy Agent menu (tools/frp-client + lib/frp-client-common.sh) uses the
+# U-013: the add-service menu of the installer (lib/frp-client-common.sh) uses the
 # same navigation semantics as the drlink menus:
 #   ?  = context help, stay on the current menu/step
 #   0  = previous menu (submenus) / cancel the current entry (steps)
@@ -8,7 +8,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
-trap 'frp_reset_test_input; rm -rf "$WORKDIR"' EXIT
+reset_test_input_fixture() { rm -f "$(frp_test_input_path)"; }
+trap 'reset_test_input_fixture; rm -rf "$WORKDIR"' EXIT
 
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
@@ -20,12 +21,12 @@ export FRP_SKIP_CONNECTIVITY_CHECK=1
 
 run_add_menu() {
   local input="$1"
-  frp_reset_test_input
+  reset_test_input_fixture
   export FRP_CLIENT_TEST_INPUT="$input"
   PAYLOAD=""
   frp_ux_prompt_new_service PAYLOAD >"$WORKDIR/add.out" 2>"$WORKDIR/add.err" || true
   unset FRP_CLIENT_TEST_INPUT
-  frp_reset_test_input
+  reset_test_input_fixture
 }
 
 count_line() { grep -c -x -- "$2" "$1" || true; }
@@ -103,7 +104,7 @@ pass "frp_menu_nav classifies ?, 0 and numbers consistently"
 eof_probe() {
   local input="$1"
   (
-    frp_reset_test_input
+    reset_test_input_fixture
     export FRP_CLIENT_TEST_INPUT="$input"
     PAYLOAD=""
     frp_ux_prompt_new_service PAYLOAD >"$WORKDIR/eof.out" 2>"$WORKDIR/eof.err"

@@ -23,7 +23,7 @@ loader.exec_module(CLI)
 import frp_zero_touch as ZT
 
 FQDN = 'remote.isoc.ooo'
-IP = '221.139.249.109'
+IP = '203.0.113.109'
 CA_FP = 'a' * 64
 LEAF_FP = 'b' * 64
 INSTALLER = 'https://remote.isoc.ooo/artifacts/agent/bootstrap-client.sh'

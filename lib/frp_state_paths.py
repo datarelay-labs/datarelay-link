@@ -106,6 +106,25 @@ MCP_TLS_TREE = StatePathSpec(
     support_bundle_policy="exclude",
     sensitivity="secret",
 )
+REMOTE_SERVICE_TLS_TREE = StatePathSpec(
+    path="var/lib/drlink/tls/remote-service",
+    type="tree",
+    mode=0o700,
+    backup_policy="tree",
+    restore_policy="tree",
+    support_bundle_policy="exclude",
+    sensitivity="secret",
+)
+# The DNS provider's API token, and the list of DNS records to remove again.
+DNS01_TREE = StatePathSpec(
+    path="var/lib/drlink/tls/dns01",
+    type="tree",
+    mode=0o700,
+    backup_policy="tree",
+    restore_policy="tree",
+    support_bundle_policy="exclude",
+    sensitivity="secret",
+)
 CONFIG_JSON = StatePathSpec(
     path="etc/drlink/config.json",
     type="config",
@@ -171,6 +190,8 @@ STATE_PATHS: tuple[StatePathSpec, ...] = (
     ENROLLMENTS_TREE,
     BOOTSTRAP_TREE,
     MCP_TLS_TREE,
+    REMOTE_SERVICE_TLS_TREE,
+    DNS01_TREE,
     CONFIG_JSON,
     AUDIT_LOG,
     ACCESS_CONN_LOG,
@@ -311,16 +332,6 @@ def restore_rotated_prefixes() -> tuple[str, ...]:
     return tuple(prefixes)
 
 
-def restore_rotated_glob_patterns() -> tuple[str, ...]:
-    patterns: list[str] = []
-    for spec in iter_log_specs():
-        for rel in (spec.path, *spec.legacy_paths):
-            pattern = f"{Path(rel).name}.*"
-            if pattern not in patterns:
-                patterns.append(pattern)
-    return tuple(patterns)
-
-
 def allowed_rotated_rel(rel: str) -> bool:
     for prefix in restore_rotated_prefixes():
         if not rel.startswith(prefix):
@@ -354,7 +365,3 @@ def collect_present_rotated_files(root: Path) -> list[tuple[str, Path]]:
 
 def default_egress_conn_log_rel() -> str:
     return DEFAULT_EGRESS_CONN_LOG
-
-
-def egress_conn_log_candidates() -> tuple[str, ...]:
-    return (DEFAULT_EGRESS_CONN_LOG, LEGACY_EGRESS_CONN_LOG)

@@ -134,3 +134,7 @@ and fixtures only. It must **not** mutate Rick’s manually prepared Server or
 Managed Agents. Anything requiring live-lab mutation stays for final
 qualification and is either skipped or expressed as a contract/harness scenario
 here.
+
+## UEI ordinary-work and negative journeys (target)
+
+One-time existing account setup, then a normal request without run_as or repeated confirmation; optional authorized alternate account; explicit administrator approval; denied missing/unsupported/stale account without root retry; concise diagnostics and unchanged connectivity. Check that CLI and MCP do not expose implementation UID/GID/SID, internal grants or launcher details. Keep existing adversarial UX and real user test boundaries.

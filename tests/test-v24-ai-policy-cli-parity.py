@@ -111,6 +111,13 @@ class AccessPolicyDispatch(unittest.TestCase):
         self.assertIsNotNone(row, name)
         return self.plane._rule_view(row)
 
+    def test_AI_JOB_TIMEOUT_EMPTY_IS_REJECTED(self):
+        revision = self.plane.current_revision()
+        rc, _out, err = self._run("set", "ai-access", "rule", "job-timeout", "")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("job-timeout must be 1..86400 seconds or inherit", err.lower())
+        self.assertEqual(self.plane.current_revision(), revision)
+
     def test_REMOTE_ACCESS_FIRST_RULE_MODE_REQUIRED(self):
         rev = self.plane.current_revision()
         rc, _out, err = self._run(
@@ -125,7 +132,7 @@ class AccessPolicyDispatch(unittest.TestCase):
             "ssh",
             "enabled",
         )
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
         self.assertIn("mode blacklist|whitelist", err)
         self.assertIn("No changes were applied", err)
         self.assertIsNone(self.plane._get_rule("remote", "first-rule"))
@@ -145,7 +152,7 @@ class AccessPolicyDispatch(unittest.TestCase):
             "https",
             "enabled",
         )
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
         self.assertIn("mode whitelist", err)
         self.assertNotIn("blacklist|whitelist", err)
         self.assertIsNone(self.plane._get_rule("internet", "first-rule"))
@@ -357,7 +364,7 @@ class AccessPolicyDispatch(unittest.TestCase):
             "admin-source",
             "enabled",
         )
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 2)
         self.assertIn("No changes were applied", err)
         self.assertIsNone(self.plane._get_rule("remote", "broken"))
         self.assertEqual(self.plane.current_revision(), rev)

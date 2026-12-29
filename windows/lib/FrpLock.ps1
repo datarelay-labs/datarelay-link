@@ -14,6 +14,13 @@ $script:FrpClientLockOwner = $null
 $script:FrpClientLockPath = $null
 $script:FrpClientLockStream = $null
 
+$script:FrpClientLockWaitSeconds = 30
+
+function Get-FrpClientLockWaitSeconds {
+    if ($env:FRP_CLIENT_LOCK_WAIT_SECONDS -match '^[0-9]{1,3}$') { return [int]$env:FRP_CLIENT_LOCK_WAIT_SECONDS }
+    return $script:FrpClientLockWaitSeconds
+}
+
 function Get-FrpClientLockPath {
     Join-Path (Get-FrpStateDir) 'client-manage.lock'
 }
@@ -71,12 +78,26 @@ function Enter-FrpClientLock {
     # Ownership is an OS-level exclusive handle on a persistent file: it is
     # granted atomically, is released by the OS when the owner dies, and needs
     # no PID bookkeeping that a second process could discard mid-publication.
-    try {
-        $stream = [System.IO.File]::Open($lock, [System.IO.FileMode]::OpenOrCreate,
-            [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-    } catch {
-        Write-Host $busy
-        return $false
+    # The background worker holds it for a few seconds twice a minute; a command waits for that.
+    $until = [DateTime]::UtcNow.AddSeconds((Get-FrpClientLockWaitSeconds))
+    $tellAt = [DateTime]::UtcNow.AddSeconds(3)
+    $stream = $null
+    while ($null -eq $stream) {
+        try {
+            $stream = [System.IO.File]::Open($lock, [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        } catch {
+            $now = [DateTime]::UtcNow
+            if ($now -ge $until) {
+                Write-Host $busy
+                return $false
+            }
+            if ($now -ge $tellAt) {
+                Write-Host 'Waiting for another Data Relay Link Agent operation to end...'
+                $tellAt = [DateTime]::MaxValue
+            }
+            Start-Sleep -Milliseconds 200
+        }
     }
     $script:FrpClientLockStream = $stream
     $script:FrpClientLockDepth = 1

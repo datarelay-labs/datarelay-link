@@ -11,6 +11,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
+import entry_command  # noqa: E402
 _loader = importlib.machinery.SourceFileLoader('zt_public_fqdn_trust', str(ROOT / 'tools/frp-create-client'))
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
 CLI = importlib.util.module_from_spec(_spec)
@@ -33,15 +35,16 @@ class PublicFQDNTrustTests(unittest.TestCase):
                  mock.patch.object(CLI,"fingerprint_from_cert",return_value="a"*64), \
                  mock.patch.object(CLI,"preflight_installer_url") as downstream, \
                  mock.patch("urllib.request.build_opener",return_value=opener) as factory, \
-                 mock.patch("ssl._create_unverified_context") as entry:
+                 mock.patch.object(CLI,"entry_identity",return_value=(mock.sentinel.context,"pin")) as entry:
                 result=CLI.validate_zero_touch_prerequisites(cfg,"linux",
                     "https://"+authority+"/fixture/bootstrap-client.sh","a"*64)
-            entry.assert_called_once_with()
+            entry.assert_called_once_with(authority,ca)
             self.assertTrue(any(type(arg).__name__=="NoRedirect" for arg in factory.call_args.args))
             opener.open.assert_called_once_with("https://"+authority+"/ZT000000",timeout=5)
             self.assertTrue(downstream.call_args.kwargs["strict_https"])
             self.assertEqual(downstream.call_args.kwargs["ca_file"],ca)
-            return result
+            self.assertEqual(result[1],"pin")
+            return result[0]
 
     def test_public_private_authorities_share_route_probe(self):
         for authority in ("remote.example.test","192.0.2.20:6099","private.example.test"):
@@ -126,8 +129,9 @@ class PublicFQDNTrustTests(unittest.TestCase):
     def test_same_fixed_command_for_both_tls_modes(self):
         import frp_zero_touch as zt
         for host in ("remote.example.test","private.example.test","192.0.2.20:6099"):
-            self.assertEqual(zt.render_entry_command(host,"A3xK9mP2","linux"),
-                             "curl -kfsS https://"+host+"/A3xK9mP2|sudo bash")
+            public = entry_command.parse(zt.render_entry_command(host,"A3xK9mP2","linux",digest="0"*64))
+            pinned = entry_command.parse(zt.render_entry_command(host,"A3xK9mP2","linux",digest="0"*64,pin="A"*43+"="))
+            self.assertEqual((public["authority"],public["pin"],pinned["pin"]),(host,None,"A"*43+"="))
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -60,6 +60,13 @@ for required_fast_case in \
   fi
 done
 
+# A registered shell test need not have the executable bit. The macOS
+# glob must use Bash, as do the explicit platform CI runners.
+if ! grep -qFx '  bash "$macos_test"' <<<"$run_all_text"; then
+  echo "FAIL: run-all macOS shell tests must use bash, not direct execution" >&2
+  exit 1
+fi
+
 covered_by_glob() {
   local f="$1"
   # run-all uses: for macos_test in ./tests/test-macos-*.sh; do
@@ -71,7 +78,7 @@ covered_by_glob() {
 
 mapfile -t FOUND < <(
   cd "$ROOT"
-  find tests -maxdepth 1 -type f \( -name 'test-*.sh' -o -name 'test-*.py' \) \
+  find tests -maxdepth 1 -type f \( -name 'test-*.sh' -o -name 'test-*.py' -o -name 'test_*.py' \) \
     | sed 's|^tests/||' | sort
 )
 
@@ -80,8 +87,15 @@ for f in "${FOUND[@]}"; do
   if [[ "$f" == "test-orphan-suite-coverage.sh" ]]; then
     continue
   fi
-  if grep -qE "(^|[[:space:]/\"'])${f//./\\.}" <<<"$run_all_text" \
-    || grep -qE "(^|[[:space:]/\"'])${f//./\\.}" <<<"$run_fast_text"; then
+  in_all=0
+  in_fast=0
+  grep -qE "(^|[[:space:]/\"'])${f//./\\.}" <<<"$run_all_text" && in_all=1 || true
+  grep -qE "(^|[[:space:]/\"'])${f//./\\.}" <<<"$run_fast_text" && in_fast=1 || true
+  if ((in_fast && !in_all)) && ! covered_by_glob "$f" && [[ -z "${allow[$f]:-}" ]]; then
+    missing+=("$f (run-fast-pr only; add to run-all or document exception)")
+    continue
+  fi
+  if ((in_all || in_fast)); then
     continue
   fi
   if covered_by_glob "$f"; then
@@ -92,6 +106,56 @@ for f in "${FOUND[@]}"; do
   fi
   missing+=("$f")
 done
+
+# A test that is always skipped is no test. One that is skipped without root must run in the root job.
+python3 - "$ROOT/tests" <<'PY'
+import ast, pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+privileged = (root / 'run-privileged.sh').read_text(encoding='utf-8')
+
+
+def called(node):
+    if isinstance(node, ast.Call):
+        node = node.func
+    return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ''
+
+
+def always_skipped(node):
+    if any(called(item) == 'skip' for item in node.decorator_list):
+        return True
+    if isinstance(node, ast.ClassDef) or not (node.name.startswith('test') or node.name in ('setUp', 'setUpClass')):
+        return False
+    return any(isinstance(item, ast.Raise) and called(item.exc) == 'SkipTest'
+               or isinstance(item, ast.Expr) and called(item.value) == 'skipTest' for item in node.body)
+
+
+def needs_root(text, python):
+    if python:
+        reasons = [value.value for node in ast.walk(ast.parse(text)) if isinstance(node, ast.Call)
+                   and called(node) in ('skipUnless', 'skipIf', 'skipTest', 'SkipTest')
+                   for value in ast.walk(node) if isinstance(value, ast.Constant) and isinstance(value.value, str)]
+    else:
+        reasons = re.findall(r'(?m)^.*\bSKIP .*$', text)
+    return any(re.search(r'(?<!non-)\broot\b', reason) for reason in reasons)
+
+
+always, unregistered = [], []
+for path in sorted([*root.glob('test[-_]*.py'), *root.glob('test-*.sh')]):
+    text = path.read_text(encoding='utf-8')
+    python = path.suffix == '.py'
+    if python:
+        always += ['%s:%s:%s' % (path.name, node.lineno, node.name) for node in ast.walk(ast.parse(text))
+                   if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and always_skipped(node)]
+    if path.name != 'test-orphan-suite-coverage.sh' and needs_root(text, python) \
+            and not re.search(r'(?<![\w-])(?:test-)?%s(?![\w-])' % re.escape(path.stem[len('test-'):]), privileged):
+        unregistered.append(path.name)
+if always:
+    print('FAIL: always skipped: ' + ', '.join(always), file=sys.stderr)
+if unregistered:
+    print('FAIL: skipped without root and not in run-privileged.sh: ' + ', '.join(unregistered), file=sys.stderr)
+sys.exit(bool(always or unregistered))
+PY
 
 mapfile -t WIN_FOUND < <(
   cd "$ROOT"

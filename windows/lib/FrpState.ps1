@@ -15,16 +15,38 @@ function Initialize-FrpDirectories {
         (Get-FrpLibDir),
         (Get-FrpBackupDir)
     )
-    foreach ($d in $dirs) {
-        if (-not (Test-Path -LiteralPath $d)) {
-            New-Item -ItemType Directory -Path $d -Force | Out-Null
-        }
-    }
+    foreach ($d in $dirs) { Confirm-FrpDirectoryOwner -Path $d }
     # Backups hold copies of frpc.toml, which carries the plaintext FRP token,
     # so they are restricted exactly like config/state/certs.
     foreach ($sensitive in @((Get-FrpStateDir), (Get-FrpConfigDir), (Get-FrpCertsDir), (Get-FrpBackupDir))) {
         Restrict-FrpDirectoryAcl -Path $sensitive
     }
+}
+
+# SYSTEM and Administrators. Windows translates the names of accounts, not their identifiers.
+function Get-FrpTrustedAccounts {
+    foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) { New-Object System.Security.Principal.SecurityIdentifier($sid) }
+}
+
+function Confirm-FrpDirectoryOwner {
+    <#
+    .SYNOPSIS
+      Create a product folder, or accept an existing one only from an administrator. Any user of
+      this PC may create folders in ProgramData, and the owner of a folder can always change its
+      permissions again. An empty folder of someone else is made anew; one with content is refused.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    foreach ($attempt in 1..2) {
+        if (-not (Test-Path -LiteralPath $Path)) {
+            New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop | Out-Null
+        }
+        if (Test-FrpDirectoryOwnerTrusted -Sid (Get-FrpDirectoryOwnerSid -Path $Path)) { return }
+        if ($attempt -eq 2) { break }
+        # Not recursive: this fails for a folder with content. A link is refused with its target untouched.
+        if ((Get-Item -LiteralPath $Path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { break }
+        try { [System.IO.Directory]::Delete($Path, $false) } catch { break }
+    }
+    throw ("ERROR: another account of this PC made the product folder {0}. Nothing in it is used. Check what it holds, move or delete it, then run the same command again." -f $Path)
 }
 
 function Restrict-FrpDirectoryAcl {
@@ -36,6 +58,10 @@ function Restrict-FrpDirectoryAcl {
     if (Test-FrpIsWindowsHost) {
         try {
             $acl = Get-Acl -LiteralPath $Path
+            if (-not (Test-FrpTrustedWindowsRootOwnerSid -Sid $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value)) {
+                # One administrator's own folder: the owner could still change its permissions.
+                $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+            }
             $acl.SetAccessRuleProtection($true, $false)
             foreach ($rule in @($acl.Access)) {
                 try { [void]$acl.RemoveAccessRule($rule) } catch { }
@@ -44,7 +70,7 @@ function Restrict-FrpDirectoryAcl {
             $prop = [System.Security.AccessControl.PropagationFlags]::None
             $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
             $type = [System.Security.AccessControl.AccessControlType]::Allow
-            foreach ($id in @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators')) {
+            foreach ($id in (Get-FrpTrustedAccounts)) {
                 $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($id, $rights, $inherit, $prop, $type)
                 $acl.AddAccessRule($rule)
             }
@@ -88,9 +114,7 @@ function New-FrpProtectedDirectory {
       (SYSTEM / Administrators only on Windows, 0700 on a test host).
     #>
     param([Parameter(Mandatory = $true)][string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) {
-        New-Item -ItemType Directory -Path $Path -Force | Out-Null
-    }
+    Confirm-FrpDirectoryOwner -Path $Path
     Restrict-FrpDirectoryAcl -Path $Path
     return $Path
 }
@@ -124,6 +148,23 @@ function New-FrpBackupRoot {
     return (New-FrpProtectedDirectory -Path (Join-Path (Get-FrpBackupDir) $name))
 }
 
+function Remove-FrpOldBackup {
+    <#
+    .SYNOPSIS
+      Keeps the newest copies of finished updates; each holds a program and the token. While an
+      update waits for recovery nothing is removed, because its journal names one of them.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Prefix, [int]$Keep = 3)
+    foreach ($journal in @((Get-FrpEngineUpdateJournalPath), (Get-FrpProductUpdateJournalPath), (Get-FrpRuntimeReconcileJournalPath))) {
+        if (Test-Path -LiteralPath $journal) { return }
+    }
+    $pattern = '^' + [regex]::Escape($Prefix) + '-\d{14}-[0-9a-f]{8}$'
+    @(Get-ChildItem -LiteralPath (Get-FrpBackupDir) -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -cmatch $pattern -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+        Sort-Object Name -Descending | Select-Object -Skip $Keep) |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 function Restrict-FrpFileAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -139,7 +180,7 @@ function Restrict-FrpFileAcl {
             }
             $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
             $type = [System.Security.AccessControl.AccessControlType]::Allow
-            foreach ($id in @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators')) {
+            foreach ($id in (Get-FrpTrustedAccounts)) {
                 $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($id, $rights, $type)
                 $acl.AddAccessRule($rule)
             }
@@ -187,7 +228,7 @@ function Write-FrpClientIdFile {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $ClientId + "`n")
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
     return $path
 }
@@ -242,6 +283,9 @@ function Get-FrpDurableClientIdPath {
 
 function Read-FrpDurableClientId {
     $path = Get-FrpDurableClientIdPath
+    # This folder outlives an uninstall and stands outside the product root.
+    $dir = Split-Path -Parent $path
+    if (Test-Path -LiteralPath $dir) { Confirm-FrpDirectoryOwner -Path $dir }
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     try { $value = ([System.IO.File]::ReadAllText($path)).Trim() } catch {
         throw 'ERROR: persistent Windows machine identity could not be read. Refusing to generate a new identity.'
@@ -262,11 +306,7 @@ function Assert-FrpDurableClientId {
         }
         return
     }
-    $dir = Split-Path -Parent $path
-    if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
-    }
-    Restrict-FrpDirectoryAcl -Path $dir
+    $null = New-FrpProtectedDirectory -Path (Split-Path -Parent $path)
     $tmp = "$path.$PID.tmp"
     try {
         [System.IO.File]::WriteAllText($tmp, $ClientId + "`n")
@@ -378,7 +418,7 @@ function Save-FrpIdentityKey {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $PrivatePem)
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
     return $path
 }
@@ -407,7 +447,7 @@ function Save-FrpIdentityPublic {
     $path = Get-FrpIdentityPubPath
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $PublicPem)
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
 }
 
 function Save-FrpIdentityMac {
@@ -417,7 +457,7 @@ function Save-FrpIdentityMac {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $MacKeyHex.Trim() + "`n")
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
 }
 
@@ -507,6 +547,9 @@ function ConvertTo-FrpServiceRecord {
     foreach ($key in @('destination','service_object','pool_class','status','reason','destination_client_id','endpoint_host')) {
         if ($null -ne $ht[$key] -and [string]$ht[$key] -ne '') { $rec[$key] = $ht[$key] }
     }
+    # Presence is significant: an explicit empty hostname is a pending clear,
+    # whereas an older record without the field has no hostname intent.
+    if ($ht.ContainsKey('public_hostname')) { $rec['public_hostname'] = [string]$ht['public_hostname'] }
     if ($ht['publication_id'] -and [int64]$ht['publication_generation'] -gt 0) {
         $rec['publication_id'] = [string]$ht['publication_id']
         $rec['publication_generation'] = [int64]$ht['publication_generation']
@@ -652,7 +695,7 @@ function Save-FrpClientState {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $pretty + "`n")
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
     return $path
 }
@@ -684,48 +727,11 @@ function Test-FrpObjectHasProperty {
     param($Object, [Parameter(Mandatory = $true)][string]$Name)
     if ($null -eq $Object) { return $false }
     if ($Object -is [System.Collections.IDictionary]) {
-        return $Object.Contains($Name)
+        # Windows PowerShell 5.1 hides IDictionary.Contains on generic Dictionary[string,object]
+        # (explicit interface implementation); call it through the interface.
+        return ([System.Collections.IDictionary]$Object).Contains($Name)
     }
     return (@($Object.PSObject.Properties.Name) -contains $Name)
-}
-
-function Get-FrpStateChangeClass {
-    <#
-    .SYNOPSIS
-      Classify draft vs current: local (display name), runtime (ports/enable/add/remove), or none.
-    #>
-    param($Current, $Draft)
-    $curMap = ConvertTo-FrpServiceMap -Services $Current.services
-    $newMap = ConvertTo-FrpServiceMap -Services $Draft.services
-    $hasRuntime = $false
-    $hasLocal = $false
-    $all = @{}
-    foreach ($k in @($curMap.Keys)) { $all[[string]$k] = $true }
-    foreach ($k in @($newMap.Keys)) { $all[[string]$k] = $true }
-    foreach ($sid in @($all.Keys)) {
-        $a = $null
-        $b = $null
-        if ($curMap.Contains($sid)) { $a = $curMap[$sid] }
-        if ($newMap.Contains($sid)) { $b = $newMap[$sid] }
-        if ($null -eq $a -or $null -eq $b) {
-            $hasRuntime = $true
-            continue
-        }
-        $aEn = ($a.enabled -ne $false)
-        $bEn = ($b.enabled -ne $false)
-        if ($aEn -ne $bEn) { $hasRuntime = $true }
-        $aPort = 0
-        $bPort = 0
-        try { $aPort = [int]$a.local_port } catch { }
-        try { $bPort = [int]$b.local_port } catch { }
-        if ([string]$a.local_ip -ne [string]$b.local_ip -or $aPort -ne $bPort) {
-            $hasRuntime = $true
-        }
-        if ([string]$a.name -ne [string]$b.name) { $hasLocal = $true }
-    }
-    if ($hasRuntime) { return 'runtime' }
-    if ($hasLocal) { return 'local' }
-    return 'none'
 }
 
 function Get-FrpInstallStatus {
@@ -758,7 +764,7 @@ function Set-FrpInstallStatus {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $pretty + "`n")
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
 }
 
@@ -925,7 +931,7 @@ function Save-FrpPendingEnroll {
     $tmp = "$path.tmp"
     [System.IO.File]::WriteAllText($tmp, $json + "`n")
     Restrict-FrpFileAcl -Path $tmp
-    Move-Item -LiteralPath $tmp -Destination $path -Force
+    Move-FrpFileIntoPlace -Source $tmp -Destination $path
     Restrict-FrpFileAcl -Path $path
     return $path
 }
@@ -942,6 +948,7 @@ function Read-FrpPendingEnroll {
     $propNames = @($raw.PSObject.Properties.Name)
     $secret = $null
     if (($propNames -contains 'enroll_secret_dpapi') -and $raw.enroll_secret_dpapi) {
+        Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue | Out-Null
         $protected = [Convert]::FromBase64String([string]$raw.enroll_secret_dpapi)
         Assert-FrpLocalMachineDpapiAvailable
         $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect(

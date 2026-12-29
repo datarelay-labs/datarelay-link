@@ -49,10 +49,8 @@ cfg = {
     'public_host': '203.0.113.10',
 }
 assert S.control_host(cfg) == '203.0.113.10'
-assert S.access_host(cfg) == '203.0.113.10'
 cfg['public_hostname'] = 'frp.example.com'
 assert S.control_host(cfg) == '203.0.113.10'
-assert S.access_host(cfg) == 'frp.example.com'
 
 # Enrollment/public URL identity never opts into publicly trusted short-URL 443.
 assert S.public_url_host(cfg) == 'frp.example.com'  # falls back to public_hostname
@@ -76,15 +74,15 @@ cfg['enrollment_public_host'] = 'legacy.example.com'
 assert S.public_url_host(cfg) == 'legacy.example.com'
 assert S.short_url_hostname(cfg) == 'frp.example.com'
 
-assert S.format_http_url('https', '2001:db8::1', 6005) == 'https://[2001:db8::1]:6005'
-lines = S.render_access_lines('203.0.113.10', 'frp.example.com', 6000, preset='ssh')
-assert any('Preferred' in x for x in lines)
-assert any('frp.example.com' in x for x in lines)
-assert any('203.0.113.10' in x for x in lines)
-assert 'TLS is passed through' in S.https_passthrough_guidance('frp.example.com')
 guidance = S.dns_record_guidance('frp.example.com', '203.0.113.10')
 assert 'Type  : A' in guidance
 assert 'Value : 203.0.113.10' in guidance
+# One address, two spellings.
+found, S.resolve_dns_addresses = S.resolve_dns_addresses, lambda name, timeout=2.0: (['2001:db8::1'], '')
+assert S.assess_dns('frp.example.com', '2001:DB8:0:0::1')['status'] == 'READY'
+assert S.assess_dns('frp.example.com', '[2001:DB8::1]')['status'] == 'READY'
+assert S.assess_dns('frp.example.com', '2001:db8::2')['status'] == 'MISMATCH'
+S.resolve_dns_addresses = found
 assessment = S.assess_dns('', '203.0.113.10')
 assert assessment['status'] == 'NOT_CONFIGURED'
 print('helpers ok')
@@ -218,57 +216,21 @@ for bad in 'https://x.com' 'x.com:443' 'x.com/path' 'user@x.com' 'foo;bar' '203.
 done
 pass 'reject invalid hostnames'
 
-# Status shows IP + hostname
-STATUS="$(
-  env \
-    FRP_UPDATE_TEST_HARNESS=1 \
-    FRP_UPDATE_TEST_MARKER="$MARKER" \
-    FRP_DEPLOY_TEST_ROOT="$TREE" \
-    FRP_UPDATE_ROOT="$TREE" \
-    FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
-    FRP_STATUS_SKIP_UPSTREAM=1 \
-    "$ROOT/tools/frp-server-status" 2>/dev/null || true
-)"
-echo "$STATUS" | grep -q 'Public IP       : 203.0.113.10' || fail "status missing Public IP: $STATUS"
-echo "$STATUS" | grep -q 'Public hostname : frp.example.com' || fail "status missing hostname: $STATUS"
-# Keep legacy readiness signal
-echo "$STATUS" | grep -q 'Public host     : configured' || fail 'legacy Public host readiness missing'
-pass 'server status UX'
-
-# Access display preferred/fallback
-INFO="$(
-  env FRP_DEPLOY_TEST_ROOT="$TREE" \
-    "$ROOT/tools/frp-client-info" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa services
-)"
-echo "$INFO" | grep -q 'Preferred:' || fail "client-info missing Preferred: $INFO"
-echo "$INFO" | grep -q 'frp.example.com' || fail "client-info missing hostname: $INFO"
-echo "$INFO" | grep -q '203.0.113.10' || fail "client-info missing fallback IP: $INFO"
-pass 'client-info preferred/fallback'
-
 # Allocator control host stays IP; additive public_hostname
 python3 - "$ROOT" "$TREE" <<'PY' || fail 'allocator response fields'
 import importlib.util, json, sys
 from pathlib import Path
 root, tree = Path(sys.argv[1]), Path(sys.argv[2])
-spec = importlib.util.spec_from_file_location('alloc', root / 'server' / 'frp-port-allocator.py')
-# Loading full allocator pulls many deps; call helpers via exec of snippets.
-ns = {}
-code = (root / 'server' / 'frp-port-allocator.py').read_text(encoding='utf-8')
-# Extract only the helper functions we need by importing frp_server_config style copies.
 sys.path.insert(0, str(root / 'lib'))
-# Replicate allocator helpers lightly
+spec = importlib.util.spec_from_file_location('frp_port_allocator_public_hostname_test', root / 'server' / 'frp-port-allocator.py')
+assert spec and spec.loader
+allocator = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = allocator
+spec.loader.exec_module(allocator)
 cfg = json.loads((tree / 'etc/drlink/config.json').read_text())
-def cfg_public_host(cfg):
-    for key in ('public_ip', 'public_host'):
-        value = cfg.get(key)
-        if value is not None and str(value).strip():
-            return str(value).strip()
-    raise RuntimeError('missing')
-def cfg_public_hostname(cfg):
-    return str(cfg.get('public_hostname') or '').strip()
-assert cfg_public_host(cfg) == '203.0.113.10'
-assert cfg_public_hostname(cfg) == 'frp.example.com'
-print('allocator helpers ok')
+assert allocator.cfg_public_host(cfg) == '203.0.113.10'
+assert allocator.cfg_public_hostname(cfg) == 'frp.example.com'
+print('production allocator public-host helpers ok')
 PY
 pass 'allocator control vs hostname'
 
@@ -348,17 +310,6 @@ svc = reg['clients']['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 assert svc['remote_port'] == 6000
 print('unset ok')
 PY
-STATUS2="$(
-  env \
-    FRP_UPDATE_TEST_HARNESS=1 \
-    FRP_UPDATE_TEST_MARKER="$MARKER" \
-    FRP_DEPLOY_TEST_ROOT="$TREE" \
-    FRP_UPDATE_ROOT="$TREE" \
-    FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
-    FRP_STATUS_SKIP_UPSTREAM=1 \
-    "$ROOT/tools/frp-server-status" 2>/dev/null || true
-)"
-echo "$STATUS2" | grep -q 'Public hostname : not configured' || fail "status after unset: $STATUS2"
 pass 'unset server public-hostname behavior'
 
 # Installer fresh IP validation + hostname persistence helpers

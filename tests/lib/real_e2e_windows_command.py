@@ -20,7 +20,11 @@ from __future__ import annotations
 import base64
 import binascii
 import re
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import entry_command  # noqa: E402
 
 _PREFIX = r"powershell\.exe -NoProfile -ExecutionPolicy Bypass"
 _COMMAND = re.compile(_PREFIX + r" -Command '(.*)'\s*$")
@@ -43,7 +47,7 @@ def extract_encoded_command(text: str) -> str:
     # splitlines() already removes \r\n; strip stray \r/whitespace as well so a
     # CR from an SSH/PTY transport never ends up inside the script.
     lines = [line.strip() for line in text.splitlines()]
-    entry = [line for line in lines if re.fullmatch(r"iex\(curl\.exe -kfsS https://[^/\s]+/[A-Za-z0-9_-]{8}\|Out-String\)",line)]
+    entry = [line for line in lines if (entry_command.parse(line) or {}).get("platform") == "windows"]
     if len(entry)==1:
         return _encode(entry[0])
     if entry:

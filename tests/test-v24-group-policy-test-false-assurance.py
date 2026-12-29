@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from drlink_control_plane import ControlPlane
+import product_fixtures  # noqa: E402,F401
 import drlink_control_cli as cli
 import drlink_v24 as v24
 
@@ -86,6 +87,21 @@ class GroupPolicyTestFalseAssurance(unittest.TestCase):
         v24.set_service_group(
             self.plane, "web-or-ssh", members=["https", "ssh"], oneshot=True
         )
+
+    def test_remote_test_shows_a_disabled_service(self):
+        self._seed_remote_objects()
+        ask = ("test", "remote-access", "source", "src-a", "destination", "dst-a", "service", "ssh")
+        self.assertNotIn("Remote Service:", self._run(*ask)[1])
+        self.plane.upsert_client("a" * 32, label="HOST", hostname="HOST")
+        conn = self.plane.conn
+        conn.execute("INSERT INTO published_services(id,client_id,name,service_type,target_mode,target_host,target_port,public_port,"
+                     "enabled,created_at,updated_at) VALUES ('s1',?,'box','tcp','routed','198.51.100.10',22,20001,0,'t','t')", ("a" * 32,))
+        conn.execute("INSERT INTO remote_service_meta(service_id,status,service_object_id,destination_name) "
+                     "SELECT 's1','HEALTHY',id,'dst-a' FROM service_objects WHERE name='ssh'")
+        conn.commit()
+        text = self._run(*ask)[1]
+        self.assertIn("Effective Result:\n  ALLOW", text)
+        self.assertRegex(text, r"Remote Service:\n  box\n\nStatus:\n  DISABLED\n(.*\n)*Connectivity Result:\n  UNAVAILABLE")
 
     def test_remote_mixed_source_group_not_false_allow(self):
         self._seed_remote_objects()

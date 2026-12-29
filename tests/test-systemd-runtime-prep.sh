@@ -46,7 +46,10 @@ static_unit() {
   local unit="$1" base rw_line pre
   base="$(basename "$unit")"
   pre="$(grep -E '^ExecStartPre=' "$unit" || true)"
-  [[ "$pre" == *"/run/drlink"* ]] || return 0
+  # Only the shared /run/drlink itself: a unit's own RuntimeDirectory, such as
+  # /run/drlink-frps, is made writable by systemd and needs no ReadWritePaths.
+  local shared='/run/drlink(/|[^A-Za-z0-9_.-]|$)'
+  [[ "$pre" =~ $shared ]] || return 0
   grep -q '^ProtectSystem=strict$' "$unit" || fail "$base lost ProtectSystem=strict"
   grep -q '^NoNewPrivileges=true$' "$unit" || fail "$base lost NoNewPrivileges"
   rw_line="$(grep -E '^ReadWritePaths=' "$unit" || true)"
@@ -63,20 +66,38 @@ static_unit() {
 shopt -s nullglob
 units=("$ROOT"/server/*.service)
 [[ ${#units[@]} -gt 0 ]] || fail "no unit files"
-checked=0
+# The units that prepare the shared /run/drlink, by name: a unit that stops
+# preparing it, or a new one that starts to, must be decided here and not pass
+# by a count.
+expected="drlink-access.service drlink-allocator.service drlink-egress.service drlink-frontend.service drlink-tcp-egress.service"
+checked=""
 for unit in "${units[@]}"; do
-  if grep -q '/run/drlink' "$unit" && grep -q '^ProtectSystem=strict$' "$unit"; then
+  if grep -E '^ExecStartPre=' "$unit" | grep -qE '/run/drlink(/|[^A-Za-z0-9_.-]|$)'; then
     static_unit "$unit"
-    checked=$((checked + 1))
+    checked="${checked:+$checked }$(basename "$unit")"
   fi
 done
-[[ "$checked" -ge 9 ]] || fail "expected the hardened runtime-prep units, found $checked"
+[[ "$checked" == "$expected" ]] || fail "units that prepare /run/drlink: expected [$expected], found [$checked]"
 pass "STATIC_RUNTIME_PREP_COVERAGE"
 
 if [[ ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null 2>&1; then
   echo "SKIP live systemd runtime prep (systemd is not PID 1)"
   exit 0
 fi
+# The live proof creates and deletes a real OS account and installs a temporary system
+# unit, so it must never run on a shared host or on a host with Link installed. It runs on
+# a dedicated CI runner (GITHUB_ACTIONS=true) or a dedicated test host that is explicitly
+# marked with DRLINK_DEDICATED_TEST_HOST=1. Elsewhere it is reported as SKIP, never PASS.
+if [[ "${GITHUB_ACTIONS:-}" != "true" && "${DRLINK_DEDICATED_TEST_HOST:-}" != "1" ]]; then
+  echo "SKIP live systemd runtime prep (not a dedicated CI runner or test host; set DRLINK_DEDICATED_TEST_HOST=1 on one)"
+  exit 0
+fi
+for marker in /etc/drlink/config.json /usr/local/lib/drlink/frp_frontend.py; do
+  if [[ -e "$marker" ]]; then
+    echo "SKIP live systemd runtime prep (Link is installed on this host: $marker)"
+    exit 0
+  fi
+done
 if [[ "$(id -u)" -ne 0 ]] && ! sudo -n true >/dev/null 2>&1; then
   fail "systemd is available but passwordless root is required for the live prep proof"
 fi
@@ -92,6 +113,14 @@ LIVE_STARTED=1
 # directory modes in a synthetic root, and a synthetic root is not a complete installed
 # Server role, so the guard correctly refuses it ("detected uninstalled"/"unknown").
 # The guard itself is covered by tests/test-single-role-preflight.sh.
+#
+# The drlink-frontend ExecStartPre that runs the installed frp_frontend.py
+# (--recover-installed-web-before-start, --prepare-runtime) is removed for the same reason: it executes
+# /usr/local/lib/drlink/frp_frontend.py from a real Link installation and acts on that
+# installation's state. This proof must be hermetic, so a host without Link installed
+# (a CI runner) must pass and a host with Link installed must not have its installed
+# copy executed. The product unit file is unchanged and is still checked by
+# static_unit(); only the rendered temporary unit drops these lines.
 live_unit() {
   local src="$1" base rendered
   base="$(basename "$src" .service)"
@@ -99,11 +128,13 @@ live_unit() {
   sed \
     -e "s#/run/drlink#${RUN_PARENT}#g" \
     -e "s#^RuntimeDirectory=drlink/#RuntimeDirectory=${RUN_NAME}/#" \
+    -e "/^RuntimeDirectory=/s# drlink-# ${RUN_NAME}-#g" \
     -e "s#/var/log/drlink#${SERVICE_ROOT}/log/drlink#g" \
     -e "s#/var/lib/drlink#${SERVICE_ROOT}/lib/drlink#g" \
     -e "s#/etc/drlink#${SERVICE_ROOT}/etc/drlink#g" \
     -e "s#/etc/frp#${SERVICE_ROOT}/etc/frp#g" \
     -e "s#g=drlink-egress#g=${GROUP}#" \
+    -e "s#drlink-access:drlink-access#${GROUP}:${GROUP}#g" \
     -e "s#^User=.*#User=root#" \
     -e "s#^Group=.*#Group=root#" \
     -e 's#^Type=.*#Type=oneshot#' \
@@ -112,8 +143,15 @@ live_unit() {
     -e "s#^ExecStart=.*#ExecStart=/bin/sh ${PROOF}/check.sh#" \
     -e "s#/usr/local/lib/drlink/frp_doctor.py#${ROOT}/lib/frp_doctor.py#g" \
     -e '/^ExecStartPre=.*frp_doctor\.py --require-role/d' \
+    -e '/^ExecStartPre=.*frp_frontend\.py --recover-installed-web-before-start/d' \
+    -e '/^ExecStartPre=.*frp_frontend\.py --prepare-runtime/d' \
     -e "s#^ExecStartPre=/bin/sh -c '#ExecStartPre=/bin/sh -c 'set -eu; #" \
     "$src" >"$rendered"
+
+  # Hermeticity: no rendered ExecStartPre may execute a file from a real installation.
+  if grep -E '^(ExecStartPre|ExecStart)=.*/usr/local/lib/drlink/' "$rendered" >/dev/null; then
+    fail "$base rendered unit still executes an installed /usr/local/lib/drlink file"
+  fi
 
   sudo chown -R "$(id -u):$(id -g)" "$SERVICE_ROOT"
   mkdir -p \
@@ -121,6 +159,10 @@ live_unit() {
     "${SERVICE_ROOT}/lib/drlink/runtime" \
     "${SERVICE_ROOT}/etc/drlink" \
     "${SERVICE_ROOT}/etc/frp"
+  # No account of the product exists here, so nothing may name one.
+  if grep -E '^ExecStartPre=/bin/sh.*chown[^;]* drlink-[a-z]' "$rendered" >/dev/null; then
+    fail "$base prepares its directories for an account this proof does not render"
+  fi
   : >"${SERVICE_ROOT}/etc/drlink/config.json"
   : >"${SERVICE_ROOT}/lib/drlink/drlink.db"
   : >"${SERVICE_ROOT}/lib/drlink/drlink.db-wal"
@@ -154,9 +196,7 @@ EOF
   pass "LIVE_${base}"
 }
 
-for unit in "${units[@]}"; do
-  if grep -q '/run/drlink' "$unit" && grep -q '^ProtectSystem=strict$' "$unit"; then
-    live_unit "$unit"
-  fi
+for name in $expected; do
+  live_unit "$ROOT/server/$name"
 done
 pass "LIVE_RUNTIME_PREP"

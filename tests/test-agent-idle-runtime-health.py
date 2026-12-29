@@ -67,6 +67,23 @@ class AgentIdleRuntimeHealth(unittest.TestCase):
         self.assertIn("no enabled relay services", result["detail"])
         self.assertEqual(self.diagnostic(), doctor.PASS)
 
+    def test_an_agent_that_the_server_no_longer_knows_is_not_called_connected(self):
+        import drlink_mgmt_sync as mgmt
+
+        def request(answer):
+            return patch.object(mgmt, "_request_json", side_effect=answer)
+
+        def refuse(*_args, **_kwargs):
+            mgmt._raise_http_auth_error(401, "unknown client identity")
+        for answer, accepted in ((refuse, False), ([{"epoch": 1}], True), (OSError("no route"), None)):
+            with patch.object(mgmt, "resolve_mgmt_base_url", return_value="https://203.0.113.10"), request(answer):
+                self.assertIs(mgmt.server_accepts_agent(self.root), accepted)
+        with patch.dict(os.environ, {"DRLINK_SERVER_REACHABLE": "1"}), \
+                patch.object(mgmt, "server_accepts_agent", return_value=False):
+            shown = self.plane.format_status()
+        self.assertIn("Server          : Refused", shown)
+        self.assertIn("drlink system uninstall", shown)
+
     def test_disabled_inventory_is_expected_idle(self):
         self.desired(enabled=0)
         self.state["services"]["rs-http"] = {"enabled": False}

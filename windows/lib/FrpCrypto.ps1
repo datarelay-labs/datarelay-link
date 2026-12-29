@@ -8,10 +8,40 @@ $script:FrpCryptoTypeReady = $false
 
 function Initialize-FrpCryptoTypes {
     if ($script:FrpCryptoTypeReady) { return }
-    if ([type]::GetType('FrpCryptoNative')) {
+    if ('FrpCryptoNative' -as [type]) {
         $script:FrpCryptoTypeReady = $true
         return
     }
+
+    # PKCS#10 for the Agent's web connection. The Server signs the key and gives the name.
+    $csrMethods = @'
+    static byte[] DerJoin(params byte[][] items)
+    {
+        using (MemoryStream ms = new MemoryStream())
+        {
+            foreach (byte[] item in items) ms.Write(item, 0, item.Length);
+            return ms.ToArray();
+        }
+    }
+    static byte[] Der(byte tag, byte[] body)
+    {
+        byte[] length = body.Length < 128 ? new byte[]{(byte)body.Length} :
+            body.Length < 256 ? new byte[]{0x81,(byte)body.Length} :
+            new byte[]{0x82,(byte)(body.Length >> 8),(byte)body.Length};
+        return DerJoin(new byte[]{tag}, length, body);
+    }
+    public static string AgentCsr(string privatePem)
+    {
+        byte[] name = Der(0x30, Der(0x31, Der(0x30, DerJoin(new byte[]{0x06,0x03,0x55,0x04,0x03},
+            Der(0x0c, Encoding.ASCII.GetBytes("drlink-agent"))))));
+        byte[] info = Der(0x30, DerJoin(new byte[]{0x02,0x01,0x00}, name,
+            PemToBytes(ExportPublicKeyPemFromPem(privatePem)), new byte[]{0xa0,0x00}));
+        byte[] signature = Convert.FromBase64String(SignMessageDerBase64(privatePem, info));
+        return ToPem("CERTIFICATE REQUEST", Der(0x30, DerJoin(info,
+            new byte[]{0x30,0x0a,0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x02},
+            Der(0x03, DerJoin(new byte[]{0}, signature)))));
+    }
+'@
 
     $modern = @'
 using System;
@@ -34,6 +64,8 @@ public static class FrpCryptoNative
     }
 
     public static string PrivateKeyToPem(byte[] pkcs8) { return ToPem("PRIVATE KEY", pkcs8); }
+
+    // CSR_METHODS
 
     public static string ExportPublicKeyPemFromPkcs8(byte[] pkcs8)
     {
@@ -268,11 +300,11 @@ public static class FrpCryptoNative
 '@
 
     try {
-        Add-Type -TypeDefinition $modern -Language CSharp -ErrorAction Stop | Out-Null
+        Add-Type -TypeDefinition ($modern.Replace("    // CSR_METHODS",$csrMethods)) -Language CSharp -ErrorAction Stop | Out-Null
         $script:FrpCryptoTypeReady = $true
         return
     } catch {
-        if ($_.Exception.Message -match 'FrpCryptoNative|already exists') {
+        if ('FrpCryptoNative' -as [type]) {
             $script:FrpCryptoTypeReady = $true
             return
         }
@@ -310,6 +342,8 @@ public static class FrpCryptoNative
     }
 
     public static string PrivateKeyToPem(byte[] pkcs8) { return ToPem("PRIVATE KEY", pkcs8); }
+
+    // CSR_METHODS
 
     public static string ExportPublicKeyPemFromPkcs8(byte[] pkcs8)
     {
@@ -603,10 +637,10 @@ public static class FrpCryptoNative
 '@
 
     try {
-        Add-Type -TypeDefinition $legacy -Language CSharp -ReferencedAssemblies @('System.Core') -ErrorAction Stop | Out-Null
+        Add-Type -TypeDefinition ($legacy.Replace("    // CSR_METHODS",$csrMethods)) -Language CSharp -ReferencedAssemblies @('System.Core') -ErrorAction Stop | Out-Null
         $script:FrpCryptoTypeReady = $true
     } catch {
-        if ($_.Exception.Message -match 'FrpCryptoNative|already exists') {
+        if ('FrpCryptoNative' -as [type]) {
             $script:FrpCryptoTypeReady = $true
             return
         }

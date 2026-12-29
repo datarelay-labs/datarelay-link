@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import itertools
 import sys
 import tempfile
 import unittest
@@ -43,6 +44,48 @@ class _Stop:
 
     def set(self):
         self.rounds = 0
+
+
+class UnapprovedAgentTests(unittest.TestCase):
+    """Most Agents never get an execution approval: they have nothing to claim."""
+
+    def rounds(self, approvals, seconds=2.0, fail=()):
+        """One claim attempt per approval, ``seconds`` apart; what the Server was told."""
+        import drlink_mgmt_sync as mgmt
+        import drlink_v24_runtime as runtime
+
+        told, clock = [], [1000.0]
+
+        def claim(**kw):
+            told.append((round(clock[0] - 1000), kw["execution"]["profile"]))
+            if len(told) in fail:
+                raise OSError("Server is away")
+            state = "not_ready" if kw["execution"]["profile"] is None else "file_ready"
+            return {"execution": {"version": 1, "state": state}, "jobs": []}
+
+        loop = agent.AgentLoop("http://x", "tok", agent_root="/nonexistent", wait_ms=25000)
+        with mock.patch.object(runtime, "load_client_state", return_value={"execution_identity": None}), \
+             mock.patch.object(runtime, "load_approved_agent_execution", side_effect=list(approvals)), \
+             mock.patch.object(mgmt, "claim_ai_jobs_on_server", side_effect=claim), \
+             mock.patch.object(agent.time, "monotonic", side_effect=lambda: clock[0]):
+            for _ in approvals:
+                try:
+                    self.assertEqual(loop._claim(), [])
+                except OSError:
+                    pass
+                clock[0] += seconds
+        return told
+
+    def test_server_is_told_once_a_minute_not_every_two_seconds(self):
+        self.assertEqual([at for at, _ in self.rounds([None] * 61)], [0, 60, 120])
+
+    def test_a_change_of_the_approval_is_told_at_once(self):
+        given = {"accounts": []}
+        self.assertEqual(self.rounds([None, None, given, None, None]),
+                         [(0, None), (4, given), (6, None)])
+
+    def test_a_report_that_failed_is_repeated(self):
+        self.assertEqual([at for at, _ in self.rounds([None] * 5, fail=(1, 2))], [0, 2, 4])
 
 
 class AgentHeldClaimTests(unittest.TestCase):
@@ -94,6 +137,69 @@ class AgentHeldClaimTests(unittest.TestCase):
         # Without a hold the old idle poll applies.
         self.assertEqual(plain._next_delay(0, False, 0.02), agent.AI_AGENT_IDLE_POLL_SECONDS)
 
+    def test_a_busy_server_is_asked_again_soon_and_later_each_time(self):
+        import drlink_mgmt_sync as mgmt
+        stop = _Stop(rounds=8)
+        loop = agent.AgentLoop("http://x", "tok", stop_event=stop, wait_ms=25000)
+        with mock.patch.object(loop, "run_once", side_effect=mgmt.MgmtUnavailableError("busy")):
+            loop.run()
+        first, idle = agent.AI_AGENT_REFUSED_FIRST_SECONDS, agent.AI_AGENT_IDLE_POLL_SECONDS
+        for turn, waited in enumerate(stop.waits):
+            longest = min(idle, first * 2 ** turn)
+            self.assertGreaterEqual(waited, longest / 2)
+            self.assertLessEqual(waited, longest)
+        self.assertLessEqual(sum(stop.waits[:3]), 0.7)
+
+    def test_agents_refused_together_do_not_return_together(self):
+        import drlink_mgmt_sync as mgmt
+        waits = set()
+        for _ in range(20):
+            stop = _Stop(rounds=1)
+            loop = agent.AgentLoop("http://x", "tok", stop_event=stop, wait_ms=25000)
+            with mock.patch.object(loop, "run_once", side_effect=mgmt.MgmtUnavailableError("busy")):
+                loop.run()
+            waits.update(stop.waits)
+        self.assertGreater(len(waits), 10)
+
+    def test_a_claim_that_was_served_ends_the_short_pauses(self):
+        import drlink_mgmt_sync as mgmt
+        busy = mgmt.MgmtUnavailableError("busy")
+        stop = _Stop(rounds=5)
+        loop = agent.AgentLoop("http://x", "tok", stop_event=stop, wait_ms=25000)
+        with mock.patch.object(loop, "run_once", side_effect=[busy, busy, 0, busy, RuntimeError("lost"), 0]):
+            loop.run()
+        first, idle = agent.AI_AGENT_REFUSED_FIRST_SECONDS, agent.AI_AGENT_IDLE_POLL_SECONDS
+        self.assertEqual(stop.waits[2], idle)
+        self.assertLessEqual(stop.waits[3], first)
+        self.assertEqual(stop.waits[4], idle)
+
+    def test_a_connection_closed_without_an_answer_counts_as_busy(self):
+        """A Server at its connection limit closes the next connection; the claim must not wait for seconds."""
+        import socket
+        import threading
+        import drlink_mgmt_sync as mgmt
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(4)
+
+            def close_all():
+                while True:
+                    try:
+                        server.accept()[0].close()
+                    except OSError:
+                        return
+            threading.Thread(target=close_all, daemon=True).start()
+            url = "http://127.0.0.1:%d/v1/ai-jobs/claim" % server.getsockname()[1]
+            with mock.patch.object(mgmt, "_sign_request_headers", return_value={}), \
+                    mock.patch.object(mgmt, "_customer_proxy_for_management", return_value=None):
+                with self.assertRaises(mgmt.MgmtAmbiguousWriteError) as closed:
+                    mgmt._request_json("POST", url, {"limit": 1})
+            server.shutdown(socket.SHUT_RDWR)
+        self.assertTrue(agent.AgentLoop._refused_as_busy(closed.exception))
+        # An answer that arrived and is wrong is no overload.
+        self.assertFalse(agent.AgentLoop._refused_as_busy(mgmt.MgmtAmbiguousWriteError("not authenticated")))
+        self.assertFalse(agent.AgentLoop._refused_as_busy(mgmt.MgmtAuthError("rejected")))
+
     def test_run_never_spins_on_fast_empty_claims(self):
         stop = _Stop(rounds=3)
         loop = agent.AgentLoop("http://x", "tok", stop_event=stop, wait_ms=25000)
@@ -104,7 +210,8 @@ class AgentHeldClaimTests(unittest.TestCase):
     def test_run_asks_again_at_once_after_a_full_hold(self):
         stop = _Stop(rounds=2)
         loop = agent.AgentLoop("http://x", "tok", stop_event=stop, wait_ms=25000)
-        clock = iter([0.0, 25.0, 25.0, 50.0, 50.0, 75.0])
+        # Later monotonic() reads (shutdown join deadline) must not exhaust the script.
+        clock = itertools.chain([0.0, 25.0, 25.0, 50.0, 50.0, 75.0], itertools.repeat(75.0))
         with mock.patch.object(agent, "_agent_post", return_value={"jobs": []}), \
                 mock.patch.object(agent.time, "monotonic", side_effect=lambda: next(clock)):
             # Two full holds: no waiting between claims, so the stop stub is

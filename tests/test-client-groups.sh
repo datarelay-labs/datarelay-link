@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
 # P3.1 only: manual group CRUD, membership, persistence, doctor, and CLI.
 set -euo pipefail
+# Reads all of its input: "grep -q" leaves at the first match, and the command before it then fails on a closed pipe.
+has() { [[ "$(grep -c "$@")" -gt 0 ]]; }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
+fail() { echo "FAIL: $1" >&2; exit 1; }
+# refused REASON COMMAND...: it must fail, and for that reason.
+refused() {
+  local reason="$1"
+  shift
+  if "$@" >"$WORKDIR/refused.out" 2>&1; then fail "accepted: $*"; fi
+  grep -q -- "$reason" "$WORKDIR/refused.out" || fail "refused for another reason: $* ($(cat "$WORKDIR/refused.out"))"
+}
 TREE="$WORKDIR/tree"
 mkdir -p "$TREE/etc/drlink" "$TREE/var/lib/drlink" "$TREE/var/log/drlink"
 export FRP_DEPLOY_TEST_ROOT="$TREE"
@@ -48,11 +58,11 @@ print(next(gid for gid, g in s['groups'].items() if g['name'] == 'customer-acme'
 PY
 )"
 [[ "$GID" =~ ^grp_[0-9a-f]{8}$ ]]
-! "$GSET" create customer-acme
-! "$GSET" create all
-! "$GSET" create 'bad name!'
-"$GROUP_TOOL" | grep -q customer-acme
-"$GROUP_TOOL" "${GID:0:8}" | grep -q 'ACME systems'
+refused 'already exists' "$GSET" create customer-acme
+refused 'reserved' "$GSET" create all
+refused 'must start with an alphanumeric' "$GSET" create 'bad name!'
+"$GROUP_TOOL" | has customer-acme
+"$GROUP_TOOL" "${GID:0:8}" | has 'ACME systems'
 
 "$GSET" set "$GID" description 'ACME Korea systems'
 "$GSET" set customer-acme name acme-korea
@@ -60,15 +70,14 @@ PY
 "$GSET" add-member aaaaaaaa pilot
 "$GSET" add-member aaaaaaaa seoul
 "$GSET" add-member bbbbbbbb acme-korea
-"$GSET" add-member aaaaaaaa acme-korea | grep -qi already
-"$ROOT/tools/frp-client-info" aaaaaaaa groups | grep -q acme-korea
-"$ROOT/tools/frp-clients" --group acme-korea >"$WORKDIR/filter"
+"$GSET" add-member aaaaaaaa acme-korea | has -i already
+"$ROOT/tools/frp-groups" acme-korea >"$WORKDIR/filter"
 grep -q aaaaaaaa "$WORKDIR/filter"
 grep -q bbbbbbbb "$WORKDIR/filter"
-! grep -q cccccccc "$WORKDIR/filter"
+! grep -q cccccccc "$WORKDIR/filter" || fail "the group lists a Managed Host that is not a member"
 
 "$GSET" remove-member aaaaaaaa pilot
-"$GSET" remove-member aaaaaaaa pilot | grep -qi 'not in group'
+"$GSET" remove-member aaaaaaaa pilot | has -i 'not in group'
 
 # --- F33: destructive group delete confirmation -------------------------
 cat >"$WORKDIR/pty-answer.py" <<'PY'
@@ -143,7 +152,7 @@ done
 python3 "$WORKDIR/pty-answer.py" 'y' "$GSET" delete seoul >"$WORKDIR/del-yes.out" 2>&1
 grep -q 'Delete Managed Host Group "seoul" from 1 Managed Host(s)? \[y/N\]' "$WORKDIR/del-yes.out"
 grep -q 'Deleted Managed Host Group' "$WORKDIR/del-yes.out"
-! group_exists seoul
+! group_exists seoul || fail "the deleted group seoul remains"
 python3 - "$REG" <<'PY'
 import json, sys
 state = json.load(open(sys.argv[1]))
@@ -155,8 +164,55 @@ assert not any(g.get('name') == 'seoul' for g in state['groups'].values())
 PY
 
 # --yes deletes non-interactively.
-"$GSET" delete pilot --yes </dev/null | grep -q 'Deleted Managed Host Group'
-! group_exists pilot
+"$GSET" delete pilot --yes </dev/null | has 'Deleted Managed Host Group'
+! group_exists pilot || fail "the deleted group pilot remains"
+
+# An AI Access Rule covers the group: what is added is the host and the rules
+# that the question named, not what their names mean when the answer comes.
+"$GSET" create watched
+python3 - "$ROOT/tools/frp-group-set" "$REG" "$TREE/var/lib/drlink/drlink.db" <<'PY'
+import contextlib, importlib.util, io, json, sqlite3, sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from unittest import mock
+tool, reg, db = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+loader = SourceFileLoader('frp_group_set', tool)
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader('frp_group_set', loader))
+loader.exec_module(module)
+A, B = 'aaaaaaaa11111111aaaaaaaa11111111', 'bbbbbbbb22222222bbbbbbbb22222222'
+gid = next(g for g, v in json.loads(reg.read_text())['groups'].items() if v['name'] == 'watched')
+conn = sqlite3.connect(db)
+conn.execute('CREATE TABLE ai_policy_rules (name, enabled, destination_ref_kind, destination_ref_id)')
+def rule(name, enabled=1):
+    conn.execute("INSERT INTO ai_policy_rules VALUES (?,?,'managed-host-group',?)", (name, enabled, gid))
+    conn.commit()
+rule('assistant')
+def rename_hosts():
+    state = json.loads(reg.read_text())
+    state['clients'][A]['label'], state['clients'][B]['label'] = 'was-acme', 'acme-gw'
+    reg.write_text(json.dumps(state))
+def add(meanwhile):
+    def answer(_prompt):
+        meanwhile()
+        return 'y'
+    out = io.StringIO()
+    with mock.patch('builtins.input', answer), mock.patch.object(sys.stdin, 'isatty', lambda: True), \
+            contextlib.redirect_stdout(out):
+        try:
+            module.main()
+            return ''
+        except SystemExit as stop:
+            return str(stop.code or '')
+members = lambda: {m for m, c in json.loads(reg.read_text())['clients'].items() if gid in (c.get('group_ids') or [])}
+sys.argv = ['frp-group-set', 'add-member', 'acme-gw', 'watched']
+assert 'changed while waiting' in add(lambda: rule('second')), 'a new rule was not noticed'
+assert members() == set(), members()
+assert add(rename_hosts) == '', 'the reviewed host was refused'
+assert members() == {A}, 'another host than the reviewed one was added: %s' % members()
+conn.execute('DROP TABLE ai_policy_rules')
+conn.commit()
+PY
+rm -f "$TREE/var/lib/drlink/drlink.db"     # only the stand-in of this case
 
 python3 - "$REG" "$GID" <<'PY'
 import json, sys
@@ -206,13 +262,11 @@ from pathlib import Path
 repo, reg = Path(sys.argv[1]), Path(sys.argv[2])
 state = json.loads(reg.read_text())
 
-
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, str(path))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
 
 alloc = load('frp_port_allocator', repo / 'server' / 'frp-port-allocator.py')
 try:
@@ -234,13 +288,12 @@ print('f30-ok')
 PY
 
 # Group tooling refuses to read or mutate a registry with dangling references.
-! "$GROUP_TOOL" >/dev/null 2>&1
-! "$GSET" create another-group >/dev/null 2>&1
+refused 'grp_00000000' "$GROUP_TOOL"
+refused 'grp_00000000' "$GSET" create another-group
 cp "$WORKDIR/good" "$REG"
 
-"$CTL" show managed-host-groups | grep -q acme-korea
-"$CTL" show managed-host-group acme-korea | grep -q "$GID"
-"$ROOT/tools/frp-clients" | grep -q aaaaaaaa
+"$CTL" show managed-host-groups | has acme-korea
+"$CTL" show managed-host-group acme-korea | has "$GID"
 "$CTL" set managed-host-group safe-group
 "$CTL" set managed-host-group safe-group description 'literal $HOME `id` ; text'
 "$CTL" set managed-host-group safe-group name safer-group
@@ -261,7 +314,7 @@ audit_invalid_rc=$?
 set -e
 [[ "$audit_invalid_rc" -ne 0 ]] || { echo "FAIL: unknown audit filter must fail" >&2; exit 1; }
 grep -q 'system audit managed-host <HOST>' "$WORKDIR/audit-invalid.out"
-! grep -q 'system audit client <CLIENT>' "$WORKDIR/audit-invalid.out"
+! grep -q 'system audit client <CLIENT>' "$WORKDIR/audit-invalid.out" || fail "the refusal teaches the retired audit syntax"
 # Bare Managed Host unset remains retirement, while the group form is membership-only.
 python3 - "$ROOT/lib/frp_ctl_grammar.py" <<'PY'
 import importlib.util, sys

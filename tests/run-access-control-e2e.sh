@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Current v2.4 Remote Access real E2E.
-# Proves policy explain + actual allow/deny + live rule update, then restores the pre-run ConfigurationBundle.
+# Proves policy explain + actual allow/deny + live rule update, then returns to the configuration revision before the run.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/tests/lib/access-control-e2e.sh"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new)
 SERVER="${FRP_E2E_SERVER_ALIAS:-frp-e2e-server}"
 CLIENT_HOST="${FRP_ACCESS_E2E_CLIENT:-${FRP_E2E_CLIENT_ALIAS:-frp-e2e-client}}"
@@ -19,7 +20,6 @@ blocker(){ echo "ENVIRONMENT_BLOCKER $1" >&2; echo "TARGETED_REAL_E2E=ENVIRONMEN
 sshx(){ local h="$1"; shift; ssh "${SSH_OPTS[@]}" "$h" "$@"; }
 sshx_confirm_yes(){ local h="$1"; shift; printf 'y\n' | ssh -tt "${SSH_OPTS[@]}" "$h" "$@"; }
 
-PRE="/tmp/drlink-remote-access-pre-$RUN_ID.yaml"
 SRC_A="e2e-ra-a-${RUN_ID: -6}"
 SRC_B="e2e-ra-b-${RUN_ID: -6}"
 RULE="e2e-ra-${RUN_ID: -6}"
@@ -29,14 +29,7 @@ restore(){
   if [[ "$RESTORE_ARMED" != "1" ]]; then
     return 0
   fi
-  if ! sshx_confirm_yes "$SERVER" "sudo drlink system apply configuration '$PRE'" >"$OUT_DIR/restore-pre-run.log" 2>&1; then
-    echo "RESTORE_FAILED: pre-run ConfigurationBundle remains at $PRE" >&2
-    return 1
-  fi
-  if ! sshx "$SERVER" "sudo rm -f '$PRE'" >>"$OUT_DIR/restore-pre-run.log" 2>&1; then
-    echo "RESTORE_CLEANUP_FAILED: restored configuration but could not remove $PRE" >&2
-    return 1
-  fi
+  access_control_restore "$SERVER" "$OUT_DIR" "$RUN_ID" || return 1
   RESTORE_ARMED=0
   return 0
 }
@@ -88,11 +81,11 @@ sys.exit(0 if data.startswith(b'SSH-') else 1)
 PY"
 }
 
-sshx "$SERVER" "sudo drlink system export configuration '$PRE'" >/dev/null || blocker "cannot export pre-run configuration"
+access_control_capture "$SERVER" "$OUT_DIR" "$RUN_ID" || blocker "cannot capture the Remote Access policy before the run"
 RESTORE_ARMED=1
 
 # Establish an isolated deny-by-default Remote Access policy for this test.
-printf 'y\n' | sshx "$SERVER" "sudo drlink unset remote-access policy" >/dev/null 2>&1 || true
+sshx_confirm_yes "$SERVER" "sudo drlink unset remote-access policy" >/dev/null 2>&1 || true
 sshx "$SERVER" "sudo drlink set network-object '$SRC_A' type ip value '$SOURCE_A_IP'"
 sshx "$SERVER" "sudo drlink set network-object '$SRC_B' type ip value '$SOURCE_B_IP'"
 sshx "$SERVER" "sudo drlink set remote-access '$RULE' mode whitelist source '$SRC_A' destination '$HOST_NAME' service '$SERVICE_OBJECT' enabled"
@@ -104,7 +97,7 @@ if probe "$SOURCE_B_HOST"; then fail "B actual traffic unexpectedly allowed"; fi
 pass "REMOTE_ACCESS_ALLOW_DENY"
 
 # Live policy update: move the same rule from A to B and verify traffic flips.
-sshx "$SERVER" "sudo drlink set remote-access '$RULE' source '$SRC_B' enabled"
+sshx_confirm_yes "$SERVER" "sudo drlink set remote-access '$RULE' source '$SRC_B' enabled"
 sshx "$SERVER" "sudo drlink test remote-access source '$SRC_A' destination '$HOST_NAME' service '$SERVICE_OBJECT'" | grep -q 'Effective Result.*DENY' || fail "A explain did not flip to DENY"
 sshx "$SERVER" "sudo drlink test remote-access source '$SRC_B' destination '$HOST_NAME' service '$SERVICE_OBJECT'" | grep -q 'Effective Result.*ALLOW' || fail "B explain did not flip to ALLOW"
 if probe "$SOURCE_A_HOST"; then fail "A actual traffic still allowed after live update"; fi

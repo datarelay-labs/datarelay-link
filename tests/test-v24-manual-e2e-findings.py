@@ -30,6 +30,8 @@ from drlink_v24_wizard import (  # noqa: E402
     run_service_object_wizard,
     set_wizard_io,
 )
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
+import entry_command  # noqa: E402
 
 
 class PublicEndpointHostTests(unittest.TestCase):
@@ -87,12 +89,11 @@ class WizardWrongInputTests(unittest.TestCase):
 class ZeroTouchCommandSecurityTests(unittest.TestCase):
     def test_entry_command_public_and_private_share_fields(self):
         for host in ("remote.xdr.ooo","203.0.113.10:6099"):
-            self.assertEqual(zt.render_entry_command(host,"A3xK9mP2","linux"),
-                             "curl -kfsS https://"+host+"/A3xK9mP2|sudo bash")
-            self.assertEqual(zt.render_entry_command(host,"A3xK9mP2","windows"),
-                             "iex(curl.exe -kfsS https://"+host+"/A3xK9mP2|Out-String)")
+            for platform in ("linux","macos","windows"):
+                fields=entry_command.parse(zt.render_entry_command(host,"A3xK9mP2",platform,digest="0"*64))
+                self.assertEqual((fields["authority"],fields["locator"],fields["platform"]),(host,"A3xK9mP2",platform))
         with self.assertRaises(ValueError):
-            zt.render_entry_command("remote.xdr.ooo","A"*22,"linux")
+            zt.render_entry_command("remote.xdr.ooo","A"*22,"linux",digest="0"*64)
 
     def test_manual_install_pins_ca_before_installer_fetch(self):
         installer = "https://203.0.113.10:6099/artifacts/agent/bootstrap-client.sh"
@@ -111,16 +112,15 @@ class ZeroTouchCommandSecurityTests(unittest.TestCase):
         self.assertIn("FRP_ALLOCATOR_CA_SHA256", cmd)
 
     def test_short_url_bootstrap_script_keeps_checksum_gate(self):
-        ticket = "bt1." + ("e" * 16) + "." + ("f" * 64)
         script = zt.render_short_url_bootstrap_script(
             "https://203.0.113.10:6099/enroll",
             "ab" * 32,
-            ticket,
             "https://example.test/dist/bootstrap-client.sh",
+            entry_locator="A3xK9mP2", ca_pem="public CA",
         )
         self.assertIn("SHA256", script)
         self.assertIn("mismatch", script)
-        self.assertIn("FRP_BOOTSTRAP_TICKET=", script)
+        self.assertIn("FRP_BOOTSTRAP_LOCATOR=", script)
         self.assertNotIn("zt1.", script)
 
 
@@ -340,8 +340,8 @@ class DoctorPresentationTests(unittest.TestCase):
             release_channel = "development"
             source_ref = "c2d1792dd5f75a1a69b56ae749633262eff2f4e5"
             source_head = "c2d1792dd5f75a1a69b56ae749633262eff2f4e5"
-            frp_version = "0.71.0"
-            pinned_frp = "0.71.0"
+            frp_version = "0.72.1"
+            pinned_frp = "0.72.1"
             bundle_sha256 = "not applicable"
             display = {}
             checks = [
@@ -386,29 +386,94 @@ class RoleLabelTests(unittest.TestCase):
         self.assertEqual(v24.role_label("agent"), "Agent Host")
 
 
+def run_bash(script, **env):
+    return subprocess.run(["bash", "-c", script], cwd=ROOT, env={**os.environ, **env}, text=True,
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+
+
 class BootstrapProgressTests(unittest.TestCase):
-    def test_build_bundles_emits_progress_echo(self):
-        src = (ROOT / "scripts" / "build-bundles.py").read_text(encoding="utf-8")
-        self.assertIn('Downloading qualified Data Relay Link installer', src)
-        self.assertIn('Installing Data Relay Link Server', src)
-        self.assertIn('Installing Data Relay Link Agent Host', src)
+    def test_shipped_installers_say_what_they_do_before_the_long_steps(self):
+        # Wording only: tests/test-server-online-bootstrap.py runs these scripts.
+        for name, progress in (("bootstrap-server.sh", "Downloading qualified Data Relay Link installer"),
+                               ("bootstrap-server.sh", "Installing Data Relay Link Server..."),
+                               ("bootstrap-client.sh", "Installing Data Relay Link Agent Host...")):
+            text = (ROOT / "dist" / name).read_bytes().decode("utf-8", "replace")
+            self.assertRegex(text, r'(?m)^\s*echo "%s' % re.escape(progress), name)
 
 
 class InstallerPromptContractTests(unittest.TestCase):
-    def test_prompt_uses_readline_dash_e(self):
-        src = (ROOT / "install-server.sh").read_text(encoding="utf-8")
-        self.assertIn("read -e -r -p", src)
-        self.assertIn("Public DNS hostname: not configured", src)
-        self.assertIn("Public URL identity", src)
+    """The settings dialog of the installer itself, with a person's answers instead of a terminal.
+    tests/test-installer-dns-prompt-pty.sh runs its prompt function on a real one."""
+
+    def settings(self, **answers):
+        tmp = tempfile.mkdtemp(prefix="drlink-installer-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        given = "".join("  %s) value=%s ;;\n" % (key.replace("_", "*"), value) for key, value in answers.items())
+        done = run_bash("""
+source ./install-server.sh
+frp_has_tty() { :; }
+prompt() {
+  local value="$2"
+  [[ -z "${!3:-}" ]] || return 0
+  case "$1" in
+%s  esac
+  printf -v "$3" '%%s' "$value"
+}
+resolve_server_settings
+echo "HOSTNAME=[$FRP_PUBLIC_HOSTNAME] ENROLLMENT=[$FRP_ENROLLMENT_PUBLIC_HOST] URL=[$FRP_ALLOCATOR_PUBLIC_URL]"
+""" % given, FRP_SERVER_TEST_ROOT=tmp, FRP_PUBLIC_IP="203.0.113.10", FRP_SKIP_SYSTEMD="1")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done.stdout
+
+    def test_without_a_name_everything_uses_the_address(self):
+        text = self.settings()
+        self.assertIn("Public DNS hostname: not configured", text)
+        self.assertNotIn("Public URL identity", text)
+        self.assertRegex(text, r"HOSTNAME=\[\] ENROLLMENT=\[203\.0\.113\.10\] URL=\[https://203\.0\.113\.10:6099/enroll\]")
+
+    def test_with_a_name_the_answer_decides_the_enrollment_address(self):
+        for choice, host in (("1", "203.0.113.10"), ("2", "remote.example.com")):
+            with self.subTest(choice=choice):
+                text = self.settings(Public_DNS_="remote.example.com", Select_1_or_2=choice)
+                self.assertIn("Public URL identity", text)
+                self.assertRegex(text, r"ENROLLMENT=\[%s\] URL=\[https://%s[:/]" % (host, host))
+
+    def test_the_dialog_calls_the_ports_what_the_product_calls_them(self):
+        text = self.settings()
+        self.assertIn("\nRemote Service Ports\n", text)
+        self.assertNotIn("Published Service", text)
 
 
 class UninstallReplExitTests(unittest.TestCase):
-    def test_repl_exits_on_code_75(self):
-        src = (ROOT / "lib" / "frp_ctl_repl.py").read_text(encoding="utf-8")
-        self.assertIn("proc.returncode == 75", src)
-        ctl = (ROOT / "tools" / "frpctl").read_text(encoding="utf-8")
-        self.assertIn("return 75", ctl)
-        self.assertIn("Exiting Data Relay Link.", ctl)
+    def test_repl_ends_when_the_product_was_removed_and_only_then(self):
+        import frp_ctl_repl as repl
+
+        tmp = Path(tempfile.mkdtemp(prefix="drlink-repl-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        backend, log = tmp / "frpctl", tmp / "log"
+        backend.write_text('#!/bin/sh\necho "$*" >> "%s"\ncase "$*" in "system uninstall") exit 75;; esac\nexit 1\n' % log)
+        backend.chmod(0o755)
+        typed = ["show status", "system uninstall", "show agent"]
+        with mock.patch("builtins.input", side_effect=typed), mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertEqual(repl.run_repl(str(backend), {"role": "client"}), 0)
+        self.assertEqual(log.read_text().splitlines(), typed[:2])
+
+    def test_uninstall_answers_75_only_inside_the_repl_and_only_when_it_worked(self):
+        for flow in ("frpctl_server_uninstall_flow", "frpctl_client_uninstall_flow"):
+            for repl, result, code in (("1", "0", 75), ("", "0", 0), ("1", "4", 4)):
+                with self.subTest(flow=flow, repl=repl, result=result):
+                    done = run_bash("""
+source ./tools/frpctl
+frpctl_find_uninstaller() { echo /nonexistent; }
+frpctl_run_uninstaller() { return %s; }
+frpctl_is_client() { return 1; }
+_frpctl_pt=(--yes)
+rc=0
+%s || rc=$?
+echo "rc=$rc"
+""" % (result, flow), FRP_CTL_SOURCED="1", FRP_CTL_REPL=repl)
+                    self.assertTrue(done.stdout.endswith("rc=%d\n" % code), done.stdout + done.stderr)
+                    self.assertEqual("Exiting Data Relay Link." in done.stdout, result == "0")
 
 
 class DoctorRemediationParseTests(unittest.TestCase):
@@ -448,30 +513,57 @@ class SshUsernameOptionalTests(unittest.TestCase):
             }
         )
         self.assertNotIn("ssh_user", got)
-        text = (ROOT / "server" / "frp-port-allocator.py").read_text(encoding="utf-8")
-        self.assertNotIn("if spec['preset'] == 'ssh':", text)
-        self.assertIn("if 'ssh_user' in raw:", text)
+        with self.assertRaisesRegex(ValueError, "ssh_user is not supported"):
+            mod.normalize_service({"id": "ssh", "name": "SSH", "protocol": "tcp", "preset": "ssh",
+                                   "local_ip": "127.0.0.1", "local_port": 22, "ssh_user": "root"})
 
     def test_access_info_uses_username_placeholder(self):
-        src = (ROOT / "lib" / "frp-client-common.sh").read_text(encoding="utf-8")
-        self.assertIn("user = '<username>'", src)
-        self.assertNotIn("SSH user (required)", src)
-        self.assertNotIn("SSH user (required)", src)
+        tmp = Path(tempfile.mkdtemp(prefix="drlink-access-info-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "services.json").write_text(json.dumps({"hostname": "agent-1", "services": {"ssh": {
+            "id": "ssh", "name": "SSH", "preset": "ssh", "local_ip": "127.0.0.1", "local_port": 22,
+            "remote_port": 6001, "enabled": True}}}))
+        done = run_bash('source ./lib/frp-client-common.sh; render_access_info "$1/info" 203.0.113.10 "$1/services.json"'
+                        .replace("$1", str(tmp)))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("    ssh -p 6001 <username>@203.0.113.10\n", (tmp / "info").read_text() + "\n")
 
 
 class ZeroTouchActivationContractTests(unittest.TestCase):
-    def test_install_client_activates_and_reconciles(self):
-        src = (ROOT / "install-client.sh").read_text(encoding="utf-8")
-        self.assertIn("activate_enrolled_services_as_remote_services", src)
-        self.assertIn("Reconcile frpc.toml from the committed client-state", src)
-        self.assertIn("Remote Service not fully activated", src)
-        self.assertNotIn("The requested remote service is connected.", src)
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="drlink-activation-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "etc/frp").mkdir(parents=True)
+        (self.root / "etc/frp/client-state.json").write_text(json.dumps({
+            "schema_version": 1, "machine_id": "a" * 32, "hostname": "agent-1", "frp_server": "203.0.113.10",
+            "services": {"ssh": {"id": "ssh", "name": "SSH", "preset": "ssh", "protocol": "tcp", "local_ip": "127.0.0.1",
+                                 "local_port": 22, "remote_port": 6042, "enabled": True}}}), encoding="utf-8")
+
+    def stored(self):
+        plane = ControlPlane(str(self.root), read_only=True)
+        try:
+            return [(row["name"], row["endpoint_port"], row["status"])
+                    for row in plane.conn.execute("SELECT * FROM agent_remote_services")]
+        finally:
+            plane.close()
 
     def test_activate_helper_reuses_enrolled_port(self):
-        src = (ROOT / "lib" / "drlink_v24.py").read_text(encoding="utf-8")
-        self.assertIn("def activate_enrolled_services_as_remote_services", src)
-        self.assertIn("enrolled_port", src)
-        self.assertIn("Prefer the enrolled public port", src)
+        with mock.patch.dict(os.environ, {"FRP_DEPLOY_TEST_ROOT": str(self.root), "DRLINK_SKIP_ACTIVATION": "1"}):
+            results = v24.activate_enrolled_services_as_remote_services(root=str(self.root))
+        self.assertEqual([item["view"]["endpoint_port"] for item in results], [6042])
+        self.assertEqual(self.stored(), [("ssh", 6042, "DEGRADED")])
+
+    def test_install_client_activates_and_says_when_it_is_not_complete(self):
+        text = (ROOT / "install-client.sh").read_text(encoding="utf-8")
+        function = re.search(r"^frp_client_activate_enrolled_services\(\) \{\n.*?^\}\n", text, re.M | re.S).group(0)
+        # The installer calls it in a terminal: a test root never counts as a verified relay.
+        self.assertGreater(len(re.findall(r"^\s+frp_client_activate_enrolled_services\b", text, re.M)), 0)
+        done = run_bash(function + "frp_client_activate_enrolled_services 1\n", FRP_CLIENT_TEST_ROOT=str(self.root),
+                        FRP_DEPLOY_TEST_ROOT=str(self.root), _FRP_INSTALL_CLIENT_DIR=str(ROOT), DRLINK_SKIP_ACTIVATION="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Remote Service not fully activated: ssh status=DEGRADED", done.stdout)
+        self.assertNotIn("Remote Service activated", done.stdout)
+        self.assertEqual(self.stored(), [("ssh", 6042, "DEGRADED")])
 
 
 class InstalledBackupHelperTests(unittest.TestCase):
@@ -522,24 +614,12 @@ class EgressSnapshotDiagnosisTests(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
-class EnrollmentHostnameContractTests(unittest.TestCase):
-    def test_installer_selects_enrollment_identity(self):
-        src = (ROOT / "install-server.sh").read_text(encoding="utf-8")
-        self.assertIn("FRP_ENROLLMENT_PUBLIC_HOST", src)
-        self.assertIn("Public URL identity", src)
-        self.assertIn("frp_format_https_url \"$enrollment_host\"", src)
-
-
 class RemainingP2UxClosureTests(unittest.TestCase):
     def test_remote_service_menu_enters_guided_workflow(self):
         row = cli_catalog.navigation_resolve("client.remote_services", "2")
         self.assertIsNotNone(row)
-        self.assertEqual(row[0], "client_rs_create")
-        self.assertEqual(row[3], "workflow")
-        self.assertEqual(row[4], "create_remote_service")
-        shell = (ROOT / "tools" / "frpctl").read_text(encoding="utf-8")
-        self.assertIn('create_remote_service)', shell)
-        self.assertIn('frpctl_dispatch set remote-service "$id"', shell)
+        # The command without a name lists the services and asks for a new name itself.
+        self.assertEqual((row[0], row[3], row[4]), ("client_rs_create", "command", "set remote-service"))
 
     def test_remote_service_name_only_dispatch_enters_wizard(self):
         tmp = Path(tempfile.mkdtemp(prefix="drlink-rs-wizard-"))
@@ -572,7 +652,6 @@ class RemainingP2UxClosureTests(unittest.TestCase):
 
     def test_fresh_installer_uses_remote_service_terminology(self):
         src = (ROOT / "install-server.sh").read_text(encoding="utf-8")
-        self.assertIn("Remote Service Ports", src)
         self.assertIn("\nRemote Services\n", src)
         self.assertNotIn("Published Service Ports", src)
         self.assertNotIn("\nPublished Services\n", src)
@@ -614,48 +693,6 @@ class RemainingP2UxClosureTests(unittest.TestCase):
             payload = json.loads(proc.stdout)
             self.assertEqual(payload["role"], "server")
             self.assertFalse(payload["inventory_warning"])
-        finally:
-            shutil.rmtree(tmp)
-
-    def test_fixed_tcp_selector_uses_sqlite_service_objects(self):
-        tmp = Path(tempfile.mkdtemp(prefix="drlink-fixed-tcp-sqlite-"))
-        try:
-            (tmp / "etc/drlink").mkdir(parents=True)
-            (tmp / "etc/drlink/config.json").write_text(
-                '{"role":"server","egress_control_file":"/var/lib/drlink/egress-control.json"}\n',
-                encoding="utf-8",
-            )
-            legacy = tmp / "var/lib/drlink/egress-control.json"
-            legacy.parent.mkdir(parents=True, exist_ok=True)
-            legacy.write_text(
-                '{"tcp_relays":{"legacy":{"name":"legacy-fixed"}}}\n',
-                encoding="utf-8",
-            )
-            plane = ControlPlane(str(tmp))
-            try:
-                v24.set_service_object(
-                    plane, "current-fixed", type="fixed-tcp", port=8443, oneshot=True
-                )
-            finally:
-                plane.close()
-            env = os.environ.copy()
-            env["FRP_CTL_TEST_ROOT"] = str(tmp)
-            script = (
-                'export FRP_CTL_SOURCED=1; . "$1"; '
-                'frpctl_read(){ printf "1\\n"; }; '
-                'frpctl_select_inventory fixed-tcp "Fixed TCP: "'
-            )
-            proc = subprocess.run(
-                ["bash", "-lc", script, "bash", str(ROOT / "tools/frpctl")],
-                env=env,
-                check=False,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("current-fixed", proc.stdout)
-            self.assertNotIn("legacy-fixed", proc.stdout)
         finally:
             shutil.rmtree(tmp)
 

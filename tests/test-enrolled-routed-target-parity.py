@@ -253,6 +253,10 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
             ur.legacy_enrolled_lan_projection_repairs(self.server, registry)
         )
 
+    def repaired_seeds(self):
+        return sum(1 for item in v24.project_enrolled_services_into_agent_catalog(
+            self.agent, root=self.agent_root) if item.get("repaired"))
+
     def test_agent_sync_repairs_only_untouched_bootstrap_seeds(self):
         self.agent = ControlPlane(self.agent_root)
         self.addCleanup(self.agent.close)
@@ -267,14 +271,10 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
                 "WHERE name=?", (CLIENT, name),
             )
         self.assertEqual(
-            v24.repair_enrolled_lan_seed_destinations(
-                self.agent, root=self.agent_root
-            ), 2,
+            self.repaired_seeds(), 2,
         )
         self.assertEqual(
-            v24.repair_enrolled_lan_seed_destinations(
-                self.agent, root=self.agent_root
-            ), 0,
+            self.repaired_seeds(), 0,
         )
         for name, port in (("aio-ssh", 6001), ("https", 6002)):
             row = self.agent.conn.execute(
@@ -290,9 +290,7 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
             "WHERE name='aio-ssh'"
         )
         self.assertEqual(
-            v24.repair_enrolled_lan_seed_destinations(
-                self.agent, root=self.agent_root
-            ), 0,
+            self.repaired_seeds(), 0,
         )
         self.assertEqual(
             self.agent.conn.execute(
@@ -318,7 +316,7 @@ class EnrollmentRoutedTargetParity(unittest.TestCase):
             self.agent, server_plane=self.server, root=self.agent_root
         )
         self.assertEqual(
-            v24.repair_enrolled_lan_seed_destinations(self.agent, root=self.agent_root), 0
+            self.repaired_seeds(), 0
         )
         ack = server_report_remote_service_status(
             self.server,

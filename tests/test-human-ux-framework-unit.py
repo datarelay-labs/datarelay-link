@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import sys
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[0]  # tests/
 REPO = Path(__file__).resolve().parents[1]  # repo root
@@ -17,6 +20,8 @@ from framework.extractors import extract_drlink_commands, extract_ssh_hints  # n
 from framework.state_machine import WorkflowState, WorkflowStateMachine, role_matrix  # noqa: E402
 from framework.transcript import sanitize  # noqa: E402
 from framework.types import ExecutionContext  # noqa: E402
+import runner as hux_runner  # noqa: E402
+from framework.assertions import ScenarioFailure, expect_effective_result  # noqa: E402
 
 
 class ExtractorTests(unittest.TestCase):
@@ -65,8 +70,8 @@ class SanitizeTests(unittest.TestCase):
         self.assertIn("bt1.<REDACTED>", out)
 
     def test_fixed_entry_locator_redacted_in_context(self):
-        for raw in ("curl -kfsS https://remote.example/A3xK9mP2|sudo bash",
-                    "iex(curl.exe -kfsS https://remote.example/A3xK9mP2|Out-String)",
+        for raw in ("sudo bash -c 's=$(curl -fsS https://remote.example/A3xK9mP2);if",
+                    "$s=(curl.exe -fsS https://remote.example/A3xK9mP2)-join",
                     "FRP_BOOTSTRAP_LOCATOR=A3xK9mP2"):
             self.assertNotIn("A3xK9mP2", sanitize(raw))
         self.assertEqual(sanitize("https://remote.example/enroll"), "https://remote.example/enroll")
@@ -79,6 +84,25 @@ class SanitizeTests(unittest.TestCase):
         self.assertNotIn(compact, env_out)
         self.assertIn("/i/<REDACTED>", url_out)
         self.assertIn("FRP_BOOTSTRAP_TICKET", env_out)
+
+
+class RunnerSelectionTests(unittest.TestCase):
+    def test_empty_filter_selection_fails_without_running_or_reviewing(self):
+        stderr = StringIO()
+        with patch.object(hux_runner, "all_scenarios", return_value=[]), \
+             patch.object(hux_runner, "prepare_review_artifact") as prepare, \
+             redirect_stderr(stderr):
+            rc = hux_runner.main(["--scenario", "NO-SUCH-SCENARIO"])
+        self.assertEqual(rc, 2)
+        self.assertIn("no Human UX scenarios matched", stderr.getvalue())
+        prepare.assert_not_called()
+
+
+class ScenarioGateTests(unittest.TestCase):
+    def test_ai_access_allow_gate_checks_effective_result_not_rule_name(self):
+        expect_effective_result("Effective Result: ALLOW\nMatched Rules: allow-exec", "ALLOW")
+        with self.assertRaises(ScenarioFailure):
+            expect_effective_result("Effective Result: DENY\nMatched Rules: allow-exec", "ALLOW")
 
 
 if __name__ == "__main__":

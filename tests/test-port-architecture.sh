@@ -261,7 +261,7 @@ assert 'proxyBindAddr = "0.0.0.0"' in toml
 assert 'transport.tls.force = false' in toml
 assert '[[httpPlugins]]' in toml
 assert 'name = "frp-access"' in toml
-assert 'NewUserConn' in toml
+assert 'ops = ["NewUserConn"]' in toml
 conf = Path(sys.argv[3]).read_text()
 assert 'location = "/~!frp"' in conf
 assert 'proxy_pass http://127.0.0.1:7000' in conf
@@ -272,7 +272,7 @@ assert 'proxy_ssl_server_name on' in conf
 assert 'proxy_ssl_name 203.0.113.10;' not in conf
 assert 'ssl_certificate /etc/drlink/pki/server.crt' in conf
 assert 'listen 443 ssl;' in conf
-assert 'ca\\.crt|healthz|enroll(?:/preflight)?|bootstrap/redeem|i/[^/?#]+|artifacts(?:/.*)?' in conf
+assert 'ca\\.crt|healthz|enroll(?:/preflight)?|artifacts(?:/.*)?' in conf
 assert 'return 404;' in conf
 # Catch-all must not proxy arbitrary paths to a localhost backend.
 idx = conf.find('location / {')

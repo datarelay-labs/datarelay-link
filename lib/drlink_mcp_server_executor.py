@@ -412,7 +412,7 @@ def execute_as_unprivileged_user(request: dict) -> dict:
     )
     wait_limit = 125 if request.get("action") == "run_dev_test" else MAX_TIMEOUT + 3
     native = capture_process(
-        proc, input_data=json.dumps(request).encode("utf-8"),
+        proc, input_data=json.dumps(request, ensure_ascii=False).encode("utf-8"),
         timeout_seconds=wait_limit, stdout_limit=MAX_BYTES * 2,
         stderr_limit=0,
     )
@@ -424,7 +424,7 @@ def execute_as_unprivileged_user(request: dict) -> dict:
             raise ExecutorDenied("Oversized Server-local worker response")
     else:
         try:
-            out, _ = proc.communicate(json.dumps(request).encode("utf-8"), timeout=wait_limit)
+            out, _ = proc.communicate(json.dumps(request, ensure_ascii=False).encode("utf-8"), timeout=wait_limit)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
@@ -446,8 +446,9 @@ def main() -> int:
     if sys.argv[1:] != ["--worker"]:
         return 2
     try:
-        raw = sys.stdin.buffer.read(MAX_BYTES + 4096)
-        if len(raw) > MAX_BYTES + 2048:
+        # The content has its own limit; written as JSON, one byte of it takes up to six.
+        raw = sys.stdin.buffer.read(6 * MAX_BYTES + 4096)
+        if len(raw) > 6 * MAX_BYTES + 2048:
             raise ExecutorDenied("Request is too large")
         req = json.loads(raw)
         if not isinstance(req, dict):

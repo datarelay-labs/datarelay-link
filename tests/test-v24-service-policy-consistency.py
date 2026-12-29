@@ -250,19 +250,41 @@ class ServicePolicyConsistency(unittest.TestCase):
         still = self.plane.evaluate_remote_access("198.51.100.10", "198.51.100.20", "tcp", 22)
         self.assertEqual(still["action"], "ALLOW")
 
+    def _seed_remote_service_ssh(self):
+        now, owner = "2026-09-18T00:00:00Z", "a" * 32
+        self.plane.upsert_client(owner, hostname="host-a", label="host-a")
+        self.plane.set_published_service(owner, "ssh-access", service_type="tcp", target_mode="self",
+                                         target_host="127.0.0.1", target_port=22, enabled=True, public_port=6001)
+        service_id = self.plane.conn.execute("SELECT id FROM published_services").fetchone()["id"]
+        self.plane.conn.execute(
+            "INSERT OR REPLACE INTO remote_service_meta(service_id, status, pool_class, service_object_id, "
+            "destination_name, pending_allocation, delete_pending, reason) VALUES (?, 'HEALTHY', 'normal', ?, 'this-host', 0, 0, '')",
+            (service_id, v24.get_service_object(self.plane, "ssh")["id"]))
+        self.plane.conn.execute(
+            "INSERT OR REPLACE INTO port_reservations(public_port, client_id, service_id, service_name, released, created_at) "
+            "VALUES (6001, ?, ?, 'ssh-access', 0, ?)", (owner, service_id, now))
+        self.plane.conn.execute(
+            "INSERT INTO agent_remote_services(name, destination, service_object, enabled, status, endpoint_host, "
+            "endpoint_port, pending_allocation, delete_pending, pool_class, reason, updated_at) "
+            "VALUES ('ssh-access', 'this-host', 'ssh', 1, 'HEALTHY', 'drlink.local', 6001, 0, 0, 'normal', '', ?)", (now,))
+        self.plane.conn.commit()
+
     def test_remote_service_unaffected_by_unrelated_service_object_edit(self):
         """Remote Service behavior must not regress from policy rematerialization."""
         v24.set_service_object(self.plane, "ssh", type="tcp", port=22, oneshot=True)
         v24.set_service_object(self.plane, "web", type="tcp", port=80, oneshot=True)
-        # No policy refs; edit must succeed and leave Remote Service catalog untouched.
-        before = list(
-            self.plane.conn.execute("SELECT name FROM agent_remote_services").fetchall()
-        )
+        self._seed_remote_service_ssh()
+
+        def remote_services():
+            return {table: [tuple(row) for row in self.plane.conn.execute("SELECT * FROM %s" % table)]
+                    for table in ("published_services", "remote_service_meta", "port_reservations",
+                                  "agent_remote_services")}
+
+        before = remote_services()
+        self.assertEqual({table: len(rows) for table, rows in before.items()}, dict.fromkeys(before, 1))
+        # No policy refs; edit must succeed and leave the Remote Service untouched.
         v24.set_service_object(self.plane, "web", type="tcp", port=8080, oneshot=True)
-        after = list(
-            self.plane.conn.execute("SELECT name FROM agent_remote_services").fetchall()
-        )
-        self.assertEqual(before, after)
+        self.assertEqual(remote_services(), before)
         self.assertEqual(int(v24.get_service_object(self.plane, "web")["port"]), 8080)
 
 
