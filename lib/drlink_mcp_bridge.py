@@ -395,6 +395,7 @@ MAX_SERVER_ACTIVE_JOBS_PER_HOST = 8
 MAX_SERVER_ACTIVE_JOBS_PER_PRINCIPAL = 8
 JOB_RESULT_LOST = frozenset({"TIMEOUT", "EXPIRED", "CANCELLED", "RECOVERY_REQUIRED"})
 JOB_SWEEP_GRACE_SECONDS = 3600
+REQUEST_START_SECONDS = 90  # a start asks the Agent at most twice, 30 s each
 DEFAULT_JOB_SWEEP_SECONDS = 30
 
 
@@ -1468,6 +1469,18 @@ class MCPBridge:
             return None
         return profile['accounts'][grant['account']]['identity']['uid']
 
+    def _request_in_flight(self, principal, job_id):
+        """True: another call with this request_id is starting the job now. False: such a call never came to its end.
+
+        None: no request of this AI Identity names the job.
+        """
+        row = self.plane.conn.execute("SELECT created_at FROM ai_job_requests WHERE principal_id=? AND job_id=?",
+                                      (principal["id"], str(job_id or ""))).fetchone()
+        if row is None or not job_id:
+            return None
+        asked = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+        return datetime.now(timezone.utc) - asked < timedelta(seconds=REQUEST_START_SECONDS)
+
     def _repeated_request(self, principal, job_id: str) -> dict:
         """The answer to a request that already has a job: what is known of that job now. Nothing is started."""
         result = self._managed_job_followup(principal, "job_poll", {"job_id": job_id})
@@ -1595,9 +1608,15 @@ class MCPBridge:
         job_id = arguments.get("job_id")
         row = self._owned_managed_job(principal, job_id)
         if row is None:
+            asked = self._request_in_flight(principal, job_id)
+            if asked and name == "job_poll":
+                return _text_result(json.dumps({"job_id": job_id, "state": "STARTING", "delivery": "not queued yet"}, indent=2))
+            reason = {True: "the job has not started yet", None: "not_found"}.get(
+                asked, "not_found: the request was received, but the Server was interrupted before it started anything. "
+                       "Send it again with another request_id")
             self.plane.record_ai_activity(principal=principal["name"], endpoint="-", capability="exec",
                                           result="DENY", operand="managed job not found")
-            return _text_result("DENY: not_found", is_error=True)
+            return _text_result("DENY: " + reason, is_error=True)
         endpoint_row = self.plane.conn.execute(
             "SELECT name FROM objects WHERE id = ?", (row["endpoint_object_id"],)).fetchone()
         client = self.plane.client_for_endpoint(row["endpoint_object_id"])

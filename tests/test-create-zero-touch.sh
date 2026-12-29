@@ -178,7 +178,7 @@ for platform in linux windows macos; do
     windows) platform_id=2; backend=windows ;;
     macos) platform_id=3; backend=linux ;;  # the same installer as Linux; it finds macOS out by itself
   esac
-  expect "invalid-$platform" "$platform_id" "draft-$platform" "keep-$platform" "" "" "ec2-user" "1" "70000" 2222 9 1 = \
+  expect "invalid-$platform" "$platform_id" "draft-$platform" "keep-$platform" "" "" "ec2-user" "1" "70000" 2222 "" 9 1 = \
     "[\"--one-line\", \"--reviewed\", \"--platform\", \"$backend\", \"--ttl\", \"1h\", \"--client-name\", \"draft-$platform\", \"--note\", \"keep-$platform\"]" \
     '[["ssh", "ssh", "127.0.0.1", 2222]]'
   [[ "$(grep -c 'ERROR:' "$WORKDIR/zt-invalid-$platform.out")" == 3 ]] || fail "F005 feedback missing for $platform"
@@ -190,24 +190,26 @@ pass "MACOS_PUBLIC_ONBOARDING_DISCOVERABLE"
 pass "MACOS_MENU_DEAD_END_NO"
 
 # An owner-selected customer proxy is dispatched exactly once, credential-free.
-expect proxy 1 proxy-zt "" "http://proxy.example.net:3128" 4h 1 "" 1 = \
+expect proxy 1 proxy-zt "" "http://proxy.example.net:3128" 4h 1 "" "" 1 = \
   '["--one-line", "--reviewed", "--platform", "linux", "--ttl", "4h", "--client-name", "proxy-zt", "--note", "", "--proxy", "http://proxy.example.net:3128"]' \
   '[["ssh", "ssh", "127.0.0.1", 22]]'
 pass "ZERO_TOUCH_CUSTOMER_PROXY_DISPATCHED"
 
-expect ssh 1 office-ssh "Seoul office" "" "" "" "" 1 = \
+expect ssh 1 office-ssh "Seoul office" "" "" "" "" "" 1 = \
   '["--one-line", "--reviewed", "--platform", "linux", "--ttl", "1h", "--client-name", "office-ssh", "--note", "Seoul office"]' \
   '[["ssh", "ssh", "127.0.0.1", 22]]'
 grep -q 'Connect a Managed Host' "$WORKDIR/zt-ssh.out" || fail "zero-touch heading"
 ! grep -qE 'SSH username|SSH user \[|--ssh-user' "$WORKDIR/zt-ssh.out" || fail "obsolete SSH username input resurfaced"
 ! grep -qi 'management-only\|only manage' "$WORKDIR/zt-ssh.out" || fail "management-only option must stay out of the onboarding"
 ! grep -q 'Client identification' "$WORKDIR/zt-ssh.out" || fail "stale Client identification heading"
+grep -q "Who may connect to Remote Services?" "$WORKDIR/zt-ssh.out" || fail "the first publication does not ask who may connect"
+grep -q "Who may connect  : nobody" "$WORKDIR/zt-ssh.out" || { grep "Who may connect" "$WORKDIR/zt-ssh.out" >&2; fail "Review hides that nobody may connect yet"; }
 pass "ZERO_TOUCH_SSH_GUIDED"
 pass "SSH_USERNAME_INPUT_REMOVED"
 pass "MANAGEMENT_ONLY_INITIAL_ONBOARDING_REMOVED"
 pass "ZERO_TOUCH_SINGLE_IDENTIFICATION_PROMPT"
 
-expect rdp 2 office-rdp "Windows desktop" "" "" RDP "" 1 = \
+expect rdp 2 office-rdp "Windows desktop" "" "" RDP "" "" 1 = \
   '["--one-line", "--reviewed", "--platform", "windows", "--ttl", "1h", "--client-name", "office-rdp", "--note", "Windows desktop"]' \
   '[["custom", "rdp", "127.0.0.1", 3389]]'
 pass "ZERO_TOUCH_WINDOWS_RDP_GUIDED"
@@ -215,7 +217,7 @@ pass "ZERO_TOUCH_WINDOWS_RDP_GUIDED"
 # This Server has no publication domain: the Wizard says so, and the operator chooses a Port.
 for web in "http 2 80" "https 3 443"; do
   read -r kind number port <<<"$web"
-  expect "multi-$kind" 1 "multi-$kind" "" "" "" "1,$number" "" "" 2 1 = \
+  expect "multi-$kind" 1 "multi-$kind" "" "" "" "1,$number" "" "" 2 "" 1 = \
     "[\"--one-line\", \"--reviewed\", \"--platform\", \"linux\", \"--ttl\", \"1h\", \"--client-name\", \"multi-$kind\", \"--note\", \"\"]" \
     "[[\"ssh\", \"ssh\", \"127.0.0.1\", 22], [\"$kind\", \"$kind\", \"127.0.0.1\", $port]]"
   grep -q 'No publication domain is set' "$WORKDIR/zt-multi-$kind.out" || fail "the reason for the Port is missing"
@@ -226,8 +228,8 @@ pass "ZERO_TOUCH_MULTI_SERVICE_NO_SSH_USERNAME"
 pass "ZERO_TOUCH_MULTI_SERVICE_SSH_HTTPS"
 
 # --- Remote LAN target hosts: Edit, the service, where it runs ---
-expect lan 1 lan-client "lan note" "" "" "1,4" "" web 80 \
-  2 6 1 "Where it runs" 2 10.10.10.20 2 7 1 "Where it runs" 2 10.10.10.30 1 = \
+expect lan 1 lan-client "lan note" "" "" "1,4" "" web 80 "" \
+  2 7 1 "Where it runs" 2 10.10.10.20 2 8 1 "Where it runs" 2 10.10.10.30 1 = \
   '["--one-line", "--reviewed", "--platform", "linux", "--ttl", "1h", "--client-name", "lan-client", "--note", "lan note"]' \
   '[["ssh", "ssh", "10.10.10.20", 22], ["custom", "web", "10.10.10.30", 80]]'
 pass "ZERO_TOUCH_REMOTE_LAN_TARGET"

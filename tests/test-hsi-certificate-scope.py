@@ -415,7 +415,7 @@ class ScopeTests(unittest.TestCase):
                     with redirect_stdout(output):
                         self.assertEqual(dispatch(cmd,plane=plane),0)
                     # Import only stores the certificate and asks for a sync; it must not claim it is in use.
-                    self.assertIn("Stored. Web publishing sync requested; check status to confirm activation.",output.getvalue())
+                    self.assertIn("Stored.\n",output.getvalue())
                     self.assertNotIn("from now on",output.getvalue())
                     self.assertIn('"activation": "NOT_ACTIVE"',output.getvalue())
                     self.assertNotIn("PRIVATE KEY",output.getvalue())

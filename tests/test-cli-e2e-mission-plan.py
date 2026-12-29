@@ -57,7 +57,7 @@ class StaticTest(unittest.TestCase):
         variants=companion.variants()
         catalog={" ".join(r["path"]):r["roles"] for r in json.loads(companion.CATALOG.read_text()) if not r.get("hidden")}
         wrong=[v for v in variants.values() if "on the wrong role:" in v["form"]]
-        self.assertEqual(len(wrong),118)
+        self.assertEqual(len(wrong),120)
         for v in wrong:
             self.assertEqual(v["cells"],["linux","windows","macos"] if catalog[v["path"]]=="server" else ["server"])
     def test_generated_artifacts_exact(self):

@@ -83,6 +83,8 @@ class ConnectionReuse(unittest.TestCase):
                 " VALUES ('svc1','cid0001','web','tcp','self','127.0.0.1',8080,6001,1,0,?,?)",
                 (NOW, NOW),
             )
+            # Without a policy nobody may connect.
+            importlib.import_module("drlink_v24").set_policy_enforcement(plane, "remote", "bypassed", confirm=True)
             plane.compile_runtime()
         finally:
             plane.close()

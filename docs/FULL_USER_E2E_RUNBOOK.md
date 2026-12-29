@@ -19,7 +19,7 @@ A release needs two complete Full runs, PASS1 and PASS2, each in its own new dir
 | Part of the run | Size | Ledger |
 |---|---|---|
 | Direct CLI scenarios | 102 scenarios, 359 criteria | `direct-results.tsv`, `criteria.json` |
-| Command forms and AI administration | 135 commands, 1,007 forms, 1,655 cells, DA-01 to DA-10 | `companion.json` |
+| Command forms and AI administration | 137 commands, 1,023 forms, 1,672 cells, DA-01 to DA-10 | `companion.json` |
 | AI client work | 14 Full-only scenarios and the AI part of 14 mixed ones, 86 criteria | `ai-roles.json` |
 | Result for the release gate | 116 rows and the command trace | `scenario-results.tsv`, `cli-command-traceability.tsv`, both derived |
 

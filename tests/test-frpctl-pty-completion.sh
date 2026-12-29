@@ -321,7 +321,7 @@ for expected in (
     "<RULE>",
     "Type a new Rule name to create",
     "existing-rule",
-    "Global enforcement ON",
+    "Start AI Access; this does not create or enable a Rule",
     "DENY ALL",
 ):
     if expected not in observed:
@@ -507,7 +507,7 @@ for expected in (
     "Type a new Rule name to create",
     "enabled",
     "disabled",
-    "global enforcement",
+    "Stop AI Access (DENY ALL)",
 ):
     if expected.lower() not in observed.lower():
         raise SystemExit("Empty AI Access catalog Tab missing %r: %s" % (expected, observed))

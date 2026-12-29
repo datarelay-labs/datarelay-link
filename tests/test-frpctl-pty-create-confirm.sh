@@ -121,7 +121,7 @@ def run_session(answers_after_confirm, label):
         raise SystemExit("%s: no initial prompt: %r" % (label, buf[-400:]))
 
     # Guided Zero-Touch: Linux -> name -> blank note -> refused, then blank customer
-    # proxy (Direct) -> 1 hour -> SSH -> default port
+    # proxy (Direct) -> 1 hour -> SSH -> default port -> only sources of a Rule
     send(b"set enrollment zero-touch\n")
     steps = [
         (b"Platform", b"1\n"),
@@ -134,6 +134,7 @@ def run_session(answers_after_confirm, label):
         (b"stays valid for [1h]:", b"\n"),
         (b"Select one or more", b"1\n"),
         (b"SSH port", b"\n"),
+        (b"Who may connect to Remote Services?", b"\n"),
     ]
     for needle, reply in steps:
         if not read_until(lambda b, n=needle: n in b, timeout=30.0):

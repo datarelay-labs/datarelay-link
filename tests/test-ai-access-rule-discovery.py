@@ -61,7 +61,7 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
                 self.assertIn("No existing %s matches this prefix." % title, text)
                 self.assertIn("Type a new Rule name to create it", text)
                 self.assertIn("an existing name edits that Rule", text)
-                self.assertIn("enabled and disabled", text)
+                self.assertRegex(text, "enabled(, disabled and enforcement| and disabled)")
 
     def test_unknown_rule_tail_does_not_masquerade_as_selector_prefix(self):
         for line in ("set ai-access existing-rule unknown-field",
@@ -158,7 +158,7 @@ class AiAccessRuleDiscoveryTests(unittest.TestCase):
             with self.subTest(consequence=consequence):
                 self.assertIn(consequence.lower(), text.lower())
                 self.assertIn("Rule-local", text)
-                self.assertIn("enabled and disabled", text)
+                self.assertRegex(text, "enabled(, disabled and enforcement| and disabled)")
                 self.assertIn("Rule names", text)
 
     def test_unset_context_help_explains_rule_delete_vs_bulk_reset_impact(self):

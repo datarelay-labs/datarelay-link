@@ -219,7 +219,6 @@ Agent/runtime available
 destination reachable
 +
 Remote Access permits the request
-(or no policy exists)
 ```
 
 A policy result of ALLOW does not imply that the target service is reachable.

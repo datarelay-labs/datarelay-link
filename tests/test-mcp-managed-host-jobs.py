@@ -214,14 +214,47 @@ class _JobFixture(DispatchFixture):
 
     def test_concurrent_repeats_start_one_job(self):
         seen, answers = Path(self.tmp, "runs"), []
-        call = lambda: answers.append(self.call("job_start", endpoint=HOST, command="echo run >> %s" % seen,
-                                                execution_timeout=30, request_id="request-0002"))
+
+        def call():
+            with self.plane.request_scope():  # as the MCP service does for each request
+                answers.append(self.call("job_start", endpoint=HOST, command="echo run >> %s" % seen,
+                                         execution_timeout=30, request_id="request-0002"))
         threads = [threading.Thread(target=call) for _ in range(6)]
         [t.start() for t in threads]
         [t.join() for t in threads]
         self.assertEqual({answer[1].get("job_id") for answer in answers}, {answers[0][1]["job_id"]}, answers)
         self.wait_done(answers[0][1]["job_id"])
         self.assertEqual(seen.read_text(), "run\n")
+
+    def test_a_repeat_while_the_first_call_still_starts_the_job(self):
+        entered, go, first = threading.Event(), threading.Event(), []
+        real = self.bridge._reserve_managed_job
+
+        def slow(*a, **k):
+            entered.set()
+            go.wait(20)
+            return real(*a, **k)
+        request = dict(endpoint=HOST, command="true", execution_timeout=30, request_id="request-0004")
+        with mock.patch.object(self.bridge, "_reserve_managed_job", slow):
+            def start():
+                with self.plane.request_scope():
+                    first.append(self.call("job_start", **request))
+            thread = threading.Thread(target=start)
+            thread.start()
+            self.assertTrue(entered.wait(20))
+            is_error, again = self.call("job_start", **request)
+            self.assertFalse(is_error, again)
+            self.assertEqual((again["state"], again["repeated_request"]), ("STARTING", True))
+            self.assertIn("not started yet", self.call("job_stop", job_id=again["job_id"])[1]["text"])
+            self.assertIn("not_found", self.call("job_poll", principal=self.other, job_id=again["job_id"])[1]["text"])
+            go.set()
+            thread.join()
+        self.assertEqual(first[0][1]["job_id"], again["job_id"])
+        self.wait_done(again["job_id"])
+        # One that never came to its end does not look like a job for ever.
+        self.plane.claim_ai_job_request(self.principal["id"], "request-0005", "f", "mhj_" + "0" * 32)
+        self.plane.conn.execute("UPDATE ai_job_requests SET created_at='2026-01-01T00:00:00Z' WHERE request_id='request-0005'")
+        self.assertIn("another request_id", self.call("job_poll", job_id="mhj_" + "0" * 32)[1]["text"])
 
     def test_a_request_that_started_nothing_can_be_repeated(self):
         for bad in ("short", "with space 1", "x" * 129, 12345678):

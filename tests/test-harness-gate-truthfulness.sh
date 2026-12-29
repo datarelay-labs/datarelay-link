@@ -290,7 +290,7 @@ assert "FLEET_POST_RESTORE_RC=" in text or "FLEET_RESTORE=FAIL" in text
 # backup/restore failure must bump FAILED
 assert "FAILED=$((FAILED + 1))" in text
 idx = text.find("FLEET backup/restore")
-chunk = text[idx:idx+1800]
+chunk = text[idx:text.index("\nfi\n", idx)]
 assert "backup_rc" in chunk and "restore_rc" in chunk
 assert "FAILED=$((FAILED + 1))" in chunk
 print("ok")
@@ -306,7 +306,7 @@ idx = text.find("sudo reboot")
 assert idx > 0
 window = text[idx:idx+900]
 assert "|| true" in window  # reboot itself may soft-fail mid-drop
-assert "FLEET_REBOOT_RECOVERY" in text[idx:idx+2000]
+assert "FLEET_REBOOT_RECOVERY" in text[idx:text.index("External SSH via DNS", idx)]
 assert "FLEET_REBOOT_RECOVERY=FAIL" in text
 print("ok")
 PY
@@ -520,7 +520,7 @@ assert "unset internet-access '$apt_rule'" in body
 assert "set internet-access '$apt_rule'" in body
 assert "set internet-access '$git_rule' disabled" in body
 assert "set internet-access '$git_rule' enabled" in body
-assert "curl.exe" in body and "PROXY_CONFIGURATION_VERIFIED=PASS" in body
+assert "curl.exe" in body and "denied=403;" in body and "http=200;" in body and "https=200;" in body
 cleanup = text[text.find("phase_extended_cleanup()"):text.find("\n# ---------------------------------------------------------------------------\n# Wrong-role", text.find("phase_extended_cleanup()"))]
 assert "pq-github-com" in cleanup and "pq-archive-ubuntu-com" in cleanup
 assert "rm -rf /tmp/pq-apt" in cleanup
@@ -534,7 +534,7 @@ assert "urlsafe_b64encode" in body and "urlsafe_b64decode" in body
 assert "egress connection log path changed after snapshot" in body
 assert "set no_proxy=&& set NO_PROXY=&&" not in body
 assert "WINDOWS_PROXY_APPLICATION_PATH=PASS" in body
-assert "missing fresh Windows proxy traversal audit record" in body
+assert "the refused request of the Windows host has %d rows in the log" in body
 # Destructive public cleanup must honor the y/N contract introduced by the
 # final CLI reconciliation. Non-interactive qualification may not rely on
 # EOF/default cancellation or silently bypass the public command.
