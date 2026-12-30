@@ -83,6 +83,11 @@ def opening(plane) -> dict:
     return found
 
 
+def move_url(record) -> str:
+    """The address by hostname of a service that is being moved, as visitors open it."""
+    return "%s://%s" % ((record.get("intent") or {}).get("public_scheme") or "https", record["hostname"])
+
+
 def move_states(plane, client_id) -> list:
     """Every move of a Managed Host, for people: what works now, what comes next and what went wrong."""
     from drlink_v24 import managed_remote_service_failure_explanation, managed_remote_service_requests

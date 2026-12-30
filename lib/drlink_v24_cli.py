@@ -1856,7 +1856,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     return 1
                 result = web_publication.cancel_move(plane, owner, name, reviewed=reviewed)
                 if reviewed["to"] == "port":
-                    text = "%s keeps https://%s. %s\n" % (result["name"], result["hostname"], (
+                    text = "%s keeps %s. %s\n" % (result["name"], result["hostname"], (
                         "Port %s is released as soon as the Agent has removed it." % result["port"]
                         if result["state"] == "FINISHING" else "No Port was opened."))
                 else:

@@ -1099,6 +1099,26 @@ def _change_service(plane, io, client) -> None:
         wizard.run_managed_remote_service_wizard(plane, client["id"], item["name"])
 
 
+def _move_to_port(plane, io, client, item) -> None:
+    """The other way round, started on the command line: finishing withdraws the hostname, cancelling closes the Port."""
+    import drlink_web_publication as web
+    from drlink_v24_cli import _sync_web
+    url, port = web.move_url(item["move"]), item["row"]["public_port"]
+    _emit(io, "%s answers as %s and on Port %s. It is being moved to the Port." % (item["name"], url, port))
+    finish, cancel = "Finish: check the Port now, then withdraw the hostname", "Cancel the move: keep the hostname, close the Port"
+    choice = _ask_choice(io, "Move of %s" % item["name"], [finish, cancel, "Leave both as they are"])
+    if choice == finish:
+        settle(io)
+        result = web.finish_move(plane, client["id"], item["name"])
+        _emit(io, "%s keeps Port %s. %s is withdrawn." % (result["name"], result["port"], result["hostname"]))
+        _sync_web(plane)
+    elif choice == cancel and _ask_yes_no(io, "Close Port %s again? %s stays" % (port, url), default=False):
+        settle(io)
+        web.cancel_move(plane, client["id"], item["name"])
+        _emit(io, "%s keeps %s. Port %s is released as soon as the Agent has removed it." % (item["name"], url, port))
+        _sync_web(plane)
+
+
 def _move_service(plane, io, client) -> None:
     """From a Port to a hostname. Both answer until the hostname is proven and the operator finishes."""
     import drlink_web_check
@@ -1108,6 +1128,8 @@ def _move_service(plane, io, client) -> None:
     item = _pick_service(io, [s for s in _services(plane, client) if not s["fqdn"] and (
         s["move"] or s["row"]["object_type"] == "tcp" and s["row"]["object_application"] in ("http", "https"))], "Which web service with a Port?")
     if item["move"]:
+        if item["move"].get("to") == "port":
+            return _move_to_port(plane, io, client, item)
         hostname = item["move"]["hostname"]
         seen = web.external(plane).get(hostname) or {}
         _emit(io, "%s answers on its Port and as https://%s." % (item["name"], hostname))
@@ -1249,6 +1271,7 @@ class _Retired(Exception):
 def run_managed_host_wizard(plane, host=None, io=None) -> int:
     """``set managed-host <HOST>``: everything about one host that is managed on the Server."""
     from drlink_ai_readiness import managed_hosts, show_host_access
+    from drlink_web_publication import move_url
 
     chosen = {}
 
@@ -1268,7 +1291,7 @@ def run_managed_host_wizard(plane, host=None, io=None) -> int:
                      "Groups      : %s" % (", ".join(_host_groups(plane, current).values()) or "none"), "Remote Services:"]
             for item in _services(plane, current):
                 found.append("  %-16s %s \u2014 %s%s" % (item["name"], item["endpoint"], item["status"],
-                                                      ", also https://%s (move not finished)" % item["move"]["hostname"] if item["move"] else ""))
+                                                      ", also %s (move not finished)" % move_url(item["move"]) if item["move"] else ""))
             return found + (["  none"] if len(found) == 3 else [])
 
         def details(io):

@@ -463,6 +463,43 @@ class ManagedHost(Guided):
                             destination_client_id=MACHINE, pending_allocation=0, delete_pending=0, runtime_verified=1)
         self.plane.conn.commit()
 
+    def test_a_move_from_a_hostname_to_a_port_does_what_the_menu_says(self):
+        import drlink_web_check
+        import drlink_web_publication as web
+
+        # The Agent has opened the Port. The name is served over HTTP.
+        def opened():
+            self.plane.conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)", (web.MIGRATION_KEY + "p1", json.dumps({
+                "state": "BOTH", "to": "port", "hostname": "portal." + DOMAIN, "since": 1, "opened_by": "r1",
+                "intent": {"application": "http", "public_scheme": "http", "tls_mode": "server", "desired_enabled": True}})))
+            self.plane.conn.commit()
+
+        self.host()
+        self.port_service("web", 8080, "p1")
+        opened()
+        url = "http://portal." + DOMAIN
+        # Look and leave both.
+        code, text = self.run_host(["3", "1", "3", "8"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("also %s (move not finished)" % url, text)
+        self.assertIn("withdraw the hostname", next(line for line in text.splitlines() if "1) Finish" in line))
+        self.assertIn("keep the hostname", next(line for line in text.splitlines() if "2) Cancel" in line))
+        self.assertNotIn("https://portal", text)
+        # Cancel: the question and the answer name what goes and what stays, and that is what happens.
+        code, text = self.run_host(["3", "1", "2", "y", "8"])
+        self.assertIn("Close Port 6080 again? %s stays" % url, text)
+        self.assertIn("web keeps %s." % url, text)
+        self.assertNotIn("published on Port 6080 only", text)
+        self.assertEqual(web.moving(self.plane)["p1"]["state"], "FINISHING", "the Agent is asked to remove the Port")
+        # Finish: the hostname goes, the Port stays.
+        self.plane.conn.execute("DELETE FROM managed_remote_service_requests")
+        opened()
+        with mock.patch.object(web, "verify_port", return_value={"state": drlink_web_check.VERIFIED, "detail": "ok"}):
+            code, text = self.run_host(["3", "1", "1", "8"])
+        self.assertIn("web keeps Port 6080. portal.%s is withdrawn." % DOMAIN, text)
+        self.assertNotIn("is released", text)
+        self.assertNotIn("p1", web.moving(self.plane))
+
     def test_a_service_that_is_being_moved_is_named_with_the_reason_it_cannot_be_deleted(self):
         import drlink_web_publication as web
 
