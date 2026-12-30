@@ -160,6 +160,107 @@ class WindowsAuditTest(unittest.TestCase):
                 self.assertNotEqual(self.check(rows).returncode, 0)
 
 
+class ExternalSourceTest(unittest.TestCase):
+    """A Fixed TCP result counts as external only when the Server itself sees the external host."""
+    HOSTS = {"srv": "8.8.4.4", "agent": "9.9.9.9", "ext": "1.1.1.1"}
+
+    def verdict(self, peers, hosts=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "ssh"
+            fake.write_text("""#!/usr/bin/env python3
+import json, os, sys
+hosts, args = json.loads(os.environ["HOSTS"]), sys.argv[1:]
+if args[0] == "-G":
+    print("user x")
+    print("hostname " + hosts[args[1]])
+elif "srv" in args:
+    print(os.environ["PEERS"])
+""")
+            fake.chmod(0o755)
+            got = subprocess.run(["bash", "-c", """source tests/lib/prod-qual-common.sh; PROD_QUAL_SERVER=srv; PROD_QUAL_SERVER_IP=8.8.4.4
+PQ_AWS=ext; PROD_QUAL_AGENT_HOSTS=(agent ext); pq_allow_target() { :; }; pq_external_source_is_proven 6090; echo rc=$?"""], cwd=ROOT,
+                capture_output=True, text=True, timeout=60, env={**os.environ, "PATH": tmp + ":" + os.environ["PATH"],
+                                                                    "HOSTS": json.dumps(hosts or self.HOSTS), "PEERS": peers})
+        return got.stdout.strip().splitlines()[-1], got.stdout + got.stderr
+
+    def test_only_the_address_of_the_external_host_at_the_server_is_proof(self):
+        for peers in ("1.1.1.1:50000", "[::ffff:1.1.1.1]:50000", "7.7.7.7:1\n1.1.1.1:50000"):
+            code, text = self.verdict(peers)
+            self.assertEqual(code, "rc=0", text)
+            self.assertIn("1.1.1.1", text)
+        # Through a tunnel the Server sees another address, or itself. Nothing seen is no proof either.
+        for peers in ("", "127.0.0.1:50000", "8.8.4.4:50000", "9.9.9.9:50000", "11.1.1.1:50000", "1.1.1.11:50000"):
+            code, text = self.verdict(peers)
+            self.assertEqual(code, "rc=1", peers)
+            self.assertIn("EXTERNAL_SOURCE NOT_PROVEN", text)
+
+    def test_a_host_of_the_same_site_or_with_a_private_address_is_not_external(self):
+        for address in ("9.9.9.9", "8.8.4.4", "192.168.123.26"):
+            code, text = self.verdict(address + ":50000", {**self.HOSTS, "ext": address})
+            self.assertEqual(code, "rc=1", address)
+            self.assertIn("EXTERNAL_SOURCE NOT_PROVEN", text)
+
+    def test_the_fixed_tcp_phase_says_whether_the_source_was_external(self):
+        phase = re.search(r"(?ms)^phase_fixed_tcp_remote_service\(\) \{.*?^\}", EXTENDED.read_text()).group(0)
+        self.assertIn("pq_external_source_is_proven", phase)
+        self.assertIn("pq_gate FIXED_TCP_EXTERNAL_SOURCE PASS", phase)
+        self.assertIn("pq_gate FIXED_TCP_EXTERNAL_SOURCE FAIL", phase)
+        self.assertRegex(phase, r'if \[\[ .*"\$external_ok" -eq 0.*\]\]; then\n +pq_gate FIXED_TCP_REMOTE_SERVICE_REAL PASS')
+
+
+class SoakFailureCauseTest(unittest.TestCase):
+    """A failed connection of the soak is placed on the network or on the Server only by what both sides recorded."""
+
+    def cause(self, client, server, failed=1000):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, lines in (("c1", client), ("srv", server)):
+                if lines is not None:
+                    (Path(tmp) / (name + ".syn")).write_text("".join(lines))
+            stamp = "1970-01-01T00:%02d:%02dZ" % divmod(failed, 60)
+            (Path(tmp) / "failures.tsv").write_text("utc\thost\tanswer\tserver_direct\tstarted\n%s\tc1\t000 curl=28\t200\t%d\n" % (stamp, failed - 11))
+            got = subprocess.run([sys.executable, str(ROOT / "tests/lib/soak-failure-cause.py"), tmp, tmp + "/failures.tsv", "srv"],
+                                 capture_output=True, text=True, timeout=30)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        return got.stdout.strip()
+
+    @staticmethod
+    def syn(at, seq, source="10.0.0.5.40000"):
+        return "%d.5 eth0 Out IP %s > 8.8.4.4.16080: Flags [S], seq %d, win 64240, options [mss 1460], length 0\n" % (at, source, seq)
+
+    @staticmethod
+    def answer(at, seq, to="10.0.0.5.40000"):
+        return "%d.6 IP 8.8.4.4.16080 > %s: Flags [S.], seq 77, ack %d, win 65160, options [mss 1460], length 0\n" % (at, to, seq + 1)
+
+    def test_each_place_where_a_connection_can_be_lost(self):
+        good_c = [self.syn(980, 11), self.answer(980, 11)]
+        good_s = [self.syn(980, 11, "9.9.9.9.1500"), self.answer(980, 11, "9.9.9.9.1500"), self.syn(996, 12, "7.7.7.7.1"), self.answer(996, 12, "7.7.7.7.1")]
+        lost = [self.syn(989, 500), self.syn(990, 500), self.syn(992, 500)]
+        there = [self.syn(989, 500, "9.9.9.9.4444"), self.syn(990, 500, "9.9.9.9.4444")]
+        self.assertIn("NETWORK the request did not reach the Server", self.cause(good_c + lost, good_s))
+        told = self.cause(good_c + lost, good_s + there + [self.answer(989, 500, "9.9.9.9.4444")])
+        self.assertIn("NETWORK the answer of the Server did not come back", told)
+        self.assertIn("9.9.9.9.4444", told, "the address outside is what a later look at the network needs")
+        self.assertIn("SERVER the request arrived and was not answered", self.cause(good_c + lost, good_s + there))
+        done = [self.syn(989, 500), self.answer(989, 500)]
+        self.assertIn("SERVER the connection was made", self.cause(good_c + done, good_s + there + [self.answer(989, 500, "9.9.9.9.4444")]))
+
+    def test_what_was_not_recorded_is_unknown(self):
+        good_c, lost = [self.syn(980, 11), self.answer(980, 11)], [self.syn(989, 500)]
+        good_s = [self.syn(980, 11, "9.9.9.9.1500"), self.answer(980, 11, "9.9.9.9.1500"), self.syn(996, 12, "7.7.7.7.1")]
+        for client, server in ((None, good_s), (good_c + lost, None), (good_c, good_s), (good_c + lost, []),
+                               (good_c + lost, good_s[:2]),                                    # the Server recorded nothing then
+                               (good_c + lost, [self.syn(980, 99, "9.9.9.9.1500"), good_s[2]])):  # a network that rewrites numbers
+            self.assertRegex(self.cause(client, server), "UNKNOWN")
+
+    def test_the_soak_records_both_sides_and_keeps_its_limits(self):
+        text = EXTENDED.read_text()
+        phase = re.search(r"(?ms)^phase_soak\(\) \{.*?^\}", text).group(0)
+        for part in ("soak_record_start", "soak_record_stop", "soak-failure-cause.py", "soak_availability"):
+            self.assertIn(part, phase)
+        self.assertLess(phase.index("soak-failure-cause.py"), phase.index("pq_gate SOAK_TEST FAIL"))
+        self.assertNotIn("NETWORK", phase, "the cause is told; it does not turn a failure into a pass")
+
+
 class SuiteListTest(unittest.TestCase):
     def test_every_windows_test_is_listed_once(self):
         text = (ROOT / "tests/windows/run-all.ps1").read_text()

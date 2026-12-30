@@ -81,6 +81,36 @@ pq_ssh_confirm_yes() {
   printf 'y\n' | ssh -tt "${PROD_QUAL_SSH_OPTS[@]}" "$alias" "$@"
 }
 
+# An external result counts only when the Server itself sees the external host as the other end of a connection.
+# A connection through a tunnel arrives from another address, and a host of the same site is not external.
+pq_external_source_is_proven() {
+  local port="$1" peers hold
+  pq_ssh "$PQ_AWS" "python3 -c 'import socket,time; s=socket.create_connection((\"$PROD_QUAL_SERVER_IP\",$port),10); time.sleep(15)'" >/dev/null 2>&1 &
+  hold=$!
+  peers="$(pq_ssh "$PROD_QUAL_SERVER" "for i in 1 2 3 4 5; do sleep 2; ss -Htn state established '( sport = :$port )' | awk '{print \$NF}'; done | sort -u")"
+  wait "$hold"
+  PEERS="$peers" python3 - "$PQ_AWS" "$PROD_QUAL_SERVER_IP" "${PROD_QUAL_AGENT_HOSTS[@]}" <<'PY'
+import ipaddress, os, socket, subprocess, sys
+def address(alias):
+    told = subprocess.run(["ssh", "-G", alias], capture_output=True, text=True).stdout
+    return socket.gethostbyname(next(line.split()[1] for line in told.splitlines() if line.startswith("hostname ")))
+external, server = sys.argv[1:3]
+wanted = address(external)
+seen = {word.rsplit(":", 1)[0].strip("[]").removeprefix("::ffff:") for word in os.environ["PEERS"].split()}
+if not ipaddress.ip_address(wanted).is_global:
+    problem = "it has no public address"
+elif wanted in {server} | {address(alias) for alias in sys.argv[3:] if alias != external}:
+    problem = "it shares its address with the Server or an Agent"
+elif wanted not in seen:
+    problem = "the Server does not see it"
+else:
+    problem = None
+print("EXTERNAL_SOURCE %s address=%s seen_by_server=%s%s" % (
+    "NOT_PROVEN" if problem else "PROVEN", wanted, ",".join(sorted(seen)) or "none", ": " + problem if problem else ""))
+sys.exit(bool(problem))
+PY
+}
+
 pq_gate() {
   local name="$1" status="$2" requested_status="$2" prior_status=""
   local gates="${PROD_QUAL_GATES:-}"

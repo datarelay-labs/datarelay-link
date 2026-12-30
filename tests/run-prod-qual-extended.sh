@@ -1861,7 +1861,7 @@ phase_fixed_tcp_remote_service() {
   fi
   pq_note "FIXED_TCP_ENDPOINT=$fixed_port NORMAL_TCP_ENDPOINT=$normal_port"
 
-  local setup_rc=1 pool_ok=1 byte_ok=1 disable_ok=1 cross_pool_ok=1 cleanup_rc=1
+  local setup_rc=1 external_ok=1 pool_ok=1 byte_ok=1 disable_ok=1 cross_pool_ok=1 cleanup_rc=1
   if [[ "$target_rc" -eq 0 && "$object_rc" -eq 0 && "$create_rc" -eq 0 && "$fixed_port" =~ ^[0-9]+$ && "$normal_port" =~ ^[0-9]+$ ]]; then
     setup_rc=0
     set +e
@@ -1879,6 +1879,10 @@ PY
 
     pq_ssh "$PQ_AWS" "curl -fsS --max-time 15 http://${SERVER_IP}:$fixed_port/ | grep -q fixed-tcp-ok" >>"$evidence" 2>&1
     byte_ok=$?
+
+    pq_external_source_is_proven "$fixed_port" >>"$evidence" 2>&1
+    external_ok=$?
+    pq_note "$(grep "^EXTERNAL_SOURCE " "$evidence" | tail -n1)"
 
     # Capture latency/concurrency evidence while the Fixed TCP endpoint is live.
     pq_ssh "$PQ_AWS" "python3 -" >"$tcp_perf_raw" 2>>"$evidence" <<PY
@@ -1938,12 +1942,14 @@ PY
 
   pq_sample_server_resources "$OUT/resources/tcp-egress-after.json"
   echo "FIXED_TCP_SETUP_RC=$setup_rc" | tee -a "$PROD_QUAL_GATES"
+  echo "FIXED_TCP_EXTERNAL_RC=$external_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_POOL_RC=$pool_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_BYTE_RC=$byte_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_DISABLE_RC=$disable_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_CROSS_POOL_RC=$cross_pool_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_CLEANUP_RC=$cleanup_rc" | tee -a "$PROD_QUAL_GATES"
-  if [[ "$setup_rc" -eq 0 && "$pool_ok" -eq 0 && "$byte_ok" -eq 0 && "$disable_ok" -eq 0 && "$cross_pool_ok" -eq 0 && "$cleanup_rc" -eq 0 ]]; then
+  if [[ "$external_ok" -eq 0 ]]; then pq_gate FIXED_TCP_EXTERNAL_SOURCE PASS; else pq_gate FIXED_TCP_EXTERNAL_SOURCE FAIL; fi
+  if [[ "$setup_rc" -eq 0 && "$external_ok" -eq 0 && "$pool_ok" -eq 0 && "$byte_ok" -eq 0 && "$disable_ok" -eq 0 && "$cross_pool_ok" -eq 0 && "$cleanup_rc" -eq 0 ]]; then
     pq_gate FIXED_TCP_REMOTE_SERVICE_REAL PASS
     pq_gate FIXED_TCP_POOL_SEPARATION PASS
     pq_gate FIXED_TCP_DISABLE_REENABLE PASS
@@ -2051,6 +2057,32 @@ soak_availability() {
   [[ "$1" -gt 0 && "$3" -eq 0 && "$2" -lt $(( $1 / 5 + 1 )) ]]
 }
 
+# Both ends record the first packets of every connection of the soak, and the Server its queues and services. A failure can
+# then be placed on the network or on the Server. Nothing of the measurement or of its limits depends on it.
+soak_record_start() {
+  local dir="$1" host
+  SOAK_RECORDERS=()
+  mkdir -p "$dir"
+  for host in "$SERVER" "${LINUX_CLIENTS[@]}"; do
+    pq_ssh "$host" "sudo -n timeout $((SOAK_SECONDS + 90)) tcpdump -i any -n -l -tt 'tcp port ${EGRESS_PORT} and tcp[tcpflags] & (tcp-syn|tcp-rst) != 0'" \
+      >"$dir/$host.syn" 2>"$dir/$host.err" </dev/null &
+    SOAK_RECORDERS+=($!)
+  done
+  soak_server_state "$dir" start
+}
+
+soak_server_state() {
+  pq_ssh "$SERVER" "date -u +%FT%TZ; nstat -az TcpExtListenOverflows TcpExtListenDrops TcpExtTCPReqQFullDrop; ss -Hltn '( sport = :${EGRESS_PORT} )'; systemctl show -p Id,ActiveState,NRestarts,MainPID,ActiveEnterTimestamp drlink-egress drlink-access drlink-server" \
+    >"$1/server-state-$2.txt" 2>&1 </dev/null || true
+}
+
+soak_record_stop() {
+  local dir="$1" since="$2" pid
+  soak_server_state "$dir" end
+  pq_ssh "$SERVER" "sudo -n journalctl --no-pager -o short-iso-precise --since '@$since' -u 'drlink-*'" >"$dir/server-journal.txt" 2>&1 </dev/null || true
+  for pid in "${SOAK_RECORDERS[@]}"; do wait "$pid" 2>/dev/null; done
+}
+
 phase_soak() {
   pq_note "==== SOAK ${SOAK_SECONDS}s ===="
   ensure_egress_listener || true
@@ -2060,16 +2092,21 @@ phase_soak() {
   local probe_ok=0 probe_fail=0 probe_unexplained=0
   local soak_probe_log="$OUT/extended/soak-probes.env" soak_failures="$OUT/extended/soak-failures.tsv"
   : >"$soak_probe_log"
-  printf 'utc\thost\tanswer\tserver_direct\n' >"$soak_failures"
+  printf 'utc\thost\tanswer\tserver_direct\tstarted\n' >"$soak_failures"
+  local soak_record="$OUT/extended/soak-record" soak_since
+  soak_since="$(date +%s)"
+  soak_record_start "$soak_record"
   while [[ "$(date +%s)" -lt "$end" ]]; do
     local host pids=()
     for host in "${LINUX_CLIENTS[@]}"; do
       (
+        started="$(date +%s)"
         code="$(pq_ssh "$host" "curl -sS -o /dev/null -w '%{http_code} curl=%{exitcode} connect=%{time_connect} total=%{time_total}' --max-time 10 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ 2>&1" 2>/dev/null)" \
           || code="${code:-no answer over ssh}"
         [[ "$code" == 200\ * ]] && exit 0
+        soak_server_state "$soak_record" "$started-$host"
         direct="$(pq_ssh "$SERVER" "curl -sS -o /dev/null -w '%{http_code}' --max-time 10 http://example.com/" 2>/dev/null || echo 000)"
-        printf '%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$host" "$(tr '\t\n' '  ' <<<"$code")" "${direct:-none}" >>"$soak_failures"
+        printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$host" "$(tr '\t\n' '  ' <<<"$code")" "${direct:-none}" "$started" >>"$soak_failures"
         [[ "$direct" == "200" ]] && exit 1
         exit 3
       ) &
@@ -2097,6 +2134,11 @@ phase_soak() {
   echo "SOAK_PROBE_UNEXPLAINED=$probe_unexplained" | tee -a "$soak_probe_log" "$PROD_QUAL_GATES"
   pq_sample_server_resources "$OUT/resources/soak-end.json"
   stop_resource_sampler
+  soak_record_stop "$soak_record" "$soak_since"
+  if [[ "$probe_fail" -gt 0 ]]; then
+    python3 "$ROOT/tests/lib/soak-failure-cause.py" "$soak_record" "$soak_failures" "$SERVER" >"$OUT/extended/soak-failure-causes.txt" 2>&1
+    pq_note "$(sed 's/^/SOAK_FAILURE /' "$OUT/extended/soak-failure-causes.txt")"
+  fi
   echo "SOAK_DURATION=${SOAK_SECONDS}s" | tee -a "$PROD_QUAL_GATES"
   local resource_ok=0
   set +e
