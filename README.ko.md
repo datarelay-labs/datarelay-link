@@ -26,7 +26,7 @@
 
 ---
 
-> **라이선스 — Source Available:** Data Relay Link는 개인 사용 및 조직 내부 상업 운영에 무료입니다. 내부 소스 수정은 허용됩니다. 재판매, 상업적 재배포, OEM/화이트라벨, 경쟁·파생 상업 제품, SaaS/호스팅/관리형 서비스 제공에는 별도의 서면 commercial license가 필요합니다. 자세한 내용은 [LICENSE](LICENSE)와 [LICENSING.md](LICENSING.md)를 참고하십시오.
+> **라이선스 — Source Available:** Data Relay Link는 소스 공개형(Source Available) 소프트웨어이며 오픈소스가 아닙니다. 개인의 비상업적 사용은 무료이며, 기업·기관의 사용(내부 업무 및 고객 소유 환경 배포 포함)과 상업적 사용은 Data Relay Labs와 별도의 서면 상용 라이선스 협의 및 계약이 필요합니다. 제3자 라이선스와 이전 버전에서 이미 부여된 권리는 유지됩니다. 자세한 내용은 [LICENSE](LICENSE) 및 [LICENSING.md](LICENSING.md).
 
 ## Data Relay Link란
 
