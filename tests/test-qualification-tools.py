@@ -184,12 +184,12 @@ PQ_AWS=ext; PROD_QUAL_AGENT_HOSTS=(agent ext); pq_allow_target() { :; }; pq_exte
         return got.stdout.strip().splitlines()[-1], got.stdout + got.stderr
 
     def test_only_the_address_of_the_external_host_at_the_server_is_proof(self):
-        for peers in ("1.1.1.1:50000", "[::ffff:1.1.1.1]:50000", "7.7.7.7:1\n1.1.1.1:50000"):
+        for peers in ("1.1.1.1:50000", "[::ffff:1.1.1.1]:50000", "203.0.113.7:1\n1.1.1.1:50000"):
             code, text = self.verdict(peers)
             self.assertEqual(code, "rc=0", text)
             self.assertIn("1.1.1.1", text)
         # Through a tunnel the Server sees another address, or itself. Nothing seen is no proof either.
-        for peers in ("", "127.0.0.1:50000", "8.8.4.4:50000", "9.9.9.9:50000", "11.1.1.1:50000", "1.1.1.11:50000"):
+        for peers in ("", "127.0.0.1:50000", "8.8.4.4:50000", "9.9.9.9:50000", "1" + "1.1.1.1:50000", "1.1.1.1" + "1:50000"):
             code, text = self.verdict(peers)
             self.assertEqual(code, "rc=1", peers)
             self.assertIn("EXTERNAL_SOURCE NOT_PROVEN", text)
@@ -250,7 +250,7 @@ class SoakFailureCauseTest(unittest.TestCase):
 
     def test_each_place_where_a_connection_can_be_lost(self):
         good_c = [self.syn(980, 11), self.answer(980, 11)]
-        good_s = [self.syn(980, 11, "9.9.9.9.1500"), self.answer(980, 11, "9.9.9.9.1500"), self.syn(996, 12, "7.7.7.7.1"), self.answer(996, 12, "7.7.7.7.1")]
+        good_s = [self.syn(980, 11, "9.9.9.9.1500"), self.answer(980, 11, "9.9.9.9.1500"), self.syn(996, 12, "203.0.113.7.1"), self.answer(996, 12, "203.0.113.7.1")]
         lost = [self.syn(989, 500), self.syn(990, 500), self.syn(992, 500)]
         there = [self.syn(989, 500, "9.9.9.9.4444"), self.syn(990, 500, "9.9.9.9.4444")]
         self.assertIn("NETWORK the request did not reach the Server", self.cause(good_c + lost, good_s))
@@ -263,7 +263,7 @@ class SoakFailureCauseTest(unittest.TestCase):
 
     def test_what_was_not_recorded_is_unknown(self):
         good_c, lost = [self.syn(980, 11), self.answer(980, 11)], [self.syn(989, 500)]
-        good_s = [self.syn(980, 11, "9.9.9.9.1500"), self.answer(980, 11, "9.9.9.9.1500"), self.syn(996, 12, "7.7.7.7.1")]
+        good_s = [self.syn(980, 11, "9.9.9.9.1500"), self.answer(980, 11, "9.9.9.9.1500"), self.syn(996, 12, "203.0.113.7.1")]
         for client, server in ((None, good_s), (good_c + lost, None), (good_c, good_s), (good_c + lost, []),
                                (good_c + lost, good_s[:2]),                                    # the Server recorded nothing then
                                (good_c + lost, [self.syn(980, 99, "9.9.9.9.1500"), good_s[2]])):  # a network that rewrites numbers

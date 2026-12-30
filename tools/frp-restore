@@ -1672,13 +1672,10 @@ def _unit_is_enabled(unit) -> bool:
 
 def _start_mcp_left_stopped() -> None:
     """It did not run when this restore began, so its failure is not one of the restore."""
-    try:
-        if subprocess.run(["systemctl", "start", "drlink-mcp-bridge.service"], check=False, timeout=40).returncode == 0:
-            return
-    except subprocess.TimeoutExpired:
-        pass
-    print("WARNING: drlink-mcp-bridge.service was stopped before this restore and did not start. "
-          "Run: sudo drlink system diagnostics", file=sys.stderr)
+    # `timeout` in place of the one of subprocess: an answer that does not come is a failure like any other.
+    if subprocess.run(["timeout", "40", "systemctl", "start", "drlink-mcp-bridge.service"], check=False).returncode != 0:
+        print("WARNING: drlink-mcp-bridge.service was stopped before this restore and did not start. "
+              "Run: sudo drlink system diagnostics", file=sys.stderr)
 
 
 def _start_db_writers() -> None:

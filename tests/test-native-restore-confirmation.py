@@ -242,7 +242,7 @@ class RestoreTool(unittest.TestCase):
                     mock.patch.object(self.tool, "_unit_is_enabled", lambda _unit: enabled, create=True):
                 code, _steps, out = self.run_main(_stop_db_writers=lambda _r: False)
             self.assertEqual(code, 0, "a service that was not running before cannot undo the restore:\n" + out)
-            self.assertEqual(calls.count("systemctl start drlink-mcp-bridge.service"), starts, (enabled, earlier, calls))
+            self.assertEqual(calls.count("timeout 40 systemctl start drlink-mcp-bridge.service"), starts, (enabled, earlier, calls))
             self.assertEqual("did not start" in out, bool(starts), out)
 
     def test_a_restore_that_cannot_start_keeps_the_record_of_an_earlier_one(self):
