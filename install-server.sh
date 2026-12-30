@@ -677,7 +677,11 @@ frp_ensure_nginx() {
   esac
   bin="$(frp_nginx_bin)"
   if [[ -z "$bin" || ! -x "$bin" ]]; then
-    echo "ERROR: nginx was installed but the nginx binary was not found" >&2
+    echo "ERROR: nginx could not be installed: the nginx binary was not found" >&2
+    # Nothing was added: an nginx that is there at the next run is not ours.
+    if [[ "${FRP_NGINX_PACKAGE_WAS_INSTALLED:-0}" != 1 ]]; then
+      rm -f "$(frp_nginx_ownership_path)"
+    fi
     return 1
   fi
   FRP_NGINX_BIN="$bin"

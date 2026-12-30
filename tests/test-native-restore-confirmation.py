@@ -223,6 +223,25 @@ class RestoreTool(unittest.TestCase):
         code, steps, out = self.run_main()
         self.assertEqual((code, steps), (0, ["stop", "apply", "restart"]), out)
 
+    def test_the_service_that_an_interrupted_restore_stopped_runs_again(self):
+        for enabled, earlier, starts in ((True, True, 1), (False, True, 0), (True, False, 0)):
+            calls = []
+
+            def run(command, **_kw):
+                calls.append(" ".join(map(str, command)))
+                return subprocess.CompletedProcess(command, 0, "", "")
+            marker = self.root / "var/lib/drlink/server-update-pending.json"
+            marker.unlink(missing_ok=True)
+            shutil.rmtree(self.tmp / "extracted", ignore_errors=True)
+            if earlier:
+                self.write("var/lib/drlink/server-update-pending.json",
+                           '{"operation": "restore", "phase": "commit", "snapshot_path": "/earlier"}')
+            with mock.patch.object(self.tool.subprocess, "run", run), \
+                    mock.patch.object(self.tool, "_unit_is_enabled", lambda _unit: enabled, create=True):
+                code, _steps, out = self.run_main(_stop_db_writers=lambda _r: False)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(calls.count("systemctl start drlink-mcp-bridge.service"), starts, (enabled, earlier, calls))
+
     def test_a_restore_that_cannot_start_keeps_the_record_of_an_earlier_one(self):
         earlier = '{"operation": "restore", "phase": "commit", "snapshot_path": "/earlier"}'
         marker = self.write("var/lib/drlink/server-update-pending.json", earlier)

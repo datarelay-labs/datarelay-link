@@ -1664,12 +1664,18 @@ def _stop_db_writers(root: Path) -> bool:
     return mcp
 
 
+def _unit_is_enabled(unit) -> bool:
+    if os.environ.get("FRP_SKIP_SYSTEMD") or os.environ.get("FRP_DEPLOY_TEST_ROOT"):
+        return False
+    return subprocess.run(["systemctl", "is-enabled", "--quiet", unit], check=False, timeout=10).returncode == 0
+
+
 def _start_db_writers() -> None:
     """After a restore that did not begin: what was stopped for it runs again."""
     if os.environ.get("FRP_SKIP_SYSTEMD") or os.environ.get("FRP_DEPLOY_TEST_ROOT"):
         return
     for unit in ("drlink-allocator.service", "drlink-mcp-bridge.service"):
-        if subprocess.run(["systemctl", "is-enabled", "--quiet", unit], check=False, timeout=10).returncode == 0:
+        if _unit_is_enabled(unit):
             subprocess.run(["systemctl", "start", unit], check=False, timeout=40)
 
 
@@ -1900,11 +1906,14 @@ def calculate_restore_access_security_impact(root: Path, extracted: Path) -> dic
             live_conn = None
     try:
         if live_conn is None:
-            # Missing or unreadable live DB: treat as No Policy (ALLOW) for all families.
+            # Missing or unreadable live DB: treat as No Policy (DENY) for all families, so that
+            # whatever the backup allows is named before it returns.
             live_conn = sqlite3.connect(":memory:")
             live_conn.row_factory = sqlite3.Row
             with ConnectionWriter(live_conn).batch():
                 live_conn.execute("CREATE TABLE clients (id TEXT, label TEXT, hostname TEXT, status TEXT, trust_status TEXT)")
+                live_conn.execute("CREATE TABLE system_meta (key TEXT PRIMARY KEY, value TEXT)")
+                live_conn.execute("INSERT INTO system_meta(key,value) VALUES ('remote_access_denies_by_default','1')")
                 for plane in ("remote", "internet", "ai"):
                     live_conn.execute(
                         "CREATE TABLE IF NOT EXISTS access_policies ("
@@ -2163,6 +2172,9 @@ def main() -> int:
                     raise RestoreError("UEI recovery quiescence unconfirmed; no changes were applied: %s" % exc) from exc
             try:
                 mcp_stopped=_stop_db_writers(root) or mcp_stopped
+                if earlier is not None and not mcp_stopped:
+                    # An earlier restore was cut off: it may have stopped the service and never started it again.
+                    mcp_stopped=_unit_is_enabled("drlink-mcp-bridge.service")
             except Exception as exc:
                 # Nothing was replaced yet, so the services go on with what they had.
                 interruption.ignore()
