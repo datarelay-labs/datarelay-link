@@ -446,8 +446,9 @@ when no public MCP certificate is currently served. Retained active certificate
 metadata remains reserved until its associated material is explicitly retired.
 Unsetting a public/bootstrap alias remains available for recovery. The backend
 is HTTP on loopback only and may not use reserved DRLink ports or pools.
-No arbitrary nginx directives, include files, listener overrides or
-default-server selections are supported. Root-controlled certificate/key
+This schema does not support arbitrary nginx directives or listener overrides.
+Use schema 2 below for existing operator-owned native HTTP server fragments.
+Default-server selections remain prohibited. Root-controlled certificate/key
 paths (including Certbot live symlinks) must exist; external private keys
 remain root-only. Before activating a rendered frontend, the certificate
 must have a matching DNS SAN (a conventional single-label certificate
@@ -456,22 +457,82 @@ key. This opt-in identity check requires python3-cryptography. Back up the exter
 separately. DRLink does not issue/renew external certificates or manage that
 application's lifecycle.
 
-During migration, translate the existing external vhost into this JSON
-contract and preserve a private backup of the old generated config. Do not
-copy arbitrary nginx text into the product renderer. Use the supported Server
-product update/reconfigure path in an approved maintenance window to regenerate
-and validate the frontend (same-version update detects changed intent); verify each hostname with its normal CA and test
-real backend traffic. Invalid or conflicting intent refuses activation and
-retains the previous generated config. Installer, product update and MCP TLS
-regeneration use the same renderer; product rollback leaves operator intent
-untouched. Server backup includes the JSON; restore applies it when present
-and preserves a local opt-in when an older backup lacks it. Backup validation
-and restore preflight check effective external intent against candidate Server
-and MCP TLS roles and verify destination certificate material before state
-replacement; the restored frontend must support the external intent. Provision
-the external certificate paths before restoring. An empty
-vhosts list explicitly removes the extension on regeneration. Do not edit the
-generated config or disable certificate verification as a recovery shortcut.
+### Operator-owned native HTTPS ingress (schema 2)
+
+The generated frontend is product-owned. Native virtual host fragments remain
+operator-owned and are referenced through the protected extension manifest:
+
+```json
+{
+  "schema_version": 2,
+  "vhosts": [],
+  "includes": ["/etc/operator-ingress/apps.conf"],
+  "health_checks": {
+    "app.example.com": {"path": "/healthz"}
+  }
+}
+```
+
+Each include is an absolute literal path (a basename glob is also supported).
+Fragments must contain HTTP server blocks with exact DNS names, explicit
+shared IPv4 listeners, and explicit HTTPS certificate/key paths. Root-owned,
+non-writable directory and file boundaries are required; symlinked include
+files, wildcard/regex names, default-server selectors, unsupported listener
+layouts, and conflicts with product or external authorities fail closed.
+The fragment may retain its application-specific locations, proxy directives
+and ACME routing. Neither external extension form may be activated with the separate stream-SNI
+listener until source-preserving shared routing is qualified. An unsupported layout must be reviewed,
+not silently discarded.
+
+The renderer discovers legacy literal includes directly inside the existing
+HTTP context and persists them into schema 2 before replacing generated
+configuration. It does not modify the fragments. Other include contexts are
+rejected rather than guessed. Schema 1 remains supported. Preserve existing
+operator inline customizations by moving them into a reviewed fragment before
+migration. An unregistered inline HTTP virtual host refuses regeneration;
+inline arbitrary directives are not a supported extension contract.
+Never edit the generated configuration as the permanent configuration source.
+
+Installer, project update, certificate refresh and restore use the same
+external ingress review. Candidate nginx syntax validation includes expanded
+fragment contents. The live renderer retains native include statements and a
+digest of the reviewed intent. Same-version update detects changed intent.
+When the existing frontend unit is unchanged, reload is graceful and requires
+a new worker generation, not merely successful signal delivery.
+
+For a registered HTTPS host the default observation is GET / using system
+trust. An optional health_checks entry selects a read-only path and an
+explicit private CA file (ca_file); certificate trust, hostname and expected
+leaf verification remain enabled. Pre/post activation compares route inventory,
+TLS, HTTP status and authentication challenge scheme. A new outage or changed
+healthy response fails activation; an unchanged existing failure is reported
+as pre-existing, not healthy. HTTP-only listener inventory is structural,
+not a live application health probe. No client credentials or authenticated
+session replay are required.
+
+Backup includes the manifest; separately back up external fragment files,
+certificates and application state. Restore checks effective intent against
+candidate roles and destination material, and refuses loss of native ingress.
+Older software without schema 2 support cannot regenerate it safely; keep the
+pre-update generated file and manifest backup for any approved downgrade.
+Explicitly removing registered native includes requires schema 2 with an
+empty includes list; do not delete the manifest to remove routes.
+
+### Approved production rollout
+
+1. Capture the working frontend, protected extension manifest (or absence),
+   operator fragments, certificate references, active service inventory and
+   verified HTTPS baseline. Retain a private rollback snapshot.
+2. Verify the exact qualified artifact and candidate configuration on a native
+   staging fixture. Do not activate an unqualified development source.
+3. Perform the supported Server project update in an approved maintenance
+   window. Validate the migration and digest, nginx syntax, new workers,
+   product health and every registered external HTTPS authority.
+4. If any new regression occurs, stop activation and use the existing
+   transaction rollback. Verify old frontend bytes, TLS/SNI, product health
+   and operator services again. Retain the operator-owned migration state;
+   do not overwrite the fragments or disable certificate verification.
+
 
 ## Current-line upgrade suite
 

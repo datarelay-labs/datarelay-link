@@ -1269,28 +1269,31 @@ def verify_restored_control_state(
                 _wait_until_ready(frontend_healthy, "verified frontend proxy health check failed")
 
 
-def validate_restore_external_frontend(root: Path, extracted: Path) -> None:
-    """Check effective external intent against the restored authorities before cutover."""
+def validate_restore_external_frontend(root: Path, extracted: Path):
+    """Check effective operator intent against candidate authorities, without
+    overwriting native ingress from an older product backup."""
     payload = extracted / "payload"
     rel = "etc/drlink/frontend-external-vhosts.json"
     source = payload if (payload / rel).exists() else root
-    if not ((source / rel).exists() or (source / rel).is_symlink()):
-        return
     frontend = _load_module("frp_frontend", "frp_frontend.py")
     if frontend is None:
-        raise RestoreError("external frontend intent validator unavailable")
+        if (source / rel).exists():
+            raise RestoreError("external frontend intent validator unavailable")
+        return None
     try:
         roles = frontend.external_reserved_roles(payload)
-        entries = frontend.load_external_vhosts(
-            source, reserved_hosts=roles[0], reserved_ports=roles[1])
-        if entries:
-            # The candidate DB and certificate metadata determine the restored roles.
-            frontend.validate_external_mcp_authority(entries, payload)
-            # A backup's certificates are not external application material.
-            # Verify the actual destination references before any state write.
-            frontend.validate_external_vhost_material(entries, root)
-            if not (payload / "etc/drlink/frontend.conf").is_file():
-                raise ValueError("external HTTPS intent requires a restored single-443 frontend")
+        import frp_server_config
+        cfg=frp_server_config.load_config(payload / 'etc/drlink/config.json')
+        port=int(cfg.get('frp_control_public_port') or 443)
+        effective=frontend.external_ingress_plan(root,intent_root=source,legacy_root=payload,
+            authority_root=payload,reserved_hosts=roles[0],reserved_ports=roles[1],frontend_port=port)
+        local=frontend.external_ingress_for_root(root)
+        if (set(local['paths'])-set(effective['paths'])
+                or local['paths'] and local['checks']!=effective['checks']):
+            raise ValueError("restore would discard local native ingress; retain operator intent first")
+        if effective['listeners'] and not (payload / "etc/drlink/frontend.conf").is_file():
+            raise ValueError("external HTTPS intent requires a restored single-443 frontend")
+        return effective
     except (OSError, ValueError) as exc:
         raise RestoreError("invalid effective external frontend intent: %s" % exc) from exc
 
@@ -1308,15 +1311,17 @@ def restart_services(root: Path, allow_hook: bool = True) -> None:
         "drlink-tcp-egress.service",
     ]
     if (root / "etc/drlink/frontend.conf").is_file():
-        if allow_hook and (root / "etc/drlink/frontend-external-vhosts.json").exists():
+        if allow_hook:
             # Canonical regeneration validates the restored operator intent,
             # external certificate references and effective nginx config.
             lib = str(Path(__file__).resolve().parent)
             if lib not in sys.path:
                 sys.path.insert(0, lib)
-            import drlink_mcp_tls
-            material = drlink_mcp_tls.frontend_tls_material(root)
-            drlink_mcp_tls.refresh_frontend_config(root, enabled=bool(material))
+            import frp_frontend
+            if frp_frontend.external_ingress_for_root(root)['digest']!='ABSENT':
+                import drlink_mcp_tls
+                material = drlink_mcp_tls.frontend_tls_material(root)
+                drlink_mcp_tls.refresh_frontend_config(root, enabled=bool(material))
         units.append("drlink-frontend.service")
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "restart", *units], check=True)
@@ -1647,7 +1652,12 @@ def main() -> int:
             )
             if gate == "cancelled":
                 return 1
-            validate_restore_external_frontend(root, candidate)
+            external_plan=validate_restore_external_frontend(root, candidate)
+            external_before=None
+            if (external_plan is not None and not os.environ.get("FRP_SKIP_SYSTEMD")
+                    and not os.environ.get("FRP_DEPLOY_TEST_ROOT")):
+                import frp_frontend
+                external_before=frp_frontend.external_ingress_health_snapshot(root,plan=external_plan)
             previous_revision = _read_restore_revision_floor(root)
             snapshot = make_snapshot(root)
             rollback_kind, rollback_temp, rollback = classify_rollback_snapshot(snapshot)
@@ -1668,6 +1678,8 @@ def main() -> int:
                 _reapply_egress_permissions_after_restore(root)
                 restart_services(root)
                 verify_restored_control_state(root)
+                if external_before is not None:
+                    frp_frontend.verify_external_ingress_after(root,external_before)
             except Exception as restore_exc:
                 if rollback_kind == "VALIDATED" and rollback is not None:
                     try:

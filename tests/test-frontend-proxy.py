@@ -1005,6 +1005,260 @@ def test_external_vhosts_live_and_validation():
             thread.join(timeout=2)
 
 
+
+def test_native_include_migration_and_live_sni():
+    """Reproduce a lost operator include and prove native HTTPS after reload."""
+    import drlink_mcp_tls
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Event, Thread
+    from http.client import HTTPResponse
+    stream_ready=Event()
+    stream_release=Event()
+    health = {"beta": 200, "alpha": 401}
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path=='/stream':
+                self.send_response(200)
+                self.send_header('Content-Length','2')
+                self.end_headers()
+                self.wfile.write(b'A')
+                self.wfile.flush()
+                stream_ready.set()
+                if stream_release.wait(10):
+                    self.wfile.write(b'B')
+                    self.wfile.flush()
+                return
+            status = health["alpha"] if self.path=='/private' else health["beta"] if self.path=='/healthz' else 200
+            self.send_response(status)
+            if status == 401:
+                self.send_header('WWW-Authenticate', 'Basic realm="fixture"')
+            self.end_headers()
+            self.wfile.write(b'operator-service')
+        def log_message(self,*args):
+            pass
+    with tempfile.TemporaryDirectory(prefix='drlink-native-ingress-') as tmp:
+        base=Path(tmp)
+        control='control.example.com'
+        hosts=('alpha.example.com','beta.example.com')
+        pki=frp_pki.ensure_pki(str(base/'etc/drlink/pki'),control)
+        external={h:frp_pki.ensure_pki(str(base/h),h) for h in hosts}
+        port=free_port()
+        cfg={'role':'server','deployment_mode':'single443','public_host':control,
+             'frp_control_public_port':port,'frp_control_listen_port':7000,'allocator_listen_port':6099}
+        (base/'etc/drlink/config.json').write_text(json.dumps(cfg))
+        dest=base/'etc/drlink/frontend.conf'
+        manifest=base/frp_frontend.EXTERNAL_VHOST_REL
+        temp=base/'var/lib/drlink/nginx'
+        for name in ('body','proxy','fastcgi','uwsgi','scgi'):
+            (temp/name).mkdir(parents=True,exist_ok=True)
+        run=base/'run/drlink/frontend'
+        run.mkdir(parents=True)
+        operator=base/'operator'
+        operator.mkdir()
+        backend=ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        thread=Thread(target=backend.serve_forever,daemon=True)
+        thread.start()
+        options=dict(public_host=control,frontend_port=port,allocator_listen_port=6099,
+                     control_listen_port=7000,ca_cert=pki['ca_crt'],server_cert=pki['server_crt'],
+                     server_key=pki['server_key'],pid_path=str(run/'nginx.pid'),temp_root=str(temp),
+                     external_root=base)
+        paths=[]
+        for i,h in enumerate(hosts):
+            material=external[h]
+            path=operator/('%s.conf'%i)
+            path.write_text('server { listen %s ssl; server_name %s;\n'
+                'ssl_certificate %s; ssl_certificate_key %s;\n'
+                'location / { proxy_buffering off; proxy_pass http://127.0.0.1:%s; }\n}\n'%
+                (port,h,material['server_crt'],material['server_key'],backend.server_port))
+            paths.append(str(path))
+        hashes={p:Path(p).read_bytes() for p in paths}
+        old=frp_frontend.render_nginx_conf(**options)
+        assert not any(p in old for p in paths)
+        index=old.rfind('}')
+        legacy=old[:index]+''.join('    include %s;\n'%p for p in paths)+old[index:]
+        inline=old[:index]+Path(paths[0]).read_text()+old[index:]
+        dest.write_text(inline)
+        try:
+            frp_frontend.render_nginx_conf(**options)
+        except ValueError as exc:
+            assert 'unmanaged inline' in str(exc),exc
+        else:
+            fail('unregistered inline virtual host was silently discarded')
+        assert dest.read_text()==inline and not manifest.exists()
+        dest.write_text(legacy)
+        # A missing manifest must not cause either legacy include to disappear.
+        candidate=frp_frontend.render_nginx_conf(**options)
+        assert all(candidate.count('include %s;'%p)==1 for p in paths)
+        assert not manifest.exists()
+        frp_frontend.write_nginx_conf(base/'candidate.conf',**options)
+        doc=json.loads(manifest.read_text())
+        assert doc=={'schema_version':2,'vhosts':[],'includes':paths,'health_checks':{}}
+        assert manifest.stat().st_mode&0o777==0o600
+        assert dest.read_text()==legacy
+        assert candidate==(base/'candidate.conf').read_text()
+        assert candidate==frp_frontend.render_nginx_conf(**options)
+        # No unsafe/global include, conflict, writable source or ambiguous name.
+        before=Path(paths[0]).read_text()
+        for bad in ('map $host $unexpected { default 1; }',
+                    before.replace(hosts[0],control),
+                    before.replace('ssl;', 'ssl default_server;',1),
+                    before.replace('listen %s'%port,'listen 127.0.0.1:%s'%port)):
+            Path(paths[0]).write_text(bad)
+            try:
+                frp_frontend.render_nginx_conf(**options)
+            except ValueError:
+                pass
+            else:
+                fail('invalid native include accepted',bad)
+        Path(paths[0]).write_text(before)
+        Path(paths[0]).chmod(0o666)
+        try:
+            frp_frontend.render_nginx_conf(**options)
+        except ValueError:
+            pass
+        else:
+            fail('writable native include accepted')
+        Path(paths[0]).chmod(0o644)
+        proc=None
+        try:
+            nginx=nginx_bin()
+            if not nginx:
+                fail('native HTTPS ingress test requires nginx')
+            # The original incident: product-only regeneration has no
+            # external SNI, and the normal external CA rejects its leaf.
+            dest.write_text(old)
+            proc=subprocess.Popen([nginx,'-c',str(dest)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline:
+                try:
+                    with socket.create_connection(('127.0.0.1',port),timeout=1) as raw:
+                        with ssl.create_default_context(cafile=pki['ca_crt']).wrap_socket(raw,server_hostname=control):
+                            break
+                except (OSError,ssl.SSLError):
+                    time.sleep(.05)
+            else:
+                fail('isolated nginx did not start')
+            for h in hosts:
+                wrong=frp_doctor.https_loopback_get(h,port,'/',external[h]['ca_crt'],timeout=2)
+                assert not wrong.get('ok'),wrong
+            # Reapply legacy and migrate through real certificate lifecycle
+            # renderer; the generated config retains exact native includes.
+            dest.write_text(legacy)
+            snapshot=drlink_mcp_tls.refresh_frontend_config(base)
+            assert snapshot['previous']==legacy.encode()
+            assert dest.read_text()==candidate
+            drlink_mcp_tls.reload_frontend(base)
+            def verify():
+                deadline=time.monotonic()+5
+                for h in hosts:
+                    while time.monotonic()<deadline:
+                        result=frp_doctor.https_loopback_get(h,port,'/',external[h]['ca_crt'],timeout=1)
+                        if result.get('ok'):
+                            break
+                        time.sleep(.05)
+                    else:
+                        fail('native SNI not restored',result)
+                    assert result['body']==b'operator-service'
+                    wrong=frp_doctor.https_loopback_get(h,port,'/',pki['ca_crt'],timeout=1)
+                    assert not wrong.get('ok')
+            verify()
+            assert drlink_mcp_tls.refresh_frontend_config(base)['previous']==candidate.encode()
+            verify()
+            # Nginx syntax failure must never replace the active file.
+            Path(paths[0]).write_text(before.replace('location / {','not_a_directive on; location / {'))
+            try:
+                drlink_mcp_tls.refresh_frontend_config(base)
+            except drlink_mcp_tls.McpTlsError:
+                pass
+            else:
+                fail('invalid native fragment survived nginx validation')
+            finally:
+                Path(paths[0]).write_text(before)
+            assert dest.read_text()==candidate
+            verify()
+            # Removing a lost manifest must not silently delete managed routes.
+            manifest.unlink()
+            try:
+                frp_frontend.render_nginx_conf(**options)
+            except ValueError:
+                pass
+            else:
+                fail('missing migrated operator intent accepted')
+            manifest.write_text(json.dumps(doc));manifest.chmod(0o600)
+            assert all(Path(p).read_bytes()==hashes[p] for p in paths)
+            # Explicit private trust roots, normal TLS hostname and leaf verification.
+            doc['health_checks']={
+                hosts[0]:{'path':'/private','ca_file':external[hosts[0]]['ca_crt']},
+                hosts[1]:{'path':'/healthz','ca_file':external[hosts[1]]['ca_crt']}}
+            manifest.write_text(json.dumps(doc))
+            candidate=frp_frontend.render_nginx_conf(**options)
+            dest.write_text(candidate)
+            frp_frontend.reload_frontend_generation(base)
+            baseline=frp_frontend.external_ingress_health_snapshot(base,require_rendered=True)
+            assert baseline['observations'][hosts[0]]['status']==401,baseline
+            assert baseline['observations'][hosts[0]]['auth_scheme']=='basic',baseline
+            assert baseline['observations'][hosts[1]]['status']==200,baseline
+            assert all(o['tls'] and o['failure'] is None for o in baseline['observations'].values()),baseline
+            health['beta']=503
+            try:
+                frp_frontend.verify_external_ingress_after(base,baseline,timeout=0)
+            except ValueError:
+                pass
+            else:
+                fail('new upstream outage was not rejected')
+            unhealthy=frp_frontend.external_ingress_health_snapshot(base)
+            result=frp_frontend.verify_external_ingress_after(base,unhealthy,timeout=0)
+            assert len(result['preexisting'])==1 and not result['regressions'],result
+            health['beta']=200
+            health['alpha']=200
+            try:
+                frp_frontend.verify_external_ingress_after(base,baseline,timeout=0)
+            except ValueError:
+                pass
+            else:
+                fail('auth challenge regression was not rejected')
+            health['alpha']=401
+            # Actual nginx refusal of invalid reload must leave old workers live.
+            dest.write_text(candidate+'\ninvalid_drlink_fixture_directive on;\n')
+            try:
+                frp_frontend.reload_frontend_generation(base,timeout=.5)
+            except ValueError:
+                pass
+            else:
+                fail('invalid nginx reload reported success')
+            finally:
+                dest.write_text(candidate)
+            verify()
+            # A response admitted by the old TLS worker must drain normally
+            # while new verified SNI connections select the new generation.
+            with socket.create_connection(('127.0.0.1',port),timeout=3) as raw:
+                context=ssl.create_default_context(cafile=external[hosts[0]]['ca_crt'])
+                with context.wrap_socket(raw,server_hostname=hosts[0]) as conn:
+                    conn.sendall(('GET /stream HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n'%hosts[0]).encode('ascii'))
+                    response=HTTPResponse(conn)
+                    try:
+                        response.begin()
+                        assert response.status==200 and response.read(1)==b'A'
+                        assert stream_ready.is_set()
+                        frp_frontend.reload_frontend_generation(base)
+                        assert not frp_frontend.verify_external_ingress_after(base,baseline)['regressions']
+                        stream_release.set()
+                        assert response.read(1)==b'B'
+                    finally:
+                        stream_release.set()
+                        response.close()
+            pass_('EXTERNAL_INGRESS_EXISTING_TLS_CONNECTION_SURVIVES_RELOAD')
+            pass_('EXTERNAL_INGRESS_HEALTH_DIFFERENTIAL_AND_RELOAD_FAILURE')
+            pass_('NATIVE_INCLUDE_MIGRATION_REAL_TLS_SNI_AND_ROLLBACK')
+        finally:
+            stream_release.set()
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            backend.shutdown()
+            backend.server_close()
+            thread.join(timeout=2)
+
 def main():
     test_backend_identity_ip_and_dns()
     test_502_html_is_not_a_ca()
@@ -1013,6 +1267,7 @@ def main():
     test_live_management_routes_through_frontend()
     test_external_certificate_validity_and_wildcards()
     test_external_vhosts_live_and_validation()
+    test_native_include_migration_and_live_sni()
     print()
     print('FRONTEND_PROXY_TEST=PASS')
 

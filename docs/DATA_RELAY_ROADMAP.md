@@ -42,6 +42,16 @@ SIEM/reporting
 broad vendor destination catalogs
 ```
 
+### P0 — HTTPS ingress preservation (issue #359, 2026-12-16)
+
+Production incident: the December 14 product update regenerated frontend.conf
+without a pre-existing operator HTTP include. Product-only health did not
+detect the external SNI regression. Implement protected native include intent,
+safe migration and differential verified HTTPS health across the common
+frontend lifecycle. Qualify native reload/rollback, structured-vhost regression,
+upgrade and restore; obtain exact-HEAD CI before an approved production rollout.
+This incident fix is independent of the paused Serving Lease integration lane.
+
 ### P0 — fixed short Zero-Touch entry (OPEN)
 
 1. Replace customer-facing commands with the fixed eight-character root-path entry templates in `ZERO_TOUCH_REGRESSION_CONTROL.md`; same form for public/private HTTPS, no prerequisite or extra fields.
