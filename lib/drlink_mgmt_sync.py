@@ -1061,6 +1061,12 @@ def _request_json(
                 "ERROR:\nDRLink Server management is temporarily unavailable (%s).\n\n"
                 "Retry after the Server management service recovers.\n\nNo changes were applied." % code
             ) from exc
+        if path == "/v1/ai-jobs/claim" and code in (502, 503, 504) and not parsed_error:
+            # The frontend speaks while the management service behind it restarts. The Server itself decided
+            # nothing, so a running AI command goes on for as long as its last renewal holds.
+            raise MgmtNoAnswerError(
+                "ERROR:\nDRLink Server management did not answer (%s). It may be restarting." % code
+            ) from exc
         raise MgmtSyncError(
             "ERROR:\nServer management request failed (%s).\n\n%s\n\nNo changes were applied."
             % (code, (parsed_error or detail).strip() or exc.reason)

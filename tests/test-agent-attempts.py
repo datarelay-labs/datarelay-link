@@ -2,10 +2,13 @@
 """Agent attempts: one lost answer ends no running job, and one command holds up no other."""
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
 import threading
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -64,6 +67,41 @@ class Renewal(unittest.TestCase):
                     for _ in answers:
                         self.lease.renew()
                 self.assertFalse(self.lease.valid())
+
+
+class ServerRestart(unittest.TestCase):
+    """The frontend goes on answering while the services behind it restart. Its 502 is not a decision of the Server."""
+
+    def renew(self, code, body):
+        url = "https://server.test"
+        lease = agent._RunningExecutionLease("/", JOB, {"a": 1}, {})
+        with mock.patch.object(mgmt, "renew_uei_running_job_on_server", return_value={"state": "active", "ttl_ms": 5000}):
+            lease.renew()
+        failure = urllib.error.HTTPError(url, code, "gateway", {}, io.BytesIO(body))
+        with mock.patch.object(mgmt, "resolve_mgmt_base_url", return_value=url), \
+             mock.patch.object(mgmt, "_load_response_mac", return_value="a" * 64), \
+             mock.patch.object(mgmt, "_sign_request_headers", return_value={"X-Mgmt-Nonce": "n"}), \
+             mock.patch.object(mgmt, "_customer_proxy_for_management", return_value=None), \
+             mock.patch.object(mgmt, "_tls_context", return_value=None), \
+             mock.patch.object(mgmt, "_management_opener") as opener:
+            opener.return_value.open.side_effect = failure
+            with contextlib.suppress(mgmt.MgmtSyncError):
+                lease.renew()
+            opener.return_value.open.assert_called_once()
+        return lease
+
+    def test_an_answer_of_the_frontend_alone_ends_no_running_job(self):
+        for code in (502, 503, 504):
+            with self.subTest(code=code):
+                lease = self.renew(code, b"<html><h1>Bad Gateway</h1></html>")
+                self.assertTrue(lease.valid())
+                self.assertLess(lease.next_check, lease.deadline, "asked again while the last answer holds")
+                self.assertEqual(lease.request["sequence"], 1, "the same renewal is asked again")
+
+    def test_every_answer_of_the_server_itself_still_counts(self):
+        for code, body in ((503, b'{"error": "no"}'), (403, b'{"error": "client is retired"}'), (400, b"{}"), (500, b"<html></html>")):
+            with self.subTest(code=code):
+                self.assertFalse(self.renew(code, body).valid())
 
 
 class Concurrency(unittest.TestCase):
