@@ -81,6 +81,11 @@ def tickets_dir(root, config) -> Path:
 
 def promised(root, config, now=None) -> dict:
     """Hostname -> enrollment, for every enrollment that can still be used."""
+    return {name: holder["id"] for name, holder in holders(root, config, now).items()}
+
+
+def holders(root, config, now=None) -> dict:
+    """Hostname -> ID and Managed Host name of the enrollment that holds it."""
     now, found = int(now if now is not None else time.time()), {}
     try:
         paths = sorted(tickets_dir(root, config).glob("*.json"))
@@ -96,7 +101,7 @@ def promised(root, config, now=None) -> dict:
             sys.stderr.write("WARNING: enrollment record %s is unreadable (%s).\n" % (path.name, type(exc).__name__))
             continue
         for name in names:
-            found[name] = str(record.get("enrollment_id") or "")
+            found[name] = {"id": str(record.get("enrollment_id") or ""), "label": str(record.get("label") or "")}
     return found
 
 
@@ -172,7 +177,9 @@ def publish(plane, client_id, services, *, config, enrollment_id="") -> list:
                     origin_contract=True, name_review=names.Review(checked=False), enrollment=enrollment_id)
             results.append({**done, "hostname": record["public_hostname"]})
         except (ControlPlaneError, ValueError) as exc:
-            results.append({**done, "error": " ".join(str(exc).split())[:300]})
+            # The Agent shows it: no word about the enrollment of another host.
+            told = getattr(exc, "public", None) or getattr(exc.__cause__, "public", None) or str(exc)
+            results.append({**done, "error": " ".join(told.split())[:300]})
     return results
 
 

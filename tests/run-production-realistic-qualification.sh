@@ -228,9 +228,13 @@ if run_feature shorturl "$ROOT/tests/run-short-url-e2e.sh"; then
   pq_gate SHORTURL_SERVER_UPGRADE PASS
   pq_gate SHORTURL_RELEASE_GATE PASS
 else
-  pq_gate SHORTURL_REAL_E2E FAIL
-  pq_gate SHORTURL_SERVER_UPGRADE FAIL
-  pq_gate SHORTURL_RELEASE_GATE FAIL
+  shorturl_rc=$?
+  shorturl_state=FAIL
+  # 3: the public address of the test was not there. That is neither a fault of the product nor a PASS.
+  [[ "$shorturl_rc" != 3 ]] || shorturl_state=BLOCKED
+  pq_gate SHORTURL_REAL_E2E "$shorturl_state"
+  pq_gate SHORTURL_SERVER_UPGRADE "$shorturl_state"
+  pq_gate SHORTURL_RELEASE_GATE "$shorturl_state"
 fi
 
 # Status/doctor truthfulness after fleet

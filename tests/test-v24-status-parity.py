@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import os
 import sys
 import tempfile
@@ -2245,6 +2246,36 @@ class StaleEndpointTruthTests(unittest.TestCase):
         # Agent-role status uses single-space alignment for this longer label.
         self.assertIn("Remote Services : 1", out)
         self.assertNotIn("Role: Unknown", out)
+
+
+    def test_AGENT_STATUS_COUNTS_SERVICES_PUBLISHED_BY_HOSTNAME(self):
+        v24.ensure_v2_schema(self.agent.conn)
+
+        def port(name, deleting=0):
+            self.agent.conn.execute(
+                "INSERT INTO agent_remote_services(name,destination,service_object,enabled,status,pending_allocation,"
+                "delete_pending,pool_class,reason,updated_at) VALUES (?,'this-host','ssh',1,'HEALTHY',0,?,'normal','','2026-09-19T00:00:00Z')",
+                (name, deleting))
+
+        def by_name(name):
+            self.agent.conn.execute(
+                "INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES('pending-web-publication',?,?,'2026-09-19T00:00:00Z')",
+                (name, json.dumps({"name": name})))
+
+        def shown():
+            self.agent.conn.commit()
+            return re.search(r"Remote Services : (\d+)", self.agent.format_status()).group(1)
+
+        self.assertEqual(shown(), "0")
+        by_name("http")
+        self.assertEqual(shown(), "1", "a hostname service alone")
+        port("ssh")
+        self.assertEqual(shown(), "2", "one with a Port and one with a hostname")
+        port("Web")
+        by_name("web")
+        self.assertEqual(shown(), "3", "a service that is being moved has both addresses and is one service")
+        port("gone", deleting=1)
+        self.assertEqual(shown(), "3", "a service that is being deleted is not in the list either")
 
 
 class MacosRoleDetectionTests(unittest.TestCase):

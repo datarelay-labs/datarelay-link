@@ -26,6 +26,17 @@ class WebNameError(ValueError):
     """A name that cannot be used, explained for the operator."""
 
 
+class WebNameHeld(WebNameError):
+    """An enrollment command that was not used yet holds the name. ``public`` is for people who do not manage the Server."""
+
+    def __init__(self, name, holder):
+        start = "The name %s is already used by this Server: an enrollment command%s that was not used yet holds it"
+        super().__init__((start + " (Enrollment ID %s). Enroll the host with that command, choose another name, or free this one: "
+                          "sudo drlink unset enrollment %s") % (
+            name, " for Managed Host %s" % holder["label"] if holder["label"] else "", holder["id"], holder["id"]))
+        self.public = (start + ". Choose another one, use hostname auto, or ask the administrator of the Server to free it") % (name, "")
+
+
 class WebNameTaken(WebNameError):
     """The automatic name that a person agreed to went to another request. ``hostname`` is the one that is free now."""
 
@@ -107,13 +118,12 @@ def _in_use(plane, config, existing=None, exclude_migration=None, *, enrollment=
     waiting = {name for name, owner in promised(plane.root, config).items() if not enrollment or owner != enrollment}
 
     def used(name):
-        if name in waiting or name in also_used:
-            return True
-        if name in reserved and name not in own:
-            return True
-        return plane.conn.execute(
-            "SELECT 1 FROM published_services WHERE public_hostname=? COLLATE NOCASE AND released=0 AND id<>? LIMIT 1",
-            (name, existing or "")).fetchone() is not None
+        """What uses the name: "service", "enrollment" when nothing but an open enrollment does, or None."""
+        if name in also_used or (name in reserved and name not in own) or plane.conn.execute(
+                "SELECT 1 FROM published_services WHERE public_hostname=? COLLATE NOCASE AND released=0 AND id<>? LIMIT 1",
+                (name, existing or "")).fetchone() is not None:
+            return "service"
+        return "enrollment" if name in waiting else None
     return used
 
 
@@ -186,7 +196,14 @@ def choose(plane, owner_id, name, *, config, hostname=None, existing=None, exclu
     wanted = requested_name(hostname, domain)
     used = _in_use(plane, config, existing, exclude_migration, enrollment=enrollment, also_used=also_used)
     if wanted:
-        if used(wanted):
+        by = used(wanted)
+        if by == "enrollment":
+            from drlink_web_enrollment import holders
+
+            holder = holders(plane.root, config).get(wanted)
+            if holder and holder["id"]:
+                raise WebNameHeld(wanted, holder)
+        if by:
             raise WebNameError("The name %s is already used by this Server. Choose another one, or use hostname auto" % wanted)
         return wanted, "explicit"
     if not domain:

@@ -11,6 +11,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -450,6 +451,42 @@ class ManagedHost(Guided):
         request = self.plane.conn.execute("SELECT name,desired_json FROM managed_remote_service_requests").fetchone()
         self.assertEqual((request["name"], json.loads(request["desired_json"])["service"]), ("http", "http-8080"))
         self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "http"))
+
+    def port_service(self, name, port, sid):
+        from web_publishing_fixture import Publications
+
+        rows = SimpleNamespace(conn=self.plane.conn)
+        Publications.insert(rows, "service_objects", id=sid + "o", name=name + "-app", type="tcp", port=port, application="http")
+        Publications.insert(rows, "published_services", id=sid, client_id=MACHINE, name=name, service_type="tcp", target_mode="self",
+                            target_host="127.0.0.1", target_port=port, public_port=port - 2000, enabled=1, released=0, publication_mode="port")
+        Publications.insert(rows, "remote_service_meta", service_id=sid, service_object_id=sid + "o", destination_name="test01",
+                            destination_client_id=MACHINE, pending_allocation=0, delete_pending=0, runtime_verified=1)
+        self.plane.conn.commit()
+
+    def test_a_service_that_is_being_moved_is_named_with_the_reason_it_cannot_be_deleted(self):
+        import drlink_web_publication as web
+
+        self.host()
+        self.port_service("web", 8080, "p1")
+        hostname = web.start_move(self.plane, MACHINE, "web")["hostname"]
+        # Nothing can be deleted now. The answer says why, not only that.
+        code, text = self.run_host(["4", "8"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("web: being moved from its Port to %s" % hostname, text)
+        self.assertIn("Finish or cancel the move first", text)
+        self.assertIn("set managed-host test01 remote-service web move cancel", text)
+        # Beside another service it is still named, and cannot be chosen.
+        self.port_service("other", 8081, "p2")
+        code, text = self.run_host(["4", "2", "0", "8"])
+        self.assertIn("web: being moved from its Port to %s" % hostname, text)
+        self.assertIn("Invalid selection", text)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM managed_remote_service_requests").fetchone()[0], 0)
+        self.assertIn("p1", web.moving(self.plane))
+        # Without a move the list says nothing about one, and offers both.
+        web.cancel_move(self.plane, MACHINE, "web")
+        code, text = self.run_host(["4", "0", "8"])
+        self.assertNotIn("being moved", text)
+        self.assertRegex(text, r"2\) web")
 
     def test_choose_the_host_from_a_list_and_leave(self):
         self.host()

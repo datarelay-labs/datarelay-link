@@ -90,6 +90,57 @@ class Reviewed(Publications, unittest.TestCase):
             )
 
 
+    def reserved(self, **record):
+        (self.root / "bootstrap").mkdir(exist_ok=True)
+        (self.root / "bootstrap/one.json").write_text(json.dumps({
+            "id": "t1", "enrollment_id": "11586f1a603d1b9b", "label": "test09", "expires_at": int(time.time()) + 600,
+            "web_services": [{"name": "wiki", "hostname": "portal." + DOMAIN}], **record}))
+
+    def test_a_name_that_an_open_enrollment_holds_says_who_holds_it_and_how_to_free_it(self):
+        self.reserved()
+        with self.assertRaises(web_names.WebNameError) as refused:
+            web_names.choose(self.plane, "agent1", "wiki", config=self.settings, hostname="portal")
+        text = str(refused.exception)
+        self.assertIn("already used by this Server", text)
+        for part in ("test09", "11586f1a603d1b9b", "sudo drlink unset enrollment 11586f1a603d1b9b", "not used yet"):
+            self.assertIn(part, text)
+        # A person sees the same text in the Wizard and on the command line.
+        with self.assertRaisesRegex(ControlPlaneError, "unset enrollment 11586f1a603d1b9b"):
+            web_names.preview(self.plane, "agent1", "wiki", "portal", config=self.settings)
+        # Without a name the enrollment is still found by its ID.
+        self.reserved(label="")
+        with self.assertRaises(web_names.WebNameError) as refused:
+            web_names.choose(self.plane, "agent1", "wiki", config=self.settings, hostname="portal")
+        self.assertNotIn("for  ", str(refused.exception))
+        self.assertIn("unset enrollment 11586f1a603d1b9b", str(refused.exception))
+
+    def test_the_advice_is_true_and_only_for_a_name_that_an_enrollment_holds(self):
+        self.reserved(revoked_at=1)          # what unset enrollment leaves
+        self.assertEqual(web_names.choose(self.plane, "agent1", "wiki", config=self.settings, hostname="portal")[0], "portal." + DOMAIN)
+        self.reserved(expires_at=1)
+        self.assertEqual(web_names.choose(self.plane, "agent1", "wiki", config=self.settings, hostname="portal")[0], "portal." + DOMAIN)
+        self.reserved()
+        self.assertEqual(web_names.choose(self.plane, "agent1", "wiki", config=self.settings, hostname="portal",
+                                          enrollment="11586f1a603d1b9b")[0], "portal." + DOMAIN, "its own name")
+        with self.assertRaises(web_names.WebNameError) as refused:
+            web_names.choose(self.plane, "agent2", "wiki", config=self.settings, hostname="one.example.com")
+        self.assertNotIn("enrollment", str(refused.exception))
+
+    def test_an_agent_is_not_told_about_the_enrollment_of_another_host(self):
+        import drlink_mgmt_sync as mgmt
+        from types import SimpleNamespace
+
+        self.reserved()
+        with self.assertRaises(ControlPlaneError) as refused:
+            mgmt.server_preview_web_name(self.plane, SimpleNamespace(machine_id="agent1"),
+                                         {"protocol_version": 1, "preview": {"name": "wiki", "hostname": "portal"}})
+        text = str(refused.exception)
+        self.assertIn("already used by this Server", text)
+        self.assertIn("administrator of the Server", text)
+        self.assertNotIn("11586f1a603d1b9b", text)
+        self.assertNotIn("test09", text)
+
+
 class Names(unittest.TestCase):
     def test_format(self):
         name = web_names.automatic_name

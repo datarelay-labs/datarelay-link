@@ -2072,6 +2072,22 @@ def check_access_control(report, paths, facts, cfg):
         )
 
 
+def check_web_relay_path(report, settings):
+    """Do visitors get from the HTTPS frontend to the web relay? Both can be active and nothing work."""
+    import drlink_web_publication
+    if not settings.get('http'):
+        report.add('web_relay_path', NOT_TESTED, 'the way from the frontend to the web relay was not tested',
+                   'another program uses TCP port 80, where this check asks', '', 'runtime')
+        return
+    problem = drlink_web_publication.relay_unreachable()
+    if problem:
+        report.add('web_relay_path', FAIL, 'no published hostname works', problem,
+                   'Run the update of this Server again; it loads the SELinux policy of this product. '
+                   'What SELinux refused: sudo ausearch -m AVC -c nginx', 'runtime')
+    else:
+        report.add('web_relay_path', PASS, 'the frontend reaches the web relay', '', '', 'runtime')
+
+
 def check_web_publishing(report, paths, cfg):
     """Can published hostnames admit anybody, and would a change reach them?"""
     if cfg.get('web_publishing') is not True:
@@ -2093,6 +2109,12 @@ def check_web_publishing(report, paths, cfg):
         lanes = state.get('lanes') or {}
         report.add('web_publishing', PASS, 'published hostnames are authorized against the current Control DB',
                    'agents=%d connected=%d' % (len(lanes), sum(1 for lane in lanes.values() if lane.get('tunnels'))), '', 'runtime')
+    import drlink_web_publication
+    try:
+        settings = json.loads((Path('/') / drlink_web_publication.BASE / 'frontend.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        settings = {}
+    check_web_relay_path(report, settings)
     try:
         drlink_web_manager.request({'op': 'status'}, timeout=30)
         report.add('web_manager', PASS, 'drlink-web-manager answers', '', '', 'runtime')

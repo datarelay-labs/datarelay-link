@@ -15,6 +15,7 @@ from pathlib import Path
 
 BASE = Path("var/lib/drlink/web")
 CONTROL_PORT = 64999
+SELINUX = Path("/sys/fs/selinux/enforce")      # only where SELinux is enabled
 # Private to one Agent's loopback address, so every Agent has all of them.
 SERVICE_PORTS = range(65000, 65536)
 MIGRATION_KEY = "web_move:"
@@ -517,6 +518,42 @@ def preparing(plane, client_id, connection) -> list:
                   and (e["proxy_name"], e["target_host"], e["target_port"]) not in given)
 
 
+def relay_unreachable(port=80, timeout=5):
+    """Why the HTTPS frontend cannot pass visitors on to the web relay; None when it can.
+
+    The relay answers for a name that nobody published. nginx answers 502 itself
+    when it cannot connect to the relay, and then no published name works.
+    """
+    import http.client
+
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.request("GET", "/", headers={"Host": "drlink-check.invalid", "Connection": "close"})
+        if connection.getresponse().status != 502:
+            return None
+    except (OSError, http.client.HTTPException):
+        return None             # the checks of the frontend itself say why
+    finally:
+        connection.close()
+    try:
+        enforcing = SELINUX.read_text().strip() == "1"
+    except OSError:
+        enforcing = False
+    return "the HTTPS frontend of this Server cannot reach its web relay" + (
+        "; SELinux is enforcing here and may refuse it" if enforcing else "")
+
+
+def _relay_problem(root):
+    if Path(root) != Path("/"):
+        return None
+    try:
+        settings = json.loads((Path(root) / BASE / "frontend.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    problem = relay_unreachable() if settings.get("http") else None
+    return problem and problem + ". See: sudo drlink system diagnostics"
+
+
 def publishing_enabled(root) -> bool:
     try:
         return json.loads((Path(root or "/") / "etc/drlink/config.json").read_text(encoding="utf-8")).get("web_publishing") is True
@@ -531,7 +568,7 @@ def status(plane) -> dict:
     if not entries:
         return result
     enabled = publishing_enabled(root)
-    problems, live, failure = {}, {}, None
+    problems, live, failure, blocked = {}, {}, None, None
     if enabled:
         try:
             problems = json.loads((root / BASE / "problems.json").read_text(encoding="utf-8"))
@@ -562,7 +599,9 @@ def status(plane) -> dict:
         elif entry.get("scheme") == "http" and "http" in problems:
             state = "PENDING_INGRESS", problems["http"] + "; free the port or publish it with: public-scheme https"
         elif not lane.get("tunnels"):
-            state = "PENDING_INGRESS", "the Agent is not connected for web services"
+            blocked = _relay_problem(root) if blocked is None else blocked
+            state = "PENDING_INGRESS", blocked or "the Agent is not connected for web services"
+            blocked = blocked or ""     # asked once
         else:
             state = "INGRESS_READY", "This Server is ready to serve the name."
         result[entry["id"]] = state

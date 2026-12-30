@@ -45,6 +45,7 @@ AUTHORITY_GROUP = "drlink-web-authority"
 GATE = ("127.80.255.254", 64999)
 LANE_NETWORK = ipaddress.ip_network("127.80.0.0/16")
 FRPS = "/usr/local/bin/frps"
+SELINUX = Path("/sys/fs/selinux/enforce")      # only where SELinux is enabled
 AGENT_CERT_DAYS = 30
 # The lane's own identity is seen by one Agent over a private authority. It
 # lives as long as the lane, so renewing it never has to end a connection.
@@ -578,6 +579,19 @@ def switch(root, enabled, *, review=False, manager=None) -> dict:
             "publication_domain": cfg.get("publication_domain")}
 
 
+def relay_socket_label():
+    """SELinux label of the sockets that the web relay listens on; None without SELinux or without the relay."""
+    if not SELINUX.exists():
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(5)
+            probe.connect("/run/drlink-relay/http.sock")
+            return probe.getsockopt(socket.SOL_SOCKET, 31, 1024).rstrip(b"\0").decode("ascii", "replace")   # SO_PEERSEC
+    except OSError:
+        return None
+
+
 def converge(root=None, *, relay=False, manager=None) -> dict:
     """Follow the stored setting after the software, configuration or DB was replaced.
 
@@ -593,7 +607,14 @@ def converge(root=None, *, relay=False, manager=None) -> dict:
         manager.systemctl("stop", "drlink-web-manager.service")
         for unit in ("drlink-relay", "drlink-web-authority", "drlink-web-manager"):
             manager.systemctl("start", unit + ".socket")
-        if relay:
+        label = relay_socket_label()
+        if label is not None and "drlink_relay_t" not in label.split(":"):
+            # They outlive the relay, and with it a label from before the policy was loaded.
+            # nginx may not connect to that one. systemd opens a socket again only without its service.
+            manager.systemctl("stop", "drlink-relay.service")
+            manager.systemctl("restart", "drlink-relay.socket")
+            manager.systemctl("start", "drlink-relay.service")
+        elif relay:
             manager.systemctl("restart", "drlink-relay.service")
         manager.systemctl("restart", "drlink-web-authority.service")
     until = time.monotonic() + 30

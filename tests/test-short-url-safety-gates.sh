@@ -16,10 +16,8 @@ FRP_E2E_CLOUDFLARED_SHA256=$(printf 'a%.0s' {1..64})
 short_url_require_cloudflared
 [[ "$SSH_SERVER_CALL" == *"sha256sum -c -"* && "$SSH_SERVER_CALL" == *"$FRP_E2E_CLOUDFLARED_SHA256"* ]]
 if SSH_SERVER_FAIL=1 short_url_require_cloudflared; then echo 'remote hash failure was accepted' >&2; exit 1; fi
-short_url_stop_owned_tunnel 4321
-[[ "$SSH_SERVER_CALL" == "kill '4321' 2>/dev/null || true" ]]
-short_url_stop_owned_tunnel unknown
-[[ "$SSH_SERVER_CALL" == "kill '4321' 2>/dev/null || true" ]]
+# What a run may stop, and when, is in test-short-url-cleanup.py with real processes.
+if short_url_begin '../x y'; then echo 'an unsafe run ID was accepted' >&2; exit 1; fi
 printf '%s\n' 'curl: (60) SSL certificate problem: certificate has expired' >"$WORK/tls.err"
 short_url_assert_tls_rejection "$WORK/tls.err"
 printf '%s\n' 'curl: (6) Could not resolve host' >"$WORK/dns.err"

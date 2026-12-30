@@ -93,6 +93,7 @@ python3 tests/test-mcp-owner-default-access.py
 python3 tests/test-runtime-generation-atomicity.py
 python3 tests/test-server-fixed-pool-migration.py
 python3 tests/test-short-url-qualified-provenance.py
+python3 tests/test-short-url-cleanup.py
 python3 tests/test-short-url-derived-installer.py
 python3 tests/test-v24-agent-bundle-absent-idempotency.py
 python3 tests/test-v24-bundle-preview-writer-isolation.py
@@ -113,6 +114,7 @@ python3 tests/test-web-source-compilation.py
 python3 tests/test-web-manager.py
 python3 tests/test-web-move.py
 python3 tests/test-web-names.py
+python3 tests/test-selinux-policy.py
 python3 tests/test-guided-server-setup.py
 python3 tests/test-guided-ai-access.py
 python3 tests/test-wildcard-certificate.py

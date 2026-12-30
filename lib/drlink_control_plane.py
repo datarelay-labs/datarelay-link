@@ -8285,8 +8285,11 @@ class ControlPlane:
                 server_line = "Unknown"
             extra.append("Server          : %s" % server_line)
             try:
+                # The same services as in "show remote-services". One that is being moved has both addresses.
                 rs_count = self.conn.execute(
-                    "SELECT COUNT(*) FROM agent_remote_services WHERE delete_pending = 0"
+                    "SELECT COUNT(DISTINCT name COLLATE NOCASE) FROM ("
+                    "SELECT name FROM agent_remote_services WHERE delete_pending = 0 UNION ALL "
+                    "SELECT name FROM agent_object_catalog WHERE kind = 'pending-web-publication')"
                 ).fetchone()[0]
             except Exception:
                 rs_count = 0

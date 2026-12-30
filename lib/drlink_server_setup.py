@@ -1175,7 +1175,15 @@ def _trusted_origin(plane, io, service) -> None:
 
 def _delete_service(plane, io, client) -> None:
     from drlink_v24_cli import _sync_web
-    item = _pick_service(io, [s for s in _services(plane, client) if not s["move"]], "Delete which service?")
+    from drlink_web_publication import move_states
+    moves = {move["id"]: move for move in move_states(plane, client["id"])}
+    for move in moves.values():
+        way = ("%s to a Port" if move["to"] == "port" else "its Port to %s") % move["hostname"]
+        _emit(io, "%s: being moved from %s, so it cannot be deleted now. %s" % (
+            move["name"], way, "The Agent is finishing the move; delete it after that." if move["state"] == "FINISHING" else
+            "Finish or cancel the move first, in this menu or with: sudo drlink set managed-host %s remote-service %s move cancel" % (
+                plane.host_selector(client["id"]), move["name"])))
+    item = _pick_service(io, [s for s in _services(plane, client) if not s["move"] and s["row"]["id"] not in moves], "Delete which service?")
     if not _ask_yes_no(io, "Delete %s? %s stops answering and its address is given up" % (item["name"], item["endpoint"]), default=False):
         raise WizardCancelled()
     settle(io)

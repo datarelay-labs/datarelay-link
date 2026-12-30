@@ -25,6 +25,7 @@ import hashlib
 import base64
 import http.client
 import hmac
+import functools
 import json
 import logging
 import os
@@ -2567,6 +2568,21 @@ def _pending_web_origin_contract(body):
     return True
 
 
+def _for_agents(call):
+    """An Agent is told that a name is held, not which enrollment of which other host holds it."""
+    @functools.wraps(call)
+    def answer(*args):
+        try:
+            return call(*args)
+        except ControlPlaneError as exc:
+            public = getattr(exc.__cause__, "public", None)
+            if public is None:
+                raise
+            raise ControlPlaneError(public) from None
+    return answer
+
+
+@_for_agents
 def server_reserve_pending_web(plane, auth, body):
     from drlink_v24 import validate_public_name
     required = ("name","destination","service","enabled")
@@ -2599,6 +2615,7 @@ def server_reserve_pending_web(plane, auth, body):
             **{key:body[key] for key in optional if key in body})
 
 
+@_for_agents
 def server_preview_web_name(plane, auth, body):
     """The name that a request would get now, without taking it."""
     import drlink_web_names as web_names
