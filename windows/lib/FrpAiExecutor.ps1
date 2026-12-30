@@ -1186,10 +1186,10 @@ try {
     $ErrorActionPreference='Continue'
     $LASTEXITCODE=$null
     # Whether the last statement succeeded is known only inside the block of the command.
-    # A command that cannot take one more line (named blocks) runs as it is.
+    # A command that cannot take one more line (named blocks, a last backtick) runs as it is.
     $block=[scriptblock]::Create($command)
     $global:drlinkSucceeded=$true
-    try { $block=[scriptblock]::Create($command+"`n`$global:drlinkSucceeded=`$?") } catch { }
+    if (-not $command.EndsWith('`')) { try { $block=[scriptblock]::Create($command+"`n`$global:drlinkSucceeded=`$?") } catch { } }
     & $block
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     # Windows PowerShell calls a program failed that wrote to a redirected stderr; its own status counts.
@@ -1381,7 +1381,8 @@ function Invoke-FrpNativeAiWorkerStep {
     if (-not $profile -or -not (Test-FrpIsEnrolled)) { return $false }
     # Existing signed management request verifies the response HMAC before use.
     $claimStarted = [System.Diagnostics.Stopwatch]::StartNew()
-    $reply = Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/ai-jobs/claim' -Body @{platform='windows';limit=1;wait_ms=5000} -TimeoutSec 15
+    $holdMs = 5000
+    $reply = Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/ai-jobs/claim' -Body @{platform='windows';limit=1;wait_ms=$holdMs} -TimeoutSec 15
     $claimElapsedMs = $claimStarted.ElapsedMilliseconds
     # Jobs run on while the Server answers; without an answer they end after two minutes.
     if ('Drlink.NativeAiJobs' -as [type]) { [Drlink.NativeAiJobs]::Contact() }
@@ -1393,8 +1394,11 @@ function Invoke-FrpNativeAiWorkerStep {
         $timeoutSeconds = 30
         if ($null -ne $job.timeout) { $timeoutSeconds = [Math]::Min(30, [Math]::Max(1, [int]$job.timeout)) }
         $remainingMs = [Math]::Max(0, ($timeoutSeconds * 1000) - $claimElapsedMs)
-        # The Server says what is left; without that the whole wait for its answer counts as used.
-        if ($null -ne $job.remaining_ms) { $remainingMs = [Math]::Min($timeoutSeconds * 1000, [Math]::Max(0, [long]$job.remaining_ms)) }
+        # The Server says what was left when it answered: only what the answer took beyond the hold is used up.
+        # Without that the whole wait for the answer counts.
+        if ($null -ne $job.remaining_ms) {
+            $remainingMs = [Math]::Max(0, [Math]::Min($timeoutSeconds * 1000, [long]$job.remaining_ms) - [Math]::Max(0, $claimElapsedMs - $holdMs))
+        }
         $job.deadline_at = [DateTimeOffset]::UtcNow.AddMilliseconds($remainingMs).ToString('o')
         $current = Get-FrpAiExecutorProfile
         if ($null -ne $script:FrpAiTurn) {

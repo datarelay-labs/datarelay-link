@@ -57,6 +57,8 @@ try {
         $ran=Wrapped $case[1]
         Assert-FrpEqual $case[0] $ran.exit ('exit status of '+$case[2]+': '+$ran.out+$ran.err)
     }
+    $ran=Wrapped 'Write-Output shown`'
+    Assert-FrpTrue ($ran.exit -eq 0 -and $ran.out -notmatch 'True') ('nothing is added to a word that ends in a backtick: '+$ran.out)
     Assert-FrpTrue ((Wrapped "Get-Item -LiteralPath '/no/such/item'").err -match 'no.such.item') 'the error is shown'
     if (Test-FrpIsWindowsHost) {
         $root = ConvertTo-FrpAiWindowsPath (Get-FrpWindowsRoot)
@@ -177,6 +179,17 @@ try {
         }
         $null=Invoke-FrpNativeAiWorkerStep
         Assert-FrpTrue ($given.left -le $case[1] -and $given.left -gt $case[1]-3) ('time left with remaining_ms='+$case[0]+': '+$given.left)
+    }
+    # A held claim of an idle host takes nothing from the job; an answer that comes later than the hold does.
+    foreach ($case in @(@(0,2),@(3000,0))) {
+        function Invoke-FrpV24MgmtRequest {
+            param($Method,$Path,$Body,$TimeoutSec)
+            $given.hold=$Body.wait_ms
+            Start-Sleep -Milliseconds ($Body.wait_ms-2000+$case[0]+$(if ($case[0]) { 2000 } else { 0 }))
+            return @{jobs=@([pscustomobject]@{id='job_0123456789abcdef';claim_token='atk_fixture';attempt_id='att_0123456789abcdef';capability='get_system_info';timeout=3;deadline_at='2020-01-01T00:00:00Z';remaining_ms=3000})}
+        }
+        $null=Invoke-FrpNativeAiWorkerStep
+        Assert-FrpTrue ($given.left -le $case[1]+1 -and $given.left -gt $case[1]-1) ('time left after a claim of '+$given.hold+' ms that took '+$case[0]+' ms more: '+$given.left)
     }
     foreach ($name in $replaced.Keys) { Set-Item "function:$name" $replaced[$name] }
     # A healthy signed AI claim must not depend on Remote Service convergence.

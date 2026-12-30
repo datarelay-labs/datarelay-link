@@ -107,7 +107,7 @@ A host with approved execution accounts runs every job in a systemd unit of its 
 - A process that the command moved out of its unit (`su - user -c 'app &'`, `systemd-run --scope`) runs on. It can hold
   the output open; that is given up after one second. The job then ends as usual with its exit status and
   `reason: output_incomplete`. Redirect the output of such a process.
-- On Windows the exit status is that of the last program that failed, or of `exit`. Otherwise PowerShell's own rule for
+- On Windows the exit status is that of the last program, when it failed, or of `exit`. Otherwise PowerShell's own rule for
   `-Command` counts: 1 when the last statement did not succeed, also when its error was hidden or caught, else 0.
 - Exit status 125 and 200 to 255 is reported as the command's own when the command itself had started. Otherwise the
   state is `UNKNOWN`, because systemd uses the same numbers for a failed launch.
