@@ -111,7 +111,21 @@ issue_certificate() {
   local override=/etc/systemd/system/drlink-mcp-bridge.service.d/native-self.conf
   install -d -m 0755 "$(dirname "$override")"
   if [[ -f "$override" ]]; then
-    grep -Fqx 'Environment=DRLINK_MCP_SERVER_SELF_ENABLED=1' "$override" || {
+    # Accept only the same safe managed Environment settings, not a byte
+    # marker that could miss an overriding duplicate or extra directive.
+    PYTHONPATH="$ROOT/lib" python3 - "$override" <<'PYPROFILE' || {
+import sys
+from pathlib import Path
+from drlink_mcp_full_control import managed_profile_environment
+path = Path(sys.argv[1])
+if path.is_symlink() or path.stat().st_uid != 0 or path.stat().st_mode & 0o022:
+    raise SystemExit(1)
+with path.open("rb") as stream:
+    actual = managed_profile_environment(stream.read(1024 * 1024 + 1))
+if actual != {"DRLINK_MCP_SERVER_SELF_ENABLED": "1",
+              "DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED": "0"}:
+    raise SystemExit(1)
+PYPROFILE
       echo "ERROR: unexpected existing Native MCP override" >&2; return 1;
     }
   else

@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import socket
 import sqlite3
 import subprocess
@@ -221,6 +222,70 @@ WantedBy=multi-user.target
 """
 
 
+def managed_unit_fields(text: str) -> dict:
+    """Conservative subset of the immutable preview unit template.
+
+    All template directives are single-valued. Preserve each value exactly,
+    including internal whitespace; refuse repeats, continuations and unknown
+    syntax rather than emulate arbitrary systemd overrides.
+    """
+    fields = {}
+    section = None
+    seen = set()
+    for line in text.split("\n"):
+        line = line.strip(" \t\r")
+        if line.endswith("\\"):
+            raise RuntimeError("Unexpected managed preview continuation")
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line in ("[Unit]", "[Service]", "[Install]") and line not in seen:
+            section = line
+            seen.add(line)
+            continue
+        match = re.fullmatch(r"([A-Za-z][A-Za-z0-9]*)[ \t]*=[ \t]*(.+)", line)
+        if not section or not match:
+            raise RuntimeError("Unexpected managed preview directive")
+        key, value = match.groups()
+        if key == "Environment":
+            if section != "[Service]":
+                raise RuntimeError("Unexpected managed preview environment")
+            if value.startswith('"') and value.endswith('"'):
+                value = value[1:-1]
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]*=[^\s%\\\"']+", value):
+                raise RuntimeError("Unexpected managed preview environment value")
+            name, value = value.split("=", 1)
+            key += ":" + name
+        entry = (section, key)
+        if entry in fields:
+            raise RuntimeError("Duplicate managed preview directive")
+        fields[entry] = value
+    return fields
+
+
+def equivalent_managed_unit(actual: str, expected: str) -> bool:
+    try:
+        return managed_unit_fields(actual) == managed_unit_fields(expected)
+    except RuntimeError:
+        return False
+
+
+def unit_with_public_resource(release: Path, resource: str) -> str:
+    text = unit_content(release)
+    marker = "Environment=DRLINK_MCP_NATIVE_PUBLIC_URL=" + PUBLIC + "\n"
+    if text.count(marker) != 1:
+        raise RuntimeError("Unexpected managed preview URL template")
+    return text.replace(marker, "Environment=DRLINK_MCP_NATIVE_PUBLIC_URL=" + resource + "\n", 1)
+
+
+def managed_unit_source_sha(text: str) -> str:
+    executable = managed_unit_fields(text).get(("[Service]", "ExecStart"), "")
+    match = re.fullmatch(re.escape(str(ROOT_INSTALL)) + r"/([0-9a-f]{40})/" +
+                         re.escape(SERVER_RELATIVE.as_posix()), executable)
+    if not match:
+        raise RuntimeError("Unexpected Native MCP Preview executable")
+    return match.group(1)
+
+
 def local_probe():
     req = urllib.request.Request(
         f"http://127.0.0.1:{PORT}/mcp",
@@ -310,7 +375,7 @@ def resume(expected: str):
     snapshot = ROOT_INSTALL / expected
     if not root_owned(snapshot, directory=True):
         raise RuntimeError("Expected root-owned immutable preview snapshot is missing")
-    if UNIT.read_text(encoding="utf-8") != unit_content(snapshot):
+    if not equivalent_managed_unit(UNIT.read_text(encoding="utf-8"), unit_content(snapshot)):
         raise RuntimeError("Preview unit differs from the verified managed definition")
     for relative in (Path("lib/drlink_mcp_control.py"), Path("lib/drlink_mcp_bridge.py"),
                      Path("lib/drlink_mcp_server_executor.py"), Path("lib/drlink_control_plane.py"),

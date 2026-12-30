@@ -8200,10 +8200,15 @@ class ControlPlane:
                         b"ADMIN_ENABLED", b"EXEC_USER", b"ALLOWED_ROOTS",
                         b"EXEC_ACCOUNTS", b"READ_USER", b"DEFAULT_CWD",
                         b"LEGACY_ACCOUNT", b"LEGACY_RULE_IDS")}
+                    allowed.add(b"DRLINK_MCP_OAUTH_OPERATOR_IDENTITY")
                     for item in data.split(b"\0"):
                         key, sep, value = item.partition(b"=")
                         if sep and key in allowed:
-                            values[key.decode("ascii")] = value.decode("utf-8")
+                            name = key.decode("ascii")
+                            if name in values:
+                                LOG.warning("Duplicate running Native MCP execution setting")
+                                return None
+                            values[name] = value.decode("utf-8")
                     return values
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as exc:
             LOG.warning(
@@ -8213,8 +8218,17 @@ class ControlPlane:
         return None
 
     def native_mcp_runtime_status(self) -> dict:
-        from drlink_mcp_full_control import execution_profile_status
-        return execution_profile_status(self._native_mcp_runtime_settings())
+        from drlink_mcp_full_control import execution_profile_status, managed_profile_consistency
+        values = self._native_mcp_runtime_settings()
+        status = execution_profile_status(values)
+        consistency, reason = managed_profile_consistency(values, self.root or "/")
+        status["profile_consistency"] = consistency
+        status["profile_reason"] = reason
+        if consistency in ("MISMATCH", "INVALID"):
+            status.update(readiness="Not ready", reason=reason)
+        elif consistency == "UNVERIFIED":
+            status.update(readiness="Unknown", reason=reason)
+        return status
 
     def _native_mcp_verified_accounts(self, settings):
         """Use the executor's own account and cwd validation for operator choices."""
@@ -8315,6 +8329,7 @@ class ControlPlane:
             value = status[key]
             text = "Unknown (not verified)" if value is None else ("Enabled" if value else "Disabled")
             lines.append("%-20s: %s" % (label, text))
+        lines.append("Profile consistency : %s" % status.get("profile_consistency", "UNVERIFIED"))
         lines.append("Executor readiness  : %s" % status["readiness"])
         lines.append("Reason              : %s" % status["reason"])
         for account in self.native_mcp_account_details():

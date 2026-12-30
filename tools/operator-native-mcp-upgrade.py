@@ -55,27 +55,11 @@ def _save(path: Path, data: bytes, mode=0o600):
 
 
 def _unit_sha(unit: str) -> str:
-    matches = re.findall(
-        r"^ExecStart=" + re.escape(str(preview.ROOT_INSTALL)) +
-        r"/([0-9a-f]{40})/" + re.escape(preview.SERVER_RELATIVE.as_posix()) + "$",
-        unit,
-        re.M,
-    )
-    if len(matches) != 1:
-        raise RuntimeError("The live Native MCP Preview is not pinned to an immutable SHA")
-    return matches[0]
+    return preview.managed_unit_source_sha(unit)
 
 
 def _upgraded_unit(release: Path) -> str:
-    text = preview.unit_content(release)
-    original = "Environment=DRLINK_MCP_SERVER_SELF_ENABLED=1\n"
-    if text.count(original) != 1:
-        raise RuntimeError("Unexpected Native MCP Preview service template")
-    return text.replace(
-        original, original +
-        "Environment=DRLINK_MCP_NATIVE_PUBLIC_URL=" + PUBLIC_RESOURCE + "\n",
-        1,
-    )
+    return preview.unit_with_public_resource(release, PUBLIC_RESOURCE)
 
 
 def _current_unit() -> tuple[str, str]:
@@ -86,7 +70,7 @@ def _current_unit() -> tuple[str, str]:
     sha = _unit_sha(text)
     old = preview.unit_content(preview.ROOT_INSTALL / sha)
     newer = _upgraded_unit(preview.ROOT_INSTALL / sha)
-    if text not in (old, newer):
+    if not any(preview.equivalent_managed_unit(text, expected) for expected in (old, newer)):
         raise RuntimeError("Native MCP Preview service differs from managed template")
     return text, sha
 
@@ -118,7 +102,7 @@ def preflight(expected: str):
         raise RuntimeError("An upgrade state already exists; use --verify or --rollback")
     if current == expected:
         raise RuntimeError("This Native MCP Preview already runs the target source")
-    if "DRLINK_MCP_NATIVE_PUBLIC_URL=" in unit:
+    if preview.equivalent_managed_unit(unit, _upgraded_unit(preview.ROOT_INSTALL / current)):
         raise RuntimeError("Native MCP Preview public route was already upgraded")
     if not preview.root_owned(preview.ROOT_INSTALL / current, directory=True):
         raise RuntimeError("Previous root-owned immutable MCP release is unavailable")

@@ -4064,6 +4064,18 @@ def check_mcp_tls(report, paths):
                     native = plane.native_mcp_runtime_status()
                     severity = {'Configured': INFO, 'Disabled': WARN, 'Not ready': WARN,
                                 'Unknown': NOT_TESTED}.get(native['readiness'], NOT_TESTED)
+                    consistency = native.get("profile_consistency", "UNVERIFIED")
+                    if consistency in ("MISMATCH", "INVALID") or (
+                            consistency == "MATCH" and native["readiness"] != "Configured"):
+                        severity = FAIL
+                    elif consistency == "UNVERIFIED":
+                        severity = NOT_TESTED
+                    report.add("mcp_execution_profile_consistency",
+                               FAIL if consistency in ("MISMATCH", "INVALID") else
+                               PASS if consistency == "MATCH" else
+                               INFO if consistency == "NOT_CONFIGURED" else NOT_TESTED,
+                               native.get("profile_reason", "Execution profile not verified"),
+                               "", "Review set mcp-server; do not edit the managed drop-in manually.", "security")
                     report.add('mcp_native_executor', severity,
                                native['readiness'] + ' — ' + native['reason'], '',
                                'Run sudo drlink system diagnostics without a scope to verify installation and Bridge health; review set mcp-server for optional Server execution.', 'security')

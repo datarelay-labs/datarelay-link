@@ -41,27 +41,18 @@ def sha(payload: bytes) -> str:
 
 
 def old_unit(release: Path) -> str:
-    base = preview.unit_content(release)
-    if base.count(MARKER) != 1:
-        raise RuntimeError("Preview unit no longer matches the managed template")
-    return base.replace(MARKER, MARKER + ENV_PREFIX + PREVIOUS_RESOURCE + "\n", 1)
+    return preview.unit_with_public_resource(release, PREVIOUS_RESOURCE)
 
 
 def target_unit(release: Path) -> str:
-    return old_unit(release).replace(
-        ENV_PREFIX + PREVIOUS_RESOURCE, ENV_PREFIX + RESOURCE, 1)
+    return preview.unit_with_public_resource(release, RESOURCE)
 
 
 def installed_release() -> Path:
     if not preview.root_owned(preview.UNIT):
         raise RuntimeError("Managed root-owned Native MCP Preview unit is missing")
     unit = preview.UNIT.read_text(encoding="utf-8")
-    matches = re.findall(
-        r"^ExecStart=" + re.escape(str(preview.ROOT_INSTALL)) +
-        r"/([0-9a-f]{40})/" + re.escape(preview.SERVER_RELATIVE.as_posix()) + r"$", unit, re.M)
-    if len(matches) != 1:
-        raise RuntimeError("Unexpected Native MCP Preview executable")
-    path = preview.ROOT_INSTALL / matches[0]
+    path = preview.ROOT_INSTALL / preview.managed_unit_source_sha(unit)
     if not preview.root_owned(path, directory=True):
         raise RuntimeError("Immutable Native MCP release snapshot unavailable")
     return path
@@ -70,9 +61,9 @@ def installed_release() -> Path:
 def read_live_unit() -> tuple[Path, str]:
     release = installed_release()
     actual = preview.UNIT.read_text(encoding="utf-8")
-    if actual not in (old_unit(release), target_unit(release)):
+    if not any(preview.equivalent_managed_unit(actual, expected) for expected in (old_unit(release), target_unit(release))):
         raise RuntimeError("Refusing to alter an unexpected Native MCP service")
-    if "Environment=DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED=0" not in actual:
+    if preview.managed_unit_fields(actual).get(("[Service]", "Environment:DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED")) != "0":
         raise RuntimeError("Native local executor gate must remain disabled during domain change")
     return release, actual
 
@@ -123,7 +114,7 @@ def check():
     release, current = read_live_unit()
     print("NATIVE_PREVIEW_IMMUTABLE_SHA=" + release.name)
     print("NATIVE_PREVIEW_DOMAIN=" +
-          (HOST if current == target_unit(release) else "legacy-mcp.xdr.ooo"))
+          (HOST if preview.equivalent_managed_unit(current, target_unit(release)) else "legacy-mcp.xdr.ooo"))
     print("NATIVE_PREVIEW_SERVICE_GATE=DENY_DEFAULT")
     print("FRP_443_AND_PRIMARY_MCP=UNCHANGED")
 
@@ -131,7 +122,7 @@ def check():
 def preflight():
     root_only()
     release, current = read_live_unit()
-    if current != old_unit(release):
+    if not preview.equivalent_managed_unit(current, old_unit(release)):
         raise RuntimeError("Native MCP Preview already retargeted; use --verify")
     if STATE.exists():
         raise RuntimeError("An existing Native MCP domain operation must be verified or rolled back")
@@ -187,7 +178,7 @@ def verify():
     root_only()
     st = state()
     release, unit = read_live_unit()
-    if release.name != st["release"] or unit != target_unit(release):
+    if release.name != st["release"] or not preview.equivalent_managed_unit(unit, target_unit(release)):
         raise RuntimeError("Native MCP unit or release differs from pinned target")
     if sha(unit.encode()) != st["after_sha256"]:
         raise RuntimeError("Native MCP unit modified since domain change")
