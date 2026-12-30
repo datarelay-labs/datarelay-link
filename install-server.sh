@@ -678,8 +678,8 @@ frp_ensure_nginx() {
   bin="$(frp_nginx_bin)"
   if [[ -z "$bin" || ! -x "$bin" ]]; then
     echo "ERROR: nginx could not be installed: the nginx binary was not found" >&2
-    # Nothing was added: an nginx that is there at the next run is not ours.
-    if [[ "${FRP_NGINX_PACKAGE_WAS_INSTALLED:-0}" != 1 ]]; then
+    # Nothing was added, not even the unit: an nginx that is there at the next run is not ours.
+    if [[ "${FRP_NGINX_PACKAGE_WAS_INSTALLED:-0}" != 1 ]] && ! frp_distro_nginx_unit_exists; then
       rm -f "$(frp_nginx_ownership_path)"
     fi
     return 1

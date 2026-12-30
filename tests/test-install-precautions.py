@@ -95,20 +95,27 @@ frp_nginx_preflight && frp_nginx_reconcile_distro_unit && echo DONE
         """After a failed first run the operator installs nginx for a site of their own."""
         record = self.dir / "root/var/lib/drlink/nginx-ownership"
         record.parent.mkdir(parents=True)
+        for part, kept in ((0, False), (1, True)):
+            with self.subTest(part_of_the_package_is_there=bool(part)):
+                record.unlink(missing_ok=True)
+                self.check_failed_package(record, part, kept)
+
+    def check_failed_package(self, record, part, kept):
         done = self.installer("""
 FRP_DEPLOYMENT_MODE=single443 EXISTING_DEPLOYMENT_MODE=direct PACKAGE_MANAGER=apt
 frp_mode_is_single443() { return 0; }
 frp_server_test_mode() { return 1; }
 frp_packages_for_missing() { PACKAGES=(nginx); }
-install_dependencies_apt() { return 1; }
+added=0
+install_dependencies_apt() { added=$PART; return 1; }
 frp_nginx_bin() { :; }
-frp_server_systemctl() { return 1; }
+frp_server_systemctl() { [[ "$1" == cat && "$added" == 1 ]]; }
 frp_nginx_preflight || exit 3
 if frp_ensure_nginx; then exit 4; fi
 echo RAN
-""")
+""", PART=str(part))
         self.assertIn("RAN", done.stdout, done.stderr)
-        self.assertFalse(record.exists(), record.exists() and record.read_text())
+        self.assertEqual(record.exists(), kept, record.exists() and record.read_text())
 
     def test_listen_ports_do_not_collide_with_the_product_itself(self):
         def resolve(**ports):

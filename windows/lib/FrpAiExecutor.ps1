@@ -1187,12 +1187,14 @@ try {
     $LASTEXITCODE=$null
     # Whether the last statement succeeded is known only inside the block of the command.
     # A command that cannot take one more line (named blocks) runs as it is.
-    $drlinkSucceeded=$true
-    try { $block=[scriptblock]::Create($command+"`n`$global:drlinkSucceeded=`$?") }
-    catch { $block=[scriptblock]::Create($command) }
+    $block=[scriptblock]::Create($command)
+    $global:drlinkSucceeded=$true
+    try { $block=[scriptblock]::Create($command+"`n`$global:drlinkSucceeded=`$?") } catch { }
     & $block
-    if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
-    if (-not $global:drlinkSucceeded) { exit 1 }
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    # Windows PowerShell calls a program failed that wrote to a redirected stderr; its own status counts.
+    if (-not $global:drlinkSucceeded -and -not ($null -ne $LASTEXITCODE -and $Error.Count -and
+            [string]$Error[0].FullyQualifiedErrorId -like 'NativeCommandError*')) { exit 1 }
     exit 0
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 '@
@@ -1391,8 +1393,8 @@ function Invoke-FrpNativeAiWorkerStep {
         $timeoutSeconds = 30
         if ($null -ne $job.timeout) { $timeoutSeconds = [Math]::Min(30, [Math]::Max(1, [int]$job.timeout)) }
         $remainingMs = [Math]::Max(0, ($timeoutSeconds * 1000) - $claimElapsedMs)
-        # The job may have waited at the Server, which counts from its own start.
-        if ($null -ne $job.remaining_ms) { $remainingMs = [Math]::Min($remainingMs, [Math]::Max(0, [long]$job.remaining_ms)) }
+        # The Server says what is left; without that the whole wait for its answer counts as used.
+        if ($null -ne $job.remaining_ms) { $remainingMs = [Math]::Min($timeoutSeconds * 1000, [Math]::Max(0, [long]$job.remaining_ms)) }
         $job.deadline_at = [DateTimeOffset]::UtcNow.AddMilliseconds($remainingMs).ToString('o')
         $current = Get-FrpAiExecutorProfile
         if ($null -ne $script:FrpAiTurn) {

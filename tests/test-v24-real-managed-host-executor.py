@@ -659,10 +659,14 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         with patch.object(full,'execute_account_file_action',lambda _a,capability,*_r,**_k:done.append(capability) or {}):
             for job in jobs[:3]:
                 job['claim_time']=agent._ClaimTime(sent=time.monotonic()-9)
+                job['claim_time'].received-=9
                 try:loop._execute_account_bound_operation(job)
                 except ControlPlaneError as exc:self.assertIn('Nothing was done',str(exc))
             self.assertEqual(done,[],'done 9 seconds after the decision')
-            loop._execute_account_bound_operation(jobs[3])
+            # An idle host asks first and gets its answer when there is work: that wait is no age of the decision.
+            jobs[3]['claim_time']=agent._ClaimTime(sent=time.monotonic()-9)
+            try:loop._execute_account_bound_operation(jobs[3])
+            except ControlPlaneError as exc:self.fail('refused on an idle host: %s' % exc)
         self.assertEqual(done,['write_file'])
 
     def test_uei_a_withdrawn_approval_ends_a_running_file_worker(self):

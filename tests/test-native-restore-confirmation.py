@@ -229,7 +229,9 @@ class RestoreTool(unittest.TestCase):
 
             def run(command, **_kw):
                 calls.append(" ".join(map(str, command)))
-                return subprocess.CompletedProcess(command, 0, "", "")
+                if "drlink-mcp-bridge.service" in command and _kw.get("check"):
+                    raise subprocess.CalledProcessError(1, command)
+                return subprocess.CompletedProcess(command, 1, "", "")
             marker = self.root / "var/lib/drlink/server-update-pending.json"
             marker.unlink(missing_ok=True)
             shutil.rmtree(self.tmp / "extracted", ignore_errors=True)
@@ -239,8 +241,9 @@ class RestoreTool(unittest.TestCase):
             with mock.patch.object(self.tool.subprocess, "run", run), \
                     mock.patch.object(self.tool, "_unit_is_enabled", lambda _unit: enabled, create=True):
                 code, _steps, out = self.run_main(_stop_db_writers=lambda _r: False)
-            self.assertEqual(code, 0, out)
+            self.assertEqual(code, 0, "a service that was not running before cannot undo the restore:\n" + out)
             self.assertEqual(calls.count("systemctl start drlink-mcp-bridge.service"), starts, (enabled, earlier, calls))
+            self.assertEqual("did not start" in out, bool(starts), out)
 
     def test_a_restore_that_cannot_start_keeps_the_record_of_an_earlier_one(self):
         earlier = '{"operation": "restore", "phase": "commit", "snapshot_path": "/earlier"}'

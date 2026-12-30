@@ -1670,6 +1670,17 @@ def _unit_is_enabled(unit) -> bool:
     return subprocess.run(["systemctl", "is-enabled", "--quiet", unit], check=False, timeout=10).returncode == 0
 
 
+def _start_mcp_left_stopped() -> None:
+    """It did not run when this restore began, so its failure is not one of the restore."""
+    try:
+        if subprocess.run(["systemctl", "start", "drlink-mcp-bridge.service"], check=False, timeout=40).returncode == 0:
+            return
+    except subprocess.TimeoutExpired:
+        pass
+    print("WARNING: drlink-mcp-bridge.service was stopped before this restore and did not start. "
+          "Run: sudo drlink system diagnostics", file=sys.stderr)
+
+
 def _start_db_writers() -> None:
     """After a restore that did not begin: what was stopped for it runs again."""
     if os.environ.get("FRP_SKIP_SYSTEMD") or os.environ.get("FRP_DEPLOY_TEST_ROOT"):
@@ -2172,9 +2183,8 @@ def main() -> int:
                     raise RestoreError("UEI recovery quiescence unconfirmed; no changes were applied: %s" % exc) from exc
             try:
                 mcp_stopped=_stop_db_writers(root) or mcp_stopped
-                if earlier is not None and not mcp_stopped:
-                    # An earlier restore was cut off: it may have stopped the service and never started it again.
-                    mcp_stopped=_unit_is_enabled("drlink-mcp-bridge.service")
+                # An earlier restore was cut off: it may have stopped the service and never started it again.
+                mcp_left_stopped=earlier is not None and not mcp_stopped and _unit_is_enabled("drlink-mcp-bridge.service")
             except Exception as exc:
                 # Nothing was replaced yet, so the services go on with what they had.
                 interruption.ignore()
@@ -2190,6 +2200,7 @@ def main() -> int:
                 _reapply_egress_permissions_after_restore(root)
                 restart_services(root)
                 if mcp_stopped:subprocess.run(["systemctl","start","drlink-mcp-bridge.service"],check=True,timeout=40)
+                if mcp_left_stopped:_start_mcp_left_stopped()
                 verify_restored_control_state(root)
                 if execution_recovery is not None:_verify_withdrawn_execution(root,execution_recovery[0])
                 if external_before is not None:
@@ -2207,6 +2218,7 @@ def main() -> int:
                         _reapply_egress_permissions_after_restore(root)
                         restart_services(root, allow_hook=False)
                         if mcp_stopped:subprocess.run(["systemctl","start","drlink-mcp-bridge.service"],check=True,timeout=40)
+                        if mcp_left_stopped:_start_mcp_left_stopped()
                         verify_restored_control_state(root, in_rollback=True)
                         if rollback_recovery is not None:_verify_withdrawn_execution(root,rollback_recovery[0])
                         if external_rollback_before is not None:

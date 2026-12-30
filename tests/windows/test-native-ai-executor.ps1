@@ -49,7 +49,11 @@ try {
             @(0,"end { Write-Output shown }",'a named block'),
             @(7,"exit 7",'exit'),
             @(3,($native -f 3),'a program'),
-            @(0,($native -f 0),'a program that succeeded'))) {
+            @(0,($native -f 0),'a program that succeeded'),
+            @(1,(($native -f 0)+"; Get-Item -LiteralPath '/no/such/item'"),'a cmdlet that failed after a program'),
+            @(0,("& '"+$engine+"' -NoProfile -Command '[Console]::Error.WriteLine(1); exit 0' 2>&1"),'a program that succeeded and wrote to stderr'),
+            @(1,"Write-Output shown ``",'a command that ends in the middle'),
+            @(1,'$x =','an incomplete assignment'))) {
         $ran=Wrapped $case[1]
         Assert-FrpEqual $case[0] $ran.exit ('exit status of '+$case[2]+': '+$ran.out+$ran.err)
     }

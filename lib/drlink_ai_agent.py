@@ -634,7 +634,8 @@ START_WITHIN_SECONDS = 8
 def _assert_recent_decision(job):
     """An attempt can wait for a place on this host; meanwhile the Rule that allowed it may be gone."""
     claimed=job.get('claim_time')
-    if claimed is not None and time.monotonic()-claimed.sent>START_WITHIN_SECONDS:
+    # Counted from the answer: the Server decides when it answers, and an idle host asks long before.
+    if claimed is not None and time.monotonic()-claimed.received>START_WITHIN_SECONDS:
         raise ControlPlaneError('This Managed Host was busy for more than %d seconds, and the permission has to be decided again. '
                                 'Nothing was done; repeat the request' % START_WITHIN_SECONDS)
 

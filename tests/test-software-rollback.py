@@ -167,7 +167,8 @@ class SoftwareRollbackTest(unittest.TestCase):
         for state in ((None, "enabled"), ("whitelist", "disabled")):
             self.assertIn("ALLOW ALL", told(*state) or "", state)
         self.assertIsNone(told("whitelist", "enabled"))
-        self.assertIsNone(told("whitelist", "bypassed"), "it is open now as well")
+        self.assertIn("Rules decide", told("whitelist", "bypassed") or "", "that release does not know the word and applies them")
+        self.assertIsNone(told(None, "bypassed"), "it is open now as well")
         # A release that knows the present meaning changes nothing.
         fresh = Fixture(before_update=lambda fx: write(fx.root / LIB / "drlink_v24.py", "remote_access_denies_by_default\n"))
         self.addCleanup(fresh.cleanup)

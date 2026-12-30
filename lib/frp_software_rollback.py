@@ -315,7 +315,8 @@ def _frontend_plan(root: Path, snapshot: Path, point: dict) -> str:
 
 
 def _remote_access_after(root: Path, snapshot: Path) -> str:
-    """What the stored Remote Access state means to a release that let everybody in without a policy, or "disabled"."""
+    """What the stored Remote Access state means to a release that let everybody in without a policy, or "disabled",
+    and did not know "bypassed". Empty when nothing changes."""
     import sqlite3
 
     reader = snapshot / "files" / Path(DRIVER_REL).parent / "drlink_v24.py"
@@ -326,6 +327,8 @@ def _remote_access_after(root: Path, snapshot: Path) -> str:
             row = conn.execute("SELECT mode, enforcement FROM access_policies WHERE plane='remote'").fetchone()
     except sqlite3.Error:
         return ""
+    if row is not None and row[1] == "bypassed" and row[0] is not None:
+        return "%s: the saved Rules decide again (they are bypassed now, and everybody may connect)" % str(row[0]).upper()
     if row is None or not (row[1] == "disabled" or row[0] is None and row[1] == "enabled"):
         return ""
     return "ALLOW ALL (nobody may connect now; the returned release lets everybody in while there is no Rule or access is disabled)"
