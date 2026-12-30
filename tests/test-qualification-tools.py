@@ -259,6 +259,9 @@ class SoakFailureCauseTest(unittest.TestCase):
             self.assertIn(part, phase)
         self.assertLess(phase.index("soak-failure-cause.py"), phase.index("pq_gate SOAK_TEST FAIL"))
         self.assertNotIn("NETWORK", phase, "the cause is told; it does not turn a failure into a pass")
+        # curl of Rocky 8 does not know these and says so before the answer, which then no longer starts with 200.
+        self.assertNotRegex(phase, r"%\{(exitcode|errormsg)\}")
+        self.assertIn("SOAK_NOT_RECORDED", text, "a host that cannot record is named")
 
 
 class SuiteListTest(unittest.TestCase):

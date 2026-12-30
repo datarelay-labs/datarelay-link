@@ -2077,10 +2077,13 @@ soak_server_state() {
 }
 
 soak_record_stop() {
-  local dir="$1" since="$2" pid
+  local dir="$1" since="$2" pid host
   soak_server_state "$dir" end
   pq_ssh "$SERVER" "sudo -n journalctl --no-pager -o short-iso-precise --since '@$since' -u 'drlink-*'" >"$dir/server-journal.txt" 2>&1 </dev/null || true
   for pid in "${SOAK_RECORDERS[@]}"; do wait "$pid" 2>/dev/null; done
+  for host in "$SERVER" "${LINUX_CLIENTS[@]}"; do
+    grep -q 'listening on' "$dir/$host.err" 2>/dev/null || pq_note "SOAK_NOT_RECORDED $host: $(head -n1 "$dir/$host.err" 2>/dev/null)"
+  done
 }
 
 phase_soak() {
@@ -2101,7 +2104,7 @@ phase_soak() {
     for host in "${LINUX_CLIENTS[@]}"; do
       (
         started="$(date +%s)"
-        code="$(pq_ssh "$host" "curl -sS -o /dev/null -w '%{http_code} curl=%{exitcode} connect=%{time_connect} total=%{time_total}' --max-time 10 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ 2>&1" 2>/dev/null)" \
+        code="$(pq_ssh "$host" "curl -sS -o /dev/null -w '%{http_code} connect=%{time_connect} total=%{time_total}' --max-time 10 -x http://${SERVER_IP}:${EGRESS_PORT} http://example.com/ 2>&1" 2>/dev/null)" \
           || code="${code:-no answer over ssh}"
         [[ "$code" == 200\ * ]] && exit 0
         soak_server_state "$soak_record" "$started-$host"
