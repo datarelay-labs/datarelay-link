@@ -475,7 +475,7 @@ class ManagedHost(Guided):
             self.plane.conn.commit()
 
         self.host()
-        self.port_service("web", 8080, "p1")
+        self.port_service("web", 8081, "p1")
         opened()
         url = "http://portal." + DOMAIN
         # Look and leave both.
@@ -487,16 +487,16 @@ class ManagedHost(Guided):
         self.assertNotIn("https://portal", text)
         # Cancel: the question and the answer name what goes and what stays, and that is what happens.
         code, text = self.run_host(["3", "1", "2", "y", "8"])
-        self.assertIn("Close Port 6080 again? %s stays" % url, text)
+        self.assertIn("Close Port 6081 again? %s stays" % url, text)
         self.assertIn("web keeps %s." % url, text)
-        self.assertNotIn("published on Port 6080 only", text)
+        self.assertNotIn("published on Port 6081 only", text)
         self.assertEqual(web.moving(self.plane)["p1"]["state"], "FINISHING", "the Agent is asked to remove the Port")
         # Finish: the hostname goes, the Port stays.
         self.plane.conn.execute("DELETE FROM managed_remote_service_requests")
         opened()
         with mock.patch.object(web, "verify_port", return_value={"state": drlink_web_check.VERIFIED, "detail": "ok"}):
             code, text = self.run_host(["3", "1", "1", "8"])
-        self.assertIn("web keeps Port 6080. portal.%s is withdrawn." % DOMAIN, text)
+        self.assertIn("web keeps Port 6081. portal.%s is withdrawn." % DOMAIN, text)
         self.assertNotIn("is released", text)
         self.assertNotIn("p1", web.moving(self.plane))
 
