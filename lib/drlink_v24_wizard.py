@@ -2338,7 +2338,7 @@ def _move_publication_to_port(plane, io, client, name):
         state = publication.start_move_to_port(plane, client["id"], name)
     while state:
         if state.get("state") == "BOTH":
-            _emit(io, "Both the hostname and Port are verified and answering. Choose which address to keep.")
+            _emit(io, "Both the hostname and the Port are open. Finish checks the Port first. Choose which address to keep.")
             choice = _ask_choice(io, "Move to a Port", ["Finish: keep the Port and release the hostname",
                                                          "Cancel: keep the hostname and remove the Port"])
             reviewed = dict(state)
@@ -2371,8 +2371,11 @@ def _move_publication_to_port(plane, io, client, name):
     return 0
 
 
-def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None, new_objects=()):
-    """One shared FQDN review/edit flow. No runtime write before Apply."""
+def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None, new_objects=(), also_shown=None):
+    """One shared FQDN review/edit flow. No runtime write before Apply.
+
+    ``also_shown`` are lines about what the caller does after Apply. With them a cancelled Review
+    raises ``WizardCancelled``, so that the caller cannot take it for an applied one."""
     from frp_hostname import normalize_requested_hostname, WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS, normalize_web_origin_fields
     import drlink_mgmt_sync as mgmt
     import drlink_web_names as web_names
@@ -2459,8 +2462,11 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None, new_obje
             "Enabled     : %s" % ("YES" if values["desired_enabled"] else "NO"),
             *["%s: %s" % (WEB_ORIGIN_CLI_FIELDS[k],values[k]) for k in WEB_ORIGIN_FIELDS if values.get(k)],
             *_web_readiness_lines(plane, name, values, expected.get("hostname") or values["public_hostname"], managed),
+            *(also_shown or ()),
         ], offer_move=bool(current))
         if action == "cancel":
+            if also_shown is not None:
+                raise WizardCancelled()
             sys.stdout.write(_cancel_message())
             return 0
         if action == "move-port":

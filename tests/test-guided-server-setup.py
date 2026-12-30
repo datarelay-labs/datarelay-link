@@ -375,6 +375,18 @@ class WhoMayConnect(Enrollment):
         self.assertEqual((code, self.state()), (0, "enabled"), text)
         self.assertIn("as the Remote Access policy says (WHITELIST)", text)
 
+    def test_a_new_hostname_service_opens_access_only_when_it_is_applied(self):
+        self.host()
+        # Add, HTTPS on 8443, name, on the host itself, by hostname, everyone, the origin check; then the Review
+        start = ["1", "3", "8443", "", "", "", "2", "2"]
+        code, text = self.go(lambda io: setup.run_managed_host_wizard(self.plane, MACHINE, io), start + ["3", "8"])
+        self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"))
+        self.assertEqual(self.state(), "enabled", "cancelled in the Review:\n" + text[-900:])
+        self.assertIn("Who may connect: everyone who reaches the address, for all Remote Services of this Server", text)
+        code, text = self.go(lambda io: setup.run_managed_host_wizard(self.plane, MACHINE, io), start + ["1", "8"])
+        self.assertIsNotNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"), text)
+        self.assertEqual((code, self.state()), (0, "bypassed"), text)
+
     def test_adding_a_service_to_a_host_asks_as_well(self):
         self.host()
         code, text = self.go(lambda io: setup.run_managed_host_wizard(self.plane, MACHINE, io), ["1", "1", "2222", "", "", "2", "1", "8"])

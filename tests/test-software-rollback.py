@@ -149,6 +149,33 @@ class SoftwareRollbackTest(unittest.TestCase):
         self.assertIn("var/lib/drlink/drlink.db", plan["state_preserved"])
         self.assertEqual(digest(self.fx.root), before)
 
+    def test_a_return_to_a_release_that_reads_the_policy_otherwise_says_what_remote_access_becomes(self):
+        db = self.fx.root / "var/lib/drlink/drlink.db"
+        lib = self.fx.snap / "files" / LIB / "drlink_v24.py"
+
+        def told(mode, enforcement):
+            with sqlite3.connect(db) as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS access_policies (plane TEXT PRIMARY KEY, mode TEXT, enforcement TEXT)")
+                conn.execute("INSERT OR REPLACE INTO access_policies VALUES('remote',?,?)", (mode, enforcement))
+            conn.close()
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                rb._print_plan(self.plan())
+            return next((line for line in out.getvalue().splitlines() if line.startswith("REMOTE_ACCESS_AFTER_ROLLBACK")), None)
+
+        # The earlier release: no policy, and "disabled", let everybody in.
+        for state in ((None, "enabled"), ("whitelist", "disabled")):
+            self.assertIn("ALLOW ALL", told(*state) or "", state)
+        self.assertIsNone(told("whitelist", "enabled"))
+        self.assertIsNone(told("whitelist", "bypassed"), "it is open now as well")
+        # A release that knows the present meaning changes nothing.
+        fresh = Fixture(before_update=lambda fx: write(fx.root / LIB / "drlink_v24.py", "remote_access_denies_by_default\n"))
+        self.addCleanup(fresh.cleanup)
+        fresh.record()
+        self.fx = fresh
+        db = fresh.root / "var/lib/drlink/drlink.db"
+        self.assertIsNone(told(None, "enabled"))
+
     # -- refusals: nothing may change --------------------------------------
     def assert_refused_without_change(self, expect):
         before = digest(self.fx.root)

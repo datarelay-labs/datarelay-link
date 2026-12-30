@@ -546,8 +546,10 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
         # Remote Access without a policy denies. A database from before that rule keeps the access it had, and says so.
         if conn.execute("SELECT 1 FROM system_meta WHERE key='remote_access_denies_by_default'").fetchone() is None:
             conn.execute("INSERT INTO system_meta(key,value) VALUES ('remote_access_denies_by_default','1')")
-            conn.execute("UPDATE access_policies SET enforcement='bypassed', row_version=row_version+1, updated_at=? "
-                         "WHERE plane='remote' AND (enforcement='disabled' OR mode IS NULL AND enforcement='enabled')", (now,))
+            old = conn.execute("SELECT mode, enforcement FROM access_policies WHERE plane='remote'").fetchone()
+            if old is not None and _remote_enforcement_from_before(*old) != old[1]:
+                conn.execute("UPDATE access_policies SET enforcement=?, row_version=row_version+1, updated_at=? WHERE plane='remote'",
+                             (_remote_enforcement_from_before(*old), now))
         for plane in POLICY_PLANES:
             row = conn.execute("SELECT plane FROM access_policies WHERE plane = ?", (plane,)).fetchone()
             if not row:
@@ -2213,6 +2215,19 @@ def _enabled_rule_fingerprints(conn: sqlite3.Connection, plane: str, root=None) 
     return out
 
 
+def _remote_enforcement_from_before(mode, enforcement) -> str:
+    """What a Remote Access state means that was stored while no policy, and "disabled", let everybody in."""
+    enforcement = str(enforcement or "enabled")
+    return "bypassed" if enforcement == "disabled" or mode is None and enforcement == "enabled" else enforcement
+
+
+def _denies_by_default(conn: sqlite3.Connection) -> bool:
+    try:
+        return conn.execute("SELECT 1 FROM system_meta WHERE key='remote_access_denies_by_default'").fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
 def _access_policy_snapshot(conn: sqlite3.Connection, plane: str, root=None) -> dict:
     row = conn.execute(
         "SELECT mode, enforcement FROM access_policies WHERE plane = ?", (plane,)
@@ -2222,6 +2237,8 @@ def _access_policy_snapshot(conn: sqlite3.Connection, plane: str, root=None) -> 
     if row is not None:
         mode = row["mode"]
         enforcement = row["enforcement"] or "enabled"
+    if plane == "remote" and not _denies_by_default(conn):
+        enforcement = _remote_enforcement_from_before(mode, enforcement)  # as the first start with it does
     rules = _enabled_rule_fingerprints(conn, plane, root)
     in_effect = sum(not rule.endswith(_EXPIRED_MARK) for rule in rules)
     return {

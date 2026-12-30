@@ -130,12 +130,14 @@ def _reviewed_move(plane, client_id, name, reviewed=None) -> dict:
     return state
 
 
-def assert_not_moving(plane, *, owner_id=None, publication_id=None, name=None):
-    """Both addresses of a service being moved stay until the move is finished or cancelled."""
+def assert_not_moving(plane, *, owner_id=None, publication_id=None, name=None, retiring=False):
+    """Both addresses of a service being moved stay until the move is finished or cancelled.
+
+    A host that is ``retiring`` need not answer first: while it was only asked for a Port, there is one address."""
     from drlink_control_db import ControlPlaneError
 
     for sid, record in {**opening(plane), **moving(plane)}.items():
-        if record.get("state") == "FINISHING":
+        if record.get("state") == "FINISHING" or retiring and "request" in record:
             continue
         row = plane.conn.execute("SELECT client_id,name,public_hostname FROM published_services WHERE id=? AND released=0",
                                  (sid,)).fetchone()

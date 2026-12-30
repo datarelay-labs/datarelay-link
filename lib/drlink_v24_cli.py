@@ -243,6 +243,10 @@ def _access_rule_activation_result(plane: ControlPlane, resource: str, name: str
         )
         return 1
     sys.stdout.write("%s Rule set: %s\n" % (_policy_resource_label(resource).replace(" policy", ""), name))
+    state = str(v24.get_access_policy(plane, v24._plane_key(resource))["enforcement"] or "enabled").lower()
+    if state != "enabled":
+        sys.stdout.write("The Rules do not decide now:\n%sTo let them decide: sudo drlink set %s %s\n" % (
+            v24.access_state_lines(state), resource, "enforcement enforce" if state == "bypassed" else "enabled"))
     if resource == "internet-access":
         sys.stdout.write(v24.internet_rule_shared_address_note(plane, name))
     return 0

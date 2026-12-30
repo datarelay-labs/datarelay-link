@@ -48,7 +48,7 @@ REASON_SOURCE_NOT_ALLOWED = "SOURCE_NOT_ALLOWED"
 
 PUBLIC_EXPOSURE_LINES = (
     "Exposure      : a public port of the Server",
-    "Source policy : decided on the Server. Without a Remote Access Rule any source may attempt a connection",
+    "Source policy : decided on the Server by its Remote Access policy. Without one, nobody may connect",
     "Target auth   : SSH/application authentication is still required",
     "",
     "See or restrict who may connect, on the Server:",

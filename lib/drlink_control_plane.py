@@ -2955,8 +2955,10 @@ class ControlPlane:
 
     def _retire_client_owned_state(self, client_id: str) -> list[str]:
         """Release reservations and delete Agent-owned published services for a client."""
-        from drlink_web_publication import assert_not_moving
-        assert_not_moving(self,owner_id=client_id)
+        from drlink_web_publication import MIGRATION_KEY, OPENING_KEY, assert_not_moving
+        assert_not_moving(self,owner_id=client_id,retiring=True)
+        self.conn.execute("DELETE FROM system_meta WHERE key IN (SELECT ?||id FROM published_services WHERE client_id=? "
+                          "UNION SELECT ?||id FROM published_services WHERE client_id=?)", (MIGRATION_KEY, client_id, OPENING_KEY, client_id))
         self.conn.execute("DELETE FROM system_meta WHERE key IN (?,?)", (
             AGENT_PLATFORM_KEY + client_id, AGENT_EXECUTION_KEY + client_id))
         cleaned: list[str] = []

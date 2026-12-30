@@ -1054,9 +1054,10 @@ def _add_service(plane, io, client, chosen) -> None:
     everyone = _who_step(plane, io)
     with _objects_for(plane, destination, service) as (target, name, drafts):
         if service["publication"] == "fqdn":
-            wizard._reviewed_web_wizard(plane, io, service["name"], client=client, initial={
-                "destination": target, "service": name, "enabled": True}, new_objects=drafts)
-            if everyone:
+            stored = wizard._reviewed_web_wizard(plane, io, service["name"], client=client, initial={
+                "destination": target, "service": name, "enabled": True}, new_objects=drafts,
+                also_shown=["Who may connect: %s" % _who_line(plane, everyone)]) == 0
+            if stored and everyone:
                 _open_to_everyone(plane)
             _emit(io, "Who may connect: %s" % _who_line(plane))
             return

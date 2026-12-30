@@ -314,6 +314,23 @@ def _frontend_plan(root: Path, snapshot: Path, point: dict) -> str:
     return "the stored file of the returned release"
 
 
+def _remote_access_after(root: Path, snapshot: Path) -> str:
+    """What the stored Remote Access state means to a release that let everybody in without a policy, or "disabled"."""
+    import sqlite3
+
+    reader = snapshot / "files" / Path(DRIVER_REL).parent / "drlink_v24.py"
+    if reader.is_file() and b"remote_access_denies_by_default" in reader.read_bytes():
+        return ""
+    try:
+        with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % (root / "var/lib/drlink/drlink.db"), uri=True)) as conn:
+            row = conn.execute("SELECT mode, enforcement FROM access_policies WHERE plane='remote'").fetchone()
+    except sqlite3.Error:
+        return ""
+    if row is None or not (row[1] == "disabled" or row[0] is None and row[1] == "enabled"):
+        return ""
+    return "ALLOW ALL (nobody may connect now; the returned release lets everybody in while there is no Rule or access is disabled)"
+
+
 def rollback_plan(root, backups) -> dict:
     """Read-only pre-check. Raises RollbackRefused when anything is unconfirmed."""
     root, backups = Path(root), Path(backups)
@@ -361,6 +378,7 @@ def rollback_plan(root, backups) -> dict:
         "software_scope_files": len([r for r in present if not r.startswith("etc/")]),
         "state_preserved": sorted(txn.PROTECTED_EXACT) + sorted(txn.PROTECTED_PREFIXES),
         "approval": live_approval,
+        "remote_access_after": _remote_access_after(root, snapshot),
         "point": point,
     })
 
@@ -664,6 +682,8 @@ def _print_plan(plan: dict) -> None:
     print("FRONTEND_CONFIGURATION=%s" % plan["frontend"])
     print("SOFTWARE_FILES_REPLACED=%d" % plan["software_scope_files"])
     print("STATE_PRESERVED=%s" % ",".join(plan["state_preserved"]))
+    if plan["remote_access_after"]:
+        print("REMOTE_ACCESS_AFTER_ROLLBACK=%s" % plan["remote_access_after"])
     approval = plan["approval"]
     print("EXECUTION_APPROVAL=%s" % ("none" if approval is None else
           "generation %s %s" % (approval["generation"][:12], "withdrawn" if approval["withdrawn"] else "active")))

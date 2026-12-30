@@ -582,7 +582,9 @@ would restart, and the configuration and state scope. Settings that you changed 
 the update stay (`SETTINGS_KEPT`), because the control database that refers to them
 stays; only what the update itself wrote returns (`SETTINGS_RETURNED`). The returned
 release writes its frontend configuration anew for the certificates and published
-names of now. `system update rollback`
+names of now. A release from before Remote Access denied by default reads "no policy" and
+"disabled" as open; when that applies, the pre-check says so (`REMOTE_ACCESS_AFTER_ROLLBACK`).
+`system update rollback`
 prints the same pre-check, then asks `y/N`; anything other than `y`, including EOF,
 changes nothing. Before any service is stopped it confirms the snapshot integrity,
 host identity, the execution security floor, configuration and state compatibility,

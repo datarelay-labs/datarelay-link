@@ -279,6 +279,26 @@ class Move(Publications, unittest.TestCase):
         self.assertEqual(self.names()["p1"], "portal.example.com")
         self.assertIsNone(publication.move_state(self.plane, "agent1", "portal"))
 
+    def test_a_host_that_dies_while_it_opens_the_port_can_be_retired(self):
+        self.by_hostname()
+        publication.start_move_to_port(self.plane, "agent1", "portal")
+        self.requested()                    # delivered; the Agent never answers
+        with self.change():
+            self.conn.execute("DELETE FROM rule_destinations WHERE ref_id='host-agent1'")
+        try:
+            self.plane.unset_managed_host("agent1", confirm=True)
+        except ControlPlaneError as exc:
+            self.fail("a host that will never answer cannot be removed: %s" % exc)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM published_services WHERE client_id='agent1' AND released=0").fetchone()[0], 0)
+        self.assertEqual((publication.opening(self.plane), publication.moving(self.plane)), ({}, {}))
+
+    def test_retiring_a_host_still_asks_to_end_a_move_that_can_be_ended(self):
+        publication.start_move(self.plane, "agent1", "portal", hostname="portal.example.com")
+        with self.change():
+            self.conn.execute("DELETE FROM rule_destinations WHERE ref_id='host-agent1'")
+        with self.assertRaisesRegex(ControlPlaneError, "Finish or cancel the move first"):
+            self.plane.unset_managed_host("agent1", confirm=True)
+
     def test_a_port_that_the_agent_gives_back_leaves_the_move_open_to_be_tried_again(self):
         self.by_hostname()
         publication.start_move_to_port(self.plane, "agent1", "portal")

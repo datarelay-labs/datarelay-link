@@ -215,6 +215,39 @@ class StopAndBypass(unittest.TestCase):
             v24.ensure_v2_schema(conn)
             self.assertEqual(v24.get_access_policy(self.plane, "remote")["enforcement"], "disabled")
 
+    def test_a_rule_that_does_not_decide_now_says_so(self):
+        os.environ["DRLINK_CONFIRM"] = "yes"
+        self.addCleanup(os.environ.pop, "DRLINK_CONFIRM", None)
+        rule = ("set", "remote-access", "office", "mode", "whitelist", "source", "src", "destination", "dst", "service", "ssh", "enabled")
+        for state, action, words in (("bypassed", "ALLOW", ("BYPASSED", "ALLOW ALL", "set remote-access enforcement enforce")),
+                                     ("disabled", "DENY", ("STOPPED", "DENY ALL", "set remote-access enabled"))):
+            v24.set_policy_enforcement(self.plane, "remote", state, confirm=True)
+            rc, shown, err = self.run_cli(*rule)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.action(OUT)[0], action, "the state itself stays the choice of the operator")
+            for word in words:
+                self.assertIn(word, shown)
+        v24.set_policy_enforcement(self.plane, "remote", "enabled", confirm=True)
+        _rc, shown, _err = self.run_cli(*rule)
+        self.assertNotIn("enforcement", shown)
+
+    def test_a_restore_of_a_database_from_before_is_judged_by_what_it_will_mean(self):
+        import sqlite3
+
+        self.rule()
+        for mode, enforcement in ((None, "enabled"), ("whitelist", "disabled")):
+            before = sqlite3.connect(":memory:")
+            self.addCleanup(before.close)
+            before.row_factory = sqlite3.Row
+            self.plane.conn.backup(before)
+            before.execute("DELETE FROM system_meta WHERE key='remote_access_denies_by_default'")
+            before.execute("UPDATE access_policies SET mode=?, enforcement=? WHERE plane='remote'", (mode, enforcement))
+            impact = v24.restore_access_security_impact(self.plane.conn, before)
+            self.assertTrue(impact["access_broadened"], (mode, enforcement, impact))
+            self.assertIn("ALLOW ALL", str(impact))
+            v24.ensure_v2_schema(before)
+            self.assertEqual(before.execute("SELECT enforcement FROM access_policies WHERE plane='remote'").fetchone()[0], "bypassed")
+
 
 if __name__ == "__main__":
     unittest.main()
