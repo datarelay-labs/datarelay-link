@@ -3,7 +3,7 @@
   "project_version": "2.4.0",
   "frp_version": "0.72.1",
   "channel": "development",
-  "git_ref": "4f8807f63c780e71fedc5cd0d55e9bc38770d049",
+  "git_ref": "98db670a29fd17be04ebb6273461f180fc026b15",
   "owner": "datarelay-labs",
   "repo": "datarelay-link",
   "https_raw_base": "https://raw.githubusercontent.com/datarelay-labs/datarelay-link",
@@ -66,20 +66,20 @@
     "bootstrap-client.sh": {
       "path": "dist/bootstrap-client.sh",
       "url_path": "dist/bootstrap-client.sh",
-      "sha256": "2d6d3c7869b271538c7ce96c56e6f838f9852d06694330647e809866b8bf47eb",
-      "size": 9247013
+      "sha256": "4c02e669977d180581b747003b9a748579df4f9af0d71965b13a3225b5134071",
+      "size": 9247625
     },
     "bootstrap-client.ps1": {
       "path": "dist/bootstrap-client.ps1",
       "url_path": "dist/bootstrap-client.ps1",
-      "sha256": "8a3313042f249a75d53af5083a70f2c178570bf503dae524eb8286ba171a825c",
+      "sha256": "5cf7f40351f3acb5f5ac17a3b425b562e8066710f1f315e3f3a04638b09ba458",
       "size": 1021331
     },
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "57f8318a495bca21554616c4061130b77714f45e4c02b38eb0c420ad84f157ec",
-      "size": 93744593
+      "sha256": "fc2f344aaa444d5f1456b30fc2ec45682033e3413b8ee8f05e63e622bb09a26d",
+      "size": 93745197
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
@@ -96,19 +96,19 @@
     "bootstrap-server-online.sh": {
       "path": "dist/bootstrap-server-online.sh",
       "url_path": "dist/bootstrap-server-online.sh",
-      "sha256": "97957c9d373303f7421b01b50ef722cc23ece7b038579b92bf04fd811f345500",
+      "sha256": "8683cdb7539fc5f1df8c6de464c8d759828762de30b52e4d3215331a59bb89b4",
       "size": 6397
     },
     "bootstrap-server-core.tar": {
       "path": "dist/bootstrap-server-core.tar",
       "url_path": "dist/bootstrap-server-core.tar",
-      "sha256": "95ce74768b438ed7340c3ad41bb418e46f6bd0269ae8cc722c38a1acc3eafdad",
+      "sha256": "3b2aa15d15f2532956d0da9522ebf543f1a42a07ad13d8593a78c8477fb4c03a",
       "size": 15728640
     }
   },
-  "source_head": "4f8807f63c780e71fedc5cd0d55e9bc38770d049",
+  "source_head": "98db670a29fd17be04ebb6273461f180fc026b15",
   "features": {
     "mcp_included": true
   },
-  "immutable_source_ref": "4f8807f63c780e71fedc5cd0d55e9bc38770d049"
+  "immutable_source_ref": "98db670a29fd17be04ebb6273461f180fc026b15"
 }
