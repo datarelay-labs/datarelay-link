@@ -1242,5 +1242,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-# negative test of the required governance floor check; never merged
