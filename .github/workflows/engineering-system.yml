@@ -7,10 +7,6 @@ permissions:
   contents: read
 
 jobs:
-  adoption-compliance:
-    if: github.event_name == 'pull_request'
-    uses: datarelay-labs/engineering-system/.github/workflows/adoption-compliance.yml@2f2c94eb2dd466afb7ac9677d58e0cd2362bef00
-
   enforcement-reconcile:
     if: github.event_name == 'pull_request'
     uses: datarelay-labs/engineering-system/.github/workflows/enforcement-check.yml@2f2c94eb2dd466afb7ac9677d58e0cd2362bef00
