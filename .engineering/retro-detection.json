@@ -724,6 +724,172 @@
      "ManagedHost.test_a_move_that_changed_while_the_menu_was_open_is_reviewed_again"
     ]
    }
+  },
+  {
+   "id": "AUD-A1-cancelled-review-opens-access",
+   "class": "C1",
+   "fix": "d233d65a",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: WhoMayConnect.test_a_new_hostname_service_opens_access_only_when_it_is_applied",
+   "note": "Cancelling the Review of a new service by hostname leaves Remote Access as it was",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "WhoMayConnect.test_a_new_hostname_service_opens_access_only_when_it_is_applied"
+    ]
+   }
+  },
+  {
+   "id": "AUD-A2-restore-impact-of-an-earlier-database",
+   "class": "C1",
+   "fix": "d233d65a",
+   "tests": [
+    "tests/test-access-stop-and-bypass.py"
+   ],
+   "expect": "FAIL: StopAndBypass.test_a_restore_of_a_database_from_before_is_judged_by_what_it_will_mean",
+   "note": "A restore that will open Remote Access is announced as that",
+   "selectors": {
+    "tests/test-access-stop-and-bypass.py": [
+     "StopAndBypass.test_a_restore_of_a_database_from_before_is_judged_by_what_it_will_mean"
+    ]
+   }
+  },
+  {
+   "id": "AUD-A3-rule-without-effect-says-so",
+   "class": "C1",
+   "fix": "d233d65a",
+   "tests": [
+    "tests/test-access-stop-and-bypass.py"
+   ],
+   "expect": "FAIL: StopAndBypass.test_a_rule_that_does_not_decide_now_says_so",
+   "note": "A Rule saved while access is bypassed or stopped says that it does not decide",
+   "selectors": {
+    "tests/test-access-stop-and-bypass.py": [
+     "StopAndBypass.test_a_rule_that_does_not_decide_now_says_so"
+    ]
+   }
+  },
+  {
+   "id": "AUD-A4-dead-host-during-a-move",
+   "class": "C1",
+   "fix": "d233d65a",
+   "tests": [
+    "tests/test-web-move.py"
+   ],
+   "expect": "FAIL: Move.test_a_host_that_dies_while_it_opens_the_port_can_be_retired",
+   "note": "A host that will never answer can be removed",
+   "selectors": {
+    "tests/test-web-move.py": [
+     "Move.test_a_host_that_dies_while_it_opens_the_port_can_be_retired"
+    ]
+   }
+  },
+  {
+   "id": "AUD-A7-rollback-says-what-access-becomes",
+   "class": "C1",
+   "fix": "d233d65a",
+   "tests": [
+    "tests/test-software-rollback.py"
+   ],
+   "expect": "FAIL: SoftwareRollbackTest.test_a_return_to_a_release_that_reads_the_policy_otherwise_says_what_remote_access_becomes",
+   "note": "The pre-check of a software rollback names access that the earlier release opens",
+   "selectors": {
+    "tests/test-software-rollback.py": [
+     "SoftwareRollbackTest.test_a_return_to_a_release_that_reads_the_policy_otherwise_says_what_remote_access_becomes"
+    ]
+   }
+  },
+  {
+   "id": "AUD-B2-permission-aged-in-the-queue",
+   "class": "C1",
+   "fix": "1441bc60",
+   "tests": [
+    "tests/test-v24-real-managed-host-executor.py"
+   ],
+   "expect": "FAIL: RealManagedHostExecutorTests.test_uei_a_file_operation_that_waited_long_is_not_done_with_the_permission_of_then",
+   "note": "A file operation does not run long after its permission was decided",
+   "selectors": {
+    "tests/test-v24-real-managed-host-executor.py": [
+     "RealManagedHostExecutorTests.test_uei_a_file_operation_that_waited_long_is_not_done_with_the_permission_of_then"
+    ]
+   }
+  },
+  {
+   "id": "AUD-B3-time-left-for-a-job",
+   "class": "C1",
+   "fix": "1441bc60",
+   "tests": [
+    "tests/test-v24-ai-job-safety.py"
+   ],
+   "expect": "FAIL: AiJobSafetyTests.test_a_claim_says_how_much_of_its_time_is_left",
+   "note": "A host with another clock learns how much time a job has left",
+   "selectors": {
+    "tests/test-v24-ai-job-safety.py": [
+     "AiJobSafetyTests.test_a_claim_says_how_much_of_its_time_is_left"
+    ]
+   }
+  },
+  {
+   "id": "AUD-B4-refused-start-keeps-the-request-id",
+   "class": "C1",
+   "fix": "1441bc60",
+   "tests": [
+    "tests/test-mcp-server-full-control.py"
+   ],
+   "expect": "FAIL: FullControlBridgeAuthorizationTests.test_a_request_that_was_refused_before_its_start_can_be_repeated|FAIL: FullControlBridgeAuthorizationTests.test_the_limit_of_the_native_supervisor_is_known_as_not_started",
+   "note": "A command refused for lack of room can be repeated",
+   "selectors": {
+    "tests/test-mcp-server-full-control.py": [
+     "FullControlBridgeAuthorizationTests.test_a_request_that_was_refused_before_its_start_can_be_repeated",
+     "FullControlBridgeAuthorizationTests.test_the_limit_of_the_native_supervisor_is_known_as_not_started"
+    ]
+   }
+  },
+  {
+   "id": "AUD-B5-unreadable-audit-record",
+   "class": "C1",
+   "fix": "1441bc60",
+   "tests": [
+    "tests/test-durable-admin-records.py"
+   ],
+   "expect": "FAIL: Audit.test_a_record_that_is_too_large_or_damaged_blocks_no_other",
+   "note": "One unreadable waiting record does not stop the audit log",
+   "selectors": {
+    "tests/test-durable-admin-records.py": [
+     "Audit.test_a_record_that_is_too_large_or_damaged_blocks_no_other"
+    ]
+   }
+  },
+  {
+   "id": "AUD-C1-nginx-of-the-operator",
+   "class": "C1",
+   "fix": "70500605",
+   "tests": [
+    "tests/test-install-precautions.py"
+   ],
+   "expect": "FAIL: Precautions.test_a_package_that_could_not_be_added_is_not_ours_later",
+   "note": "A failed package step leaves no claim on nginx",
+   "selectors": {
+    "tests/test-install-precautions.py": [
+     "Precautions.test_a_package_that_could_not_be_added_is_not_ours_later"
+    ]
+   }
+  },
+  {
+   "id": "AUD-C2-mcp-service-after-a-cut-off-restore",
+   "class": "C1",
+   "fix": "70500605",
+   "tests": [
+    "tests/test-native-restore-confirmation.py"
+   ],
+   "expect": "FAIL: RestoreTool.test_the_service_that_an_interrupted_restore_stopped_runs_again",
+   "note": "A repeated restore starts what the interrupted one stopped",
+   "selectors": {
+    "tests/test-native-restore-confirmation.py": [
+     "RestoreTool.test_the_service_that_an_interrupted_restore_stopped_runs_again"
+    ]
+   }
   }
  ]
 }

@@ -31,7 +31,9 @@ try {
         $info.UseShellExecute=$false;$info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
         $child=[Diagnostics.Process]::Start($info)
         $said=$child.StandardError.ReadToEndAsync()
-        $child.StandardInput.WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Command)));$child.StandardInput.Close()
+        # As the product sends it: one line that ends with LF on Windows as well.
+        $sent=[Text.Encoding]::ASCII.GetBytes([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Command))+"`n")
+        $child.StandardInput.BaseStream.Write($sent,0,$sent.Length);$child.StandardInput.Close()
         $shown=$child.StandardOutput.ReadToEnd();$child.WaitForExit()
         return @{exit=$child.ExitCode;out=$shown;err=$said.Result}
     }
@@ -51,7 +53,7 @@ try {
         $ran=Wrapped $case[1]
         Assert-FrpEqual $case[0] $ran.exit ('exit status of '+$case[2]+': '+$ran.out+$ran.err)
     }
-    Assert-FrpTrue ((Wrapped "Get-Item -LiteralPath '/no/such/item'").err.Length -gt 0) 'the error is shown'
+    Assert-FrpTrue ((Wrapped "Get-Item -LiteralPath '/no/such/item'").err -match 'no.such.item') 'the error is shown'
     if (Test-FrpIsWindowsHost) {
         $root = ConvertTo-FrpAiWindowsPath (Get-FrpWindowsRoot)
         $dir = Join-Path (Get-FrpWindowsRoot) 'ai-fixture'
