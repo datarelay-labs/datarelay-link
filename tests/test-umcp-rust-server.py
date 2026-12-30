@@ -400,6 +400,46 @@ class RustNativeMcpE2E(unittest.TestCase):
                 issued = json.loads(token_body)
                 self.assertIn("access_token", issued)
                 self.assertIn("refresh_token", issued)
+                # A second user of the SAME registered application must
+                # have a fresh independently approved request and grant.
+                second_identity = "umcp-second-user"
+                second_verifier = "s" * 43
+                second_fields = dict(fields, state="second-user", code_challenge=base64.urlsafe_b64encode(
+                    hashlib.sha256(second_verifier.encode()).digest()).decode().rstrip("="))
+                status, _, second_page_bytes = open_request(
+                    "/oauth/authorize?" + urllib.parse.urlencode(second_fields))
+                self.assertEqual(status, 200)
+                second_page = second_page_bytes.decode()
+                second_pending = re.search(r"(oap_[A-Za-z0-9_-]+)", second_page).group(1)
+                second_completion = re.search(r'/oauth/continue\?t=([^&" ]+)', second_page).group(1)
+                plane = ControlPlane(root)
+                try:
+                    plane.approve_oauth_pending(second_pending, second_identity)
+                finally:
+                    plane.close()
+                status, second_headers, _ = open_request(
+                    "/oauth/continue?t=" + second_completion, redirects=False)
+                self.assertEqual(status, 302)
+                second_query = urllib.parse.parse_qs(urllib.parse.urlparse(second_headers["Location"]).query)
+                self.assertEqual(second_query["state"], ["second-user"])
+                status, _, second_body = token_request({
+                    "grant_type": "authorization_code", "code": second_query["code"][0],
+                    "redirect_uri": registration["redirect_uris"][0], "client_id": client_id,
+                    "code_verifier": second_verifier, "resource": resource,
+                })
+                self.assertEqual(status, 200)
+                second = json.loads(second_body)
+                plane = ControlPlane(root)
+                try:
+                    self.assertEqual(plane.authenticate_oauth_token(second["access_token"], resource)["name"], second_identity)
+                    self.assertEqual(plane.authenticate_oauth_token(issued["access_token"], resource)["name"], identity)
+                finally:
+                    plane.close()
+                status, second_denied = mcp_call(
+                    "tools/call", {"name": "server_read_file", "arguments": {"path": str(target)}},
+                    second["access_token"], "server_read_file")
+                self.assertEqual(status, 200)
+                self.assertTrue(second_denied["result"].get("isError"))
                 status, _, refreshed_body = token_request({
                     "grant_type": "refresh_token", "refresh_token": issued["refresh_token"],
                     "client_id": client_id, "resource": resource,
@@ -414,6 +454,17 @@ class RustNativeMcpE2E(unittest.TestCase):
                 self.assertEqual(status, 200)
                 status, _ = mcp_call("tools/list", {}, refreshed["access_token"])
                 self.assertEqual(status, 401)
+                status, _, second_refreshed_body = token_request({
+                    "grant_type": "refresh_token", "refresh_token": second["refresh_token"],
+                    "client_id": client_id, "resource": resource,
+                })
+                self.assertEqual(status, 200)
+                second_refreshed = json.loads(second_refreshed_body)
+                plane = ControlPlane(root)
+                try:
+                    self.assertEqual(plane.authenticate_oauth_token(second_refreshed["access_token"], resource)["name"], second_identity)
+                finally:
+                    plane.close()
 
                 cimd_verifier = "c" * 43
                 cimd_challenge = base64.urlsafe_b64encode(

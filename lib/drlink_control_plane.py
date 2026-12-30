@@ -4917,6 +4917,17 @@ class ControlPlane:
             "SELECT * FROM ai_oauth_dcr_clients WHERE client_id = ?", (client_id,)
         ).fetchone()
 
+    def is_legacy_oauth_binding(self, client_id: str, identity_name: str) -> bool:
+        """A previously bound dynamic request is not fresh operator consent.
+
+        Identity names are case-insensitive; registered OAuth client IDs are
+        still looked up and exchanged exactly, without case normalization.
+        """
+        return identity_name != OAUTH_UNBOUND_PRINCIPAL and (
+            self._lookup_dcr_client(client_id) is not None
+            or client_id.lower() != identity_name.lower()
+        )
+
     def _oauth_redirect_uri_matches(self, registered_uri: str, requested_uri: str) -> bool:
         """Match exact redirects, plus RFC 8252 dynamic loopback ports.
 
@@ -5223,8 +5234,13 @@ class ControlPlane:
     def resolve_oauth_authorize_client(self, client_id: str, redirect_uri: str, *, _cimd_doc: Optional[dict] = None) -> dict:
         """Resolve static, DCR, or CIMD client for authorization."""
         redirect_uri = self._validate_oauth_redirect_uri(redirect_uri)
+        # A DCR/CIMD registration identifies the application, not its user.
+        # Older releases also wrote a principal-bound alias for the same ID.
+        # The independent registration takes precedence without touching old
+        # grants, codes, tokens or identity-owned static registrations.
+        dcr = self._lookup_dcr_client(client_id)
         static = self._lookup_oauth_client(client_id)
-        if static is not None:
+        if static is not None and dcr is None and not str(client_id).startswith("https://"):
             allowed = self._redirect_uris_list(static["redirect_uris"])
             if not self._redirect_uri_registered(redirect_uri, allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
@@ -5233,6 +5249,8 @@ class ControlPlane:
             ).fetchone()
             if principal is None:
                 raise ControlPlaneError("AI Identity disabled or missing")
+            if client_id.lower() != principal["name"].lower():
+                raise ControlPlaneError("OAuth application registration missing; reconnect the client")
             return {
                 "client_id": client_id,
                 "principal_id": principal["id"],
@@ -5242,7 +5260,6 @@ class ControlPlane:
                 "unbound": False,
                 "source": "static",
             }
-        dcr = self._lookup_dcr_client(client_id)
         if dcr is not None:
             allowed = self._redirect_uris_list(dcr["redirect_uris"])
             if not self._redirect_uri_registered(redirect_uri, allowed):
@@ -5383,9 +5400,8 @@ class ControlPlane:
         # CIMD metadata is fetched before the DB lock so a slow peer cannot stall admission.
         cimd_doc = None
         with self._db_lock:
-            static_known = self._lookup_oauth_client(client_id) is not None
             dcr_known = self._lookup_dcr_client(client_id) is not None
-        if not static_known and not dcr_known and str(client_id).startswith("https://"):
+        if not dcr_known and str(client_id).startswith("https://"):
             cimd_doc = self._fetch_cimd_document(client_id)
         pending_id = _new_id("oap")
         completion_token = secrets.token_urlsafe(32)
@@ -5553,7 +5569,17 @@ class ControlPlane:
         ).fetchone()
         unbound = principal is not None and principal["name"] == OAUTH_UNBOUND_PRINCIPAL
         first_identity_approval = False
+        if principal is not None and self.is_legacy_oauth_binding(row["client_id"], principal["name"]):
+            # A pre-upgrade pending application request may already have been
+            # attributed to the first account. Never rebind or approve it on
+            # ambiguous evidence; the browser must initiate a fresh request.
+            raise ControlPlaneError(
+                "Legacy OAuth application request was bound before approval; "
+                "start a new OAuth request and approve it for the intended AI Identity"
+            )
         if unbound:
+            if self._lookup_dcr_client(row["client_id"]) is None:
+                raise ControlPlaneError("OAuth application registration missing; reconnect the client")
             if not principal_name:
                 raise ControlPlaneError(
                     "DCR/CIMD OAuth approval requires an AI Identity: "
@@ -5590,16 +5616,10 @@ class ControlPlane:
                 if str(target["credential_status"] or "").lower() != "pending" or marker is None:
                     raise self._oauth_approval_lifecycle_error(target["name"])
                 first_identity_approval = True
-            # Bind DCR/CIMD client to the approved principal for future static lookups.
+            # Bind this authorization transaction to the approved principal,
+            # never the reusable DCR/CIMD application identifier. Codes and
+            # tokens below already carry the immutable principal_id.
             now = utc_now_iso()
-            dcr = self._lookup_dcr_client(row["client_id"])
-            redirects = dcr["redirect_uris"] if dcr is not None else row["redirect_uri"]
-            allowed_scope = str(dcr["scope"] if dcr is not None else row["scope"] or "drlink.ai")
-            self.conn.execute(
-                "INSERT OR REPLACE INTO ai_oauth_clients(client_id, principal_id, redirect_uris, scope, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (row["client_id"], target["id"], redirects, allowed_scope, now),
-            )
             self.conn.execute(
                 "UPDATE ai_principals SET auth_mode = 'oauth', oauth_subject = COALESCE(NULLIF(oauth_subject, ''), ?), "
                 "row_version = row_version + 1, updated_at = ? WHERE id = ?",

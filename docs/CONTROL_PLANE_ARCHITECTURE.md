@@ -1104,8 +1104,7 @@ short-lived resource-bound `drauth_` access token. That access token is not the
 Static Bearer token. Existing separately scoped automation authentication is not an additional interactive client-support claim.
 ChatGPT Web, Claude Web, Claude Code and Codex are the planned interactive clients using authorization_code+PKCE,
 with DCR or CIMD for client registration and refresh tokens for persistent
-sessions; verify each actual client. DCR/CIMD clients remain unbound until an operator approves OAuth
-consent against a concrete AI Identity. For the target beginner UX, use the single approval lifecycle in `AI_ACCESS_MCP.md`.
+sessions; verify each actual client. Each DCR/CIMD authorization transaction remains unbound until explicit operator approval against a concrete AI Identity, including reconnect. The application registry is independent of AI Identity ownership. Legacy application aliases never select the principal of a new request. Pending approval, authorization codes and token grants carry the principal ID; existing grants and policies are retained. Static named Identity clients are unchanged. Legacy already-bound unapproved dynamic requests require fresh consent, not reassignment. For the target beginner UX, use the single approval lifecycle in `AI_ACCESS_MCP.md`.
 
 Issuer, resource, authorization endpoint, token endpoint, registration
 endpoint, and Protected Resource Metadata are taken from the configured
