@@ -235,7 +235,8 @@ class ActivationAcknowledgementTests(unittest.TestCase):
             runner.assert_not_called()
 
     def test_active_runtime_returns_zero(self):
-        with mock.patch('drlink_v24_cli._verify_access_rule_runtime', return_value=None) as check:
+        with mock.patch('drlink_v24_cli._verify_access_rule_runtime', return_value=None) as check, \
+             mock.patch.object(cli.v24, 'get_access_policy', return_value={'mode': 'whitelist', 'enforcement': 'enabled'}):
             self.assertEqual(cli._access_rule_activation_result(None, 'remote-access', 'a'), 0)
             with mock.patch.object(cli.v24, 'internet_rule_shared_address_note', return_value=''):
                 self.assertEqual(cli._access_rule_activation_result(None, 'internet-access', 'b'), 0)

@@ -98,8 +98,9 @@ class Independent(unittest.TestCase):
     def start(self, root=None):
         self.stop()
         env = dict(os.environ, INVOCATION_ID="a" * 32)
-        self.process = subprocess.Popen([sys.executable, supervisor.__file__, str(self.toml), str(self.frpc)],
-                                        env=env, stdout=subprocess.DEVNULL)
+        with open(self.dir / "agent.log", "ab") as log:
+            self.process = subprocess.Popen([sys.executable, supervisor.__file__, str(self.toml), str(self.frpc)],
+                                            env=env, stdout=log)
 
     def stop(self, root=None):
         if self.process is not None:
@@ -152,7 +153,13 @@ class Independent(unittest.TestCase):
     def works(self, link):
         link.settimeout(5)
         link.sendall(b"ping")
-        return link.recv(10) == b"ping"
+        try:
+            return link.recv(10) == b"ping"
+        except TimeoutError:
+            # Seen once in the CI and never reproduced: say what both ends did.
+            logs = {name: (self.dir / name).read_text(errors="replace")[-3000:] for name in ("frps.log", "agent.log") if (self.dir / name).exists()}
+            self.fail("no answer within 5 seconds; children %s\n%s" % (supervisor.status_file(self.toml).read_text(), "\n".join(
+                "== %s\n%s" % item for item in logs.items())))
 
     def closed(self, name):
         try:
@@ -264,7 +271,8 @@ class WithPinnedFrp(Independent):
         threading.Thread(target=serve, daemon=True).start()
         (self.dir / "frps.toml").write_text(
             'bindAddr = "127.0.0.1"\nbindPort = %d\nproxyBindAddr = "127.0.0.1"\nauth.token = "t"\n' % control)
-        frps = subprocess.Popen([str(self.dir / "frps"), "-c", str(self.dir / "frps.toml")], stdout=subprocess.DEVNULL)
+        with open(self.dir / "frps.log", "ab") as log:
+            frps = subprocess.Popen([str(self.dir / "frps"), "-c", str(self.dir / "frps.toml")], stdout=log)
         self.addCleanup(frps.wait)
         self.addCleanup(frps.terminate)
         for path in (self.toml, self.state):
