@@ -4,6 +4,7 @@
 Supported keys:
   hostname            — published-service access alias (public_hostname)
   bootstrap-hostname  — Zero-Touch public TLS bootstrap hostname
+  publication-domain  — suffix for new web publication intent
   managed-job-timeout-cap — maximum Async Job deadline in seconds (1..86400)
 
 These update server hostname metadata or the Async Job deadline cap:
@@ -51,7 +52,9 @@ def usage():
         '  frp-server-set hostname <fqdn>\n'
         '  frp-server-set hostname --unset\n'
         '  frp-server-set bootstrap-hostname <fqdn>\n'
-        '  frp-server-set bootstrap-hostname --unset\n',
+        '  frp-server-set bootstrap-hostname --unset\n'
+        '  frp-server-set publication-domain <fqdn>\n'
+        '  frp-server-set publication-domain --unset\n',
         '  frp-server-set managed-job-timeout-cap <1..86400>\n'
         '  frp-server-set managed-job-timeout-cap --unset\n',
         file=sys.stderr,
@@ -64,10 +67,10 @@ def main(argv):
         usage()
     key = argv[0]
     if key not in ('hostname', 'bootstrap-hostname', 'bootstrap_hostname',
-                   'managed-job-timeout-cap'):
+                   'managed-job-timeout-cap', 'publication-domain'):
         usage()
     normalized = ('bootstrap-hostname' if key.startswith('bootstrap') else
-                  'managed-job-timeout-cap' if key == 'managed-job-timeout-cap' else 'hostname')
+                  key if key in ('managed-job-timeout-cap', 'publication-domain') else 'hostname')
     action = argv[1]
     unset = action in ('--unset', 'unset', '')
     hostname = ''
@@ -109,6 +112,8 @@ def main(argv):
                     cfg['public_host'] = str(cfg['public_ip']).strip()
             elif normalized == 'bootstrap-hostname':
                 previous = SCFG.set_bootstrap_hostname(cfg, '' if unset else hostname)
+            elif normalized == 'publication-domain':
+                previous = SCFG.set_publication_domain(cfg, '' if unset else hostname)
             else:
                 previous = cfg.get('managed_job_timeout_cap_seconds')
                 if unset:
@@ -135,6 +140,12 @@ def main(argv):
                 'server.managed_job_timeout_cap_%s' % ('unset' if unset else 'set'),
                 actor='frp-server-set',
                 details={'seconds': timeout_cap if not unset else None, 'previous': previous},
+            )
+        elif normalized == 'publication-domain':
+            AUDIT.try_emit(
+                'server.publication_domain_%s' % ('unset' if unset else 'set'),
+                actor='frp-server-set',
+                details={'domain': SCFG.publication_domain(cfg), 'previous': previous},
             )
         else:
             if normalized == 'hostname':
@@ -163,6 +174,13 @@ def main(argv):
         print()
         print('FRP control endpoint is unchanged: %s' % control)
         print('No services were restarted.')
+        return 0
+
+    if normalized == 'publication-domain':
+        print('Publication domain %s.' %
+              ('unset' if unset else 'set: ' + SCFG.publication_domain(cfg)))
+        print('Existing endpoints are unchanged. Shared web ingress is not enabled by this setting.')
+        print('No services were restarted. DNS remains operator-managed.')
         return 0
 
     if normalized == 'managed-job-timeout-cap':

@@ -1291,6 +1291,23 @@ PY
   printf '%s' "$choice"
 }
 
+frpctl_nav_import_certificate() {
+  local scope="$1" path value chain
+  local -a command=(system certificate)
+  if [[ "$scope" == "remote-service" ]]; then
+    command+=(remote-service)
+  fi
+  command+=(import)
+  path="$(frpctl_nav_prompt_id "Certificate file path (? help, 0 cancels): " true)" || return 1
+  [[ -n "$path" ]] || return 0
+  value="$(frpctl_nav_prompt_id "Private key file path (? help, 0 cancels): " true)" || return 1
+  [[ -n "$value" ]] || return 0
+  chain="$(frpctl_read_step "Optional chain file path (Enter skips, ? help, 0 cancels): " "")" || return 1
+  command+=("$path" "$value")
+  [[ -z "$chain" ]] || command+=("$chain")
+  frpctl_dispatch "${command[@]}"
+}
+
 frpctl_nav_workflow() {
   local workflow="$1"
   local id path value profile
@@ -1390,17 +1407,10 @@ frpctl_nav_workflow() {
       frpctl_dispatch system diff "$id" "$value"
       ;;
     import_mcp_certificate)
-      path="$(frpctl_nav_prompt_id "Certificate file path (? help, 0 cancels): " true)" || return 1
-      [[ -n "$path" ]] || return 0
-      value="$(frpctl_nav_prompt_id "Private key file path (? help, 0 cancels): " true)" || return 1
-      [[ -n "$value" ]] || return 0
-      # Empty means the certificate already contains its chain; 0 cancels.
-      profile="$(frpctl_read_step "Optional chain file path (Enter skips, ? help, 0 cancels): " "")" || return 1
-      if [[ -n "$profile" ]]; then
-        frpctl_dispatch system certificate import "$path" "$value" "$profile"
-      else
-        frpctl_dispatch system certificate import "$path" "$value"
-      fi
+      frpctl_nav_import_certificate mcp
+      ;;
+    import_remote_service_certificate)
+      frpctl_nav_import_certificate remote-service
       ;;
     create_group)
       id="$(frpctl_nav_prompt_id "Group name: ")" || return 1
@@ -1559,6 +1569,10 @@ PY
     set_bootstrap_hostname)
       value="$(frpctl_nav_prompt_id "Bootstrap hostname: ")" || return 1
       frpctl_dispatch set server bootstrap-hostname "$value" || true
+      ;;
+    set_publication_domain)
+      value="$(frpctl_nav_prompt_id "Publication domain: ")" || return 1
+      frpctl_dispatch set server publication-domain "$value" || true
       ;;
     restore_backup)
       path="$(frpctl_select_backup_archive)" || return 1
@@ -4610,6 +4624,14 @@ frpctl_dispatch_canonical() {
     unset_server_bootstrap_hostname)
       frpctl_require_server || return 1
       frpctl_invoke frp-server-set bootstrap-hostname --unset
+      ;;
+    set_server_publication_domain)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set publication-domain "$(frpctl_json_get "$result" value)"
+      ;;
+    unset_server_publication_domain)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set publication-domain --unset
       ;;
     set_service)
       frpctl_require_client || return 1

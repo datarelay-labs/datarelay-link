@@ -140,6 +140,10 @@ cat >"$SERVER/etc/drlink/config.json" <<EOF
 EOF
 printf '%s\n' "$SECRET_TOKEN" >"$SERVER/etc/frp/server_token"
 chmod 600 "$SERVER/etc/frp/server_token"
+mkdir -m 700 -p "$SERVER/var/lib/drlink/tls/remote-service"
+printf '%s\n' '{"key_pem":"fixture-HSI-secret-never-in-support-bundle"}' > "$SERVER/var/lib/drlink/tls/remote-service/staged.json"
+chmod 600 "$SERVER/var/lib/drlink/tls/remote-service/staged.json"
+
 printf '%s\n' "$PRIVATE_KEY" >"$SERVER/etc/drlink/pki/ca.key"
 chmod 600 "$SERVER/etc/drlink/pki/ca.key"
 printf '%s\n' "$PRIVATE_KEY" >"$SERVER/etc/drlink/pki/server.key"
@@ -256,6 +260,10 @@ assert_member "$ARCHIVE_SERVER" "os-info.txt"
 
 # Secrets must be absent
 assert_absent_in_archive "$ARCHIVE_SERVER" "$SECRET_TOKEN" "server-token"
+assert_absent_in_archive "$ARCHIVE_SERVER" "fixture-HSI-secret-never-in-support-bundle" "staged-web-private-material"
+if extract_list "$ARCHIVE_SERVER" | grep -q 'remote-service/staged.json'; then
+  fail "staged certificate record in support archive"
+fi
 assert_absent_in_archive "$ARCHIVE_SERVER" "fakeprivatekeymaterial" "private-key-body"
 # Construct PEM header at runtime so this source file stays secret-scan clean.
 PEM_HDR="$(python3 -c 'print("BEGIN "+"RSA PRIVATE KEY")')"

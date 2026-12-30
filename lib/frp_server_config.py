@@ -207,6 +207,41 @@ def control_host(cfg):
     raise ConfigError('public_ip is not configured')
 
 
+def validate_publication_domain(value):
+    """A DNS suffix for new web publication intent, never a control authority."""
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError("publication domain must be a DNS name")
+    module = sys.modules.get("frp_hostname")
+    if module is None:
+        spec = importlib.util.spec_from_file_location(
+            "frp_hostname", Path(__file__).resolve().parent / "frp_hostname.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    try:
+        domain = module.normalize_public_hostname(value)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    if not domain:
+        raise ConfigError("publication domain must be a DNS name")
+    return domain
+
+
+def publication_domain(cfg):
+    """Return explicit publication suffix; never inherit infrastructure names."""
+    if not isinstance(cfg, dict) or not cfg.get("publication_domain"):
+        return ""
+    return validate_publication_domain(cfg["publication_domain"])
+
+
+def set_publication_domain(cfg, domain):
+    previous = cfg.get("publication_domain", "")
+    if domain == "":
+        cfg.pop("publication_domain", None)
+    else:
+        cfg["publication_domain"] = validate_publication_domain(domain)
+    return previous
+
+
 def public_hostname(cfg):
     if not isinstance(cfg, dict):
         return ''

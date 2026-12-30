@@ -5273,6 +5273,7 @@ def make_handler(allocator):
                         return
                     if path in (
                         '/v1/remote-services',
+                        '/v1/web-publications',
                         '/v1/remote-services-status',
                         '/v1/agent-lifecycle',
                         '/v1/ai-jobs/claim',
@@ -5360,11 +5361,11 @@ def make_handler(allocator):
                     return
                 if length_values:
                     if length > 0 and (
-                            not path.startswith('/v1/remote-services/') or MGMT_SYNC is None):
+                            not path.startswith(('/v1/remote-services/', '/v1/web-publications/')) or MGMT_SYNC is None):
                         self._reject_request_body(
                             400, {'error': 'request body not supported'}, length)
                         return
-                if path.startswith('/v1/remote-services/') and MGMT_SYNC is not None:
+                if path.startswith(('/v1/remote-services/', '/v1/web-publications/')) and MGMT_SYNC is not None:
                     if length > 65536:
                         self._reject_request_body(
                             413, api_error('request body is too large', 'INVALID_REQUEST'),

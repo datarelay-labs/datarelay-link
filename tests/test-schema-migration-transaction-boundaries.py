@@ -54,19 +54,23 @@ class SchemaTransactionBoundaryTests(unittest.TestCase):
     def test_remote_service_hostname_migration_is_additive_and_transactional(self):
         conn = self.plane.conn
         conn.execute("DROP INDEX published_services_public_hostname_unique")
+        # Reconstruct the pre-HSI schema in reverse dependency order:
+        # publication_mode's CHECK refers to public_hostname.
+        conn.execute("ALTER TABLE published_services DROP COLUMN publication_intent_json")
+        conn.execute("ALTER TABLE published_services DROP COLUMN publication_mode")
         conn.execute("ALTER TABLE published_services DROP COLUMN public_hostname")
         conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         v24.ensure_v2_schema(conn)
         cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(published_services)")}
-        self.assertIn("public_hostname", cols)
+        self.assertTrue({"public_hostname","publication_mode","publication_intent_json"} <= cols)
         self.assertIsNotNone(conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
             ("published_services_public_hostname_unique",),
         ).fetchone())
         conn.execute("ROLLBACK")
         cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(published_services)")}
-        self.assertNotIn("public_hostname", cols)
+        self.assertFalse({"public_hostname","publication_mode","publication_intent_json"} & cols)
         self.assertIsNone(conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
             ("published_services_public_hostname_unique",),
