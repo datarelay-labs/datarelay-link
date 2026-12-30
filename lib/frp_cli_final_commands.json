@@ -379,6 +379,21 @@
         "platform": "windows"
       },
       {
+        "name": "--auto-enable-rdp",
+        "arity": 1,
+        "choices": ["yes", "no"],
+        "hidden": true,
+        "required": false,
+        "description": "Automatically enable Windows Remote Desktop (default Yes)",
+        "metavar": "",
+        "examples": [],
+        "effect": "Requires --rdp; preserves Windows Firewall, NLA, accounts and GPO",
+        "risk": "metadata",
+        "type": "enum",
+        "default": "yes",
+        "platform": "windows"
+      },
+      {
         "name": "--rdp-port",
         "arity": 1,
         "choices": [],

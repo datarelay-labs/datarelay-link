@@ -101,6 +101,7 @@ python3 tests/test-zero-touch-private-ca-fqdn-ip-fallback.py
 bash tests/test-zero-touch-installer-readiness.sh
 python3 tests/test-real-e2e-windows-command-parse.py
 python3 tests/test-real-e2e-windows-preinstall-probe.py
+python3 tests/test-real-e2e-windows-rdp.py
 # E2E defect regressions must run in the full suite as well as focused PR checks.
 bash tests/test-agent-candidate-payload.sh
 python3 tests/test-cli-only-e2e-delta-triage.py

@@ -186,6 +186,7 @@ patterns = [
     (re.compile(r'bt1\.[0-9a-f]{16}\.[0-9a-f]{32,}', re.I), 'bt1.<redacted>'),
     (re.compile(r'zt1\.[A-Za-z0-9_-]{16,}', re.I), 'zt1.<redacted>'),
     (re.compile(r'(/i/)[^/?\s#]+', re.I), r'\1<redacted>'),
+    (re.compile(r'(https://[^/\s]+/)[A-Za-z0-9_-]{8}(?=\|Out-String\))'), r'\1<redacted>'),
     (re.compile(r'(curl -fsSL )(\S+)'), r'\1[REDACTED_URL]'),
 ]
 for rx, repl in patterns:
@@ -517,12 +518,16 @@ PY
 }
 
 create_zero_touch_windows() {
-  local out="$1" enc_out="$2" name="$3" note_text="$4"
+  local out="$1" enc_out="$2" name="$3" note_text="$4" service="${5:-ssh}"
   local start rc=0 payload
   start="$(date +%s)"
   set +e
   # Windows Zero-Touch SSH: set enrollment zero-touch → Windows → name → note → customer proxy (blank = Direct) → SSH only → port
-  payload="$(printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '2' '22' | base64 -w0 2>/dev/null || printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '2' '22' | base64)"
+  case "$service" in
+    ssh) payload="$(printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '2' '22' | base64 -w0 2>/dev/null || printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '2' '22' | base64)" ;;
+    rdp) payload="$(printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '1' '3389' 'yes' | base64 -w0 2>/dev/null || printf '%s\n' '2' "$CLIENT_LABEL" "$note_text" '' '1' '3389' 'yes' | base64)" ;;
+    *) return 2 ;;
+  esac
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" \
     "sudo env FRP_CTL_TEST_INPUT=\"\$(printf '%s' '$payload' | base64 -d)\" /usr/local/bin/drlink set enrollment zero-touch" \
     >"$out" 2>&1
@@ -613,6 +618,75 @@ discover_client_identity_macos() {
 verify_qualified_installer_urls() {
   # Installed candidate must provide both Server-local OS artifacts; no overrides.
   run_server qualified-installer-sources "sudo /usr/local/bin/drlink system status | tee /dev/stderr | grep -q '/artifacts/agent/bootstrap-client.sh' && sudo /usr/local/bin/drlink system status | grep -q '/artifacts/agent/bootstrap-client.ps1'"
+}
+
+# Explicit RDP readiness scenario, not the authenticated login gate.
+# Never disable RDP, reset an Agent, replace the Server or reboot.
+scenario_windows_rdp_ready() {
+  umask 077
+  local expected_source expected_digest version digest enc state_enc rc port
+  expected_source="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_head"])' "$ROOT/release-manifest.json")" || return 2
+  expected_digest="$(sha256sum "$ROOT/dist/bootstrap-client.ps1" | awk '{print $1}')" || return 2
+  [[ "$expected_source" =~ ^[0-9a-f]{40}$ && "$expected_digest" =~ ^[0-9a-f]{64}$ ]] || return 2
+  version="$(ssh_cmd "$SERVER_ALIAS" 'sudo /usr/local/bin/drlink system version')" || return 2
+  printf '%s\n' "$version" >"$OUT_DIR/rdp-server-version.log"
+  if ! grep -Fxq "Source HEAD: $expected_source" <<<"$version"; then
+    note "BLOCKED_RDP_CANDIDATE: installed Server source differs from $expected_source"
+    record rdp-exact-server SKIP 2 0
+    MATRIX_INSTALL=BLOCKED
+    return 2
+  fi
+  digest="$(ssh_cmd "$SERVER_ALIAS" 'sudo sha256sum /usr/local/share/drlink/artifacts/agent/bootstrap-client.ps1' | awk '{print $1}')" || return 2
+  if [[ "$digest" != "$expected_digest" ]]; then
+    note "BLOCKED_RDP_ARTIFACT: installed Windows bootstrap digest differs"
+    record rdp-exact-server SKIP 2 0
+    MATRIX_INSTALL=BLOCKED
+    return 2
+  fi
+  record rdp-exact-server PASS 0 0
+  # A retained, published test relay requires an explicitly selected
+  # disposable Windows host and operator acceptance of keeping the fixture.
+  if [[ "$SKIP_UNINSTALL" != 1 ]]; then
+    note "BLOCKED_RDP_FIXTURE: set FRP_E2E_SKIP_UNINSTALL=1 for the assigned idle test host; authenticate and clean up afterward"
+    MATRIX_INSTALL=BLOCKED
+    return 2
+  fi
+  state_enc="$(python3 "$ROOT/tests/lib/real_e2e_windows_command.py" --encode-file "$ROOT/tests/lib/real_e2e_windows_rdp_state.ps1")" || return 2
+  run_client rdp-baseline "powershell.exe -NoProfile -NonInteractive -EncodedCommand $state_enc" || return 1
+  if ! python3 "$ROOT/tests/lib/real_e2e_windows_rdp.py" baseline "$OUT_DIR/rdp-baseline.log"
+  then
+    note "BLOCKED_RDP_FIXTURE: baseline does not admit clean disabled-host enrollment"
+    record rdp-baseline-admission SKIP 2 0
+    MATRIX_INSTALL=BLOCKED
+    return 2
+  fi
+  record rdp-baseline-admission PASS 0 0
+  verify_qualified_installer_urls || return 1
+  create_zero_touch_windows "$OUT_DIR/rdp-zero-touch-create.log" "$OUT_DIR/rdp-zero-touch.enc" rdp-zero-touch-create "automated-rdp-readiness-$RUN_ID" rdp || return 1
+  enc="$(tr -d '\n\r' <"$OUT_DIR/rdp-zero-touch.enc")"
+  run_client rdp-zero-touch-run "powershell.exe -NoProfile -NonInteractive -EncodedCommand $enc"
+  rc=$?
+  unset enc
+  rm -f -- "$OUT_DIR/rdp-zero-touch.enc"
+  [[ "$rc" == 0 ]] || return 1
+  run_client rdp-after "powershell.exe -NoProfile -NonInteractive -EncodedCommand $state_enc" || return 1
+  port="$(python3 "$ROOT/tests/lib/real_e2e_windows_rdp.py" after "$OUT_DIR/rdp-baseline.log" "$OUT_DIR/rdp-after.log")" || { record rdp-host-readiness FAIL 1 0; return 1; }
+  record rdp-host-readiness PASS 0 0
+  run_client rdp-agent-version 'powershell.exe -NoProfile -NonInteractive -Command "& C:\ProgramData\drlink\tools\drlink.cmd system version"' || return 1
+  if ! tr -d '\r' <"$OUT_DIR/rdp-agent-version.log" | grep -Fxqi "Source HEAD: $expected_source"; then
+    record rdp-agent-source FAIL 1 0
+    return 1
+  fi
+  record rdp-agent-source PASS 0 0
+  MATRIX_INSTALL=PASS
+  MATRIX_ENROLL=PASS
+  run_local rdp-relay-negotiation python3 "$ROOT/tests/lib/real_e2e_windows_rdp.py" "$ACCESS_HOST" "$port" || return 1
+  note "RDP_RELAY_NEGOTIATION=PASS endpoint=$ACCESS_HOST:$port"
+  note "RDP_AUTHENTICATED_LOGIN=NOT_RUN; requires existing authorized Windows account and actual RDP client"
+  note "RDP_REBOOT_UPDATE=NOT_RUN"
+  MATRIX_SERVICE=BLOCKED
+  note "RDP_READY_FOR_AUTHENTICATED_TEST; keep only this assigned fixture until login/cleanup"
+  return 2
 }
 
 scenario_windows_full() {
@@ -982,6 +1056,12 @@ main() {
 
   if [[ "$PLATFORM_KIND" == "windows" ]]; then
     case "$SCENARIO" in
+      rdp-ready)
+        scenario_windows_rdp_ready
+        local rdp_rc=$?
+        note "FINISHED=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        finish "$rdp_rc"
+        ;;
       full|install)
         scenario_windows_full
         ;;

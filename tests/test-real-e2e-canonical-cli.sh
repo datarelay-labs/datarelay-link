@@ -60,10 +60,13 @@ import sys
 text=Path(sys.argv[1]).read_text()
 payloads = [line for line in text.splitlines()
             if 'payload=' in line and '"$note_text"' in line]
-assert len(payloads) == 2, payloads
+assert len(payloads) == 3, payloads
 for line in payloads:
-    assert "'22'" in line, line
     assert '$TUNNEL_SSH_USER' not in line, line
+    if "rdp)" in line:
+        assert "'1' '3389' 'yes'" in line, line
+    else:
+        assert "'22'" in line, line
 assert 'commands = [line for line in text.splitlines()' in text
 assert 're.fullmatch(r"curl -kfsS https://[^/\\s]+/[A-Za-z0-9_-]{8}\\|sudo bash",line)' in text
 assert "line.startswith('(drlink_bootstrap=$(curl -fsSL https://')" not in text
