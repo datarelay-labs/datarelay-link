@@ -618,6 +618,112 @@
      "RemoteServiceDistributedAtomicity.test_cancelled_receipt_cannot_claim_no_effect_after_server_publication"
     ]
    }
+  },
+  {
+   "id": "UAT-01-delete-list-names-the-move",
+   "class": "C1",
+   "fix": "e7324ca6",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_a_service_that_is_being_moved_is_named_with_the_reason_it_cannot_be_deleted",
+   "note": "The delete list names a service that is being moved and why it cannot be deleted",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_a_service_that_is_being_moved_is_named_with_the_reason_it_cannot_be_deleted"
+    ]
+   }
+  },
+  {
+   "id": "UAT-02-name-held-by-an-enrollment",
+   "class": "C1",
+   "fix": "e7324ca6",
+   "tests": [
+    "tests/test-web-names.py"
+   ],
+   "expect": "FAIL: Reviewed.test_a_name_that_an_open_enrollment_holds_says_who_holds_it_and_how_to_free_it",
+   "note": "A name held by an unused enrollment says which one holds it and how to free it",
+   "selectors": {
+    "tests/test-web-names.py": [
+     "Reviewed.test_a_name_that_an_open_enrollment_holds_says_who_holds_it_and_how_to_free_it"
+    ]
+   }
+  },
+  {
+   "id": "UAT-03-selinux-web-relay",
+   "class": "C1",
+   "fix": "e7324ca6",
+   "tests": [
+    "tests/test-selinux-policy.py"
+   ],
+   "expect": "FAIL: Policy.test_nginx_may_connect_to_the_web_relay_and_to_no_other_program",
+   "note": "nginx may connect to the web relay under SELinux, and to nothing else",
+   "selectors": {
+    "tests/test-selinux-policy.py": [
+     "Policy.test_nginx_may_connect_to_the_web_relay_and_to_no_other_program"
+    ]
+   }
+  },
+  {
+   "id": "UAT-04-agent-status-count",
+   "class": "C1",
+   "fix": "e7324ca6",
+   "tests": [
+    "tests/test-v24-status-parity.py"
+   ],
+   "expect": "FAIL: StaleEndpointTruthTests.test_AGENT_STATUS_COUNTS_SERVICES_PUBLISHED_BY_HOSTNAME",
+   "note": "The Agent status counts services published by hostname",
+   "selectors": {
+    "tests/test-v24-status-parity.py": [
+     "StaleEndpointTruthTests.test_AGENT_STATUS_COUNTS_SERVICES_PUBLISHED_BY_HOSTNAME"
+    ]
+   }
+  },
+  {
+   "id": "UAT-05-restart-ends-no-ai-command",
+   "class": "C1",
+   "fix": "98db670a",
+   "tests": [
+    "tests/test-agent-attempts.py"
+   ],
+   "expect": "FAIL: ServerRestart.test_an_answer_of_the_frontend_alone_ends_no_running_job",
+   "note": "A gateway error while the management service restarts ends no running AI command",
+   "selectors": {
+    "tests/test-agent-attempts.py": [
+     "ServerRestart.test_an_answer_of_the_frontend_alone_ends_no_running_job",
+     "ServerRestart.test_every_answer_of_the_server_itself_still_counts"
+    ]
+   }
+  },
+  {
+   "id": "UAT-06-move-to-a-port-in-the-menu",
+   "class": "C1",
+   "fix": "d586a40c",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_a_move_from_a_hostname_to_a_port_does_what_the_menu_says",
+   "note": "The menu finishes and cancels a move to a Port as it says",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_a_move_from_a_hostname_to_a_port_does_what_the_menu_says"
+    ]
+   }
+  },
+  {
+   "id": "UAT-06b-menu-reviews-the-move-again",
+   "class": "C1",
+   "fix": "b4f94d77",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: ManagedHost.test_a_move_that_changed_while_the_menu_was_open_is_reviewed_again",
+   "note": "The menu ends a move only in the state that it showed",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "ManagedHost.test_a_move_that_changed_while_the_menu_was_open_is_reviewed_again"
+    ]
+   }
   }
  ]
 }
