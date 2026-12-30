@@ -301,6 +301,17 @@ class AiJobSafetyTests(unittest.TestCase):
             )
             self.assertEqual(payload["client_id"], MACHINE_A)
 
+    def test_a_claim_says_how_much_of_its_time_is_left(self):
+        import datetime
+
+        self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        end = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=12)
+        self.plane.conn.execute("UPDATE ai_jobs SET deadline_at=?", (end.isoformat(),))
+        self.plane.commit_if_autonomous()
+        job, = self.plane.claim_ai_jobs(MACHINE_A, limit=1)
+        self.assertLessEqual(job.get("remaining_ms", 10**9), 12000)
+        self.assertGreater(job["remaining_ms"], 8000)
+
     def test_atomic_single_claim(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
         first = self.plane.claim_ai_jobs(MACHINE_A, limit=1)

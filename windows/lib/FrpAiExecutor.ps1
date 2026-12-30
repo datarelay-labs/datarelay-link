@@ -1185,9 +1185,14 @@ try {
     # stderr lines into ErrorRecords, which would otherwise abort the command.
     $ErrorActionPreference='Continue'
     $LASTEXITCODE=$null
-    & ([scriptblock]::Create($command))
+    # Whether the last statement succeeded is known only inside the block of the command.
+    # A command that cannot take one more line (named blocks) runs as it is.
+    $drlinkSucceeded=$true
+    try { $block=[scriptblock]::Create($command+"`n`$global:drlinkSucceeded=`$?") }
+    catch { $block=[scriptblock]::Create($command) }
+    & $block
     if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
-    if (-not $?) { exit 1 }
+    if (-not $global:drlinkSucceeded) { exit 1 }
     exit 0
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 '@
@@ -1386,6 +1391,8 @@ function Invoke-FrpNativeAiWorkerStep {
         $timeoutSeconds = 30
         if ($null -ne $job.timeout) { $timeoutSeconds = [Math]::Min(30, [Math]::Max(1, [int]$job.timeout)) }
         $remainingMs = [Math]::Max(0, ($timeoutSeconds * 1000) - $claimElapsedMs)
+        # The job may have waited at the Server, which counts from its own start.
+        if ($null -ne $job.remaining_ms) { $remainingMs = [Math]::Min($remainingMs, [Math]::Max(0, [long]$job.remaining_ms)) }
         $job.deadline_at = [DateTimeOffset]::UtcNow.AddMilliseconds($remainingMs).ToString('o')
         $current = Get-FrpAiExecutorProfile
         if ($null -ne $script:FrpAiTurn) {

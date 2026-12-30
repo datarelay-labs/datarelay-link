@@ -134,8 +134,8 @@ def _keep_pending(record):
 def _add_pending():
     """Append what waited. A crash in between can repeat a record; ``pending_id`` shows it."""
     for path in pending_records()[:1000]:
-        text = path.read_text(encoding="utf-8")
         try:
+            text = path.read_text(encoding="utf-8")
             json.loads(text)
         except ValueError:
             path.replace(path.with_suffix(".damaged"))

@@ -1077,8 +1077,14 @@ class MCPBridge:
                     options.pop("run_as", None)
                     options.pop("request_id", None)
                     extra={"grant_evidence":decision} if native else {}
-                    payload = runtime.start(owner, options, patterns, git=name == "server_git",
-                                            account_name=account.name, grant_rule=decision["winner"]["id"],**extra)
+                    try:
+                        payload = runtime.start(owner, options, patterns, git=name == "server_git",
+                                                account_name=account.name, grant_rule=decision["winner"]["id"],**extra)
+                    except full.FullControlDenied as exc:
+                        if request_id is not None and exc.not_started:
+                            with self._lock:
+                                self.plane.settle_ai_job_request(owner, request_id, None)
+                        raise
                     if request_id is not None:
                         with self._lock:
                             self.plane.settle_ai_job_request(owner, request_id, payload["job_id"])

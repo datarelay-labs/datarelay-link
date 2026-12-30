@@ -122,6 +122,7 @@ class Audit(Base):
         folder = self.audit.pending_dirs()[0]
         folder.mkdir(parents=True)
         (folder / "0-damaged.json").write_text("{")
+        (folder / "0-binary.json").write_bytes(b"\xff\xfe\x00")
         self.assertTrue(self.emit("next")[0])
         self.assertEqual(self.events(), ["large", "next"])
         self.assertTrue(self.warned())

@@ -742,6 +742,26 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         self.assertIn("was not started again", gone["content"][0]["text"])
         self.assertEqual(seen.read_text(), "run\n")
 
+    def test_a_request_that_was_refused_before_its_start_can_be_repeated(self):
+        self.authorize()
+        request = {"cwd": str(self.root), "command": "echo run >> runs", "request_id": "request-0002", "wait_ms": 2000}
+        with mock.patch.object(full, "MAX_JOBS", 0):
+            refused = self.bridge.call_tool(self.principal, "server_exec", request)
+        self.assertIn("limit reached", refused["content"][0]["text"])
+        started = self.bridge.call_tool(self.principal, "server_exec", request)
+        self.assertFalse(started.get("isError"), started["content"][0]["text"])
+        self.assertEqual((self.root / "runs").read_text(), "run\n")
+
+    def test_the_limit_of_the_native_supervisor_is_known_as_not_started(self):
+        from drlink_agent_jobs import JobError
+        runtime = full.NativeServerRuntime.__new__(full.NativeServerRuntime)
+        for code, not_started in (("quota", True), ("recovery_required", False)):
+            runtime.supervisor = mock.Mock()
+            runtime.supervisor.start.side_effect = JobError(code, "refused")
+            with self.assertRaises(full.FullControlDenied) as raised:
+                runtime._supervisor_call("start")
+            self.assertEqual(getattr(raised.exception, "not_started", None), not_started, code)
+
     def test_authorized_file_roundtrip_and_process_read(self):
         self.authorize()
         path = str(self.root / "bridge-fixture.txt")

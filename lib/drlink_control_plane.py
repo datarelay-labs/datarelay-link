@@ -7098,6 +7098,7 @@ class ControlPlane:
             if execution is not None:
                 execution = dict(execution,job_id=row['id'],attempt_id=attempt_id,claim_token=claim_token,
                     deadline_at=row['deadline_at'],issued_at=now)
+            until = _parse_ai_job_ts(row["deadline_at"]) if row["deadline_at"] else None
             claimed.append(
                     {
                         "id": row["id"],
@@ -7108,6 +7109,8 @@ class ControlPlane:
                         "deadline_at": row["deadline_at"] or payload.get("deadline_at"),
                         "claim_token": claim_token,
                         "attempt_id": attempt_id,
+                        # For a host with another clock.
+                        **({"remaining_ms": max(0, int((until - datetime.now(timezone.utc)).total_seconds() * 1000))} if until else {}),
                         **({'execution':execution} if execution is not None else {}),
                     }
                 )

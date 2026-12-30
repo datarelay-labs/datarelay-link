@@ -22,6 +22,36 @@ try {
     }
     Assert-FrpTrue ([bool]('Drlink.NativeAiFiles' -as [type])) 'file helper compiled'
     Assert-FrpTrue ([bool]('Drlink.NativeAiCommand' -as [type])) 'command helper compiled'
+    # What the wrapper reports as the exit status, on every PS engine.
+    $wrapped=[regex]::Match($source,"(?s)\`$wrapper = @'\r?\n(.*?)\r?\n'@").Groups[1].Value
+    Assert-FrpTrue ($wrapped.Length -gt 0) 'the command wrapper is found'
+    $engine=(Get-Process -Id $PID).Path
+    function Wrapped([string]$Command) {
+        $info=New-Object Diagnostics.ProcessStartInfo $engine,('-NoProfile -NonInteractive -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapped)))
+        $info.UseShellExecute=$false;$info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+        $child=[Diagnostics.Process]::Start($info)
+        $said=$child.StandardError.ReadToEndAsync()
+        $child.StandardInput.WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Command)));$child.StandardInput.Close()
+        $shown=$child.StandardOutput.ReadToEnd();$child.WaitForExit()
+        return @{exit=$child.ExitCode;out=$shown;err=$said.Result}
+    }
+    $native="& '"+$engine+"' -NoProfile -Command 'exit {0}'"
+    foreach ($case in @(
+            @(1,"Get-Item -LiteralPath '/no/such/item'",'a cmdlet that failed at the end'),
+            @(1,"Get-Item -LiteralPath '/no/such/item' # the end",'the same before a comment'),
+            @(1,"Write-Output shown; Write-Error refused",'an error at the end'),
+            @(1,"throw 'refused'",'an exception'),
+            @(0,"Get-Item -LiteralPath '/no/such/item'; Write-Output after",'an error that the command went on after'),
+            @(0,"Write-Output shown",'success'),
+            @(0,"param([int]`$n=1) Write-Output `$n",'a param block'),
+            @(0,"end { Write-Output shown }",'a named block'),
+            @(7,"exit 7",'exit'),
+            @(3,($native -f 3),'a program'),
+            @(0,($native -f 0),'a program that succeeded'))) {
+        $ran=Wrapped $case[1]
+        Assert-FrpEqual $case[0] $ran.exit ('exit status of '+$case[2]+': '+$ran.out+$ran.err)
+    }
+    Assert-FrpTrue ((Wrapped "Get-Item -LiteralPath '/no/such/item'").err.Length -gt 0) 'the error is shown'
     if (Test-FrpIsWindowsHost) {
         $root = ConvertTo-FrpAiWindowsPath (Get-FrpWindowsRoot)
         $dir = Join-Path (Get-FrpWindowsRoot) 'ai-fixture'
@@ -126,6 +156,23 @@ try {
     Assert-FrpTrue (Invoke-FrpNativeAiWorkerStep) 'signed job completion path'
     Assert-FrpEqual 1 $script:claims 'one claim'
     Assert-FrpEqual 1 $script:completions 'one completion without re-execution'
+    # What the Server has left for a job counts, not a new time of its own.
+    $given=@{}
+    $replaced=@{}
+    foreach ($name in @('Invoke-FrpNativeAiJob','Get-FrpAiExecutorProfile','Invoke-FrpV24MgmtRequest','Send-FrpNativeAiResult')) { $replaced[$name]=(Get-Item "function:$name").ScriptBlock }
+    function Get-FrpAiExecutorProfile { return [pscustomobject]@{Patterns=@();AllowCommandExec=$false} }
+    function Invoke-FrpNativeAiJob { param($Job,$Profile) $given.left=([DateTimeOffset]::Parse($Job.deadline_at)-[DateTimeOffset]::UtcNow).TotalSeconds; return @{result='DENY'} }
+    function Send-FrpNativeAiResult { param($Body) }
+    foreach ($case in @(@(4000,4),@(90000,30),@($null,30),@(-5,0))) {
+        function Invoke-FrpV24MgmtRequest {
+            $job=[pscustomobject]@{id='job_0123456789abcdef';claim_token='atk_fixture';attempt_id='att_0123456789abcdef';capability='get_system_info';timeout=30;deadline_at='2020-01-01T00:00:00Z'}
+            if ($null -ne $case[0]) { $job | Add-Member remaining_ms $case[0] }
+            return @{jobs=@($job)}
+        }
+        $null=Invoke-FrpNativeAiWorkerStep
+        Assert-FrpTrue ($given.left -le $case[1] -and $given.left -gt $case[1]-3) ('time left with remaining_ms='+$case[0]+': '+$given.left)
+    }
+    foreach ($name in $replaced.Keys) { Set-Item "function:$name" $replaced[$name] }
     # A healthy signed AI claim must not depend on Remote Service convergence.
     $script:cycleClaims=0
     $script:cycleSync=0

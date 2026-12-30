@@ -627,6 +627,18 @@ class _ClaimTime:
         return (self.received if renewed else self.sent-1)+(end-issued).total_seconds()
 
 
+#: A decision of the Server is acted on this soon, for a command and for everything else.
+START_WITHIN_SECONDS = 8
+
+
+def _assert_recent_decision(job):
+    """An attempt can wait for a place on this host; meanwhile the Rule that allowed it may be gone."""
+    claimed=job.get('claim_time')
+    if claimed is not None and time.monotonic()-claimed.sent>START_WITHIN_SECONDS:
+        raise ControlPlaneError('This Managed Host was busy for more than %d seconds, and the permission has to be decided again. '
+                                'Nothing was done; repeat the request' % START_WITHIN_SECONDS)
+
+
 def _server_moment(value):
     if not isinstance(value,str):raise ControlPlaneError('Invalid execution deadline')
     try:parsed=datetime.fromisoformat(value.replace('Z','+00:00'))
@@ -1069,9 +1081,11 @@ class AgentLoop:
                     authority_deadline=deadline,authority_check=current,launch_deadline=min(deadline,lease.deadline),
                     renewable=renewable,lease_deadline=lease.input_deadline)
         if job['capability']=='get_system_info':
+            _assert_recent_decision(job)
             return get_system_info()
         if not command:
             with self._file_turn(job['capability'],str(args.get('path') or ''),deadline):
+                _assert_recent_decision(job)
                 return full.execute_account_file_action(account,job['capability'],args,patterns,timeout=min(30,max(.001,deadline-time.monotonic())),
                     authority_deadline=deadline,authority_check=approved)
         # Only the bounded synchronous command closes stdin immediately.

@@ -645,6 +645,26 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         self.assertEqual(order,['read',('1',False),'2'])
         self.assertEqual(loop._changing_files,{})
 
+    def test_uei_a_file_operation_that_waited_long_is_not_done_with_the_permission_of_then(self):
+        """The Server decided when the attempt was claimed; since then the Rule may have been withdrawn."""
+        import drlink_ai_agent as agent
+        import drlink_mcp_full_control as full
+        from drlink_control_plane import ControlPlaneError
+        from unittest.mock import patch
+        path=str(self.agent_a_root/'waited')
+        _profile,jobs=self._file_jobs(('delete_file',{'path':path}),('write_file',{'path':path,'content':'x'}),
+            ('read_file',{'path':path}),('write_file',{'path':path,'content':'y'}))
+        done=[]
+        loop=AgentLoop(agent_root=self.agent_a_tmp)
+        with patch.object(full,'execute_account_file_action',lambda _a,capability,*_r,**_k:done.append(capability) or {}):
+            for job in jobs[:3]:
+                job['claim_time']=agent._ClaimTime(sent=time.monotonic()-9)
+                try:loop._execute_account_bound_operation(job)
+                except ControlPlaneError as exc:self.assertIn('Nothing was done',str(exc))
+            self.assertEqual(done,[],'done 9 seconds after the decision')
+            loop._execute_account_bound_operation(jobs[3])
+        self.assertEqual(done,['write_file'])
+
     def test_uei_a_withdrawn_approval_ends_a_running_file_worker(self):
         import drlink_mcp_full_control as full
         from unittest.mock import patch

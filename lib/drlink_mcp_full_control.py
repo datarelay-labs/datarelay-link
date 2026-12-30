@@ -61,7 +61,11 @@ FILE_ACTIONS = frozenset({"read_file", "write_file", "delete_file", "upload_file
 
 
 class FullControlDenied(Exception):
-    pass
+    not_started = False  # True: refused for lack of room, and certainly before anything ran
+
+
+class NoRoom(FullControlDenied):
+    not_started = True
 
 
 class FullControlFileNotFound(Exception):
@@ -1157,7 +1161,7 @@ class FullControlRuntime:
                 _, oldest = completed.pop(0)
                 del self.jobs[oldest]
             if len(self.jobs) >= MAX_JOBS:
-                raise FullControlDenied("Native process limit reached; collect or stop existing jobs")
+                raise NoRoom("Native process limit reached; collect or stop existing jobs")
             identifier = "sj_" + secrets.token_hex(16)
             environment[JOB_MARK] = identifier
             proc = subprocess.Popen(argv, cwd=cwd, env=environment,
@@ -1678,7 +1682,7 @@ class NativeServerRuntime:
         try:
             return getattr(self.supervisor,method)(*args,**kwargs)
         except JobError as exc:
-            raise FullControlDenied(str(exc)) from exc
+            raise (NoRoom if exc.code=="quota" else FullControlDenied)(str(exc)) from exc
 
     def _record(self,owner,identifier,*,current=True):
         record=self._supervisor_call("native_binding",identifier,owner,self.host_id)
