@@ -890,6 +890,51 @@
      "RestoreTool.test_the_service_that_an_interrupted_restore_stopped_runs_again"
     ]
    }
+  },
+  {
+   "id": "AUD-B2b-a-held-claim-is-no-age",
+   "class": "C1",
+   "fix": "dfe30d46",
+   "tests": [
+    "tests/test-v24-real-managed-host-executor.py"
+   ],
+   "expect": "FAIL: RealManagedHostExecutorTests.test_uei_a_file_operation_that_waited_long_is_not_done_with_the_permission_of_then",
+   "note": "An idle host that asked early is not refused",
+   "selectors": {
+    "tests/test-v24-real-managed-host-executor.py": [
+     "RealManagedHostExecutorTests.test_uei_a_file_operation_that_waited_long_is_not_done_with_the_permission_of_then"
+    ]
+   }
+  },
+  {
+   "id": "AUD-C2b-mcp-service-cannot-undo-a-restore",
+   "class": "C1",
+   "fix": "dfe30d46",
+   "tests": [
+    "tests/test-native-restore-confirmation.py"
+   ],
+   "expect": "FAIL: RestoreTool.test_the_service_that_an_interrupted_restore_stopped_runs_again",
+   "note": "A service that did not run before cannot fail the restore",
+   "selectors": {
+    "tests/test-native-restore-confirmation.py": [
+     "RestoreTool.test_the_service_that_an_interrupted_restore_stopped_runs_again"
+    ]
+   }
+  },
+  {
+   "id": "AUD-A7b-rollback-names-bypassed-rules",
+   "class": "C1",
+   "fix": "dfe30d46",
+   "tests": [
+    "tests/test-software-rollback.py"
+   ],
+   "expect": "FAIL: SoftwareRollbackTest.test_a_return_to_a_release_that_reads_the_policy_otherwise_says_what_remote_access_becomes",
+   "note": "Bypassed Rules decide again after the rollback",
+   "selectors": {
+    "tests/test-software-rollback.py": [
+     "SoftwareRollbackTest.test_a_return_to_a_release_that_reads_the_policy_otherwise_says_what_remote_access_becomes"
+    ]
+   }
   }
  ]
 }
