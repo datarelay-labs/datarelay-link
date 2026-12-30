@@ -1099,7 +1099,7 @@ def _change_service(plane, io, client) -> None:
         wizard.run_managed_remote_service_wizard(plane, client["id"], item["name"])
 
 
-def _move_to_port(plane, io, client, item) -> None:
+def _move_to_port(plane, io, client, item, shown) -> None:
     """The other way round, started on the command line: finishing withdraws the hostname, cancelling closes the Port."""
     import drlink_web_publication as web
     from drlink_v24_cli import _sync_web
@@ -1109,12 +1109,12 @@ def _move_to_port(plane, io, client, item) -> None:
     choice = _ask_choice(io, "Move of %s" % item["name"], [finish, cancel, "Leave both as they are"])
     if choice == finish:
         settle(io)
-        result = web.finish_move(plane, client["id"], item["name"])
+        result = web.finish_move(plane, client["id"], item["name"], reviewed=shown)
         _emit(io, "%s keeps Port %s. %s is withdrawn." % (result["name"], result["port"], result["hostname"]))
         _sync_web(plane)
     elif choice == cancel and _ask_yes_no(io, "Close Port %s again? %s stays" % (port, url), default=False):
         settle(io)
-        web.cancel_move(plane, client["id"], item["name"])
+        web.cancel_move(plane, client["id"], item["name"], reviewed=shown)
         _emit(io, "%s keeps %s. Port %s is released as soon as the Agent has removed it." % (item["name"], url, port))
         _sync_web(plane)
 
@@ -1128,8 +1128,11 @@ def _move_service(plane, io, client) -> None:
     item = _pick_service(io, [s for s in _services(plane, client) if not s["fqdn"] and (
         s["move"] or s["row"]["object_type"] == "tcp" and s["row"]["object_application"] in ("http", "https"))], "Which web service with a Port?")
     if item["move"]:
-        if item["move"].get("to") == "port":
-            return _move_to_port(plane, io, client, item)
+        # What the questions are about. Nothing is done when somebody else changed it meanwhile.
+        shown = {"id": item["row"]["id"], "to": item["move"].get("to", "hostname"), "state": item["move"]["state"],
+                 "hostname": item["move"]["hostname"], "port": item["row"]["public_port"], "since": item["move"].get("since", 0)}
+        if shown["to"] == "port":
+            return _move_to_port(plane, io, client, item, shown)
         hostname = item["move"]["hostname"]
         seen = web.external(plane).get(hostname) or {}
         _emit(io, "%s answers on its Port and as https://%s." % (item["name"], hostname))
@@ -1140,12 +1143,12 @@ def _move_service(plane, io, client) -> None:
         choice = _ask_choice(io, "Move of %s" % item["name"], [finish, cancel, "Leave both as they are"])
         if choice == finish:
             settle(io)
-            result = web.finish_move(plane, client["id"], item["name"])
+            result = web.finish_move(plane, client["id"], item["name"], reviewed=shown)
             _emit(io, "https://%s is verified. Port %s is released as soon as the Agent has removed it." % (result["hostname"], result["port"]))
             _sync_web(plane)
         elif choice == cancel and _ask_yes_no(io, "Withdraw https://%s and end its connections? The Port stays" % hostname, default=False):
             settle(io)
-            result = web.cancel_move(plane, client["id"], item["name"])
+            result = web.cancel_move(plane, client["id"], item["name"], reviewed=shown)
             _emit(io, "%s is published on Port %s only." % (result["name"], result["port"]))
             _sync_web(plane)
         return

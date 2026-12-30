@@ -500,6 +500,35 @@ class ManagedHost(Guided):
         self.assertNotIn("is released", text)
         self.assertNotIn("p1", web.moving(self.plane))
 
+    def test_a_move_that_changed_while_the_menu_was_open_is_reviewed_again(self):
+        import drlink_server_setup
+        import drlink_web_publication as web
+
+        def record(to):
+            self.plane.conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)", (web.MIGRATION_KEY + "p1", json.dumps({
+                "state": "BOTH", "to": to, "hostname": "portal." + DOMAIN, "since": 1, "opened_by": "r1",
+                "intent": {"application": "http", "public_scheme": "https", "tls_mode": "server", "desired_enabled": True}}, sort_keys=True)))
+            self.plane.conn.commit()
+
+        self.host()
+        self.port_service("web", 8081, "p1")
+        ask = drlink_server_setup._ask_choice
+        for shown, now in (("port", "hostname"), ("hostname", "port")):
+            for answers in (["3", "1", "1", "8"], ["3", "1", "2", "y", "8"]):
+                with self.subTest(shown=shown, answers=answers):
+                    record(shown)
+
+                    def another_administrator(io, title, options, *args, **kwargs):
+                        choice = ask(io, title, options, *args, **kwargs)
+                        if title.startswith("Move of"):
+                            record(now)
+                        return choice
+
+                    with mock.patch.object(drlink_server_setup, "_ask_choice", another_administrator):
+                        code, text = self.run_host(answers)
+                    self.assertIn("changed", text.split("Move of")[-1])
+                    self.assertEqual((web.moving(self.plane)["p1"]["to"], web.moving(self.plane)["p1"]["state"]), (now, "BOTH"), text)
+
     def test_a_service_that_is_being_moved_is_named_with_the_reason_it_cannot_be_deleted(self):
         import drlink_web_publication as web
 
