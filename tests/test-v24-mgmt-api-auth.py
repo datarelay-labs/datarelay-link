@@ -678,8 +678,35 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(owned[0]["endpoint_port"], published["endpoint_port"])
         self.assertEqual(owned[0]["publication_id"], published["publication"]["id"])
         self.assertEqual(owned[0]["machine_id"], MACHINE_A)
+        self.assertIn("public_hostname", owned[0])
+        self.assertIsNone(owned[0]["public_hostname"])
         self.assertEqual(self.server.current_revision(), before)
         self.assertEqual(mgmt.build_catalog_payload(self.server, machine_id=MACHINE_B)["ownedRemoteServices"], [])
+
+    def test_catalog_roundtrip_preserves_public_hostname_and_clear(self):
+        v24.set_service_object(self.server, "web", type="tcp", port=8080, oneshot=True)
+        def publish(hostname):
+            body = json.loads(self._create_body("web-hostname"))
+            body.update({"service": "web", "target_port": 8080, "public_hostname": hostname})
+            return mgmt._request_json("POST", self.base + "/v1/remote-services", body, root=self.agent_tmp)
+        for requested, expected in (("Portal.Example.com.", "portal.example.com"), ("", None)):
+            result = publish(requested)
+            self.assertEqual(result["public_hostname"], expected)
+            revision = self.server.current_revision()
+            catalog = mgmt.fetch_server_catalog(root=self.agent_tmp)
+            owned = catalog["ownedRemoteServices"]
+            self.assertEqual(len(owned), 1)
+            self.assertIn("public_hostname", owned[0])
+            self.assertEqual(owned[0]["public_hostname"], expected)
+            if expected is not None:
+                self.assertEqual(owned[0]["endpoint_host"], expected)
+            else:
+                # Catalog deliberately leaves an unavailable shared endpoint empty;
+                # the Agent can fall back to its enrolled address.
+                self.assertNotEqual(owned[0]["endpoint_host"], "portal.example.com")
+            self.assertEqual(owned[0]["generation"], result["publication_generation"])
+            self.assertEqual(self.server.current_revision(), revision)
+            self.assertEqual(mgmt.build_catalog_payload(self.server, machine_id=MACHINE_B)["ownedRemoteServices"], [])
 
     def test_publication_compare_and_set_rejects_stale_offline_writes(self):
         url = self.base + "/v1/remote-services"

@@ -1076,6 +1076,9 @@ function Get-FrpV24ExpectedPublicationVersion {
         [int]$pub.target_port -ne [int]$Existing.local_port -or
         [string]$pub.target_host -ine [string]$Existing.local_ip -or
         [bool]$pub.enabled -ne [bool]$Existing.enabled -or
+        ((Test-FrpObjectHasProperty -Object $Existing -Name 'public_hostname') -and
+            ((-not (Test-FrpObjectHasProperty -Object $pub -Name 'public_hostname')) -or
+             [string]$pub.public_hostname -cne [string]$Existing.public_hostname)) -or
         ($Existing.v24_remote_service -and
             ([string]$pub.destination -ine [string]$Existing.destination -or
              [string]$pub.service -ine [string]$Existing.service_object))) {
@@ -1101,6 +1104,11 @@ function Get-FrpV24MatchingPublication {
         [string]$pub.target_host -ine [string]$Item.local_ip -or
         ($Item.remote_port -and [int]$pub.endpoint_port -ne [int]$Item.remote_port) -or
         ([bool]$Item.enabled -and [int]$pub.endpoint_port -lt 1)) { return $null }
+    # Never treat a stale alias as acknowledgement of a queued hostname edit.
+    if (Test-FrpObjectHasProperty -Object $Item -Name 'public_hostname') {
+        if (-not (Test-FrpObjectHasProperty -Object $pub -Name 'public_hostname') -or
+            [string]$pub.public_hostname -cne [string]$Item.public_hostname) { return $null }
+    }
     if ($Item.publication_id -and [string]$pub.publication_id -cne [string]$Item.publication_id) { return $null }
     if ($Item.publication_generation -and [int64]$pub.generation -lt [int64]$Item.publication_generation) { return $null }
     $objects=@($Catalog.serviceObjects | Where-Object {
@@ -1181,6 +1189,48 @@ function Set-FrpV24PublicationConflict {
     }
 }
 
+# Local schema validation for a DNS alias; the Server remains authoritative
+# for reservation conflicts and canonical acknowledged identity.
+function ConvertTo-FrpV24StoredHostname {
+    param([AllowNull()][AllowEmptyString()][string]$Value)
+    $name = ([string]$Value).Trim().TrimEnd('.').ToLowerInvariant()
+    if (-not $name) { return '' }
+    # Unicode input must reach the Server unchanged: its IDNA contract
+    # differs from platform-dependent .NET IDNA (F012). Preview may retain
+    # raw intent, but only the authoritative Server can canonicalize it.
+    if ($Value -cmatch '[^\x00-\x7F]') {
+        if ($Value.Trim() -match '[\s/:*?#@]' -or $Value.Contains('\')) { throw 'ERROR: public hostname must be a valid DNS name' }
+        return $Value.Trim()
+    }
+    $ip = $null
+    if ($name.Length -gt 253 -or -not $name.Contains('.') -or
+        [System.Net.IPAddress]::TryParse($name, [ref]$ip)) {
+        throw 'ERROR: public hostname must be a fully qualified DNS name, not an IP address'
+    }
+    foreach ($label in $name.Split('.')) {
+        if ($label.Length -gt 63 -or $label -cnotmatch '^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\z') {
+            throw 'ERROR: public hostname must be a valid DNS name'
+        }
+    }
+    return $name
+}
+
+function ConvertTo-FrpV24PublicHostnameChange {
+    param([AllowNull()][AllowEmptyString()][string]$Stored,
+          [AllowNull()][AllowEmptyString()][string]$Candidate)
+    $previous = [string]$Stored
+    $invalidPrevious = $false
+    try { $previous = ConvertTo-FrpV24StoredHostname -Value $Stored }
+    catch { $invalidPrevious = $true }
+    if ($invalidPrevious -and $Candidate -ceq $Stored) { return $previous }
+    $name = ConvertTo-FrpV24StoredHostname -Value $Candidate
+    if ($name -ceq $previous) { return $previous }
+    if ($name -match '\.(localhost|local|test|invalid|onion)\z') {
+        throw 'ERROR: public hostname uses a reserved DNS suffix'
+    }
+    return $name
+}
+
 function Invoke-FrpV24SetRemoteService {
     param(
         [Parameter(Mandatory=$true)][string]$Name,
@@ -1196,6 +1246,16 @@ function Invoke-FrpV24SetRemoteService {
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
     Assert-FrpV24EngineTransactionClear
     $existing = Get-FrpV24RemoteRecord -Name $Name
+    $hostnameExplicit = $PSBoundParameters.ContainsKey('PublicHostname')
+    # A later unrelated offline edit must not discard an earlier unacknowledged
+    # hostname change (including an explicit clear).
+    $sendHostname = $hostnameExplicit -or ($existing.pending_publication -and
+        (Test-FrpObjectHasProperty -Object $existing -Name 'public_hostname'))
+    if ($hostnameExplicit) {
+        $PublicHostname = ConvertTo-FrpV24PublicHostnameChange -Stored ([string]$existing.public_hostname) -Candidate $PublicHostname
+    } elseif ($sendHostname) {
+        $PublicHostname = [string]$existing.public_hostname
+    }
     $explicitBinding=($Destination -and $Service -and $null -ne $Enabled)
     $queuedConflict=@(Get-FrpV24PendingDeletes | Where-Object { [string]$_.name -ieq $Name -and $_.conflict }).Count -gt 0
     $reviewed=$null
@@ -1248,11 +1308,23 @@ function Invoke-FrpV24SetRemoteService {
     if ($target.ClientId) { $body['destination_client_id'] = [string]$target.ClientId }
     if ($null -ne $preserve) { $body['preserve_endpoint_port'] = $preserve }
     if ($null -ne $baseVersion) { $body['expected_publication_version']=$baseVersion }
-    if ($PSBoundParameters.ContainsKey('PublicHostname')) { $body['public_hostname'] = [string]$PublicHostname }
+    if ($sendHostname) { $body['public_hostname'] = [string]$PublicHostname }
     if ($null -ne $ManagedRequest) { $body['managed_request'] = $ManagedRequest }
     $offline=$false
     try {
         $ack = Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/remote-services' -Body $body
+        if ($sendHostname) {
+            if (-not (Test-FrpObjectHasProperty -Object $ack -Name 'public_hostname')) {
+                throw 'ERROR: missing hostname acknowledgment; synchronize before retrying'
+            }
+            if ($null -ne $ack.public_hostname -and $ack.public_hostname -isnot [string]) {
+                throw 'ERROR: invalid hostname acknowledgment; synchronize before retrying'
+            }
+            if ($PublicHostname -cnotmatch '[^\x00-\x7F]' -and
+                [string]$ack.public_hostname -cne [string]$PublicHostname) {
+                throw 'ERROR: hostname acknowledgment differs from requested intent; synchronize before retrying'
+            }
+        }
         if ($null -ne $baseVersion -and (-not $ack.publication_id -or [int64]$ack.publication_generation -lt 1)) {
             throw 'ERROR: missing versioned publication acknowledgment; synchronize before retrying'
         }
@@ -1262,6 +1334,9 @@ function Invoke-FrpV24SetRemoteService {
             throw
         }
         if ($reviewed -or $RequireServer -or $null -ne $ManagedRequest -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+        if ($sendHostname -and $PublicHostname -cmatch '[^\x00-\x7F]') {
+            throw 'ERROR: Unicode hostname requires live Server IDNA validation; no local intent changed'
+        }
         $offline=$true
         $state = Read-FrpClientState
         $ack = [pscustomobject]@{
@@ -1286,6 +1361,10 @@ function Invoke-FrpV24SetRemoteService {
     $key = ([string]$Name).ToLowerInvariant()
     $map[$key] = Convert-FrpV24AckToRecord -Ack $ack
     if ($offline) {
+        if ($sendHostname) { $map[$key]['public_hostname'] = [string]$PublicHostname }
+        elseif (Test-FrpObjectHasProperty -Object $existing -Name 'public_hostname') {
+            $map[$key]['public_hostname'] = [string]$existing.public_hostname
+        }
         $map[$key]['pending_publication']=$true
         if ($null -ne $baseVersion) {
             if ($baseVersion.id) {
@@ -1525,6 +1604,9 @@ function Invoke-FrpV24Synchronize {
                 Quiet = $true
                 RequireServer = $true
             }
+            if (Test-FrpObjectHasProperty -Object $item -Name 'public_hostname') {
+                $setArgs['PublicHostname'] = [string]$item.public_hostname
+            }
             Invoke-FrpV24SetRemoteService @setArgs | Out-Null
             $changed++
         } catch {
@@ -1568,6 +1650,14 @@ function ConvertFrom-FrpV24YamlScalar {
     if ($v -ieq 'true') { return $true }
     if ($v -ieq 'false') { return $false }
     return $v
+}
+
+function ConvertFrom-FrpV24BundleHostnameScalar {
+    param([AllowEmptyString()][string]$Text)
+    $v = $Text.Trim()
+    # Do not turn a quoted literal "null" into an alias clear.
+    if ($v -eq '' -or $v -cin @('null','Null','NULL','~')) { return '' }
+    return ConvertFrom-FrpV24YamlScalar -Text $Text
 }
 
 function ConvertTo-FrpV24YamlScalar {
@@ -1650,7 +1740,7 @@ function ConvertTo-FrpV24ValidatedAgentBundle {
         if ($null -eq $item -or $item -isnot [pscustomobject]) { throw 'ERROR: remoteServices entry must be a mapping' }
         $fields = @($item.PSObject.Properties.Name)
         foreach ($field in $fields) {
-            if ($field -cnotin @('name','destination','service','enabled','state')) { throw ('ERROR: unknown Remote Service field: {0}' -f $field) }
+            if ($field -cnotin @('name','destination','service','enabled','publicHostname','state')) { throw ('ERROR: unknown Remote Service field: {0}' -f $field) }
         }
         if ($item.name -isnot [string] -or [string]::IsNullOrWhiteSpace($item.name)) { throw 'ERROR: Remote Service name is required' }
         $item.name = $item.name.Trim()
@@ -1665,6 +1755,12 @@ function ConvertTo-FrpV24ValidatedAgentBundle {
                 if ($item.$field -isnot [string] -or [string]::IsNullOrWhiteSpace($item.$field)) { throw ('ERROR: Remote Service {0} {1} must be a nonempty name' -f $item.name,$field) }
                 $item.$field = $item.$field.Trim()
             }
+        }
+        if ('publicHostname' -cin $fields) {
+            if ($null -ne $item.publicHostname -and $item.publicHostname -isnot [string]) {
+                throw 'ERROR: Remote Service public hostname must be a string or null'
+            }
+            $item.publicHostname = [string]$item.publicHostname
         }
         if ('enabled' -cin $fields) {
             $value = $item.enabled
@@ -1752,7 +1848,7 @@ function Read-FrpV24AgentBundle {
             continue
         }
         if ($inRemote -and $line -match '^[ ]{4}\[\][ ]*$') { continue }
-        if ($inRemote -and $line -match '^(?<indent>[ ]{2}|[ ]{4})-[ ]+(?<field>name|destination|service|enabled|state):[ ]*(?<value>.*?)[ ]*$') {
+        if ($inRemote -and $line -match '^(?<indent>[ ]{2}|[ ]{4})-[ ]+(?<field>name|destination|service|enabled|publicHostname|state):[ ]*(?<value>.*?)[ ]*$') {
             $itemIndent = $Matches['indent'].Length
             if ($null -ne $sequenceIndent -and $sequenceIndent -ne $itemIndent) {
                 throw 'ERROR: remoteServices sequence items must use the same indentation'
@@ -1761,19 +1857,21 @@ function Read-FrpV24AgentBundle {
             if ($null -ne $current) { [void]$items.Add([pscustomobject]$current) }
             $current = [ordered]@{}
             $field = $Matches['field']
-            $value = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            $value = if ($field -ceq 'publicHostname') { ConvertFrom-FrpV24BundleHostnameScalar -Text $Matches['value'] }
+                     else { ConvertFrom-FrpV24YamlScalar -Text $Matches['value'] }
             if ($field -eq 'name') { $value = [string]$value }
             $current[$field] = $value
             continue
         }
-        if ($inRemote -and $line -match '^(?<indent>[ ]+)(?<field>destination|service|enabled|state|name):[ ]*(?<value>.*?)[ ]*$') {
+        if ($inRemote -and $line -match '^(?<indent>[ ]+)(?<field>destination|service|enabled|publicHostname|state|name):[ ]*(?<value>.*?)[ ]*$') {
             if ($null -eq $current) { throw 'ERROR: remoteServices item must start with a list entry' }
             if ($Matches['indent'].Length -ne ($sequenceIndent + 2)) {
                 throw 'ERROR: remoteServices fields must align with their item'
             }
             $field = $Matches['field']
             if ($current.Contains($field)) { throw ('ERROR: duplicate key in Remote Service: {0}' -f $field) }
-            $value = ConvertFrom-FrpV24YamlScalar -Text $Matches['value']
+            $value = if ($field -ceq 'publicHostname') { ConvertFrom-FrpV24BundleHostnameScalar -Text $Matches['value'] }
+                     else { ConvertFrom-FrpV24YamlScalar -Text $Matches['value'] }
             if ($field -eq 'name') { $value = [string]$value }
             $current[$field] = $value
             continue
@@ -1809,6 +1907,11 @@ function Export-FrpV24AgentBundleText {
         [void]$lines.Add(('      destination: {0}' -f (ConvertTo-FrpV24YamlScalar -Text ([string]$item.destination))))
         [void]$lines.Add(('      service: {0}' -f (ConvertTo-FrpV24YamlScalar -Text ([string]$item.service_object))))
         [void]$lines.Add(('      enabled: {0}' -f $(if ($item.enabled -eq $false) { 'false' } else { 'true' })))
+        if (Test-FrpObjectHasProperty -Object $item -Name 'public_hostname') {
+            if ([string]$item.public_hostname) {
+                [void]$lines.Add(('      publicHostname: {0}' -f (ConvertTo-FrpV24YamlScalar -Text ([string]$item.public_hostname))))
+            } else { [void]$lines.Add('      publicHostname: null') }
+        }
     }
     if ($count -eq 0) { $lines[$remoteLineIndex] = '  remoteServices: []' }
     return (($lines -join [Environment]::NewLine) + [Environment]::NewLine)
@@ -1846,6 +1949,9 @@ function Get-FrpV24BundlePlan {
             $item | Add-Member -NotePropertyName $field -NotePropertyValue $value -Force
         }
         Get-FrpV24ServiceObject -Name ([string]$item.service) -Catalog $catalog | Out-Null
+        if (Test-FrpObjectHasProperty -Object $item -Name 'publicHostname') {
+            $item.publicHostname = ConvertTo-FrpV24PublicHostnameChange -Stored ([string]$existing.public_hostname) -Candidate $item.publicHostname
+        }
         $op = 'CREATE'
         if ($null -ne $existing) {
             if (-not $existing.v24_remote_service -or -not [string]$existing.service_object) {
@@ -1853,7 +1959,10 @@ function Get-FrpV24BundlePlan {
             }
             $same = ([string]$existing.destination -ieq [string]$item.destination) -and
                 ([string]$existing.service_object -ieq [string]$item.service) -and
-                ([bool]$existing.enabled -eq [bool]$item.enabled)
+                ([bool]$existing.enabled -eq [bool]$item.enabled) -and
+                ((-not (Test-FrpObjectHasProperty -Object $item -Name 'publicHostname')) -or
+                    ((Test-FrpObjectHasProperty -Object $existing -Name 'public_hostname') -and
+                        ([string]$existing.public_hostname -ceq [string]$item.publicHostname)))
             $op = $(if ($same) { 'NO_CHANGE' } else { 'UPDATE' })
         }
         [void]$changes.Add([pscustomobject]@{ op=$op; name=$name; item=$item; before=$existing })
@@ -1938,6 +2047,11 @@ function Restore-FrpV24BundleChange {
         SkipRuntime = $true
         Quiet = $true
     }
+    # Restore exact prior alias when compensating a hostname mutation.
+    if ((Test-FrpObjectHasProperty -Object $before -Name 'public_hostname') -or
+        (Test-FrpObjectHasProperty -Object $Change.item -Name 'publicHostname')) {
+        $args['PublicHostname'] = [string]$before.public_hostname
+    }
     Invoke-FrpV24SetRemoteService @args | Out-Null
 }
 
@@ -1979,6 +2093,9 @@ function Invoke-FrpV24AgentBundleApply {
                     Enabled = [bool]$c.item.enabled
                     SkipRuntime = $true
                     Quiet = $true
+                }
+                if (Test-FrpObjectHasProperty -Object $c.item -Name 'publicHostname') {
+                    $args['PublicHostname'] = [string]$c.item.publicHostname
                 }
                 Invoke-FrpV24SetRemoteService @args | Out-Null
             }

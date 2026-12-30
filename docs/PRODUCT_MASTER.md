@@ -218,6 +218,10 @@ Agent Host
 Remote Service supports TCP and Fixed TCP Service Objects. UDP Remote Service is not supported.
 The Remote Service wizards offer only supported (TCP/Fixed TCP) Service Objects and Groups and may create a missing Service Object inline. The Network Group wizard offers Network Objects only (no nested Group creation), and a wizard Apply that changes nothing writes no revision, audit record, or runtime change. The Windows Agent wizard uses free-text prompts without contextual choices; unsupported values are rejected at apply time.
 
+### Planned HSI-5..9 HTTP/HTTPS FQDN publication
+
+Use the same Remote Service and Service Object model. A confirmed HTTP/HTTPS application may be published with a stable Server-assigned FQDN on standard HTTP/HTTPS ports. The existing TCP Service Object remains the destination/policy selector; application intent must be explicit and must not be inferred from arbitrary names/ports. New web services default to FQDN, existing services retain their endpoint/exposure, and explicit port mode is supported. Server TLS termination with a covering imported or managed certificate, verified HTTPS origin or HTTP origin, and existing TLS passthrough are distinct modes. Server controls certificate lifecycle and publication authority; Agent owns its service configuration and never receives the Server private key. No additional access-policy subsystem or automatic grants, no new top-level CLI menu, no automatic DNS/firewall change. Exact CLI/Bundle contract is planned in the CLI Master §32.1. Current behavior and release gates remain unchanged until qualification.
+
 ### v2.4 Custom TCP half-close limitation
 
 Custom TCP remains supported for ordinary bidirectional TCP application traffic and normal connection lifecycle behavior. v2.4 does **not** claim the TCP half-close pattern where a client performs a write-half-close, the target waits for EOF, and the target sends its response only after observing that EOF.
