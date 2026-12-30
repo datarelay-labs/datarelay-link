@@ -208,6 +208,23 @@ PQ_AWS=ext; PROD_QUAL_AGENT_HOSTS=(agent ext); pq_allow_target() { :; }; pq_exte
         self.assertRegex(phase, r'if \[\[ .*"\$external_ok" -eq 0.*\]\]; then\n +pq_gate FIXED_TCP_REMOTE_SERVICE_REAL PASS')
 
 
+class FixedTcpTargetTest(unittest.TestCase):
+    def test_stopping_an_old_target_does_not_end_the_shell_that_does_it(self):
+        """The command line of the remote shell holds the whole command, so also what the pattern looks for."""
+        phase = re.search(r"(?ms)^phase_fixed_tcp_remote_service\(\) \{.*?^\}", EXTENDED.read_text()).group(0)
+        patterns = re.findall(r"pkill -f '([^']+)'", phase)
+        self.assertEqual(len(patterns), 4)
+        for pattern in patterns:
+            pattern = re.sub(r"\$\w+", "59997", pattern)
+            target = subprocess.Popen(["python3", "-m", "http.server", "59997", "--bind", "127.0.0.1"], stderr=subprocess.DEVNULL)
+            self.addCleanup(target.kill)
+            threading.Event().wait(0.5)
+            got = subprocess.run(["bash", "-c", "pkill -f '%s' || true; echo alive; : nohup python3 -m http.server 59997 --bind 127.0.0.1" % pattern],
+                                 capture_output=True, text=True, timeout=20)
+            self.assertEqual((got.returncode, got.stdout), (0, "alive\n"))
+            self.assertEqual(target.wait(10), -15, "and the old target is gone")
+
+
 class SoakFailureCauseTest(unittest.TestCase):
     """A failed connection of the soak is placed on the network or on the Server only by what both sides recorded."""
 
