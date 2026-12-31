@@ -284,7 +284,7 @@ PY
 
 frp_ca_validate_x509() {
   local src="$1"
-  local err="${2:-allocator CA is not a valid X.509 certificate}"
+  local err="${2:-Link Server CA is not a valid X.509 certificate}"
   if ! command -v openssl >/dev/null 2>&1; then
     echo "ERROR: openssl is required to validate the Link Server CA" >&2
     return 1
@@ -298,7 +298,7 @@ frp_ca_validate_x509() {
 
 frp_ca_fingerprint_file() {
   local src="$1" der fp
-  local err="${2:-allocator CA is not a valid X.509 certificate}"
+  local err="${2:-Link Server CA is not a valid X.509 certificate}"
   frp_ca_validate_x509 "$src" "$err" || return 1
   der="$(mktemp)"
   if ! openssl x509 -in "$src" -outform DER -out "$der" 2>/dev/null || [[ ! -s "$der" ]]; then
@@ -3280,7 +3280,7 @@ if raw or 'REGISTRY_IDS' not in os.environ:
     if not isinstance(payload, dict):
         fail('allocator returned a malformed reconcile response', 'INVALID_RESPONSE')
     if payload.get('error'):
-        fail('allocator rejected the reconcile request: %s' % payload.get('error'), 'INVALID_RESPONSE')
+        fail('the Link Server rejected the reconcile request: %s' % payload.get('error'), 'INVALID_RESPONSE')
     secret = os.environ.get('MGMT_MAC_KEY') or ''
     if not secret:
         fail('management response key is missing', 'MANAGEMENT_IDENTITY')
@@ -3422,7 +3422,7 @@ frp_client_reconcile_released_services() {
   hostname_value="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("hostname") or "")' "$path")"
   if [[ -z "$allocator_url" || -z "$machine_id" ]]; then
     FRP_RECONCILE_STATUS=FAILURE
-    frp_client_reconcile_fail MANAGEMENT_IDENTITY "Agent state is missing allocator URL or machine ID"
+    frp_client_reconcile_fail MANAGEMENT_IDENTITY "Agent state is missing the enrollment URL or machine ID"
     return 1
   fi
 

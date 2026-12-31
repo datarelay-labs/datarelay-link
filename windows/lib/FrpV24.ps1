@@ -3551,7 +3551,7 @@ function Test-FrpV24OfflineEligibleError {
     # Transport unavailability is not authorization, TLS or integrity failure.
     if ($m -match 'certificate|trust relationship|secure channel|integrity|hmac|authentication|unauthorized|forbidden|publication_conflict|access is denied|\b40[13]\b') { return $false }
     return (
-        $m -match 'allocator request failed' -or
+        $m -match 'request to the link server failed' -or
         $m -match 'server management url is not configured' -or
         $m -match 'timed out' -or
         $m -match 'name or service not known' -or

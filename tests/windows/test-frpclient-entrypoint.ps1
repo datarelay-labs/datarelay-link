@@ -47,7 +47,7 @@ try {
         Assert-FrpTrue ($statusOut -notmatch 'is not recognized') "$label show status has module functions"
 
         $checkOut = & $exe -NoProfile -ExecutionPolicy Bypass -File $clientPath system update engine -Check 2>&1 | Out-String
-        Assert-FrpTrue ($checkOut -match 'Relay Engine (FRP)') "$label system update engine -Check shows engine section"
+        Assert-FrpTrue ($checkOut -match 'Relay Engine \(FRP\)') "$label system update engine -Check shows engine section"
         Assert-FrpTrue ($checkOut -match 'Would download:') "$label system update engine -Check binds to script switch"
         Assert-FrpTrue ($checkOut -match 'preserved') "$label system update engine -Check is dry-run"
         Assert-FrpTrue ($checkOut -notmatch 'is not recognized') "$label update check has Get-FrpWindowsAmd64Url"

@@ -1279,7 +1279,7 @@ function Invoke-FrpZeroTouch {
             if (-not $resumePending) {
                 Repair-FrpUnclaimedWindowsCaResidue -AllocatorUrl $AllocatorUrl -CaSha256 $CaSha256 -BootstrapLocator $BootstrapLocator
             }
-            Write-Host 'Bootstrapping allocator CA (pin verify)...'
+            Write-Host 'Fetching the CA of the Link Server (pin verify)...'
             Get-FrpCaCertificate -AllocatorUrl $AllocatorUrl -ExpectedSha256 $CaSha256 | Out-Null
         }
 

@@ -1424,7 +1424,7 @@ function Get-FrpWorkerFailureClass {
     if ($message -match 'server is busy') { return 'SERVER_BUSY' }
     if ($message -match 'HMAC|integrity verification|Malformed signed AI job|missing signed AI job') { return 'INTEGRITY_FAILED' }
     if ($message -match 'rejected|401|403|not enrolled|identity is incomplete') { return 'AUTH_OR_REQUEST_REJECTED' }
-    if ($message -match 'allocator request failed|trusted allocator CA|management URL|certificate|timed out') { return 'TRANSPORT_FAILED' }
+    if ($message -match 'request to the Link Server failed|trusted Link Server CA|management URL|certificate|timed out') { return 'TRANSPORT_FAILED' }
     return 'WORKER_FAILED'
 }
 

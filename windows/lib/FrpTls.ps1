@@ -8,18 +8,18 @@ function Get-FrpAllocatorOrigin {
     param([Parameter(Mandatory = $true)][string]$AllocatorUrl)
     $u = [string]$AllocatorUrl
     if ($u -notmatch '^https://') {
-        throw 'ERROR: allocator URL must be https://'
+        throw 'ERROR: enrollment URL must be https://'
     }
     if ($u -match '[\r\n\t ]') {
-        throw 'ERROR: allocator URL contains illegal whitespace'
+        throw 'ERROR: enrollment URL contains illegal whitespace'
     }
     try {
         $uri = [Uri]$u
     } catch {
-        throw 'ERROR: invalid allocator URL'
+        throw 'ERROR: invalid enrollment URL'
     }
     if (-not $uri.IsAbsoluteUri -or $uri.Scheme -ne 'https' -or [string]::IsNullOrWhiteSpace($uri.Host)) {
-        throw 'ERROR: allocator URL must be an https:// URL with a host'
+        throw 'ERROR: enrollment URL must be an https:// URL with a host'
     }
     $builder = New-Object System.UriBuilder $uri
     $builder.Path = ''
@@ -157,7 +157,7 @@ function Get-FrpCaCertificate {
                 $ms = New-Object System.IO.MemoryStream
                 $buffer = New-Object byte[] 8192
                 while (($n = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
-                    if ($ms.Length + $n -gt 65536) { throw 'ERROR: allocator TLS CA certificate is too large' }
+                    if ($ms.Length + $n -gt 65536) { throw 'ERROR: the CA certificate of the Link Server is too large' }
                     $ms.Write($buffer, 0, $n)
                 }
                 $bytes = $ms.ToArray()

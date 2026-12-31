@@ -84,7 +84,7 @@ try {
     try { Invoke-FrpV24SetRemoteService -Name ssh -Enabled $true -SkipRuntime -Quiet | Out-Null } catch { $failure=$_.Exception.Message }
     Assert-FrpTrue ($failure -match 'PUBLICATION_CONFLICT') 'versioned intent cannot downgrade to unguarded write'
     Assert-FrpEqual $count $script:requests.Count 'downgrade sends no mutation'
-    Assert-FrpTrue (-not (Test-FrpV24OfflineEligibleError 'allocator request failed: certificate trust relationship')) 'TLS failure is not offline permission'
+    Assert-FrpTrue (-not (Test-FrpV24OfflineEligibleError 'the request to the Link Server failed: certificate trust relationship')) 'TLS failure is not offline permission'
     $script:catalog.publicationVersionCAS=1
     $script:confirmReview=$false
     $failure=''

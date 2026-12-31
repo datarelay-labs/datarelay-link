@@ -1075,7 +1075,7 @@ def rule_expiry_check(path, now=None):
 def https_healthz(url, ca_path, timeout=NETWORK_TIMEOUT, proxy=None):
     parsed = urlparse(url)
     if parsed.scheme != 'https':
-        return {'ok': False, 'error_class': 'NOT_HTTPS', 'detail': 'allocator URL is not HTTPS'}
+        return {'ok': False, 'error_class': 'NOT_HTTPS', 'detail': 'enrollment URL is not HTTPS'}
     origin = '%s://%s' % (parsed.scheme, parsed.netloc)
     health = origin + '/healthz'
     try:
@@ -3706,7 +3706,7 @@ def check_client(report, paths, facts, skip_network):
                     issues.append('service %s has invalid public port' % key)
             url = str(state.get('allocator_url') or '')
             if url and not url.lower().startswith('https://'):
-                issues.append('allocator URL is not HTTPS')
+                issues.append('enrollment URL is not HTTPS')
             if not state.get('machine_id') and not state.get('host_id'):
                 issues.append('machine/Agent identity fields are missing')
             if issues:
@@ -3766,7 +3766,7 @@ def check_client(report, paths, facts, skip_network):
     if not paths.is_file(ca_path):
         report.add(
             'client_ca', FAIL,
-            'allocator CA certificate is missing',
+            'the CA certificate of the Link Server is missing',
             '',
             're-run Agent enrollment with FRP_ALLOCATOR_CA_SHA256 from the server Enrollment Code output',
             'security',
@@ -3778,7 +3778,7 @@ def check_client(report, paths, facts, skip_network):
             report.add('client_ca', FAIL, 'Link Server CA is not a valid X.509 certificate', info.get('error') or '', 'replace allocator-ca.crt from a trusted server copy', 'security')
             ca_ok = False
         elif Path(paths.p(ca_path)).read_bytes().count(b'-----BEGIN ') > 1:
-            report.add('client_ca', FAIL, 'allocator CA file holds more than the certificate of the Server',
+            report.add('client_ca', FAIL, 'the file of the Link Server CA holds more than the certificate of the Server',
                        'every certificate in this file is trusted',
                        'compare the fingerprint with the Server, then run sudo drlink system update product, which keeps only that certificate', 'security')
         else:
@@ -3990,7 +3990,7 @@ def check_client(report, paths, facts, skip_network):
     if net is None and not skip_network and alloc_url and ca_ok and paths.is_file(ca_path):
         net = https_healthz(alloc_url, paths.p(ca_path), proxy=proxy)
     if not alloc_url:
-        report.add('allocator_health', NOT_APPLICABLE, 'no allocator URL configured', '', '', 'network')
+        report.add('allocator_health', NOT_APPLICABLE, 'no enrollment URL configured', '', '', 'network')
     elif net is None:
         report.add('allocator_health', NOT_TESTED, 'allocator HTTPS was not tested', '', '', 'network')
     elif net.get('ok'):
@@ -4012,7 +4012,7 @@ def check_client(report, paths, facts, skip_network):
                 'HOSTNAME_MISMATCH': 'allocator certificate hostname does not match the configured URL; re-run the server installer to reissue the server cert under the existing CA',
                 'EXPIRED_CERT': 'allocator certificate is expired; re-run the server installer to reissue under the existing CA',
             }.get(cls, '')
-            report.add('allocator_health', FAIL, 'allocator TLS validation failed (%s)' % cls, net.get('detail') or '', rec, 'network')
+            report.add('allocator_health', FAIL, 'Link Server TLS validation failed (%s)' % cls, net.get('detail') or '', rec, 'network')
         elif cls in ('timeout', 'connection_refused', 'dns', 'unreachable'):
             report.add(
                 'allocator_health', WARN,

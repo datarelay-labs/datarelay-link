@@ -3111,7 +3111,7 @@ frp_server_main() {
         ;;
     esac
   done <<< "$pki_out"
-  [[ -n "$CA_FINGERPRINT" ]] || { frp_server_fail_after_mutation FILE_COMMIT_FAILED "allocator CA fingerprint is missing"; return 1; }
+  [[ -n "$CA_FINGERPRINT" ]] || { frp_server_fail_after_mutation FILE_COMMIT_FAILED "the CA fingerprint of this Server is missing"; return 1; }
 
   REGISTRY_ACTION=""
   MIGRATED_CLIENTS="0"

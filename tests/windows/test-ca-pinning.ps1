@@ -7,7 +7,7 @@ try {
     Assert-FrpEqual '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' $norm 'normalized value'
 
     $origin = Get-FrpAllocatorOrigin -AllocatorUrl 'https://link.example.test:9443/enroll'
-    Assert-FrpTrue ($origin -match '^https://frp\.example\.test:9443') 'origin host'
+    Assert-FrpTrue ($origin -match '^https://link\.example\.test:9443') 'origin host'
 
     try {
         Get-FrpAllocatorOrigin -AllocatorUrl 'http://link.example.test/enroll' | Out-Null
