@@ -10,6 +10,7 @@ every later installation and removal.
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 from pathlib import Path
 import pty
@@ -99,7 +100,8 @@ class TheQuestionComesAfterTheInstallation(unittest.TestCase):
 
     def test_a_zero_touch_enrollment_never_asks_and_ends(self):
         for name, value in (("FRP_ZERO_TOUCH", "1"), ("FRP_BOOTSTRAP_LOCATOR", "abcdefgh")):
-            for command in ('bash "$1"', 'true | bash "$1"'):
+            # The last one is a job in the background of the terminal, as sudo-rs runs a piped command.
+            for command in ('bash "$1"', 'true | bash "$1"', 'set -m; true | bash "$1" & wait $!'):
                 with self.subTest(env=name, command=command):
                     status, shown = self.run_installer(command, **{name: value})
                     self.assertEqual(status, 0, shown)
@@ -125,6 +127,24 @@ class TheQuestionComesAfterTheInstallation(unittest.TestCase):
         self.assertIn("frp_client_existing_install_message", done.stdout, done.stderr)
         self.assertNotIn("offer_local_execution", done.stdout)
         self.assertNotIn("DRLINK_EXECUTION_STEP=install", done.stdout)
+        # What the stand-in of the other tests does, the real installation does as its last two steps.
+        self.assertRegex(done.stdout, r"print_agent_state;\s+_DRLINK_ENROLLED_NOW=1")
+
+    def test_a_question_below_a_job_in_the_background_would_stop_it(self):
+        """The other tests can fail: this is what the installation did before."""
+        self.installs('echo ASKS; bash -c "read -r x < /dev/tty"; echo ENDED')
+        status, shown = in_terminal(["bash", "-c", 'set -m; true | bash -c ". $STAND_IN" & wait $!'],
+                                    {**os.environ, "STAND_IN": str(self.stand_in)}, limit=4)
+        self.assertIn("ASKS", shown)
+        self.assertNotIn("ENDED", shown)
+
+    def test_variables_of_the_caller_do_not_bring_the_question_back(self):
+        old = {"_DRLINK_EXECUTION_STEP_FOLLOWS": "1", "_DRLINK_ENROLLED_NOW": "1"}
+        status, shown = self.run_installer('true | bash "$1"', FRP_ZERO_TOUCH="1", **old)
+        self.assertEqual((status, "ASKED" in shown), (0, False), shown)
+        self.installs("echo REPAIRED")
+        status, shown = self.run_installer('bash "$1"', **old)
+        self.assertEqual((status, "ASKED" in shown), (0, False), shown)
 
     def test_an_unfinished_approval_does_not_fail_the_installation(self):
         status, shown = self.run_installer('bash "$1"', b"\r", TOOL_RC="1")
@@ -200,14 +220,15 @@ class AnAnswerBelongsToOneEnrollment(unittest.TestCase):
         self.state.write_text("{}\n")
         self.key = self.root / "client-identity.pub"
         self.key.write_text("first enrollment")
-        mock = patch.object(runtime, "_read_protected_execution_state", lambda root: (self.state, {}, "machine-1"))
+        mock = patch.object(runtime, "_read_protected_execution_state", lambda root: (
+            self.state, json.loads(self.state.read_text()), "machine-1"))
         mock.start()
         self.addCleanup(mock.stop)
 
-    def save(self, token):
+    def save(self, token, profile={"not": "looked at before the refusal"}):
         with patch.dict(os.environ, {"DRLINK_HOST_ROLE_LOCK_FILE": str(self.root / "role.lock")}), \
                 patch("os.geteuid", return_value=0):
-            runtime.persist_approved_agent_execution(self.root, None, expected_generation=0,
+            runtime.persist_approved_agent_execution(self.root, profile, expected_generation=None,
                                                      expected_enrollment=token)
 
     def test_an_answer_for_a_removed_enrollment_is_refused(self):
@@ -239,6 +260,13 @@ class AnAnswerBelongsToOneEnrollment(unittest.TestCase):
                 self.save(token)
             self.assertLess(time.time() - started, 5)
         self.assertEqual(self.state.read_bytes(), before)
+
+    def test_a_withdrawal_needs_no_enrollment_and_no_free_installation_lock(self):
+        self.key.unlink()
+        with open(self.root / "role.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.save("", None)
+        self.assertIsNone(json.loads(self.state.read_text())["execution_identity"]["profile"])
 
     def test_the_wizard_binds_its_answer_to_the_enrollment_it_showed(self):
         token = runtime.agent_enrollment_token(self.root)

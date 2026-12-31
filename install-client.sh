@@ -1409,6 +1409,7 @@ if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" == "1" ]]; then
       echo "ERROR: unsafe Agent installation lock path." >&2
       exit 1
     fi
+    unset _DRLINK_EXECUTION_STEP_FOLLOWS _DRLINK_ENROLLED_NOW   # decided here and by the child, never inherited
     export _DRLINK_INSTALL_LOCK_HELD=1
     if frp_client_offers_execution; then
       export _DRLINK_EXECUTION_STEP_FOLLOWS=1

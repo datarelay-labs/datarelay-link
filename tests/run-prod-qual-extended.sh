@@ -1822,13 +1822,20 @@ EOF
 # Fixed TCP Egress qualification (v2.4 product capability)
 # ---------------------------------------------------------------------------
 # One command of the Fixed TCP phase, with its output and its own exit code in the evidence. A failure is named in the
-# summary as well, so that the first cause can be read without running anything again.
+# summary as well, so that the first cause can be read without running anything again. Every step may run twice: when ssh
+# itself failed (255), the host was not reached and the step is repeated; what still fails stays a failure of that step.
 pq_fixed_step() {
-  local name="$1" host="$2" command="$3" rc=0 out
+  local name="$1" host="$2" command="$3" rc=0 out try
   out="$(mktemp)"
-  pq_ssh "$host" "$command" >"$out" 2>&1 </dev/null || rc=$?
-  { echo "### $name on $host"; cat "$out"; echo "### $name rc=$rc"; } >>"$evidence"
-  if [[ "$rc" -ne 0 ]]; then
+  for try in 1 2 3; do
+    rc=0
+    pq_ssh "$host" "$command" >"$out" 2>&1 </dev/null || rc=$?
+    { echo "### $name on $host"; cat "$out"; echo "### $name rc=$rc"; } >>"$evidence"
+    [[ "$rc" -eq 255 ]] || break
+    pq_note "FIXED_TCP_STEP $name rc=255 ssh did not reach $host (try $try)"
+    sleep "${PQ_SSH_RETRY_SECONDS:-15}"
+  done
+  if [[ "$rc" -ne 0 && "$rc" -ne 255 && "${PQ_FAILURE_EXPECTED:-}" != 1 ]]; then
     pq_note "FIXED_TCP_STEP $name rc=$rc $(grep -E 'ERROR|curl:|refused|denied' "$out" | head -n1 | cut -c1-200)"
   fi
   rm -f "$out"
@@ -1855,7 +1862,8 @@ for try in \$(seq 1 20); do
   case \"\$state\" in Connected|'Management connected'*) [ -n \"\$held\" ] || break;; esac
   sleep 3
 done
-echo \"INSTALLERS=\$(pgrep -fa '[i]nstall-client.sh' | cut -c1-120)\"
+installers=\"\$(pgrep -fa '[i]nstall-client.sh' | cut -c1-120)\"; echo \"INSTALLERS=\$installers\"
+[ -z \"\$installers\" ] || { echo 'ERROR: an installation still runs'; exit 1; }
 [ -z \"\$held\" ] || { echo 'ERROR: a lock of the Agent stays held'; exit 1; }
 case \"\$state\" in Connected|'Management connected'*) exit 0;; esac
 echo \"ERROR: the Agent is not connected: \$state\"; exit 1
@@ -1890,7 +1898,7 @@ phase_fixed_tcp_remote_service() {
   local agent_rc=$?
   pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$fixed_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
   pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$normal_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
-  pq_fixed_step targets "$PQ_BASELINE" "pkill -f '^python3 -m http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f '^python3 -m http.server $normal_target_port' >/dev/null 2>&1 || true; mkdir -p /tmp/pq-fixed-target /tmp/pq-normal-target; printf 'fixed-tcp-ok\\n' >/tmp/pq-fixed-target/index.html; printf 'normal-tcp-ok\\n' >/tmp/pq-normal-target/index.html; nohup python3 -m http.server $fixed_target_port --bind 127.0.0.1 -d /tmp/pq-fixed-target >/tmp/pq-fixed-http.log 2>&1 </dev/null & nohup python3 -m http.server $normal_target_port --bind 127.0.0.1 -d /tmp/pq-normal-target >/tmp/pq-normal-http.log 2>&1 </dev/null & sleep 1; curl -fsS http://127.0.0.1:$fixed_target_port/ && curl -fsS http://127.0.0.1:$normal_target_port/"
+  pq_fixed_step targets "$PQ_BASELINE" "pkill -f '^python3 -m http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f '^python3 -m http.server $normal_target_port' >/dev/null 2>&1 || true; mkdir -p /tmp/pq-fixed-target /tmp/pq-normal-target; printf 'fixed-tcp-ok\\n' >/tmp/pq-fixed-target/index.html; printf 'normal-tcp-ok\\n' >/tmp/pq-normal-target/index.html; nohup python3 -m http.server $fixed_target_port --bind 127.0.0.1 -d /tmp/pq-fixed-target >/tmp/pq-fixed-http.log 2>&1 </dev/null & nohup python3 -m http.server $normal_target_port --bind 127.0.0.1 -d /tmp/pq-normal-target >/tmp/pq-normal-http.log 2>&1 </dev/null & for try in 1 2 3 4 5 6 7 8 9 10; do sleep 1; curl -fs -o /dev/null http://127.0.0.1:$fixed_target_port/ && curl -fs -o /dev/null http://127.0.0.1:$normal_target_port/ && break; done; curl -fsS http://127.0.0.1:$fixed_target_port/ && curl -fsS http://127.0.0.1:$normal_target_port/"
   local target_rc=$?
   pq_ssh "$SERVER" "printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$fixed_obj' >/dev/null 2>&1 || true; printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$normal_obj' >/dev/null 2>&1 || true" >>"$evidence" 2>&1
   pq_fixed_step object-fixed "$SERVER" "sudo /usr/local/bin/drlink set service-object '$fixed_obj' type fixed-tcp port $fixed_target_port" \
@@ -1969,7 +1977,7 @@ PY
     # Disable must close the endpoint; re-enable must retain the same allocation and answer again.
     pq_fixed_step disable "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' disabled"
     local disable_cmd_rc=$?
-    pq_fixed_step disabled-traffic "$PQ_AWS" "curl -fsS --max-time 4 http://${SERVER_IP}:$fixed_port/"
+    PQ_FAILURE_EXPECTED=1 pq_fixed_step disabled-traffic "$PQ_AWS" "curl -fsS --max-time 4 http://${SERVER_IP}:$fixed_port/"
     local disabled_traffic_rc=$? closed=1
     # Refused, no answer or cut off. Any other failure (ssh itself: 255) says nothing about the endpoint.
     case "$disabled_traffic_rc" in 7|28|52|56) closed=0 ;; esac
@@ -1982,10 +1990,13 @@ PY
     pq_note "FIXED_TCP_DISABLE disable_rc=$disable_cmd_rc traffic_rc=$disabled_traffic_rc enable_rc=$enable_cmd_rc port=$fixed_port port_after=$fixed_port_after traffic_after_rc=$enabled_traffic_rc"
     if [[ "$disable_cmd_rc" -eq 0 && "$closed" -eq 0 && "$enable_cmd_rc" -eq 0 && "$fixed_port_after" == "$fixed_port" && "$enabled_traffic_rc" -eq 0 ]]; then disable_ok=0; fi
 
-    # Existing normal Remote Service must reject an in-place move to Fixed TCP: confirmed with --yes, refused for the pool
-    # and for nothing else, and left as it was.
-    pq_fixed_step cross-pool "$PQ_BASELINE" "out=\"\$(sudo /usr/local/bin/drlink set remote-service '$normal_rs' service '$fixed_obj' enabled --yes 2>&1)\"; rc=\$?; echo \"\$out\"; echo CROSS_COMMAND_RC=\$rc; [ \$rc -ne 0 ] && grep -q 'Changing TCP pool type requires deleting and recreating' <<<\"\$out\""
-    local cross_rc=$? raw_normal_after
+    # Existing normal Remote Service must reject an in-place move to Fixed TCP: confirmed in a terminal, refused for the
+    # pool and for nothing else, and left as it was.
+    local cross_out cross_cmd_rc cross_rc=1 raw_normal_after
+    cross_out="$(pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$normal_rs' service '$fixed_obj' enabled" 2>&1)"
+    cross_cmd_rc=$?
+    { echo "### cross-pool on $PQ_BASELINE"; printf '%s\n' "$cross_out"; echo "### cross-pool rc=$cross_cmd_rc"; } >>"$evidence"
+    if [[ "$cross_cmd_rc" -ne 0 && "$cross_cmd_rc" -ne 255 && "$cross_out" == *"Changing TCP pool type requires deleting and recreating"* ]]; then cross_rc=0; fi
     raw_normal_after="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$normal_rs'" </dev/null | tr -d '\r' | grep -E '^(Endpoint|Service) *:' | tr '\n' ' ')"
     pq_note "FIXED_TCP_CROSS_POOL refusal_rc=$cross_rc after=[$raw_normal_after]"
     if [[ "$cross_rc" -eq 0 && "$raw_normal_after" == *"$raw_normal"* && "$raw_normal_after" == *"$normal_obj"* ]]; then cross_pool_ok=0; fi

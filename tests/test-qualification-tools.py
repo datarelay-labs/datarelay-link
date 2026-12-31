@@ -215,15 +215,17 @@ pq_note() { echo "$*" >> notes; }
 pq_gate() { echo "$1=$2" >> "$PROD_QUAL_GATES"; }
 pq_sample_server_resources() { :; }
 pq_external_source_is_proven() { echo "EXTERNAL_SOURCE PROVEN"; }
-pq_ssh_confirm_yes() { :; }
+pq_ssh_confirm_yes() {
+  case "$2" in *"service 'pq-fixed-target' enabled"*) echo "$CROSS"; return "$CROSS_RC";; esac
+}
 pq_ssh() {
   local host="$1" command="$2"
+  if [ "$UNREACHED" = "$host" ] && [ ! -e reached ]; then echo x >> tries; [ "$(wc -l < tries)" -lt "$TRIES" ] || touch reached; return 255; fi
   case "$command" in
     *AGENT_SERVER_CONNECTION*) echo "AGENT_SERVER_CONNECTION=$CONNECTION"; [ "$CONNECTION" = Connected ];;
     *"set service-object"*) echo "$OBJECT"; [ "$OBJECT" = saved ];;
     *"' disabled"*) touch disabled;;
     *"for try in"*) [ ! -e disabled ] && echo fixed-tcp-ok;;
-    *"service 'pq-fixed-target' enabled --yes"*) echo "$CROSS"; grep -q 'Changing TCP pool type' <<<"$CROSS";;
     *"set remote-service 'pq-fixed-service' enabled"*) rm -f disabled; touch renewed;;
     *"show remote-service 'pq-fixed-service'"*) port=6200; [ ! -e renewed ] || port=$PORT_AFTER
       case "$command" in *"sed -n"*) echo $port;; *) echo "Endpoint: host.example:$port";; esac;;
@@ -235,6 +237,7 @@ pq_ssh() {
 }
 """
     GOOD = {"CONNECTION": "Connected", "OBJECT": "saved", "PORT_AFTER": "6200", "CLOSED": "7", "LEFT": "",
+            "CROSS_RC": "1", "UNREACHED": "", "TRIES": "0", "PQ_SSH_RETRY_SECONDS": "0",
             "CROSS": "ERROR: Changing TCP pool type requires deleting and recreating the Remote Service."}
     PARTS = ("EXTERNAL_SOURCE", "POOL_SEPARATION", "DISABLE_REENABLE", "CROSS_POOL_REJECT")
 
@@ -268,6 +271,14 @@ pq_ssh() {
                              {"FAIL"}, gates)
         self.assertIn("FIXED_TCP_STEP object-fixed rc=1 ERROR: not a Server", self.notes)
 
+    def test_a_host_that_ssh_did_not_reach_is_named_and_tried_again(self):
+        """31 December: ssh to the Agent failed for a minute, its test application never started, and six items were FAIL."""
+        gates, errors = self.gates(UNREACHED="agent", TRIES="2")
+        self.assertEqual(gates["REMOTE_SERVICE_QUALIFICATION"], "PASS", (gates, errors))
+        self.assertIn("FIXED_TCP_STEP agent-ready rc=255 ssh did not reach agent (try 1)", self.notes)
+        gates, errors = self.gates(UNREACHED="agent", TRIES="99")
+        self.assertEqual((gates["PREPARATION"], gates["POOL_SEPARATION"]), ("FAIL", "NOT_RUN"), (gates, errors))
+
     def test_each_part_fails_for_its_own_reason_and_fails_the_whole(self):
         for part, change in {"CROSS_POOL_REJECT": {"CROSS": "ERROR: This command requires confirmation."},
                              "DISABLE_REENABLE": {"CLOSED": "255"}}.items():
@@ -275,6 +286,7 @@ pq_ssh() {
             self.assertEqual(gates.pop(part), "FAIL", (gates, errors))
             self.assertEqual((gates["REMOTE_SERVICE_REAL"], gates["REMOTE_SERVICE_QUALIFICATION"]), ("FAIL", "FAIL"))
             self.assertEqual({gates[name] for name in self.PARTS if name != part}, {"PASS"}, gates)
+        self.assertEqual(self.gates(CROSS_RC="0")[0]["CROSS_POOL_REJECT"], "FAIL")
         self.assertEqual(self.gates(PORT_AFTER="6201")[0]["DISABLE_REENABLE"], "FAIL")
         self.assertEqual(self.gates(LEFT="pq-fixed-service")[0]["REMOTE_SERVICE_QUALIFICATION"], "FAIL")
 

@@ -2922,7 +2922,7 @@ and `system update rollback` undoes it after y/N confirmation. `system execution
 [status|configure|withdraw]` reviews, approves or withdraws the local OS accounts
 that AI commands may use; it is available on Server and Agent. It recommends the ordinary account that runs it, with its own home directory;
 another existing user, or Advanced for several accounts, other directories or an administrator account, can be
-chosen. Installing an Agent on a terminal asks the same question at its end. root is never recommended, and nothing
+chosen. Installing an Agent with an Enrollment Code at a terminal offers the same setup after the installation has ended; a Zero-Touch enrollment never asks and names the command. root is never recommended, and nothing
 is approved without a terminal. An approval stays through restarts and updates.
 
 `system history` displays only the current interactive CLI session's non-secret
