@@ -888,7 +888,7 @@ function Invoke-FrpClientUpdate {
             # Secure executable paths before reading/copying existing files or
             # persisting provenance. Do not undo this hardening on rollback.
             Protect-FrpExecutionTree
-            if (Repair-FrpAllocatorCaFile) { Write-Host 'Allocator CA: kept only the certificate of this Server.' }
+            if (Repair-FrpAllocatorCaFile) { Write-Host 'Enrollment CA: kept only the certificate of this Server.' }
             $snapshot = New-FrpProjectUpdateSnapshot -SrcRoot $src
             if ($env:FRP_WINDOWS_BOOTSTRAP_PATH) {
                 # Prior-stable bridge: verify the complete outer bootstrap

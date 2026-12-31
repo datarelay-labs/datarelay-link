@@ -362,7 +362,7 @@ def validate_pinned_endpoint_roles(*, allocator_url, control_host, frontend_port
     if normalize(control_host) == mcp or allocator_collision:
         raise ValueError(
             "ENDPOINT_TLS_ROLE_CONFLICT: public MCP TLS authority %s:%s overlaps "
-            "the Private CA pinned allocator or relay. Configure distinct "
+            "the Private CA pinned enrollment address or Link Control. Configure distinct "
             "MCP and Agent authorities with the existing CA and matching SAN; "
             "do not disable TLS verification." % (mcp, frontend_port)
         )

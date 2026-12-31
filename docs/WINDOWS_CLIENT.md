@@ -59,7 +59,7 @@ When the redeemed ticket carries `services: []`, Windows keeps an empty service 
 
 ### TLS
 
-Pinned allocator CA verification and hostname/IP SAN checks both apply on the .NET HTTPS path. A trusted CA with the wrong hostname fails. Set `FRP_WINDOWS_FORCE_DOTNET_HTTP=1` only in tests to exercise that path; production prefers `curl --cacert` when present.
+Verification with the pinned CA of the Link Server and hostname/IP SAN checks both apply on the .NET HTTPS path. A trusted CA with the wrong hostname fails. Set `FRP_WINDOWS_FORCE_DOTNET_HTTP=1` only in tests to exercise that path; production prefers `curl --cacert` when present.
 
 ### Updates, PID, secrets
 
@@ -125,11 +125,11 @@ Pass `-ServicesJson` with a JSON array of services (`id`, `local_ip`, `local_por
 
 ## single443 / WSS
 
-When the allocator returns `frp_transport=wss`, the client writes:
+When the Link Server returns `frp_transport=wss`, the client writes:
 
 - `serverPort = 443`
 - `transport.protocol = "wss"`
-- `transport.tls.trustedCaFile` = pinned allocator CA
+- `transport.tls.trustedCaFile` = the pinned CA of the Link Server
 
 The Relay Engine (FRP) hard-codes the websocket path `/~!frp` (not configurable).
 

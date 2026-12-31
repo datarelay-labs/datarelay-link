@@ -161,7 +161,7 @@ def allocator_origin(allocator_url):
     parsed = urlparse(str(allocator_url or "").strip())
     if parsed.scheme != "https" or not parsed.netloc:
         raise ArtifactError(
-            "ERROR: allocator URL must be HTTPS.\nNo changes were applied.\n",
+            "ERROR: enrollment URL must be HTTPS.\nNo changes were applied.\n",
             "ARTIFACT_URL_INVALID",
         )
     return "https://%s" % parsed.netloc

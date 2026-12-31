@@ -2313,14 +2313,14 @@ From the internal hosts that use Internet Access, only when it is used:
   TCP/${FRP_EGRESS_LISTEN_PORT}  Internet Access proxy
   TCP/${FRP_TCP_RELAY_PORT_START}-${FRP_TCP_RELAY_PORT_END}  Fixed TCP Service Objects
 
-Do not expose the allocator backend (TCP/${FRP_ALLOCATOR_LISTEN_PORT}) or
+Do not expose the backend of enrollment and management (TCP/${FRP_ALLOCATOR_LISTEN_PORT}) or
 the Link Control backend (TCP/${FRP_CONTROL_LISTEN_PORT}) on the public interface.
 
 This installer does not change cloud security lists, host iptables, or UFW.
 Open the public ports above on the network path to this server.
 
 TCP connect succeeding while TLS ClientHello is reset on a non-443 port is a
-common enterprise DPI symptom. Do not downgrade the allocator to HTTP; use
+common enterprise DPI symptom. Do not downgrade enrollment to HTTP; use
 this single-443 mode instead.
 
 EOF2
@@ -3518,7 +3518,7 @@ PY
     return 1
   fi
   if ! frp_server_health_allocator "$FRP_ALLOCATOR_LISTEN_PORT"; then
-    frp_server_fail_after_mutation HEALTH_CHECK_FAILED "allocator health check failed; previous semantic configuration restored."
+    frp_server_fail_after_mutation HEALTH_CHECK_FAILED "enrollment health check failed; previous semantic configuration restored."
     return 1
   fi
   if ! frp_server_health_access; then

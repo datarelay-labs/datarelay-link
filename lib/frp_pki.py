@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight persistent private CA for allocator HTTPS.
+"""Lightweight persistent private CA for enrollment HTTPS.
 
 OpenSSL 1.0.2 compatible: SANs are written through a temporary openssl.cnf,
 never via `openssl req -addext`.
@@ -237,7 +237,7 @@ def collect_identities(public_host, extra_hosts=None):
             if host not in dns:
                 dns.append(host)
     if not dns and not ips:
-        raise PkiError('no identities available for the allocator certificate SAN')
+        raise PkiError('no identities available for the enrollment certificate SAN')
     return dns, ips
 
 
@@ -431,7 +431,7 @@ def validate_existing_materials(paths):
         _run([openssl, 'rsa', '-in', str(paths['server_key']), '-check', '-noout'])
     except PkiError as exc:
         raise PkiError(
-            'allocator PKI is incomplete or corrupted; refusing to replace the CA. '
+            'enrollment PKI is incomplete or corrupted; refusing to replace the CA. '
             'Restore the existing files under %s or remove all of them to generate a new CA.'
             % paths['dir']
         ) from exc
@@ -449,11 +449,11 @@ def verify_key_matches_cert(key_path, cert_path, label, pki_dir):
         from_key = _run([openssl, 'rsa', '-in', str(key_path), '-pubout']).stdout
     except PkiError as exc:
         raise PkiError(
-            'allocator %s private key could not be compared with its certificate: %s' % (label, exc)
+            'enrollment %s private key could not be compared with its certificate: %s' % (label, exc)
         ) from exc
     if not from_cert.strip() or from_cert.strip() != from_key.strip():
         raise PkiError(
-            'allocator %s private key does not match its certificate; refusing to use or '
+            'enrollment %s private key does not match its certificate; refusing to use or '
             'replace the existing PKI. Restore the matching files under %s or remove all of '
             'them to generate a new CA.' % (label, pki_dir)
         )

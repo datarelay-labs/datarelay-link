@@ -3080,7 +3080,7 @@ def check_server(report, paths, facts, skip_network):
             if ports['alloc_public'] and ports['alloc_listen'] and ports['alloc_public'] != ports['alloc_listen']:
                 report.add(
                     'public_listen_allocator', PASS,
-                    'allocator public and listen ports differ by design',
+                    'enrollment public and listen ports differ by design',
                     'public=%s listen=%s' % (ports['alloc_public'], ports['alloc_listen']),
                     '',
                     'network',
@@ -3164,9 +3164,9 @@ def check_server(report, paths, facts, skip_network):
     server_key = pki_dir + '/server.key'
     for abs_path, cid, secret, label in (
         (ca_key, 'allocator_ca_key', True, 'CA private key'),
-        (ca_crt, 'allocator_ca', False, 'Allocator CA'),
-        (server_key, 'allocator_server_key', True, 'allocator private key'),
-        (server_crt, 'allocator_server_cert', False, 'Allocator cert'),
+        (ca_crt, 'allocator_ca', False, 'Enrollment CA'),
+        (server_key, 'allocator_server_key', True, 'enrollment private key'),
+        (server_crt, 'allocator_server_cert', False, 'Enrollment cert'),
     ):
         if not paths.is_file(abs_path):
             report.add(cid, FAIL, '%s is missing' % label, abs_path, 're-run the server installer; do not rotate the CA unless it is actually missing', 'security')
@@ -3180,7 +3180,7 @@ def check_server(report, paths, facts, skip_network):
             continue
         rec = ''
         if cid == 'allocator_server_cert' and info.get('status') == FAIL and 'SAN' not in (info.get('message') or ''):
-            rec = 're-run the server installer to reissue the allocator server certificate under the existing CA'
+            rec = 're-run the server installer to reissue the enrollment server certificate under the existing CA'
         elif info.get('status') == WARN:
             rec = ('re-run the server installer before it expires; it issues the certificate again under the '
                    'existing CA' if cid == 'allocator_server_cert' else
@@ -3197,13 +3197,13 @@ def check_server(report, paths, facts, skip_network):
     if paths.is_file(ca_crt) and paths.is_file(server_crt):
         ok, err = verify_signed_by_ca(paths.p(ca_crt), paths.p(server_crt))
         if ok:
-            report.add('allocator_cert_chain', PASS, 'allocator certificate is signed by the local CA', '', '', 'security')
+            report.add('allocator_cert_chain', PASS, 'enrollment certificate is signed by the local CA', '', '', 'security')
         else:
             report.add(
                 'allocator_cert_chain', FAIL,
-                'allocator certificate is not signed by the local CA',
+                'enrollment certificate is not signed by the local CA',
                 err,
-                're-run the server installer to reissue the allocator server certificate under the existing CA. Do not rotate the CA.',
+                're-run the server installer to reissue the enrollment server certificate under the existing CA. Do not rotate the CA.',
                 'security',
             )
 
@@ -3234,18 +3234,18 @@ def check_server(report, paths, facts, skip_network):
         if missing:
             report.add(
                 'allocator_san', FAIL,
-                'allocator certificate SAN does not match configured public host',
+                'enrollment certificate SAN does not match configured public host',
                 'missing %s' % ', '.join(missing),
                 'Re-run the server installer. The existing CA should be preserved and only the server certificate reissued.',
                 'security',
             )
         else:
-            report.add('allocator_san', PASS, 'allocator certificate SAN covers the configured identities', '', '', 'security')
+            report.add('allocator_san', PASS, 'enrollment certificate SAN covers the configured identities', '', '', 'security')
 
     if not paths.is_file('/usr/local/lib/drlink/frp-port-allocator.py'):
-        report.add('allocator_python', FAIL, 'allocator Python is missing', '', 're-run the server installer', 'installation')
+        report.add('allocator_python', FAIL, 'enrollment Python is missing', '', 're-run the server installer', 'installation')
     else:
-        report.add('allocator_python', PASS, 'allocator Python is present', '', '', 'installation')
+        report.add('allocator_python', PASS, 'enrollment Python is present', '', '', 'installation')
 
     check_web_publishing(report, paths, cfg or {})
     frps_state = check_unit(report, facts, 'frps', 'frps_service', 'drlink-server.service')
@@ -3303,21 +3303,21 @@ def check_server(report, paths, facts, skip_network):
         if ca.is_file():
             net = https_healthz('https://127.0.0.1:%s/healthz' % listen, ca)
     if net is None:
-        report.add('allocator_health', NOT_TESTED, 'allocator HTTPS health was not tested', '', '', 'network')
+        report.add('allocator_health', NOT_TESTED, 'enrollment HTTPS health was not tested', '', '', 'network')
     elif net.get('ok'):
-        report.add('allocator_health', PASS, 'allocator GET /healthz succeeded', net.get('detail') or '', '', 'network')
+        report.add('allocator_health', PASS, 'enrollment GET /healthz succeeded', net.get('detail') or '', '', 'network')
     else:
         # The Server asks itself over loopback: no network in between can be the reason.
         cls = net.get('error_class') or 'unreachable'
         rec = 'inspect drlink-allocator.service; doctor does not restart it'
         if cls in ('UNKNOWN_CA', 'HOSTNAME_MISMATCH', 'EXPIRED_CERT'):
-            rec = 're-run the server installer to reissue the allocator certificate under the existing CA'
+            rec = 're-run the server installer to reissue the enrollment certificate under the existing CA'
         elif cls == 'TLS_RESET':
             rec = (
                 'TCP connected but TLS was reset. Some enterprise firewalls reset TLS on '
                 'non-standard ports. Use Enterprise single-443 mode; do not downgrade to HTTP.'
             )
-        report.add('allocator_health', FAIL, 'allocator HTTPS health check failed (%s)' % cls, net.get('detail') or '', rec, 'network')
+        report.add('allocator_health', FAIL, 'enrollment HTTPS health check failed (%s)' % cls, net.get('detail') or '', rec, 'network')
 
     if cfg and server_config_ports(cfg).get('deployment_mode') == 'single443':
         ports = server_config_ports(cfg)
@@ -3344,7 +3344,7 @@ def check_server(report, paths, facts, skip_network):
             rec = 'inspect drlink-frontend.service and frontend.conf; doctor does not restart it'
             if alloc_ok:
                 rec = (
-                    'allocator backend /healthz succeeded but the public frontend proxy failed. '
+                    'enrollment backend /healthz succeeded but the public frontend proxy failed. '
                     'Agents cannot use TCP/443. Re-run the server installer; do not disable proxy_ssl_verify.'
                 )
             report.add(
@@ -3362,7 +3362,7 @@ def check_server(report, paths, facts, skip_network):
             rec = 'inspect drlink-frontend.service; a 502 HTML body is not a CA'
             if alloc_ok:
                 rec = (
-                    'allocator backend is healthy but frontend GET /ca.crt failed. '
+                    'enrollment backend is healthy but frontend GET /ca.crt failed. '
                     'A 502 HTML body must not be treated as the project CA. Re-run the server installer.'
                 )
             body = fe_ca.get('body')
@@ -3782,7 +3782,7 @@ def check_client(report, paths, facts, skip_network):
                        'every certificate in this file is trusted',
                        'compare the fingerprint with the Server, then run sudo drlink system update product, which keeps only that certificate', 'security')
         else:
-            report.add('client_ca', info.get('status') or PASS, 'Allocator CA — %s' % info.get('message'), '', '', 'security')
+            report.add('client_ca', info.get('status') or PASS, 'Enrollment CA — %s' % info.get('message'), '', '', 'security')
             ca_ok = info.get('status') != FAIL
 
     toml_path = '/etc/frp/frpc.toml'
@@ -3992,9 +3992,9 @@ def check_client(report, paths, facts, skip_network):
     if not alloc_url:
         report.add('allocator_health', NOT_APPLICABLE, 'no enrollment URL configured', '', '', 'network')
     elif net is None:
-        report.add('allocator_health', NOT_TESTED, 'allocator HTTPS was not tested', '', '', 'network')
+        report.add('allocator_health', NOT_TESTED, 'enrollment HTTPS was not tested', '', '', 'network')
     elif net.get('ok'):
-        report.add('allocator_health', PASS, 'allocator GET /healthz succeeded with the trusted CA', net.get('detail') or '', '', 'network')
+        report.add('allocator_health', PASS, 'enrollment GET /healthz succeeded with the trusted CA', net.get('detail') or '', '', 'network')
         import drlink_mgmt_sync
         accepted = drlink_mgmt_sync.server_accepts_agent(paths.root or None) if ask_server else None
         if accepted:
@@ -4009,20 +4009,20 @@ def check_client(report, paths, facts, skip_network):
         if cls in ('UNKNOWN_CA', 'HOSTNAME_MISMATCH', 'EXPIRED_CERT'):
             rec = {
                 'UNKNOWN_CA': 'the stored CA of the Server (allocator-ca.crt) does not match the server; re-enroll or copy the server CA fingerprint',
-                'HOSTNAME_MISMATCH': 'allocator certificate hostname does not match the configured URL; re-run the server installer to reissue the server cert under the existing CA',
-                'EXPIRED_CERT': 'allocator certificate is expired; re-run the server installer to reissue under the existing CA',
+                'HOSTNAME_MISMATCH': 'enrollment certificate hostname does not match the configured URL; re-run the server installer to reissue the server cert under the existing CA',
+                'EXPIRED_CERT': 'enrollment certificate is expired; re-run the server installer to reissue under the existing CA',
             }.get(cls, '')
             report.add('allocator_health', FAIL, 'Link Server TLS validation failed (%s)' % cls, net.get('detail') or '', rec, 'network')
         elif cls in ('timeout', 'connection_refused', 'dns', 'unreachable'):
             report.add(
                 'allocator_health', WARN,
-                'allocator HTTPS is unreachable (%s)' % cls,
+                'enrollment HTTPS is unreachable (%s)' % cls,
                 net.get('detail') or '',
                 'this is a network/reachability issue, not necessarily a corrupt client-state',
                 'network',
             )
         else:
-            report.add('allocator_health', WARN, 'allocator HTTPS check failed (%s)' % cls, net.get('detail') or '', '', 'network')
+            report.add('allocator_health', WARN, 'enrollment HTTPS check failed (%s)' % cls, net.get('detail') or '', '', 'network')
 
     tcp = (facts.get('network') or {}).get('frp_tcp')
     if tcp is None and not skip_network and frp_host and frp_port:
@@ -4268,7 +4268,7 @@ def render_human(report, quiet=False, verbose=False):
                 'Installation / endpoints',
                 '------------------------',
                 'Link Control      : %s' % endpoints.get('frp_public'),
-                'Allocator         : %s' % endpoints.get('allocator'),
+                'Enrollment        : %s' % endpoints.get('allocator'),
                 '',
             ])
 

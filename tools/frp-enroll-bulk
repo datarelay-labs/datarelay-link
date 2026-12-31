@@ -116,7 +116,7 @@ def main(argv=None):
     bootstrap = Path(server_cfg['bootstrap_dir'])
     allocator = create.load_allocator()
     if allocator is None:
-        raise SystemExit('ERROR: allocator module is missing')
+        raise SystemExit('ERROR: enrollment module is missing')
 
     rows = []
     if args.count is not None:

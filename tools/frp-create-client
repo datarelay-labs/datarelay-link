@@ -1081,7 +1081,7 @@ def main(argv=None):
 
     reject_control_chars('--note', a.note)
     reject_control_chars('--client-name', a.client_name)
-    reject_control_chars('allocator public URL', allocator)
+    reject_control_chars('enrollment public URL', allocator)
     reject_control_chars(installer_label, installer)
     client_name = str(a.client_name or '').strip()
     note = str(a.note or '')
@@ -1125,7 +1125,7 @@ def main(argv=None):
 
     alloc_mod = load_allocator()
     if alloc_mod is None:
-        fail('allocator module is missing')
+        fail('enrollment module is missing')
     issuance_cfg = remapped_server_cfg(cfg)
     issuance_cfg['windows_client_installer_url' if platform == 'windows' else 'client_installer_url'] = installer
 

@@ -475,7 +475,7 @@ resolve_server_settings >/dev/null
 frp_print_nat_summary >"$WORKDIR/s443-fw.out"
 grep -q 'TCP/443' "$WORKDIR/s443-fw.out" || fail "single443 firewall 443"
 grep -q '6000-6098' "$WORKDIR/s443-fw.out" || fail "single443 firewall services"
-grep -qi 'Do not expose the allocator backend' "$WORKDIR/s443-fw.out" || fail "single443 backend warning"
+grep -qi 'Do not expose the backend of enrollment and management' "$WORKDIR/s443-fw.out" || fail "single443 backend warning"
 if grep -E 'Public inbound:.*6099' "$WORKDIR/s443-fw.out"; then
   fail "single443 summary published allocator 6099"
 fi

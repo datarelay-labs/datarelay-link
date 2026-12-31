@@ -3276,9 +3276,9 @@ if raw or 'REGISTRY_IDS' not in os.environ:
     try:
         payload = json.loads(raw)
     except Exception:
-        fail('allocator returned a malformed reconcile response', 'INVALID_RESPONSE')
+        fail('the Link Server returned a malformed reconcile response', 'INVALID_RESPONSE')
     if not isinstance(payload, dict):
-        fail('allocator returned a malformed reconcile response', 'INVALID_RESPONSE')
+        fail('the Link Server returned a malformed reconcile response', 'INVALID_RESPONSE')
     if payload.get('error'):
         fail('the Link Server rejected the reconcile request: %s' % payload.get('error'), 'INVALID_RESPONSE')
     secret = os.environ.get('MGMT_MAC_KEY') or ''
@@ -3290,7 +3290,7 @@ if raw or 'REGISTRY_IDS' not in os.environ:
     if not received or not hmac.compare_digest(str(received), expected):
         fail('the HMAC verification of the answer of the Link Server failed', 'HMAC_VERIFICATION_FAILED')
     if 'registry_service_ids' not in payload:
-        fail('allocator returned a malformed reconcile response', 'INVALID_RESPONSE')
+        fail('the Link Server returned a malformed reconcile response', 'INVALID_RESPONSE')
     ids = set(str(x) for x in (payload.get('registry_service_ids') or []))
 else:
     try:
@@ -3357,7 +3357,7 @@ frp_client_reconcile_released_services() {
 
   if [[ "${FRP_CLIENT_HOOK_RECONCILE_UNREACHABLE:-}" == "1" ]]; then
     FRP_RECONCILE_STATUS=FAILURE
-    frp_client_reconcile_fail ALLOCATOR_UNREACHABLE "allocator unreachable"
+    frp_client_reconcile_fail ALLOCATOR_UNREACHABLE "the Link Server is unreachable"
     return 1
   fi
   if [[ "${FRP_CLIENT_HOOK_RECONCILE_HMAC:-}" == "1" ]]; then
@@ -3367,7 +3367,7 @@ frp_client_reconcile_released_services() {
   fi
   if [[ "${FRP_CLIENT_HOOK_RECONCILE_MALFORMED:-}" == "1" ]]; then
     FRP_RECONCILE_STATUS=FAILURE
-    frp_client_reconcile_fail INVALID_RESPONSE "allocator returned a malformed reconcile response"
+    frp_client_reconcile_fail INVALID_RESPONSE "the Link Server returned a malformed reconcile response"
     return 1
   fi
   if [[ "${FRP_CLIENT_HOOK_RECONCILE_STATE:-}" == "1" ]]; then
@@ -3485,7 +3485,7 @@ PY
     "$allocator_url" 2>"$curl_err")"; then
     rm -f "$curl_err"
     FRP_RECONCILE_STATUS=FAILURE
-    frp_client_reconcile_fail ALLOCATOR_UNREACHABLE "allocator unreachable"
+    frp_client_reconcile_fail ALLOCATOR_UNREACHABLE "the Link Server is unreachable"
     return 1
   fi
   rm -f "$curl_err"
@@ -3624,7 +3624,7 @@ from urllib.parse import urlsplit, urlunsplit
 import sys
 p = urlsplit(sys.argv[1])
 if p.scheme != 'https' or not p.netloc or p.path.rstrip('/') != '/enroll' or p.query or p.fragment:
-    raise SystemExit('ERROR: invalid allocator compensation endpoint')
+    raise SystemExit('ERROR: invalid compensation endpoint of the Link Server')
 print(urlunsplit((p.scheme, p.netloc, '/enroll/compensate', '', '')))
 PYCOMPURL
 )" || return 1
@@ -3811,7 +3811,7 @@ if not received or not hmac.compare_digest(received,expected):
     raise SystemExit('ERROR: the HMAC verification of the answer of the Link Server failed')
 if os.environ['RECOVERY_MODE'] == '4':
     if not isinstance(d.get('registry_service_ids'), list):
-        raise SystemExit('ERROR: allocator returned a malformed reconcile response')
+        raise SystemExit('ERROR: the Link Server returned a malformed reconcile response')
     raise SystemExit(0)
 if os.environ['RECOVERY_MODE'] == '1':
     common = (d.get('operation_id') == os.environ.get('FRP_CLIENT_OPERATION_ID')
@@ -3861,9 +3861,9 @@ if authority is not None or os.environ['RECOVERY_MODE'] == '2':
             or d.get('request_nonce') != os.environ['RECOVERY_NONCE']):
         raise SystemExit('ERROR: RECOVERY_REQUIRED: invalid Server authority receipt')
 if 'ssh_port' in d or 'https_port' in d:
-    raise SystemExit('ERROR: allocator returned a legacy SSH/HTTPS response')
+    raise SystemExit('ERROR: the Link Server returned a legacy SSH/HTTPS response')
 if 'token_ciphertext' in d or 'mgmt_mac_key' in d or d.get('token'):
-    raise SystemExit('ERROR: allocator returned unexpected secret material')
+    raise SystemExit('ERROR: the Link Server returned unexpected secret material')
 services=d.get('services')
 if not isinstance(services, list):
     raise SystemExit('ERROR: the answer of the Link Server is missing services')
@@ -3936,10 +3936,10 @@ secret=os.environ['ENROLL_SECRET']
 try:
     d=json.loads(os.environ['RESPONSE'])
 except (json.JSONDecodeError, TypeError):
-    print('ERROR: allocator returned a malformed enrollment response', file=sys.stderr)
+    print('ERROR: the Link Server returned a malformed enrollment response', file=sys.stderr)
     raise SystemExit(1)
 if not isinstance(d, dict):
-    print('ERROR: allocator returned an invalid enrollment response', file=sys.stderr)
+    print('ERROR: the Link Server returned an invalid enrollment response', file=sys.stderr)
     raise SystemExit(1)
 if d.get('error'):
     print(f"ERROR: the Link Server rejected enrollment: {d.get('error')}", file=sys.stderr)
@@ -3955,9 +3955,9 @@ expected=hmac.new(secret.encode(),canonical.encode(),hashlib.sha256).hexdigest()
 if not received or not hmac.compare_digest(received,expected):
     raise SystemExit('ERROR: the HMAC verification of the answer of the Link Server failed')
 if 'ssh_port' in d or 'https_port' in d:
-    raise SystemExit('ERROR: allocator returned a legacy SSH/HTTPS response')
+    raise SystemExit('ERROR: the Link Server returned a legacy SSH/HTTPS response')
 if 'mgmt_mac_key' in d:
-    raise SystemExit('ERROR: allocator returned unexpected secret material')
+    raise SystemExit('ERROR: the Link Server returned unexpected secret material')
 services=d.get('services')
 if not isinstance(services, list):
     raise SystemExit('ERROR: the answer of the Link Server is missing services')

@@ -1102,7 +1102,7 @@ def post_restore_reconcile(
     Restore intentionally purges non-authoritative projections (including the
     allocator client-inventory). Policy artifacts and the inventory projection
     must both be regenerated from the restored SQLite control DB before service
-    restart/health gates run; otherwise allocator /healthz stays 503 and both
+    restart/health gates run; otherwise enrollment /healthz stays 503 and both
     restore and automatic rollback fail closed into RECOVERY_REQUIRED.
 
     Management-auth identity fields are not stored in SQLite. When
@@ -1584,7 +1584,7 @@ def verify_restored_control_state(
         ).read()
         return True
 
-    _wait_until_ready(allocator_healthy, "allocator /healthz failed")
+    _wait_until_ready(allocator_healthy, "enrollment /healthz failed")
 
     def access_plugin_healthy() -> bool:
         addr = str(config.get("access_plugin_addr") or "127.0.0.1:6101").strip() or "127.0.0.1:6101"

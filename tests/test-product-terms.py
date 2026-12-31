@@ -17,6 +17,10 @@ ALLOWED = {
     r"hard-codes the websocket path|FRP 0\.72\.1 constant": "a constant of the engine",
 }
 
+# The process for enrollment and management is a service of the Link Server; its name is not a word for operators.
+SERVICE = re.compile(r"(?<![\w/.${-])[Aa]llocator(?= (?:certificate|server certificate|private key|cert|CA|Python|HTTPS|GET|backend|public"
+                     r"|and|or|to|PKI is|%s private|URL must|health|module|returned|unreachable|/healthz)\b)|^Allocator +: ")
+
 
 def python_strings(path):
     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -69,11 +73,18 @@ class ProductTerms(unittest.TestCase):
         self.assertGreater(scanned, 60, "the scan reached the product")
         self.assertEqual(wrong, [], "\n".join(wrong))
 
+    def test_the_name_of_the_service_for_enrollment_is_not_a_word_for_operators(self):
+        for old in ("ERROR: allocator returned a malformed response", "Allocator CA: kept", "Allocator         : %s", "Do not downgrade the allocator to HTTP"):
+            self.assertRegex(old, SERVICE)
+        wrong = ["%s:%d: %s" % (name, number, line.strip()[:150]) for name, lines in shipped() if name != "server/frp-port-allocator.py"   # its own log
+                 for number, line in lines if SERVICE.search(line)]
+        self.assertEqual(wrong, [], "\n".join(wrong))
+
     def test_the_exceptions_are_written_down_for_operators(self):
         text = (ROOT / "docs/CLI_REFERENCE.md").read_text(encoding="utf-8")
         section = text.split("## Product terms", 1)[1].split("\n## ", 1)[0]
         for word in ("DataRelay Link", "Link Server", "Link Agent", "Link Control", "Relay Engine", "Relay Engine (FRP): 0.72.1",
-                     "frps", "frpc", "/etc/frp", "FRP_", "licence"):
+                     "frps", "frpc", "/etc/frp", "FRP_", "licence", "drlink-allocator"):
             self.assertIn(word, section)
 
     def test_help_and_catalog_agree(self):

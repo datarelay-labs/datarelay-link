@@ -233,7 +233,7 @@ Review shows what changes with Apply; `set remote-access` changes it at any time
 
 Names that differ only in letter case are the same name. `set` with an existing name in another letter case changes nothing and shows the stored name.
 
-Bare named `set` enters Guided Create/Edit. A complete one-shot form skips the Wizard. Bootstrap hostname inherits public hostname and retains the allocator HTTPS port unless explicitly configured; if both are unset, use the allocator HTTPS authority. Linux/macOS and Windows installer sources are automatic qualified Server-local artifacts; previous installer URL overrides are ignored. Server settings remain action-first under `set server ...` / `unset server ...`; the guided menu places the same settings under System → Server Settings.
+Bare named `set` enters Guided Create/Edit. A complete one-shot form skips the Wizard. Bootstrap hostname inherits public hostname and retains the enrollment HTTPS port unless explicitly configured; if both are unset, use the enrollment HTTPS authority. Linux/macOS and Windows installer sources are automatic qualified Server-local artifacts; previous installer URL overrides are ignored. Server settings remain action-first under `set server ...` / `unset server ...`; the guided menu places the same settings under System → Server Settings.
 
 Examples:
 
@@ -1051,6 +1051,10 @@ FRP stays visible only here:
   configuration files and own log lines, names of units and tools that begin with `frp`, and variables `FRP_...`;
 - the licence, the SBOM and the names of the official archives, such as `frp_0.72.1_linux_amd64.tar.gz`;
 - identifiers in JSON output, such as the diagnostics check `frp_version`. The text output shows `relay_engine_version`.
+
+The Server process for enrollment and management is installed as the service `drlink-allocator`. This name appears only as
+the name of the service, in its own log, in the name of the CA file `allocator-ca.crt` and in the subject of the certificate
+that it uses, because existing installations are recognized by them. Everything else says enrollment, or Link Server.
 
 ## 18. Obsolete intermediate grammar
 

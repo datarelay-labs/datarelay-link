@@ -3228,7 +3228,7 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
                 released = allocator.release_remote_service_endpoint(machine_id, name)
             except Exception as exc:
                 raise MgmtSyncError(
-                    "Remote Service endpoint release was not confirmed by the Server allocator. "
+                    "Remote Service endpoint release was not confirmed by the Link Server. "
                     "Server publication was not deleted. Inspect diagnostics before retrying."
                 ) from exc
             expected_port = int(pub["public_port"]) if pub["public_port"] is not None else None
@@ -3243,7 +3243,7 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
                                        not pub["enabled"] and returned_port is None)
             if returned_port != expected_port and not absent_disabled_cleanup:
                 raise MgmtSyncError(
-                    "Server allocator release did not match the published Remote Service port. "
+                    "The released port did not match the published Remote Service port. "
                     "Server publication was not deleted; check endpoint ownership."
                 )
         from drlink_web_publication import complete_move
