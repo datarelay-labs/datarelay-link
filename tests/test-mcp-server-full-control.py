@@ -1096,6 +1096,7 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="uei-agent-operator-") as agent:
             path=Path(agent)/"etc/frp/client-state.json";path.parent.mkdir(parents=True)
             path.write_text(json.dumps({"machine_id":"fixture-local-agent","services":{}}));path.chmod(0o600)
+            path.with_name("client-identity.pub").write_text("fixture enrollment")
             plane=ControlPlane(agent)
             try:
                 self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"1"]),"configure"),0)
