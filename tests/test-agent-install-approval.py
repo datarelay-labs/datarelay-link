@@ -120,9 +120,9 @@ class TheQuestionComesAfterTheInstallation(unittest.TestCase):
         self.assertEqual((status, "ASKED" in shown), (1, False), shown)
 
     def test_the_installation_itself_holds_no_question_about_the_account(self):
-        done = subprocess.run(["bash", "-c", ". ./install-client.sh; declare -f frp_client_main print_agent_state"], cwd=ROOT,
+        done = subprocess.run(["bash", "-c", ". ./install-client.sh; declare -f frp_client_main"], cwd=ROOT,
                               capture_output=True, text=True, timeout=60, env={**os.environ, "FRP_CLIENT_SOURCED": "1"})
-        self.assertIn("print_agent_state", done.stdout, done.stderr)
+        self.assertIn("frp_client_existing_install_message", done.stdout, done.stderr)
         self.assertNotIn("offer_local_execution", done.stdout)
         self.assertNotIn("DRLINK_EXECUTION_STEP=install", done.stdout)
 
