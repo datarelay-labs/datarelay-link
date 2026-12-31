@@ -748,7 +748,7 @@ function Invoke-FrpEnroll {
     $canonical = Get-FrpCanonicalJson -Object $copy
     $expected = Get-FrpHmacHex -Secret $EnrollmentSecret -Message $canonical
     if (-not $received -or -not (Test-FrpFixedTimeEquals -Left $received -Right $expected -IgnoreCase)) {
-        throw 'ERROR: the answer of the Link Server HMAC verification failed'
+        throw 'ERROR: the HMAC verification of the answer of the Link Server failed'
     }
     if (-not $data.token_ciphertext) {
         throw 'ERROR: the answer of the Link Server is missing token_ciphertext'

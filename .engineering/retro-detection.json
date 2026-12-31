@@ -935,6 +935,81 @@
      "SoftwareRollbackTest.test_a_return_to_a_release_that_reads_the_policy_otherwise_says_what_remote_access_becomes"
     ]
    }
+  },
+  {
+   "id": "UAT-10-port-in-use",
+   "class": "C1",
+   "fix": "c71b88f5",
+   "tests": [
+    "tests/test-install-deployment-mode.py"
+   ],
+   "expect": "FAIL: DeploymentMode.test_without_a_terminal_the_installation_stops_before_it_changes_anything",
+   "note": "A new Server says who uses a Port before it changes anything",
+   "selectors": {
+    "tests/test-install-deployment-mode.py": [
+     "DeploymentMode.test_without_a_terminal_the_installation_stops_before_it_changes_anything"
+    ]
+   }
+  },
+  {
+   "id": "UAT-10-terms",
+   "class": "C1",
+   "fix": "c71b88f5",
+   "tests": [
+    "tests/test-product-terms.py"
+   ],
+   "expect": "FAIL: ProductTerms.test_no_message_help_or_example_says_frp_for_a_part_of_the_product",
+   "note": "Messages use the names of the product",
+   "selectors": {
+    "tests/test-product-terms.py": [
+     "ProductTerms.test_no_message_help_or_example_says_frp_for_a_part_of_the_product"
+    ]
+   }
+  },
+  {
+   "id": "UAT-10-earlier-command",
+   "class": "C1",
+   "fix": "c71b88f5",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: Enrollment.test_a_host_with_an_unused_command_can_get_a_new_one_in_its_place",
+   "note": "An unused enrollment command can be issued again",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "Enrollment.test_a_host_with_an_unused_command_can_get_a_new_one_in_its_place"
+    ]
+   }
+  },
+  {
+   "id": "UAT-10-one-ca",
+   "class": "C1",
+   "fix": "c71b88f5",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: Enrollment.test_a_ca_is_stored_once_and_every_later_service_uses_it_without_a_question",
+   "note": "A CA is stored once and used for new services",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "Enrollment.test_a_ca_is_stored_once_and_every_later_service_uses_it_without_a_question"
+    ]
+   }
+  },
+  {
+   "id": "UAT-10-access-scope",
+   "class": "C1",
+   "fix": "c71b88f5",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: WhoMayConnect.test_everyone_is_chosen_shown_and_stored_with_apply",
+   "note": "The Review shows what the answer changes",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "WhoMayConnect.test_everyone_is_chosen_shown_and_stored_with_apply"
+    ]
+   }
   }
  ]
 }

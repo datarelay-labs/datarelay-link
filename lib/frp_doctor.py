@@ -2995,7 +2995,7 @@ def check_server(report, paths, facts, skip_network):
             if ports['port_start'] and ports['port_end'] and ports['port_start'] > ports['port_end']:
                 issues.append('port_start > port_end')
             if ports['frp_listen'] and ports['alloc_listen'] and ports['frp_listen'] == ports['alloc_listen']:
-                issues.append('Link Control listen port equals allocator listen port')
+                issues.append('Link Control and enrollment and management have the same listen port')
             url = ports.get('allocator_url') or ''
             if url and not url.lower().startswith('https://'):
                 issues.append('allocator_public_url is not HTTPS')

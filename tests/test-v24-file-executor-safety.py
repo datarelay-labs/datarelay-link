@@ -189,7 +189,7 @@ class AgentFileExecutorTests(_TempTree):
         target = self.scope / "bad.bin"
         with self.assertRaises(ControlPlaneError):
             agent.execute_local("write_file",
-                                {"path": str(target), "content": "(FRP)not base64(FRP)",
+                                {"path": str(target), "content": "@@not base64@@",
                                  "encoding": "base64"},
                                 patterns=self.patterns(), timeout=None)
         self.assertFalse(target.exists())

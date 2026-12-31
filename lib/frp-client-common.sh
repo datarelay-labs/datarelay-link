@@ -3288,7 +3288,7 @@ if raw or 'REGISTRY_IDS' not in os.environ:
     canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     expected = hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
     if not received or not hmac.compare_digest(str(received), expected):
-        fail('allocator response HMAC verification failed', 'HMAC_VERIFICATION_FAILED')
+        fail('the HMAC verification of the answer of the Link Server failed', 'HMAC_VERIFICATION_FAILED')
     if 'registry_service_ids' not in payload:
         fail('allocator returned a malformed reconcile response', 'INVALID_RESPONSE')
     ids = set(str(x) for x in (payload.get('registry_service_ids') or []))
@@ -3362,7 +3362,7 @@ frp_client_reconcile_released_services() {
   fi
   if [[ "${FRP_CLIENT_HOOK_RECONCILE_HMAC:-}" == "1" ]]; then
     FRP_RECONCILE_STATUS=FAILURE
-    frp_client_reconcile_fail HMAC_VERIFICATION_FAILED "allocator response HMAC verification failed"
+    frp_client_reconcile_fail HMAC_VERIFICATION_FAILED "the HMAC verification of the answer of the Link Server failed"
     return 1
   fi
   if [[ "${FRP_CLIENT_HOOK_RECONCILE_MALFORMED:-}" == "1" ]]; then
@@ -3808,7 +3808,7 @@ received=d.pop('response_hmac',None)
 canonical=json.dumps(d,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 expected=hmac.new(secret.encode(),canonical.encode(),hashlib.sha256).hexdigest()
 if not received or not hmac.compare_digest(received,expected):
-    raise SystemExit('ERROR: the answer of the Link Server HMAC verification failed')
+    raise SystemExit('ERROR: the HMAC verification of the answer of the Link Server failed')
 if os.environ['RECOVERY_MODE'] == '4':
     if not isinstance(d.get('registry_service_ids'), list):
         raise SystemExit('ERROR: allocator returned a malformed reconcile response')
@@ -3953,7 +3953,7 @@ received=d.pop('response_hmac',None)
 canonical=json.dumps(d,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 expected=hmac.new(secret.encode(),canonical.encode(),hashlib.sha256).hexdigest()
 if not received or not hmac.compare_digest(received,expected):
-    raise SystemExit('ERROR: the answer of the Link Server HMAC verification failed')
+    raise SystemExit('ERROR: the HMAC verification of the answer of the Link Server failed')
 if 'ssh_port' in d or 'https_port' in d:
     raise SystemExit('ERROR: allocator returned a legacy SSH/HTTPS response')
 if 'mgmt_mac_key' in d:

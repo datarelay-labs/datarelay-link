@@ -373,7 +373,7 @@ class DoctorPresentationTests(unittest.TestCase):
 
         text = doctor.render_human(R())
         self.assertIn("client_state_permissions", text)
-        self.assertIn("frp_control_reachability", text)
+        self.assertIn("link_control_reachability", text)
         self.assertNotIn("client_state_permi ", text)
         self.assertIn("Data Relay Link : 2.4.0-dev+gc2d1792", text)
         self.assertIn("Bundle SHA256   : not applicable", text)

@@ -971,12 +971,12 @@ frp_wait_allocator_ready() {
     fi
     now="$(date +%s)"
     if (( now - start >= timeout )); then
-      echo "ERROR: enrollment and management HTTPS did not become ready within ${timeout} seconds" >&2
+      echo "ERROR: the HTTPS service of the Link Server did not become ready within ${timeout} seconds" >&2
       frp_print_unit_diagnostics drlink-allocator
       return 1
     fi
     if [[ "$announced" == "0" ]]; then
-      echo "Waiting for enrollment and management HTTPS on ${url} ..."
+      echo "Waiting for the HTTPS service of the Link Server on ${url} ..."
       announced=1
     fi
     frp_server_sleep "$interval"

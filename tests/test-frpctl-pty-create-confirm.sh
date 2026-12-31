@@ -125,7 +125,7 @@ def run_session(answers_after_confirm, label):
     send(b"set enrollment zero-touch\n")
     steps = [
         (b"Platform", b"1\n"),
-        (b"Managed Host name:", b"pty-confirm\n"),
+        (b"Managed Host name:", b"pty-%s\n" % label.encode()),
         (b"Description", b"\n"),
         # A refused address is asked again at once, not after every other question.
         (b"Customer proxy URL", b"http://user:word@proxy.example:3128\n"),
