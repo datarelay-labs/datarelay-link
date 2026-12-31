@@ -320,7 +320,7 @@ class RuntimeApplyRemoveTests(unittest.TestCase):
 
         result = runtime.apply_agent_runtime(self.plane, root=self.tmp)
         self.assertFalse(result["ok"], result)
-        self.assertIn("allocator CA", result["error"])
+        self.assertIn("CA of the Link Server", result["error"])
         self.assertEqual((frp / "frpc.toml").read_text(encoding="utf-8"), existing)
 
     def test_successful_full_apply_refreshes_all_included_verification(self):

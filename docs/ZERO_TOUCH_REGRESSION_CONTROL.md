@@ -61,7 +61,7 @@ Select OS and enrollment profile on the Server, then privately send the generate
 
 - Clean Linux, macOS, Windows: one exact OS template, same for public/private HTTPS, no extra customer-supplied arguments. Numeric IP or FQDN; validate the allowed fields and exact invocation.
 - Same entry command can be retried after interruption; success requires actual installed identity, authenticated enrollment and working service, not a shell exit code alone. Server-side lookup, capacity, collisions, expiry and concurrent redemption are tested.
-- Actual OS runs, installer integrity, automatic first-claim enrollment, signed service routing and external E2E remain required. The first download is not authenticated; by owner decision of 2026-12-31 this known risk is accepted for the command, and it must stay described here and in SECURITY.md. No network attack detection feature is in scope.
+- Actual OS runs, installer integrity, automatic first-claim enrollment, signed service routing and external E2E remain required. The first download is not authenticated and runs as root. This is a security qualification failure; the owner accepted it for this command on 2026-12-31. It must stay described here and in SECURITY.md and is never reported as PASS. No network attack detection feature is in scope.
 
 ## Historical Agent self-target recovery contract
 
