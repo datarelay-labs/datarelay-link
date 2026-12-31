@@ -154,16 +154,63 @@ collect_services() {
   collect_services_interactive || return 1
 }
 
-offer_local_execution() {
-  # AI commands run as an account that the administrator of this host approves.
-  # Asked once, at a terminal; an update or a restart never asks again.
-  local tool
+# AI commands run as an account that the administrator of this host approves. That is a decision of
+# its own: an enrollment is complete without it, and nothing of the installation waits for the answer.
+# Only an installation that a person runs at a terminal with an Enrollment Code offers it, as before.
+# A Zero-Touch command never asks: its standard input is the script, and sudo-rs (Ubuntu 26.04)
+# leaves the processes below such a command stopped when they read from the terminal.
+frp_client_offers_execution() {
   [[ "$OSTYPE" == linux* && "${FRP_SKIP_EXECUTION_SETUP:-}" != "1" && "${FRP_SKIP_SYSTEMD:-}" != "1" \
-     && -z "${FRP_CLIENT_TEST_ROOT:-}" ]] || return 0
+     && -z "${FRP_CLIENT_TEST_ROOT:-}" ]] || return 1
+  ! frp_zero_touch_active && [[ -t 0 ]] && { : </dev/tty >/dev/tty; } 2>/dev/null
+}
+
+# Called after the installation has ended and its lock is free.
+offer_local_execution() {
+  local tool
   tool="$(frp_client_path /usr/local/bin/drlink)"
-  [[ -x "$tool" ]] && { : </dev/tty >/dev/tty; } 2>/dev/null || return 0
+  [[ -x "$tool" ]] || return 0
   DRLINK_EXECUTION_STEP=install "$tool" system execution </dev/tty >/dev/tty 2>&1 \
     || echo "The approval for AI commands is not finished. Run: sudo drlink system execution"
+}
+
+# What is true now, from the same commands that an operator uses. Nothing here reads the terminal.
+print_agent_state() {
+  local tool line="" approval="" accounts="" until=$((SECONDS + 30)) asks_next="${_DRLINK_EXECUTION_STEP_FOLLOWS:-}"
+  echo "Agent installation: Complete"
+  tool="$(frp_client_path /usr/local/bin/drlink)"
+  if [[ "${FRP_SKIP_SYSTEMD:-}" == "1" || -n "${FRP_CLIENT_TEST_ROOT:-}" || ! -x "$tool" ]]; then
+    echo "Registration: Complete"
+    return 0
+  fi
+  # The services have just been started; the first contact takes a few seconds.
+  while :; do
+    line="$("$tool" show status </dev/null 2>/dev/null | sed -n 's/^Server  *: //p' | head -n 1 || true)"
+    case "$line" in Connected|"Management connected"*|Refused*) break ;; esac
+    (( SECONDS < until )) || break
+    sleep 2
+  done
+  case "$line" in
+    Connected|"Management connected"*) echo "Registration: Connected" ;;
+    *) echo "Registration: Complete, not connected yet (${line:-no answer}). Check it: sudo drlink show status" ;;
+  esac
+  if frp_is_darwin; then
+    echo "AI execution: Not available on macOS in this version"
+    return 0
+  fi
+  approval="$("$tool" system execution status </dev/null 2>/dev/null || true)"
+  accounts="$(sed -n 's/^Default: .*; Accounts: //p' <<<"$approval" | head -n 1)"
+  case "$(sed -n 's/^Current approval: //p' <<<"$approval" | head -n 1)" in
+    approved) echo "AI execution: Approved (${accounts})"; return 0 ;;
+    "approved, but refused now") echo "AI execution: Approved earlier (${accounts}), refused now because the account changed" ;;
+    withdrawn) echo "AI execution: Not approved (withdrawn)" ;;
+    "not configured") echo "AI execution: Not approved" ;;
+    *) echo "AI execution: Unknown. Check it: sudo drlink system execution status"; return 0 ;;
+  esac
+  [[ "$asks_next" != "1" ]] || return 0
+  echo
+  echo "To allow AI commands on this host:"
+  echo "  sudo drlink system execution"
 }
 
 print_complete() {
@@ -214,7 +261,6 @@ elif not services:
 else:
     print('Enrollment finished. Review Remote Service status with:')
     print('  sudo drlink show remote-services')
-print('You can close this terminal.')
 print()
 for item in web:
     if item.get('error'):
@@ -1268,8 +1314,9 @@ frp_client_main() {
   # that it is never replayed against a future, unrelated Enrollment Code.
   frp_pending_enroll_clear
 
-  offer_local_execution
   print_complete "$FRP_SERVER" "$SERVICES_FILE" "${FRP_PUBLIC_HOSTNAME:-}" "$ENROLL_META_FILE"
+  print_agent_state
+  _DRLINK_ENROLLED_NOW=1
   if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" != "1" ]]; then
     _frp_client_enroll_tmp_cleanup
   fi
@@ -1363,10 +1410,20 @@ if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" == "1" ]]; then
       exit 1
     fi
     export _DRLINK_INSTALL_LOCK_HELD=1
+    if frp_client_offers_execution; then
+      export _DRLINK_EXECUTION_STEP_FOLLOWS=1
+    fi
     if flock -n -o -E 75 "$install_lock" "$BASH" "${_FRP_INSTALL_CLIENT_DIR}/install-client.sh"; then
       exit 0
     else
       rc=$?
+      if [[ "$rc" == 76 && "${_DRLINK_EXECUTION_STEP_FOLLOWS:-}" == "1" ]]; then
+        # The enrollment is complete and the lock is free: another installation or a removal can run
+        # while a person thinks about the answer. The approval checks the enrollment again before it is saved.
+        unset _DRLINK_INSTALL_LOCK_HELD _DRLINK_EXECUTION_STEP_FOLLOWS
+        offer_local_execution
+        exit 0
+      fi
       if [[ "$rc" == 75 ]]; then
         echo "ERROR: another Agent installation is in progress." >&2
         frp_emit_failure_class CLIENT_LOCK_BUSY
@@ -1376,5 +1433,10 @@ if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" == "1" ]]; then
     fi
   fi
   frp_client_main
-  exit $?
+  rc=$?
+  # 76 tells the process that holds the lock that this host was enrolled now; a repair is not.
+  if [[ "$rc" == 0 && "${_DRLINK_ENROLLED_NOW:-}" == "1" && "${_DRLINK_EXECUTION_STEP_FOLLOWS:-}" == "1" ]]; then
+    exit 76
+  fi
+  exit "$rc"
 fi

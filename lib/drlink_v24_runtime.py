@@ -269,8 +269,49 @@ def _write_agent_state_keeping_approval(path, data, *, text=None):
             _atomic_write_text(path, text)
 
 
-def persist_approved_agent_execution(root, profile, *, expected_generation):
+def agent_enrollment_token(root=None):
+    """Which enrollment this host has now. A removal and a new enrollment give another one,
+    although the host and its machine ID stay the same."""
+    import hashlib
+    path,_,machine = _read_protected_execution_state(root)
+    try:
+        key = path.with_name('client-identity.pub').read_bytes()
+    except OSError as exc:
+        raise ControlPlaneError('This Agent has no enrollment identity') from exc
+    return hashlib.sha256(machine.encode()+b'\0'+key).hexdigest()
+
+
+def _no_installation_running(root):
+    """Hold the lock of installations and removals for the moment of the write; never wait for one."""
+    import contextlib
+    from frp_control_locks import ExclusiveFileLock, LockTimeout
+    named = os.environ.get('DRLINK_HOST_ROLE_LOCK_FILE')
+    if not named and _base(root).absolute() != Path('/'):
+        return contextlib.nullcontext()
+    path = Path(named or '/run/drlink-host-role-install.lock')
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ControlPlaneError('Unsafe installation lock path')
+
+    @contextlib.contextmanager
+    def held():
+        lock = ExclusiveFileLock(path, timeout=0)
+        try:
+            lock.__enter__()
+        except LockTimeout as exc:
+            raise ControlPlaneError('An installation, update or removal is running on this host. Nothing was saved. '
+                                    'When it has ended: sudo drlink system execution') from exc
+        try:
+            yield
+        finally:
+            lock.__exit__(None, None, None)
+    return held()
+
+
+def persist_approved_agent_execution(root, profile, *, expected_generation, expected_enrollment=None):
     """Existing local configuration transaction; caller owns reviewed setup.
+
+    ``expected_enrollment`` is the agent_enrollment_token of the review: an answer
+    that was given for an enrollment that is gone is never saved for its successor.
 
     Do not call from a remote execution request. Missing approval and any
     uncertain replacement remain denied; retain unrelated service state.
@@ -280,11 +321,18 @@ def persist_approved_agent_execution(root, profile, *, expected_generation):
     from frp_control_locks import ExclusiveFileLock
     if os.geteuid()!=0:
         raise ControlPlaneError('Execution setup requires the local operator')
+    def still_the_reviewed_enrollment():
+        if expected_enrollment is not None and agent_enrollment_token(root)!=expected_enrollment:
+            raise ControlPlaneError('This host was enrolled again after the review. Nothing was saved. '
+                                    'Review it for the present enrollment: sudo drlink system execution')
     path,_,_ = _read_protected_execution_state(root)
-    with ExclusiveFileLock(path.with_name('client-software-upgrade.lock')), \
+    still_the_reviewed_enrollment()
+    with _no_installation_running(root), \
+         ExclusiveFileLock(path.with_name('client-software-upgrade.lock')), \
          ExclusiveFileLock(path.with_name('client-synchronize.lock')), \
          _execution_approval_lock(path):
         path,state,machine = _read_protected_execution_state(root)
+        still_the_reviewed_enrollment()
         current = _approved_agent_record(state,machine)
         original = json.dumps(state,sort_keys=True,separators=(',',':'))
         if (current['generation'] if current else None)!=expected_generation:

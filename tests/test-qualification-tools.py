@@ -208,6 +208,77 @@ PQ_AWS=ext; PROD_QUAL_AGENT_HOSTS=(agent ext); pq_allow_target() { :; }; pq_exte
         self.assertRegex(phase, r'if \[\[ .*"\$external_ok" -eq 0.*\]\]; then\n +pq_gate FIXED_TCP_REMOTE_SERVICE_REAL PASS')
 
 
+class FixedTcpPhaseTest(unittest.TestCase):
+    """The real phase with stand-in hosts: what did not run is not a finding, and a refusal counts only for its reason."""
+    HOSTS = r"""
+pq_note() { echo "$*" >> notes; }
+pq_gate() { echo "$1=$2" >> "$PROD_QUAL_GATES"; }
+pq_sample_server_resources() { :; }
+pq_external_source_is_proven() { echo "EXTERNAL_SOURCE PROVEN"; }
+pq_ssh_confirm_yes() { :; }
+pq_ssh() {
+  local host="$1" command="$2"
+  case "$command" in
+    *AGENT_SERVER_CONNECTION*) echo "AGENT_SERVER_CONNECTION=$CONNECTION"; [ "$CONNECTION" = Connected ];;
+    *"set service-object"*) echo "$OBJECT"; [ "$OBJECT" = saved ];;
+    *"' disabled"*) touch disabled;;
+    *"for try in"*) [ ! -e disabled ] && echo fixed-tcp-ok;;
+    *"service 'pq-fixed-target' enabled --yes"*) echo "$CROSS"; grep -q 'Changing TCP pool type' <<<"$CROSS";;
+    *"set remote-service 'pq-fixed-service' enabled"*) rm -f disabled; touch renewed;;
+    *"show remote-service 'pq-fixed-service'"*) port=6200; [ ! -e renewed ] || port=$PORT_AFTER
+      case "$command" in *"sed -n"*) echo $port;; *) echo "Endpoint: host.example:$port";; esac;;
+    *"show remote-service 'pq-normal-service'"*) printf 'Service: pq-normal-target\nEndpoint: host.example:6001\n';;
+    *"--max-time 4 "*) [ -e disabled ] && return "$CLOSED";;
+    *"grep -E 'pq-fixed-service"*) echo "$LEFT"; [ -z "$LEFT" ];;
+    "python3 -") echo "FIXED_TCP_SAMPLE_MS=1.0";;
+  esac
+}
+"""
+    GOOD = {"CONNECTION": "Connected", "OBJECT": "saved", "PORT_AFTER": "6200", "CLOSED": "7", "LEFT": "",
+            "CROSS": "ERROR: Changing TCP pool type requires deleting and recreating the Remote Service."}
+    PARTS = ("EXTERNAL_SOURCE", "POOL_SEPARATION", "DISABLE_REENABLE", "CROSS_POOL_REJECT")
+
+    def gates(self, **change):
+        text = EXTENDED.read_text()
+        functions = "\n".join(re.search(r"(?ms)^%s\(\) \{.*?^\}$(?=\n\n)" % name, text).group(0) for name in
+                              ("pq_fixed_step", "pq_fixed_agent_ready", "phase_fixed_tcp_remote_service"))
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(tmp + "/extended")
+            done = subprocess.run(["bash", "-c", "set -uo pipefail\nOUT=$PWD PROD_QUAL_GATES=$PWD/gates SERVER=srv "
+                                   "SERVER_IP=8.8.4.4 PQ_AWS=ext PQ_BASELINE=agent\n" + functions + self.HOSTS +
+                                   "phase_fixed_tcp_remote_service"], cwd=tmp, capture_output=True, text=True, timeout=60,
+                                  env={**os.environ, **self.GOOD, **change})
+            assert Path(tmp, "gates").exists(), done.stdout + done.stderr
+            rows = [line.split("=", 1) for line in Path(tmp, "gates").read_text().splitlines()]
+            self.notes = Path(tmp, "notes").read_text() + Path(tmp, "extended/fixed-tcp-remote-service.log").read_text()
+        return {name.removeprefix("FIXED_TCP_"): value for name, value in rows}, done.stderr
+
+    def test_everything_right_is_a_pass(self):
+        gates, errors = self.gates()
+        self.assertEqual({gates[name] for name in self.PARTS + ("PREPARATION", "REMOTE_SERVICE_REAL",
+                                                                "REMOTE_SERVICE_QUALIFICATION")}, {"PASS"}, (gates, errors))
+        self.assertIn("### create-fixed rc=0", self.notes)
+        self.assertIn("FIXED_TCP_ENDPOINT_RAW fixed=[Endpoint: host.example:6200]", self.notes)
+
+    def test_a_failed_preparation_fails_and_the_rest_did_not_run(self):
+        for change in ({"CONNECTION": "Disconnected"}, {"OBJECT": "ERROR: not a Server"}):
+            gates, errors = self.gates(**change)
+            self.assertEqual({gates[name] for name in self.PARTS}, {"NOT_RUN"}, (gates, errors))
+            self.assertEqual({gates[name] for name in ("PREPARATION", "REMOTE_SERVICE_REAL", "REMOTE_SERVICE_QUALIFICATION")},
+                             {"FAIL"}, gates)
+        self.assertIn("FIXED_TCP_STEP object-fixed rc=1 ERROR: not a Server", self.notes)
+
+    def test_each_part_fails_for_its_own_reason_and_fails_the_whole(self):
+        for part, change in {"CROSS_POOL_REJECT": {"CROSS": "ERROR: This command requires confirmation."},
+                             "DISABLE_REENABLE": {"CLOSED": "255"}}.items():
+            gates, errors = self.gates(**change)
+            self.assertEqual(gates.pop(part), "FAIL", (gates, errors))
+            self.assertEqual((gates["REMOTE_SERVICE_REAL"], gates["REMOTE_SERVICE_QUALIFICATION"]), ("FAIL", "FAIL"))
+            self.assertEqual({gates[name] for name in self.PARTS if name != part}, {"PASS"}, gates)
+        self.assertEqual(self.gates(PORT_AFTER="6201")[0]["DISABLE_REENABLE"], "FAIL")
+        self.assertEqual(self.gates(LEFT="pq-fixed-service")[0]["REMOTE_SERVICE_QUALIFICATION"], "FAIL")
+
+
 class FixedTcpTargetTest(unittest.TestCase):
     def test_stopping_an_old_target_does_not_end_the_shell_that_does_it(self):
         """The command line of the remote shell holds the whole command, so also what the pattern looks for."""

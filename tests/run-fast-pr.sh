@@ -212,6 +212,7 @@ python3 tests/test-repository-scans.py
 python3 tests/test-install-precautions.py
 python3 tests/test-install-deployment-mode.py
 python3 tests/test-product-terms.py
+python3 tests/test-agent-install-approval.py
 python3 tests/test-allocator-ca-single-certificate.py
 python3 tests/test-mcp-certificate-age.py
 python3 tests/test-agent-attempts.py

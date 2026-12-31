@@ -1821,11 +1821,52 @@ EOF
 # ---------------------------------------------------------------------------
 # Fixed TCP Egress qualification (v2.4 product capability)
 # ---------------------------------------------------------------------------
+# One command of the Fixed TCP phase, with its output and its own exit code in the evidence. A failure is named in the
+# summary as well, so that the first cause can be read without running anything again.
+pq_fixed_step() {
+  local name="$1" host="$2" command="$3" rc=0 out
+  out="$(mktemp)"
+  pq_ssh "$host" "$command" >"$out" 2>&1 </dev/null || rc=$?
+  { echo "### $name on $host"; cat "$out"; echo "### $name rc=$rc"; } >>"$evidence"
+  if [[ "$rc" -ne 0 ]]; then
+    pq_note "FIXED_TCP_STEP $name rc=$rc $(grep -E 'ERROR|curl:|refused|denied' "$out" | head -n1 | cut -c1-200)"
+  fi
+  rm -f "$out"
+  return "$rc"
+}
+
+# The Agent has ended its installation: it is connected, no installer runs, and neither lock stays held. The lock of
+# installations and the lock of synchronizations are different files; the owner of a held one is recorded.
+pq_fixed_agent_ready() {
+  pq_fixed_step agent-ready "$1" "sudo bash -s <<'AGENT'
+state='' held=''
+for try in \$(seq 1 20); do
+  held=''
+  for lock in /run/drlink-host-role-install.lock /etc/frp/client-synchronize.lock; do
+    [ -e \"\$lock\" ] || { echo \"LOCK \$lock absent\"; continue; }
+    if flock -n \"\$lock\" true; then echo \"LOCK \$lock free\"; continue; fi
+    held=yes
+    for owner in \$(awk -v i=\":\$(stat -c %i \"\$lock\")\\\$\" '\$6 ~ i {print \$5}' /proc/locks); do
+      echo \"LOCK \$lock HELD by \$(ps -o pid=,stat=,etime=,args= -p \"\$owner\")\"
+    done
+  done
+  state=\"\$(/usr/local/bin/drlink show status </dev/null 2>&1 | sed -n 's/^Server  *: //p' | head -n1)\"
+  echo \"AGENT_SERVER_CONNECTION=\$state\"
+  case \"\$state\" in Connected|'Management connected'*) [ -n \"\$held\" ] || break;; esac
+  sleep 3
+done
+echo \"INSTALLERS=\$(pgrep -fa '[i]nstall-client.sh' | cut -c1-120)\"
+[ -z \"\$held\" ] || { echo 'ERROR: a lock of the Agent stays held'; exit 1; }
+case \"\$state\" in Connected|'Management connected'*) exit 0;; esac
+echo \"ERROR: the Agent is not connected: \$state\"; exit 1
+AGENT"
+}
+
 phase_fixed_tcp_remote_service() {
   if [[ -z "$PQ_AWS" ]]; then
     pq_note "BLOCKED: fixed TCP external-source qualification needs an assigned independent external host"
     pq_gate FIXED_TCP_EXTERNAL_SOURCE BLOCKED
-    for gate in FIXED_TCP_REMOTE_SERVICE_REAL FIXED_TCP_POOL_SEPARATION FIXED_TCP_DISABLE_REENABLE FIXED_TCP_CROSS_POOL_REJECT FIXED_TCP_REMOTE_SERVICE_QUALIFICATION; do pq_gate "$gate" BLOCKED; done
+    for gate in FIXED_TCP_PREPARATION FIXED_TCP_REMOTE_SERVICE_REAL FIXED_TCP_POOL_SEPARATION FIXED_TCP_DISABLE_REENABLE FIXED_TCP_CROSS_POOL_REJECT FIXED_TCP_REMOTE_SERVICE_QUALIFICATION; do pq_gate "$gate" BLOCKED; done
     return 1
   fi
   pq_note "==== FIXED_TCP_REMOTE_SERVICE ===="
@@ -1844,25 +1885,38 @@ phase_fixed_tcp_remote_service() {
 
   # Prepare real target services on the Agent and clean any residue from a prior run.
   set +e
+  pq_note "FIXED_TCP_ENROLLMENT_RC=${FRP_E2E_ENROLLMENT_RC:-not given by the caller}"
+  pq_fixed_agent_ready "$PQ_BASELINE"
+  local agent_rc=$?
   pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$fixed_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
   pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink unset remote-service '$normal_rs' >/dev/null 2>&1 || true" >>"$evidence" 2>&1 || true
-  pq_ssh "$PQ_BASELINE" "pkill -f '^python3 -m http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f '^python3 -m http.server $normal_target_port' >/dev/null 2>&1 || true; mkdir -p /tmp/pq-fixed-target /tmp/pq-normal-target; printf 'fixed-tcp-ok\\n' >/tmp/pq-fixed-target/index.html; printf 'normal-tcp-ok\\n' >/tmp/pq-normal-target/index.html; nohup python3 -m http.server $fixed_target_port --bind 127.0.0.1 -d /tmp/pq-fixed-target >/tmp/pq-fixed-http.log 2>&1 </dev/null & nohup python3 -m http.server $normal_target_port --bind 127.0.0.1 -d /tmp/pq-normal-target >/tmp/pq-normal-http.log 2>&1 </dev/null & sleep 1; curl -fsS http://127.0.0.1:$fixed_target_port/; curl -fsS http://127.0.0.1:$normal_target_port/" >>"$evidence" 2>&1
+  pq_fixed_step targets "$PQ_BASELINE" "pkill -f '^python3 -m http.server $fixed_target_port' >/dev/null 2>&1 || true; pkill -f '^python3 -m http.server $normal_target_port' >/dev/null 2>&1 || true; mkdir -p /tmp/pq-fixed-target /tmp/pq-normal-target; printf 'fixed-tcp-ok\\n' >/tmp/pq-fixed-target/index.html; printf 'normal-tcp-ok\\n' >/tmp/pq-normal-target/index.html; nohup python3 -m http.server $fixed_target_port --bind 127.0.0.1 -d /tmp/pq-fixed-target >/tmp/pq-fixed-http.log 2>&1 </dev/null & nohup python3 -m http.server $normal_target_port --bind 127.0.0.1 -d /tmp/pq-normal-target >/tmp/pq-normal-http.log 2>&1 </dev/null & sleep 1; curl -fsS http://127.0.0.1:$fixed_target_port/ && curl -fsS http://127.0.0.1:$normal_target_port/"
   local target_rc=$?
-  pq_ssh "$SERVER" "printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$fixed_obj' >/dev/null 2>&1 || true; printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$normal_obj' >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink set service-object '$fixed_obj' type fixed-tcp port $fixed_target_port; sudo /usr/local/bin/drlink set service-object '$normal_obj' type tcp port $normal_target_port" >>"$evidence" 2>&1
+  pq_ssh "$SERVER" "printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$fixed_obj' >/dev/null 2>&1 || true; printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$normal_obj' >/dev/null 2>&1 || true" >>"$evidence" 2>&1
+  pq_fixed_step object-fixed "$SERVER" "sudo /usr/local/bin/drlink set service-object '$fixed_obj' type fixed-tcp port $fixed_target_port" \
+    && pq_fixed_step object-normal "$SERVER" "sudo /usr/local/bin/drlink set service-object '$normal_obj' type tcp port $normal_target_port"
   local object_rc=$?
-  pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink system synchronize && sudo /usr/local/bin/drlink set remote-service '$fixed_rs' destination this-host service '$fixed_obj' enabled && sudo /usr/local/bin/drlink set remote-service '$normal_rs' destination this-host service '$normal_obj' enabled && sudo /usr/local/bin/drlink show remote-service '$fixed_rs' && sudo /usr/local/bin/drlink show remote-service '$normal_rs'" >>"$evidence" 2>&1
+  pq_fixed_step synchronize "$PQ_BASELINE" "sudo /usr/local/bin/drlink system synchronize" \
+    && pq_fixed_step create-fixed "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' destination this-host service '$fixed_obj' enabled" \
+    && pq_fixed_step create-normal "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$normal_rs' destination this-host service '$normal_obj' enabled" \
+    && pq_fixed_step show-fixed "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs'" \
+    && pq_fixed_step show-normal "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$normal_rs'"
   local create_rc=$?
   set -uo pipefail
 
-  local fixed_port="" normal_port=""
+  local fixed_port="" normal_port="" raw_fixed="" raw_normal=""
   if [[ "$create_rc" -eq 0 ]]; then
-    fixed_port="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
-    normal_port="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$normal_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
+    raw_fixed="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs'" </dev/null | tr -d '\r' | grep '^Endpoint' | tail -n1)"
+    raw_normal="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$normal_rs'" </dev/null | tr -d '\r' | grep '^Endpoint' | tail -n1)"
+    fixed_port="$(sed -n 's/^Endpoint[[:space:]]*: .*:\([0-9][0-9]*\)$/\1/p' <<<"$raw_fixed")"
+    normal_port="$(sed -n 's/^Endpoint[[:space:]]*: .*:\([0-9][0-9]*\)$/\1/p' <<<"$raw_normal")"
   fi
+  pq_note "FIXED_TCP_PREPARE agent_rc=$agent_rc target_rc=$target_rc object_rc=$object_rc create_rc=$create_rc"
+  pq_note "FIXED_TCP_ENDPOINT_RAW fixed=[$raw_fixed] normal=[$raw_normal]"
   pq_note "FIXED_TCP_ENDPOINT=$fixed_port NORMAL_TCP_ENDPOINT=$normal_port"
 
   local setup_rc=1 external_ok=1 pool_ok=1 byte_ok=1 disable_ok=1 cross_pool_ok=1 cleanup_rc=1
-  if [[ "$target_rc" -eq 0 && "$object_rc" -eq 0 && "$create_rc" -eq 0 && "$fixed_port" =~ ^[0-9]+$ && "$normal_port" =~ ^[0-9]+$ ]]; then
+  if [[ "$agent_rc" -eq 0 && "$target_rc" -eq 0 && "$object_rc" -eq 0 && "$create_rc" -eq 0 && "$fixed_port" =~ ^[0-9]+$ && "$normal_port" =~ ^[0-9]+$ ]]; then
     setup_rc=0
     set +e
     pq_ssh "$SERVER" "sudo python3 -" >>"$evidence" 2>&1 <<PY
@@ -1912,21 +1966,29 @@ PY
     local perf_rc=$?
     if [[ "$perf_rc" -ne 0 ]]; then byte_ok=1; fi
 
-    # Disable must close the endpoint; re-enable must retain the same allocation.
-    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' disabled" >>"$evidence" 2>&1
+    # Disable must close the endpoint; re-enable must retain the same allocation and answer again.
+    pq_fixed_step disable "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' disabled"
     local disable_cmd_rc=$?
-    pq_ssh "$PQ_AWS" "curl -fsS --max-time 4 http://${SERVER_IP}:$fixed_port/" >>"$evidence" 2>&1
-    local disabled_traffic_rc=$?
-    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' enabled" >>"$evidence" 2>&1
+    pq_fixed_step disabled-traffic "$PQ_AWS" "curl -fsS --max-time 4 http://${SERVER_IP}:$fixed_port/"
+    local disabled_traffic_rc=$? closed=1
+    # Refused, no answer or cut off. Any other failure (ssh itself: 255) says nothing about the endpoint.
+    case "$disabled_traffic_rc" in 7|28|52|56) closed=0 ;; esac
+    pq_fixed_step enable "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$fixed_rs' enabled"
     local enable_cmd_rc=$?
     local fixed_port_after
-    fixed_port_after="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" | tr -d '\r\n')"
-    if [[ "$disable_cmd_rc" -eq 0 && "$disabled_traffic_rc" -ne 0 && "$enable_cmd_rc" -eq 0 && "$fixed_port_after" == "$fixed_port" ]]; then disable_ok=0; fi
+    fixed_port_after="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$fixed_rs' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)$/\\1/p' | tail -n1" </dev/null | tr -d '\r\n')"
+    pq_fixed_step enabled-traffic "$PQ_AWS" "for try in 1 2 3 4 5 6 7 8; do curl -fsS --max-time 8 http://${SERVER_IP}:$fixed_port/ | grep fixed-tcp-ok && exit 0; sleep 4; done; exit 1"
+    local enabled_traffic_rc=$?
+    pq_note "FIXED_TCP_DISABLE disable_rc=$disable_cmd_rc traffic_rc=$disabled_traffic_rc enable_rc=$enable_cmd_rc port=$fixed_port port_after=$fixed_port_after traffic_after_rc=$enabled_traffic_rc"
+    if [[ "$disable_cmd_rc" -eq 0 && "$closed" -eq 0 && "$enable_cmd_rc" -eq 0 && "$fixed_port_after" == "$fixed_port" && "$enabled_traffic_rc" -eq 0 ]]; then disable_ok=0; fi
 
-    # Existing normal Remote Service must reject an in-place move to Fixed TCP.
-    pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$normal_rs' service '$fixed_obj' enabled" >>"$evidence" 2>&1
-    local cross_rc=$?
-    if [[ "$cross_rc" -ne 0 ]]; then cross_pool_ok=0; fi
+    # Existing normal Remote Service must reject an in-place move to Fixed TCP: confirmed with --yes, refused for the pool
+    # and for nothing else, and left as it was.
+    pq_fixed_step cross-pool "$PQ_BASELINE" "out=\"\$(sudo /usr/local/bin/drlink set remote-service '$normal_rs' service '$fixed_obj' enabled --yes 2>&1)\"; rc=\$?; echo \"\$out\"; echo CROSS_COMMAND_RC=\$rc; [ \$rc -ne 0 ] && grep -q 'Changing TCP pool type requires deleting and recreating' <<<\"\$out\""
+    local cross_rc=$? raw_normal_after
+    raw_normal_after="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$normal_rs'" </dev/null | tr -d '\r' | grep -E '^(Endpoint|Service) *:' | tr '\n' ' ')"
+    pq_note "FIXED_TCP_CROSS_POOL refusal_rc=$cross_rc after=[$raw_normal_after]"
+    if [[ "$cross_rc" -eq 0 && "$raw_normal_after" == *"$raw_normal"* && "$raw_normal_after" == *"$normal_obj"* ]]; then cross_pool_ok=0; fi
     set -uo pipefail
   fi
 
@@ -1938,7 +2000,11 @@ PY
   pq_ssh "$SERVER" "printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$fixed_obj' >/dev/null 2>&1 || true; printf 'y\\n' | sudo /usr/local/bin/drlink unset service-object '$normal_obj' >/dev/null 2>&1 || true" >>"$evidence" 2>&1
   local server_cleanup_rc=$?
   set -uo pipefail
-  if [[ "$agent_cleanup_rc" -eq 0 && "$server_cleanup_rc" -eq 0 ]]; then cleanup_rc=0; fi
+  pq_fixed_step left-on-agent "$PQ_BASELINE" "list=\"\$(sudo /usr/local/bin/drlink show remote-services)\" || exit 1; ! grep -E '$fixed_rs|$normal_rs' <<<\"\$list\" && ! pgrep -fa '^python3 -m http.server ($fixed_target_port|$normal_target_port)'"
+  local agent_left_rc=$?
+  pq_fixed_step left-on-server "$SERVER" "list=\"\$(sudo /usr/local/bin/drlink show service-objects)\" || exit 1; ! grep -E '$fixed_obj|$normal_obj' <<<\"\$list\""
+  local server_left_rc=$?
+  if [[ "$agent_cleanup_rc" -eq 0 && "$server_cleanup_rc" -eq 0 && "$agent_left_rc" -eq 0 && "$server_left_rc" -eq 0 ]]; then cleanup_rc=0; fi
 
   pq_sample_server_resources "$OUT/resources/tcp-egress-after.json"
   echo "FIXED_TCP_SETUP_RC=$setup_rc" | tee -a "$PROD_QUAL_GATES"
@@ -1948,18 +2014,24 @@ PY
   echo "FIXED_TCP_DISABLE_RC=$disable_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_CROSS_POOL_RC=$cross_pool_ok" | tee -a "$PROD_QUAL_GATES"
   echo "FIXED_TCP_CLEANUP_RC=$cleanup_rc" | tee -a "$PROD_QUAL_GATES"
-  if [[ "$external_ok" -eq 0 ]]; then pq_gate FIXED_TCP_EXTERNAL_SOURCE PASS; else pq_gate FIXED_TCP_EXTERNAL_SOURCE FAIL; fi
+  # A failed preparation is a FAIL, and what it kept from running is NOT_RUN: neither a pass nor a finding of its own.
+  local ran=PASS
+  if [[ "$setup_rc" -eq 0 ]]; then
+    pq_gate FIXED_TCP_PREPARATION PASS
+    if [[ "$external_ok" -eq 0 ]]; then pq_gate FIXED_TCP_EXTERNAL_SOURCE PASS; else pq_gate FIXED_TCP_EXTERNAL_SOURCE FAIL; fi
+    if [[ "$pool_ok" -eq 0 ]]; then ran=PASS; else ran=FAIL; fi; pq_gate FIXED_TCP_POOL_SEPARATION "$ran"
+    if [[ "$disable_ok" -eq 0 ]]; then ran=PASS; else ran=FAIL; fi; pq_gate FIXED_TCP_DISABLE_REENABLE "$ran"
+    if [[ "$cross_pool_ok" -eq 0 ]]; then ran=PASS; else ran=FAIL; fi; pq_gate FIXED_TCP_CROSS_POOL_REJECT "$ran"
+  else
+    pq_gate FIXED_TCP_PREPARATION FAIL
+    for gate in FIXED_TCP_EXTERNAL_SOURCE FIXED_TCP_POOL_SEPARATION FIXED_TCP_DISABLE_REENABLE FIXED_TCP_CROSS_POOL_REJECT; do pq_gate "$gate" NOT_RUN; done
+  fi
+  # The two overall gates need every single part, as before.
   if [[ "$setup_rc" -eq 0 && "$external_ok" -eq 0 && "$pool_ok" -eq 0 && "$byte_ok" -eq 0 && "$disable_ok" -eq 0 && "$cross_pool_ok" -eq 0 && "$cleanup_rc" -eq 0 ]]; then
     pq_gate FIXED_TCP_REMOTE_SERVICE_REAL PASS
-    pq_gate FIXED_TCP_POOL_SEPARATION PASS
-    pq_gate FIXED_TCP_DISABLE_REENABLE PASS
-    pq_gate FIXED_TCP_CROSS_POOL_REJECT PASS
     pq_gate FIXED_TCP_REMOTE_SERVICE_QUALIFICATION PASS
   else
     pq_gate FIXED_TCP_REMOTE_SERVICE_REAL FAIL
-    pq_gate FIXED_TCP_POOL_SEPARATION FAIL
-    pq_gate FIXED_TCP_DISABLE_REENABLE FAIL
-    pq_gate FIXED_TCP_CROSS_POOL_REJECT FAIL
     pq_gate FIXED_TCP_REMOTE_SERVICE_QUALIFICATION FAIL
   fi
   # Merge Fixed TCP timing into baseline; null metrics must not PASS when TCP qual PASS.

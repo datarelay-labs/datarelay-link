@@ -1010,6 +1010,36 @@
      "WhoMayConnect.test_everyone_is_chosen_shown_and_stored_with_apply"
     ]
    }
+  },
+  {
+   "id": "UAT-12-approval-in-the-installation",
+   "class": "C1",
+   "fix": "FIXSHA",
+   "tests": [
+    "tests/test-agent-install-approval.py"
+   ],
+   "expect": "FAIL: TheQuestionComesAfterTheInstallation.test_the_installation_itself_holds_no_question_about_the_account",
+   "note": "The installation asked for the account while it held its lock; below sudo-rs the enrollment never ended",
+   "selectors": {
+    "tests/test-agent-install-approval.py": [
+     "TheQuestionComesAfterTheInstallation.test_the_installation_itself_holds_no_question_about_the_account"
+    ]
+   }
+  },
+  {
+   "id": "UAT-12-lock-while-the-question-waits",
+   "class": "C1",
+   "fix": "FIXSHA",
+   "tests": [
+    "tests/test-agent-install-approval.py"
+   ],
+   "expect": "FAIL: TheQuestionComesAfterTheInstallation.test_a_person_with_an_enrollment_code_is_asked_after_the_lock_is_free",
+   "note": "The lock is free before a person is asked",
+   "selectors": {
+    "tests/test-agent-install-approval.py": [
+     "TheQuestionComesAfterTheInstallation.test_a_person_with_an_enrollment_code_is_asked_after_the_lock_is_free"
+    ]
+   }
   }
  ]
 }

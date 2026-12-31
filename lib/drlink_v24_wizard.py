@@ -1837,27 +1837,29 @@ def _external_ai_connection(plane, name, io, provider, *, offer_rule=True):
         _emit(io, "OAuth exchange not verified yet. Finish in the browser and check again.")
 
 
-def _local_execution_store(role):
+def _local_execution_store(role, root=None):
     """(load, persist, error) of the installed role; an Agent ships no Server modules."""
     if role=="server":
         from frp_server_config import load_server_execution_record,persist_server_execution_approval,ConfigError
         return load_server_execution_record,persist_server_execution_approval,ConfigError
     if role=="agent":
-        from drlink_v24_runtime import load_agent_execution_record,persist_approved_agent_execution
+        from drlink_v24_runtime import agent_enrollment_token,load_agent_execution_record,persist_approved_agent_execution
         from drlink_mcp_full_control import approve_execution_profile
+        try:reviewed=agent_enrollment_token(root)   # the enrollment that the questions are about
+        except (ControlPlaneError,OSError,ValueError):reviewed=""   # matches none: it can be shown, never saved
         def persist(root,*,expected_generation,default,accounts,reviewed_profile):
             profile=None if accounts is None else approve_execution_profile(default,accounts)
             if profile is not None and (profile["accounts"]!=reviewed_profile["accounts"]
                     or profile["default"]!=reviewed_profile["default"]):
                 raise ControlPlaneError("Local identity changed after review. No changes were applied.")
-            persist_approved_agent_execution(root,profile,expected_generation=expected_generation)
+            persist_approved_agent_execution(root,profile,expected_generation=expected_generation,expected_enrollment=reviewed)
         return load_agent_execution_record,persist,ControlPlaneError
     raise ControlPlaneError("Local execution setup requires one installed Server or Agent role")
 
 
 def _local_execution_record(plane):
     role=v24.detect_cli_role(plane.root)
-    load,_persist,error=_local_execution_store(role)
+    load,_persist,error=_local_execution_store(role,plane.root)
     try:
         return role,load(plane.root)
     except (error,OSError,ValueError) as exc:
@@ -1999,7 +2001,7 @@ def _local_execution_review(plane,io,action):
     """Shared reviewed local workflow. The public caller owns the TTY/root gate."""
     from drlink_mcp_full_control import approved_accounts,FullControlDenied
     role,current=_local_execution_record(plane)
-    _load,persist,store_error=_local_execution_store(role)
+    _load,persist,store_error=_local_execution_store(role,plane.root)
     generation=current["generation"] if current else None
     old=current["profile"] if current else None
     refused=approved_accounts(old)[1] if old else {}
