@@ -12,7 +12,7 @@ These update Server metadata, the private Relay reservation pool or the Async Jo
   - do not restart drlink-server / allocator / frontend
   - do not rotate CA, tokens, or CLIENT IDs
   - do not change remote_port reservations
-  - do not rewrite allocator_public_url or FRP control endpoints
+  - do not rewrite allocator_public_url or Link Control endpoints
   - do not create DNS records or issue certificates; they show what is needed
 """
 from __future__ import annotations
@@ -241,7 +241,7 @@ def main(argv):
         alias = SCFG.public_hostname(cfg)
         print(SCFG.dns_record_guidance(alias, control))
         print()
-        print('FRP control endpoint is unchanged: %s' % control)
+        print('Link Control endpoint is unchanged: %s' % control)
         print('No services were restarted.')
         return 0
 
@@ -262,7 +262,7 @@ def main(argv):
 
     if unset:
         print('Bootstrap hostname unset.')
-        print('Zero-Touch inherits the public hostname, or uses the configured allocator HTTPS authority if neither hostname is set.')
+        print('Zero-Touch inherits the public hostname, or uses the configured enrollment address if neither hostname is set.')
         print('No DNS, certificate, or reverse-proxy changes were made.')
         return 0
 
@@ -271,13 +271,13 @@ def main(argv):
     print()
     print('This name overrides the inherited public hostname for Zero-Touch HTTPS entry.')
     print('It is not the published-service access alias (public hostname).')
-    print('It is not the FRP control endpoint or Private CA identity.')
+    print('It is not the Link Control endpoint or Private CA identity.')
     print()
     print('Operator responsibilities (not performed by Data Relay Link):')
     print('  - create DNS for %s' % alias)
     print('  - configure the HTTPS entry route on the operator reverse proxy')
     print('  - maintain the HTTPS certificate and authenticated downstream TLS')
-    print('  - proxy the eight-character root locator and enrollment paths to the allocator')
+    print('  - proxy the eight-character root locator and enrollment paths to this Server')
     print()
     print('Check the entry address when these are done: sudo drlink system diagnostics')
     print('No services were restarted.')

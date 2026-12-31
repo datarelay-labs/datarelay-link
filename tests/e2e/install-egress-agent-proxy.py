@@ -19,8 +19,6 @@ import tempfile
 import time
 import subprocess
 import sys
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "lib"))
-import entry_command  # noqa: E402
 
 START_HOSTS = ("frp-e2e-ubuntu24", "frp-e2e-rocky9")
 FOLLOWUP_HOSTS = ("frp-e2e-al2023", "frp-e2e-debian12", "frp-e2e-debian13",
@@ -138,7 +136,8 @@ def guest_script(server_ip, server_host, server_port, command_text, proxy_url, r
     if "fresh-install" in scenarios and not allow_reenroll:
         raise ValueError("fresh-install requires --allow-reenroll")
     if command_text and ("\n" in command_text or "\r" in command_text or
-            entry_command.parse(command_text) is None):
+            not command_text.startswith("curl -kfsS https://") or
+            not command_text.endswith("|sudo bash")):
         raise ValueError("bootstrap file does not contain the expected Zero-Touch command")
     proxy_rule = ""
     proxy_hosts_row = ""

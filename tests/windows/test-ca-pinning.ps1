@@ -6,11 +6,11 @@ try {
     Assert-FrpEqual 64 $norm.Length 'normalized length'
     Assert-FrpEqual '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' $norm 'normalized value'
 
-    $origin = Get-FrpAllocatorOrigin -AllocatorUrl 'https://frp.example.test:9443/enroll'
+    $origin = Get-FrpAllocatorOrigin -AllocatorUrl 'https://link.example.test:9443/enroll'
     Assert-FrpTrue ($origin -match '^https://frp\.example\.test:9443') 'origin host'
 
     try {
-        Get-FrpAllocatorOrigin -AllocatorUrl 'http://frp.example.test/enroll' | Out-Null
+        Get-FrpAllocatorOrigin -AllocatorUrl 'http://link.example.test/enroll' | Out-Null
         throw 'expected http reject'
     } catch {
         Assert-FrpTrue ($_.Exception.Message -match 'https') 'http rejected'

@@ -93,7 +93,7 @@ try {
     Test-FrpCustomerProxyRoute -Proxy $secret
     Assert-FrpTrue ((Get-TestFailure { Test-FrpCustomerProxyRoute -Proxy $anonymous }) -match '407') 'the reason is named'
     $script:FrpPort = 9
-    Assert-FrpTrue ((Get-TestFailure { Test-FrpCustomerProxyRoute -Proxy $secret }) -match 'refused the FRP connection \(HTTP 403\)') 'and which connection it is'
+    Assert-FrpTrue ((Get-TestFailure { Test-FrpCustomerProxyRoute -Proxy $secret }) -match 'refused the Link Control connection \(HTTP 403\)') 'and which connection it is'
 
     # -- a change that does not work --------------------------------------------------
     $script:FrpPort = 443

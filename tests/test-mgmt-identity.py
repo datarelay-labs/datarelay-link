@@ -209,7 +209,7 @@ def main():
         if code != 200:
             fail('signed add service', result)
         if 'token_ciphertext' in result:
-            fail('signed response included FRP token material')
+            fail('signed response included Link Control token material')
         received = result.pop('response_hmac')
         expected = MGMT.hmac_hex(expected_mac, MOD.canonical_json(result))
         if not hmac.compare_digest(received, expected):
@@ -220,7 +220,7 @@ def main():
             fail('signed add moved ssh port')
         grafana_port = ports['grafana']
         pass_('signed mutation accepted')
-        pass_('FRP token not in management response')
+        pass_('Link Control token not in management response')
 
         (code, result), _, _ = env.enroll_signed(body)
         if code != 200:

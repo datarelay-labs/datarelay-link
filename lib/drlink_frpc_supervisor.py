@@ -54,9 +54,9 @@ def split_config(text):
     sections=text.split('[[proxies]]')
     common=sections[0].strip()+'\n'
     if 'serverAddr' not in common or 'auth.token' not in common:
-        raise ValueError('missing common FRP configuration')
+        raise ValueError('missing common Relay Engine configuration')
     if re.search(r'^\s*\[',common,re.M) or 'webServer.' in common:
-        raise ValueError('unsupported common FRP configuration')
+        raise ValueError('unsupported common Relay Engine configuration')
     result={}
     for section in sections[1:]:
         if re.search(r'^\s*\[',section,re.M):
@@ -415,7 +415,7 @@ class Supervisor:
             try:
                 data=os.read(key.fileobj.fileno(),65536)
             except BlockingIOError:
-                LOG.debug("FRP child readiness consumed without data")
+                LOG.debug("Relay Engine output was ready without data")
                 continue
             if data:
                 child.consume(data)

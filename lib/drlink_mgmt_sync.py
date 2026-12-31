@@ -2633,9 +2633,11 @@ def server_preview_web_name(plane, auth, body):
             or not isinstance(wanted.get("name"),str) or not isinstance(wanted.get("hostname","auto"),str)):
         raise MgmtSyncError("Invalid hostname preview request")
     _require_managed_host(plane,auth.machine_id)
-    return web_names.preview(plane,auth.machine_id,validate_public_name(wanted["name"],"Remote Service name"),
-                             wanted.get("hostname","auto"),
-                             config=load_config(Path(plane.root or "/") / "etc/drlink/config.json"))
+    from drlink_mcp_tls import default_origin
+    return {**web_names.preview(plane,auth.machine_id,validate_public_name(wanted["name"],"Remote Service name"),
+                                wanted.get("hostname","auto"),
+                                config=load_config(Path(plane.root or "/") / "etc/drlink/config.json")),
+            "origin_default":default_origin(plane.root)}
 
 
 def server_cancel_pending_web(plane,auth,name,body):
@@ -3234,7 +3236,7 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
             try:
                 returned_port = int(returned_port) if returned_port is not None else None
             except (TypeError, ValueError) as exc:
-                raise MgmtSyncError("Server allocator returned an invalid released port.") from exc
+                raise MgmtSyncError("The Server returned an invalid released port.") from exc
             # A stale disabled upsert can revive only SQLite bookkeeping;
             # it did not reserve a registry proxy. Ordinary delete stays strict.
             absent_disabled_cleanup = (expected_publication is not None and
@@ -3541,7 +3543,7 @@ def _allocator_registry_state(auth: MgmtAuthContext):
 def _status_registry_owners(plane, auth: MgmtAuthContext) -> tuple[dict, bool]:
     """Return (owners, registry_available).
 
-    When the FRP registry cannot be loaded, ownership checks are skipped so
+    When the Link Server registry cannot be loaded, ownership checks are skipped so
     a missing registry cannot mass-release valid endpoints.
     """
     from drlink_upgrade_reconcile import load_authoritative_registry, registry_endpoint_owners

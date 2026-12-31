@@ -36,7 +36,7 @@ REF='<EXACT_SHA>'
 curl -fL --connect-timeout 10 --max-time 30 "https://raw.githubusercontent.com/datarelay-labs/datarelay-link/$REF/dist/bootstrap-server-online.sh" | sudo bash -s -- "$REF"
 ```
 
-The initial script is small. It checks the Linux CPU architecture, downloads the common core and native FRP archive first, and then fetches the remaining archives required for Server-local Agent distribution. All transfers have visible progress, timeouts, and SHA256 checks. The exact qualified standalone installer is reconstructed and verified before it runs. A failed transfer or integrity check does not start installation. The same immutable ref can be retried.
+The initial script is small. It checks the Linux CPU architecture, downloads the common core and native Relay Engine (FRP) archive first, and then fetches the remaining archives required for Server-local Agent distribution. All transfers have visible progress, timeouts, and SHA256 checks. The exact qualified standalone installer is reconstructed and verified before it runs. A failed transfer or integrity check does not start installation. The same immutable ref can be retried.
 
 For offline or pre-staged installation, retain the original self-contained `dist/bootstrap-server.sh` artifact, verify it against the qualified SHA256SUMS, and run it locally. It includes all platform archives and must not be confused with the small online entry. The traditional `curl .../dist/bootstrap-server.sh | sudo bash` command is also supported: the small stream prefix stages the remaining bytes with buffered I/O, checks their SHA256 before Bash parses them, and reports byte progress every five seconds. The file restoration step reports large files by name and stops progress messages before interactive setup. An interrupted or incomplete payload fails before installation starts.
 
@@ -123,7 +123,7 @@ active and does not alter the existing port-based listener behavior.
 
 ### Zero-Touch entry readiness
 
-The Server issues one line with a fixed eight-character entry target, for example `https://remote.xdr.ooo/A3xK9mP2`: `sudo bash -c '…'` on Linux/macOS, or a line for administrator PowerShell on Windows. Public/private HTTPS use the same form; no DataRelay prerequisite. Issuance grants one automatic first-claim registration; share the short command privately. All subsequent work is handled by Bootstrap. The command accepts only this Server and only the script it issued: curl verifies the Server certificate, or for a private certificate the public key in the command, and the SHA-256 is checked before the first line runs. After an update of the Server or a new certificate, create a new command. See [the canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md) for the exact templates and the automatic first-claim policy.
+The fixed eight-character entry target is `curl -kfsS https://remote.xdr.ooo/A3xK9mP2|sudo bash` on Linux/macOS, or `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)` in administrator PowerShell on Windows. Public/private HTTPS use the same form; no DataRelay prerequisite. Issuance grants one automatic first-claim registration; share the short command privately. All subsequent work is handled by Bootstrap. Initial `-k` skips peer certificate authentication; see [the canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md) for the explicit risk and automatic first-claim policy.
 
 Server installation and entry handler reachability are separate. Validate the configured entry authority and exact eight-character handler, then downstream installer and enrollment readiness. No public/private certificate-specific customer command or certificate registration requirement. Actual installation and automatic first-claim enrollment determine success.
 
@@ -208,6 +208,17 @@ Server, whether a certificate covers it and what is still to do. The names are g
 is not served yet stays reserved, and `show managed-services` says why and what to run. A command issued by an earlier
 version keeps working.
 
+When a command for the same host name was issued and not used yet, the Wizard shows it and asks what to do: issue it again
+(the earlier command stops working when the new one is issued, and the new one keeps its hostnames), cancel the earlier
+command, or use another host name. A hostname of your choice that an unused command of another host holds can be freed under
+Edit. On the command line: `show enrollments`, `unset enrollment <ID>`.
+
+An HTTPS service is checked with the CA that this Server keeps for new services (`system certificate`, Origin Trust). The
+Wizard asks for a CA only while none is stored, or while several are stored and none was chosen for new services.
+
+"Who may connect" is asked only while nobody may connect yet. The answer applies to all Remote Services of the Server. The
+Review shows what changes with Apply; `set remote-access` changes it at any time.
+
 The guided workflow issues a one-time enrollment/install credential.
 
 Ticket limits:
@@ -230,7 +241,7 @@ For manual enrollment, an Enrollment Code is also a one-time authorization for a
 
 `sudo drlink set enrollment zero-touch` asks for an optional customer proxy (default none). For a proxy the command gets only the `-x` option of the first download; the user name and password are asked for on the Agent Host and are never part of the command. Manual enrollment uses the same installer. Use the command exactly as the Server prints it.
 
-Flow: Bootstrap via DRLink (customer proxy if selected) -> existing Installer checks OS prerequisites -> authenticated temporary install grant only if external dependencies are missing (Bootstrap/Enrollment before Python or Agent identity is required) -> existing apt/dnf/yum or native downloader uses scoped relay to existing Egress engine -> existing Server-local Agent/FRP artifacts -> enrollment -> save local Agent proxy -> start existing FRP -> close install grant. Native package manager resolves dependencies. No separate package catalog, mirror, cache, new proxy engine, or OS-wide settings. Customer only permits configured DRLink endpoints (Direct default management 6099/control 443; single-443 443); no new public port. Existing proxy and package settings outside installer processes remain unchanged. Reuse existing `show status`, `show managed-hosts`, `set remote-service` and `system update product`. `show proxy`, `set proxy` and `unset proxy` on the Agent change it later. If dependencies are already present, no installation grant is needed. A grant failure or missing qualified artifact stops installation with a clear error; no direct repository fallback, even on Internet-connected hosts. Use native package manager options scoped to the command, honor signature verification, prevent no_proxy and repository-specific settings from bypassing the relay; never rewrite global settings. macOS prerequisites must already be installed per supported platform policy.
+Flow: Bootstrap via DRLink (customer proxy if selected) -> existing Installer checks OS prerequisites -> authenticated temporary install grant only if external dependencies are missing (Bootstrap/Enrollment before Python or Agent identity is required) -> existing apt/dnf/yum or native downloader uses scoped relay to existing Egress engine -> existing Server-local Agent/Relay Engine (FRP) artifacts -> enrollment -> save local Agent proxy -> start existing FRP -> close install grant. Native package manager resolves dependencies. No separate package catalog, mirror, cache, new proxy engine, or OS-wide settings. Customer only permits configured DRLink endpoints (Direct default management 6099/control 443; single-443 443); no new public port. Existing proxy and package settings outside installer processes remain unchanged. Reuse existing `show status`, `show managed-hosts`, `set remote-service` and `system update product`. `show proxy`, `set proxy` and `unset proxy` on the Agent change it later. If dependencies are already present, no installation grant is needed. A grant failure or missing qualified artifact stops installation with a clear error; no direct repository fallback, even on Internet-connected hosts. Use native package manager options scoped to the command, honor signature verification, prevent no_proxy and repository-specific settings from bypassing the relay; never rewrite global settings. macOS prerequisites must already be installed per supported platform policy.
 
 An Agent Host therefore needs no Internet access, only the Server. What each system needs, and where it comes from:
 

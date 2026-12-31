@@ -156,7 +156,7 @@ set ai-identity <IDENTITY> deny <PENDING-ID>
 
 Credential rotate/revoke/configure are security-sensitive authentication changes; revoke can interrupt active clients. OAuth approve is an explicit authorization decision that can widen access, while deny rejects the pending authorization. These explicit commands are themselves operator approval and do not add a second confirmation prompt.
 
-Public MCP is served only through the `single443` HTTPS frontend. `direct` deployment mode uses its public control port for the FRP listener and therefore must not advertise or activate `https://<host>/mcp`; `set mcp-server` and certificate mutation commands fail closed until the Server is reconfigured to `single443`. The supported transition is to re-run the Data Relay Link Server installer from the same immutable release/source ref with `FRP_DEPLOYMENT_MODE=single443`, confirming the cutover by typing `SWITCH` on a TTY or setting `FRP_CONFIRM_MODE_SWITCH=yes` for a non-interactive run. A stale TLS intent or certificate from an earlier configuration does not make Direct mode MCP-capable.
+Public MCP is served only through the `single443` HTTPS frontend. `direct` deployment mode uses its public control port for Link Control and therefore must not advertise or activate `https://<host>/mcp`; `set mcp-server` and certificate mutation commands fail closed until the Server is reconfigured to `single443`. The supported transition is to re-run the Data Relay Link Server installer from the same immutable release/source ref with `FRP_DEPLOYMENT_MODE=single443`, confirming the cutover by typing `SWITCH` on a TTY or setting `FRP_CONFIRM_MODE_SWITCH=yes` for a non-interactive run. A stale TLS intent or certificate from an earlier configuration does not make Direct mode MCP-capable.
 
 For a single443 Server with an explicitly configured MCP TLS hostname and mode, that hostname is the canonical `https://<MCP-HOSTNAME>/mcp` origin for OAuth issuer, discovery, registration and token exchange. The configured MCP hostname is the authoritative public origin; do not expose a competing public configuration path. After a hostname change, inspect `/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource/mcp` through the externally reachable MCP HTTPS hostname; the issuer, registration endpoint, token endpoint and protected resource must all match the routed, certificate-valid FQDN. Internal loopback discovery checks do not substitute for the external client test.
 
@@ -411,7 +411,7 @@ the configured MCP SNI hostname. Certificate and frontend configuration are
 restored together on failure. Clearing MCP TLS intent removes its SNI route;
 purging secrets happens only after that route has been removed and reloaded.
 The distinct control hostname retains its private-CA certificate and WSS route.
-The Agent allocator/management authority and FRP control authority retain
+The Agent allocator/management authority and Link Control authority retain
 the enrolled Private CA trust contract. A public MCP certificate
 (AUTO_ACME or USER_CERTIFICATE) must use a separate TLS authority from these
 pinned endpoints on the same listener. TLS certificate selection precedes
@@ -425,7 +425,7 @@ HTTP-01 is enabled only for AUTO_ACME; an imported certificate does not require
 a new listener on port 80. On **first** AUTO_ACME issuance there is not yet
 an active public MCP certificate: the issuer must first stage a challenge-only
 HTTP/80 nginx route for the configured hostname, while preserving the existing
-FRP/WSS HTTPS/443 configuration. The challenge listener is prepared only within
+Link Control over WSS, HTTPS/443 configuration. The challenge listener is prepared only within
 the authorized issuance lifecycle, and the exact previous frontend bytes and
 listener state are restored if ACME issuance fails. Therefore HTTP/80 being
 closed before the first issuance request is **not by itself** proof that the OCI

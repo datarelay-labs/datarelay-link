@@ -243,7 +243,7 @@ def connect_tunnel(cfg: ProxyConfig, host: str, port: int, timeout: float = 10.0
 
 
 def probe_route(cfg: ProxyConfig, mgmt_base, frp_host, frp_port, context, timeout=10.0):
-    """Prove the proxy can carry this Agent's management HTTPS and FRP connection.
+    """Prove the proxy can carry this Agent's management HTTPS and Link Control connection.
 
     Raises ProxyConfigError (no secrets in the message) on the first failure.
     """
@@ -272,13 +272,13 @@ def probe_route(cfg: ProxyConfig, mgmt_base, frp_host, frp_port, context, timeou
             status = connect_tunnel(cfg, frp_host, int(frp_port), timeout)
         except OSError:
             raise ProxyConfigError(
-                "FRP connection is not reachable through the proxy."
+                "Link Control connection is not reachable through the proxy."
             ) from None
         if status == 407:
             raise ProxyConfigError("Proxy authentication failed (407).")
         if not 200 <= status < 300:
-            raise ProxyConfigError(f"Proxy refused the FRP connection (HTTP {status}).")
-        results.append(("FRP connection", True))
+            raise ProxyConfigError(f"Proxy refused the Link Control connection (HTTP {status}).")
+        results.append(("Link Control connection", True))
     return results
 
 

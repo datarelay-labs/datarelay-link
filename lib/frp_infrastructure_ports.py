@@ -148,7 +148,7 @@ def infrastructure_ports(cfg: Optional[dict] = None) -> Set[int]:
 
 
 def service_port_range(cfg: Optional[dict] = None) -> tuple[int, int]:
-    """Return inclusive published FRP service port range."""
+    """Return inclusive published Remote Service Port range."""
     if not cfg:
         return DEFAULT_PORT_START, DEFAULT_PORT_END
     try:
@@ -177,7 +177,7 @@ def service_tcp_relay_overlap_message(cfg: Optional[dict] = None) -> str:
     svc_start, svc_end = service_port_range(cfg)
     tcp_start, tcp_end = tcp_relay_port_range(cfg)
     return (
-        "FRP service port range %s-%s overlaps Fixed TCP Egress pool %s-%s. "
+        "Remote Service Port range %s-%s overlaps Fixed TCP Egress pool %s-%s. "
         "Choose a service range that does not intersect the TCP relay listen pool "
         "(default 6200-6299), or reconfigure tcp_relay_port_start/tcp_relay_port_end."
         % (svc_start, svc_end, tcp_start, tcp_end)

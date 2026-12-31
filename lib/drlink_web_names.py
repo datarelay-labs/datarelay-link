@@ -109,13 +109,14 @@ def _owner_name(plane, owner_id):
 
 
 def _in_use(plane, config, existing=None, exclude_migration=None, *, enrollment=None, also_used=()):
-    """Every name this Server already serves or has promised. ``existing`` and ``enrollment`` may keep their own."""
+    """Every name this Server already serves or has promised. ``existing`` and ``enrollment`` (one ID or several) may keep their own."""
     from drlink_web_enrollment import promised
     from frp_frontend import web_ingress_reserved_hosts
 
     reserved = web_ingress_reserved_hosts(plane, config=config, exclude_migration=exclude_migration, own_service=existing)
     own = {n["hostname"] for n in (names(plane).get(existing) or {}).get("previous", ())} if existing else set()
-    waiting = {name for name, owner in promised(plane.root, config).items() if not enrollment or owner != enrollment}
+    mine = {enrollment} if isinstance(enrollment, str) else set(enrollment or ())
+    waiting = {name for name, owner in promised(plane.root, config).items() if not owner or owner not in mine}
 
     def used(name):
         """What uses the name: "service", "enrollment" when nothing but an open enrollment does, or None."""
@@ -152,7 +153,8 @@ class Review:
         return not self.checked or name in self.verdicts
 
 
-def review(plane, owner_id, name, hostname, *, config=None, existing=None, exclude_migration=None, lookup=None, owner=None) -> Review:
+def review(plane, owner_id, name, hostname, *, config=None, existing=None, exclude_migration=None, lookup=None, owner=None,
+           enrollment=None) -> Review:
     """Ask DNS about the names this request may get. Call it without holding a lock.
 
     ``owner`` is the name of a Managed Host that is not enrolled yet."""
@@ -172,7 +174,7 @@ def review(plane, owner_id, name, hostname, *, config=None, existing=None, exclu
         return Review({wanted: found[wanted]}, found[below[0]] if below else None)
     if not domain:
         return Review()
-    used, verdicts, owner = _in_use(plane, config, existing, exclude_migration), {}, owner or _owner_name(plane, owner_id)
+    used, verdicts, owner = _in_use(plane, config, existing, exclude_migration, enrollment=enrollment), {}, owner or _owner_name(plane, owner_id)
     free = (n for n in (automatic_name(owner, name, domain, i) for i in range(1, SUFFIX_MAX + 1)) if not used(n))
     result, probe = Review(verdicts), lookup.unclaimed(domain)
     for _ in range(5):

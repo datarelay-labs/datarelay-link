@@ -14,11 +14,6 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import frp_zero_touch as zt
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
-import entry_command  # noqa: E402
-
-
-DIGEST = "0" * 64
 
 
 class EntryFields(unittest.TestCase):
@@ -26,21 +21,14 @@ class EntryFields(unittest.TestCase):
         self.assertFalse(hasattr(zt, "bootstrap_hostname"))
 
     def test_templates(self):
-        pin = "A" * 42 + "8="
-        for authority in ("remote.xdr.ooo", "192.0.2.20", "192.0.2.20:6099", "private.example:8443"):
-            for os_name in ("linux", "macos", "windows"):
-                for key in ("", pin):
-                    command = zt.render_entry_command(authority, "A3xK9mP2", os_name, digest=DIGEST, pin=key)
-                    self.assertEqual(entry_command.parse(command), {
-                        "authority": authority, "locator": "A3xK9mP2", "platform": os_name, "digest": DIGEST,
-                        "pin": key or None, "proxy": None,
-                        **({"norevoke": None if key else "--ssl-no-revoke "} if os_name == "windows" else {})})
-                    self.assertEqual(" -k " in command, bool(key), "the CA check is off only next to a pinned key")
-
-    def test_an_unverifiable_command_is_never_rendered(self):
-        for digest, pin in (("", ""), ("0" * 63, ""), ("g" * 64, ""), (DIGEST, "short"), (DIGEST, "A" * 44), (DIGEST, "$(id)")):
-            with self.subTest(digest=digest, pin=pin), self.assertRaises(ValueError):
-                zt.render_entry_command("remote.xdr.ooo", "A3xK9mP2", "linux", digest=digest, pin=pin)
+        for authority in ("remote.xdr.ooo", "192.0.2.20", "192.0.2.20:6099",
+                          "private.example:8443"):
+            url = "https://" + authority + "/A3xK9mP2"
+            for os_name in ("linux", "macos"):
+                self.assertEqual(zt.render_entry_command(authority, "A3xK9mP2", os_name),
+                                 "curl -kfsS " + url + "|sudo bash")
+            self.assertEqual(zt.render_entry_command(authority, "A3xK9mP2", "windows"),
+                             "iex(curl.exe -kfsS " + url + "|Out-String)")
 
     def test_ipv6_authority_syntax_only(self):
         # Native shell execution of the unquoted IPv6 template remains a
@@ -59,7 +47,7 @@ class EntryFields(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertFalse(zt.is_bootstrap_locator(value))
                 with self.assertRaises(ValueError):
-                    zt.render_entry_command("remote.xdr.ooo", value, "linux", digest=DIGEST)
+                    zt.render_entry_command("remote.xdr.ooo", value, "linux")
 
     def test_authority_rejects_injection(self):
         for authority in ("", "https://host.test", "host.test/path",
@@ -69,94 +57,101 @@ class EntryFields(unittest.TestCase):
                           "host.test|id", "host.test$HOME", "1.2.3.999",
                           "host.test:0443", "host.test.", "-host.test"):
             with self.subTest(authority=authority), self.assertRaises(ValueError):
-                zt.render_entry_command(authority, "A3xK9mP2", "linux", digest=DIGEST)
+                zt.render_entry_command(authority, "A3xK9mP2", "linux")
 
     def test_platform_selected_at_issuance(self):
         for platform in ("", "auto", "powershell", "LINUX"):
             with self.subTest(platform=platform), self.assertRaises(ValueError):
-                zt.render_entry_command("remote.xdr.ooo", "A3xK9mP2", platform, digest=DIGEST)
+                zt.render_entry_command("remote.xdr.ooo", "A3xK9mP2", platform)
 
     @unittest.skipUnless(os.name == 'posix' and all(shutil.which(x) for x in
                          ('curl', 'bash', 'openssl')), 'local TLS shell tools unavailable')
     def test_loopback_entry_transport(self):
-        # Controlled inert response, no installation or enrollment: actual native curl and Bash
-        # (and Linux pwsh if available) run the command as it is given to a customer.
+        # Controlled inert response, no installation or enrollment. This
+        # tests actual native curl/Bash (and Linux pwsh if available), not
+        # downstream TLS security or installed-product qualification.
         import frp_pki
         with tempfile.TemporaryDirectory(prefix='drlink-entry-transport-') as temp:
             root = Path(temp)
-            ours = frp_pki.ensure_pki(root / 'pki', '127.0.0.1')
-            other = frp_pki.ensure_pki(root / 'other', '127.0.0.1')
-            bash_script = "#!/bin/bash\n{\necho ENTRY_BASH_OK\n: %s\n}\n" % ('x' * 60000)
-            pwsh_script = "& {\nWrite-Output 'ENTRY_PWSH_OK'\n}\n"
-            scripts = {'/A3xK9mP2': bash_script, '/W3xK9mP2': pwsh_script}
+            pki = frp_pki.ensure_pki(root / 'pki', '127.0.0.1')
+            paths = []
 
             class Handler(BaseHTTPRequestHandler):
                 def log_message(self, *_args):
                     pass
 
                 def do_GET(self):
-                    if self.path not in scripts:
+                    paths.append(self.path)
+                    payloads = {
+                        '/A3xK9mP2': b"printf 'ENTRY_BASH_OK\n'\n",
+                        '/W3xK9mP2': b"Write-Output 'ENTRY_PWSH_OK'\n",
+                    }
+                    body = payloads.get(self.path)
+                    if body is None:
                         self.send_error(404)
                         return
-                    body = scripts[self.path].encode()
                     self.send_response(200)
                     self.send_header('Content-Length', str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
 
-            def serve(pki):
-                server = HTTPServer(('127.0.0.1', 0), Handler)
-                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                ctx.load_cert_chain(pki['server_crt'], pki['server_key'])
-                server.socket = ctx.wrap_socket(server.socket, server_side=True)
-                threading.Thread(target=server.serve_forever, daemon=True).start()
-                self.addCleanup(server.server_close)
-                self.addCleanup(server.shutdown)
-                return '127.0.0.1:%d' % server.server_port
-
-            home, elsewhere = serve(ours), serve(other)
+            server = HTTPServer(('127.0.0.1', 0), Handler)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(pki['server_crt'], pki['server_key'])
+            server.socket = ctx.wrap_socket(server.socket, server_side=True)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
             (root / 'sudo').write_text('#!/bin/sh\nexec "$@"\n')
             (root / 'sudo').chmod(0o755)
-            (root / 'curl.exe').write_text('#!/bin/sh\n[ "$1" = --ssl-no-revoke ] && shift\nexec curl "$@"\n')
-            (root / 'curl.exe').chmod(0o755)
+            (root / 'curl.exe').symlink_to(shutil.which('curl'))
             env = dict(os.environ, PATH=temp + os.pathsep + os.environ['PATH'])
-            pin = entry_command.pin_of(str(ours['server_crt']))
+            authority = '127.0.0.1:%d' % server.server_port
+            try:
+                for os_name in ('linux', 'macos'):
+                    cmd = zt.render_entry_command(authority, 'A3xK9mP2', os_name)
+                    result = subprocess.run(['bash', '-c', cmd], env=env,
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), 'ENTRY_BASH_OK')
+                self.assertEqual(paths, ['/A3xK9mP2', '/A3xK9mP2'])
+                cmd = zt.render_entry_command(authority, 'BAD99999', 'linux')
+                result = subprocess.run(['bash', '-c', cmd], env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotIn('ENTRY_BASH_OK', result.stdout)
+                self.assertIn('404', result.stderr)
+                # Pipeline exit alone is not evidence of installation.
+                if shutil.which('pwsh'):
+                    cmd = zt.render_entry_command(authority, 'W3xK9mP2', 'windows')
+                    result = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive',
+                                             '-Command', cmd], env=env,
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), 'ENTRY_PWSH_OK')
+                    self.assertEqual(paths[-1], '/W3xK9mP2')
+                    print('LOOPBACK_LINUX_PWSH=PASS')
+                else:
+                    print('LOOPBACK_LINUX_PWSH=NOT_RUN')
+            finally:
+                server.shutdown()
+                server.server_close()
+                worker.join(timeout=3)
 
-            def run(authority, os_name, script, *, locator=None, pin=pin, **kwargs):
-                locator = locator or ('W3xK9mP2' if os_name == 'windows' else 'A3xK9mP2')
-                command = zt.render_entry_command(authority, locator, os_name, pin=pin,
-                                                  digest=zt.entry_script_digest(script, os_name))
-                shell = ['pwsh', '-NoProfile', '-NonInteractive', '-Command'] if os_name == 'windows' else ['bash', '-c']
-                return subprocess.run(shell + [command], env=dict(env, **kwargs), capture_output=True, text=True, timeout=20)
-
-            systems = [('linux', bash_script), ('macos', bash_script)]
-            if shutil.which('pwsh'):
-                systems.append(('windows', pwsh_script))
-            print('LOOPBACK_LINUX_PWSH=' + ('PASS' if len(systems) == 3 else 'NOT_RUN'))
-            for os_name, script in systems:
-                with self.subTest(os_name):
-                    done = run(home, os_name, script)
-                    self.assertEqual((done.returncode, done.stderr), (0, ''))
-                    self.assertRegex(done.stdout, r'^ENTRY_(BASH|PWSH)_OK\s*$')
-                    # A certificate the host can verify needs no pin ...
-                    done = run(home, os_name, script, pin='', CURL_CA_BUNDLE=str(ours['ca_crt']))
-                    self.assertEqual(done.returncode, 0, done.stderr)
-                    refusals = {
-                        'a certificate nobody vouches for': (run(home, os_name, script, pin=''), 'curl: \\((60|77)\\)'),
-                        'another Server with a valid certificate of its own': (run(elsewhere, os_name, script), 'curl: \\(90\\)'),
-                        'an expired or used up locator': (run(home, os_name, script, locator='BAD99999'), '404'),
-                        'one changed byte': (run(home, os_name, script.replace('OK', 'NO')), 'not the installation script'),
-                        'a cut off script': (run(home, os_name, script + '# the rest'), 'not the installation script'),
-                    }
-                    for name, (refused, reason) in refusals.items():
-                        with self.subTest(name):
-                            self.assertNotEqual(refused.returncode, 0, refused.stdout)
-                            self.assertNotIn('ENTRY_', refused.stdout)
-                            self.assertRegex(refused.stderr, reason)
+    def test_a_cut_off_entry_script_runs_nothing(self):
+        # What a broken connection leaves of the real script reaches the shell through the pipe.
+        script = zt.render_short_url_bootstrap_script(
+            'https://remote.xdr.ooo', 'a' * 64, 'https://remote.xdr.ooo/artifacts/agent/bootstrap-client.sh',
+            entry_locator='A3xK9mP2', ca_pem='-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n')
+        with tempfile.TemporaryDirectory(prefix='drlink-entry-cut-') as temp:
+            marker = Path(temp) / 'ran'
+            begun = script.replace('{\n', '{\ntouch %s\n' % marker, 1)
+            for size in (len(begun) // 4, len(begun) // 2, len(begun) - 3):
+                done = subprocess.run(['bash'], input=begun[:size], capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertFalse(marker.exists())
 
     # The Server asks this about itself, and a Server is Linux; other systems have no address 127.0.0.2 either.
     @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('openssl'), 'Server side: Linux with openssl')
-    def test_the_server_pins_only_its_own_certificate(self):
+    def test_the_server_issues_nothing_when_something_else_answers(self):
         import contextlib
         import importlib.util
         import io
@@ -180,20 +175,18 @@ class EntryFields(unittest.TestCase):
                 return server.server_port
 
             port = serve(ours)
-            self.assertEqual(create.entry_identity('127.0.0.1:%d' % port, ours['ca_crt'])[1],
-                             entry_command.pin_of(str(ours['server_crt'])))
-            with patch.dict(os.environ, SSL_CERT_FILE=str(other['ca_crt'])):
-                public = serve(other)
-                self.assertEqual(create.entry_identity('127.0.0.1:%d' % public, ours['ca_crt'])[1], '')
+            self.assertTrue(create.entry_context('127.0.0.1:%d' % port, ours['ca_crt']).check_hostname)
             # This Server's own, but by an authority the Server does not know: it answers so on loopback too.
-            self.assertEqual(create.entry_identity('127.0.0.1:%d' % public, ours['ca_crt'])[1],
-                             entry_command.pin_of(str(other['server_crt'])))
+            unknown = serve(other)
+            self.assertFalse(create.entry_context('127.0.0.1:%d' % unknown, ours['ca_crt']).check_hostname)
+            with patch.dict(os.environ, SSL_CERT_FILE=str(other['ca_crt'])):
+                self.assertTrue(create.entry_context('127.0.0.1:%d' % unknown, ours['ca_crt']).check_hostname)
             # 127.0.0.2 stands for an address where something else answers.
             foreign = serve(other, '127.0.0.2')
             serve(ours, '127.0.0.1', foreign)
             errors = io.StringIO()
             with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
-                create.entry_identity('127.0.0.2:%d' % foreign, ours['ca_crt'])
+                create.entry_context('127.0.0.2:%d' % foreign, ours['ca_crt'])
             self.assertIn('neither publicly trusted for this name nor from this Server', errors.getvalue())
 
     @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'Bash required')

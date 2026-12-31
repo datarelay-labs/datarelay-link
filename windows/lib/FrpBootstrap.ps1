@@ -364,7 +364,7 @@ function Expand-FrpZipSafe {
             }
         }
         if (-not $target) {
-            throw ("ERROR: {0} not found in FRP archive" -f $EntryName)
+            throw ("ERROR: {0} not found in Relay Engine (FRP) archive" -f $EntryName)
         }
         if (-not (Test-Path -LiteralPath $DestinationDir)) {
             New-Item -ItemType Directory -Path $DestinationDir -Force | Out-Null
@@ -395,7 +395,7 @@ function Install-FrpWindowsBinary {
     if (-not $ExpectedSha256) { $ExpectedSha256 = Get-FrpWindowsAmd64Sha256 }
     $expected = $ExpectedSha256.Trim().ToLowerInvariant()
     if ($DownloadUrl -notmatch '^https://') {
-        throw 'ERROR: FRP download URL must be https://'
+        throw 'ERROR: Relay Engine (FRP) download URL must be https://'
     }
     if ($DownloadUrl -match 'github\.com/fatedier' -or $DownloadUrl -match '/frp/releases/download/') {
         $ver = Get-FrpUpstreamVersion
@@ -405,7 +405,7 @@ Required qualified artifact is not available on this DRLink Server.
 
 Required:
   Data Relay Link Agent 2.4.0
-  FRP $ver
+  Relay Engine (FRP) $ver
   windows/amd64
 
 Reinstall or update the DRLink Server package containing
@@ -415,7 +415,7 @@ No changes were applied.
 "@
     }
 
-    if ($expected -notmatch '^[0-9a-f]{64}$') { throw 'ERROR: invalid qualified FRP digest' }
+    if ($expected -notmatch '^[0-9a-f]{64}$') { throw 'ERROR: invalid qualified Relay Engine (FRP) digest' }
     $binDir = Get-FrpBinDir
     if ($StageDirectory) {
         # The caller creates this private directory under its protected backup
@@ -430,11 +430,11 @@ No changes were applied.
     $downloadDir = if ($StageDirectory) { $binDir } else { [System.IO.Path]::GetTempPath() }
     $tmpZip = Join-Path $downloadDir ("frp-win-" + [guid]::NewGuid().ToString('N') + '.zip')
     try {
-        Write-Host 'Downloading FRP Windows amd64 package...'
+        Write-Host 'Downloading Relay Engine (FRP) Windows amd64 package...'
         Invoke-FrpHttpsDownload -Url $DownloadUrl -DestinationPath $tmpZip -TimeoutSec 1800
         $actual = Get-FrpSha256HexOfFile -Path $tmpZip
         if ($actual -ne $expected) {
-            throw 'ERROR: FRP package SHA256 mismatch'
+            throw 'ERROR: Relay Engine (FRP) package SHA256 mismatch'
         }
         if (-not $StageDirectory) { Stop-FrpWebProcess }
         Expand-FrpZipSafe -ZipPath $tmpZip -DestinationDir $binDir -EntryName 'frpc.exe' | Out-Null
@@ -734,7 +734,7 @@ function Invoke-FrpEnroll {
     $respText = Invoke-FrpHttpsJson -Method POST -Url $AllocatorUrl -Body $body -Headers $headers
     $data = ConvertFrom-FrpJson -Json $respText
     if ($data.error) {
-        $rejection = New-Object System.InvalidOperationException(("ERROR: allocator rejected enrollment: {0}" -f [string]$data.error))
+        $rejection = New-Object System.InvalidOperationException(("ERROR: the Link Server rejected enrollment: {0}" -f [string]$data.error))
         # Refused for good: the same request cannot succeed later (a wrong clock can be set right).
         $rejection.Data['FrpEnrollRejected'] = (
             @('AUTH_FAILED', 'SERVICE_SCOPE_VIOLATION', 'ENROLLMENT_CODE_USED', 'ENROLLMENT_CODE_BOUND', 'REVOKED') -contains [string]$data.error_class -and
@@ -748,16 +748,16 @@ function Invoke-FrpEnroll {
     $canonical = Get-FrpCanonicalJson -Object $copy
     $expected = Get-FrpHmacHex -Secret $EnrollmentSecret -Message $canonical
     if (-not $received -or -not (Test-FrpFixedTimeEquals -Left $received -Right $expected -IgnoreCase)) {
-        throw 'ERROR: allocator response HMAC verification failed'
+        throw 'ERROR: the answer of the Link Server HMAC verification failed'
     }
     if (-not $data.token_ciphertext) {
-        throw 'ERROR: allocator response is missing token_ciphertext'
+        throw 'ERROR: the answer of the Link Server is missing token_ciphertext'
     }
     $transport = [string]$data.frp_transport
     if (-not $transport) { $transport = 'tcp' }
     $transport = $transport.Trim().ToLowerInvariant()
     if ($transport -ne 'tcp' -and $transport -ne 'wss') {
-        throw 'ERROR: allocator returned an unsupported FRP transport'
+        throw 'ERROR: the Link Server returned an unsupported Link Control transport'
     }
     $propNames = @($data.PSObject.Properties.Name)
     $script:FrpEnrolledWebServices = $(if ($propNames -contains 'web_services') { @($data.web_services) } else { @() })
@@ -849,7 +849,7 @@ function Complete-FrpZeroTouchPostEnroll {
 
     if (-not $SkipDownload) {
         if ($env:FRP_WINDOWS_SKIP_DOWNLOAD -eq '1') {
-            Write-Host 'Skipping FRP download (FRP_WINDOWS_SKIP_DOWNLOAD=1)'
+            Write-Host 'Skipping Relay Engine (FRP) download (FRP_WINDOWS_SKIP_DOWNLOAD=1)'
         } else {
             Install-FrpWindowsBinary | Out-Null
         }
@@ -1260,7 +1260,7 @@ function Invoke-FrpZeroTouch {
         }
 
         if ($AllocatorUrl -notmatch '^https://') {
-            throw 'ERROR: plain HTTP allocator URL is not supported; HTTPS is required'
+            throw 'ERROR: plain HTTP enrollment URL is not supported; HTTPS is required'
         }
         if (-not $resumePending) {
             if ([string]::IsNullOrWhiteSpace($CaSha256)) {

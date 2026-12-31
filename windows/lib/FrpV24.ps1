@@ -40,7 +40,7 @@ function Get-FrpV24FixtureResponse {
     $root = [string]$env:FRP_WINDOWS_V24_FIXTURE_DIR
     if (-not $root) { return $null }
     if ($env:FRP_WINDOWS_V24_FIXTURE_OFFLINE -eq '1') {
-        throw 'ERROR: allocator request failed: simulated Server offline'
+        throw 'ERROR: the request to the Link Server failed: simulated Server offline'
     }
     if ($Method -eq 'GET' -and $Path -eq '/v1/catalog') {
         $raw = Read-FrpUtf8File (Join-Path $root 'catalog.json')
@@ -1059,7 +1059,7 @@ function Update-FrpV24Runtime {
         throw 'ERROR: frpc.toml is missing; cannot activate Remote Service runtime'
     }
     $token = Get-FrpTokenFromToml
-    if (-not $token) { throw 'ERROR: cannot regenerate frpc.toml; FRP token is unavailable' }
+    if (-not $token) { throw 'ERROR: cannot regenerate frpc.toml; Link Control token is unavailable' }
     $state = Read-FrpClientState
     $map = ConvertTo-FrpServiceMap -Services $state.services
     $runtimeMap = [ordered]@{}

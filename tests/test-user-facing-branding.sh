@@ -131,10 +131,10 @@ if grep -qE 'usr/local/(bin|sbin)/frp-(create-client|clients|server-status|backu
 fi
 
 # Installer completion / info labels
-assert_not_contains "$ROOT/install-client.sh" 'FRP client setup complete|Your FRP client is running|FRP Installation Complete'
+assert_not_contains "$ROOT/install-client.sh" 'Link Agent setup complete|Your Link Agent is running|FRP Installation Complete'
 assert_not_contains "$ROOT/lib/frp-client-common.sh" "FRP Server:"
 assert_not_contains "$ROOT/tools/frp-create-client" "FRP Server:"
-assert_not_contains "$ROOT/install-server.sh" 'FRP Control|Internal FRP backend port|this FRP server|FRP control backend'
+assert_not_contains "$ROOT/install-server.sh" 'FRP Control|Internal FRP backend port|this FRP server|Link Control backend'
 
 # Explicit allowlist: internal backend filename and historical migration helpers may mention frpctl.
 # This test fails closed on operator-facing docs/runtime above.

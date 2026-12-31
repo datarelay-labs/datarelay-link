@@ -297,7 +297,7 @@ def extract_and_validate(archive_path: Path, destination: Path) -> dict:
         if not isinstance(value, dict):
             raise RestoreError(f"expected JSON object: {rel}")
     if not (destination / "payload/etc/frp/server_token").read_bytes().strip():
-        raise RestoreError("FRP token is empty")
+        raise RestoreError("Link Control token is empty")
     if not legacy and CONTROL_DB_REL not in declared and CONTROL_DB_REL in REQUIRED:
         raise RestoreError(f"backup is missing required file: {CONTROL_DB_REL}")
     return manifest
@@ -1529,7 +1529,7 @@ def verify_restored_control_state(
     if "bindPort" not in text:
         raise RestoreError("restored frps.toml is missing bindPort")
     if not token_path.is_file() or not token_path.read_bytes().strip():
-        raise RestoreError("restored FRP token is missing")
+        raise RestoreError("restored Link Control token is missing")
     if not ca_path.is_file():
         raise RestoreError("restored CA certificate is missing")
     if os.environ.get("FRP_SKIP_SYSTEMD") or os.environ.get("FRP_DEPLOY_TEST_ROOT"):

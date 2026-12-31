@@ -55,7 +55,7 @@ Usage: frp-project-update [--check] [--source DIR] [--channel CHANNEL]
        frp-project-update --rollback [--check]
 
 Safely refresh Data Relay Link server management software without changing the
-FRP binary or asking installation questions.
+Relay Engine (FRP) binary or asking installation questions.
 
   --check, --dry-run  verify the candidate and report update availability only
   --source DIR        use a local source tree (tests/development)

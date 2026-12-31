@@ -3351,7 +3351,12 @@ class ControlPlane:
                 except ValueError as exc:
                     raise ControlPlaneError(str(exc)) from exc
             try:
-                origin = normalize_web_origin_fields({**old_origin,**(origin_fields or {})},
+                wanted = dict(origin_fields or {})
+                if old is None and origin_contract is True and app == "https" and tls != "passthrough" and "origin_trust_ref" not in wanted:
+                    # Nobody said how to check the application: the CA that this Server keeps for new services.
+                    from drlink_mcp_tls import default_origin
+                    wanted = {**default_origin(self.root), **wanted}
+                origin = normalize_web_origin_fields({**old_origin,**wanted},
                     application=app,tls_mode=tls)
                 if origin.get("origin_trust_ref") and origin.get("origin_trust_ref") != old_origin.get("origin_trust_ref"):
                     from drlink_mcp_tls import _read_reviewed_origin_trust, McpTlsError

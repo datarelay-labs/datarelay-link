@@ -1179,6 +1179,90 @@ def remote_service_origin_trust_status(root=None):
     return output
 
 
+def stored_origin_trust(root, ca_path) -> str:
+    """The name under which exactly this CA is stored already; empty when it is not."""
+    _canonical, view = _validated_origin_trust(_read_remote_service_material(ca_path))
+    return next((known["reference"] for known in remote_service_origin_trust_status(root)
+                 if known.get("sha256") == view["sha256"]), "")
+
+
+_ORIGIN_TRUST_SETTINGS = "settings.json"
+
+
+def origin_trust_settings(root=None) -> dict:
+    """What new HTTPS services use without being asked again: ``default`` (a stored CA or None) and
+    ``names`` (stored CA -> name in the certificates that it signed; "same" is the public hostname)."""
+    from frp_hostname import normalize_web_origin_fields
+    path = _origin_trust_store(root) / _ORIGIN_TRUST_SETTINGS
+    try:
+        _check_remote_service_store(path.parent.parent)
+        _check_remote_service_store(path.parent)
+        value = json.loads(path.read_text(encoding="utf-8"))
+        names, default = value["names"], value["default"]
+        if set(value) != {"names", "default"} or not isinstance(names, dict):
+            raise ValueError("unknown fields")
+        for reference, name in names.items():
+            _origin_trust_reference(reference)
+            if name != "same":
+                normalize_web_origin_fields({"origin_tls_name": name}, application="https", tls_mode="server")
+        if default is not None:
+            _origin_trust_reference(default)
+    except FileNotFoundError:
+        return {"default": None, "names": {}}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise McpTlsError("The Origin Trust settings of this Server are unreadable. Choose the CA for new services again: "
+                          "sudo drlink system certificate", failure_class="INVALID_TRUST_REF") from exc
+    return {"default": default, "names": dict(names)}
+
+
+def set_origin_trust(root, reference, *, tls_name=None, default=False) -> dict:
+    """Keep the certificate name that goes with a stored CA, or choose the CA for new HTTPS services."""
+    from frp_control_locks import lifecycle_lock_path
+    from frp_hostname import normalize_web_origin_fields
+    _read_reviewed_origin_trust(root, reference)
+    if tls_name not in (None, "same"):
+        normalize_web_origin_fields({"origin_tls_name": tls_name}, application="https", tls_mode="server")
+    path = _origin_trust_store(root) / _ORIGIN_TRUST_SETTINGS
+    try:
+        with ExclusiveFileLock(lifecycle_lock_path(_root(root)), timeout=30):
+            try:
+                settings = origin_trust_settings(root)
+            except McpTlsError:
+                settings = {"default": None, "names": {}}   # this is how an unreadable file is replaced
+            if tls_name is not None:
+                settings["names"][reference] = tls_name
+            if default:
+                settings["default"] = reference
+            fd, tmp = tempfile.mkstemp(prefix=".settings-", dir=path.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(settings, stream, sort_keys=True)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                durable_replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+    except (OSError, LockTimeout) as exc:
+        raise McpTlsError("Unable to store the Origin Trust settings", failure_class="STAGING_FAILED") from exc
+    return settings
+
+
+def default_origin(root=None) -> dict:
+    """The origin settings of a new HTTPS service, or nothing while no stored CA clearly applies.
+
+    That is the chosen CA, or the only one that is stored."""
+    usable = [view["reference"] for view in remote_service_origin_trust_status(root) if view["state"] != "INVALID"]
+    if not usable:
+        return {}
+    settings = origin_trust_settings(root)
+    chosen = settings["default"] if settings["default"] in usable else usable[0] if len(usable) == 1 else None
+    if chosen is None:
+        return {}
+    name = settings["names"].get(chosen, "same")
+    return {"origin_trust_ref": chosen, **({"origin_tls_name": name} if name != "same" else {})}
+
+
 def stage_remote_service_origin_trust(root, *, reference, ca_path):
     """Atomically stage a CA-only trust reference; never alter live TLS trust."""
     reference = _origin_trust_reference(reference)

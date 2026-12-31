@@ -27,9 +27,17 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   `set internet-access` and `test internet-access` name the hosts concerned.
 - An Agent records its platform, so the advice for AI approval fits the host. AI operations do not run on macOS.
 - A path rule of AI Access is one exact path or a directory followed by `/**`. Other wildcards are refused.
-- The one-line Zero-Touch command checks the key of the Server and the digest of the script before
-  anything runs. Commands issued before the update lack these checks; issue new ones. The long tickets and `/i/` links
-  of version 2.3 are not accepted any more.
+- The one-line Zero-Touch command is one short line, the same for every kind of Server certificate. It does not check the
+  certificate of the Server for its first download, so send it only over a channel you trust. The long tickets and `/i/`
+  links of version 2.3 are not accepted any more.
+- What the product shows says DataRelay Link, Link Server, Link Agent, Link Control and Relay Engine. FRP is named where the
+  engine itself is meant: `Relay Engine (FRP): 0.72.1`. File names, variables, commands and JSON identifiers stay.
+- The installation explains the two deployment modes by network and purpose, and checks before any change whether another
+  program uses a Port that the new Server needs. It names the program and never stops it.
+- The CA of your own HTTPS applications is stored once on the Server, with the name in its certificates. New HTTPS services
+  use it without another question.
+- When an enrollment command for a host was not used yet, `set enrollment zero-touch` offers to issue it again, to cancel it
+  or to use another name.
 - The update removes program files of the earlier version that this version no longer has. Returning to the earlier
   version brings them back.
 - `system restore` refuses a backup in which a BLACKLIST rule has lost what it blocks, and names such rules of a WHITELIST.

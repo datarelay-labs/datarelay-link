@@ -2314,14 +2314,17 @@ def _choose_origin(plane, io, name, values):
             values[key] = service[key]
 
 
-def _web_readiness_lines(plane, name, values, hostname, managed):
-    """What still keeps the name from answering, beside DNS."""
+def _web_readiness_lines(plane, name, values, hostname, managed, origin=None):
+    """What still keeps the name from answering, beside DNS. ``origin``: what the Server uses for a new service."""
     lines = []
     if managed and hostname != "auto" and values["public_scheme"] == "https" and values["tls_mode"] == "server":
         from drlink_server_setup import _covering_certificate
         missing = _covering_certificate(plane, hostname)
         lines.append("Certificate : %s" % ("ready" if not missing else "NOT READY: %s. To do: sudo drlink system certificate" % missing))
     if values["application"] == "https" and values["tls_mode"] != "passthrough" and not values.get("origin_trust_ref"):
+        if origin and "origin_trust_ref" not in values:
+            return lines + ["Application : checked by the Server with its CA for new services, %s%s" % (
+                origin.get("origin_trust_ref"), ", name %s" % origin["origin_tls_name"] if origin.get("origin_tls_name") else "")]
         lines.append("Application : NOT READY: its own certificate cannot be checked. Edit: %s" % (
             "Origin Trust" if managed else "TLS Mode passthrough, or Origin Trust with a CA stored on the Server"))
     return lines
@@ -2461,7 +2464,8 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None, new_obje
             "TLS Mode    : %s" % (values["tls_mode"] or "-"),
             "Enabled     : %s" % ("YES" if values["desired_enabled"] else "NO"),
             *["%s: %s" % (WEB_ORIGIN_CLI_FIELDS[k],values[k]) for k in WEB_ORIGIN_FIELDS if values.get(k)],
-            *_web_readiness_lines(plane, name, values, expected.get("hostname") or values["public_hostname"], managed),
+            *_web_readiness_lines(plane, name, values, expected.get("hostname") or values["public_hostname"], managed,
+                                  None if managed or current else expected.get("origin_default")),
             *(also_shown or ()),
         ], offer_move=bool(current))
         if action == "cancel":
@@ -2524,6 +2528,8 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None, new_obje
         for key in WEB_ORIGIN_FIELDS:
             if values.get(key)!=(original.get(key) if current else None):
                 fields[WEB_ORIGIN_CLI_FIELDS[key]]=values.get(key) or "none"
+        if managed and not current and values["application"] == "https":
+            fields.setdefault(WEB_ORIGIN_CLI_FIELDS["origin_trust_ref"], "none")  # decided in this Wizard
         for key,field in (("destination","destination"),("service","service"),
                           ("application","application"),("public_scheme","public-scheme"),
                           ("tls_mode","tls"),("desired_enabled","enabled")):

@@ -29,7 +29,7 @@ usage() {
   cat <<'EOF'
 Usage: frp-update [--check] [--role server|client]
 
-Upgrade the local FRP binary (frps on server, frpc on client) to the version
+Upgrade the local Relay Engine (FRP) binary (frps on server, frpc on client) to the version
 tested by Data Relay Link. The detected single host role is updated.
 If the new binary fails health checks, the previous binary is restored
 automatically.
@@ -38,8 +38,8 @@ automatically.
   --role ROLE          confirm the detected single role (server or client)
   -h, --help           show this help
 
-Upstream latest FRP releases are not installed. This command only installs the
-tested/pinned FRP version from this Data Relay Link release. Server upgrades
+Upstream latest Relay Engine (FRP) releases are not installed. This command only installs the
+tested/pinned Relay Engine (FRP) version from this Data Relay Link release. Server upgrades
 use the installed qualified package; Agent upgrades use the paired Server's
 qualified artifact endpoint. Legacy direct upstream download requires the
 explicit FRP_UPDATE_ALLOW_GITHUB_FALLBACK=1 operator setting.
@@ -184,7 +184,7 @@ health_check_server() {
   local ver port
   ver="$(frp_parse_binary_version "$FRPS_BIN")"
   if frp_test_harness_enabled && [[ -n "${FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION:-}" && "$ver" == "${FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION}" ]]; then
-    echo "ERROR: health check failed for FRP ${ver}" >&2
+    echo "ERROR: health check failed for Relay Engine (FRP) ${ver}" >&2
     return 1
   fi
   if [[ "$SKIP_SYSTEMD" == "1" ]]; then
@@ -206,7 +206,7 @@ health_check_server() {
   port="$(frp_bind_port "$FRPS_CONFIG")"
   if [[ -n "$port" ]]; then
     if ! frp_port_listening "$port"; then
-      echo "ERROR: FRP control port ${port} is not listening" >&2
+      echo "ERROR: Link Control port ${port} is not listening" >&2
       return 1
     fi
   fi
@@ -227,7 +227,7 @@ health_check_client() {
   fi
   ver="$(frp_parse_binary_version "$FRPC_BIN")"
   if frp_test_harness_enabled && [[ -n "${FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION:-}" && "$ver" == "${FRP_UPDATE_HOOK_HEALTH_FAIL_VERSION}" ]]; then
-    echo "ERROR: health check failed for FRP ${ver}" >&2
+    echo "ERROR: health check failed for Relay Engine (FRP) ${ver}" >&2
     return 1
   fi
   if [[ "$SKIP_SYSTEMD" == "1" ]]; then
@@ -483,7 +483,7 @@ do_rollback() {
   local name dest
   FRP_UPDATE_IN_ROLLBACK=1
   validate_engine_snapshot || return 1
-  echo "Rolling back to FRP ${PREVIOUS_VERSION} ..."
+  echo "Rolling back to Relay Engine (FRP) ${PREVIOUS_VERSION} ..."
   if engine_snapshot_absent; then
     # The Relay Engine was missing before the repair; restore that state
     # instead of leaving an unverified candidate behind.
@@ -539,28 +539,28 @@ fail_update() {
   local class="${1:-STAGING_FAILED}"
   local txn_role="${FRP_TXN_ROLE:-server}"
   echo >&2
-  echo "FRP update failed." >&2
+  echo "Relay Engine update failed." >&2
   frp_emit_failure_class "$class"
   if [[ "$INSTALLED_NEW" == "1" ]]; then
     if do_rollback; then
       echo
       echo "Rollback completed successfully."
       echo
-      echo "Restored FRP : ${PREVIOUS_VERSION}"
-      echo "Target FRP   : ${TARGET_VERSION}"
+      echo "Restored Relay Engine : ${PREVIOUS_VERSION}"
+      echo "Target Relay Engine   : ${TARGET_VERSION}"
       echo
       if engine_snapshot_absent; then
         echo "The Relay Engine is still missing; repair it again from the DRLink Server."
       elif [[ "$UPDATE_ROLE" != server && "$CLIENT_RUNTIME_RESTART" == 0 ]]; then
         echo "Previous engine files restored; Agent remains inactive."
       else
-        echo "The previous FRP version is running."
+        echo "The previous Relay Engine (FRP) version is running."
       fi
       report_preservation
       frp_txn_clear "$txn_role" || exit 2
       exit 1
     fi
-    echo "CRITICAL: FRP update failed and automatic rollback did not recover runtime." >&2
+    echo "CRITICAL: Relay Engine update failed and automatic rollback did not recover runtime." >&2
     frp_emit_failure_class UPDATE_ROLLBACK_FAILED
     echo "RECOVERY_REQUIRED" >&2
     echo "FAILURE_CLASS=UPDATE_ROLLBACK_FAILED" >&2
@@ -576,7 +576,7 @@ precheck() {
   require_cmd python3 tar curl mkdir mv cp chmod mktemp date || return 1
   frp_detect_arch || return 1
   frp_valid_version "$TARGET_VERSION" || {
-    echo "ERROR: invalid target FRP version: ${TARGET_VERSION}" >&2
+    echo "ERROR: invalid target Relay Engine (FRP) version: ${TARGET_VERSION}" >&2
     return 1
   }
   HAS_SERVER=0
@@ -590,12 +590,12 @@ precheck() {
     server|partial_server) detected_role=server ;;
     client|partial_client) detected_role=client ;;
     conflict)
-      echo "ERROR: Server and Agent identity state conflicts; refusing FRP update." >&2
+      echo "ERROR: Server and Agent identity state conflicts; refusing Relay Engine update." >&2
       frp_emit_failure_class INSTALL_PRECHECK_FAILED
       return 1
       ;;
     *)
-      echo "ERROR: host role is ${FRP_HOST_ROLE}; refusing FRP update." >&2
+      echo "ERROR: host role is ${FRP_HOST_ROLE}; refusing Relay Engine update." >&2
       frp_emit_failure_class INSTALL_PRECHECK_FAILED
       return 1
       ;;
@@ -609,14 +609,14 @@ precheck() {
   case "$UPDATE_ROLE" in
     server)
       [[ "$HAS_SERVER" == "1" ]] || {
-        echo "ERROR: detected Server role is missing the FRP server binary or config" >&2
+        echo "ERROR: detected Server role is missing the Relay Engine binary or its configuration" >&2
         frp_emit_failure_class INSTALL_PRECHECK_FAILED
         return 1
       }
       ;;
     client)
       [[ "$HAS_CLIENT" == "1" ]] || {
-        echo "ERROR: detected Agent role is missing the FRP client binary or state" >&2
+        echo "ERROR: detected Agent role is missing the Relay Engine binary or the Agent state" >&2
         frp_emit_failure_class INSTALL_PRECHECK_FAILED
         return 1
       }
@@ -624,7 +624,7 @@ precheck() {
         CLIENT_REPAIR=1
       fi
       [[ -f "$FRPC_CONFIG" ]] || {
-        echo "ERROR: missing FRP client config: ${FRPC_CONFIG}" >&2
+        echo "ERROR: missing Relay Engine configuration: ${FRPC_CONFIG}" >&2
         frp_emit_failure_class INSTALL_PRECHECK_FAILED
         return 1
       }
@@ -642,11 +642,11 @@ precheck() {
     _frp_update_disk_bin="$FRPC_BIN"
   fi
   if ! frp_has_disk_kb "$(dirname "$_frp_update_disk_bin")" 65536; then
-    echo "ERROR: not enough disk space to install FRP" >&2
+    echo "ERROR: not enough disk space to install Relay Engine (FRP)" >&2
     return 1
   fi
     if ! frp_has_disk_kb "$BACKUP_ROOT" 65536; then
-    echo "ERROR: not enough disk space for an FRP rollback backup" >&2
+    echo "ERROR: not enough disk space for a Relay Engine (FRP) rollback backup" >&2
     return 1
   fi
 }
@@ -657,7 +657,7 @@ prepare_new_binary() {
   EXTRACTED_FRPS="${TMPDIR}/frps.new"
   EXTRACTED_FRPC="${TMPDIR}/frpc.new"
   if frp_test_harness_enabled && [[ "${FRP_UPDATE_HOOK_DOWNLOAD_FAIL:-}" == "1" ]]; then
-    echo "ERROR: failed to download FRP archive" >&2
+    echo "ERROR: failed to download Relay Engine (FRP) archive" >&2
     UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
     return 1
   fi
@@ -702,7 +702,7 @@ prepare_new_binary() {
     if ! declare -F frp_client_server_local_update_origin >/dev/null 2>&1 \
         || ! local_info="$(frp_client_server_local_update_origin 2>/dev/null)" \
         || [[ -z "$local_info" ]]; then
-      echo "ERROR: enrolled Agent cannot resolve authenticated Server-local FRP artifacts; no external download was attempted." >&2
+      echo "ERROR: enrolled Agent cannot resolve authenticated Server-local Relay Engine (FRP) artifacts; no external download was attempted." >&2
       UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
       return 1
     fi
@@ -713,7 +713,7 @@ prepare_new_binary() {
       return 1
     }
     url="$(frp_server_local_frp_url "$origin" "$(frp_os)" "$FRP_ARCH")" || {
-      echo "ERROR: paired Server qualified FRP URL is unavailable; no external download was attempted." >&2
+      echo "ERROR: paired Server qualified Relay Engine (FRP) URL is unavailable; no external download was attempted." >&2
       UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
       return 1
     }
@@ -754,12 +754,12 @@ if len(matches)!=1 or not re.fullmatch(r'[0-9a-f]{64}',matches[0]):
 print(matches[0])
 PY
 )" || {
-        echo "ERROR: paired Server FRP checksum is missing or invalid" >&2
+        echo "ERROR: paired Server Relay Engine (FRP) checksum is missing or invalid" >&2
         UPDATE_FAIL_CLASS=INTEGRITY_FAILED
         return 1
       }
       if [[ "$published" != "$expected" ]]; then
-        echo "ERROR: the FRP package of the paired Server is not the tested one; nothing was changed." >&2
+        echo "ERROR: the Relay Engine (FRP) package of the paired Server is not the tested one; nothing was changed." >&2
         UPDATE_FAIL_CLASS=INTEGRITY_FAILED
         return 1
       fi
@@ -767,14 +767,14 @@ PY
         frp_client_server_artifact_curl --fail --silent --show-error \
         --proto '=https' --proto-redir '=https' --retry 3 \
         --cacert "$ca" --connect-timeout 10 --max-time 3600 --speed-limit 1024 --speed-time 60 -o "$archive" "$url" || {
-        echo "ERROR: failed to download qualified FRP archive from the DRLink Server; no external download was attempted." >&2
+        echo "ERROR: failed to download qualified Relay Engine (FRP) archive from the DRLink Server; no external download was attempted." >&2
         UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
         return 1
       }
     fi
   elif [[ -f "$local_archive" ]]; then
     cp "$local_archive" "$archive" || {
-      echo "ERROR: failed to stage qualified Server-local FRP archive" >&2
+      echo "ERROR: failed to stage qualified Server-local Relay Engine (FRP) archive" >&2
       UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
       return 1
     }
@@ -783,12 +783,12 @@ PY
     upstream_url="$(frp_release_url "$TARGET_VERSION" "$FRP_ARCH")"
     curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 3600 --speed-limit 1024 --speed-time 60 \
       -o "$archive" "$upstream_url" || {
-      echo "ERROR: failed to download FRP archive" >&2
+      echo "ERROR: failed to download Relay Engine (FRP) archive" >&2
       UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
       return 1
     }
   else
-    echo "ERROR: qualified FRP package is unavailable; refusing upstream download" >&2
+    echo "ERROR: qualified Relay Engine (FRP) package is unavailable; refusing upstream download" >&2
     UPDATE_FAIL_CLASS=DOWNLOAD_FAILED
     return 1
   fi
@@ -818,7 +818,7 @@ PY
 
 validate_new_binary() {
   if frp_test_harness_enabled && [[ "${FRP_UPDATE_HOOK_VERIFY_FAIL:-}" == "1" ]]; then
-    echo "ERROR: configuration is not valid for the target FRP version" >&2
+    echo "ERROR: configuration is not valid for the target Relay Engine (FRP) version" >&2
     UPDATE_FAIL_CLASS=STAGING_FAILED
     return 1
   fi
@@ -829,7 +829,7 @@ validate_new_binary() {
         return 1
       fi
       "$EXTRACTED_FRPC" verify -c "$FRPC_CONFIG" || {
-        echo "ERROR: configuration is not valid for the target FRP version" >&2
+        echo "ERROR: configuration is not valid for the target Relay Engine (FRP) version" >&2
         UPDATE_FAIL_CLASS=STAGING_FAILED
         return 1
       }
@@ -840,7 +840,7 @@ validate_new_binary() {
         return 1
       fi
       "$EXTRACTED_FRPS" verify -c "$FRPS_CONFIG" || {
-        echo "ERROR: configuration is not valid for the target FRP version" >&2
+        echo "ERROR: configuration is not valid for the target Relay Engine (FRP) version" >&2
         UPDATE_FAIL_CLASS=STAGING_FAILED
         return 1
       }
@@ -1060,8 +1060,8 @@ if [[ -n "$pending_operation" ]]; then
 fi
 
 echo "Update role : ${UPDATE_ROLE}"
-echo "Current FRP : ${PREVIOUS_VERSION}"
-echo "Target FRP  : ${TARGET_VERSION}"
+echo "Current Relay Engine : ${PREVIOUS_VERSION}"
+echo "Target Relay Engine  : ${TARGET_VERSION}"
 if [[ "$UPDATE_ROLE" == client && "$CLIENT_REPAIR" == 1 ]]; then
   echo "Repair mode : enrolled Agent Relay Engine"
 fi
@@ -1084,7 +1084,7 @@ fi
 
 if [[ "$update_needed" == "0" ]]; then
   echo
-  echo "FRP ${TARGET_VERSION} is already installed."
+  echo "Relay Engine (FRP) ${TARGET_VERSION} is already installed."
   echo "Nothing to do."
   report_preservation
   exit 0
@@ -1098,7 +1098,7 @@ TMPDIR="$(frp_secure_mktemp_dir)" || exit 1
 FRP_TXN_ENGINE_ROLE="$UPDATE_ROLE" FRP_TXN_PREVIOUS_CLIENT_VERSION="$PREVIOUS_FRPC_VERSION" \
 FRP_TXN_MUTATION_STARTED=false frp_txn_write "$TXN_OPERATION" stage "$PREVIOUS_VERSION" "$TARGET_VERSION" || exit 1
 
-echo "Downloading FRP v${TARGET_VERSION}..."
+echo "Downloading Relay Engine (FRP) v${TARGET_VERSION}..."
 prepare_new_binary || fail_update "${UPDATE_FAIL_CLASS:-DOWNLOAD_FAILED}"
 
 echo "Verifying SHA256..."
@@ -1116,7 +1116,7 @@ FRP_TXN_PREVIOUS_CLIENT_VERSION="$PREVIOUS_FRPC_VERSION" \
 FRP_TXN_MUTATION_STARTED=true \
   frp_txn_write "$TXN_OPERATION" commit "$PREVIOUS_VERSION" "$TARGET_VERSION" || exit 1
 
-echo "Installing FRP v${TARGET_VERSION}..."
+echo "Installing Relay Engine (FRP) v${TARGET_VERSION}..."
 # A replacement may mutate the destination before returning an error.
 # From the first commit attempt onward, every failure must restore the snapshot.
 INSTALLED_NEW=1
@@ -1149,7 +1149,7 @@ frp_txn_clear "$FRP_TXN_ROLE" || exit 2
 
 frp_audit_emit frp_update.completed
 echo
-echo "FRP update completed successfully."
+echo "Relay Engine update completed successfully."
 if [[ "$UPDATE_ROLE" == client && "$CLIENT_REPAIR" == 1 ]]; then
   echo "Relay Engine repaired from DRLink Server"
 fi

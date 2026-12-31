@@ -235,7 +235,7 @@ fi
   echo "FAIL Darwin Agent entry did not release its portable role lock" >&2
   exit 1
 }
-grep -q 'FRP allocator URL is not configured' "$darwin_fixture/err" || {
+grep -q 'Link Server URL is not configured' "$darwin_fixture/err" || {
   cat "$darwin_fixture/out" "$darwin_fixture/err" >&2
   echo "FAIL Darwin Agent fixture did not reach the expected input precondition" >&2
   exit 1

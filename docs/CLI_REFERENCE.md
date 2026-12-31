@@ -218,7 +218,18 @@ Server, whether a certificate covers it and what is still to do. The names are g
 is not served yet stays reserved, and `show managed-services` says why and what to run. A command issued by an earlier
 version keeps working.
 
-**ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, or installer body in the customer command. It carries the SHA-256 of the script that it runs and, with a certificate of the private CA, the public key pin of the Server (revised 2026-12-24). All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
+When a command for the same host name was issued and not used yet, the Wizard shows it and asks what to do: issue it again
+(the earlier command stops working when the new one is issued, and the new one keeps its hostnames), cancel the earlier
+command, or use another host name. A hostname of your choice that an unused command of another host holds can be freed under
+Edit. On the command line: `show enrollments`, `unset enrollment <ID>`.
+
+An HTTPS service is checked with the CA that this Server keeps for new services (`system certificate`, Origin Trust). The
+Wizard asks for a CA only while none is stored, or while several are stored and none was chosen for new services.
+
+"Who may connect" is asked only while nobody may connect yet. The answer applies to all Remote Services of the Server. The
+Review shows what changes with Apply; `set remote-access` changes it at any time.
+
+**ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, or installer body in the customer command. The first download does not check the certificate of the Server (owner decision 2026-12-31); every later stage checks it. All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
 
 Names that differ only in letter case are the same name. `set` with an existing name in another letter case changes nothing and shows the stored name.
 
@@ -750,9 +761,9 @@ the downloader's own proxy option, and never holds a login.
 
 When the proxy asks for a user name and password (error 407), the person at the Agent Host:
 
-1. adds `-U <user name>` after the proxy address in the command; curl asks for the password, on Linux and
-   macOS after `sudo` has asked for its own;
-2. types the user name and password once more when the installation asks.
+1. runs `sudo -v` first (Linux and macOS), so that only one password is asked for at a time;
+2. adds `-U <user name>` after the proxy address in the command; curl asks for the password;
+3. types the user name and password once more when the installation asks.
 
 The login is stored on that host only. After installation, on Linux, macOS and Windows alike:
 
@@ -762,7 +773,7 @@ show proxy
 unset proxy
 ```
 
-The setting covers the management connection, updates and FRP of this Agent, and nothing else on the
+The setting covers the management connection, updates and Link Control of this Agent, and nothing else on the
 host. Identity and public ports stay the same. An unreadable setting stops requests; it never becomes a
 direct connection. Installation downloads use the Server's Internet Access engine with a short-lived
 grant.
@@ -839,7 +850,21 @@ system certificate remote-service wildcard renew
 system certificate remote-service wildcard remove
 ```
 
-`issue` obtains a certificate for one published name and `renew` replaces it; `auto-renew` keeps it renewed. `import-origin-trust` stores the CA that signs an HTTPS target, so the Agent can verify that target.
+`issue` obtains a certificate for one published name and `renew` replaces it; `auto-renew` keeps it renewed. `import-origin-trust` stores the CA that signs an HTTPS target, so the Server can verify that target.
+
+Three certificates have different roles, and all of them are managed on the Server:
+
+| Certificate | Who sees or uses it | Where |
+| --- | --- | --- |
+| Server certificate (wildcard, single names, MCP Server) | visitors of published names and AI clients | `system certificate` |
+| Enrollment trust | a Managed Host, to recognize this Server; the enrollment sets it up, nothing is installed by hand | automatic |
+| Origin Trust | the Server, to check your own HTTPS application behind a Managed Host | `system certificate`, Origin Trust |
+
+A CA is stored once. The Wizard keeps with it the name in the certificates that it signed (or that they carry the public
+hostname of each service), and which CA new HTTPS services use; a single stored CA is used without being chosen. This holds
+for an enrollment, `set managed-host`, a new service on an Agent and a move from a Port to a hostname. A file that is stored
+already is recognized and not stored twice. `origin-trust` and `origin-tls-name` set another one for one service, and
+`origin-trust none` leaves it open. A ConfigurationBundle says exactly what it contains; nothing is added to it.
 
 The complete contract of names, verification and certificates is [CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md).
 
@@ -1006,6 +1031,26 @@ answers with yes. Inherited environment variables never do. `system restore`,
 | 4 | `system update rollback` only: the recovery failed as well; the output names the actual state |
 
 Leaving a wizard or a menu without a change ends with 0.
+
+## Product terms
+
+What the product shows uses these names on Linux, macOS and Windows:
+
+| Name | Meaning |
+| --- | --- |
+| DataRelay Link | the product |
+| Link Server | the Server that this repository installs |
+| Link Agent | the software on a Managed Host |
+| Link Control | the connection of a Link Agent to its Link Server |
+| Relay Engine | the program that carries the connections: the official release of the open source project FRP |
+
+FRP stays visible only here:
+
+- the version and the binary of the engine, always as `Relay Engine (FRP)`, such as `Relay Engine (FRP): 0.72.1`;
+- names that belong to the engine or to an existing installation: the programs `frps` and `frpc`, `/etc/frp`, their
+  configuration files and own log lines, names of units and tools that begin with `frp`, and variables `FRP_...`;
+- the licence, the SBOM and the names of the official archives, such as `frp_0.72.1_linux_amd64.tar.gz`;
+- identifiers in JSON output, such as the diagnostics check `frp_version`. The text output shows `relay_engine_version`.
 
 ## 18. Obsolete intermediate grammar
 

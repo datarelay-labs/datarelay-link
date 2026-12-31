@@ -122,7 +122,7 @@ function New-FrpProtectedDirectory {
 function Copy-FrpProtectedFile {
     <#
     .SYNOPSIS
-      Copy a file that may carry the plaintext FRP token (frpc.toml) or other
+      Copy a file that may carry the plaintext Link Control token (frpc.toml) or other
       sensitive state, restricting the copy before returning.
     #>
     param(
@@ -647,7 +647,7 @@ function Save-FrpClientState {
     $transport = ([string]$Transport).Trim().ToLowerInvariant()
     if (-not $transport) { $transport = 'tcp' }
     if ($transport -ne 'tcp' -and $transport -ne 'wss') {
-        throw 'ERROR: unsupported FRP transport'
+        throw 'ERROR: unsupported Link Control transport'
     }
     $map = ConvertTo-FrpServiceMap -Services $Services
     # Ensure no secrets in state

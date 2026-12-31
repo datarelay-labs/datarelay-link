@@ -85,7 +85,7 @@ def unescape_basic(s: str) -> str:
         code = int(mark[1:], 16) if len(mark) > 1 else 0xD800
         if code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF:
             return chr(code)
-        raise MigrationError('the FRP token in frps.toml has an escape sequence that TOML does not know')
+        raise MigrationError('the Link Control token in frps.toml has an escape sequence that TOML does not know')
 
     return re.sub(r'\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.|$)', value, s, flags=re.S)
 
@@ -118,7 +118,7 @@ def parse_frps_auth(toml_path: Path):
     try:
         text = toml_path.read_text(encoding='utf-8')
     except OSError as exc:
-        raise MigrationError('unable to read existing FRP server configuration') from exc
+        raise MigrationError('unable to read existing Link Server configuration') from exc
 
     for line in text.splitlines():
         raw = line.strip()
@@ -169,7 +169,7 @@ def existing_token_bytes(etc_dir: Path):
         return inline.encode('utf-8'), 'inline', None
 
     raise MigrationError(
-        'existing FRP configuration was found but no authentication token could be recovered'
+        'existing Relay Engine configuration was found but no authentication token could be recovered'
     )
 
 
@@ -190,7 +190,7 @@ def generate_token_bytes() -> bytes:
     try:
         return subprocess.check_output(['openssl', 'rand', '-hex', '32'], stderr=subprocess.DEVNULL)
     except (OSError, subprocess.CalledProcessError) as exc:
-        raise MigrationError('failed to generate a new FRP token') from exc
+        raise MigrationError('failed to generate a new Link Control token') from exc
 
 
 def ensure_server_token(etc_dir: Path, backup=True):
@@ -213,14 +213,14 @@ def ensure_server_token(etc_dir: Path, backup=True):
         action = 'generated'
 
     if not token_path.is_file() or token_path.stat().st_size == 0:
-        raise MigrationError('FRP server token file is missing after migration')
+        raise MigrationError('Link Control token file is missing after migration')
     os.chmod(token_path, 0o600)
 
     after_fp = semantic_fingerprint(token_path.read_bytes())
     preserved = 'N/A'
     if before_fp is not None:
         if before_fp != after_fp:
-            raise MigrationError('existing FRP token fingerprint changed during migration')
+            raise MigrationError('existing Link Control token fingerprint changed during migration')
         preserved = 'PASS'
 
     return {
@@ -279,9 +279,9 @@ def load_registry_json(path: Path):
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, json.JSONDecodeError) as exc:
-        raise MigrationError('unable to read an existing FRP registry') from exc
+        raise MigrationError('unable to read an existing Link Server registry') from exc
     if not isinstance(data, dict):
-        raise MigrationError('existing FRP registry has an unexpected format')
+        raise MigrationError('existing Link Server registry has an unexpected format')
     return data
 
 
@@ -401,7 +401,7 @@ def emit_registry(result):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Preserve FRP server tokens during install/migration')
+    parser = argparse.ArgumentParser(description='Preserve Link Control token during install/migration')
     sub = parser.add_subparsers(dest='cmd', required=True)
 
     p_ensure = sub.add_parser('ensure')
@@ -433,7 +433,7 @@ def main(argv=None):
         print(f'ERROR: {exc}', file=sys.stderr)
         return 1
     except Exception:
-        print('ERROR: FRP server migration failed', file=sys.stderr)
+        print('ERROR: Link Server migration failed', file=sys.stderr)
         return 1
     return 0
 

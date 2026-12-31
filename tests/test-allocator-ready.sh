@@ -115,7 +115,7 @@ if ! frp_wait_allocator_ready 6099 >"$WORKDIR/delayed.out" 2>"$WORKDIR/delayed.e
 fi
 [[ "$CURL_CALLS" -ge 4 ]] || fail "delayed ready retry count"
 [[ "$SLEEP_COUNT" -ge 3 ]] || fail "delayed ready should retry"
-grep -q 'Waiting for FRP allocator HTTPS listener' "$WORKDIR/delayed.out" || fail "delayed ready wait message"
+grep -q 'Waiting for enrollment and management HTTPS' "$WORKDIR/delayed.out" || fail "delayed ready wait message"
 pass "SERVER_ALLOCATOR_DELAYED_READY"
 
 # --- Healthz never succeeds: bounded timeout, non-zero exit.
@@ -128,7 +128,7 @@ frp_wait_allocator_ready 6099 >"$WORKDIR/timeout.out" 2>"$WORKDIR/timeout.err"
 timeout_rc=$?
 set -e
 [[ "$timeout_rc" -ne 0 ]] || fail "timeout should fail"
-grep -q 'ERROR: FRP allocator did not become ready within 2 seconds' "$WORKDIR/timeout.err" || fail "timeout error text"
+grep -q 'ERROR: enrollment and management HTTPS did not become ready within 2 seconds' "$WORKDIR/timeout.err" || fail "timeout error text"
 [[ "$SLEEP_COUNT" -ge 1 ]] || fail "timeout should have retried"
 [[ "$CURL_CALLS" -ge 2 ]] || fail "timeout should have curled more than once"
 pass "SERVER_ALLOCATOR_TIMEOUT"

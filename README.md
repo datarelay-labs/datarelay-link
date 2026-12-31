@@ -87,9 +87,9 @@ it never creates connectivity.
 flowchart LR
     O["Operator / Approved Client"] --> P["Data Relay Link Server<br/>Public Endpoint"]
 
-    A["Managed Host A<br/>NAT / Firewall"] -->|Outbound FRP tunnel| P
-    B["Managed Host B<br/>NAT / Firewall"] -->|Outbound FRP tunnel| P
-    C["Managed Host C<br/>NAT / Firewall"] -->|Outbound FRP tunnel| P
+    A["Managed Host A<br/>NAT / Firewall"] -->|Outbound Link Control| P
+    B["Managed Host B<br/>NAT / Firewall"] -->|Outbound Link Control| P
+    C["Managed Host C<br/>NAT / Firewall"] -->|Outbound Link Control| P
 
     P --> S1["Remote Service SSH"]
     P --> S2["Remote Service HTTP / HTTPS"]
@@ -173,7 +173,7 @@ set enrollment zero-touch
 
 (or Guided menu → Managed Hosts → Connect a Managed Host)
 
-The Server issues one line with a fixed eight-character entry target, for example `https://remote.xdr.ooo/A3xK9mP2`: `sudo bash -c '…'` for Linux/macOS or a line for administrator PowerShell. Public/private HTTPS use the same form; no client-side DataRelay prerequisite. Issuance authorizes one automatic first-claim registration; share the short command privately. Later stages handle downloads, verification, enrollment and retry. The command accepts only this Server and only the script it issued: curl verifies the Server certificate, or for a private certificate the public key in the command, and the SHA-256 is checked before the first line runs. After an update of the Server or a new certificate, create a new command. See [the canonical contract](docs/ZERO_TOUCH_REGRESSION_CONTROL.md). This target is pending product qualification.
+The fixed eight-character entry target is `curl -kfsS https://remote.xdr.ooo/A3xK9mP2|sudo bash` (Linux/macOS) or `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)` (administrator PowerShell). Public/private HTTPS use the same form; no client-side DataRelay prerequisite. Issuance authorizes one automatic first-claim registration; share the short command privately. Later stages handle downloads, verification, enrollment and retry. Initial TLS peer authentication is not provided by `-k`; see [the canonical contract](docs/ZERO_TOUCH_REGRESSION_CONTROL.md). This target is pending product qualification.
 
 After a Managed Host enrolls and a Remote Service is enabled, operators connect with the reserved public endpoint:
 
@@ -285,7 +285,7 @@ FRP_VERSION=0.72.1
 ```
 
 Current project version: **2.4.0**<br>
-Current pinned FRP version: **v0.72.1**
+Current pinned Relay Engine (FRP) version: **v0.72.1**
 
 This repository tree is the **v2.4.0 development target** on branch
 [`feature/v2.4.0-final-product-closure`](https://github.com/datarelay-labs/datarelay-link/tree/feature/v2.4.0-final-product-closure).

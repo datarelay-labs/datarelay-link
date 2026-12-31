@@ -305,7 +305,7 @@ class RuntimeApplyRemoveTests(unittest.TestCase):
         with mock.patch.object(runtime, "_restart_frpc") as restart:
             result = runtime.apply_agent_runtime(self.plane, root=self.tmp)
         self.assertFalse(result["ok"], result)
-        self.assertIn("unsupported FRP transport", result["error"])
+        self.assertIn("unsupported Link Control transport", result["error"])
         self.assertEqual((frp / "frpc.toml").read_text(encoding="utf-8"), existing)
         restart.assert_not_called()
 

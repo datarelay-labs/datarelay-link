@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agent runtime sync must keep the saved customer proxy on the FRP control dial.
+"""Agent runtime sync must keep the saved customer proxy on the Link Control dial.
 
 Real-host finding (ubuntu24, proxy-path Zero-Touch): the installer's shell
 renderer wrote ``transport.proxyURL``, but the Agent runtime renderer

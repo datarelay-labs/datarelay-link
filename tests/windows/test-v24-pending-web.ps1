@@ -45,7 +45,7 @@ try {
     }
     function Invoke-FrpV24MgmtRequest {
         param($Method,$Path,$Body)
-        if ($script:offline) { throw 'ERROR: allocator request failed: offline fixture' }
+        if ($script:offline) { throw 'ERROR: the request to the Link Server failed: offline fixture' }
         if ($Method -eq 'GET') {
             if ($script:failNextCatalog) {$script:failNextCatalog=$false;throw 'injected projection refresh failure'}
             Assert-FrpEqual '/v1/catalog' $Path 'only catalog reads'

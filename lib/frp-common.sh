@@ -1158,7 +1158,7 @@ frp_detect_architecture() {
 frp_checksum_for() {
   local version="$1" arch="$2" os="${3:-$(frp_os)}"
   if [[ "$version" != "$FRP_VERSION" ]]; then
-    echo "ERROR: FRP ${version} is not the tested version (${FRP_VERSION})" >&2
+    echo "ERROR: Relay Engine (FRP) ${version} is not the tested version (${FRP_VERSION})" >&2
     return 1
   fi
   case "${os}/${arch}" in
@@ -2600,7 +2600,7 @@ frp_validate_frp_binary() {
   fi
   ver="$(frp_parse_binary_version "$bin")"
   if [[ "$ver" != "$expected_ver" ]]; then
-    echo "ERROR: candidate FRP version (${ver}) is not the pinned version (${expected_ver})" >&2
+    echo "ERROR: candidate Relay Engine (FRP) version (${ver}) is not the pinned version (${expected_ver})" >&2
     return 1
   fi
   return 0

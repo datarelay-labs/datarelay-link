@@ -85,7 +85,7 @@ class RemoteServiceShowDiagnosisTests(unittest.TestCase):
         # Existing view is preserved.
         self.assertIn("Remote Service: web", text)
         self.assertIn("Status: HEALTHY", text)
-        self.assertIn("Verification: Current Agent/FRP proxy verified.", text)
+        self.assertIn("Verification: Current Agent connection verified.", text)
         # New diagnosis block on the same view.
         self.assertIn("Diagnosis:", text)
         self.assertIn("No failing stage was observed.", text)
@@ -118,7 +118,7 @@ class RemoteServiceShowDiagnosisTests(unittest.TestCase):
         self.assertIn("Status: DEGRADED", text)
         self.assertIn("First failing stage: Tunnel/Agent - Server management identity could not be verified", text)
         self.assertIn("system diagnostics; on the Server: show managed-hosts", text)
-        self.assertNotIn("Verification: Current Agent/FRP proxy verified.", text)
+        self.assertNotIn("Verification: Current Agent connection verified.", text)
 
     def test_unconfirmed_proxy_generation_points_to_synchronize(self):
         rc, text, _ = self._show(
@@ -141,7 +141,7 @@ class RemoteServiceShowDiagnosisTests(unittest.TestCase):
         self.assertIn("Enabled: NO", text)
         self.assertIn("Remote Service=NOT TESTED (configured)", text)
         self.assertNotIn("First failing stage", text)
-        self.assertNotIn("Verification: Current Agent/FRP proxy verified.", text)
+        self.assertNotIn("Verification: Current Agent connection verified.", text)
 
     def test_unknown_service_keeps_original_error_and_adds_no_diagnosis(self):
         root = tempfile.TemporaryDirectory()

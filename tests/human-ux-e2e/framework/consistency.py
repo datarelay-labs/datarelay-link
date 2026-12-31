@@ -100,7 +100,7 @@ def assert_agent_host_terminology(texts: dict[str, str]) -> list[Finding]:
 def re_search_legacy_client(text: str) -> bool:
     import re
 
-    return bool(re.search(r"\b(client host|FRP client|frpc client role)\b", text or "", re.I))
+    return bool(re.search(r"\b(client host|Link Agent|frpc client role)\b", text or "", re.I))
 
 
 def assert_version_identity(

@@ -86,7 +86,7 @@ class GuidedPreflight(unittest.TestCase):
         for platform in (1, 2, 3):
             with self.subTest(platform=platform):
                 text = self.invoke(platform, usable=False)
-                self.assertIn("allocator CA SHA256 fingerprint is unavailable", text)
+                self.assertIn("the SHA256 fingerprint of the Server CA is unavailable", text)
                 self.assertNotIn("Managed Host details", text)
                 self.assertNotIn("Configure services", text)
 

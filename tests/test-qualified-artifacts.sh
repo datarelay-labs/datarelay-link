@@ -109,13 +109,13 @@ cp "$WORKDIR/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz" "$WORKDIR/frp-g
 cp "$WORKDIR/frp-good.tar.gz" "$WORKDIR/frp-bad.tar.gz"
 printf x >>"$WORKDIR/frp-bad.tar.gz"
 if python3 "$ROOT/lib/drlink_qualified_artifacts.py" verify \
-    --file "$WORKDIR/frp-bad.tar.gz" --sha256 "$FRP_SHA256_AMD64" --kind FRP \
+    --file "$WORKDIR/frp-bad.tar.gz" --sha256 "$FRP_SHA256_AMD64" --kind "Relay Engine (FRP)" \
     --platform linux --architecture amd64 >/dev/null 2>"$WORKDIR/corrupt.err"; then
   fail "corrupt artifact should fail"
 fi
 grep -q 'No changes were applied' "$WORKDIR/corrupt.err" || fail "corrupt public error"
 python3 "$ROOT/lib/drlink_qualified_artifacts.py" verify \
-  --file "$WORKDIR/frp-good.tar.gz" --sha256 "$FRP_SHA256_AMD64" --kind FRP \
+  --file "$WORKDIR/frp-good.tar.gz" --sha256 "$FRP_SHA256_AMD64" --kind "Relay Engine (FRP)" \
   --platform linux --architecture amd64 >/dev/null || fail "restored artifact verify"
 pass "CORRUPT_ARTIFACT_FAIL_CLOSED"
 
@@ -127,7 +127,7 @@ if grep -n 'github.com/fatedier' "$ROOT/install-client.sh"; then
   fail "install-client still references fatedier"
 fi
 if ! grep -q 'frp_allocator_curl' "$ROOT/install-client.sh"; then
-  fail "install-client FRP download must use pinned allocator CA"
+  fail "install-client Relay Engine (FRP) download must use pinned allocator CA"
 fi
 if grep -n 'github.com/fatedier/frp/releases' "$ROOT/install-server.sh"; then
   fail "install-server still downloads fatedier releases"

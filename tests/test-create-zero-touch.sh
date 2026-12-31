@@ -475,7 +475,7 @@ PY2
 for platform in 1 2 3; do
   run_repl "$SERVER" "$WORKDIR/early-preflight-fail-$platform.out" \
     'set enrollment zero-touch' "$platform" exit || true
-  grep -q 'ERROR: allocator CA SHA256 fingerprint is unavailable' \
+  grep -q 'ERROR: the SHA256 fingerprint of the Server CA is unavailable' \
     "$WORKDIR/early-preflight-fail-$platform.out" \
     || { tail -35 "$WORKDIR/early-preflight-fail-$platform.out" >&2; fail "early prerequisite error missing for platform $platform"; }
   ! grep -q '^Managed Host details$' "$WORKDIR/early-preflight-fail-$platform.out" \

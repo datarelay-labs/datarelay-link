@@ -56,7 +56,7 @@ pass "UPGRADE_DOCS"
 
 export FRP_UPSTREAM_VERSION_OVERRIDE="0.99.0"
 "$ROOT/tools/frp-upstream" >/tmp/frp-up.out
-grep -q 'Tested FRP    : 0.72.1' /tmp/frp-up.out || fail "tested version"
+grep -q 'Tested Relay Engine (FRP)    : 0.72.1' /tmp/frp-up.out || fail "tested version"
 grep -q 'Upstream      : 0.99.0' /tmp/frp-up.out || fail "upstream override"
 grep -q 'No update was performed' /tmp/frp-up.out || fail "no install"
 grep -q 'sudo drlink system update engine' /tmp/frp-up.out || fail "canonical engine update guidance"

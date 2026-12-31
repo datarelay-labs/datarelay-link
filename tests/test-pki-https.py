@@ -477,7 +477,7 @@ def test_enroll_single443_transport():
 def test_localhost_san_invariant():
     cases = [
         ('203.0.113.10', set(), {'203.0.113.10', '127.0.0.1'}, {'localhost'}),
-        ('frp.example.test', {'frp.example.test', 'localhost'}, {'127.0.0.1'}, set()),
+        ('link.example.test', {'link.example.test', 'localhost'}, {'127.0.0.1'}, set()),
     ]
     for public_host, extra_dns, extra_ips, _ in cases:
         dns, ips = frp_pki.collect_identities(public_host)

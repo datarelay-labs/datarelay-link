@@ -25,12 +25,12 @@ function New-FrpClientToml {
     $transport = ([string]$Transport).Trim().ToLowerInvariant()
     if (-not $transport) { $transport = 'tcp' }
     if ($transport -ne 'tcp' -and $transport -ne 'wss') {
-        throw 'ERROR: unsupported FRP transport'
+        throw 'ERROR: unsupported Link Control transport'
     }
     if ($transport -eq 'wss') {
         if (-not $TrustedCaFile) { $TrustedCaFile = Get-FrpAllocatorCaPath }
         if (-not (Test-Path -LiteralPath $TrustedCaFile)) {
-            throw 'ERROR: allocator CA is required for WSS FRP control'
+            throw 'ERROR: the CA of the Link Server is required for Link Control over WSS'
         }
     }
 

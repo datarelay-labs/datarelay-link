@@ -133,11 +133,11 @@ reset_env
 export FRP_PUBLIC_HOST='203.0.113.10'
 export FRP_ALLOCATOR_PUBLIC_PORT=9443
 export FRP_ALLOCATOR_LISTEN_PORT=6099
-export FRP_ALLOCATOR_URL='https://frp.example.com:9443/enroll'
+export FRP_ALLOCATOR_URL='https://link.example.com:9443/enroll'
 export FRP_SERVER_CONFIG="$WORKDIR/missing-config.json"
 load_existing_server_config
 resolve_server_settings
-[[ "$FRP_ALLOCATOR_PUBLIC_URL" == 'https://frp.example.com:9443/enroll' ]] || fail "explicit URL rewritten"
+[[ "$FRP_ALLOCATOR_PUBLIC_URL" == 'https://link.example.com:9443/enroll' ]] || fail "explicit URL rewritten"
 pass "explicit HTTPS allocator URL preserved"
 
 # Plain HTTP allocator URL is rejected.
@@ -284,11 +284,11 @@ pass "CASE D rerun preserves runtime config"
 reset_env
 export FRP_SERVER_CONFIG="$EXISTING"
 export FRP_PUBLIC_HOST='192.0.2.10'
-export FRP_ALLOCATOR_URL='https://frp.example.test/enroll'
+export FRP_ALLOCATOR_URL='https://link.example.test/enroll'
 load_existing_server_config
 resolve_server_settings
 [[ "$FRP_PUBLIC_IP" == '192.0.2.10' ]] || fail "env should override existing public host"
-[[ "$FRP_ALLOCATOR_PUBLIC_URL" == 'https://frp.example.test/enroll' ]] || fail "env should override existing allocator URL"
+[[ "$FRP_ALLOCATOR_PUBLIC_URL" == 'https://link.example.test/enroll' ]] || fail "env should override existing allocator URL"
 pass "explicit env overrides existing config"
 
 legacy_owner='RickLee-kr'
@@ -562,13 +562,13 @@ from urllib.parse import urlparse
 for cfg in (domain_cfg, ip_cfg):
     expected = S.bootstrap_authority(cfg)
     assert mod.entry_authority_for_cfg(cfg) == expected
-    assert '-fsS https://' + expected + '/' + locator + ')' in zt.render_entry_command(
-        expected, locator, 'linux', digest='0' * 64)
+    assert zt.render_entry_command(expected, locator, 'linux') == (
+        'curl -kfsS https://' + expected + '/' + locator + '|sudo bash')
 assert ip_cfg.get('public_hostname') == 'remote.xdr.ooo'
 override = dict(ip_cfg, bootstrap_hostname='bootstrap.example.com')
 assert mod.entry_authority_for_cfg(override) == 'bootstrap.example.com'
-assert '-fsS https://bootstrap.example.com/A3xK9mP2)' in zt.render_entry_command(
-    'bootstrap.example.com', locator, 'windows', digest='0' * 64)
+assert zt.render_entry_command('bootstrap.example.com', locator, 'windows') == (
+    'iex(curl.exe -kfsS https://bootstrap.example.com/A3xK9mP2|Out-String)')
 print('ok')
 PY
 pass "ZT_ENTRY_AUTHORITY_PARITY"

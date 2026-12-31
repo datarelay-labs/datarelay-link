@@ -190,7 +190,7 @@ frp_client_recover_orphan_allocator_ca_macos() {
   [[ "$actual" != "$expected" || "$scratch" == "1" ]] || return 0
   actual="$(frp_ca_fingerprint_file "$source")" || return 1
   [[ "$actual" == "$expected" ]] || {
-    echo "ERROR: incoming allocator CA fingerprint mismatch" >&2
+    echo "ERROR: incoming Link Server CA fingerprint mismatch" >&2
     return 1
   }
   frp_client_verify_fresh_source_provenance "$source" || return 1
@@ -238,7 +238,7 @@ frp_client_orphan_residue_linux() {
   source="$FRP_ALLOCATOR_CA_FILE"
   expected="$(frp_normalize_ca_fingerprint "$FRP_ALLOCATOR_CA_SHA256")" || return 1
   actual="$(frp_ca_fingerprint_file "$source")" || return 1
-  [[ "$actual" == "$expected" ]] || { echo "ERROR: incoming allocator CA fingerprint mismatch" >&2; return 1; }
+  [[ "$actual" == "$expected" ]] || { echo "ERROR: incoming Link Server CA fingerprint mismatch" >&2; return 1; }
   frp_client_verify_fresh_source_provenance "$source" || return 1
   printf '%s' "$plan" | PYTHONDONTWRITEBYTECODE=1 python3 "${_FRP_CLIENT_COMMON_DIR}/drlink_agent_residue.py" apply "$sandbox" ${args[@]+"${args[@]}"} || return 1
   frp_atomic_install_allocator_ca "$source" "$expected" || return 1
@@ -286,7 +286,7 @@ frp_ca_validate_x509() {
   local src="$1"
   local err="${2:-allocator CA is not a valid X.509 certificate}"
   if ! command -v openssl >/dev/null 2>&1; then
-    echo "ERROR: openssl is required to validate the allocator CA" >&2
+    echo "ERROR: openssl is required to validate the Link Server CA" >&2
     return 1
   fi
   if ! openssl x509 -in "$src" -noout >/dev/null 2>&1; then
@@ -365,7 +365,7 @@ frp_atomic_install_allocator_ca() {
   # Only the certificate that was checked: whatever else the file holds would be trusted as well.
   if ! openssl x509 -in "$src" -out "$tmp" 2>/dev/null; then
     rm -f "$tmp"
-    echo "ERROR: allocator CA is not a valid X.509 certificate" >&2
+    echo "ERROR: the Link Server CA is not a valid X.509 certificate" >&2
     return 1
   fi
   chmod 644 "$tmp"
@@ -383,22 +383,22 @@ frp_bootstrap_allocator_ca() {
 
   if ! frp_valid_https_allocator_url "$url"; then
     if [[ "$url" == http://* ]]; then
-      echo "ERROR: plain HTTP allocator URL is not supported; HTTPS is required" >&2
+      echo "ERROR: plain HTTP enrollment URL is not supported; HTTPS is required" >&2
     else
-      echo "ERROR: FRP allocator URL must be an https:// URL with a host" >&2
+      echo "ERROR: Link Server URL must be an https:// URL with a host" >&2
     fi
     return 1
   fi
 
   if [[ -n "${FRP_ALLOCATOR_CA_FILE:-}" ]]; then
     [[ -f "$FRP_ALLOCATOR_CA_FILE" ]] || {
-      echo "ERROR: pre-provisioned allocator CA file is missing" >&2
+      echo "ERROR: pre-provisioned Link Server CA file is missing" >&2
       return 1
     }
     if [[ -f "$dest" && -n "${FRP_BOOTSTRAP_LOCATOR:-}" ]]; then
       actual="$(frp_ca_fingerprint_file "$dest")" || return 1
       if [[ "$actual" != "$(frp_normalize_ca_fingerprint "$expected")" ]]; then
-        echo "ERROR: existing allocator CA fingerprint mismatch" >&2
+        echo "ERROR: existing Link Server CA fingerprint mismatch" >&2
         return 1
       fi
     fi
@@ -425,7 +425,7 @@ frp_bootstrap_allocator_ca() {
   fi
 
   if [[ -z "$expected" ]]; then
-    echo "ERROR: allocator CA SHA256 fingerprint is required for first enrollment" >&2
+    echo "ERROR: the SHA256 fingerprint of the Link Server CA is required for first enrollment" >&2
     echo "Set FRP_ALLOCATOR_CA_SHA256 from sudo drlink set enrollment, or supply FRP_ALLOCATOR_CA_FILE." >&2
     return 1
   fi
@@ -435,7 +435,7 @@ frp_bootstrap_allocator_ca() {
   }
 
   origin="$(frp_allocator_origin_url "$url")" || {
-    echo "ERROR: cannot derive allocator origin from URL" >&2
+    echo "ERROR: cannot derive the Link Server address from the enrollment URL" >&2
     return 1
   }
   ca_url="${origin}/ca.crt"
@@ -447,14 +447,14 @@ frp_bootstrap_allocator_ca() {
     -o "$tmp" \
     "$ca_url"; then
     rm -f "$tmp"
-    echo "ERROR: allocator TLS CA certificate could not be downloaded from ${ca_url}" >&2
+    echo "ERROR: the CA certificate of the Link Server could not be downloaded from ${ca_url}" >&2
     return 1
   fi
-  if ! frp_ca_validate_x509 "$tmp" "downloaded allocator CA is not a valid X.509 certificate"; then
+  if ! frp_ca_validate_x509 "$tmp" "downloaded Link Server CA is not a valid X.509 certificate"; then
     rm -f "$tmp"
     return 1
   fi
-  if ! actual="$(frp_ca_fingerprint_file "$tmp" "downloaded allocator CA is not a valid X.509 certificate")"; then
+  if ! actual="$(frp_ca_fingerprint_file "$tmp" "downloaded Link Server CA is not a valid X.509 certificate")"; then
     rm -f "$tmp"
     return 1
   fi
@@ -480,19 +480,19 @@ frp_explain_allocator_curl_error() {
   local lowered
   lowered="$(printf '%s' "$text" | tr '[:upper:]' '[:lower:]')"
   if [[ "$lowered" == *'could not get local issuer'* || "$lowered" == *'unable to get local issuer'* || "$lowered" == *'unknown ca'* ]]; then
-    echo "ERROR: allocator TLS verification failed: unknown CA" >&2
+    echo "ERROR: Link Server TLS verification failed: unknown CA" >&2
   elif [[ "$lowered" == *'does not match'* || "$lowered" == *'alternative certificate subject'* || "$lowered" == *'hostname'* ]]; then
-    echo "ERROR: allocator TLS verification failed: server certificate hostname mismatch" >&2
+    echo "ERROR: Link Server TLS verification failed: server certificate hostname mismatch" >&2
   elif [[ "$lowered" == *'expired'* ]]; then
-    echo "ERROR: allocator TLS verification failed: expired certificate" >&2
+    echo "ERROR: Link Server TLS verification failed: expired certificate" >&2
   elif [[ "$lowered" == *'not yet valid'* ]]; then
-    echo "ERROR: allocator TLS verification failed: certificate is not yet valid" >&2
+    echo "ERROR: Link Server TLS verification failed: certificate is not yet valid" >&2
   elif [[ "$lowered" == *'timed out'* || "$lowered" == *'timeout'* ]]; then
     echo "ERROR: the Data Relay Link server did not answer in time" >&2
   elif [[ "$lowered" == *'connection refused'* || "$lowered" == *'failed to connect'* ]]; then
-    echo "ERROR: allocator TLS listener unavailable" >&2
+    echo "ERROR: the Link Server does not answer by TLS" >&2
   else
-    echo "ERROR: allocator request failed" >&2
+    echo "ERROR: the request to the Link Server failed" >&2
   fi
   if [[ -n "$text" ]]; then
     printf '%s\n' "$text" >&2
@@ -503,7 +503,7 @@ frp_allocator_curl() {
   local ca dest
   dest="$(frp_allocator_ca_path)"
   if [[ ! -f "$dest" ]]; then
-    echo "ERROR: trusted allocator CA is missing (${dest})" >&2
+    echo "ERROR: trusted Link Server CA is missing (${dest})" >&2
     echo "ERROR: unknown CA; re-run enrollment with FRP_ALLOCATOR_CA_SHA256" >&2
     return 1
   fi
@@ -775,14 +775,14 @@ import re, sys
 from pathlib import Path
 path = Path(sys.argv[1])
 if not path.is_file():
-    raise SystemExit('ERROR: existing FRP client configuration is missing; re-enroll this Agent Host.')
+    raise SystemExit('ERROR: the Relay Engine configuration of this Agent is missing; re-enroll this Agent Host.')
 text = path.read_text(encoding='utf-8')
 for line in text.splitlines():
     m = re.match(r'^\s*auth\.token\s*=\s*"(.*)"\s*$', line)
     if m:
         sys.stdout.write(m.group(1))
         raise SystemExit(0)
-raise SystemExit('ERROR: existing FRP client configuration is missing the FRP token; re-enroll this Agent Host.')
+raise SystemExit('ERROR: the Link Control token of this Agent is missing; re-enroll this Agent Host.')
 PY
 }
 
@@ -1407,7 +1407,7 @@ Generate one on the Data Relay Link server with:
 
 The Enrollment Code is short-lived. Enter it only here.
 It authorizes this first enrollment (or a later recovery).
-It is not stored on this Agent Host and it is not the FRP token.
+It is not stored on this Agent Host and it is not the Link Control token.
 After enrollment, this Agent Host uses a local management identity
 for ordinary configuration changes.
 
@@ -1423,7 +1423,7 @@ frp_ux_enrollment_help() {
 Enrollment Code
   Generated on the Data Relay Link server with: sudo drlink set enrollment manual
   Short-lived bootstrap/recovery credential. Entered interactively.
-  Not stored. Not the FRP token.
+  Not stored. Not the Link Control token.
   Needed for first enrollment, recovering a lost local identity,
   or after an administrator revokes this Agent Host's management access.
   Ordinary later changes use this Agent Host's local management identity.
@@ -1536,7 +1536,7 @@ Select the type of service you want to publish.
 3) HTTPS
    Web application using HTTPS.
    Default target: 127.0.0.1:443
-   FRP forwards the TCP connection without terminating TLS.
+   The Link Server forwards the TCP connection without terminating TLS.
 
 4) Custom TCP
    Any other TCP service.
@@ -1730,7 +1730,7 @@ else:
     print()
 print('The installer will:')
 print()
-print(f'  - install FRP v{version}')
+print(f'  - install Relay Engine (FRP) v{version}')
 if sys.argv[3] == 'darwin':
     print('  - create /Library/Application Support/drlink/frpc.toml')
     print('  - write /Library/Application Support/drlink/client-state.json')
@@ -1746,10 +1746,10 @@ else:
     if services:
         print('  - install the frpc systemd service')
         print('  - enable drlink-client at boot')
-        print('  - start the FRP client')
+        print('  - start the Relay Engine')
     else:
         print('  - install the frpc systemd service (left stopped)')
-        print('  - leave the FRP client stopped until a service is added')
+        print('  - leave the Relay Engine stopped until a service is added')
 print()
 PY
 }
@@ -1961,7 +1961,7 @@ spec = importlib.util.spec_from_file_location('frp_health_check', sys.argv[12])
 HC = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(HC)
 if transport not in ('tcp', 'wss'):
-    raise SystemExit('ERROR: unsupported FRP transport')
+    raise SystemExit('ERROR: unsupported Link Control transport')
 services = {}
 if isinstance(services_raw, list):
     items = services_raw
@@ -2217,21 +2217,21 @@ local_path, alloc_path = Path(sys.argv[1]), Path(sys.argv[2])
 local = json.loads(local_path.read_text(encoding='utf-8'))
 allocated = json.loads(alloc_path.read_text(encoding='utf-8'))
 if not isinstance(allocated, list):
-    raise SystemExit('ERROR: allocator response services are invalid')
+    raise SystemExit('ERROR: the services in the answer of the Link Server are invalid')
 by_id = {}
 for item in allocated:
     sid = str(item.get('id', '')).strip()
     if not sid:
-        raise SystemExit('ERROR: allocator response is missing a service id')
+        raise SystemExit('ERROR: the answer of the Link Server is missing a service id')
     if 'remote_port' not in item:
-        raise SystemExit(f'ERROR: allocator response is missing remote_port for {sid}')
+        raise SystemExit(f'ERROR: the answer of the Link Server is missing remote_port for {sid}')
     by_id[sid] = int(item['remote_port'])
 if len(by_id) != len(local):
-    raise SystemExit('ERROR: allocator did not return every requested service')
+    raise SystemExit('ERROR: the Link Server did not return every requested service')
 for item in local:
     sid = item['id']
     if sid not in by_id:
-        raise SystemExit(f'ERROR: allocator did not allocate a port for {sid}')
+        raise SystemExit(f'ERROR: the Link Server did not allocate a port for {sid}')
     item['remote_port'] = by_id[sid]
 local_path.write_text(json.dumps(local, indent=2)+'\n', encoding='utf-8')
 PY
@@ -2248,14 +2248,14 @@ render_frpc_toml() {
   case "$transport" in
     tcp|wss) ;;
     *)
-      echo "ERROR: unsupported FRP transport ${transport}" >&2
+      echo "ERROR: unsupported Link Control transport ${transport}" >&2
       return 1
       ;;
   esac
   if [[ "$transport" == "wss" ]]; then
     ca_file="$(frp_allocator_ca_path)"
     if [[ ! -f "$ca_file" ]]; then
-      echo "ERROR: allocator CA is required for WSS FRP control" >&2
+      echo "ERROR: the CA of the Link Server is required for Link Control over WSS" >&2
       return 1
     fi
   fi
@@ -3061,7 +3061,7 @@ frp_redeem_bootstrap_locator() {
     return 1
   fi
   origin="$(frp_allocator_origin_url "$allocator_url")" || {
-    echo "ERROR: cannot derive allocator origin from URL" >&2
+    echo "ERROR: cannot derive the Link Server address from the enrollment URL" >&2
     frp_emit_failure_class BOOTSTRAP_REDEEM_FAILED
     return 1
   }
@@ -3165,7 +3165,7 @@ frp_client_apply_reconcile_runtime() {
     if [[ -f "$toml" ]]; then
       token="$(frp_token_from_toml_file "$toml" || true)"
       if [[ -z "$token" ]]; then
-        echo "ERROR: cannot regenerate frpc.toml; FRP token is unavailable." >&2
+        echo "ERROR: cannot regenerate frpc.toml; Link Control token is unavailable." >&2
         frp_emit_failure_class CONFIG_GENERATION_FAILED
         echo "RECOVERY_REQUIRED=YES" >&2
         return 1
@@ -3535,7 +3535,7 @@ if path != '/enroll':
 print(urlunsplit((p.scheme, p.netloc, '/enroll/preflight', '', '')))
 PY
 )" || {
-    echo "ERROR: allocator enrollment URL is invalid for preflight" >&2
+    echo "ERROR: the enrollment URL is invalid" >&2
     return 1
   }
 
@@ -3640,7 +3640,7 @@ PYCOMPURL
     frp_client_hook_log enroll
   fi
   if [[ "${FRP_CLIENT_HOOK_ENROLL_FAIL:-}" == "1" ]]; then
-    echo "ERROR: allocator unavailable" >&2
+    echo "ERROR: the Link Server is unavailable" >&2
     return 3 # explicit pre-send fixture: no mutation possible
   fi
   if [[ "$recovery_mode" != 3 && "$recovery_mode" != 4 && -n "${FRP_CLIENT_ENROLL_COUNT_FILE:-}" ]]; then
@@ -3797,7 +3797,7 @@ secret=os.environ['MGMT_MAC_KEY']
 d=json.loads(os.environ['RESPONSE'])
 if isinstance(d, dict) and d.get('error'):
     err=str(d.get('error') or '')
-    print(f'ERROR: allocator rejected the change: {err}', file=sys.stderr)
+    print(f'ERROR: the Link Server rejected the change: {err}', file=sys.stderr)
     lowered=err.lower()
     if 'revoked' in lowered or 'does not have a management identity' in lowered or 'unknown client identity' in lowered:
         raise SystemExit(2)
@@ -3808,7 +3808,7 @@ received=d.pop('response_hmac',None)
 canonical=json.dumps(d,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 expected=hmac.new(secret.encode(),canonical.encode(),hashlib.sha256).hexdigest()
 if not received or not hmac.compare_digest(received,expected):
-    raise SystemExit('ERROR: allocator response HMAC verification failed')
+    raise SystemExit('ERROR: the answer of the Link Server HMAC verification failed')
 if os.environ['RECOVERY_MODE'] == '4':
     if not isinstance(d.get('registry_service_ids'), list):
         raise SystemExit('ERROR: allocator returned a malformed reconcile response')
@@ -3866,10 +3866,10 @@ if 'token_ciphertext' in d or 'mgmt_mac_key' in d or d.get('token'):
     raise SystemExit('ERROR: allocator returned unexpected secret material')
 services=d.get('services')
 if not isinstance(services, list):
-    raise SystemExit('ERROR: allocator response is missing services')
+    raise SystemExit('ERROR: the answer of the Link Server is missing services')
 transport=str(d.get('frp_transport') or 'tcp').strip().lower() or 'tcp'
 if transport not in ('tcp', 'wss'):
-    raise SystemExit('ERROR: allocator returned an unsupported FRP transport')
+    raise SystemExit('ERROR: the Link Server returned an unsupported Link Control transport')
 Path(os.environ['ALLOCATED_FILE']).write_text(json.dumps(services)+'\n', encoding='utf-8')
 meta={
     'frp_server': str(d['frp_server']),
@@ -3942,7 +3942,7 @@ if not isinstance(d, dict):
     print('ERROR: allocator returned an invalid enrollment response', file=sys.stderr)
     raise SystemExit(1)
 if d.get('error'):
-    print(f"ERROR: allocator rejected enrollment: {d.get('error')}", file=sys.stderr)
+    print(f"ERROR: the Link Server rejected enrollment: {d.get('error')}", file=sys.stderr)
     if 'timestamp' in str(d.get('error')):
         print('Set the time of this host (NTP), then run the same command again.', file=sys.stderr)
         raise SystemExit(4)
@@ -3953,21 +3953,21 @@ received=d.pop('response_hmac',None)
 canonical=json.dumps(d,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 expected=hmac.new(secret.encode(),canonical.encode(),hashlib.sha256).hexdigest()
 if not received or not hmac.compare_digest(received,expected):
-    raise SystemExit('ERROR: allocator response HMAC verification failed')
+    raise SystemExit('ERROR: the answer of the Link Server HMAC verification failed')
 if 'ssh_port' in d or 'https_port' in d:
     raise SystemExit('ERROR: allocator returned a legacy SSH/HTTPS response')
 if 'mgmt_mac_key' in d:
     raise SystemExit('ERROR: allocator returned unexpected secret material')
 services=d.get('services')
 if not isinstance(services, list):
-    raise SystemExit('ERROR: allocator response is missing services')
+    raise SystemExit('ERROR: the answer of the Link Server is missing services')
 transport=str(d.get('frp_transport') or 'tcp').strip().lower() or 'tcp'
 if transport not in ('tcp', 'wss'):
-    raise SystemExit('ERROR: allocator returned an unsupported FRP transport')
+    raise SystemExit('ERROR: the Link Server returned an unsupported Link Control transport')
 Path(os.environ['ALLOCATED_FILE']).write_text(json.dumps(services)+'\n', encoding='utf-8')
 token=str(d.get('token_ciphertext') or '')
 if not token:
-    raise SystemExit('ERROR: allocator response is missing token_ciphertext')
+    raise SystemExit('ERROR: the answer of the Link Server is missing token_ciphertext')
 meta={
     'frp_server': str(d['frp_server']),
     'frp_server_port': str(d['frp_server_port']),
@@ -4001,7 +4001,7 @@ frp_decrypt_token() {
   py="$(frp_mgmt_auth_py)"
   token="$(printf '%s' "$ciphertext" | FRP_ENROLL_SECRET="$secret" python3 "$py" decrypt-token 2>/dev/null || true)"
   if [[ -z "$token" ]]; then
-    echo "ERROR: failed to decrypt FRP token" >&2
+    echo "ERROR: failed to decrypt Link Control token" >&2
     return 1
   fi
   printf '%s' "$token"
@@ -4217,7 +4217,7 @@ PY
   frp_atomic_copy_file "$access" "$tmp_access" 0644
   rm -f "$tmp_access"
   echo "Applied local changes."
-  echo "Allocator contacted : NO"
+  echo "Server contacted    : NO"
   echo "frpc restarted      : NO"
 }
 
@@ -4232,7 +4232,7 @@ by_id = {str(item['id']): int(item['remote_port']) for item in allocated}
 services = state['services']
 enabled_ids = [sid for sid, rec in services.items() if rec.get('enabled', True) is not False]
 if set(by_id) != set(enabled_ids):
-    raise SystemExit('ERROR: allocator did not return every requested enabled service')
+    raise SystemExit('ERROR: the Link Server did not return every requested enabled service')
 for sid, rec in services.items():
     if rec.get('enabled', True) is False:
         continue
@@ -4882,7 +4882,7 @@ frp_lifecycle_recover() {
       token="$(frp_token_from_toml_file "$backup/frpc.toml" || true)"
     fi
     if [[ -z "$token" ]]; then
-      echo "ERROR: frpc.toml is missing and the FRP token is not available from backups." >&2
+      echo "ERROR: frpc.toml is missing and the Link Control token is not available from backups." >&2
       echo "RECOVERY_REQUIRED: restore frpc.toml from backup or re-enroll this Agent." >&2
       frp_emit_failure_class RECOVERY_REQUIRED
       return 2
@@ -6592,7 +6592,7 @@ PY
   if [[ -f "$dest" ]]; then
     # Earlier versions stored all that was in the file next to the certificate they checked.
     frp_atomic_install_allocator_ca "$dest" "$expected" || return 1
-    echo "Allocator CA             : kept only the certificate of this Server"
+    echo "Link Server CA           : kept only the certificate of this Server"
     return 0
   fi
   for legacy in /etc/frp-auto-deploy/allocator-ca.crt /etc/frp/allocator-ca.crt; do
@@ -6601,7 +6601,7 @@ PY
     # Reuse the enrolled trust anchor verbatim; never fetch/reissue a CA or
     # replace an existing canonical trust anchor during ordinary upgrade.
     frp_atomic_install_allocator_ca "$legacy" "$expected" || return 1
-    echo "Allocator CA             : migrated existing enrolled trust"
+    echo "Link Server CA           : migrated existing enrolled trust"
     return 0
   done
   return 0
@@ -6630,7 +6630,7 @@ frp_client_upgrade_reconcile_customer_proxy() {
   token="$(frp_read_existing_token)" || return 1
   frp_client_proxy_activate "$py" "$dir" "$state" "$token" || return 1
   _frp_client_relay_restarted=1
-  echo "Customer proxy           : re-applied to the FRP control connection"
+  echo "Customer proxy           : re-applied to the Link Control connection"
   return 0
 }
 
@@ -7398,7 +7398,7 @@ frp_client_apply_upgrade() {
     frp_client_report_identity "$previous" "unknown" \
       "$installed_channel" "unknown" "$installed_ref" "unknown" \
       "$installed_bundle" "unknown"
-    echo "FRP version               : ${FRP_VERSION}"
+    echo "Relay Engine (FRP)        : ${FRP_VERSION}"
     echo
     frp_client_emit_legacy_secure_bridge
     return 1
@@ -7408,7 +7408,7 @@ frp_client_apply_upgrade() {
     frp_client_report_identity "$previous" "unknown" \
       "$installed_channel" "unknown" "$installed_ref" "unknown" \
       "$installed_bundle" "${target_bundle:-unknown}"
-    echo "FRP version               : ${FRP_VERSION}"
+    echo "Relay Engine (FRP)        : ${FRP_VERSION}"
     echo
     frp_client_emit_legacy_secure_bridge
     return 1
@@ -7446,7 +7446,7 @@ frp_client_apply_upgrade() {
     "$installed_channel" "$target_channel_out" \
     "$installed_ref" "$target_ref_out" \
     "$installed_bundle" "$target_bundle_out"
-  echo "FRP version               : ${FRP_VERSION}"
+  echo "Relay Engine (FRP)        : ${FRP_VERSION}"
   echo
 
   if [[ "$previous" != "legacy / unknown" ]]; then
@@ -7621,7 +7621,7 @@ PY
   _lifecycle_converged=0
   _frp_client_relay_restarted=0
   if ! frp_client_upgrade_migrate_allocator_ca; then
-    echo "ERROR: failed to migrate enrolled allocator trust; restoring management files." >&2
+    echo "ERROR: failed to migrate the enrolled Link Server trust; restoring management files." >&2
     frp_client_upgrade_rollback "$backup" STATE_PRESERVATION_FAILED || return 2
     return 1
   fi
@@ -7743,7 +7743,7 @@ PY
     return 1
   fi
   if ! frp_client_upgrade_reconcile_customer_proxy; then
-    echo "ERROR: the saved customer proxy could not be applied to the FRP control connection." >&2
+    echo "ERROR: the saved customer proxy could not be applied to the Link Control connection." >&2
     echo "The Agent keeps the saved customer proxy and never falls back to Direct; restore the proxy route, then update again." >&2
     frp_client_upgrade_rollback "$backup" STATE_PRESERVATION_FAILED || return 2
     return 1
@@ -7770,9 +7770,9 @@ PY
     echo "Same-version update : refreshed management files"
   fi
   if [[ "$frp_before" == "$frp_after" ]]; then
-    echo "FRP version     : ${frp_after} (unchanged)"
+    echo "Relay Engine (FRP): ${frp_after} (unchanged)"
   else
-    echo "FRP version     : ${frp_before} -> ${frp_after}"
+    echo "Relay Engine (FRP): ${frp_before} -> ${frp_after}"
   fi
   frp_note_engine_of_release "$frp_after"
   echo "Agent state     : preserved"

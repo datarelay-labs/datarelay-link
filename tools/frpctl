@@ -578,7 +578,7 @@ for the guided numbered menu.
 
 ${usage_body}
 
-Official upstream FRP binaries are frps (server) and frpc (client).
+Official upstream Relay Engine (FRP) binaries are frps (server) and frpc (client).
 This project does not fork FRP.
 EOF
 }
@@ -731,7 +731,7 @@ try:
     print("\nServer Settings")
     print("===============")
     print("Public hostname              : %s" % (public or ("Automatic (Public IP: %s)" % control)))
-    print("Bootstrap hostname           : %s" % ((bootstrap + (" (inherited public hostname)" if public else " (allocator HTTPS authority)")) if bootstrap and not mod.bootstrap_hostname(cfg) else (bootstrap or "Unavailable (allocator HTTPS authority)")))
+    print("Bootstrap hostname           : %s" % ((bootstrap + (" (inherited public hostname)" if public else " (enrollment address)")) if bootstrap and not mod.bootstrap_hostname(cfg) else (bootstrap or "Unavailable (enrollment address)")))
     print("Linux/macOS Agent installer : %s" % effective_installer_source(linux_url, "linux"))
     print("Windows Agent installer     : %s" % effective_installer_source(windows_url, "windows"))
     sys.stdout.flush()

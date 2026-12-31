@@ -86,7 +86,12 @@ def promised(root, config, now=None) -> dict:
 
 def holders(root, config, now=None) -> dict:
     """Hostname -> ID and Managed Host name of the enrollment that holds it."""
-    now, found = int(now if now is not None else time.time()), {}
+    return {name: {"id": entry["id"], "label": entry["label"]} for entry in waiting(root, config, now) for name in entry["hostnames"]}
+
+
+def waiting(root, config, now=None) -> list:
+    """Every Zero-Touch enrollment that can still be used, with what it promised."""
+    now, found = int(now if now is not None else time.time()), []
     try:
         paths = sorted(tickets_dir(root, config).glob("*.json"))
     except OSError:
@@ -95,26 +100,30 @@ def holders(root, config, now=None) -> dict:
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
             usable = (not record.get("completed_at") and not record.get("revoked_at") and int(record.get("expires_at") or 0) > now)
-            names = [str(service["hostname"]) for service in record.get("web_services") or ()] if usable else ()
+            entry = {"id": str(record.get("enrollment_id") or ""), "label": str(record.get("label") or ""),
+                     "expires_at": int(record.get("expires_at") or 0), "started": bool(record.get("bound_machine_id")),
+                     "hostnames": [str(service["hostname"]) for service in record.get("web_services") or ()]}
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             # It cannot be used to enroll either, so it keeps no name.
             sys.stderr.write("WARNING: enrollment record %s is unreadable (%s).\n" % (path.name, type(exc).__name__))
             continue
-        for name in names:
-            found[name] = {"id": str(record.get("enrollment_id") or ""), "label": str(record.get("label") or "")}
+        if usable:
+            found.append(entry)
     return found
 
 
-def propose(plane, label, services, *, config) -> list:
-    """Each service with the hostname it would get now and what DNS says. Nothing is taken."""
+def propose(plane, label, services, *, config, replaces=()) -> list:
+    """Each service with the hostname it would get now and what DNS says. Nothing is taken.
+
+    ``replaces`` are enrollments that the new one takes the place of, with their names."""
     import drlink_web_names as names
 
     chosen, result = set(), []
     for service in services:
         wanted = service.get("hostname") or "auto"
-        reviewed = names.review(plane, None, service["name"], wanted, config=config, owner=label)
+        reviewed = names.review(plane, None, service["name"], wanted, config=config, owner=label, enrollment=replaces)
         hostname, intent = names.choose(plane, None, service["name"], config=config, hostname=wanted, reviewed=reviewed,
-                                        owner=label, also_used=chosen)
+                                        owner=label, also_used=chosen, enrollment=replaces)
         chosen.add(hostname)
         verdict = reviewed.verdict(hostname)
         result.append({**service, "hostname": hostname, "hostname_intent": intent,
@@ -173,7 +182,8 @@ def publish(plane, client_id, services, *, config, enrollment_id="") -> list:
                     hostname="auto" if service["hostname_intent"] == "auto" else hostname,
                     assigned_hostname=hostname if service["hostname_intent"] == "auto" else None,
                     expected_version={"id": None, "generation": None}, expected_epoch=v24.current_server_epoch(plane),
-                    origin_fields={k: service[k] for k in ("origin_host", "origin_tls_name", "origin_trust_ref") if k in service} or None,
+                    # All three: what the Review showed, not a CA that was chosen for new services since.
+                    origin_fields={k: service.get(k) for k in ("origin_host", "origin_tls_name", "origin_trust_ref")},
                     origin_contract=True, name_review=names.Review(checked=False), enrollment=enrollment_id)
             results.append({**done, "hostname": record["public_hostname"]})
         except (ControlPlaneError, ValueError) as exc:

@@ -299,10 +299,10 @@ if ! env \
   PATH="$WORKDIR/no-github-bin:$PATH" \
   "$UPDATE" >"$LOCAL_PKG_OUT"; then
   cat "$LOCAL_PKG_OUT" >&2
-  fail "Server FRP update did not use the qualified local package"
+  fail "Server Relay Engine update did not use the qualified local package"
 fi
-[[ ! -e "$WORKDIR/local-frp-curl.log" ]] || fail "Server FRP update contacted an upstream download"
-[[ "$("$LOCAL_PKG/usr/local/bin/frps" --version)" == *"0.72.1"* ]] || fail "Server FRP package was not installed"
+[[ ! -e "$WORKDIR/local-frp-curl.log" ]] || fail "Server Relay Engine update contacted an upstream download"
+[[ "$("$LOCAL_PKG/usr/local/bin/frps" --version)" == *"0.72.1"* ]] || fail "Server Relay Engine (FRP) package was not installed"
 pass "SERVER_FRP_UPDATE_USES_QUALIFIED_LOCAL_PACKAGE"
 
 # Without the qualified artifact, Server updates fail closed and never contact
@@ -321,7 +321,7 @@ if env \
   PATH="$WORKDIR/no-github-bin:$PATH" \
   "$UPDATE" >"$NO_PKG_OUT" 2>&1; then
   cat "$NO_PKG_OUT" >&2
-  fail "Server FRP update succeeded without a qualified artifact"
+  fail "Server Relay Engine update succeeded without a qualified artifact"
 fi
 grep -q 'refusing upstream download' "$NO_PKG_OUT" || fail "missing fail-closed diagnostic"
 [[ ! -e "$WORKDIR/no-qualified-curl.log" ]] || fail "unqualified Server update contacted upstream"
@@ -394,11 +394,11 @@ if ! env \
   PATH="$WORKDIR/paired-curl-bin:$PATH" \
   "$UPDATE" --role client >"$WORKDIR/paired-client-update.out" 2>&1; then
   cat "$WORKDIR/paired-client-update.out" >&2
-  fail "Agent FRP update failed using paired Server artifact"
+  fail "Agent Relay Engine update failed using paired Server artifact"
 fi
-[[ "$("$PAIRED/usr/local/bin/frpc" --version)" == *"0.72.1"* ]] || fail "paired Server FRP artifact was not installed on Agent"
+[[ "$("$PAIRED/usr/local/bin/frpc" --version)" == *"0.72.1"* ]] || fail "paired Server Relay Engine (FRP) artifact was not installed on Agent"
 grep -q '^https://paired.example.test:6002/artifacts/SHA256SUMS$' "$PAIRED_LOG" || fail "Agent did not resolve paired Server public port"
-grep -q '^https://paired.example.test:6002/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz$' "$PAIRED_LOG" || fail "Agent did not fetch paired Server FRP artifact"
+grep -q '^https://paired.example.test:6002/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz$' "$PAIRED_LOG" || fail "Agent did not fetch paired Server Relay Engine (FRP) artifact"
 pass "AGENT_FRP_UPDATE_USES_PAIRED_SERVER_QUALIFIED_PACKAGE"
 
 # Direct/TCP enrollment retains the explicit allocator HTTPS port; unlike WSS,
@@ -459,7 +459,7 @@ else
 fi
 [[ "$("$PAIRED_TCP/usr/local/bin/frpc" --version)" == *"0.72.1"* ]] || fail "Direct/TCP paired Server package was not installed"
 grep -q '^https://paired.example.test:6099/artifacts/SHA256SUMS$' "$PAIRED_TCP_LOG" || fail "Direct/TCP update did not retain allocator HTTPS port"
-grep -q '^https://paired.example.test:6099/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz$' "$PAIRED_TCP_LOG" || fail "Direct/TCP update did not fetch paired Server FRP artifact"
+grep -q '^https://paired.example.test:6099/artifacts/frp/0.72.1/frp_0.72.1_linux_amd64.tar.gz$' "$PAIRED_TCP_LOG" || fail "Direct/TCP update did not fetch paired Server Relay Engine (FRP) artifact"
 pass "DIRECT_TCP_AGENT_UPDATE_RETAINS_ALLOCATOR_HTTPS_ORIGIN"
 
 # --- CASE A: already current ---
@@ -501,7 +501,7 @@ if ! env \
   fail "CASE B update failed"
 fi
 assert_no_leak "$B_OUT" "test-update-token-do-not-use"
-grep -q "FRP update completed successfully" "$B_OUT" || fail "CASE B success message"
+grep -q "Relay Engine update completed successfully" "$B_OUT" || fail "CASE B success message"
 grep -q "TOKEN_PRESERVED=PASS" "$B_OUT" || fail "CASE B TOKEN_PRESERVED"
 # The engine update never touches the inventory, and registry.json is not the one in use: it claims nothing about it.
 ! grep -q "REGISTRY_PRESERVED" "$B_OUT" || fail "CASE B claims an unchecked REGISTRY_PRESERVED"
@@ -603,7 +603,7 @@ if env \
   "$UPDATE" >"$WORKDIR/case-e.out" 2>"$WORKDIR/case-e.err"; then
   fail "CASE E should fail"
 fi
-grep -q 'configuration is not valid for the target FRP version' "$WORKDIR/case-e.err" || fail "CASE E reason"
+grep -q 'configuration is not valid for the target Relay Engine (FRP) version' "$WORKDIR/case-e.err" || fail "CASE E reason"
 grep -q 'FAILURE_CLASS=STAGING_FAILED' "$WORKDIR/case-e.out" "$WORKDIR/case-e.err" || fail "CASE E failure class"
 bytes_equal "$WORKDIR/case-e.frps.before" "$E/usr/local/bin/frps" || fail "CASE E binary activated"
 [[ "$(frp_parse_binary_version "$E/usr/local/bin/frps")" == "0.70.0" ]] || fail "CASE E old version"
@@ -628,7 +628,7 @@ env \
   "$UPDATE" >"$WORKDIR/case-f.out" 2>"$WORKDIR/case-f.err" || F_RC=$?
 [[ "$F_RC" -eq 1 ]] || fail "CASE F exit code wanted 1 got $F_RC"
 grep -q "Rollback completed successfully" "$WORKDIR/case-f.out" || fail "CASE F rollback message"
-grep -q "Restored FRP : 0.70.0" "$WORKDIR/case-f.out" || fail "CASE F restored version"
+grep -q "Restored Relay Engine : 0.70.0" "$WORKDIR/case-f.out" || fail "CASE F restored version"
 [[ "$(frp_parse_binary_version "$F/usr/local/bin/frps")" == "0.70.0" ]] || fail "CASE F binary not restored"
 bytes_equal "$WORKDIR/case-f.token.before" "$F/etc/frp/server_token" || fail "CASE F token changed"
 bytes_equal "$WORKDIR/case-f.registry.before" "$F/var/lib/drlink/registry.json" || fail "CASE F registry changed"
@@ -866,7 +866,7 @@ for args in "--check" "--check --role both" "--check --role server"; do
   fi
 done
 if grep -Eiq 'both|dual' "$UPDATE"; then
-  fail "FRP updater retains coexistence dispatch"
+  fail "Relay Engine updater retains coexistence dispatch"
 fi
 python3 - "$K" "$WORKDIR/case-k.before" <<'PY'
 import hashlib, sys
@@ -930,11 +930,11 @@ for update_tree in "$L" "$L_AGENT"; do
     DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
     "$UPDATE" --check >"$L_OUT" 2>&1; then
     rm -f "$ROLE_LOCK_READY"; wait "$role_lock_holder"
-    fail "FRP update bypassed a concurrent shared host-role operation for $update_tree"
+    fail "Relay Engine update bypassed a concurrent shared host-role operation for $update_tree"
   fi
   grep -Eq 'another Server or Agent .* already running' "$L_OUT" || {
     cat "$L_OUT" >&2
-    fail "FRP update did not report the shared host-role lock conflict for $update_tree"
+    fail "Relay Engine update did not report the shared host-role lock conflict for $update_tree"
   }
 done
 rm -f "$ROLE_LOCK_READY"
@@ -959,11 +959,11 @@ if env \
   FRP_UPDATE_HOOK_FORCE_DIRECTORY_LOCK=1 \
   DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
   "$UPDATE" --check >"$WORKDIR/case-l-directory-lock.out" 2>&1; then
-  fail "FRP update bypassed the portable shared host-role directory lock"
+  fail "Relay Engine update bypassed the portable shared host-role directory lock"
 fi
 grep -q 'another Server or Agent installation/update holds' "$WORKDIR/case-l-directory-lock.out" || {
   cat "$WORKDIR/case-l-directory-lock.out" >&2
-  fail "FRP update did not report portable shared lock contention"
+  fail "Relay Engine update did not report portable shared lock contention"
 }
 rm -rf "$ROLE_DIR_LOCK"
 # One of several installers gets the lock, a free one and that of a killed owner. Also with a mkdir that looks
@@ -1047,17 +1047,17 @@ if env \
   "$UPDATE" --check >"$WORKDIR/case-l-server-lock.out" 2>&1; then
   kill "$SERVER_LOCK_HOLDER" 2>/dev/null || true
   wait "$SERVER_LOCK_HOLDER" 2>/dev/null || true
-  fail "FRP updater bypassed the Server process portable shared lock"
+  fail "Relay Engine updater bypassed the Server process portable shared lock"
 fi
 grep -qF 'another Server or Agent installation/update holds' "$WORKDIR/case-l-server-lock.out" || {
   cat "$WORKDIR/case-l-server-lock.out" >&2
   kill "$SERVER_LOCK_HOLDER" 2>/dev/null || true
   wait "$SERVER_LOCK_HOLDER" 2>/dev/null || true
-  fail "FRP updater did not report Server portable lock contention"
+  fail "Relay Engine updater did not report Server portable lock contention"
 }
 rm -f "$SERVER_LOCK_READY"
 wait "$SERVER_LOCK_HOLDER"
-pass "CASE L FRP update joins shared host-role lock"
+pass "CASE L Relay Engine update joins shared host-role lock"
 
 # --- CASE M: Agent updater never switches to the Server lifecycle lock based
 # solely on stale opposite-role FRP binary/config artifacts.
@@ -1118,7 +1118,7 @@ EOF
 }
 
 FRP_FIXTURE="$ROOT/third_party/frp/v0.72.1/binaries/frp_0.72.1_linux_amd64.tar.gz"
-[[ -f "$FRP_FIXTURE" ]] || fail "Server-local FRP test artifact missing"
+[[ -f "$FRP_FIXTURE" ]] || fail "Server-local Relay Engine (FRP) test artifact missing"
 L="$WORKDIR/client-missing-engine"
 setup_client_tree "$L"
 mkdir -p "$L/etc/frp"
@@ -1174,7 +1174,7 @@ env FRP_UPDATE_TEST_HARNESS=1 FRP_UPDATE_TEST_MARKER="$MARKER" \
 [[ "$LF_RC" -ne 0 ]] || fail "failed missing-engine repair reported success"
 [[ ! -e "$LF/usr/local/bin/frpc" ]] || fail "failed missing-engine repair left a candidate engine"
 grep -q 'engine remains missing' "$WORKDIR/client-missing-fail.out" || fail "absent-engine rollback not reported"
-if grep -q 'previous FRP version is running' "$WORKDIR/client-missing-fail.out"; then
+if grep -q 'previous Relay Engine (FRP) version is running' "$WORKDIR/client-missing-fail.out"; then
   fail "absent-engine rollback claimed a running engine"
 fi
 python3 - "$LF/var/lib/drlink/backups" <<'PY' || fail "absent engine not recorded in snapshot receipt"

@@ -391,7 +391,11 @@ def start_move(plane, client_id, name, *, hostname="auto", origin=None) -> dict:
         try:
             assigned, chosen = web_names.choose(
                 plane, client_id, row["name"], hostname=hostname, config=config, existing=own, reviewed=reviewed)
-            fields = normalize_web_origin_fields(origin or {}, application=row["application"], tls_mode="server")
+            wanted = dict(origin or {})
+            if row["application"] == "https" and "origin_trust_ref" not in wanted:
+                from drlink_mcp_tls import default_origin
+                wanted = {**default_origin(plane.root), **wanted}
+            fields = normalize_web_origin_fields(wanted, application=row["application"], tls_mode="server")
         except ValueError as exc:
             raise ControlPlaneError(str(exc)) from exc
         record = {"state": "BOTH", "hostname": assigned, "since": int(time.time()), "intent": {

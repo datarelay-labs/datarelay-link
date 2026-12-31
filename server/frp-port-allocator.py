@@ -1452,7 +1452,7 @@ def encrypt_token(token, secret):
 
 
 def cfg_public_host(cfg):
-    """FRP control host: public_ip preferred, then legacy public_host."""
+    """Link Control host: public_ip preferred, then legacy public_host."""
     for key in ('public_ip', 'public_host'):
         value = cfg.get(key)
         if value is not None and str(value).strip():
@@ -1469,7 +1469,7 @@ def cfg_public_hostname(cfg):
 
 
 def render_bootstrap_script(cfg, platform, entry_locator, *, customer_proxy=''):
-    """The script this Server answers with; None when it cannot be served. An entry command carries its digest."""
+    """The script this Server answers with; None when it cannot be served."""
     allocator = str(cfg.get('allocator_public_url') or '').strip()
     try:
         installer = QA.agent_installer_url(allocator, platform) if QA else ''
@@ -2217,7 +2217,7 @@ class Allocator:
             if not port_is_available(port):
                 continue
             return port
-        raise PortRangeExhausted('No available FRP service ports')
+        raise PortRangeExhausted('No available Remote Service Ports')
 
     def pool_port_range(self, pool_class):
         """Return (start, end) for normal FRP services or Fixed TCP Remote Services."""
@@ -5476,7 +5476,7 @@ def main():
             drlink_expiry_relay.start_keeper(root)
             watch_database_integrity(root)
         signal.signal(signal.SIGTERM, lambda *_: stop_allocator(allocator))
-        print(f'FRP allocator listening on https://{host}:{port}', flush=True)
+        print(f'Link Server enrollment and management listening on https://{host}:{port}', flush=True)
         server.serve_forever()
     finally:
         server.server_close()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pinned v2.4.0 Server-local Agent and qualified FRP artifacts.
+"""Pinned v2.4.0 Server-local Agent and qualified Relay Engine (FRP) artifacts.
 
 FRP remains upstream fatedier/frp. This module does not modify FRP and does
 not treat upstream source as DataRelay Labs proprietary code.
@@ -114,7 +114,7 @@ def missing_artifact_error(
         "\n"
         "Required:\n"
         "  Data Relay Link Agent %s\n"
-        "  FRP %s\n"
+        "  Relay Engine (FRP) %s\n"
         "  %s/%s\n"
         "\n"
         "Reinstall or update the DRLink Server package containing\n"
@@ -134,7 +134,7 @@ def integrity_error(kind, platform="", architecture=""):
         "\n"
         "Required:\n"
         "  Data Relay Link Agent %s\n"
-        "  FRP %s\n"
+        "  Relay Engine (FRP) %s\n"
         "  %s/%s\n"
         "\n"
         "Reinstall or update the DRLink Server package containing\n"
@@ -733,7 +733,7 @@ def _populate_artifact_staging(
         src = frp_root / "binaries" / filename
         if not src.is_file():
             raise ArtifactError(missing_artifact_error(plat, arch), "ARTIFACT_SOURCE_MISSING")
-        verify_file(src, sha256, kind="FRP", platform=plat, architecture=arch)
+        verify_file(src, sha256, kind="Relay Engine (FRP)", platform=plat, architecture=arch)
         rel = "frp/%s/%s" % (FRP_VERSION, filename)
         _copy_file(src, dest / rel, 0o644)
         size = (dest / rel).stat().st_size
@@ -890,7 +890,7 @@ def _print_error(exc):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Qualified DRLink/FRP artifacts")
+    parser = argparse.ArgumentParser(description="Qualified DRLink/Relay Engine (FRP) artifacts")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_install = sub.add_parser("install")

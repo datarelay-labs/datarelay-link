@@ -983,7 +983,7 @@ def root_command_overview(role, detailed=False):
                 "  help commands",
                 "",
                 "Relay Engine (FRP) is the upstream tunnel engine.",
-                "This project does not fork FRP.",
+                "It is the official FRP release; this project does not change it.",
                 "",
             ]
         )

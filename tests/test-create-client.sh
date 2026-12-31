@@ -42,7 +42,7 @@ grep -q 'Data Relay Link Server: 203.0.113.10:8443' "$OUT" || fail "public FRP e
 if grep -q '203.0.113.10:443' "$OUT"; then
   fail "internal listen port leaked as client-facing FRP endpoint"
 fi
-grep -q 'Allocator: https://203.0.113.10:9443/enroll' "$OUT" || fail "allocator public URL"
+grep -q 'Enrollment: https://203.0.113.10:9443/enroll' "$OUT" || fail "allocator public URL"
 grep -q "CA SHA256: ${CA_FP}" "$OUT" || fail "CA fingerprint"
 grep -q 'sudo bash -c ' "$OUT" || fail "pinned install command"
 grep -q -- '--cacert' "$OUT" || fail "installer fetch must use the pinned CA"

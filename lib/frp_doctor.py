@@ -1570,7 +1570,7 @@ def check_host_facts(report, facts):
         if avail < DISK_WARN_MB:
             report.add(
                 'disk_space', WARN,
-                'low disk space on the FRP data filesystem',
+                'low disk space on the Relay Engine data filesystem',
                 '%s MB available on %s' % (int(avail), disk.get('path') or ''),
                 'free space before install or update operations',
                 'host',
@@ -1675,28 +1675,28 @@ def check_versions(report, paths, facts):
             else:
                 report.add('frp_version_%s' % label, PASS, '%s version is %s' % (label, ver), '', '', 'installation')
         report.add('frp_version', PASS if installed_frp in ('', pinned) else FAIL,
-                   'pinned FRP version is %s' % pinned, 'version file=%s' % (installed_frp or 'absent'), '', 'installation')
+                   'pinned Relay Engine (FRP) version is %s' % pinned, 'version file=%s' % (installed_frp or 'absent'), '', 'installation')
         return
 
     if role in ('uninstalled',):
-        report.add('frp_version', NOT_APPLICABLE, 'no FRP binary to version-check', '', '', 'installation')
+        report.add('frp_version', NOT_APPLICABLE, 'no Relay Engine (FRP) binary to version-check', '', '', 'installation')
         return
     ver = parse_binary_version(paths, bin_path)
     if ver != 'unknown':
         report.frp_version = ver
     if not paths.is_file(bin_path):
-        report.add('frp_version', FAIL, 'FRP binary is missing', bin_path, _recovery_for_role(role, 'frp'), 'installation')
+        report.add('frp_version', FAIL, 'Relay Engine (FRP) binary is missing', bin_path, _recovery_for_role(role, 'frp'), 'installation')
     elif ver != pinned:
         report.add(
             'frp_version', FAIL,
-            'FRP binary cannot be run on this host: it is damaged or made for another architecture'
-            if ver == 'unknown' else 'installed FRP version is not the pinned release',
+            'Relay Engine (FRP) binary cannot be run on this host: it is damaged or made for another architecture'
+            if ver == 'unknown' else 'installed Relay Engine (FRP) version is not the pinned release',
             'installed=%s pinned=%s' % (ver, pinned),
             _recovery_for_role(role, 'frp'),
             'installation',
         )
     else:
-        report.add('frp_version', PASS, 'FRP version is %s' % ver, '', '', 'installation')
+        report.add('frp_version', PASS, 'Relay Engine (FRP) version is %s' % ver, '', '', 'installation')
 
 
 def check_pending(report, paths):
@@ -1721,7 +1721,7 @@ def check_pending(report, paths):
             if op == 'software-rollback':
                 return 'interrupted software rollback is pending; the installed files may be of two releases'
             if op in ('frp-update', 'client-frp-update'):
-                return 'interrupted FRP binary update is pending'
+                return 'interrupted Relay Engine (FRP) binary update is pending'
             if op == 'install':
                 return 'interrupted install is pending'
             if op == 'restore':
@@ -1732,7 +1732,7 @@ def check_pending(report, paths):
         if op == 'project-update':
             return 'interrupted project update is pending (legacy marker)'
         if op in ('frp-update', 'client-frp-update'):
-            return 'interrupted FRP binary update is pending (legacy marker)'
+            return 'interrupted Relay Engine (FRP) binary update is pending (legacy marker)'
         if op in ('client-update',):
             return 'interrupted Agent software update is pending (legacy marker)'
         if op == 'install':
@@ -2995,7 +2995,7 @@ def check_server(report, paths, facts, skip_network):
             if ports['port_start'] and ports['port_end'] and ports['port_start'] > ports['port_end']:
                 issues.append('port_start > port_end')
             if ports['frp_listen'] and ports['alloc_listen'] and ports['frp_listen'] == ports['alloc_listen']:
-                issues.append('FRP listen port equals allocator listen port')
+                issues.append('Link Control listen port equals allocator listen port')
             url = ports.get('allocator_url') or ''
             if url and not url.lower().startswith('https://'):
                 issues.append('allocator_public_url is not HTTPS')
@@ -3065,14 +3065,14 @@ def check_server(report, paths, facts, skip_network):
                         'public_hostname_dns', dns_status,
                         assessment.get('message') or 'public hostname DNS check',
                         '; '.join(x for x in detail_bits if x),
-                        'create or correct the external DNS record; FRP continues using the Public IP',
+                        'create or correct the external DNS record; Link Control continues using the Public IP',
                         'network',
                     )
             # Public vs listen difference is intentional (P2.8). Never FAIL for that.
             if ports['frp_public'] and ports['frp_listen'] and ports['frp_public'] != ports['frp_listen']:
                 report.add(
                     'public_listen_frp', PASS,
-                    'FRP public and listen ports differ by design',
+                    'Link Control public and listen ports differ by design',
                     'public=%s listen=%s' % (ports['frp_public'], ports['frp_listen']),
                     '',
                     'network',
@@ -3096,18 +3096,18 @@ def check_server(report, paths, facts, skip_network):
     token_file = paths.p(token_path if token_path.startswith('/') else '/etc/frp/server_token')
     token_abs = token_path if token_path.startswith('/') else '/etc/frp/server_token'
     if not paths.is_file(token_abs):
-        report.add('server_token', FAIL, 'FRP token is missing', token_abs, 're-run the server installer; doctor does not create a token', 'security')
+        report.add('server_token', FAIL, 'Link Control token is missing', token_abs, 're-run the server installer; doctor does not create a token', 'security')
     else:
         data = paths.read_bytes(token_abs) or b''
         if not data.strip():
-            report.add('server_token', FAIL, 'FRP token is empty', '', 're-run the server installer', 'security')
+            report.add('server_token', FAIL, 'Link Control token is empty', '', 're-run the server installer', 'security')
         else:
             check_permissions(report, paths, token_abs, 'server_token', secret=True, expect_root=expect_root, section='security')
             # Rename message: the permission helper already added a check; if it PASSed, keep it.
             # Add a dedicated existence PASS only when permissions also passed.
             last = report.checks[-1] if report.checks else {}
             if last.get('id') == 'server_token' and last.get('status') == PASS:
-                last['message'] = 'FRP token is present and permission-safe'
+                last['message'] = 'Link Control token is present and permission-safe'
 
     registry_path = '/var/lib/drlink/runtime/client-inventory.json'
     if cfg:
@@ -3775,7 +3775,7 @@ def check_client(report, paths, facts, skip_network):
     else:
         info = cert_info(paths.p(ca_path))
         if not info.get('ok'):
-            report.add('client_ca', FAIL, 'allocator CA is not a valid X.509 certificate', info.get('error') or '', 'replace allocator-ca.crt from a trusted server copy', 'security')
+            report.add('client_ca', FAIL, 'Link Server CA is not a valid X.509 certificate', info.get('error') or '', 'replace allocator-ca.crt from a trusted server copy', 'security')
             ca_ok = False
         elif Path(paths.p(ca_path)).read_bytes().count(b'-----BEGIN ') > 1:
             report.add('client_ca', FAIL, 'allocator CA file holds more than the certificate of the Server',
@@ -4008,7 +4008,7 @@ def check_client(report, paths, facts, skip_network):
         cls = net.get('error_class') or 'unreachable'
         if cls in ('UNKNOWN_CA', 'HOSTNAME_MISMATCH', 'EXPIRED_CERT'):
             rec = {
-                'UNKNOWN_CA': 'the local allocator-ca.crt does not match the server; re-enroll or copy the server CA fingerprint',
+                'UNKNOWN_CA': 'the stored CA of the Server (allocator-ca.crt) does not match the server; re-enroll or copy the server CA fingerprint',
                 'HOSTNAME_MISMATCH': 'allocator certificate hostname does not match the configured URL; re-run the server installer to reissue the server cert under the existing CA',
                 'EXPIRED_CERT': 'allocator certificate is expired; re-run the server installer to reissue under the existing CA',
             }.get(cls, '')
@@ -4030,13 +4030,13 @@ def check_client(report, paths, facts, skip_network):
         tcp = {'ok': ok, 'error_class': None if ok else cls}
     if tcp is None:
         if frp_host:
-            report.add('frp_control_reachability', NOT_TESTED, 'FRP control reachability was not tested', '', '', 'network')
+            report.add('frp_control_reachability', NOT_TESTED, 'Link Control reachability was not tested', '', '', 'network')
     elif tcp.get('ok'):
-        report.add('frp_control_reachability', PASS, 'FRP control public endpoint is reachable', '', '', 'network')
+        report.add('frp_control_reachability', PASS, 'Link Control public endpoint is reachable', '', '', 'network')
     else:
         report.add(
             'frp_control_reachability', WARN,
-            'FRP control reachability %s' % (tcp.get('error_class') or 'failed'),
+            'Link Control reachability %s' % (tcp.get('error_class') or 'failed'),
             '',
             'a firewall or dark-site network can cause this; it does not mean client-state is corrupt',
             'network',
@@ -4189,6 +4189,16 @@ def public_scope_keeps(check, scope):
     return True
 
 
+# The names of checks are fixed for --json and support data; the text for people uses the words of the product.
+SHOWN_IDS = {'frp_version': 'relay_engine_version', 'frp_control_reachability': 'link_control_reachability',
+             'frpc_config': 'relay_engine_config', 'frpc_service': 'relay_engine_service'}
+
+
+def shown_id(check):
+    name = str(check.get('id') or '')
+    return SHOWN_IDS.get(name, name)
+
+
 def render_human(report, quiet=False, verbose=False):
     counts = report.counts()
     overall = report.overall()
@@ -4243,7 +4253,7 @@ def render_human(report, quiet=False, verbose=False):
                 'Installation / endpoints',
                 '------------------------',
                 'Deployment mode : %s' % (ep.get('deployment_mode') or 'direct'),
-                'FRP control',
+                'Link Control',
                 '  Public endpoint : %s' % ep.get('frp_public'),
                 '  Transport       : %s' % (ep.get('frp_transport') or 'tcp'),
                 '  Local listener  : %s' % ep.get('frp_listen'),
@@ -4257,7 +4267,7 @@ def render_human(report, quiet=False, verbose=False):
             lines.extend([
                 'Installation / endpoints',
                 '------------------------',
-                'FRP server        : %s' % endpoints.get('frp_public'),
+                'Link Control      : %s' % endpoints.get('frp_public'),
                 'Allocator         : %s' % endpoints.get('allocator'),
                 '',
             ])
@@ -4277,17 +4287,17 @@ def render_human(report, quiet=False, verbose=False):
             lines.append(title)
             lines.append('-' * len(title))
             # Readable labels: never truncate semantic check names to a fixed width.
-            label_width = max(len(str(c.get('id') or '')) for c in items)
+            label_width = max(len(shown_id(c)) for c in items)
             label_width = max(label_width, 12)
             for item in items:
                 if not verbose and item['status'] in (PASS, INFO, NOT_APPLICABLE) and key == 'host':
                     if item['id'] in ('host_facts', 'distro_support', 'macos_support'):
-                        lines.append('%-*s %s — %s' % (label_width, item['id'], item['status'], item['message']))
+                        lines.append('%-*s %s — %s' % (label_width, shown_id(item), item['status'], item['message']))
                         continue
                 if not verbose and item['status'] in (PASS, INFO) and key not in ('security', 'state', 'runtime', 'network', 'installation'):
                     continue
                 msg = item['message']
-                lines.append('%-*s %s — %s' % (label_width, item['id'], item['status'], msg))
+                lines.append('%-*s %s — %s' % (label_width, shown_id(item), item['status'], msg))
                 if verbose and item.get('detail'):
                     for dline in str(item['detail']).splitlines():
                         lines.append(' %s %s' % (' ' * label_width, dline))

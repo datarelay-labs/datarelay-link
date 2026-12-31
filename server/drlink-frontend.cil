@@ -5,7 +5,7 @@
 ; The unit sets NoNewPrivileges. Entering httpd_t is a restriction, not a privilege.
 (allow init_t httpd_t (process2 (nnp_transition nosuid_transition)))
 
-; Local listeners of this product: allocator, MCP bridge and FRP transport (7000).
+; Local listeners of this product: allocator, MCP bridge and Link Control transport (7000).
 (allow httpd_t unreserved_port_t (tcp_socket (name_connect)))
 (allow httpd_t gatekeeper_port_t (tcp_socket (name_connect)))
 

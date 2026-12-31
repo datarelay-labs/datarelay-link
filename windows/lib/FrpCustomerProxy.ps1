@@ -145,7 +145,7 @@ function Test-FrpCustomerProxyRoute {
     $management = [Uri][string]$state.allocator_url
     foreach ($route in @(
         @{ Label = 'management HTTPS'; Name = $management.DnsSafeHost; Port = $management.Port },
-        @{ Label = 'FRP connection'; Name = [string]$state.frp_server; Port = [int]$state.frp_server_port }
+        @{ Label = 'Link Control connection'; Name = [string]$state.frp_server; Port = [int]$state.frp_server_port }
     )) {
         try { $status = Get-FrpProxyConnectStatus -Proxy $Proxy -Name $route.Name -Port $route.Port }
         catch { throw ('ERROR: {0} is not reachable through the proxy.' -f $route.Label) }

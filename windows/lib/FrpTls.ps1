@@ -81,7 +81,7 @@ function Repair-FrpAllocatorCaFile {
     param([string]$Path = (Get-FrpAllocatorCaPath))
     if ((Get-FrpCaCertificateCount -Path $Path) -le 1) { return $false }
     $first = [regex]::Match([System.IO.File]::ReadAllText($Path), '-----BEGIN CERTIFICATE-----([^-]+)-----END CERTIFICATE-----')
-    if (-not $first.Success) { throw 'ERROR: allocator CA is not a valid X.509 certificate' }
+    if (-not $first.Success) { throw 'ERROR: the Link Server CA is not a valid X.509 certificate' }
     $raw = [Convert]::FromBase64String(($first.Groups[1].Value -replace '\s', ''))
     $certificate = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$raw)
     try { Save-FrpCaCertificate -Certificate $certificate -Path $Path }
@@ -133,7 +133,7 @@ function Get-FrpCaCertificate {
                     '--proto', '=https', '--max-filesize', '65536', '--insecure', '-o', $tmp, $caUrl
                 ) -Wait -PassThru -NoNewWindow
                 if ($p.ExitCode -ne 0) {
-                    throw "ERROR: allocator TLS CA certificate could not be downloaded from $caUrl"
+                    throw "ERROR: the CA certificate of the Link Server could not be downloaded from $caUrl"
                 }
                 $bytes = [System.IO.File]::ReadAllBytes($tmp)
             } finally {
@@ -168,14 +168,14 @@ function Get-FrpCaCertificate {
     }
 
     if (-not $bytes -or $bytes.Length -lt 32) {
-        throw "ERROR: allocator TLS CA certificate could not be downloaded from $caUrl"
+        throw "ERROR: the CA certificate of the Link Server could not be downloaded from $caUrl"
     }
 
     $cert = $null
     try {
         $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$bytes)
     } catch {
-        throw 'ERROR: downloaded allocator CA is not a valid X.509 certificate'
+        throw 'ERROR: downloaded Link Server CA is not a valid X.509 certificate'
     }
     try {
         $actual = Get-FrpCertificateDerSha256 -Certificate $cert
@@ -430,7 +430,7 @@ function Invoke-FrpHttpsJson {
     }
     if (-not $CaPath) { $CaPath = Get-FrpAllocatorCaPath }
     if (-not (Test-Path -LiteralPath $CaPath)) {
-        throw "ERROR: trusted allocator CA is missing ($CaPath)"
+        throw "ERROR: trusted Link Server CA is missing ($CaPath)"
     }
 
     # Windows curl.exe (schannel) does not honor --cacert the way OpenSSL curl
@@ -466,7 +466,7 @@ function Invoke-FrpHttpsJson {
             # -ArgumentList here: headers with colons/spaces get split.
             & curl.exe @args
             if ($LASTEXITCODE -ne 0) {
-                throw 'ERROR: allocator request failed'
+                throw 'ERROR: the request to the Link Server failed'
             }
             return [System.IO.File]::ReadAllText($tmpResp, [System.Text.Encoding]::UTF8)
         } finally {
@@ -518,13 +518,13 @@ function Invoke-FrpHttpsJson {
             try { $errBody = $sr.ReadToEnd() } finally { $sr.Close() }
             # The Server answers in JSON. Anything else is the page of a web server or proxy in between.
             if ($errBody -and $errBody.TrimStart().StartsWith('{')) { return $errBody }
-            throw ('ERROR: allocator request failed: HTTP {0} without an answer from the Server program' -f [int]$ex.Response.StatusCode)
+            throw ('ERROR: the request to the Link Server failed: HTTP {0} without an answer from the Server program' -f [int]$ex.Response.StatusCode)
         }
         # The message of .NET is in the language of Windows; its status is not.
         if ($ex.Status -in @([System.Net.WebExceptionStatus]::TrustFailure, [System.Net.WebExceptionStatus]::SecureChannelFailure)) {
             throw ('ERROR: the certificate of the Server was not accepted ({0}): {1}' -f $ex.Status, $ex.Message)
         }
-        throw ('ERROR: allocator request failed: ' + $ex.Message)
+        throw ('ERROR: the request to the Link Server failed: ' + $ex.Message)
     } finally {
         if ($pin.Ca) { $pin.Ca.Dispose() }
     }
@@ -546,7 +546,7 @@ function Invoke-FrpHttpsDownload {
     }
     if (-not $CaPath) { $CaPath = Get-FrpAllocatorCaPath }
     if (-not (Test-Path -LiteralPath $CaPath)) {
-        throw "ERROR: trusted allocator CA is missing ($CaPath)"
+        throw "ERROR: trusted Link Server CA is missing ($CaPath)"
     }
     $expectedHost = $null
     try { $expectedHost = ([Uri]$Url).Host } catch { }
@@ -575,7 +575,7 @@ function Invoke-FrpHttpsDownload {
         if ($_.Exception.InnerException) {
             $detail = $detail + ' | inner=' + $_.Exception.InnerException.Message
         }
-        throw ('ERROR: FRP download failed: ' + $detail)
+        throw ('ERROR: Relay Engine (FRP) download failed: ' + $detail)
     } finally {
         if ($pin.Ca) { $pin.Ca.Dispose() }
     }

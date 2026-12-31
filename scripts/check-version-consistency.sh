@@ -77,9 +77,9 @@ fi
 
 # --- User-facing docs --------------------------------------------------------
 want "README_PROJECT_VERSION" README.md "Current project version: **${PROJECT_VERSION}**"
-want "README_FRP_VERSION" README.md "Current pinned FRP version: **v${FRP_VERSION}**"
+want "README_FRP_VERSION" README.md "Current pinned Relay Engine (FRP) version: **v${FRP_VERSION}**"
 want "SECURITY_PROJECT_VERSION" docs/SECURITY.md "\`Data Relay Link\` **${PROJECT_VERSION}**"
-want "SECURITY_FRP_VERSION" docs/SECURITY.md "Pinned FRP version: **${FRP_VERSION}**"
+want "SECURITY_FRP_VERSION" docs/SECURITY.md "Pinned Relay Engine (FRP) version: **${FRP_VERSION}**"
 want "VALIDATION_PROJECT_VERSION" docs/RELEASE_VALIDATION.md "Current project version **${PROJECT_VERSION}** / FRP **${FRP_VERSION}**"
 want "CHECKLIST_FRP_VERSION" docs/RELEASE_CHECKLIST.md "FRP_VERSION=${FRP_VERSION}"
 want "CHECKLIST_TAG_SECTION" docs/RELEASE_CHECKLIST.md "Preparing the ${PROJECT_VERSION} immutable tag"

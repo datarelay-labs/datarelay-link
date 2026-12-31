@@ -488,7 +488,7 @@ Each row is an exact variant ID from the companion catalog. Examples are templat
 | set.enrollment.bulk#03 | refuse | set enrollment bulk on the wrong role: exit code 1 and where to run it | O-012 | J0.02 | linux, windows, macos |
 | set.enrollment.bulk#04 | refuse | set enrollment bulk with an unknown word or option: exit code 2 and the right form | U-013 | J0.04 | server |
 | set.server#01 | use | set server | A-018 | J4.01 | server |
-| set.server#02 | use | set server public-hostname frp.example.com | A-018 | J4.01 | server |
+| set.server#02 | use | set server public-hostname link.example.com | A-018 | J4.01 | server |
 | set.server#03 | use | set server bootstrap-hostname bootstrap.example.com | A-018 | J4.01 | server |
 | set.server#04 | use | set server publication-domain web.example.com | A-018 | J4.01 | server |
 | set.server#05 | use | set server web-publishing enabled review | A-018 | J4.01 | server |

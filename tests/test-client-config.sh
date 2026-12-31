@@ -195,7 +195,7 @@ if render_frpc_toml "$WORKDIR/frpc-bad.toml" "203.0.113.10" "443" "dummy-token" 
   2>"$WORKDIR/bad-transport.err"; then
   fail "plain websocket transport should be rejected"
 fi
-grep -qi 'unsupported FRP transport' "$WORKDIR/bad-transport.err" || fail "unsupported transport message"
+grep -qi 'unsupported Link Control transport' "$WORKDIR/bad-transport.err" || fail "unsupported transport message"
 unset FRP_CLIENT_TEST_ROOT
 pass "wss frpc.toml pins allocator CA and rejects insecure transport"
 pass "SINGLE443_WSS_CONFIG"

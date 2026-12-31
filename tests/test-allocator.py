@@ -353,7 +353,7 @@ def case_j_exhaustion():
         if 'no free ports' not in str(result.get('error', '')).lower():
             fail('CASE J generic message', result)
         # Detailed exception text must stay in the server log, not the API body.
-        if 'No available FRP service ports' in str(result.get('error', '')):
+        if 'No available Remote Service Ports' in str(result.get('error', '')):
             fail('CASE J leaked internal exception text', result)
         after = env.load_state()
         if after != before:

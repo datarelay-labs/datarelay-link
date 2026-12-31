@@ -296,12 +296,12 @@ class UsernameOnlyCredentials(unittest.TestCase):
     def test_connect_tunnel_sends_user_colon_basic_header(self):
         import base64
 
-        got = _FakeProxy.run_once(lambda cfg: AP.connect_tunnel(cfg, "frp.example.test", 443),
+        got = _FakeProxy.run_once(lambda cfg: AP.connect_tunnel(cfg, "link.example.test", 443),
                                   "http://alice@{host}:{port}")
         self.assertEqual(got["status"], 200)
         want = "Proxy-Authorization: Basic " + base64.b64encode(b"alice:").decode()
         self.assertIn(want, got["request"])
-        self.assertTrue(got["request"].startswith("CONNECT frp.example.test:443 HTTP/1.1"))
+        self.assertTrue(got["request"].startswith("CONNECT link.example.test:443 HTTP/1.1"))
 
 
 class HandlerSchemeBranches(unittest.TestCase):

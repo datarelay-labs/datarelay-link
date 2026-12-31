@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upgrade reconciliation: FRP registry → canonical SQLite control plane.
+"""Upgrade reconciliation: Link Server registry → canonical SQLite control plane.
 
 The authoritative FRP allocator registry owns enrolled clients and live
 endpoint identity. Canonical SQLite is the control/policy projection.
@@ -1030,7 +1030,7 @@ def effective_remote_service_status(
     stale_port is True when SQLite still claims a port the registry does not
     attribute to this semantic service.
 
-    When ``registry_available`` is False the FRP registry could not be loaded,
+    When ``registry_available`` is False the Link Server registry could not be loaded,
     so ownership is left unchanged rather than treating every port as stale.
 
     Status synchronization passes ``missing_registry_port_is_stale=False`` so a
@@ -2215,7 +2215,7 @@ def apply_upgrade_reconciliation(
 
     result = plane._mutate(
         "system upgrade reconcile",
-        "reconcile FRP registry into canonical control plane",
+        "reconcile Link Server registry into canonical control plane",
         write,
         compile_runtime=False,
     )

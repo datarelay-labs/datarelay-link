@@ -58,7 +58,7 @@ function Get-FrpSanitizedLogTail {
     <#
     .SYNOPSIS
       Last lines of the runtime log with secret-shaped material removed. Used
-      by the error paths and by the support bundle; never emits the FRP token.
+      by the error paths and by the support bundle; never emits the Link Control token.
     #>
     param([int]$Lines = 200)
     $paths = @((Get-FrpLogPath))

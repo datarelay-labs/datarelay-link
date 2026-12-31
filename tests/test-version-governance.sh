@@ -218,7 +218,7 @@ for command in ('verify-native-mcp-server-assets.py --target "$mcp_target"',
 
 macos = Path(".github/workflows/macos-client.yml").read_text(encoding="utf-8")
 asset_gate = "if: github.event_name != 'workflow_dispatch' || !inputs.native_assets_only"
-for marker in ("  portable:\n", "      - name: Verify client port\n", "      - name: Verify pinned FRP binary\n"):
+for marker in ("  portable:\n", "      - name: Verify client port\n", "      - name: Verify pinned Relay Engine (FRP) binary\n"):
     if marker not in macos or macos.split(marker, 1)[1].splitlines()[0].strip() != asset_gate:
         raise SystemExit("native asset-only skip must be limited to explicit manual dispatch: " + marker.strip())
 if macos.count("inputs.native_assets_only") != 3:

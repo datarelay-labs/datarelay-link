@@ -58,13 +58,13 @@ def _run(args, **kwargs):
         err = (exc.stderr or exc.stdout or '').strip()
         raise PkiError(err or 'openssl command failed') from exc
     except FileNotFoundError as exc:
-        raise PkiError('openssl is required to manage allocator TLS certificates') from exc
+        raise PkiError('openssl is required to manage the certificates of enrollment and management') from exc
 
 
 def openssl_bin():
     path = shutil.which('openssl')
     if not path:
-        raise PkiError('openssl is required to manage allocator TLS certificates')
+        raise PkiError('openssl is required to manage the certificates of enrollment and management')
     return path
 
 
@@ -88,7 +88,7 @@ def _run_bin(args):
         err = (exc.stderr or exc.stdout or b'').decode('utf-8', 'replace').strip()
         raise PkiError(err or 'openssl command failed') from exc
     except FileNotFoundError as exc:
-        raise PkiError('openssl is required to manage allocator TLS certificates') from exc
+        raise PkiError('openssl is required to manage the certificates of enrollment and management') from exc
 
 
 def validate_x509_cert(path, downloaded=False):
@@ -97,8 +97,8 @@ def validate_x509_cert(path, downloaded=False):
         _run([openssl, 'x509', '-in', str(path), '-noout'])
     except PkiError as exc:
         if downloaded:
-            raise PkiError('downloaded allocator CA is not a valid X.509 certificate') from exc
-        raise PkiError('allocator CA is not a valid X.509 certificate') from exc
+            raise PkiError('downloaded Link Server CA is not a valid X.509 certificate') from exc
+        raise PkiError('Link Server CA is not a valid X.509 certificate') from exc
 
 
 def der_from_cert_file(path, downloaded=False):
@@ -108,12 +108,12 @@ def der_from_cert_file(path, downloaded=False):
         proc = _run_bin([openssl, 'x509', '-in', str(path), '-outform', 'DER'])
     except PkiError as exc:
         if downloaded:
-            raise PkiError('downloaded allocator CA is not a valid X.509 certificate') from exc
-        raise PkiError('allocator CA is not a valid X.509 certificate') from exc
+            raise PkiError('downloaded Link Server CA is not a valid X.509 certificate') from exc
+        raise PkiError('Link Server CA is not a valid X.509 certificate') from exc
     if not proc.stdout:
         if downloaded:
-            raise PkiError('downloaded allocator CA is not a valid X.509 certificate')
-        raise PkiError('allocator CA is not a valid X.509 certificate')
+            raise PkiError('downloaded Link Server CA is not a valid X.509 certificate')
+        raise PkiError('Link Server CA is not a valid X.509 certificate')
     return proc.stdout
 
 

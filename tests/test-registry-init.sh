@@ -180,7 +180,7 @@ if "${MIGRATE[@]}" init-registry --registry "$F/registry.json" --ports '' \
   >"$WORKDIR/case-f.out" 2>"$WORKDIR/case-f.err"; then
   fail "CASE F should reject malformed JSON"
 fi
-grep -qi 'unable to read an existing FRP registry' "$WORKDIR/case-f.err" || fail "CASE F error message"
+grep -qi 'unable to read an existing Link Server registry' "$WORKDIR/case-f.err" || fail "CASE F error message"
 bytes_equal "$F/registry.before" "$F/registry.json" || fail "CASE F registry rewritten"
 pass "REGISTRY INIT malformed JSON rejected"
 

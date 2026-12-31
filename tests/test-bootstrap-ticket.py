@@ -21,8 +21,6 @@ sys.path.insert(0, str(ROOT / 'server'))
 sys.path.insert(0, str(ROOT / 'lib'))
 
 import importlib.util
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
-import entry_command  # noqa: E402
 
 spec = importlib.util.spec_from_file_location(
     'frp_port_allocator', ROOT / 'server' / 'frp-port-allocator.py'
@@ -754,12 +752,12 @@ def test_compact_redaction_and_command_length():
         fail('fixture length', len(compact))
         return
     locator='A3xK9mP2'
-    cmd=zt.render_entry_command('remote.xdr.ooo',locator,'linux',digest='0'*64)
-    if (entry_command.parse(cmd) or {}).get('locator')!=locator:
+    cmd=zt.render_entry_command('remote.xdr.ooo',locator,'linux')
+    if cmd!='curl -kfsS https://remote.xdr.ooo/A3xK9mP2|sudo bash':
         fail('fixed entry fields',cmd)
         return
     try:
-        zt.render_entry_command('bad host.example',locator,'linux',digest='0'*64)
+        zt.render_entry_command('bad host.example',locator,'linux')
     except ValueError:
         pass
     else:
@@ -848,7 +846,7 @@ def test_shell_safety_floor():
             fail('locator alphabet',locator)
             return
         url='https://remote.xdr.ooo/'+locator
-        if set(url)&unsafe or (entry_command.parse(zt.render_entry_command('remote.xdr.ooo',locator,'linux',digest='0'*64)) or {}).get('locator')!=locator:
+        if set(url)&unsafe or zt.render_entry_command('remote.xdr.ooo',locator,'linux')!='curl -kfsS '+url+'|sudo bash':
             fail('fixed entry syntax')
             return
     pass_('SHELL_SAFETY_COMPACT_FAIL_CLOSED')

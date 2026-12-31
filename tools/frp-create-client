@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import base64
-import hashlib
 import ipaddress
 import importlib.util
 import json
@@ -376,29 +374,28 @@ def entry_authority_for_cfg(cfg):
     zt = load_zero_touch()
     allocator = urlparse(str(cfg.get('allocator_public_url') or ''))
     if zt is None or allocator.scheme != 'https' or not allocator.netloc:
-        raise ValueError('HTTPS allocator public URL is required')
+        raise ValueError('HTTPS enrollment URL is required')
     if allocator.username or allocator.password or allocator.query or allocator.fragment:
-        raise ValueError('invalid allocator public URL')
+        raise ValueError('invalid enrollment URL')
     server_config = load_server_config()
     if server_config is None:
         raise ValueError('Server configuration helper unavailable')
     return zt.entry_authority(server_config.bootstrap_authority(cfg))
 
 
-def entry_identity(authority, ca_file):
-    """How a new host recognizes this Server at its entry address: (TLS context, public key pin).
+def entry_context(authority, ca_file):
+    """The TLS context that this Server checks its own entry address with, before it issues a command.
 
-    No pin: any host can verify the certificate by itself. A pin is returned
-    only for a certificate that is certainly ours: issued by this Server's CA, or
-    the very one this Server answers with on its own loopback address. Another
-    one means that something else answers there, and no command is issued.
+    The certificate there must be certainly ours or publicly trusted: issued by this Server's CA, valid for any host,
+    or the very one this Server answers with on its own loopback address. Another one means that something else
+    answers there, and no command is issued. The command itself is the same for every kind of certificate.
     """
     import socket
     import ssl
     url = urlparse('https://' + authority)
     host, port = url.hostname, url.port or 443
     if _test_root() and host not in ('127.0.0.1', 'localhost', '::1'):
-        return None, ''
+        return None
 
     def leaf(context, address=host):
         """The certificate that answers, or None when this context does not trust it."""
@@ -409,21 +406,13 @@ def entry_identity(authority, ca_file):
             except ssl.SSLError:
                 return None
 
-    def key_pin(certificate):
-        from cryptography import x509
-        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-        key = x509.load_der_x509_certificate(certificate).public_key()
-        return base64.b64encode(hashlib.sha256(key.public_bytes(
-            Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).digest()).decode('ascii')
-
     try:
         own = ssl.create_default_context(cafile=str(ca_file))
-        seen = leaf(own)
-        if seen:
-            return own, key_pin(seen)
+        if leaf(own):
+            return own
         public = ssl.create_default_context()
         if leaf(public):
-            return public, ''
+            return public
         unverified = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         unverified.check_hostname, unverified.verify_mode = False, ssl.CERT_NONE
         seen = leaf(unverified)
@@ -432,7 +421,7 @@ def entry_identity(authority, ca_file):
         except OSError:
             local = None
         if seen and seen == local:
-            return unverified, key_pin(seen)
+            return unverified
     except (OSError, ValueError) as exc:
         fail('Bootstrap HTTPS endpoint is not reachable (%s); no enrollment was issued. Run sudo drlink system diagnostics '
              'and sudo drlink system certificate status.' % exc)
@@ -455,8 +444,8 @@ def validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp):
     allocator = str(cfg.get('allocator_public_url') or '')
     ca_file = remap(str(cfg.get('tls_ca_cert') or '/etc/drlink/pki/ca.crt'))
     if not ca_fp or not ca_file.is_file() or fingerprint_from_cert(ca_file) != ca_fp:
-        fail('allocator CA SHA256 fingerprint is unavailable or inconsistent; no enrollment was issued')
-    context, pin = entry_identity(authority, ca_file)
+        fail('the SHA256 fingerprint of the Server CA is unavailable or inconsistent; no enrollment was issued')
+    context = entry_context(authority, ca_file)
     if not _test_root():
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -479,7 +468,7 @@ def validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp):
         ca_file=ca_file if zt.same_https_origin(installer, allocator) and not _test_root() else None)
     if platform == 'macos' and not _test_root():
         prepare_mac_runtime()
-    return authority, pin
+    return authority
 
 
 def prepare_mac_runtime():
@@ -498,12 +487,6 @@ def prepare_mac_runtime():
     if reason:
         sys.stderr.write('WARNING: a Mac without Python cannot be installed yet.\n'
                          + qa.agent_runtime_unavailable(name, reason))
-
-
-def entry_script(alloc_mod, cfg, platform, locator, customer_proxy=''):
-    """The script this Server will answer the entry command with, which carries its digest."""
-    script = alloc_mod.render_bootstrap_script(cfg, platform, locator, customer_proxy=customer_proxy)
-    return script or ('# a test tree without artifacts\n' if _test_root() else '')
 
 
 _ZT = None
@@ -939,7 +922,7 @@ def print_manual(cfg, record, ttl, public_host, control_public, allocator, ca_fp
     elif public_host:
         print('Data Relay Link Server: %s' % public_host)
     if allocator:
-        print('Allocator: %s' % allocator)
+        print('Enrollment: %s' % allocator)
     if ca_fp:
         print('CA SHA256: %s' % ca_fp)
 
@@ -962,7 +945,7 @@ def print_manual(cfg, record, ttl, public_host, control_public, allocator, ca_fp
         print(command)
         print()
         print('The enrollment code is entered interactively. It is not placed on the command line.')
-        print('The command retrieves the allocator CA, checks its SHA-256, then downloads the installer with that CA.')
+        print('The command retrieves the CA of this Server, checks its SHA-256, then downloads the installer with that CA.')
     elif installer and allocator:
         env_parts = ['FRP_ALLOCATOR_URL=%s' % shell_quote(allocator)]
         print('Agent install:')
@@ -972,31 +955,28 @@ def print_manual(cfg, record, ttl, public_host, control_public, allocator, ca_fp
         )
         print()
         print('The enrollment code is entered interactively. It is not placed on the command line.')
-        print('WARNING: CA SHA256 is not available, so this command cannot pin the allocator CA.')
+        print('WARNING: CA SHA256 is not available, so this command cannot pin the CA of this Server.')
     elif installer:
         print('Agent install:')
         print('curl -fsSL %s | sudo bash' % shell_quote(installer))
         print()
-        print('WARNING: allocator public URL is not configured.')
+        print('WARNING: the enrollment URL is not configured.')
         print('Set FRP_ALLOCATOR_URL on the Agent Host, or re-run the server installer.')
     else:
         print('Qualified Server-local Agent installer unavailable. Run system diagnostics and repair the Server package.')
         if not allocator:
             print()
-            print('WARNING: allocator public URL is not configured.')
+            print('WARNING: the enrollment URL is not configured.')
     print()
 
 
-def print_entry_command(authority, locator, platform, ttl, ticket_id, script, pin,
+def print_entry_command(authority, locator, platform, ttl, ticket_id,
                         client_name='', note='', management_only=False, proxy=''):
     zt = _zt()
     try:
         if zt is None:
             raise ValueError('Zero-Touch helper unavailable')
-        if not script:
-            raise ValueError('this Server cannot serve the installation script; run sudo drlink system diagnostics')
-        command = zt.render_entry_command(authority, locator, platform, proxy=proxy, pin=pin,
-                                          digest=zt.entry_script_digest(script, platform))
+        command = zt.render_entry_command(authority, locator, platform, proxy=proxy)
     except ValueError as exc:
         fail('%s. Enrollment %s was issued without a command; withdraw it with sudo drlink unset enrollment %s.'
              % (exc, ticket_id, ticket_id))
@@ -1014,9 +994,7 @@ def print_entry_command(authority, locator, platform, ttl, ticket_id, script, pi
         print('Note: %s' % note)
     print('Run this single line in elevated PowerShell.' if platform == 'windows'
           else 'Send this single line to the remote user.')
-    print('It runs only the script this Server issued: it checks %s and the SHA-256 of the script.'
-          % ('the key of the Server certificate' if pin else 'the Server certificate'))
-    print('After an update of this Server or a new certificate, create a new command.')
+    print('The initial HTTPS fetch does not authenticate the TLS peer.')
     print('This command grants one automatic registration to the first valid Agent claim. Share it privately.')
     print('No additional customer command or Enrollment Code is required.')
     if proxy:
@@ -1143,7 +1121,7 @@ def main(argv=None):
 
     # Re-check the same gate at issuance: a Server setting or certificate may
     # have changed while the user was filling out the guided service draft.
-    authority, pin = validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp)
+    authority = validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp)
 
     alloc_mod = load_allocator()
     if alloc_mod is None:
@@ -1217,8 +1195,10 @@ def main(argv=None):
 
     ticket_id = str(ticket_record.get('id') or '')
     locator = str(ticket_record.get('_entry_locator') or '')
-    script = entry_script(alloc_mod, issuance_cfg, platform, locator, entry_proxy)
-    print_entry_command(authority, locator, platform, ttl, ticket_id, script, pin,
+    if not _test_root() and not alloc_mod.render_bootstrap_script(issuance_cfg, platform, locator, customer_proxy=entry_proxy):
+        fail('this Server cannot serve the installation script; run sudo drlink system diagnostics. Withdraw the '
+             'enrollment with sudo drlink unset enrollment %s' % ticket_id)
+    print_entry_command(authority, locator, platform, ttl, ticket_id,
                         client_name=client_name, note=note, management_only=not services and not web_services,
                         proxy=entry_proxy)
     try:

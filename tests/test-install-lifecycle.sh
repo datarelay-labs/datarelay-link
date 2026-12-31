@@ -255,7 +255,7 @@ write_dummy_frps "$WORKDIR/frps-ok" "0.72.1"
 frp_validate_frp_binary "$WORKDIR/frps-ok" "0.72.1" amd64 || fail "valid dummy rejected"
 write_dummy_frps "$WORKDIR/frps-wrong-ver" "0.99.0"
 if frp_validate_frp_binary "$WORKDIR/frps-wrong-ver" "0.72.1" amd64 2>"$WORKDIR/wrong-ver.err"; then
-  fail "wrong FRP version should be rejected"
+  fail "wrong Relay Engine (FRP) version should be rejected"
 fi
 write_fake_elf "$WORKDIR/frps-i386" 3
 if frp_validate_frp_binary "$WORKDIR/frps-i386" "0.72.1" amd64 2>"$WORKDIR/wrong-arch.err"; then
@@ -306,7 +306,7 @@ assert_mode "$SRV/etc/drlink/pki/ca.key" "0o600"
 assert_mode "$SRV/etc/drlink/pki/server.key" "0o600"
 [[ -f "$SRV/etc/drlink/pki/ca.crt" ]] || fail "CA missing"
 grep -q "PROJECT_VERSION=${PROJECT_VERSION}" "$SRV/etc/drlink/version" || fail "server version"
-grep -q 'FRP_VERSION=0.72.1' "$SRV/etc/drlink/version" || fail "server FRP version"
+grep -q 'FRP_VERSION=0.72.1' "$SRV/etc/drlink/version" || fail "server Relay Engine (FRP) version"
 grep -q 'transport.tls.force = true' "$SRV/etc/frp/frps.toml" || fail "direct tls.force"
 grep -q 'bindPort = 443' "$SRV/etc/frp/frps.toml" || fail "direct bindPort"
 if grep -q 'bindAddr' "$SRV/etc/frp/frps.toml"; then
@@ -433,7 +433,7 @@ try:
 finally:
     plane.close()
 PY
-grep -q 'Existing allocator CA preserved' "$WORKDIR/reinstall-server.out" || fail "CA preserved message"
+grep -q 'Existing CA of this Server preserved' "$WORKDIR/reinstall-server.out" || fail "CA preserved message"
 [[ "$(frps_starts)" == "$STARTS_BEFORE" ]] || fail "reinstall of the same software and settings restarted frps"
 # frp_server_main must hand its TLS maintenance lock back when it returns. A
 # lock fd left open by this call would block every later server operation that
@@ -1333,7 +1333,7 @@ if env \
   FRP_UPDATE_HOOK_SKIP_SYSTEMD=1 \
   FRP_UPDATE_HOOK_NEW_BINARY="$WORKDIR/frps-wrong" \
   "$UPDATE" >"$WORKDIR/uv.out" 2>"$WORKDIR/uv.err"; then
-  fail "wrong FRP version update should fail"
+  fail "wrong Relay Engine (FRP) version update should fail"
 fi
 [[ "$(frp_parse_binary_version "$UT/usr/local/bin/frps")" == "0.70.0" ]] || fail "wrong version replaced binary"
 pass "FRP_UPDATE_WRONG_VERSION"
@@ -1372,7 +1372,7 @@ env \
 [[ "$RB_RC" -ne 0 ]] || fail "rollback failure should be non-zero"
 grep -q 'FAILURE_CLASS=UPDATE_ROLLBACK_FAILED' "$WORKDIR/rb.out" "$WORKDIR/rb.err" || fail "rollback fail class"
 grep -q 'RECOVERY_REQUIRED' "$WORKDIR/rb.out" "$WORKDIR/rb.err" || fail "recovery required"
-grep -q 'FRP update completed successfully' "$WORKDIR/rb.out" && fail "false success after rollback fail"
+grep -q 'Relay Engine update completed successfully' "$WORKDIR/rb.out" && fail "false success after rollback fail"
 pass "FRP_UPDATE_ROLLBACK"
 pass "ROLLBACK_FAILURE_REPORTED"
 

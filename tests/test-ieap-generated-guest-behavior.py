@@ -65,11 +65,7 @@ if [ "$1" = -m ] && [ "$2" = http.server ]; then printf '%s\\n' "$*" > "$IEAP_EV
 echo "unexpected python3 $*" >&2; exit 92''')
             stub("nohup", 'exec "$@"')
 
-            digest = __import__("entry_command").DIGEST
-            entry = ("sudo bash -c 's=$(curl -fsS https://server.example.test/A3xK9mP2);if "
-                     "[[ $(sha256sum <<<\"$s\") == %s* ]];then bash<<<\"$s\";else echo "
-                     "\"ERROR: this is not the installation script the Server issued. Nothing was run. "
-                     "Create a new command.\" >&2;exit 1;fi'" % digest)
+            entry = "curl -kfsS https://server.example.test/A3xK9mP2|sudo bash"
             script = HARNESS.guest_script(
                 "192.0.2.10", "server.example.test", 443, entry, None,
                 "https://repo.example.test/", "ieap-obj-0123456789abcdef",

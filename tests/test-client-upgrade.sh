@@ -510,7 +510,7 @@ grep -q 'RECOVERY_REQUIRED' "$WORKDIR/frp-pending.out" "$WORKDIR/frp-pending.err
 # shellcheck disable=SC1091
 . "$ROOT/lib/frp-client-common.sh"
 if frp_client_upgrade_restore_tools "$FRP_PEND/var/lib/drlink/backups/frp-only" 2>"$WORKDIR/restore-refuse.err"; then
-  fail "restore_tools should refuse FRP binary backup"
+  fail "restore_tools should refuse Relay Engine (FRP) binary backup"
 fi
 grep -q 'missing manifest' "$WORKDIR/restore-refuse.err" || fail "restore_tools refuse reason"
 # After a successful recovery+upgrade the tools may refresh; the critical assertion is no wipe-from-frp-backup.

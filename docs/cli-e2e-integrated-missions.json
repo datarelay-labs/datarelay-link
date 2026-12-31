@@ -718,7 +718,7 @@
   "set.enrollment.bulk#03": {"path": "set enrollment bulk", "kind": "refuse", "form": "set enrollment bulk on the wrong role: exit code 1 and where to run it", "cells": ["linux", "windows", "macos"], "owner": "O-002 / O-003 / A-012", "primary": "O-012", "step": "J0.02"},
   "set.enrollment.bulk#04": {"path": "set enrollment bulk", "kind": "refuse", "form": "set enrollment bulk with an unknown word or option: exit code 2 and the right form", "cells": ["server"], "owner": "O-002 / O-003 / A-012", "primary": "U-013", "step": "J0.04"},
   "set.server#01": {"path": "set server", "kind": "use", "form": "set server", "cells": ["server"], "owner": "A-018 / U-009", "primary": "A-018", "step": "J4.01"},
-  "set.server#02": {"path": "set server", "kind": "use", "form": "set server public-hostname frp.example.com", "cells": ["server"], "owner": "A-018 / U-009", "primary": "A-018", "step": "J4.01"},
+  "set.server#02": {"path": "set server", "kind": "use", "form": "set server public-hostname link.example.com", "cells": ["server"], "owner": "A-018 / U-009", "primary": "A-018", "step": "J4.01"},
   "set.server#03": {"path": "set server", "kind": "use", "form": "set server bootstrap-hostname bootstrap.example.com", "cells": ["server"], "owner": "A-018 / U-009", "primary": "A-018", "step": "J4.01"},
   "set.server#04": {"path": "set server", "kind": "use", "form": "set server publication-domain web.example.com", "cells": ["server"], "owner": "A-018 / U-009", "primary": "A-018", "step": "J4.01"},
   "set.server#05": {"path": "set server", "kind": "use", "form": "set server web-publishing enabled review", "cells": ["server"], "owner": "A-018 / U-009", "primary": "A-018", "step": "J4.01"},

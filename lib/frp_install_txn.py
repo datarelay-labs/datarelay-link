@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pre-cutover snapshot and restore for the server installer.
 
-Never rotates or deletes CA material, the FRP token, the registry, or
+Never rotates or deletes CA material, the Link Control token, the registry, or
 reservations. Those paths are excluded from both snapshot and restore.
 
 Managed project-file lists come from server-project-files.manifest.

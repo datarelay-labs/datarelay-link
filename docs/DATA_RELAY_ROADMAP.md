@@ -187,7 +187,7 @@ broad vendor destination catalogs
 
 1. Replace customer-facing commands with the fixed eight-character root-path entry templates in `ZERO_TOUCH_REGRESSION_CONTROL.md`; same form for public/private HTTPS, no prerequisite or extra fields.
 2. Implement locator lifecycle, platform selection, multi-stage downloads and idempotent retry. Keep configuration and all later-stage verification outside the customer command.
-3. Establish automatic first-claim enrollment and preserve downstream authentication, artifact integrity and signed service destinations. Since 2026-12-24 the command itself checks the Server and the SHA-256 of the script before the first line runs.
+3. Establish automatic first-claim enrollment and preserve downstream authentication, artifact integrity and signed service destinations. The first download does not check the certificate of the Server (owner decision 2026-12-31); every later stage checks it.
 4. Regenerate artifacts, update structural tests, validate native Linux/macOS/Windows, exact-HEAD CI and real external enrollment/service E2E before qualification.
 
 ### P0 — mandatory Server-mediated Agent installation and optional customer proxy (implemented in PR #370, native matrix open; owner decision 2026-12-12)
@@ -1021,4 +1021,4 @@ that the item is still open; check the current source and Issue #45.
   guard, constant-time token compare, apple-silicon gating, expiry-relay failure
   handling, documentation consistency).
 - Recorded design decision, not a defect: the fixed Zero-Touch entry uses
-  `curl -kfsS` by owner decision (withdrawn 2026-12-24: the entry command verifies the Server and the script); later stages pin the CA and verify SHA256SUMS.
+  `curl -kfsS` by owner decision (2026-12-24 to 2026-12-31 a longer command that verified the Server; the owner restored the short one); later stages pin the CA and verify SHA256SUMS.

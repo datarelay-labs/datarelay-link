@@ -44,7 +44,7 @@ try {
     $tail = @(Get-FrpSanitizedLogTail -Lines 50)
     Assert-FrpTrue ($tail.Count -gt 0) 'sanitized tail returns lines'
     $joined = ($tail -join "`n")
-    Assert-FrpTrue ($joined -notmatch [regex]::Escape($token)) 'sanitized tail redacts FRP token'
+    Assert-FrpTrue ($joined -notmatch [regex]::Escape($token)) 'sanitized tail redacts Link Control token'
 
     Write-FrpTestPass 'test-runtime-log'
 } finally {

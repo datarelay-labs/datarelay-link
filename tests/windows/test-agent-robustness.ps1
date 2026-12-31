@@ -29,7 +29,7 @@ try {
         if ($answer -is [string]) { throw $answer }
         return $answer
     }
-    $script:Answers.Enqueue('ERROR: server is busy'); $script:Answers.Enqueue('ERROR: allocator request failed: HTTP 502')
+    $script:Answers.Enqueue('ERROR: server is busy'); $script:Answers.Enqueue('ERROR: the request to the Link Server failed: HTTP 502')
     $script:Answers.Enqueue([pscustomobject]@{ ok = $true })
     Send-FrpNativeAiResult @{ claim_token = 'same' }
     Assert-FrpEqual 'same,same,same' ($script:Sent -join ',') 'the same result is offered again'
@@ -77,7 +77,7 @@ try {
     Remove-Item -LiteralPath $path
 
     # -- what a command says ------------------------------------------------------------
-    Assert-FrpTrue (Test-FrpV24OfflineEligibleError 'ERROR: allocator request failed: x') 'no connection'
+    Assert-FrpTrue (Test-FrpV24OfflineEligibleError 'ERROR: the request to the Link Server failed: x') 'no connection'
     Assert-FrpTrue (-not (Test-FrpV24OfflineEligibleError 'ERROR: the certificate of the Server was not accepted (TrustFailure): x')) 'a refused certificate is no missing connection'
     $record = [pscustomobject]@{ id = 'web'; destination = 'this-host'; service_object = 'http'; status = 'DEGRADED'; reason = 'target does not answer'; enabled = $true; remote_port = 6001 }
     $text = Format-FrpV24RemoteRecord -Item $record -Catalog $null

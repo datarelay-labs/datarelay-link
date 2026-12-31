@@ -1,14 +1,14 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Windows FRP client installer (zero-touch and manual helpers).
+  Windows Link Agent installer (zero-touch and manual helpers).
 
 .DESCRIPTION
   Works with Windows PowerShell 5.1 and PowerShell 7.
   Reuses the existing allocator bootstrap/enroll protocol (no forked enrollment).
 
 .EXAMPLE
-  the line that the Server printed (sudo drlink set enrollment zero-touch), in administrator PowerShell
+  iex(curl.exe -kfsS https://link.example/A3xK9mP2|Out-String)
 #>
 [CmdletBinding()]
 param(
@@ -32,7 +32,7 @@ function Show-FrpInstallHelp {
 Data Relay Link Windows Agent Host installer
 
 Zero-touch:
-  the line that the Server printed (sudo drlink set enrollment zero-touch), in administrator PowerShell
+  iex(curl.exe -kfsS https://HOST/A3xK9mP2|Out-String)
   Use the Server-issued locator. The first valid Agent claim is registered automatically.
 
 Existing enrolled Agent software upgrade:
@@ -63,7 +63,7 @@ After enrollment:
 
 Notes:
   - ENROLL ONCE: if already enrolled, refuse ticket re-use; use drlink system resume
-  - The command checks the identity of the Server and the SHA-256 of the script before it runs.
+  - Initial entry HTTPS does not authenticate the TLS peer; downstream installer verification is separate.
   - Does not modify Windows Firewall
 '@ | Write-Host
 }

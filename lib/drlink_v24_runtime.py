@@ -956,7 +956,7 @@ def _apply_agent_runtime_serialized(
             "ok": False,
             "applied": [],
             "removed": [],
-            "error": "FRP token unavailable; cannot regenerate frpc.toml",
+            "error": "Link Control token unavailable; cannot regenerate frpc.toml",
             "generation": 0,
         }
 
@@ -977,7 +977,7 @@ def _apply_agent_runtime_serialized(
             "ok": False,
             "applied": [],
             "removed": [],
-            "error": "unsupported FRP transport '%s' (expected tcp or wss)" % transport,
+            "error": "unsupported Link Control transport '%s' (expected tcp or wss)" % transport,
             "generation": 0,
         }
 
@@ -997,7 +997,7 @@ def _apply_agent_runtime_serialized(
                 "ok": False,
                 "applied": [],
                 "removed": [],
-                "error": "allocator CA is required for WSS FRP control",
+                "error": "the CA of the Link Server is required for Link Control over WSS",
                 "generation": 0,
             }
         ca_file = str(ca_path)

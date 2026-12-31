@@ -806,10 +806,10 @@ function Write-FrpProjectUpdateCheck {
 
 function Write-FrpEngineUpdateCheck {
     param([string]$Url, [string]$Sha256)
-    Write-Host 'FRP engine (project-pinned/tested only):'
+    Write-Host 'Relay Engine (FRP) (project-pinned/tested only):'
     Write-Host ("  Would download: {0}" -f $Url)
     Write-Host ("  Expected SHA256: {0}" -f $Sha256)
-    Write-Host '  note      : Does not install latest upstream FRP - only the pinned release.'
+    Write-Host '  note      : Does not install latest upstream Relay Engine (FRP) - only the pinned release.'
     Write-Host 'Identity, ports, and frpc.toml token would be preserved.'
 }
 
@@ -967,13 +967,13 @@ function Invoke-FrpClientUpdate {
         $candidate = Install-FrpWindowsBinary -DownloadUrl $url -ExpectedSha256 $sha -StageDirectory $candidateDir
         if ([string]$candidate -cne (Join-Path $candidateDir 'frpc.exe') -or
             -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
-            throw 'ERROR: staged FRP engine missing or unexpected path'
+            throw 'ERROR: staged Relay Engine (FRP) missing or unexpected path'
         }
         # Verified download, extraction and actual short execution BEFORE stop.
         $candidateDigest = Get-FrpSha256HexOfFile -Path $candidate
         Assert-FrpEngineExecutable -Path $candidate
         if ((Get-FrpSha256HexOfFile -Path $candidate) -cne $candidateDigest) {
-            throw 'ERROR: staged FRP engine changed during execution preflight'
+            throw 'ERROR: staged Relay Engine (FRP) changed during execution preflight'
         }
         $snapshotMap = [ordered]@{
             'frpc.exe'          = (Get-FrpFrpcPath)
@@ -1022,7 +1022,7 @@ function Invoke-FrpClientUpdate {
         $script:FrpEngineUpdateActive = $true
         if ($wasRunning) {
             Stop-FrpClient | Out-Null
-            if ((Get-FrpClientStatus).Running) { throw 'ERROR: existing FRP process did not stop' }
+            if ((Get-FrpClientStatus).Running) { throw 'ERROR: existing Relay Engine process did not stop' }
         }
         # Windows cannot replace a program that runs. The lifecycle worker starts it again.
         Stop-FrpWebProcess
@@ -1055,7 +1055,7 @@ function Invoke-FrpClientUpdate {
             catch { Write-Host ('WARNING: the connection for published hostnames has not started yet; the Agent tries again: {0}' -f $_.Exception.Message) }
         }
         Remove-FrpOldBackup -Prefix 'update'
-        Write-Host 'FRP engine update complete (identity and port reservations preserved).'
+        Write-Host 'Relay Engine (FRP) update complete (identity and port reservations preserved).'
         return 0
     } catch {
         Write-Host ("ERROR: update failed: {0}" -f $_.Exception.Message)

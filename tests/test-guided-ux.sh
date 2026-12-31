@@ -37,7 +37,7 @@ grep -qE 'sudo drlink (create zero-touch|create enrollment|set enrollment|set cl
   "$WORKDIR/guide.out" || fail "enrollment alternate command"
 need "$WORKDIR/guide.out" 'short-lived' 'short-lived enrollment'
 need "$WORKDIR/guide.out" 'not stored' 'code not stored'
-need "$WORKDIR/guide.out" 'not the FRP token' 'not the FRP token'
+need "$WORKDIR/guide.out" 'not the Link Control token' 'not the Link Control token'
 need "$WORKDIR/guide.out" 'Service ID' 'service id heading'
 need "$WORKDIR/guide.out" 'lowercase and case-insensitive' 'service id case'
 need "$WORKDIR/guide.out" 'public port' 'service id persistence'
@@ -178,7 +178,7 @@ if ! collect_services_interactive >"$WORKDIR/yes.out" 2>"$WORKDIR/yes.err"; then
   fail "Yes should complete collect_services_interactive"
 fi
 grep -q 'Ready to install' "$WORKDIR/yes.out" || fail "summary before yes"
-grep -q 'install FRP v0.72.1' "$WORKDIR/yes.out" || fail "frp version in summary"
+grep -q 'install Relay Engine (FRP) v0.72.1' "$WORKDIR/yes.out" || fail "frp version in summary"
 grep -q 'Public port : assigned automatically' "$WORKDIR/yes.out" || fail "public port automatic"
 [[ "$(services_count)" == "1" ]] || fail "yes count"
 python3 - "$SERVICES_FILE" <<'PY' || fail "yes ssh payload"

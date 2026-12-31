@@ -777,9 +777,9 @@ def allocator_retirement(root, client_id: str, owned_ports: list):
         try:
             state = json.loads(original)
         except ValueError as exc:
-            raise ControlPlaneError('Allocator inventory is unreadable; Managed Host retirement was not applied.') from exc
+            raise ControlPlaneError('The Managed Host inventory of this Server is unreadable; Managed Host retirement was not applied.') from exc
         if not isinstance(state, dict) or state.get('schema_version') != 2 or not isinstance(state.get('clients'), dict) or not isinstance(state.get('reserved'), list):
-            raise ControlPlaneError('Allocator inventory is invalid; Managed Host retirement was not applied.')
+            raise ControlPlaneError('The Managed Host inventory of this Server is invalid; Managed Host retirement was not applied.')
         changed = False
         def retire():
             nonlocal changed

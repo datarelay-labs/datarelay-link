@@ -1433,7 +1433,7 @@ def context_help(tokens, role, names=None, clients=None):
                         ("client", "One client (overview, services, or tags)"),
                         ("enrollment", "Enrollment credentials (list/create/revoke)"),
                         ("audit", "Recent audit events"),
-                        ("upstream", "FRP upstream check"),
+                        ("upstream", "Relay Engine (FRP) upstream check"),
                     ]
                 )
             if client:
@@ -1517,9 +1517,9 @@ def context_help(tokens, role, names=None, clients=None):
                 "  set server public-hostname <fqdn>\n\n"
                 "Purpose:\n"
                 "  Set an optional DNS alias for published service access.\n"
-                "  FRP control continues to use the Public IP.\n\n"
+                "  Link Control continues to use the Public IP.\n\n"
                 "Example:\n"
-                "  set server public-hostname frp.example.com\n\n"
+                "  set server public-hostname link.example.com\n\n"
                 "Remove:\n"
                 "  unset server public-hostname\n"
             )
@@ -1582,7 +1582,7 @@ def context_help(tokens, role, names=None, clients=None):
     if verb == "update":
         rows = [
             ("project", "Update project management tools"),
-            ("frp", "Update the FRP binary"),
+            ("frp", "Update the Relay Engine (FRP) binary"),
         ]
         return _fmt_available(rows)
     if verb == "revoke":
@@ -2865,7 +2865,7 @@ def _tab_desc_map(line, role, names=None, clients=None):
         "revoke": "Revoke management access",
         "purge": "Remove terminal enrollment metadata",
         "release": "Return reserved public ports",
-        "update": "Update project or FRP",
+        "update": "Update the product or the Relay Engine (FRP)",
         "restore": "Restore backup",
         "doctor": "Run health checks",
         "support-bundle": "Create sanitized diagnostic archive",
@@ -2899,7 +2899,7 @@ def _tab_desc_map(line, role, names=None, clients=None):
             "client": "One client (overview, services, or tags)",
             "enrollments": "Issued enrollment credentials",
             "audit": "Recent audit events",
-            "upstream": "FRP upstream check",
+            "upstream": "Relay Engine (FRP) upstream check",
             "services": "Local services",
             "info": "Local connection info",
         }
@@ -2978,7 +2978,7 @@ def _tab_desc_map(line, role, names=None, clients=None):
     if verb == "update" and len(filled) == 1:
         rows = {
             "project": "Update project management tools",
-            "frp": "Update the FRP binary",
+            "frp": "Update the Relay Engine (FRP) binary",
             "--check": "Check only",
         }
         return rows, "named"

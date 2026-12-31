@@ -265,7 +265,7 @@ setup_tree "$OK"
 OK_BEFORE="$(state_digest "$OK")"
 run_local "$OK" >"$WORKDIR/ok.out"
 grep -q 'Server project update completed successfully' "$WORKDIR/ok.out" || fail "success report"
-grep -q 'FRP binary      : unchanged' "$WORKDIR/ok.out" || fail "FRP unchanged report"
+grep -q 'Relay Engine    : unchanged' "$WORKDIR/ok.out" || fail "FRP unchanged report"
 grep -q 'Agent Host re-enrollment: NOT REQUIRED' "$WORKDIR/ok.out" || fail "re-enrollment report"
 [[ "$(state_digest "$OK")" == "$OK_BEFORE" ]] || fail "server state changed"
 cmp "$ROOT/tools/frp-project-update" "$OK/usr/local/lib/drlink/frp-project-update" >/dev/null ||

@@ -1,14 +1,14 @@
 # pfSense / Firewall DNAT example
 
-The addresses below are RFC documentation examples. Replace them with your firewall and internal FRP server addresses.
+The addresses below are RFC documentation examples. Replace them with your firewall and internal Link Server addresses.
 
 This example matches a NAT deployment where public ports differ from local listen ports. Matching public/listen values (for example 443/443 and 6099/6099) are also valid; they are convenience defaults, not requirements.
 
 Example topology:
 
 - Public firewall IP: `203.0.113.10`
-- Internal FRP server: `192.0.2.50`
-- FRP control: public TCP/8443 -> internal listen TCP/443
+- Internal Link Server: `192.0.2.50`
+- Link Control: public TCP/8443 -> internal listen TCP/443
 - Allocator HTTPS: public TCP/9443 -> internal listen TCP/6099
 - Data Relay Link Remote Services: TCP/6000-6098, 1:1 public/internal port numbers
 

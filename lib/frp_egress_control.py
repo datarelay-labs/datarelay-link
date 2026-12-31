@@ -398,7 +398,7 @@ def reapply_egress_runtime_permissions(
     prefer named-user ACL; else root:drlink-egress with 0640/0660.
     Runtime access is least-privilege: client-inventory.json remains root-only
     while only the Internet Access projection is readable by drlink-egress.
-    Never widens CA keys, FRP token, enrollment secrets, or critical inventory.
+    Never widens CA keys, Link Control token, enrollment secrets, or critical inventory.
 
     Policy file is read-only for the egress service. Connection logging uses a
     service-owned writable subdirectory (``/var/log/drlink/egress``) so rotation

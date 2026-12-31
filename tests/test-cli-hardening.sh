@@ -47,7 +47,7 @@ printf 'PROJECT_VERSION=2.1.0\n' >"$CTLROOT/etc/drlink/version"
 unset FRP_DEPLOY_TEST_ROOT
 export FRP_CTL_TEST_ROOT="$CTLROOT"
 "$ROOT/tools/frpctl" system version >"$WORK/version-unknown.out"
-grep -qE '^(FRP version     |Relay Engine \(FRP\): )legacy / unknown$' "$WORK/version-unknown.out" \
+grep -qE '^(Relay Engine (FRP) version     |Relay Engine \(FRP\): )legacy / unknown$' "$WORK/version-unknown.out" \
   || fail "unknown version not truthful"
 cat >"$CTLROOT/usr/local/bin/frpc" <<'EOF'
 #!/usr/bin/env bash
@@ -55,7 +55,7 @@ printf 'v0.69.9\n'
 EOF
 chmod +x "$CTLROOT/usr/local/bin/frpc"
 "$ROOT/tools/frpctl" system version >"$WORK/version-binary.out"
-grep -qE '^(FRP version     |Relay Engine \(FRP\): )0\.69\.9$' "$WORK/version-binary.out" \
+grep -qE '^(Relay Engine (FRP) version     |Relay Engine \(FRP\): )0\.69\.9$' "$WORK/version-binary.out" \
   || fail "binary version fallback"
 printf 'PROJECT_VERSION=2.1.0\nFRP_VERSION=0.72.1\n' >"$CTLROOT/etc/drlink/version"
 printf '#!/usr/bin/env bash\nprintf "9.9.9\\n"\n' >"$CTLROOT/usr/local/bin/frpc"
@@ -67,7 +67,7 @@ printf 'PROJECT_VERSION=2.1.0\n' >"$CTLROOT/etc/drlink/version"
 printf '#!/usr/bin/env bash\nprintf "0.69.9\\033[31m\\n"\n' >"$CTLROOT/usr/local/bin/frpc"
 chmod +x "$CTLROOT/usr/local/bin/frpc"
 "$ROOT/tools/frpctl" system version >"$WORK/version-unsafe.out"
-grep -qE '^(FRP version     |Relay Engine \(FRP\): )legacy / unknown$' "$WORK/version-unsafe.out" \
+grep -qE '^(Relay Engine (FRP) version     |Relay Engine \(FRP\): )legacy / unknown$' "$WORK/version-unsafe.out" \
   || fail "unsafe version output trusted"
 pass FRP_VERSION_METADATA_PRESERVED
 pass FRP_VERSION_BINARY_FALLBACK

@@ -1703,7 +1703,7 @@ def render_nginx_conf(
     temp_root = _require_abs_path(temp_root, 'temp_root')
     mcp_bridge_port = _require_port(mcp_bridge_port, "mcp_bridge_port")
     if websocket_path != FRP_WEBSOCKET_PATH:
-        raise ValueError('FRP 0.72.1 WebSocket path is fixed at %s' % FRP_WEBSOCKET_PATH)
+        raise ValueError('Relay Engine (FRP) 0.72.1 WebSocket path is fixed at %s' % FRP_WEBSOCKET_PATH)
 
     mcp_host = str(mcp_tls_hostname or '').strip()
     mcp_cert = str(mcp_tls_cert or '').strip()

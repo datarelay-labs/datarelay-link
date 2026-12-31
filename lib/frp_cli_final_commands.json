@@ -502,10 +502,10 @@
     "roles": "server",
     "category": "Server",
     "summary": "Change server settings",
-    "detail": "Without a setting: guided, with the present values, DNS and certificate state. Set or clear public and Bootstrap hostnames, or the publication domain (the suffix of automatic hostnames). Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic. Use web-publishing enabled to serve Remote Services by hostname on TCP/443, and on TCP/80 when no other program holds it; append review to check the change without applying it.",
+    "detail": "Without a setting: guided, with the present values, DNS and certificate state. Set or clear public and Bootstrap hostnames, or the publication domain (the suffix of automatic hostnames). Bootstrap inherits public hostname when unset, otherwise uses the configured enrollment address. Installer sources are automatic. Use web-publishing enabled to serve Remote Services by hostname on TCP/443, and on TCP/80 when no other program holds it; append review to check the change without applying it.",
     "examples": [
       "set server",
-      "set server public-hostname frp.example.com",
+      "set server public-hostname link.example.com",
       "set server bootstrap-hostname bootstrap.example.com",
       "set server publication-domain web.example.com",
       "set server web-publishing enabled review",
@@ -610,7 +610,7 @@
     "roles": "server",
     "category": "Server",
     "summary": "Clear optional server settings",
-    "detail": "Set or clear public and Bootstrap hostnames, or the publication domain (the suffix of automatic hostnames). Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "detail": "Set or clear public and Bootstrap hostnames, or the publication domain (the suffix of automatic hostnames). Bootstrap inherits public hostname when unset, otherwise uses the configured enrollment address. Installer sources are automatic.",
     "examples": [
       "unset server public-hostname",
       "unset server bootstrap-hostname",
@@ -645,7 +645,7 @@
     "roles": "any",
     "category": "System",
     "summary": "Show Data Relay Link and Relay Engine versions",
-    "detail": "Project version, release channel, source ref, FRP version, and the installed bundle checksum when available.",
+    "detail": "Project version, release channel, source ref, Relay Engine (FRP) version, and the installed bundle checksum when available.",
     "examples": [
       "system version"
     ],
@@ -858,7 +858,7 @@
     "roles": "any",
     "category": "System",
     "summary": "Update Relay Engine (FRP)",
-    "detail": "Updates the official upstream FRP / Relay Engine binary. Invoking this command authorizes the update and any required service restart; active connections may be interrupted. Check show status and system diagnostics afterward.",
+    "detail": "Updates the official upstream Relay Engine (FRP) binary. Invoking this command authorizes the update and any required service restart; active connections may be interrupted. Check show status and system diagnostics afterward.",
     "examples": [
       "system update engine"
     ],

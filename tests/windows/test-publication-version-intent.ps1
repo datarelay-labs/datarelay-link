@@ -31,7 +31,7 @@ try {
         param($Method,$Path,$Body)
         if ($Method -eq 'GET') { return $script:catalog }
         $script:requests.Add($Body)
-        if ($script:offline) { throw 'ERROR: allocator request failed: simulated offline' }
+        if ($script:offline) { throw 'ERROR: the request to the Link Server failed: simulated offline' }
         if ($Body.expected_publication_version.generation -ne 4 -or -not $script:acceptReview) { throw 'ERROR: PUBLICATION_CONFLICT' }
         if ($Method -eq 'DELETE') { return @{status='DELETED'} }
         return @{name=$Body.name;destination=$Body.destination;service=$Body.service;enabled=$Body.enabled

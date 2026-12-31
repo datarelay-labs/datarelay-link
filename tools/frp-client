@@ -236,7 +236,7 @@ frp_client_recover_apply_locked() {
   fi
 
   token="$(frp_read_existing_token)" || {
-    frp_client_recovery_stopped "the FRP token of this Agent is missing; restore frpc.toml or enroll this Agent again"
+    frp_client_recovery_stopped "the Link Control token of this Agent is missing; restore frpc.toml or enroll this Agent again"
     return 1
   }
   if ! python3 - "$candidate" "$meta" <<'PY'
@@ -246,7 +246,7 @@ p = Path(sys.argv[1])
 s, meta = json.loads(p.read_text()), json.loads(Path(sys.argv[2]).read_text())
 transport = str(meta.get('frp_transport') or s.get('frp_transport') or 'tcp').strip().lower() or 'tcp'
 if transport not in ('tcp', 'wss'):
-    raise SystemExit('ERROR: allocator returned an unsupported FRP transport')
+    raise SystemExit('ERROR: the Link Server returned an unsupported Link Control transport')
 s.update(frp_server=meta['frp_server'], frp_server_port=int(meta['frp_server_port']), frp_transport=transport)
 if 'public_hostname' in meta:
     alias = str(meta.get('public_hostname') or '').strip()

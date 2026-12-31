@@ -200,7 +200,7 @@ text = Path(sys.argv[1]).read_text(encoding="utf-8")
 markers = (
     'echo "Starting Data Relay Link Agent ..."',
     'echo "Starting Data Relay Link client ..."',
-    'echo "Starting FRP client ..."',
+    'echo "Starting Link Agent ..."',
 )
 start = -1
 for marker in markers:

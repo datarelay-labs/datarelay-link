@@ -21,7 +21,7 @@ function Get-FrpSmokePython {
         $cmd = Get-Command $cand -ErrorAction SilentlyContinue
         if ($cmd) { return $cmd.Source }
     }
-    throw 'python/python3 required for FRP smoke TLS fixture'
+    throw 'python/python3 required for Relay Engine (FRP) smoke TLS fixture'
 }
 
 $ver = Get-FrpUpstreamVersion

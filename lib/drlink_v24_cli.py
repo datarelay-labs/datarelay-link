@@ -548,7 +548,7 @@ _PENDING_DENIED_NOTE = (
 def _agent_authenticated_management(plane, runtime_level, read=None):
     """One bounded signed Server catalog read before projecting Agent HEALTHY.
 
-    FRP transport success is not evidence of an enrolled management identity.
+    Link Control connection success is not evidence of an enrolled management identity.
     The signed Server GET rejects unknown/revoked Managed Hosts and validates
     the returned response. Do not expose private authentication errors.
     """
@@ -1087,7 +1087,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "Last seen    : %s" % last_seen,
                 "Agent version: Not reported to Server",
                 "Source HEAD  : Not reported to Server",
-                "FRP version  : Not reported to Server",
+                "Relay Engine (FRP): Not reported to Server",
                 "",
                 "Runtime health details are reported by the Agent Host via:",
                 "  show status",
@@ -1205,7 +1205,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                    (row["public_hostname"] if "public_hostname" in row.keys() else None) or "-", status)
             )
         sys.stdout.write(
-            "Note: Status verifies the Agent/FRP proxy, not application availability at the target.\n"
+            "Note: Status verifies the Agent connection, not application availability at the target.\n"
         )
         sys.stdout.write(_CONNECTION_DISPLAY_NOTE)
         return 0
@@ -1262,7 +1262,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             sys.stdout.write("Last failed request of the Server: %s\n" % refused)
         if row['enabled'] and effective_status == 'HEALTHY':
             sys.stdout.write(
-                "Verification: Current Agent/FRP proxy verified. "
+                "Verification: Current Agent connection verified. "
                 "Target application availability is not established by this status; "
                 "test the public endpoint.\n"
             )
@@ -1272,7 +1272,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         elif row['enabled'] and management_verified is False:
             sys.stdout.write(
                 "Reason: The Server management identity or authenticated catalog "
-                "could not be verified. FRP transport success alone does not "
+                "could not be verified. Link Control connection success alone does not "
                 "prove a published Remote Service.\n"
                 "Next action:\n"
                 "  system diagnostics\n"

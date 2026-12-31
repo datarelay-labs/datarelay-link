@@ -597,6 +597,115 @@ frp_tcp_port_is_listening() {
   '
 }
 
+# Who listens on a TCP port of this machine, for a message. Nothing is ever stopped.
+frp_tcp_port_user() {
+  local port="$1" found="" entry
+  for entry in ${FRP_INSTALL_HOOK_PORT_USERS:-}; do
+    [[ "${entry%%:*}" == "$port" ]] && { printf '%s' "${entry#*:}"; return 0; }
+  done
+  found="$(ss -H -lntp "sport = :${port}" 2>/dev/null | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sort -u | head -n 3 | paste -sd, - || true)"
+  printf '%s' "${found:-another program}"
+}
+
+# Only a new installation: an existing one holds its own ports.
+frp_install_port_busy() {
+  local port="$1" entry
+  [[ "${EXISTING_SERVER_CONFIG:-}" != "1" ]] || return 1
+  for entry in ${FRP_INSTALL_HOOK_PORT_USERS:-}; do
+    [[ "${entry%%:*}" == "$port" ]] && return 0
+  done
+  frp_server_skip_systemd && return 1
+  frp_tcp_port_is_listening "$port"
+}
+
+frp_free_install_port() {
+  local port
+  for port in "$@"; do
+    frp_install_port_busy "$port" || { printf '%s' "$port"; return 0; }
+  done
+  printf '%s' "$1"
+}
+
+# Asks for a port and, at a terminal, asks again while something else uses it.
+prompt_free_port() {
+  local label="$1" default="$2" var="$3"
+  shift 3
+  local given="${!var:-}"
+  while true; do
+    prompt "$label" "$default" "$var"
+    if [[ -n "$given" ]] || ! frp_has_tty || ! frp_install_port_busy "${!var}"; then
+      return 0
+    fi
+    default="$(frp_free_install_port "$@")"
+    # None of them is free: the check before the installation says what to do.
+    ! frp_install_port_busy "$default" || return 0
+    echo "TCP/${!var} is used by $(frp_tcp_port_user "${!var}") on this machine. It keeps running; choose another Port, for example ${default}."
+    printf -v "$var" '%s' ""
+  done
+}
+
+frp_print_deployment_modes() {
+  cat <<'EOF'
+
+Deployment mode
+---------------
+Choose by the network of your Managed Hosts and by who connects.
+
+  1) Direct [default]
+     The Managed Hosts can reach this Server on more than one TCP Port, for
+     example inside your own network, and no AI client on the Internet is needed.
+     Link Control uses TCP/443, enrollment and management use TCP/6099. When
+     TCP/443 is used by another service, another free Port works as well.
+
+  2) Enterprise single-443
+     The Managed Hosts may go out only by HTTPS on TCP/443, or ChatGPT or Claude
+     connects through MCP. Link Control, enrollment and management share one
+     HTTPS Port, TCP/443. No other service of this machine can use that Port.
+
+These are the Ports that Managed Hosts use to reach this Server. A published
+service such as SSH or RDP is something else: in both modes it gets a Port of its
+own on this Server (6000-6098) for the people who connect to it.
+
+The mode can be changed later by the reviewed procedure in
+docs/DEPLOYMENT_MODES.md. The Managed Hosts are then enrolled again.
+
+EOF
+}
+
+frp_explain_443_for_single443() {
+  local port="$1"
+  echo "TCP/${port} is used by $(frp_tcp_port_user "$port") on this machine, and Enterprise single-443 needs it for itself."
+  echo "Nothing was changed and that service keeps running. You can:"
+  echo "  - choose Direct, which works with another Port;"
+  echo "  - move that service to another Port or machine yourself, then run this installation again;"
+  echo "  - install the Link Server on a machine or IP address whose TCP/${port} is free."
+}
+
+# Before anything is changed: every port that the new Server opens has to be free.
+frp_install_port_preflight() {
+  local entry name port variable failed=0
+  local -a wanted=()
+  if frp_mode_is_single443; then
+    if frp_install_port_busy "$FRP_CONTROL_PUBLIC_PORT"; then
+      echo "ERROR: TCP/${FRP_CONTROL_PUBLIC_PORT} is already in use by another service." >&2
+      frp_explain_443_for_single443 "$FRP_CONTROL_PUBLIC_PORT" >&2
+      failed=1
+    fi
+  fi
+  wanted+=("Link Control|$FRP_CONTROL_LISTEN_PORT|FRP_CONTROL_LISTEN_PORT")
+  wanted+=("Enrollment and management|$FRP_ALLOCATOR_LISTEN_PORT|FRP_ALLOCATOR_LISTEN_PORT")
+  wanted+=("Internet Access|$FRP_EGRESS_LISTEN_PORT|FRP_EGRESS_LISTEN_PORT")
+  for entry in "${wanted[@]}"; do
+    IFS='|' read -r name port variable <<<"$entry"
+    frp_install_port_busy "$port" || continue
+    echo "ERROR: ${name} needs TCP/${port}, which is used by $(frp_tcp_port_user "$port") on this machine." >&2
+    echo "ERROR: that service keeps running. Choose another Port for ${name}: run the installation again with ${variable}=<free port>." >&2
+    failed=1
+  done
+  [[ "$failed" == 0 ]] || echo "ERROR: nothing was installed or changed." >&2
+  return "$failed"
+}
+
 frp_frontend_port_preflight() {
   local port occupant_ok=0
   frp_mode_is_single443 || return 0
@@ -862,12 +971,12 @@ frp_wait_allocator_ready() {
     fi
     now="$(date +%s)"
     if (( now - start >= timeout )); then
-      echo "ERROR: FRP allocator did not become ready within ${timeout} seconds" >&2
+      echo "ERROR: enrollment and management HTTPS did not become ready within ${timeout} seconds" >&2
       frp_print_unit_diagnostics drlink-allocator
       return 1
     fi
     if [[ "$announced" == "0" ]]; then
-      echo "Waiting for FRP allocator HTTPS listener on ${url} ..."
+      echo "Waiting for enrollment and management HTTPS on ${url} ..."
       announced=1
     fi
     frp_server_sleep "$interval"
@@ -1058,7 +1167,7 @@ PY
 resolve_server_settings() {
   local user_set_mode=0 user_control_public=0 user_control_listen=0
   local user_alloc_public=0 user_alloc_listen=0 user_alloc_url=0
-  local existing_mode="" choice=""
+  local existing_mode="" choice="" control_default=443
 
   if [[ -n "${FRP_DEPLOYMENT_MODE:-}" ]]; then
     user_set_mode=1
@@ -1186,7 +1295,7 @@ resolve_server_settings() {
       echo "Optional DNS name pointing to this server's public IP."
       echo
       echo "Example:"
-      echo "  frp.example.com"
+      echo "  link.example.com"
       echo
       echo "Press Enter to leave Public DNS hostname not configured."
       echo
@@ -1203,7 +1312,7 @@ resolve_server_settings() {
   if [[ -n "${FRP_PUBLIC_HOSTNAME}" ]]; then
     if ! frp_valid_public_hostname "$FRP_PUBLIC_HOSTNAME"; then
       echo "ERROR: Public DNS hostname is invalid" >&2
-      echo "Use a bare DNS name such as frp.example.com (no scheme, port, or path)." >&2
+      echo "Use a bare DNS name such as link.example.com (no scheme, port, or path)." >&2
       exit 1
     fi
   fi
@@ -1228,8 +1337,8 @@ resolve_server_settings() {
         echo "Public URL identity"
         echo "-------------------"
         echo "Choose once. This hostname or IP is used for Enrollment / Management"
-        echo "HTTPS, allocator URL, Server-local installer links, Zero-Touch commands,"
-        echo "and status/help public links. Zero-Touch will not ask again."
+        echo "HTTPS, for the installer that this Server hands out, for enrollment"
+        echo "commands and for the links in status and help. It is not asked again."
         echo
         echo "1) Public IP"
         echo "   ${FRP_PUBLIC_IP}"
@@ -1262,18 +1371,23 @@ resolve_server_settings() {
     # Mode prompt is for a genuine fresh install only. A pre-2.1 config.json
     # without deployment_mode is an existing Direct server, not a first install.
     if frp_has_tty && [[ "${EXISTING_SERVER_CONFIG:-}" != "1" ]]; then
-      echo
-      echo "Deployment mode"
-      echo "---------------"
-      echo "  1) Direct — FRP control and allocator HTTPS on separate public ports [default]"
-      echo "  2) Enterprise single-443 — HTTPS allocator + FRP control over WSS on one public TCP port"
-      echo "     Needed for AI clients that connect over the Internet (public MCP), such as ChatGPT or Claude."
-      choice=""
-      prompt "Select 1 or 2" "1" choice
-      case "$choice" in
-        2|single443|SINGLE443) FRP_DEPLOYMENT_MODE=single443 ;;
-        *) FRP_DEPLOYMENT_MODE=direct ;;
-      esac
+      frp_print_deployment_modes
+      while true; do
+        choice=""
+        prompt "Select 1 or 2" "1" choice
+        case "$choice" in
+          1|direct|DIRECT) FRP_DEPLOYMENT_MODE=direct ;;
+          2|single443|SINGLE443) FRP_DEPLOYMENT_MODE=single443 ;;
+          *) echo "Enter 1 or 2."; continue ;;
+        esac
+        if [[ "$FRP_DEPLOYMENT_MODE" == single443 ]] && frp_install_port_busy "${FRP_CONTROL_PUBLIC_PORT:-443}"; then
+          echo
+          frp_explain_443_for_single443 "${FRP_CONTROL_PUBLIC_PORT:-443}"
+          echo
+          continue
+        fi
+        break
+      done
     fi
   fi
   FRP_DEPLOYMENT_MODE="$(frp_normalize_deployment_mode "$FRP_DEPLOYMENT_MODE")" || exit 1
@@ -1323,11 +1437,17 @@ resolve_server_settings() {
   echo
   echo "Data Relay Link Control"
   echo "-----------------------"
-  prompt "Public control port" "${FRP_CONTROL_PUBLIC_PORT:-443}" FRP_CONTROL_PUBLIC_PORT
   if frp_mode_is_single443; then
-    prompt "Internal Relay Engine backend port" "${FRP_CONTROL_LISTEN_PORT:-${FRP_SINGLE443_BACKEND_PORT}}" FRP_CONTROL_LISTEN_PORT
+    prompt "Public control port" "${FRP_CONTROL_PUBLIC_PORT:-443}" FRP_CONTROL_PUBLIC_PORT
+    prompt_free_port "Internal Relay Engine backend port" "${FRP_CONTROL_LISTEN_PORT:-${FRP_SINGLE443_BACKEND_PORT}}" FRP_CONTROL_LISTEN_PORT \
+      "$FRP_SINGLE443_BACKEND_PORT" 7001 7002
   else
-    prompt "Internal listen port" "${FRP_CONTROL_LISTEN_PORT:-${FRP_CONTROL_PUBLIC_PORT:-443}}" FRP_CONTROL_LISTEN_PORT
+    if [[ -z "${FRP_CONTROL_PUBLIC_PORT:-}${FRP_CONTROL_LISTEN_PORT:-}" ]] && frp_has_tty && frp_install_port_busy 443; then
+      echo "TCP/443 is used by $(frp_tcp_port_user 443) on this machine. It keeps running; Link Control takes another Port."
+      control_default="$(frp_free_install_port 8443 7443 9443)"
+    fi
+    prompt "Public control port" "${FRP_CONTROL_PUBLIC_PORT:-${control_default}}" FRP_CONTROL_PUBLIC_PORT
+    prompt_free_port "Internal listen port" "${FRP_CONTROL_LISTEN_PORT:-${FRP_CONTROL_PUBLIC_PORT:-443}}" FRP_CONTROL_LISTEN_PORT 443 8443 7443 9443
   fi
 
   echo
@@ -1335,10 +1455,10 @@ resolve_server_settings() {
   echo "-----------------------------"
   if frp_mode_is_single443; then
     prompt "Public HTTPS port" "${FRP_ALLOCATOR_PUBLIC_PORT:-${FRP_CONTROL_PUBLIC_PORT:-443}}" FRP_ALLOCATOR_PUBLIC_PORT
-    prompt "Internal allocator backend port" "${FRP_ALLOCATOR_LISTEN_PORT:-6099}" FRP_ALLOCATOR_LISTEN_PORT
+    prompt_free_port "Internal backend port" "${FRP_ALLOCATOR_LISTEN_PORT:-6099}" FRP_ALLOCATOR_LISTEN_PORT 6099 6109 6119
   else
     prompt "Public HTTPS port" "${FRP_ALLOCATOR_PUBLIC_PORT:-${FRP_ALLOCATOR_LISTEN_PORT:-6099}}" FRP_ALLOCATOR_PUBLIC_PORT
-    prompt "Internal listen port" "${FRP_ALLOCATOR_LISTEN_PORT:-${FRP_ALLOCATOR_PUBLIC_PORT:-6099}}" FRP_ALLOCATOR_LISTEN_PORT
+    prompt_free_port "Internal listen port" "${FRP_ALLOCATOR_LISTEN_PORT:-${FRP_ALLOCATOR_PUBLIC_PORT:-6099}}" FRP_ALLOCATOR_LISTEN_PORT 6099 6109 6119
   fi
 
   echo
@@ -1361,7 +1481,7 @@ resolve_server_settings() {
     FRP_CONTROL_BIND_ADDR=127.0.0.1
     FRP_TRANSPORT=wss
     if [[ "$FRP_CONTROL_PUBLIC_PORT" != "$FRP_ALLOCATOR_PUBLIC_PORT" ]]; then
-      echo "ERROR: Enterprise single-443 mode requires FRP control and allocator to share the same public TCP port" >&2
+      echo "ERROR: Enterprise single-443 mode requires Link Control and enrollment/management to share the same public TCP port" >&2
       exit 1
     fi
     if [[ "$FRP_CONTROL_PUBLIC_PORT" != "443" ]]; then
@@ -1393,7 +1513,7 @@ resolve_server_settings() {
       fi
     fi
     if [[ "${FRP_ALLOCATOR_PUBLIC_URL,,}" == http://* ]]; then
-      echo "ERROR: allocator public URL must be HTTPS; plain HTTP is not supported" >&2
+      echo "ERROR: enrollment URL must be HTTPS; plain HTTP is not supported" >&2
       exit 1
     fi
   elif [[ -n "${EXISTING_ALLOCATOR_URL:-}" ]]; then
@@ -1411,13 +1531,13 @@ resolve_server_settings() {
     # Do not re-ask for information the installer already knows.
     FRP_ALLOCATOR_PUBLIC_URL="$derived_url"
   fi
-  require_value FRP_ALLOCATOR_PUBLIC_URL "Allocator public URL (FRP_ALLOCATOR_PUBLIC_URL or FRP_ALLOCATOR_URL)"
+  require_value FRP_ALLOCATOR_PUBLIC_URL "Enrollment URL (FRP_ALLOCATOR_PUBLIC_URL or FRP_ALLOCATOR_URL)"
   if [[ "${FRP_ALLOCATOR_PUBLIC_URL,,}" == http://* ]]; then
-    echo "ERROR: allocator public URL must be HTTPS; plain HTTP is not supported" >&2
+    echo "ERROR: enrollment URL must be HTTPS; plain HTTP is not supported" >&2
     exit 1
   fi
   if ! frp_valid_https_url "$FRP_ALLOCATOR_PUBLIC_URL"; then
-    echo "ERROR: Allocator public URL must be an https:// URL with a host" >&2
+    echo "ERROR: Enrollment URL must be an https:// URL with a host" >&2
     echo "Example: ${derived_url}" >&2
     exit 1
   fi
@@ -1431,7 +1551,7 @@ print(parsed.port or (443 if parsed.scheme == 'https' else 80))
 PY
 )"
     if [[ "$url_port" != "$FRP_ALLOCATOR_PUBLIC_PORT" ]]; then
-      echo "ERROR: single-443 allocator public URL port (${url_port}) must match public port ${FRP_ALLOCATOR_PUBLIC_PORT}" >&2
+      echo "ERROR: single-443 enrollment URL port (${url_port}) must match public port ${FRP_ALLOCATOR_PUBLIC_PORT}" >&2
       exit 1
     fi
   fi
@@ -1449,15 +1569,15 @@ PY
     exit 1
   fi
   if (( 10#$FRP_CONTROL_LISTEN_PORT == 10#$FRP_ALLOCATOR_LISTEN_PORT )); then
-    echo "ERROR: local port collision: FRP control listen port and allocator listen port cannot share ${FRP_CONTROL_LISTEN_PORT}" >&2
+    echo "ERROR: local port collision: Link Control listen port and enrollment and management listen port cannot share ${FRP_CONTROL_LISTEN_PORT}" >&2
     exit 1
   fi
   if (( 10#$FRP_ALLOCATOR_LISTEN_PORT >= 10#$FRP_PORT_START && 10#$FRP_ALLOCATOR_LISTEN_PORT <= 10#$FRP_PORT_END )); then
-    echo "ERROR: allocator listen port must be outside the FRP service port range" >&2
+    echo "ERROR: enrollment and management listen port must be outside the Remote Service Port range" >&2
     exit 1
   fi
   if (( 10#$FRP_CONTROL_LISTEN_PORT >= 10#$FRP_PORT_START && 10#$FRP_CONTROL_LISTEN_PORT <= 10#$FRP_PORT_END )); then
-    echo "ERROR: FRP control listen port must be outside the FRP service port range" >&2
+    echo "ERROR: Link Control listen port must be outside the Remote Service Port range" >&2
     exit 1
   fi
   # Preserve existing Controlled Egress listen settings on reinstall unless
@@ -1482,7 +1602,7 @@ PY
     exit 1
   fi
   if (( 10#$FRP_EGRESS_LISTEN_PORT >= 10#$FRP_PORT_START && 10#$FRP_EGRESS_LISTEN_PORT <= 10#$FRP_PORT_END )); then
-    echo "ERROR: Internet Access listen port must be outside the FRP service port range" >&2
+    echo "ERROR: Internet Access listen port must be outside the Remote Service Port range" >&2
     exit 1
   fi
   if (( 10#$FRP_EGRESS_LISTEN_PORT == 10#$FRP_CONTROL_LISTEN_PORT || 10#$FRP_EGRESS_LISTEN_PORT == 10#$FRP_ALLOCATOR_LISTEN_PORT )); then
@@ -1507,7 +1627,7 @@ PY
       exit 1
     fi
     if (( 10#$FRP_ALLOCATOR_LISTEN_PORT == 10#$FRP_ALLOCATOR_PUBLIC_PORT )); then
-      echo "ERROR: allocator backend port cannot be the public frontend port ${FRP_ALLOCATOR_PUBLIC_PORT}" >&2
+      echo "ERROR: enrollment and management backend port cannot be the public frontend port ${FRP_ALLOCATOR_PUBLIC_PORT}" >&2
       exit 1
     fi
   fi
@@ -1539,7 +1659,7 @@ try:
     mod.assert_service_range_not_overlapping_tcp_relay_pool(cfg)
     first, last = mod.tcp_relay_port_range(cfg)
     taken = {mod.cfg_access_plugin_port(cfg): "the access check", mod.MCP_BRIDGE_PORT: "the MCP bridge"}
-    names = ("Internet Access listen port", "FRP control listen port", "allocator listen port", "public frontend port")
+    names = ("Internet Access listen port", "Link Control listen port", "enrollment and management listen port", "public frontend port")
     for name, raw in zip(names, sys.argv[5:9]):
         if not raw:
             continue
@@ -1547,7 +1667,7 @@ try:
         if first <= port <= last:
             raise RuntimeError("%s %d is in the Fixed TCP range %d-%d" % (name, port, first, last))
         if start <= port <= end:
-            raise RuntimeError("%s %d must be outside the FRP service port range %d-%d" % (name, port, start, end))
+            raise RuntimeError("%s %d must be outside the Remote Service Port range %d-%d" % (name, port, start, end))
         if port in taken:
             raise RuntimeError("%s %d is used by another service of this product: %s" % (name, port, taken[port]))
         taken[port] = "the " + name
@@ -1557,10 +1677,11 @@ except Exception as exc:
 print(first, last)
 PY
 )" || exit 1
+  frp_install_port_preflight || exit 1
   FRP_TCP_RELAY_PORT_START="${FRP_TCP_RELAY_PORTS% *}"
   FRP_TCP_RELAY_PORT_END="${FRP_TCP_RELAY_PORTS#* }"
   if ! frp_mode_is_single443 && [[ "$FRP_CONTROL_PUBLIC_PORT" == "$FRP_ALLOCATOR_PUBLIC_PORT" ]]; then
-    echo "WARNING: FRP control and allocator public ports are both ${FRP_CONTROL_PUBLIC_PORT}." >&2
+    echo "WARNING: Link Control and enrollment/management public ports are both ${FRP_CONTROL_PUBLIC_PORT}." >&2
     echo "WARNING: two distinct raw TCP services cannot normally share the same public IP:port without an external proxy." >&2
   fi
 
@@ -2164,7 +2285,7 @@ frp_report_zero_touch_readiness() {
     echo 'Zero-Touch HTTPS readiness: NOT_READY (no ticket issued)'
     printf '  %s\n' "$result"
     echo '  Check the configured HTTPS entry authority and root locator route.'
-    echo '  Check the allocator CA, installer reachability and downstream TLS trust.'
+    echo '  Check the CA of this Server, installer reachability and downstream TLS trust.'
     echo '  Recheck before issuing a ticket: sudo drlink set enrollment zero-touch'
   fi
 }
@@ -2256,12 +2377,12 @@ EOF2
   if [[ -z "${FRP_INTERNAL_IP:-}" ]]; then
     echo "Local bind address could not be detected automatically."
     echo "Relay Engine control target listen port: ${FRP_CONTROL_LISTEN_PORT}"
-    echo "Allocator target listen port: ${FRP_ALLOCATOR_LISTEN_PORT}"
+    echo "Enrollment and management listen port: ${FRP_ALLOCATOR_LISTEN_PORT}"
     echo "Forward those ports to this Data Relay Link server."
     echo
   fi
   if [[ "$FRP_CONTROL_PUBLIC_PORT" == "$FRP_CONTROL_LISTEN_PORT" && "$FRP_ALLOCATOR_PUBLIC_PORT" == "$FRP_ALLOCATOR_LISTEN_PORT" ]]; then
-    echo "Public and internal ports match; no NAT remapping is required for the Relay Engine or the allocator."
+    echo "Public and internal ports match; no NAT remapping is required for Link Control or for enrollment and management."
     echo
   fi
 }
@@ -2652,7 +2773,7 @@ frp_server_install_frp_binary() {
   local dest archive extracted
   dest="$(frp_server_fs /usr/local/bin/frps)"
   if [[ "${FRP_INSTALL_HOOK_DOWNLOAD_FAIL:-}" == "1" ]]; then
-    echo "ERROR: failed to download FRP archive" >&2
+    echo "ERROR: failed to download Relay Engine (FRP) archive" >&2
     frp_emit_failure_class DOWNLOAD_FAILED
     return 1
   fi
@@ -2691,7 +2812,7 @@ frp_server_install_frp_binary() {
     frp_emit_failure_class DOWNLOAD_FAILED
     return 1
   fi
-  echo "Installing qualified FRP ${FRP_VERSION} (${FRP_ARCH}) from Server-local artifacts ..."
+  echo "Installing qualified Relay Engine (FRP) ${FRP_VERSION} (${FRP_ARCH}) from Server-local artifacts ..."
   printf '%s  %s\n' "$EXPECTED_SHA" "$archive" | sha256sum -c - || {
     frp_emit_failure_class INTEGRITY_FAILED
     return 1
@@ -2940,7 +3061,7 @@ frp_server_main() {
   TOKEN_PRESERVED="N/A"
   TOKEN_BACKUP=""
   if ! migrate_out="$(python3 "$BASE_DIR/server/migrate_token.py" ensure --etc-dir "$etc_frp" --backup)"; then
-    frp_server_fail_after_mutation FILE_COMMIT_FAILED "the FRP server token could not be kept or created; the reason is above."
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "the Link Control token could not be kept or created; the reason is above."
     return 1
   fi
   while IFS= read -r line; do
@@ -2951,7 +3072,7 @@ frp_server_main() {
     esac
   done <<< "$migrate_out"
   if [[ ! -s "$token_file" ]] || ! chmod 600 "$token_file"; then
-    frp_server_fail_after_mutation FILE_COMMIT_FAILED "FRP server token is missing after migration"
+    frp_server_fail_after_mutation FILE_COMMIT_FAILED "Link Control token is missing after migration"
     return 1
   fi
 
@@ -3335,7 +3456,7 @@ PY
 
   if frp_mode_is_single443; then
     if ! frp_frontend_validate_config; then
-      frp_server_fail_after_mutation STAGING_FAILED "frontend configuration is invalid; FRP listeners were not restarted."
+      frp_server_fail_after_mutation STAGING_FAILED "frontend configuration is invalid; the Link Server was not restarted."
       return 1
     fi
   fi
@@ -3456,15 +3577,15 @@ PY
 ============================================================
 
 Project version   : ${PROJECT_VERSION}
-FRP version       : ${FRP_VERSION}
+Relay Engine (FRP): ${FRP_VERSION}
 Deployment mode   : ${FRP_DEPLOYMENT_MODE}
 Public IP         : ${FRP_PUBLIC_IP}
 Public hostname   : ${FRP_PUBLIC_HOSTNAME:-not configured}
 Bootstrap hostname: ${FRP_BOOTSTRAP_HOSTNAME:-automatic (public FQDN or pinned-CA IP, if qualified)}
 Enrollment HTTPS  : ${FRP_ALLOCATOR_PUBLIC_URL}
-FRP control public: TCP/${FRP_CONTROL_PUBLIC_PORT}
-FRP transport     : ${FRP_TRANSPORT}
-FRP control listen: TCP/${FRP_CONTROL_LISTEN_PORT} (${FRP_CONTROL_BIND_ADDR})
+Link Control      : TCP/${FRP_CONTROL_PUBLIC_PORT}
+Link Control via  : ${FRP_TRANSPORT}
+Link Control local: TCP/${FRP_CONTROL_LISTEN_PORT} (${FRP_CONTROL_BIND_ADDR})
 Allocator public  : ${FRP_ALLOCATOR_PUBLIC_URL}
 Allocator listen  : TCP/${FRP_ALLOCATOR_LISTEN_PORT} (${FRP_LISTEN_HOST})
 Service range     : TCP/${FRP_PORT_START}-${FRP_PORT_END}
@@ -3474,19 +3595,19 @@ EOF2
     echo "Preserved existing ports as reserved: $ACTIVE_PORTS"
   fi
   if [[ "$TOKEN_PRESERVED" == "PASS" ]]; then
-    echo "Existing FRP authentication token preserved: TOKEN_PRESERVED=PASS"
+    echo "Existing Link Control token preserved: TOKEN_PRESERVED=PASS"
   elif [[ "$TOKEN_ACTION" == "generated" ]]; then
-    echo "Generated a new FRP authentication token for this fresh install."
+    echo "Generated a new Link Control token for this fresh install."
   fi
   if [[ -n "$TOKEN_BACKUP" ]]; then
     echo "Existing frps.toml backed up with mode 600"
   fi
   if [[ "${PKI_ACTION:-}" == "reused" ]]; then
-    echo "Existing allocator CA preserved."
+    echo "Existing CA of this Server preserved."
   elif [[ "${PKI_ACTION:-}" == "reissued-server" ]]; then
-    echo "Reissued allocator server certificate using the existing CA."
+    echo "Reissued the Server certificate of enrollment and management using the existing CA."
   elif [[ "${PKI_ACTION:-}" == "generated" ]]; then
-    echo "Generated a new allocator private CA and server certificate."
+    echo "Generated a private CA and the Server certificate of enrollment and management."
   fi
   if [[ "$existing_install" == "1" && "${need_frps_restart}${need_alloc_restart}${need_access_restart}${need_egress_restart}${need_tcp_egress_restart}${need_frontend_restart}${need_mcp_restart}" == "0000000" ]]; then
     echo "Runtime services were not restarted (project files only)."

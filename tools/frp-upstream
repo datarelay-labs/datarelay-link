@@ -19,8 +19,8 @@ usage() {
   cat <<'EOF'
 Usage: frp-upstream [--check]
 
-Compare the pinned/tested FRP version with the latest GitHub release.
-This command is informational only. It never downloads or installs FRP.
+Compare the pinned/tested Relay Engine (FRP) version with the latest GitHub release.
+This command is informational only. It never downloads or installs Relay Engine (FRP).
 EOF
 }
 
@@ -55,19 +55,19 @@ if [[ -z "$upstream" ]]; then
   )"
 fi
 if [[ -z "$upstream" ]]; then
-  echo "ERROR: could not determine the latest upstream FRP release" >&2
+  echo "ERROR: could not determine the latest upstream Relay Engine (FRP) release" >&2
   exit 1
 fi
 
-echo "Installed FRP : ${installed}"
-echo "Tested FRP    : ${tested}"
+echo "Installed Relay Engine (FRP) : ${installed}"
+echo "Tested Relay Engine (FRP)    : ${tested}"
 echo "Upstream      : ${upstream}"
 echo
 if [[ "$upstream" == "$tested" ]]; then
-  echo "The latest upstream FRP release matches the version tested by Data Relay Link."
+  echo "The latest upstream Relay Engine (FRP) release matches the version tested by Data Relay Link."
   echo "No update was performed."
 else
-  echo "A newer or different upstream FRP release exists."
+  echo "A newer or different upstream Relay Engine (FRP) release exists."
   echo "It has NOT been validated by Data Relay Link."
   echo "No update was performed."
 fi

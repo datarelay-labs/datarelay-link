@@ -217,19 +217,19 @@ def test_backend_identity_ip_and_dns():
         pass_('NGINX_NO_PUBLIC_IP_PROXY_SSL_NAME')
         pass_('NGINX_BACKEND_VERIFY_ON')
 
-        pki_dns = frp_pki.ensure_pki(str(Path(tmp) / 'pki-dns'), 'frp.example.test')
-        conf_dns, _ = render_conf(tmp, 'frp.example.test', 443, 6099, pki_dns)
-        if 'server_name frp.example.test;' not in conf_dns:
+        pki_dns = frp_pki.ensure_pki(str(Path(tmp) / 'pki-dns'), 'link.example.test')
+        conf_dns, _ = render_conf(tmp, 'link.example.test', 443, 6099, pki_dns)
+        if 'server_name link.example.test;' not in conf_dns:
             fail('server_name public DNS')
         if 'proxy_ssl_name localhost;' not in conf_dns:
             fail('DNS public host backend identity')
-        if 'proxy_ssl_name frp.example.test;' in conf_dns:
+        if 'proxy_ssl_name link.example.test;' in conf_dns:
             fail('proxy_ssl_name used public DNS')
         have_dns, have_ips = frp_pki.read_cert_sans(pki['server_crt'])
         if 'localhost' not in have_dns or '127.0.0.1' not in have_ips or '203.0.113.10' not in have_ips:
             fail('IP public host SAN', (have_dns, have_ips))
         have_dns, have_ips = frp_pki.read_cert_sans(pki_dns['server_crt'])
-        if 'localhost' not in have_dns or 'frp.example.test' not in have_dns or '127.0.0.1' not in have_ips:
+        if 'localhost' not in have_dns or 'link.example.test' not in have_dns or '127.0.0.1' not in have_ips:
             fail('DNS public host SAN', (have_dns, have_ips))
         pass_('PKI_LOCALHOST_SAN')
 

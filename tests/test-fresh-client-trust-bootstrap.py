@@ -24,8 +24,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import frp_zero_touch as zt  # noqa: E402
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
-import entry_command  # noqa: E402
 
 TICKET = "A3xK9mP2"
 
@@ -323,9 +321,8 @@ def main():
         if health.returncode == 0:
             raise SystemExit("stock healthz curl trusted a private CA")
 
-        command=zt.render_entry_command(origin.split("://",1)[1],TICKET,"linux",
-            digest=zt.entry_script_digest(script,"linux"),pin=entry_command.pin_of(str(server_crt)))
-        assert entry_command.parse(command)["pin"]
+        command=zt.render_entry_command(origin.split("://",1)[1],TICKET,"linux")
+        assert command=="curl -kfsS "+bare_url+"|sudo bash"
         # Execute the displayed command unchanged.
         ran = subprocess.run(
             ["bash", "-lc", command],

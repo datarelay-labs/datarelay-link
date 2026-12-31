@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shared server config helpers for public IP vs optional public hostname.
 
-control_host  — FRP control / infrastructure endpoint (public_ip, legacy public_host)
+control_host  — Link Control / infrastructure endpoint (public_ip, legacy public_host)
 public_url_host — install-time canonical host for Enrollment/Management HTTPS,
                   allocator URL, Server-local installer links, Zero-Touch commands,
                   and status/help public links (domain or IP, chosen once at install)
@@ -201,7 +201,7 @@ def validate_public_hostname(value, *, required=False):
 
 
 def control_host(cfg):
-    """Canonical FRP control host: public_ip preferred, then legacy public_host."""
+    """Canonical Link Control host: public_ip preferred, then legacy public_host."""
     if not isinstance(cfg, dict):
         raise ConfigError('server config is not an object')
     for key in ('public_ip', 'public_host'):
@@ -319,7 +319,7 @@ def bootstrap_authority(cfg):
     """Explicit edge hostname, inherited public DNS + allocator port, or allocator authority."""
     allocator = urlparse(_strip(cfg.get('allocator_public_url')))
     if allocator.scheme != 'https' or not allocator.netloc or allocator.username or allocator.password or allocator.query or allocator.fragment:
-        raise ValueError('valid HTTPS allocator public URL is required')
+        raise ValueError('valid HTTPS enrollment URL is required')
     explicit = _strip(cfg.get('bootstrap_hostname'))
     if explicit:
         return validate_public_hostname(explicit, required=True)

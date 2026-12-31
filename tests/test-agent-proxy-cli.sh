@@ -61,7 +61,7 @@ pass "credentials in URL refused"
 # 3. Successful set: route verified, store saved 0600, toml regenerated, restart ran.
 export FRP_CLIENT_HOOK_LOG="$WORKDIR/hooks.log"; : >"$FRP_CLIENT_HOOK_LOG"
 out="$(frp_client_proxy_cmd set "http://127.0.0.1:$OK_PORT" 2>&1)" || fail "set failed: $out"
-grep -q "Route check OK: FRP connection" <<<"$out" || fail "no route check: $out"
+grep -q "Route check OK: Link Control connection" <<<"$out" || fail "no route check: $out"
 [[ -f "$STORE" ]] || fail "store missing"
 [[ "$(python3 -c 'import os,stat,sys;print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$STORE")" == 0o600 ]] || fail "store mode"
 grep -qx "transport.proxyURL = \"http://127.0.0.1:$OK_PORT\"" "$TOML" || fail "toml lacks proxyURL"

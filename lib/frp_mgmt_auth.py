@@ -135,7 +135,7 @@ def derive_mac_key(secret, machine_id):
 
     HMAC-SHA256(enrollment_secret, "frp-mgmt-mac-v1\\n" + machine_id)
 
-    The FRP token is never used. The private key is never used. This key
+    The Link Control token is never used. The private key is never used. This key
     authenticates later management responses and is stored on both sides;
     it is not sent in subsequent requests.
     """
@@ -564,7 +564,7 @@ def verify_signature(pub_pem, message, signature_b64):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description='FRP client management identity helpers')
+    parser = argparse.ArgumentParser(description='Link Agent management identity helpers')
     sub = parser.add_subparsers(dest='cmd', required=True)
     gen = sub.add_parser('gen-key')
     gen.add_argument('key')

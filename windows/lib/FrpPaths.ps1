@@ -1,4 +1,4 @@
-﻿# FrpPaths.ps1 — filesystem layout for the Windows FRP client.
+﻿# FrpPaths.ps1 — filesystem layout for the Windows Link Agent.
 # Dot-source only. Respects FRP_WINDOWS_ROOT for non-Windows / test hosts.
 
 if ((Test-Path variable:script:FrpPathsLoaded) -and $script:FrpPathsLoaded) { return }
@@ -299,7 +299,7 @@ Required qualified artifact is not available on this DRLink Server.
 
 Required:
   Data Relay Link Agent 2.4.0
-  FRP $ver
+  Relay Engine (FRP) $ver
   windows/amd64
 
 Reinstall or update the DRLink Server package containing
@@ -341,7 +341,7 @@ Required qualified artifact is not available on this DRLink Server.
 
 Required:
   Data Relay Link Agent 2.4.0
-  FRP $ver
+  Relay Engine (FRP) $ver
   windows/amd64
 
 Reinstall or update the DRLink Server package containing

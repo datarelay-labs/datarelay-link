@@ -24,6 +24,8 @@ reset_env() {
 export FRP_SERVER_SOURCED=1
 # shellcheck source=../install-server.sh
 . "$ROOT/install-server.sh"
+# The Ports that this machine uses itself are no subject of this test.
+frp_tcp_port_is_listening() { return 1; }
 
 assert_ports() {
   local label="$1"
@@ -295,7 +297,7 @@ pass "NGINX_BACKEND_VERIFY_ON"
 # Public DNS hostname still verifies the loopback allocator as localhost.
 python3 "$ROOT/lib/frp_frontend.py" \
   --dest "$WORKDIR/frontend-dns.conf" \
-  --public-host frp.example.test \
+  --public-host link.example.test \
   --frontend-port 443 \
   --allocator-listen-port 6099 \
   --control-listen-port 7000 \
@@ -306,9 +308,9 @@ python3 - "$WORKDIR/frontend-dns.conf" <<'PY' || fail "dns public host backend i
 from pathlib import Path
 import sys
 conf = Path(sys.argv[1]).read_text()
-assert 'server_name frp.example.test;' in conf
+assert 'server_name link.example.test;' in conf
 assert 'proxy_ssl_name localhost;' in conf
-assert 'proxy_ssl_name frp.example.test;' not in conf
+assert 'proxy_ssl_name link.example.test;' not in conf
 assert 'proxy_ssl_verify on' in conf
 assert 'proxy_ssl_verify off' not in conf
 PY

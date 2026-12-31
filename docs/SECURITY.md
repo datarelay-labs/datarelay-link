@@ -5,7 +5,7 @@
 > **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
 `Data Relay Link` **2.4.0**
-Pinned FRP version: **0.72.1**
+Pinned Relay Engine (FRP) version: **0.72.1**
 
 
 ## Native Runtime trust boundary (expanded NRA architecture)
@@ -160,7 +160,7 @@ A policy change applies at once to new connections. An open connection that it n
 | Remote Service on a public port | ended (`POLICY_REVOKED`), normally within 2 seconds |
 | AI jobs | a job on the Server is stopped within about a second; a long job on a Managed Host when its lease of at most 8 seconds is not renewed; an older Agent's job when the check every 30 seconds reaches it. A short operation that has already started runs to its end or its time limit |
 
-The official FRP server asks once, when a connection to a public port arrives, and has no way to end one connection. The access service `drlink-access` therefore compares the open connections of the FRP server with the policy after each change and lets the kernel reset the withdrawn ones (`SOCK_DESTROY`, the function behind `ss -K`). For this alone it holds `CAP_NET_ADMIN`; it runs as the account `drlink-access` and listens on loopback only. Where the kernel lacks this function (built without `CONFIG_INET_DIAG_DESTROY`, or older than 4.5) or systemd cannot grant the capability (before 229), open port connections stay until one side closes them. The command that withdrew the access then reports an error, `system diagnostics` warns, and `revocation` in the `/healthz` answer of `drlink-access` names the reason. If the policy cannot be read, no port connection is ended and the comparison is repeated; new ones are refused.
+The Relay Engine asks once, when a connection to a public port arrives, and has no way to end one connection. The access service `drlink-access` therefore compares the open connections of the Relay Engine with the policy after each change and lets the kernel reset the withdrawn ones (`SOCK_DESTROY`, the function behind `ss -K`). For this alone it holds `CAP_NET_ADMIN`; it runs as the account `drlink-access` and listens on loopback only. Where the kernel lacks this function (built without `CONFIG_INET_DIAG_DESTROY`, or older than 4.5) or systemd cannot grant the capability (before 229), open port connections stay until one side closes them. The command that withdrew the access then reports an error, `system diagnostics` warns, and `revocation` in the `/healthz` answer of `drlink-access` names the reason. If the policy cannot be read, no port connection is ended and the comparison is repeated; new ones are refused.
 
 ## 11. Internet Access boundary
 
@@ -234,7 +234,7 @@ Root-owned secret storage may contain:
 ```text
 CA private key
 TLS private key
-FRP/upstream raw transport token
+Link Control token
 bootstrap/enrollment verifier/hash and lifecycle metadata
 MCP/OAuth client or signing secret where required
 ```
@@ -255,7 +255,7 @@ ConfigurationBundle export/input generated for review
 AI-generated configuration blocks
 ```
 
-For the eight-character entry target, issuance grants a sensitive, expiring bearer capability for one automatic first-claim registration. Keep the separate high-entropy single-use enrollment credential out of the entry file, release it only after signed key binding and challenge proof, and require signed enrollment. Anyone who obtains or guesses the locator can attempt first claim; key possession does not independently authenticate the intended Agent. Preserve expiry, rate limiting, atomic binding, revocation, retry identity and existing-key protection. This owner-selected tradeoff is not independent identity authentication or a security qualification PASS. The first download verifies the Server certificate, or its public key given in the command, and the SHA-256 of the script before it runs. See `ZERO_TOUCH_REGRESSION_CONTROL.md`; retain downstream trust, artifact and enrollment controls.
+For the eight-character entry target, issuance grants a sensitive, expiring bearer capability for one automatic first-claim registration. Keep the separate high-entropy single-use enrollment credential out of the entry file, release it only after signed key binding and challenge proof, and require signed enrollment. Anyone who obtains or guesses the locator can attempt first claim; key possession does not independently authenticate the intended Agent. Preserve expiry, rate limiting, atomic binding, revocation, retry identity and existing-key protection. This owner-selected tradeoff is not independent identity authentication or a security qualification PASS. The requested initial `-k` fetch does not authenticate the TLS peer and is not security-qualified. See `ZERO_TOUCH_REGRESSION_CONTROL.md`; retain downstream trust, artifact and enrollment controls.
 
 An Enrollment Code is a one-time authorization credential. Once consumed, it must fail fresh-install/re-enrollment preflight and cannot be used again after uninstall/reinstall. The only exception is crash/lost-response recovery for the **same enrollment transaction**: current clients persist a random 128-bit `operation_id` in protected pending-enrollment state before `/enroll`; the Server binds the successful Enrollment record to that operation ID and permits replay only when the same operation ID, management identity, and service set are presented. A new operation ID is a new transaction and requires a new Enrollment Code. Legacy pending transactions without an operation ID retain only the older same-key/same-services replay compatibility path.
 
@@ -269,7 +269,7 @@ Management paths use authenticated encrypted transport and persistent endpoint i
 
 Agent↔Server management operations (`/v1/catalog`, `/v1/remote-services`) reuse the enrolled Agent ECDSA P-256 management identity, with timestamp, nonce, operation binding, and replay protection. TLS certificate verification is enabled by default using the enrollment allocator CA. `DRLINK_MGMT_INSECURE` is an explicit lab/test-only override and is never applied automatically when validation fails.
 
-Do not reuse an upstream FRP token as a general management or MCP credential.
+Do not reuse an upstream Link Control token as a general management or MCP credential.
 
 ## 16. MCP Bridge trust boundary
 

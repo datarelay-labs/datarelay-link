@@ -379,7 +379,7 @@ pass "SHORT_URL_COMMAND_PRINTED"
 # Use pipefail so a failed curl cannot look like success.
 ssh_client "sudo bash -o pipefail -lc $(printf '%q' "$CMD")" >"$OUT_DIR/client-enroll.log" 2>&1 \
   || { cat "$OUT_DIR/client-enroll.log"; fail_if_edge_works "short URL client enroll"; }
-if ! grep -qiE 'enrollment complete|Zero-touch setup complete|FRP client ready|Data Relay Link client setup complete|setup complete' \
+if ! grep -qiE 'enrollment complete|Zero-touch setup complete|Link Agent ready|Data Relay Link client setup complete|setup complete' \
   "$OUT_DIR/client-enroll.log"; then
   # Accept active frpc + client-state as success when installer wording differs.
   if ! ssh_client 'sudo test -f /etc/frp/client-state.json && systemctl is-active drlink-client'; then

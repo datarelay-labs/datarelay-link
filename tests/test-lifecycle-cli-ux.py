@@ -112,7 +112,7 @@ class LifecycleCliUx(unittest.TestCase):
         self.assertNotIn("sudo drlink update product", text)
         self.assertIn("sudo drlink system update product", text)
         self.assertNotIn("sudo drlink manage", text)
-        self.assertNotIn("partial FRP client", text)
+        self.assertNotIn("partial Link Agent", text)
 
     def test_generated_recovery_guidance_uses_canonical_cli(self):
         windows_installer = (ROOT / "windows/install-client.ps1").read_text(encoding="utf-8")
@@ -156,7 +156,7 @@ class LifecycleCliUx(unittest.TestCase):
         self.assertNotIn("server release command", text)
         self.assertIn("show managed-host <HOST>", text)
         self.assertIn("removes its record and reservations", text)
-        self.assertNotIn("FRP client removed locally", text)
+        self.assertNotIn("Link Agent removed locally", text)
         self.assertIn("unset managed-host <HOST>", text)
         self.assertNotIn("unset client <CLIENT>", text)
 

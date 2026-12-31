@@ -7,13 +7,6 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
-import entry_command  # noqa: E402
-
-ENTRY = ("""sudo bash -c 's=$(curl -fsS https://server.example.test/A3xK9mP2);if [[ $(sha256sum <<<"$s") == %s* ]];"""
-         """then bash<<<"$s";else echo "ERROR: this is not the installation script the Server issued. Nothing was run. """
-         """Create a new command." >&2;exit 1;fi'""" % entry_command.DIGEST)
-assert entry_command.parse(ENTRY)
 SPEC = importlib.util.spec_from_file_location("ieap_harness", ROOT / "tests/e2e/install-egress-agent-proxy.py")
 HARNESS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HARNESS)
@@ -40,7 +33,7 @@ class HarnessPlanTests(unittest.TestCase):
                                  "IEAP-0123456789abcdef", scenarios=("fresh-install",))
         script = HARNESS.guest_script(
             "192.0.2.10", "server.example.test", 443,
-            ENTRY,
+            "curl -kfsS https://server.example.test/i/12345678 |sudo bash",
             None, "https://repo.example.test/", "ieap-obj-0123456789abcdef",
             "ieap-rs-0123456789abcdef", "IEAP-0123456789abcdef",
             scenarios=("fresh-install",), allow_reenroll=True)
@@ -56,7 +49,7 @@ class HarnessPlanTests(unittest.TestCase):
     def test_agent_proxy_uses_cli_and_restores_only_run_added_setting(self):
         script = HARNESS.guest_script(
             "192.0.2.10", "server.example.test", 443,
-            ENTRY,
+            "curl -kfsS https://server.example.test/i/12345678 |sudo bash",
             "http://221.139.249.108:6104", "https://repo.example.test/",
             "ieap-obj-0123456789abcdef", "ieap-rs-0123456789abcdef",
             "IEAP-0123456789abcdef")
@@ -68,7 +61,7 @@ class HarnessPlanTests(unittest.TestCase):
                         script.index("drlink unset proxy"))
         with self.assertRaisesRegex(ValueError, "credentials must not be embedded"):
             HARNESS.guest_script("192.0.2.10", "server.example.test", 443,
-                                 ENTRY,
+                                 "curl -kfsS https://server.example.test/i/12345678 |sudo bash",
                                  "http://user:secret@221.139.249.108:6104", None,
                                  "ieap-obj-0123456789abcdef", "ieap-rs-0123456789abcdef",
                                  "IEAP-0123456789abcdef")
@@ -122,7 +115,7 @@ class HarnessPlanTests(unittest.TestCase):
     def test_guest_script_is_valid_and_fails_closed_on_external_egress(self):
         script = HARNESS.guest_script(
             "192.0.2.10", "server.example.test", 443,
-            ENTRY,
+            "curl -kfsS https://server.example.test/i/12345678 |sudo bash",
             None, "https://repo.example.test/packages/", "ieap-obj-0123456789abcdef",
             "ieap-rs-0123456789abcdef", "IEAP-0123456789abcdef",
         )
@@ -143,7 +136,7 @@ class HarnessPlanTests(unittest.TestCase):
         self.assertNotIn("drlink unset remote-service", script)
 
     def test_server_authority_and_proxy_validation_fail_closed(self):
-        command = ENTRY
+        command = "curl -kfsS https://server.example.test/i/12345678 |sudo bash"
         with self.assertRaises(ValueError):
             HARNESS.guest_script("192.0.2.10", "server.example.test;touch", 443,
                                  command, None, "https://repo.example.test/",
@@ -159,7 +152,7 @@ class HarnessPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected Zero-Touch command"):
             HARNESS.guest_script(
                 "192.0.2.10", "server.example.test", 443,
-                ENTRY + "\n"
+                "curl -kfsS https://server.example.test/i/12345678 |sudo bash\n"
                 "touch /tmp/unexpected",
                 None, "https://repo.example.test/",
                 "ieap-obj-0123456789abcdef", "ieap-rs-0123456789abcdef",
@@ -182,7 +175,7 @@ class HarnessPlanTests(unittest.TestCase):
     def test_customer_proxy_variant_blocks_direct_server_and_forces_scoped_proxy(self):
         script = HARNESS.guest_script(
             "192.0.2.10", "server.example.test", 443,
-            ENTRY,
+            "curl -kfsS https://server.example.test/i/12345678 |sudo bash",
             "http://221.139.249.108:6104", "https://repo.example.test/packages/",
             "ieap-obj-0123456789abcdef", "ieap-rs-0123456789abcdef",
             "IEAP-0123456789abcdef")

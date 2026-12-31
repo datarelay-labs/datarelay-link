@@ -1088,7 +1088,7 @@ frp_server_upgrade_health_legacy_allocator() {
     fi
     frp_server_sleep 0.5
   done
-  echo "ERROR: legacy allocator /healthz did not become ready on port ${port}" >&2
+  echo "ERROR: legacy enrollment and management /healthz did not become ready on port ${port}" >&2
   return 1
 }
 
@@ -1929,7 +1929,7 @@ frp_server_apply_project_upgrade() {
         "$installed_channel" "$target_channel" \
         "$installed_ref" "$target_ref" \
         "$installed_bundle" "$(frp_server_display_or_unknown "$target_bundle")"
-      echo "FRP binary update         : NO"
+      echo "Relay Engine update       : NO"
       echo "ERROR: installed project version ${previous} is newer than candidate ${target}" >&2
       frp_emit_failure_class DOWNGRADE_REFUSED
       return 1
@@ -1949,7 +1949,7 @@ frp_server_apply_project_upgrade() {
     "$installed_channel" "$target_channel" \
     "$installed_ref" "$target_ref" \
     "$installed_bundle" "$target_bundle"
-  echo "FRP binary update         : NO"
+  echo "Relay Engine update       : NO"
 
   if [[ "$previous" != "legacy / unknown" ]]; then
     vcmp="$(frp_version_compare "$previous" "$target")"
@@ -2378,7 +2378,7 @@ frp_server_apply_project_upgrade() {
   if [[ "$previous" == "$target" ]]; then
     echo "Same-version update : refreshed management files"
   fi
-  echo "FRP binary      : unchanged"
+  echo "Relay Engine    : unchanged"
   frp_note_engine_of_release "$(frp_parse_binary_version "$(frp_server_fs /usr/local/bin/frps)")"
   echo "Server state    : preserved"
   echo "Agent Host re-enrollment: NOT REQUIRED"

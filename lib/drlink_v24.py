@@ -8535,7 +8535,7 @@ def change_pending_web_managed(plane, host, name, fields, *, cancel=False, obser
                         "destination":pending_web_destination_review(plane,client_id,destination,resolved=target)}
                 return plane.reserve_pending_web_publication(client_id,name,
                     destination=destination, service=service, expected_selector=selector,
-                    origin_fields=origin or None,origin_contract=bool(origin) or any(k in prior for k in WEB_ORIGIN_FIELDS),
+                    origin_fields=origin or None,origin_contract=not current or bool(origin) or any(k in prior for k in WEB_ORIGIN_FIELDS),
                     enabled=fields["enabled"]=="yes" if "enabled" in fields else prior["desired_enabled"],
                     expected_version=expected,expected_epoch=epoch,name_review=name_review,
                     **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),
@@ -10026,10 +10026,13 @@ def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=N
             if selector_review is not None and selector_review != actual_selector:
                 raise ControlPlaneError("PUBLICATION_CONFLICT: FQDN selector changed after review")
             origin={k:fields[v] for k,v in WEB_ORIGIN_CLI_FIELDS.items() if v in fields}
+            creates = not current and catalog.get("pendingWebOriginIntent") == 1
+            if creates and _bundle_effect:
+                origin.setdefault("origin_trust_ref","none")  # a Bundle says everything; the Server adds nothing
             result = mgmt.reserve_pending_web_on_server(root=root,name=name,
                 destination=destination, service=service, expected_selector=actual_selector,
                 expected_prior_selector=prior_selector,origin_fields=origin or None,
-                origin_contract=bool(origin) or any(k in prior for k in WEB_ORIGIN_FIELDS),
+                origin_contract=creates or bool(origin) or any(k in prior for k in WEB_ORIGIN_FIELDS),
                 enabled=(fields["enabled"]=="yes") if "enabled" in fields else prior["desired_enabled"],
                 expected_publication_version=expected,expected_server_epoch=epoch,
                 # An older Server cannot hold on to the name of the Review.

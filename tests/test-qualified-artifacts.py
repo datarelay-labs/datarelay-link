@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pinned v2.4 Server-local Agent/FRP artifact lookup and fail-closed checks."""
+"""Pinned v2.4 Server-local Agent/Relay Engine (FRP) artifact lookup and fail-closed checks."""
 import hashlib
 import json
 import os
