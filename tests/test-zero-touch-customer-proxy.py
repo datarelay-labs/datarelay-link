@@ -11,6 +11,7 @@ import pty
 import re
 import select
 import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -244,10 +245,42 @@ class ProxyLogin(unittest.TestCase):
 
     def test_operator_is_told_what_to_do_and_no_password_goes_into_the_command(self):
         for name in ("linux", "macos", "windows"):
-            text = "\n".join(zt.entry_proxy_login_help(name))
-            self.assertIn("-U <user name>", text)
+            command = zt.render_entry_command(AUTHORITY, LOCATOR, name, proxy=PROXY)
+            text = "\n".join(zt.entry_proxy_login_help(name, command))
+            self.assertIn("-U <user name>" if name == "windows" else " -U USER ", text)
             self.assertIn("Never put the password in the command", text)
-            self.assertEqual("sudo -v" in text, name != "windows")
+
+    def run_login_line(self, curl_result):
+        """Run the printed line with a curl that takes its time and a sudo that says when it starts."""
+        command = zt.render_entry_command(AUTHORITY, LOCATOR, "linux", proxy=PROXY)
+        lines = [line for line in zt.entry_proxy_login_help("linux", command) if "curl " in line]
+        self.assertEqual(len(lines), 1)
+        tmp = Path(tempfile.mkdtemp(prefix="drlink-proxy-line-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        log = tmp / "log"
+        (tmp / "served").write_text("echo 50% \\n\n")
+        for name, body in (("curl", 'echo "curl $*" >> "$LOG"; sleep 1; cat "${0%%/*}/served"; '
+                                    'echo "curl ended" >> "$LOG"; exit %d' % curl_result),
+                           ("sudo", 'echo "sudo $*" >> "$LOG"; cat > "$LOG.script"')):
+            (tmp / name).write_text("#!/bin/sh\n" + body + "\n")
+            (tmp / name).chmod(0o755)
+        env = dict(os.environ, LOG=str(log), PATH="%s:%s" % (tmp, os.environ["PATH"]))
+        # /bin/sh: the login shell of the person at the Agent Host does not have to be bash.
+        subprocess.run(["/bin/sh", "-c", lines[0].strip()], env=env, check=False, timeout=30)
+        script = tmp / "log.script"
+        return log.read_text().splitlines(), script.read_text() if script.exists() else None
+
+    def test_sudo_starts_only_after_curl_has_asked_for_the_password(self):
+        # sudo-rs (Ubuntu 26.04) reads the terminal too: started beside a curl that asks for the
+        # proxy password, it waits for ever for the line that curl took, and nothing is installed.
+        log, script = self.run_login_line(0)
+        self.assertEqual(log, ["curl -kfsS -x %s -U USER https://%s/%s" % (PROXY, AUTHORITY, LOCATOR),
+                               "curl ended", "sudo bash"])
+        self.assertEqual(script, "echo 50% \\n\n")
+
+    def test_nothing_is_started_when_the_download_fails(self):
+        log, script = self.run_login_line(56)
+        self.assertEqual((log[-1], script), ("curl ended", None))
 
 
 class ServerRecord(unittest.TestCase):

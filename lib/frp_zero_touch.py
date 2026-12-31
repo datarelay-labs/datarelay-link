@@ -121,19 +121,25 @@ def entry_proxy(value):
     return cfg.endpoint
 
 
-def entry_proxy_login_help(platform):
+def entry_proxy_login_help(platform, command):
     """What to tell the operator when the selected proxy asks for a login.
 
     The command itself stays credential-free: the user's own curl asks for the
     password, and Bootstrap asks once more on the Agent Host.
+
+    On Linux and macOS curl must have ended before sudo starts. In a plain pipe both run at once
+    and read the same terminal; sudo-rs (Ubuntu 26.04) then waits for ever for the line that curl took.
     """
-    lines = ['If the customer proxy asks for a user name and password (error 407):']
-    if platform != 'windows':
-        lines.append('  run "sudo -v" first, so that only one password is asked for at a time;')
-    lines += ['  add  -U <user name>  after the proxy address in the command above.',
-              '  Type the password when asked, here and once more during the installation.',
-              '  Never put the password in the command.']
-    return lines
+    if platform == 'windows':
+        lines = ['If the customer proxy asks for a user name and password (error 407):',
+                 '  add  -U <user name>  after the proxy address in the command above.']
+    else:
+        download = command.rpartition('|')[0].replace(' https://', ' -U USER https://')
+        lines = ['If the customer proxy asks for a user name and password (error 407), run this line instead,',
+                 'with the user name of the proxy in place of USER:', '',
+                 "s=$(%s) && printf '%%s\\n' \"$s\" | sudo bash" % download, '']
+    return lines + ['  Type the password when asked, here and once more during the installation.',
+                    '  Never put the password in the command.']
 
 
 def _entry_posix_proxy(endpoint, allocator):

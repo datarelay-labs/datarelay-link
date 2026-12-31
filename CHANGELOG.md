@@ -17,6 +17,9 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   Agent and never asks; `sudo drlink system execution` on that host approves an account. Only an installation with an Enrollment
   Code at a terminal still offers it, after the installation has ended. Before, the question could stop an enrollment on
   Ubuntu 26.04. Nothing is approved without an answer.
+- Behind a proxy that asks for a login (407), `set enrollment zero-touch` prints a second line for Linux and macOS that asks for
+  the password before `sudo` starts. The enrollment command itself is unchanged. Adding `-U` to that command, as the help said
+  before, could wait without an end on Ubuntu 26.04.
 - `show ai-access`, `show ai-identity`, `show managed-host` and `system diagnostics mcp` name for each host what is
   missing for AI operations and the next command. An Agent reports when an approved account changed.
 - AI commands on a Managed Host need an execution approval typed on that host
