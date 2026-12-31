@@ -1040,6 +1040,21 @@
      "TheQuestionComesAfterTheInstallation.test_a_person_with_an_enrollment_code_is_asked_after_the_lock_is_free"
     ]
    }
+  },
+  {
+   "id": "UAT-12-proxy-login-beside-sudo",
+   "class": "C1",
+   "fix": "a4bdaf38",
+   "tests": [
+    "tests/test-zero-touch-customer-proxy.py"
+   ],
+   "expect": "FAIL: ProxyLogin.test_sudo_starts_only_after_curl_has_asked_for_the_password",
+   "note": "curl has asked for the proxy password before sudo reads the terminal",
+   "selectors": {
+    "tests/test-zero-touch-customer-proxy.py": [
+     "ProxyLogin.test_sudo_starts_only_after_curl_has_asked_for_the_password"
+    ]
+   }
   }
  ]
 }

@@ -253,7 +253,9 @@ class ProxyLogin(unittest.TestCase):
     def run_login_line(self, curl_result):
         """Run the printed line with a curl that takes its time and a sudo that says when it starts."""
         command = zt.render_entry_command(AUTHORITY, LOCATOR, "linux", proxy=PROXY)
-        lines = [line for line in zt.entry_proxy_login_help("linux", command) if "curl " in line]
+        help_lines = zt.entry_proxy_login_help
+        # Earlier versions took no command and printed no line to run: that is a failure here, not an error.
+        lines = [line for line in help_lines(*("linux", command)[:help_lines.__code__.co_argcount]) if "curl " in line]
         self.assertEqual(len(lines), 1)
         tmp = Path(tempfile.mkdtemp(prefix="drlink-proxy-line-"))
         self.addCleanup(shutil.rmtree, tmp, True)
