@@ -277,7 +277,7 @@ frp_confirm_mode_switch() {
   local from_mode="$1" to_mode="$2"
   echo
   echo "WARNING: switching deployment mode from ${from_mode} to ${to_mode} is a cutover." >&2
-  echo "WARNING: Agent Hosts using the previous Relay Engine control transport will disconnect." >&2
+  echo "WARNING: Agent Hosts using the previous Link Control transport will disconnect." >&2
   echo "WARNING: first export each Agent configuration: sudo drlink system export configuration agent.yaml" >&2
   echo "WARNING: follow the explicit Agent uninstall/re-enrollment/reapply workflow in docs/DEPLOYMENT_MODES.md." >&2
   echo "WARNING: this is not a zero-downtime migration." >&2
@@ -1623,7 +1623,7 @@ PY
   if frp_mode_is_single443; then
     _frontend_port="$FRP_CONTROL_PUBLIC_PORT"
     if (( 10#$FRP_CONTROL_LISTEN_PORT == 10#$FRP_CONTROL_PUBLIC_PORT )); then
-      echo "ERROR: Relay Engine control backend port cannot be the public frontend port ${FRP_CONTROL_PUBLIC_PORT}" >&2
+      echo "ERROR: Link Control backend port cannot be the public frontend port ${FRP_CONTROL_PUBLIC_PORT}" >&2
       exit 1
     fi
     if (( 10#$FRP_ALLOCATOR_LISTEN_PORT == 10#$FRP_ALLOCATOR_PUBLIC_PORT )); then
@@ -2306,7 +2306,7 @@ Network / firewall requirements (Enterprise single-443)
 =======================================================
 
 Public inbound:
-  TCP/${FRP_CONTROL_PUBLIC_PORT}  HTTPS allocator + Relay Engine control over WSS
+  TCP/${FRP_CONTROL_PUBLIC_PORT}  HTTPS: enrollment, management and Link Control over WSS
   TCP/${FRP_PORT_START}-${FRP_PORT_END}  published services (1:1)
 
 From the internal hosts that use Internet Access, only when it is used:
@@ -2314,7 +2314,7 @@ From the internal hosts that use Internet Access, only when it is used:
   TCP/${FRP_TCP_RELAY_PORT_START}-${FRP_TCP_RELAY_PORT_END}  Fixed TCP Service Objects
 
 Do not expose the allocator backend (TCP/${FRP_ALLOCATOR_LISTEN_PORT}) or
-the Relay Engine control backend (TCP/${FRP_CONTROL_LISTEN_PORT}) on the public interface.
+the Link Control backend (TCP/${FRP_CONTROL_LISTEN_PORT}) on the public interface.
 
 This installer does not change cloud security lists, host iptables, or UFW.
 Open the public ports above on the network path to this server.
@@ -2376,7 +2376,7 @@ Internet Access (only when it is used, from the internal hosts that use it)
 EOF2
   if [[ -z "${FRP_INTERNAL_IP:-}" ]]; then
     echo "Local bind address could not be detected automatically."
-    echo "Relay Engine control target listen port: ${FRP_CONTROL_LISTEN_PORT}"
+    echo "Link Control target listen port: ${FRP_CONTROL_LISTEN_PORT}"
     echo "Enrollment and management listen port: ${FRP_ALLOCATOR_LISTEN_PORT}"
     echo "Forward those ports to this Data Relay Link server."
     echo
@@ -3586,8 +3586,8 @@ Enrollment HTTPS  : ${FRP_ALLOCATOR_PUBLIC_URL}
 Link Control      : TCP/${FRP_CONTROL_PUBLIC_PORT}
 Link Control via  : ${FRP_TRANSPORT}
 Link Control local: TCP/${FRP_CONTROL_LISTEN_PORT} (${FRP_CONTROL_BIND_ADDR})
-Allocator public  : ${FRP_ALLOCATOR_PUBLIC_URL}
-Allocator listen  : TCP/${FRP_ALLOCATOR_LISTEN_PORT} (${FRP_LISTEN_HOST})
+Enrollment public : ${FRP_ALLOCATOR_PUBLIC_URL}
+Enrollment local  : TCP/${FRP_ALLOCATOR_LISTEN_PORT} (${FRP_LISTEN_HOST})
 Service range     : TCP/${FRP_PORT_START}-${FRP_PORT_END}
 TLS CA SHA256     : ${CA_FINGERPRINT}
 EOF2

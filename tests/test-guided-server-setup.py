@@ -360,7 +360,7 @@ class Enrollment(Guided):
         tickets = enrollment.tickets_dir(str(self.tmp), json.loads(self.config_file.read_text()))
         tickets.mkdir(parents=True, exist_ok=True)
         path = tickets / (identity + ".json")
-        path.write_text(json.dumps({"enrollment_id": identity, "label": label, "expires_at": 4102444800,
+        path.write_text(json.dumps({"id": identity, "enrollment_id": identity[::-1][:8] + "0" * 8, "label": label, "expires_at": 4102444800,
                                     "web_services": [{"hostname": hostname}], **more}))
         return path
 
@@ -410,6 +410,8 @@ class Enrollment(Guided):
             code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), answers)
         self.assertEqual(code, 0, text)
         self.assertIn("Cancel the unused command that holds portal." + DOMAIN + " (other)", text)
+        self.assertIn("sudo drlink unset enrollment " + "e" * 16, text)
+        self.assertIn(("frp-enrollment-revoke", "e" * 16), self.calls)
         self.assertEqual(self.files["--web-services-file"][0]["hostname"], "portal." + DOMAIN)
 
     def test_a_port_that_was_chosen_stays_chosen_when_a_later_step_goes_back(self):

@@ -93,7 +93,7 @@ class Reviewed(Publications, unittest.TestCase):
     def reserved(self, **record):
         (self.root / "bootstrap").mkdir(exist_ok=True)
         (self.root / "bootstrap/one.json").write_text(json.dumps({
-            "id": "t1", "enrollment_id": "11586f1a603d1b9b", "label": "test09", "expires_at": int(time.time()) + 600,
+            "id": "11586f1a603d1b9b", "enrollment_id": "e1", "label": "test09", "expires_at": int(time.time()) + 600,
             "web_services": [{"name": "wiki", "hostname": "portal." + DOMAIN}], **record}))
 
     def test_a_name_that_an_open_enrollment_holds_says_who_holds_it_and_how_to_free_it(self):
@@ -121,7 +121,7 @@ class Reviewed(Publications, unittest.TestCase):
         self.assertEqual(web_names.choose(self.plane, "agent1", "wiki", config=self.settings, hostname="portal")[0], "portal." + DOMAIN)
         self.reserved()
         self.assertEqual(web_names.choose(self.plane, "agent1", "wiki", config=self.settings, hostname="portal",
-                                          enrollment="11586f1a603d1b9b")[0], "portal." + DOMAIN, "its own name")
+                                          enrollment="e1")[0], "portal." + DOMAIN, "its own name")
         with self.assertRaises(web_names.WebNameError) as refused:
             web_names.choose(self.plane, "agent2", "wiki", config=self.settings, hostname="one.example.com")
         self.assertNotIn("enrollment", str(refused.exception))

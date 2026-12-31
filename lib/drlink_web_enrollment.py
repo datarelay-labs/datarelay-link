@@ -86,11 +86,13 @@ def promised(root, config, now=None) -> dict:
 
 def holders(root, config, now=None) -> dict:
     """Hostname -> ID and Managed Host name of the enrollment that holds it."""
-    return {name: {"id": entry["id"], "label": entry["label"]} for entry in waiting(root, config, now) for name in entry["hostnames"]}
+    return {name: {key: entry[key] for key in ("id", "shown", "label")} for entry in waiting(root, config, now) for name in entry["hostnames"]}
 
 
 def waiting(root, config, now=None) -> list:
-    """Every Zero-Touch enrollment that can still be used, with what it promised."""
+    """Every Zero-Touch enrollment that can still be used, with what it promised.
+
+    ``id`` is what an enrolling host presents; ``shown`` is the ID that people see and type."""
     now, found = int(now if now is not None else time.time()), []
     try:
         paths = sorted(tickets_dir(root, config).glob("*.json"))
@@ -100,7 +102,7 @@ def waiting(root, config, now=None) -> list:
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
             usable = (not record.get("completed_at") and not record.get("revoked_at") and int(record.get("expires_at") or 0) > now)
-            entry = {"id": str(record.get("enrollment_id") or ""), "label": str(record.get("label") or ""),
+            entry = {"id": str(record.get("enrollment_id") or ""), "shown": str(record.get("id") or record.get("enrollment_id") or ""), "label": str(record.get("label") or ""),
                      "expires_at": int(record.get("expires_at") or 0), "started": bool(record.get("bound_machine_id")),
                      "hostnames": [str(service["hostname"]) for service in record.get("web_services") or ()]}
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:

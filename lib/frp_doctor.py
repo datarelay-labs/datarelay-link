@@ -3287,7 +3287,7 @@ def check_server(report, paths, facts, skip_network):
                 else:
                     report.add(
                         'frontend_config', PASS,
-                        'single-443 frontend config routes HTTPS allocator and WSS control',
+                        'single-443 frontend config routes enrollment, management and Link Control',
                         str(conf), '', 'installation',
                     )
             else:

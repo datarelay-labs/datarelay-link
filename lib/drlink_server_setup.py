@@ -690,15 +690,15 @@ def _host_name_step(io, default=None):
 
 def _open_line(entry) -> str:
     until = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(entry["expires_at"]))
-    return "%s, valid until %s%s%s" % (entry["id"], until, ", a host has started with it" if entry["started"] else ", not used yet",
+    return "%s, valid until %s%s%s" % (entry["shown"], until, ", a host has started with it" if entry["started"] else ", not used yet",
                                        "; holds %s" % ", ".join(entry["hostnames"]) if entry["hostnames"] else "")
 
 
 def _cancel_enrollments(plane, io, entries) -> None:
     settle(io)
     for entry in entries:
-        if _tool(plane, "frp-enrollment-revoke", entry["id"]):
-            raise ControlPlaneError("The earlier command %s could not be cancelled. Nothing new was issued." % entry["id"])
+        if _tool(plane, "frp-enrollment-revoke", entry["shown"]):
+            raise ControlPlaneError("The earlier command %s could not be cancelled. Nothing new was issued." % entry["shown"])
 
 
 def _earlier_command_step(plane, io, enrollment, draft) -> None:
@@ -860,7 +860,7 @@ def _enrollment_edit_step(plane, io, draft, enrollment) -> None:
     held = {}
     for hostname in [s.get("asked_hostname") for s in services.values()]:
         for entry in _held_by(plane, enrollment, draft, hostname):
-            held["Cancel the unused command that holds %s (%s)" % (entry["hostnames"][0], entry["label"] or entry["id"])] = entry
+            held["Cancel the unused command that holds %s (%s)" % (entry["hostnames"][0], entry["label"] or entry["shown"])] = entry
     fields = ["Managed Host name", "Description", "Customer proxy", "How long the command is valid", "Add a service"] + list(held) + (
         ["Who may connect"] if draft["services"] and _nobody_may_connect(plane) else []) + list(services)
     field = _ask_choice(io, "Change which value?", fields)

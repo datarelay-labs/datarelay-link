@@ -30,10 +30,11 @@ class WebNameHeld(WebNameError):
     """An enrollment command that was not used yet holds the name. ``public`` is for people who do not manage the Server."""
 
     def __init__(self, name, holder):
+        shown = holder.get("shown") or holder["id"]
         start = "The name %s is already used by this Server: an enrollment command%s that was not used yet holds it"
         super().__init__((start + " (Enrollment ID %s). Enroll the host with that command, choose another name, or free this one: "
                           "sudo drlink unset enrollment %s") % (
-            name, " for Managed Host %s" % holder["label"] if holder["label"] else "", holder["id"], holder["id"]))
+            name, " for Managed Host %s" % holder["label"] if holder["label"] else "", shown, shown))
         self.public = (start + ". Choose another one, use hostname auto, or ask the administrator of the Server to free it") % (name, "")
 
 
