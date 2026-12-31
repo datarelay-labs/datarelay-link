@@ -1996,7 +1996,7 @@ PY
     cross_out="$(pq_ssh_confirm_yes "$PQ_BASELINE" "sudo /usr/local/bin/drlink set remote-service '$normal_rs' service '$fixed_obj' enabled" 2>&1)"
     cross_cmd_rc=$?
     { echo "### cross-pool on $PQ_BASELINE"; printf '%s\n' "$cross_out"; echo "### cross-pool rc=$cross_cmd_rc"; } >>"$evidence"
-    if [[ "$cross_cmd_rc" -ne 0 && "$cross_cmd_rc" -ne 255 && "$cross_out" == *"Changing TCP pool type requires deleting and recreating"* ]]; then cross_rc=0; fi
+    if [[ "$cross_cmd_rc" -ne 0 && "$cross_cmd_rc" -ne 255 && "$cross_out" == *"The Service type cannot be changed between standard TCP and Fixed TCP"* ]]; then cross_rc=0; fi
     raw_normal_after="$(pq_ssh "$PQ_BASELINE" "sudo /usr/local/bin/drlink show remote-service '$normal_rs'" </dev/null | tr -d '\r' | grep -E '^(Endpoint|Service) *:' | tr '\n' ' ')"
     pq_note "FIXED_TCP_CROSS_POOL refusal_rc=$cross_rc after=[$raw_normal_after]"
     if [[ "$cross_rc" -eq 0 && "$raw_normal_after" == *"$raw_normal"* && "$raw_normal_after" == *"$normal_obj"* ]]; then cross_pool_ok=0; fi

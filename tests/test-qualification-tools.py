@@ -238,7 +238,7 @@ pq_ssh() {
 """
     GOOD = {"CONNECTION": "Connected", "OBJECT": "saved", "PORT_AFTER": "6200", "CLOSED": "7", "LEFT": "",
             "CROSS_RC": "1", "UNREACHED": "", "TRIES": "0", "PQ_SSH_RETRY_SECONDS": "0",
-            "CROSS": "ERROR: Changing TCP pool type requires deleting and recreating the Remote Service."}
+            "CROSS": "ERROR: The Service type cannot be changed between standard TCP and Fixed TCP"}
     PARTS = ("EXTERNAL_SOURCE", "POOL_SEPARATION", "DISABLE_REENABLE", "CROSS_POOL_REJECT")
 
     def gates(self, **change):
