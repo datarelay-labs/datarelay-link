@@ -1145,6 +1145,21 @@
      "ManagedHost.test_a_service_that_exists_is_named_with_a_command_that_can_be_pasted"
     ]
    }
+  },
+  {
+   "id": "UAT-16-wrong-machine-named-for-the-login",
+   "class": "C1",
+   "fix": "08bd0ae3",
+   "tests": [
+    "tests/test-install-precautions.py"
+   ],
+   "expect": "FAIL: AgentHost.test_the_end_of_an_enrollment_names_the_machine_that_checks_the_login",
+   "note": "The end of an enrollment names the machine that an SSH service leads to",
+   "selectors": {
+    "tests/test-install-precautions.py": [
+     "AgentHost.test_the_end_of_an_enrollment_names_the_machine_that_checks_the_login"
+    ]
+   }
   }
  ]
 }
