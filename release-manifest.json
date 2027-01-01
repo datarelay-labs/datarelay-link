@@ -3,7 +3,7 @@
   "project_version": "2.4.0",
   "frp_version": "0.72.1",
   "channel": "development",
-  "git_ref": "bb699c78e4c4bf3bbdf7e849e0610b02756f17ec",
+  "git_ref": "4c2e516b4c6434bb56fbe19998d01740b46e8895",
   "owner": "datarelay-labs",
   "repo": "datarelay-link",
   "https_raw_base": "https://raw.githubusercontent.com/datarelay-labs/datarelay-link",
@@ -66,20 +66,20 @@
     "bootstrap-client.sh": {
       "path": "dist/bootstrap-client.sh",
       "url_path": "dist/bootstrap-client.sh",
-      "sha256": "b57c819f8683b0d9fb668fbeb65fa761069ae34e60fa2bd26ebe4e7d4f00bc7d",
-      "size": 9271813
+      "sha256": "960a15c38c8cdc813869bcbc3076967291abd023e6ac927d63e84f95dc0a3551",
+      "size": 9291651
     },
     "bootstrap-client.ps1": {
       "path": "dist/bootstrap-client.ps1",
       "url_path": "dist/bootstrap-client.ps1",
-      "sha256": "2258a7b4327c679b4e486748acb5c17448f84e4761325940fb79b23d9efcb9a3",
+      "sha256": "29b59ecef6e77e261d34f7eadd979e312282e4a8c83437ac08dea8cd340a622e",
       "size": 1022743
     },
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "84d581edeadac639252043de270a6dfac46f1b54338ce686a6b7a9acde0547bc",
-      "size": 93799771
+      "sha256": "6b9120984006bc339a4b1bc81f5d26aaab0a7ae27d2be0a781918e82006bbe7e",
+      "size": 93843805
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
@@ -96,19 +96,19 @@
     "bootstrap-server-online.sh": {
       "path": "dist/bootstrap-server-online.sh",
       "url_path": "dist/bootstrap-server-online.sh",
-      "sha256": "62699223845452fd6365a421092102e4682080506e3023da14abf0fbaf356292",
+      "sha256": "5ac90732336b3a69f12f6df810990608e57471121796c8439b0b13b4593e4927",
       "size": 6397
     },
     "bootstrap-server-core.tar": {
       "path": "dist/bootstrap-server-core.tar",
       "url_path": "dist/bootstrap-server-core.tar",
-      "sha256": "fc20f1e377bc5abd6a6a197af5e7bdfd82d2f8807e5ebbc2f95e2661ce7da320",
-      "size": 15779840
+      "sha256": "fb68d409521732f493d1a5d2b390e3248d2a24de12a1806b58cce4108c108df0",
+      "size": 15831040
     }
   },
-  "source_head": "bb699c78e4c4bf3bbdf7e849e0610b02756f17ec",
+  "source_head": "4c2e516b4c6434bb56fbe19998d01740b46e8895",
   "features": {
     "mcp_included": true
   },
-  "immutable_source_ref": "bb699c78e4c4bf3bbdf7e849e0610b02756f17ec"
+  "immutable_source_ref": "4c2e516b4c6434bb56fbe19998d01740b46e8895"
 }
