@@ -715,6 +715,16 @@ class ManagedHost(Guided):
             self.assertIn('"Permission denied" is its answer', shown(*words))
             self.assertIn("was refused by Remote Access", shown(*words))
 
+    def test_a_service_that_exists_is_named_with_a_command_that_can_be_pasted(self):
+        """The refusal gave the id of the host and left out "sudo drlink"."""
+        self.host()
+        self.port_service("web", 8080, "p1")
+        service = self.plane.conn.execute("SELECT name FROM service_objects WHERE name LIKE 'web%'").fetchone()["name"]
+        with self.assertRaises(Exception) as refused:
+            v24.queue_managed_remote_service(self.plane, MACHINE, "health", service=service, enabled=True)
+        self.assertIn("sudo drlink unset managed-host test01 remote-service web", str(refused.exception))
+        self.assertNotIn(MACHINE, str(refused.exception))
+
     def test_a_web_service_on_a_port_is_an_explicit_choice(self):
         self.host()
         # Add, HTTP on 8080, name, on the host itself; on a Port; Apply; Done

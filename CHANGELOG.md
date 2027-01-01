@@ -20,6 +20,8 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 - A certificate that browsers do not trust is no longer shown as ready: the menus, the Review and `system diagnostics` say that
   visitors get a warning. The import of a certificate asks for a chain only when the file does not hold it, and checks each file
   when it is named.
+- Link decides who may connect, and the target machine checks the SSH login with its own accounts and keys, as before. The lists
+  of the Server and the end of an enrollment now say which of the two refuses a connection.
 - AI commands on the Server itself that were never turned on are reported by `system diagnostics` as off, not as a warning.
 - Enrolling an Agent and approving an account for AI commands are two steps. A Zero-Touch enrollment ends with the state of the
   Agent and never asks; `sudo drlink system execution` on that host approves an account. Only an installation with an Enrollment

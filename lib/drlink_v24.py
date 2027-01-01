@@ -8079,6 +8079,14 @@ def _pending_remote_service_duplicate(plane, client_id: str, name: str, destinat
     return None
 
 
+def _managed_host_word(plane, client_id: str) -> str:
+    """The Managed Host as an operator names it in a command; its id only when it has no name."""
+    row = plane.conn.execute(
+        "SELECT o.name FROM objects o JOIN managed_endpoints e ON e.object_id=o.id "
+        "WHERE e.client_id=? AND o.type='managed_endpoint' AND o.status='active'", (client_id,)).fetchone()
+    return row["name"] if row else client_id
+
+
 def _duplicate_remote_service_message(host: str, destination: str, service: str, existing: str) -> str:
     return (
         "ERROR:\nA Remote Service already exists for:\n\n"
@@ -8086,7 +8094,7 @@ def _duplicate_remote_service_message(host: str, destination: str, service: str,
         "  Service     : %s\n\n"
         "Existing Remote Service:\n  %s\n\n"
         "Edit the existing service, or remove it first:\n"
-        "  unset managed-host %s remote-service %s\n\n"
+        "  sudo drlink unset managed-host %s remote-service %s\n\n"
         "No changes were applied." % (destination, service, existing, host, existing)
     )
 
@@ -8133,8 +8141,8 @@ def managed_remote_service_failure_explanation(plane, client_id: str, request: d
         existing = _managed_remote_service_duplicate(plane, client_id, name, destination, service, bound)
         if existing:
             return ("Destination '%s' + Service '%s' is already used by Remote Service '%s'. "
-                    "Edit that service, or run: unset managed-host %s remote-service %s"
-                    % (destination, service, existing, client_id, existing))
+                    "Edit that service, or run: sudo drlink unset managed-host %s remote-service %s"
+                    % (destination, service, existing, _managed_host_word(plane, client_id), existing))
     return ("The Agent rejected this request. On the Agent, run: show remote-service %s" % name)
 
 
@@ -8723,15 +8731,15 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
                 target.get("destination_client_id") or "")
             if duplicate:
                 raise ControlPlaneError(_duplicate_remote_service_message(
-                    client_id, desired["destination"], desired["service"], duplicate))
+                    _managed_host_word(plane, client_id), desired["destination"], desired["service"], duplicate))
             duplicate = _pending_remote_service_duplicate(
                 plane, client_id, name, desired["destination"], desired["service"],
                 target.get("destination_client_id") or "")
             if duplicate:
                 raise ControlPlaneError(
                     "ERROR:\nRemote Service request '%s' already claims Destination '%s' + Service '%s'.\n\n"
-                    "Cancel it first: unset managed-host %s remote-service-request %s\n\nNo changes were applied."
-                    % (duplicate, desired["destination"], desired["service"], client_id, duplicate))
+                    "Cancel it first: sudo drlink unset managed-host %s remote-service-request %s\n\nNo changes were applied."
+                    % (duplicate, desired["destination"], desired["service"], _managed_host_word(plane, client_id), duplicate))
             if existing:
                 old = plane.conn.execute("SELECT type FROM service_objects WHERE name=? COLLATE NOCASE",
                                          (existing["service"],)).fetchone()
@@ -8766,8 +8774,8 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
 def pending_managed_remote_service_request_lines(plane) -> list[str]:
     """Operator lines for every unapplied Server request (they are not Configuration)."""
     return [
-        "%s  %s  %s  (cancel: unset managed-host %s remote-service-request %s)"
-        % (r["id"], r["client_id"], r["name"], r["client_id"], r["name"])
+        "%s  %s  %s  (cancel: sudo drlink unset managed-host %s remote-service-request %s)"
+        % (r["id"], r["client_id"], r["name"], _managed_host_word(plane, r["client_id"]), r["name"])
         for r in plane.conn.execute(
             "SELECT id, client_id, name, status, delivered_at, created_at FROM managed_remote_service_requests "
             "WHERE status='PENDING' ORDER BY rowid LIMIT 50")
