@@ -7,12 +7,12 @@
     "drlink-mcp-runtime": "11d2766469f396dd6af54653689735b2977099e59f0a2235e5efdea3d7df1f49"
   },
   "executables": {
-    "drlink-egress-worker": "598535465fa20f4b4d5717be6898aa92b0fd0cfe187313c282af82b9acce5707",
-    "drlink-relay": "a8b17ea2a61ab757fde18cc4b13f9ea4a4699ba82b1ded2c6f3c46a870b7c337"
+    "drlink-egress-worker": "93413f2a18f1da6e9573b1d59f6741dd663fbd8fca15ec374eafeadb1a2578ef",
+    "drlink-relay": "597a3666e76f31ef3b638763023ab151d5fff6ecf159e79274749ce2029f6a33"
   },
   "glibc_baseline": "2.28",
   "libraries": {
-    "libdrlink_egress.so": "fdce408cb350b3addbef93a99345326c52b24c14d6d37b5554903636653a2f76",
+    "libdrlink_egress.so": "4b497bd719849458e4833aeb2373de18730d8288a0457f4d5e1c879df8603584",
     "libdrlink_mcp_runtime.so": "94a8e2c4ba9b102e1872d3147e0653b3eabd4cb7c5549035381afa28e9d69c67"
   },
   "linker": "zig cc",
@@ -22,6 +22,6 @@
   "linker_version": "0.14.1",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "1e8c67850956a6709f7ee2d2b5483829d9571672",
+  "source_head": "c62d965befc0e70b7b04628fa89116e7361fe019",
   "target": "x86_64-unknown-linux-gnu"
 }
