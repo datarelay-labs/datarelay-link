@@ -785,6 +785,8 @@ if ! run_zero_touch "$CLIENT" "$LIVE_TICKET" 'aabbccddeeff00112233445566778899' 
 fi
 grep -q 'Data Relay Link Agent setup complete' "$WORKDIR/zt.out" || fail "success message"
 grep -q 'SSH tunnel ready' "$WORKDIR/zt.out" || fail "ssh ready"
+grep -q 'Who may connect is decided by the access rules of the Server' "$WORKDIR/zt.out" || fail "the host says who decides about a connection"
+grep -q '"Permission denied" comes from this host' "$WORKDIR/zt.out" || fail "the host says who refuses a login"
 grep -q 'ssh -p 18300' "$WORKDIR/zt.out" || fail "public ssh port"
 grep -Fq "<username>@203.0.113.10" "$WORKDIR/zt.out" || fail "public SSH placeholder/host"
 if grep -q 'Enrollment Code:' "$WORKDIR/zt.out" "$WORKDIR/zt.err"; then

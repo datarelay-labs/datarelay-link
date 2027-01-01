@@ -321,6 +321,14 @@ for item in services:
         else:
             print('  %s:%s' % (host_for_url(server), remote_port))
         print()
+shown = [item for item in services if item.get('enabled', True) is not False]
+if shown or any(not item.get('error') for item in web):
+    print('Who may connect is decided by the access rules of the Server. A connection that')
+    print('closes before any login, or a web page with error 403, was refused there.')
+    if any(item.get('preset') == 'ssh' for item in shown):
+        print('This host checks an SSH login itself, with its own accounts and keys, as in a')
+        print('direct connection. "Permission denied" comes from this host.')
+    print()
 PY
     return 0
   fi

@@ -140,7 +140,7 @@ def _outside_lines(plane, state) -> list:
     import drlink_web_check
     try:
         found = drlink_web_check.outside(plane.root, state["config"])
-    except (OSError, ValueError, ControlPlaneError) as exc:
+    except (OSError, ValueError, ControlPlaneError, _certificate_error()) as exc:
         return ["DNS and certificates were not checked: %s" % exc]
     lines = []
     for topic, level, text, todo in found:

@@ -694,6 +694,27 @@ class ManagedHost(Guided):
         code, text = self.run_host(["5", "1", "y", "9"])
         self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"), text)
 
+    def test_the_lists_of_the_server_say_who_refuses_an_ssh_login(self):
+        """That is where an operator looks after "Permission denied"; without an SSH service nothing is said about it."""
+        self.host()
+
+        def shown(*words):
+            out = StringIO()
+            with redirect_stdout(out):
+                cli.handle_show(self.plane, list(words))
+            return out.getvalue()
+        lists = (("managed-services",), ("managed-host", "test01", "remote-services"))
+        self.port_service("db", 5432, "p1")
+        for words in lists:
+            self.assertNotIn("SSH:", shown(*words))
+        self.port_service("ssh", 2222, "p2")
+        self.plane.conn.execute("UPDATE published_services SET service_type='ssh' WHERE id='p2'")
+        self.plane.conn.execute("UPDATE service_objects SET application=NULL WHERE name='ssh-app'")
+        for words in lists:
+            self.assertIn("which checks the login itself (key or password)", shown(*words))
+            self.assertIn('"Permission denied" is its answer', shown(*words))
+            self.assertIn("was refused by Remote Access", shown(*words))
+
     def test_a_web_service_on_a_port_is_an_explicit_choice(self):
         self.host()
         # Add, HTTP on 8080, name, on the host itself; on a Port; Apply; Done
@@ -899,6 +920,16 @@ class Names(Guided):
         self.assertIn("To do       : obtain one that is renewed automatically and that browsers trust: Certificates, then Wildcard certificate", text)
         for command in ("wildcard set cloudflare", "Next: set server", "remote-service wildcard"):
             self.assertNotIn(command, text)
+
+    def test_a_setting_that_was_stored_is_not_reported_as_an_error(self):
+        """The look at DNS and certificates comes after the change; when it fails, the change stands."""
+        self.configure()
+        with mock.patch("drlink_web_check.outside", side_effect=tls.McpTlsError("the certificate store cannot be read")):
+            code, text = self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), ["2", DOMAIN, "3", "", "8"])
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("ERROR", text)
+        self.assertIn("DNS and certificates were not checked: the certificate store cannot be read", text)
+        self.assertIn("Web publishing     : on", text)
 
     def test_each_port_is_named_with_what_needs_it(self):
         self.configure(publication_domain=DOMAIN)

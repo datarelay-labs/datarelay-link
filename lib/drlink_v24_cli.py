@@ -435,8 +435,14 @@ _SSH_NOTE = (
     "key with the one of that machine. \"Permission denied\" is the answer of its SSH server (add your key with -i <KEY FILE>); "
     "a connection that is closed before any login was refused by Remote Access or did not reach the machine.\n"
 )
+# For the lists of the Server: who looks there after a refused login needs to know which side refused it.
+_SSH_LIST_NOTE = (
+    "SSH: <username> is an account of the target machine, which checks the login itself (key or password), as in a direct "
+    "connection. \"Permission denied\" is its answer; a connection that closes before any login was refused by Remote Access "
+    "or did not reach it.\n"
+)
 _CONNECTION_DISPLAY_NOTE = (
-    "Legacy unclassified TCP standard-port hints are not application verification. "
+    "An address shown as ssh, http or https can be a guess from the port; the application itself was not checked. "
     "INGRESS_READY means that visitors reach the name, UNVERIFIED that the Server serves it but that this was not "
     "confirmed from outside, PENDING_INGRESS that the Server does not serve it yet. "
     "Status does not verify target application availability.\n"
@@ -954,6 +960,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         for line in [columns] + table:
             sys.stdout.write("  ".join(str(value).ljust(widths[i]) for i, value in enumerate(line)).rstrip() + "\n")
         sys.stdout.write("\nTotal: %d Managed Services\nChange one: sudo drlink set managed-host\n" % len(table))
+        if any(line[0].startswith("ssh ") for line in table):
+            sys.stdout.write(_SSH_LIST_NOTE)
         sys.stdout.write(_CONNECTION_DISPLAY_NOTE)
         _show_web_readiness(plane, states, rows)
         return 0
@@ -1042,8 +1050,10 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             else:
                 sys.stdout.write("%-18s %-14s %-10s %-24s %-32s %s\n" % (
                     "NAME", "DESTINATION", "SERVICE", "ENDPOINT", "HOSTNAME", "STATUS"))
+            ssh = False
             for s in services:
                 endpoint, status = service_view(plane, client, s, states, outside, host)
+                ssh = ssh or endpoint.startswith("ssh ")
                 sys.stdout.write(
                     "%-18s %-14s %-10s %-24s %-32s %s\n"
                     % (
@@ -1055,6 +1065,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                         status,
                     )
                 )
+            if ssh:
+                sys.stdout.write(_SSH_LIST_NOTE)
             if services:
                 sys.stdout.write(_CONNECTION_DISPLAY_NOTE)
                 _show_web_readiness(plane, states, services)
