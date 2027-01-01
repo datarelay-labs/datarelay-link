@@ -294,7 +294,19 @@ async fn frps_is_answered_only_for_what_was_published_and_admitted() {
     assert!(!ask(a, "NewUserConn", json!({"proxy_name": "a1", "remote_addr": "127.0.0.1:9"})));
     assert!(!ask(b, "NewUserConn", user.clone()));
     assert!(ask(a, "NewUserConn", user.clone()));
-    assert!(!ask(a, "NewUserConn", user), "one admission is answered once");
+    assert!(!ask(a, "NewUserConn", user.clone()), "one admission is answered once");
+    // The kernel gives the port of a finished connection to the next visitor at once. The end of
+    // the first ticket comes a moment later and must leave the admission of that visitor alone.
+    let local = stream.local_addr().unwrap();
+    drop(stream);
+    let next = router.admit("a.example", Serve::Http, IN, false).ok().unwrap();
+    router.expect(&next, local).unwrap();
+    drop(ticket);
+    assert!(ask(a, "NewUserConn", user.clone()), "the admission of the next visitor was taken away");
+    // An admission that nobody asked about still ends with its ticket.
+    router.expect(&next, local).unwrap();
+    drop(next);
+    assert!(!ask(a, "NewUserConn", user) && router.lock().expected.is_empty());
 }
 
 #[tokio::test]

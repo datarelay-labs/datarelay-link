@@ -276,7 +276,8 @@ struct State {
     hosts: HashMap<String, (String, String)>,
     controls: HashMap<String, String>,
     gates: HashMap<String, String>,
-    expected: HashMap<SocketAddr, (String, String)>,
+    /// The local address of a connection to FRPS: lane, proxy and the ticket it belongs to.
+    expected: HashMap<SocketAddr, (String, String, u64)>,
     active: HashMap<u64, Active>,
     next: u64,
 }
@@ -351,8 +352,11 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         let mut state = self.router.lock();
         if let Some(active) = state.active.remove(&self.id) {
+            // The port can belong to the next connection already; its entry is not ours to remove.
             if let Some(address) = active.expected {
-                state.expected.remove(&address);
+                if state.expected.get(&address).is_some_and(|(_, _, id)| *id == self.id) {
+                    state.expected.remove(&address);
+                }
             }
         }
         drop(state);
@@ -649,17 +653,19 @@ impl Router {
         Ok(self.register(&mut state, &lane, kind, Some(&id)))
     }
 
+    fn expect(&self, ticket: &Ticket, local: SocketAddr) -> io::Result<()> {
+        let mut state = self.lock();
+        let active = state.active.get_mut(&ticket.id).ok_or(io::ErrorKind::ConnectionAborted)?;
+        active.expected = Some(local);
+        state.expected.insert(local, (ticket.lane.clone(), ticket.proxy.clone(), ticket.id));
+        Ok(())
+    }
+
     /// Open the private relay port. FRPS will ask about exactly this socket.
     async fn upstream(&self, ticket: &Ticket) -> io::Result<TcpStream> {
         let socket = TcpSocket::new_v4()?;
         socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
-        let local = socket.local_addr()?;
-        {
-            let mut state = self.lock();
-            let active = state.active.get_mut(&ticket.id).ok_or(io::ErrorKind::ConnectionAborted)?;
-            active.expected = Some(local);
-            state.expected.insert(local, (ticket.lane.clone(), ticket.proxy.clone()));
-        }
+        self.expect(ticket, socket.local_addr()?)?;
         let stream = Self::while_allowed(ticket, socket.connect(ticket.address)).await?;
         stream.set_nodelay(true)?;
         Ok(stream)
@@ -850,7 +856,7 @@ impl Router {
                 let Some(address) = content["remote_addr"].as_str().and_then(|a| a.parse::<SocketAddr>().ok())
                     else { return false };
                 let expected = state.expected.get(&address)
-                    .is_some_and(|(lane, proxy)| *lane == name && content["proxy_name"] == proxy.as_str());
+                    .is_some_and(|(lane, proxy, _)| *lane == name && content["proxy_name"] == proxy.as_str());
                 expected && state.expected.remove(&address).is_some()
             }
             _ => false,

@@ -22,6 +22,8 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   when it is named.
 - Link decides who may connect, and the target machine checks the SSH login with its own accounts and keys, as before. The lists
   of the Server and the end of an enrollment now say which of the two refuses a connection.
+- With many visitors at once, a web service published under a hostname could answer one of them with error 502 (about one in
+  30,000 at 100 visitors at once). The end of one connection took the admission of the next one away. Fixed.
 - AI commands on the Server itself that were never turned on are reported by `system diagnostics` as off, not as a warning.
 - Enrolling an Agent and approving an account for AI commands are two steps. A Zero-Touch enrollment ends with the state of the
   Agent and never asks; `sudo drlink system execution` on that host approves an account. Only an installation with an Enrollment
