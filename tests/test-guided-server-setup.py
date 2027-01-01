@@ -695,7 +695,7 @@ class ManagedHost(Guided):
         self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"), text)
 
     def test_the_lists_of_the_server_say_who_refuses_an_ssh_login(self):
-        """That is where an operator looks after "Permission denied"; without an SSH service nothing is said about it."""
+        """That is where an operator looks after a refused login; without an SSH service nothing is said about it."""
         self.host()
 
         def shown(*words):
