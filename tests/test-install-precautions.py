@@ -467,6 +467,18 @@ frp_client_server_artifact_curl -o /dev/null https://server.example/x
             for shown in ("http://[2001:db8::1]:6001", "https://[2001:db8::1]:6002", "  [2001:db8::1]:6003"):
                 self.assertIn(shown, done.stdout, done.stderr)
 
+    def test_the_end_of_an_enrollment_names_the_machine_that_checks_the_login(self):
+        """An SSH service can lead to another machine behind this host; then that one answers a refused login."""
+        for target, who, not_this in (("127.0.0.1", "comes from this host", "comes from that machine"),
+                                      ("192.0.2.20", "comes from that machine", "This host checks")):
+            services = self.write("services.json", [
+                {"id": "ssh", "preset": "ssh", "local_ip": target, "local_port": 22, "remote_port": 6001}])
+            done = self.agent('print_complete 192.0.2.8 "%s"' % services, "install-client.sh",
+                              FRP_CLIENT_SOURCED="1", FRP_ZERO_TOUCH="1")
+            self.assertTrue(who in done.stdout, who)
+            self.assertFalse(not_this in done.stdout, not_this)
+        self.assertTrue("192.0.2.20 checks an SSH login itself" in done.stdout, "the machine is named")
+
     MAC = {"FRP_TEST_UNAME_S": "Darwin", "FRP_MACOS_STATE_ROOT": "/state", "FRP_MACOS_PREFIX": "/usr/local"}
 
     def test_macos_says_why_the_agent_was_not_restarted(self):

@@ -325,9 +325,10 @@ shown = [item for item in services if item.get('enabled', True) is not False]
 if shown or any(not item.get('error') for item in web):
     print('Who may connect is decided by the access rules of the Server. A connection that')
     print('closes before any login, or a web page with error 403, was refused there.')
-    if any(item.get('preset') == 'ssh' for item in shown):
-        print('This host checks an SSH login itself, with its own accounts and keys, as in a')
-        print('direct connection. "Permission denied" comes from this host.')
+    for target in sorted({str(item.get('local_ip') or '127.0.0.1') for item in shown if item.get('preset') == 'ssh'}):
+        here = target.startswith('127.') or target in ('localhost', '::1')
+        print('%s checks an SSH login itself, with its own accounts and keys, as in a' % ('This host' if here else target))
+        print('direct connection. "Permission denied" comes from %s.' % ('this host' if here else 'that machine'))
     print()
 PY
     return 0
