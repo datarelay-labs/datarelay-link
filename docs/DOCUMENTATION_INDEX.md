@@ -41,6 +41,7 @@ The source-integrated Rust Native Universal MCP Bridge & Server and its four-cli
 | Release signing and provenance | `RELEASE_SIGNING.md` |
 | Managed Host long-running jobs | `MANAGED_HOST_LONG_JOBS.md` |
 | Release qualification | `RELEASE_CHECKLIST.md`, `RELEASE_VALIDATION.md` |
+| User acceptance test (UAT) principles | `UAT_PRINCIPLES.md` |
 | Feature ↔ CLI/AI ↔ Operator Workflow reconciliation | `CLI_FEATURE_SCENARIO_RECONCILIATION.md` — `FCS_CLI_ONLY` (13 Direct) or `FCS_FULL` (15 with AI/MCP) |
 | Exhaustive direct CLI audit | `CLI_EXHAUSTIVE_AUDIT.md` |
 | Internal control-plane architecture | `CONTROL_PLANE_ARCHITECTURE.md` |
