@@ -115,6 +115,23 @@ To see why a real connection was blocked, read the connection log on the Server 
 
 Each line is one JSON object. `count`, where present, says how many equal connections the line stands for. The useful fields are `timestamp`, `source_ip`, `client_label`, `service_id`, `public_port`, `decision` (`ALLOW` or `DENY`), `reason`, `rule` (the matching rule, if any) and `policy_generation`. The file is rotated at 5 MB to `connections.jsonl.1` to `.5`; rotated files older than 7 days are deleted. `access_conn_log_file` in `/etc/drlink/config.json` holds the path. When the disk refuses a line, the access service keeps up to 20,000 and writes them later; `system diagnostics` (`access_log`) says when lines wait or were lost. Access itself is decided all the same.
 
+### SSH through Link fails
+
+Link carries the connection. The login is a matter of the target machine, exactly as without Link: its accounts, its keys, its
+password setting. Look at what the SSH client says:
+
+| What the client says | Where it comes from | What to do |
+|---|---|---|
+| Asks whether to trust a host key | The SSH client, on the first connection to this address and port | Compare the fingerprint with the target machine (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`), then accept |
+| `REMOTE HOST IDENTIFICATION HAS CHANGED` | The SSH client; another machine answers at this port than before, or the target was installed again | Find out why before removing the one old entry |
+| `Permission denied (publickey)` | The SSH server of the target. The connection was allowed and arrived | Use the key that the account accepts (`ssh -i <KEY FILE> ...`, an agent, or an entry for this host name in `~/.ssh/config`). `ssh -v` shows which keys are offered |
+| `Connection closed` or `Connection reset` before any login | Remote Access refused it, or the target does not run an SSH server | The connection log below says `DENY` with the reason, or `ALLOW` |
+| `Connection refused`, a timeout | The port does not lead to this Server, or the service is not connected | `show managed-services`, and the firewall on the way |
+
+The same test without Link, from a machine that reaches the target directly, with the same account and key, tells the two apart:
+when it fails in the same way, the reason is on the target or in the SSH client. An entry in `~/.ssh/config` applies to one
+host name; after the address of the Server changed, the new name needs an entry as well.
+
 ### A change was made, but its audit record could not be written
 
 The change stands. Its record is kept in `/var/lib/drlink/audit-pending` (or in `audit-pending` beside the audit log) and is added to the log together with the next record. Until then `system diagnostics` reports `AUDIT_PENDING`: correct what keeps the log from being written, usually a full disk, and do not delete these files. Only when neither place takes the record does it go to the system log (`journalctl -t drlink-audit`).
@@ -330,7 +347,8 @@ For the Universal MCP candidate only, use the existing MCP Server Settings and d
 | not reachable | Open TCP/443 (and TCP/80 for plain HTTP) on the way to this Server |
 | TLS fails | `system certificate remote-service status`; a withdrawn or expired certificate of exactly this name comes before a wildcard |
 | not confirmed | The Rules do not admit the Server itself. Open the address once from an admitted client |
-| the service does not answer | Look at the target on or behind the Agent |
+| the service does not answer | Look at the target on or behind the Agent. For an HTTPS application also at its certificate: valid, signed by the named Origin Trust, and made out to the named host; the Server passes nobody on otherwise |
+| browsers show a warning | The name works, but its certificate is not from a public authority. Obtain one: `system certificate`, Wildcard certificate |
 
 Certificate for all names, `system certificate remote-service wildcard status`:
 

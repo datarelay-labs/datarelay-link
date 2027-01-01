@@ -97,7 +97,11 @@ def set_web_publishing(argv):
             print('WARNING: server setting audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
     print('Web publishing %s%s.' % (argv[1], '' if result['changed'] else ' already'))
     if enabled:
-        print('Public ports: TCP/443%s must reach this Server.' % (' and TCP/80' if result['http'] else ''))
+        print('HTTPS names: TCP/443 must reach this Server from outside.')
+        print('HTTP names : %s' % ('TCP/80 must reach this Server from outside. A certificate for a single name is checked there as well.'
+                                   if result['http'] else
+                                   'not served; something else on this Server uses TCP/80.'))
+        print('A wildcard certificate by DNS provider is checked in DNS and needs neither port.')
         for problem in result['problems']:
             print('Attention: %s' % problem)
         if not result['publication_domain']:

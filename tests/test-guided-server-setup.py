@@ -71,8 +71,6 @@ class Guided(unittest.TestCase):
         self.plane = ControlPlane(str(self.tmp))
         self.addCleanup(self.plane.close)
         v24.ensure_v2_schema(self.plane.conn)
-        # Who may connect is settled here; class WhoMayConnect has the question.
-        v24.set_policy_enforcement(self.plane, "remote", "bypassed", confirm=True)
 
     def configure(self, **values):
         self.config_file.write_text(json.dumps({
@@ -234,8 +232,12 @@ class Enrollment(Guided):
         self.assertEqual([command[command.index(f) + 1] for f in ("--platform", "--ttl", "--client-name", "--note")],
                          ["linux", "1h", "test01", "lab machine"])
         self.assertNotIn("--proxy", command)
-        self.assertIn("show managed-host <HOST ID> remote-services", text)
-        self.assertNotIn('show managed-host "test01" remote-services', text)
+        self.assertIn("on this Server: sudo drlink set managed-host test01\n", text)
+        # A name that two hosts have leads to neither: the list is opened instead.
+        self.host()
+        _code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["1", "", "1"])
+        self.assertNotIn("set managed-host test01", text)
+        self.assertIn("sudo drlink set managed-host   (choose the new host; another one has the same name)", text)
         self.assertEqual([(s["id"], s["local_port"]) for s in self.files["--services-file"]], [("ssh", 22)])
         web, = self.files["--web-services-file"]
         self.assertEqual((web["name"], web["hostname"], web["hostname_intent"], web["tls_mode"], web["local_port"]),
@@ -292,7 +294,7 @@ class Enrollment(Guided):
         with mock.patch("drlink_mcp_tls.stage_remote_service_origin_trust", wraps=tls.stage_remote_service_origin_trust) as stage, \
                 mock.patch("drlink_v24_cli._sync_web"):
             # HTTPS on 443; domain and switch now; a file that is no CA is asked for again; the CA, its name here and the
-            # name in its certificates. At "who may connect" 0 goes back to the certificate and once more to the port,
+            # name in its certificates. In the Review 0 goes back to the certificate and once more to the port,
             # which leads on without any of the setup being done again.
             answers = self.START + ["3", "", "1", DOMAIN, "", "1", str(junk), str(ca), "", "app.internal", "0", "0", "8443", "1"]
             code, text = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), answers)
@@ -349,12 +351,6 @@ class Enrollment(Guided):
         tls.set_origin_trust(self.plane.root, "app-ca", tls_name="same", default=True)
         self.assertEqual(tls.default_origin(self.plane.root), {"origin_trust_ref": "app-ca"})
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-
-    def test_the_three_kinds_of_certificates_are_told_apart(self):
-        for run, back in ((setup.run_certificate_wizard, ["0"]), (setup.run_server_settings_wizard, ["0"])):
-            text = self.go(lambda io, run=run: run(self.plane, io), back)[1]
-            for word in ("Server certificate :", "Enrollment trust   :", "Origin Trust       :"):
-                self.assertIn(word, text)
 
     def earlier(self, identity="e" * 16, label="test01", hostname="test01-https." + DOMAIN, **more):
         tickets = enrollment.tickets_dir(str(self.tmp), json.loads(self.config_file.read_text()))
@@ -465,61 +461,149 @@ class Enrollment(Guided):
 
 
 class WhoMayConnect(Enrollment):
-    """While nobody can connect, the first publication asks; the answer counts with Apply and not before."""
-
-    def setUp(self):
-        super().setUp()
-        v24.set_policy_enforcement(self.plane, "remote", True, confirm=True)
+    """An enrollment and a new service say who reaches them, and never change that. The policy has places of its own."""
 
     def state(self):
-        return v24.get_access_policy(self.plane, "remote")["enforcement"]
+        policy = v24.get_access_policy(self.plane, "remote")
+        return policy["mode"], policy["enforcement"]
 
     def enroll(self, *answers):
         return self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), self.START + ["1", "", *answers])
 
-    def test_the_default_lets_nobody_in_and_says_how_to_allow_a_source(self):
-        code, text = self.enroll("", "1")
-        self.assertEqual(code, 0, text)
-        self.assertIn("nobody until an Access Rule allows it: sudo drlink set remote-access <RULE>", text)
-        self.assertIn("You can change it at any time in the Remote Access menu: sudo drlink set remote-access", text)
-        self.assertLess(text.index("You can change it at any time"), text.index("Who may connect to Remote Services?"))
-        self.assertIn("Applies to     : all Remote Services of this Server (none exists yet)", text)
-        self.assertIn("With Apply     : Remote Access stays as it is", text)
-        self.assertEqual(self.state(), "enabled")
+    def manage(self, *answers):
+        return self.go(lambda io: setup.run_managed_host_wizard(self.plane, MACHINE, io), [*answers, "9"])
 
-    def test_everyone_is_chosen_shown_and_stored_with_apply(self):
-        code, text = self.enroll("2", "3")
-        self.assertIn("everyone who reaches the address, for all Remote Services of this Server", text)
-        self.assertIn("With Apply     : Remote Access changes from nobody to everyone", text)
-        self.assertEqual(self.state(), "enabled", "cancelled in the Review")
-        code, text = self.enroll("2", "1")
-        self.assertEqual((code, self.state()), (0, "bypassed"), text)
+    def evaluate(self, source, destination="test01", port=2222):
+        return self.plane.evaluate_remote_access(source, destination, "tcp", port)["action"]
+
+    def test_an_enrollment_asks_nothing_about_the_whole_server_and_says_that_nobody_gets_in(self):
+        before = self.state()
         code, text = self.enroll("1")
-        self.assertEqual(code, 0, "it is not asked again")
-        self.assertIn("the Remote Access Rules are bypassed", text)
+        self.assertEqual((code, self.state()), (0, before), text)
+        self.assertNotIn("Who may connect to Remote Services?", text)
+        self.assertIn("Who may connect  : nobody yet; there is no access rule", text)
+        self.assertIn("This host      : BLOCKED until an access rule allows a source", text)
+        self.assertIn("Policy         : stays as it is", text)
+        self.assertIn('Choose "Who may connect to this host" to allow a source; until then nobody can connect', text)
 
-    def test_an_existing_policy_is_never_changed_by_a_publication(self):
+    def test_the_review_tells_the_truth_for_every_policy(self):
         v24.ensure_policy_mode(self.plane, "remote", "whitelist", oneshot=True)
-        code, text = self.enroll("1")
-        self.assertEqual((code, self.state()), (0, "enabled"), text)
-        self.assertIn("as the Remote Access policy says (WHITELIST)", text)
+        text = self.enroll("1")[1]
+        self.assertIn("only what an access rule allows; everything else is blocked (WHITELIST)", text)
+        self.assertIn("BLOCKED until an access rule allows a source. Existing rules cover it only if they name it", text)
+        for state, said in (("bypassed", "EVERYONE who reaches an address"), (False, "nobody; all remote connections are blocked")):
+            v24.set_policy_enforcement(self.plane, "remote", state, confirm=True)
+            before = self.state()
+            text = self.enroll("1")[1]
+            self.assertIn(said, text)
+            self.assertNotIn("This host      : BLOCKED until", text)
+            self.assertEqual(self.state(), before)
+        with tempfile.TemporaryDirectory() as other:
+            plane = ControlPlane(other)
+            self.addCleanup(plane.close)
+            v24.ensure_v2_schema(plane.conn)
+            v24.ensure_policy_mode(plane, "remote", "blacklist", oneshot=True)
+            lines = "\n".join(setup._who_lines(plane))
+            self.assertIn("everyone who reaches an address, except what an access rule blocks (BLACKLIST)", lines)
+            self.assertNotIn("BLOCKED until", lines)
 
-    def test_a_new_hostname_service_opens_access_only_when_it_is_applied(self):
+    def test_a_rule_for_one_service_of_one_host_opens_exactly_that(self):
         self.host()
-        # Add, HTTPS on 8443, name, on the host itself, by hostname, everyone, the origin check; then the Review
-        start = ["1", "3", "8443", "", "", "", "2", "2"]
-        code, text = self.go(lambda io: setup.run_managed_host_wizard(self.plane, MACHINE, io), start + ["3", "8"])
+        self.host("test02", "c" * 32)
+        ManagedHost.port_service(self, "ssh", 2222, "p1")
+        ManagedHost.port_service(self, "db", 5555, "p2")
+        self.assertEqual(self.evaluate("198.51.100.7"), "DENY")
+        # Who may connect; allow a source; ssh is the second of db and ssh; name; a new Network Object; enabled; Apply; Done
+        source = str(len(v24.list_network_objects(self.plane)) + 1)
+        code, text = self.manage("3", "1", "2", "", source, "my-pc", "1", "198.51.100.7", "", "1", "2")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.state(), ("whitelist", "enabled"), text)
+        self.assertEqual(self.evaluate("198.51.100.7"), "ALLOW", text)
+        self.assertEqual([self.evaluate("198.51.100.8"), self.evaluate("198.51.100.7", port=5555), self.evaluate("198.51.100.7", "test02")],
+                         ["DENY"] * 3, text)
+        self.assertIn("Name        : test01-ssh", text)
+        self.assertRegex(text, r"ssh +only 198\.51\.100\.7/32")
+        self.assertRegex(text, r"db +nobody")
+
+    def test_a_service_on_another_machine_gets_a_rule_about_that_machine(self):
+        self.host()
+        self.host("test02", "c" * 32)
+        v24.set_network_object(self.plane, "db-server", type="ip", value="10.0.0.5", oneshot=True)
+        v24.set_network_object(self.plane, "my-pc", type="ip", value="198.51.100.7", oneshot=True)
+        ManagedHost.port_service(self, "db", 5432, "p1")
+        self.plane.conn.execute("UPDATE published_services SET target_mode='routed', target_host='10.0.0.5' WHERE id='p1'")
+        self.plane.conn.execute("UPDATE remote_service_meta SET destination_name='db-server', destination_client_id=NULL WHERE service_id='p1'")
+        self.plane.conn.commit()
+        names = [r["name"] for r in v24.list_network_objects(self.plane)]
+        _code, text = self.manage("3", "1", "1", "", str(names.index("my-pc") + 1), "", "1", "2")
+        self.assertIn("Destination : db-server", text)
+        self.assertIn("db runs on another machine, db-server", text)
+        self.assertEqual([self.evaluate(s, "10.0.0.5", 5432) for s in ("198.51.100.7", "198.51.100.8")], ["ALLOW", "DENY"], text)
+        self.assertRegex(text, r"db +only 198\.51\.100\.7/32")
+
+    def test_other_services_on_the_same_port_are_named(self):
+        self.host()
+        ManagedHost.port_service(self, "a", 8080, "p1")
+        ManagedHost.port_service(self, "b", 8080, "p2")
+        text = self.manage("3", "1", "1", "0", "0", "2")[1]
+        self.assertIn("port 8080 of this host, so it covers b as well", text)
+
+    def test_while_rules_are_ignored_a_first_rule_promises_nothing(self):
+        v24.set_policy_enforcement(self.plane, "remote", "bypassed", confirm=True)
+        self.host()
+        ManagedHost.port_service(self, "ssh", 2222, "p1")
+        source = str(len(v24.list_network_objects(self.plane)) + 1)
+        text = self.manage("3", "1", "1", "", source, "my-pc", "1", "198.51.100.7", "", "3", "2")[1]
+        self.assertNotIn("With this first Rule the Server applies access rules", text)
+        self.assertIn("the access rules are ignored; effective access is ALLOW", text)
+
+    def test_cancelling_the_rule_allows_nothing(self):
+        self.host()
+        ManagedHost.port_service(self, "ssh", 2222, "p1")
+        source = str(len(v24.list_network_objects(self.plane)) + 1)
+        before = self.state()
+        _code, text = self.manage("3", "1", "1", "", source, "my-pc", "1", "198.51.100.7", "", "3", "2")
+        self.assertEqual((self.state(), self.evaluate("198.51.100.7")), (before, "DENY"), text)
+        self.assertIsNone(self.plane.get_object("my-pc"))
+
+    def test_a_rule_stays_with_the_host_and_not_with_its_name(self):
+        """A host that is enrolled later under the same name gets nothing of it."""
+        self.host()
+        ManagedHost.port_service(self, "ssh", 2222, "p1")
+        source = str(len(v24.list_network_objects(self.plane)) + 1)
+        self.manage("3", "1", "1", "", source, "my-pc", "1", "198.51.100.7", "", "1", "2")
+        self.host("test01", "d" * 32)
+        row = {"client_id": "d" * 32, "target_mode": "self", "target_host": "127.0.0.1", "target_port": 2222}
+        self.assertEqual(setup._service_access(self.plane, row)[1], "nobody")
+
+    def test_adding_a_service_says_who_reaches_it_and_changes_no_policy(self):
+        self.host()
+        before = self.state()
+        code, text = self.manage("1", "1", "2222", "", "", "1")
+        self.assertEqual((code, self.state()), (0, before), text)
+        self.assertIn("after Apply: sudo drlink set managed-host test01, then Who may connect to this host", text)
+        code, text = self.manage("1", "3", "8443", "", "", "", "2", "3")
         self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"))
-        self.assertEqual(self.state(), "enabled", "cancelled in the Review:\n" + text[-900:])
-        self.assertIn("Who may connect  : everyone who reaches the address, for all Remote Services of this Server", text)
-        code, text = self.go(lambda io: setup.run_managed_host_wizard(self.plane, MACHINE, io), start + ["1", "8"])
-        self.assertIsNotNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"), text)
-        self.assertEqual((code, self.state()), (0, "bypassed"), text)
+        self.assertEqual(self.state(), before, text)
+        code, text = self.manage("1", "3", "8443", "", "", "", "2", "1")
+        self.assertEqual(self.state(), before, text)
+        self.assertIn("Who may connect to https: nobody", text)
 
-    def test_adding_a_service_to_a_host_asks_as_well(self):
-        self.host()
-        code, text = self.go(lambda io: setup.run_managed_host_wizard(self.plane, MACHINE, io), ["1", "1", "2222", "", "", "2", "1", "8"])
-        self.assertEqual((code, self.state()), (0, "bypassed"), text)
+    def test_the_policy_of_the_whole_server_has_plain_names_and_a_way_back(self):
+        def change(*answers):
+            with mock.patch("drlink_v24_cli.policy_change_result", return_value=0), mock.patch.dict(os.environ, {"DRLINK_CONFIRM": "y"}):
+                return self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), ["6", *answers, "4", "8"])[1]
+        text = change("1")
+        self.assertEqual(self.state()[1], "bypassed", text)
+        for label in ("Allow all connections (ignore Remote Access rules)", "Block all remote connections", "Add or change an access rule"):
+            self.assertIn(label, text)
+        self.assertIn("1) Apply access rules", text)
+        change("1")
+        self.assertEqual(self.state()[1], "enabled")
+        change("2")
+        self.assertEqual(self.state()[1], "disabled")
+        change("1")
+        self.assertEqual(self.state()[1], "enabled", "blocked leads back to the rules, not to everyone")
 
 
 for _name in [n for n in vars(Enrollment) if n.startswith("test_")] + [n for n in vars(Guided) if n.startswith("test_")]:
@@ -563,31 +647,31 @@ class ManagedHost(Guided):
     def test_add_a_port_service_with_its_service_object_in_one_review(self):
         self.host()
         # Add, SSH on 2222, name, Apply; Done
-        code, text = self.run_host(["1", "1", "2222", "", "", "1", "8"])
+        code, text = self.run_host(["1", "1", "2222", "", "", "1", "9"])
         self.assertEqual(code, 0, text)
         request = self.plane.conn.execute("SELECT name,desired_json FROM managed_remote_service_requests").fetchone()
         desired = json.loads(request["desired_json"])
         self.assertEqual((request["name"], desired["service"]), ("ssh", "ssh-2222"))
-        self.assertIn("Who may connect  : everyone", text)
+        self.assertIn("Who may connect  : nobody yet; there is no access rule", text)
 
     def test_web_service_gets_a_hostname_and_cancel_leaves_nothing_behind(self):
         self.host()
         before = [r[0] for r in self.plane.conn.execute("SELECT name FROM service_objects")]
-        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "4", "8"])
+        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "4", "9"])
         self.assertIn("test01-https." + DOMAIN, text)
         self.assertEqual([r[0] for r in self.plane.conn.execute("SELECT name FROM service_objects")], before)
-        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "1", "8"])
+        code, text = self.run_host(["1", "3", "8443", "", "", "", "2", "1", "9"])
         record = v24.pending_web_managed_record(self.plane, MACHINE, "https")
         self.assertIsNotNone(record, text)
         self.assertEqual(record["public_hostname"], "test01-https." + DOMAIN)
         # Delete it again; the menu shows it and asks
-        code, text = self.run_host(["4", "1", "y", "8"])
+        code, text = self.run_host(["5", "1", "y", "9"])
         self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"), text)
 
     def test_a_web_service_on_a_port_is_an_explicit_choice(self):
         self.host()
         # Add, HTTP on 8080, name, on the host itself; on a Port; Apply; Done
-        code, text = self.run_host(["1", "2", "8080", "", "", "2", "1", "8"])
+        code, text = self.run_host(["1", "2", "8080", "", "", "2", "1", "9"])
         self.assertEqual(code, 0, text)
         request = self.plane.conn.execute("SELECT name,desired_json FROM managed_remote_service_requests").fetchone()
         self.assertEqual((request["name"], json.loads(request["desired_json"])["service"]), ("http", "http-8080"))
@@ -662,14 +746,14 @@ class ManagedHost(Guided):
         opened()
         url = "http://portal." + DOMAIN
         # Look and leave both.
-        code, text = self.run_host(["3", "1", "3", "8"])
+        code, text = self.run_host(["4", "1", "3", "9"])
         self.assertEqual(code, 0, text)
         self.assertIn("also %s (move not finished)" % url, text)
         self.assertIn("withdraw the hostname", next(line for line in text.splitlines() if "1) Finish" in line))
         self.assertIn("keep the hostname", next(line for line in text.splitlines() if "2) Cancel" in line))
         self.assertNotIn("https://portal", text)
         # Cancel: the question and the answer name what goes and what stays, and that is what happens.
-        code, text = self.run_host(["3", "1", "2", "y", "8"])
+        code, text = self.run_host(["4", "1", "2", "y", "9"])
         self.assertIn("Close Port 6081 again? %s stays" % url, text)
         self.assertIn("web keeps %s." % url, text)
         self.assertNotIn("published on Port 6081 only", text)
@@ -678,7 +762,7 @@ class ManagedHost(Guided):
         self.plane.conn.execute("DELETE FROM managed_remote_service_requests")
         opened()
         with mock.patch.object(web, "verify_port", return_value={"state": drlink_web_check.VERIFIED, "detail": "ok"}):
-            code, text = self.run_host(["3", "1", "1", "8"])
+            code, text = self.run_host(["4", "1", "1", "9"])
         self.assertIn("web keeps Port 6081. portal.%s is withdrawn." % DOMAIN, text)
         self.assertNotIn("is released", text)
         self.assertNotIn("p1", web.moving(self.plane))
@@ -697,7 +781,7 @@ class ManagedHost(Guided):
         self.port_service("web", 8081, "p1")
         ask = drlink_server_setup._ask_choice
         for shown, now in (("port", "hostname"), ("hostname", "port")):
-            for answers in (["3", "1", "1", "8"], ["3", "1", "2", "y", "8"]):
+            for answers in (["4", "1", "1", "9"], ["4", "1", "2", "y", "9"]):
                 with self.subTest(shown=shown, answers=answers):
                     record(shown)
 
@@ -719,28 +803,28 @@ class ManagedHost(Guided):
         self.port_service("web", 8080, "p1")
         hostname = web.start_move(self.plane, MACHINE, "web")["hostname"]
         # Nothing can be deleted now. The answer says why, not only that.
-        code, text = self.run_host(["4", "8"])
+        code, text = self.run_host(["5", "9"])
         self.assertEqual(code, 0, text)
         self.assertIn("web: being moved from its Port to %s" % hostname, text)
         self.assertIn("Finish or cancel the move first", text)
         self.assertIn("set managed-host test01 remote-service web move cancel", text)
         # Beside another service it is still named, and cannot be chosen.
         self.port_service("other", 8081, "p2")
-        code, text = self.run_host(["4", "2", "0", "8"])
+        code, text = self.run_host(["5", "2", "0", "9"])
         self.assertIn("web: being moved from its Port to %s" % hostname, text)
         self.assertIn("Invalid selection", text)
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM managed_remote_service_requests").fetchone()[0], 0)
         self.assertIn("p1", web.moving(self.plane))
         # Without a move the list says nothing about one, and offers both.
         web.cancel_move(self.plane, MACHINE, "web")
-        code, text = self.run_host(["4", "0", "8"])
+        code, text = self.run_host(["5", "0", "9"])
         self.assertNotIn("being moved", text)
         self.assertRegex(text, r"2\) web")
 
     def test_choose_the_host_from_a_list_and_leave(self):
         self.host()
         self.host("test02", "c" * 32)
-        code, text = self.run_host(["2", "8"], host=None)
+        code, text = self.run_host(["2", "9"], host=None)
         self.assertEqual(code, 0)
         self.assertIn("Managed Host: test02", text)
 
@@ -748,23 +832,288 @@ class ManagedHost(Guided):
 class Names(Guided):
     def test_server_settings_validate_and_store(self):
         self.configure()
-        answers = ["3", "not a name", DOMAIN, "4", "", "1", "link.example.com", "7"]
+        answers = ["2", "not a name", "web", DOMAIN, "3", "", "1", "link.example.com", "8"]
         code, text = self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), answers)
         self.assertEqual(code, 0, text)
         data = json.loads(self.config_file.read_text())
         self.assertEqual((data["publication_domain"], data["web_publishing"], data["public_hostname"]), (DOMAIN, True, "link.example.com"))
         self.assertIn("Publication domain : " + DOMAIN, text)
+        self.assertIn("ERROR: Publication domain must be a fully qualified DNS name", text)
+        self.assertNotIn("ERROR: public hostname", text)
+        self.assertNotIn("ERROR: Public hostname", text)
 
-    def test_certificates_show_every_kind_and_change_nothing_by_looking(self):
-        code, text = self.go(lambda io: setup.run_certificate_wizard(self.plane, io), ["2", "3", "3", "6", "4", "2", "6"])
+    def test_the_settings_name_the_next_step_and_web_names_are_optional(self):
+        self.configure()
+        seen = []
+        for change in ({}, {"publication_domain": DOMAIN}, {"publication_domain": DOMAIN, "web_publishing": True}):
+            self.configure(**change)
+            text = self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), ["8"])[1]
+            seen.append(next(line for line in text.splitlines() if line.startswith("Next: ")))
+        self.assertIn("Hosts with SSH, RDP or AI only need none", seen[0])
+        self.assertIn("Web publishing on or off", seen[1])
+        self.assertIn("HTTPS names need a certificate before they answer", seen[2])
+
+    def test_each_port_is_named_with_what_needs_it(self):
+        self.configure(publication_domain=DOMAIN)
+        text = self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), ["3", "n", "8"])[1]
+        for line in ("HTTPS names                          : TCP/443", "HTTP names                           : TCP/80, when nothing else",
+                     "HTTP-01", "Wildcard certificate by DNS provider : none"):
+            self.assertIn(line, text)
+
+    def test_certificates_show_every_use_and_change_nothing_by_looking(self):
+        code, text = self.go(lambda io: setup.run_certificate_wizard(self.plane, io), ["1", "3", "2", "6", "4", "2", "6"])
         self.assertEqual(code, 0, text)
-        for word in ("MCP Server", "Wildcard", "Published names", "Origin Trust", "*." + DOMAIN):
+        for word in ("Published web names", "AI connections (MCP)", "Agent connections", "HTTPS applications", "*." + DOMAIN):
             self.assertIn(word, text)
+        self.assertNotIn("Three certificates", text)
+        self.assertIn("The first download of the one-line command (curl -k) is not checked", text)
 
     def test_without_a_terminal_the_usage_is_named(self):
         for words, hint in ((["server"], "publication-domain"), (["managed-host"], "remote-service")):
             with self.assertRaisesRegex(ControlPlaneError, hint):
                 cli.handle_set(self.plane, words)
+
+
+class CertificateFiles(Guided):
+    """Import of certificates from files: what is asked, what is refused, and what stays in use."""
+
+    def setUp(self):
+        super().setUp()
+        from datetime import datetime, timedelta, timezone
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        now = datetime.now(timezone.utc)
+
+        def issue(name, issuer=None, ca=False, days=30, sans=()):
+            key = ec.generate_private_key(ec.SECP256R1())
+            subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, name)])
+            builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer[0].subject if issuer else subject)
+                       .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                       .not_valid_before(now - timedelta(days=60)).not_valid_after(now + timedelta(days=days))
+                       .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
+            if sans:
+                builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName(n) for n in sans]), critical=False)
+            return builder.sign(issuer[1] if issuer else key, hashes.SHA256()), key
+
+        def pem(path, *parts):
+            data = b"".join(p.public_bytes(serialization.Encoding.PEM) if hasattr(p, "public_bytes") and not hasattr(p, "private_bytes") else
+                            p.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+                            for p in parts)
+            (self.tmp / path).write_bytes(data)
+            (self.tmp / path).chmod(0o600)
+            return str(self.tmp / path)
+        self.root = issue("Test Root", ca=True)
+        middle = issue("Test Middle", self.root, ca=True)
+        self.issue, self.pem, self.middle_pair = issue, pem, middle
+        leaf = issue("site", middle, sans=["*." + DOMAIN])
+        newer = issue("site", middle, sans=["*." + DOMAIN])
+        self.leaf, self.key = pem("cert.pem", leaf[0]), pem("key.pem", leaf[1])
+        self.middle, self.rootfile = pem("middle.pem", middle[0]), pem("root.pem", self.root[0])
+        self.chain = pem("chain.pem", middle[0], self.root[0])
+        self.full = pem("fullchain.pem", leaf[0], middle[0])
+        self.backwards = pem("backwards.pem", middle[0], leaf[0])
+        self.other_key = pem("other.key", issue("x")[1])
+        self.old = pem("old.pem", issue("site", middle, days=-1, sans=["*." + DOMAIN])[0])
+        self.newer, self.newer_key = pem("newer.pem", newer[0], middle[0]), pem("newer.key", newer[1])
+        self.env = mock.patch.dict(os.environ)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        tls._PUBLIC_TRUST.clear()
+
+    def public(self, yes=True):
+        """Make the root of these files one that this system trusts, as it trusts the public authorities."""
+        tls._PUBLIC_TRUST.clear()
+        os.environ["SSL_CERT_FILE"] = self.rootfile if yes else "/dev/null"
+        os.environ["SSL_CERT_DIR"] = "/nonexistent"
+
+    def load(self, *answers):
+        with mock.patch("drlink_control_cli._serve_certificates", return_value=0):
+            return self.go(lambda io: setup._menu(self.plane, io, "M", [("Import", lambda io: setup._import_names(self.plane, io))]),
+                           ["1", *answers, "2"])[1]
+
+    def stored(self):
+        return [(r["state"], r["fingerprint_sha256"]) for r in tls.remote_service_certificate_status(self.plane.root)]
+
+    def test_a_fullchain_asks_for_no_other_file(self):
+        self.public()
+        text = self.load(self.full, self.key, "y")
+        self.assertNotIn("Intermediate CA chain (optional", text)
+        self.assertIn("holds its intermediate CA chain already (2 certificates)", text)
+        self.assertIn("Visitors    : browsers trust it", text)
+        self.assertEqual(len(self.stored()), 1, text)
+
+    def test_a_certificate_alone_asks_for_its_chain_and_says_whose(self):
+        self.public()
+        text = self.load(self.leaf, self.key, "", self.rootfile, self.middle, "y")
+        self.assertIn("Certificate file (PEM or fullchain.pem)", text)
+        self.assertIn("Private key file (PEM)", text)
+        self.assertIn("Intermediate CA chain (optional; press Enter if already included in the certificate file)", text)
+        self.assertIn("Enter the file with the CA that signed it: Test Middle", text)
+        self.assertIn("This file does not fit", text)
+        self.assertEqual(len(self.stored()), 1, text)
+        # a chain with the root behind it is fine as well
+        self.load(self.leaf, self.key, self.chain, "y")
+        self.assertEqual(len(self.stored()), 1)
+
+    def test_wrong_files_are_named_at_once_and_what_is_in_use_stays(self):
+        self.public()
+        self.load(self.full, self.key, "y")
+        before = self.stored()
+        text = self.load(self.backwards, self.old, self.rootfile, self.newer, self.other_key, self.newer_key, "n")
+        self.assertIn("The certificate of the server has to come first", text)
+        self.assertIn("This certificate is expired", text)
+        self.assertRegex(text, r"This file cannot be used: .*key")
+        self.assertEqual(self.stored(), before)
+        broken = self.tmp / "broken.pem"
+        broken.write_text("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+        with self.assertRaises((tls.McpTlsError, SystemExit)):
+            tls.stage_remote_service_certificate(self.plane.root, cert_path=str(broken), key_path=self.key)
+        self.assertEqual(self.stored(), before)
+
+    def test_a_private_certificate_is_served_but_never_called_trusted(self):
+        import drlink_web_check
+        self.public(False)
+        text = self.load(self.full, self.key, "y")
+        self.assertIn("Visitors    : browsers show a warning: it is not from a public authority", text)
+        self.assertEqual(len(self.stored()), 1)
+        found = {topic: (level, line) for topic, level, line, _todo in drlink_web_check.outside(
+            self.plane.root, json.loads(self.config_file.read_text()))}
+        self.assertEqual(found["certificate"][0], "hint", "valid until some day is not the same as ready for browsers")
+        self.assertIn("browsers show a warning", found["certificate"][1])
+        review = self.go(lambda io: setup.run_enrollment_wizard(self.plane, io), Enrollment.START + ["2", "", "2", "6", "1", "6", "1", "1"])[1]
+        self.assertIn("covers this name, but browsers show a warning", review)
+        self.public()
+        self.assertEqual({t: l for t, l, *_ in drlink_web_check.outside(self.plane.root, json.loads(self.config_file.read_text()))}["certificate"], "ok")
+
+    def test_every_review_and_the_diagnostics_say_the_same_about_it(self):
+        import frp_doctor as doctor
+        self.public(False)
+        self.load(self.full, self.key, "y")
+        values = {"public_scheme": "https", "tls_mode": "server", "application": "http"}
+        line, = wizard._web_readiness_lines(self.plane, "web", values, "shop." + DOMAIN, True)
+        self.assertIn("covers this name, but browsers show a warning", line)
+        import drlink_web_check
+        found = drlink_web_check.outside(self.plane.root, json.loads(self.config_file.read_text()))
+        added = {}
+        report = SimpleNamespace(add=lambda name, state, text, *rest: added.update({name: (state, text)}))
+        with mock.patch.object(drlink_web_check, "outside", return_value=found):
+            doctor.report_web_outside(report, {})
+        self.assertEqual(added["web_certificate"][0], doctor.INFO)
+        self.assertIn("browsers show a warning", added["web_certificate"][1], "in the line itself, not only with --verbose")
+        self.assertEqual(added["web_dns"][0], doctor.PASS)
+
+    def test_a_check_that_fails_is_no_verdict(self):
+        self.public()
+        chain = Path(self.full).read_bytes()
+        self.assertEqual(tls.public_trust_problem(chain), "")
+        tls._PUBLIC_TRUST.clear()
+        with mock.patch.object(tls.subprocess, "run", side_effect=FileNotFoundError("openssl")):
+            text = tls.trust_text(tls.public_trust_problem(chain))
+        self.assertIn("whether browsers trust it could not be checked", text)
+        self.assertNotIn("public authority", text)
+        self.assertEqual(tls.public_trust_problem(chain), "", "the failure is not remembered")
+        self.assertNotIn("public authority", tls.trust_text("certificate has expired"))
+
+    def test_a_damaged_store_leaves_the_menus_usable(self):
+        self.public()
+        self.load(self.full, self.key, "y")
+        store = tls._remote_service_store(self.plane.root)
+        (store / "stray.json").write_text("{}")
+        for run, done in ((setup.run_server_settings_wizard, ["1", "link.example.com", "8"]), (setup.run_certificate_wizard, ["6"])):
+            code, text = self.go(lambda io, run=run: run(self.plane, io), done)
+            self.assertEqual(code, 0, text)
+            self.assertIn("CANNOT BE READ", text)
+        self.assertEqual(json.loads(self.config_file.read_text())["public_hostname"], "link.example.com")
+        (store / "stray.json").unlink()
+        record = next(store.glob("*.json"))
+        record.write_text("{}")
+        text = self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), ["8"])[1]
+        self.assertIn("1 stored certificate(s) DAMAGED", text)
+
+    def test_one_name_is_compared_with_the_wildcard_that_serves_it(self):
+        self.public()
+        self.load(self.full, self.key, "y")
+        private = self.issue("x", sans=["shop." + DOMAIN])
+        cert, key = self.pem("shop.pem", private[0]), self.pem("shop.key", private[1])
+        before = self.stored()
+        text = self.load(cert, key, "")
+        self.assertIn("In use now  : *." + DOMAIN, text)
+        self.assertIn("Attention   : browsers trust the certificate in use", text)
+        self.assertEqual(self.stored(), before)
+
+    def test_the_mcp_import_checks_the_chain_and_says_what_changes(self):
+        other = self.issue("Other CA", ca=True)
+        leaf = self.issue("mcp", self.middle_pair, sans=["mcp.example.com", "mcpserver"])
+        cert, key = self.pem("mcp.pem", leaf[0]), self.pem("mcp.key", leaf[1])
+        wrong, full = self.pem("mcp-wrong.pem", leaf[0], other[0]), self.pem("mcp-full.pem", leaf[0], self.middle_pair[0])
+        noted = self.tmp / "noted.pem"
+        noted.write_bytes(b"Bag Attributes\n    friendlyName: mcp\n" + Path(cert).read_bytes())
+        ask = lambda *answers: self.go(lambda io: self.files_asked.append(setup._certificate_files(io, issuer_needed=False)) or 0, list(answers))[1]
+        self.files_asked = []
+        text = ask(wrong, str(noted), key, self.rootfile, self.middle)
+        self.assertIn("certificate 2 in the chain is not the CA that signed the one before it", text)
+        self.assertIn("This file does not fit", text)
+        self.assertEqual(self.files_asked[-1], [str(noted), key, self.middle], "a name that only MCP allows and text in the file are no reason")
+        ask(full, key)
+        self.assertEqual(self.files_asked[-1], [full, key])
+        with self.assertRaisesRegex(tls.McpTlsError, "certificate 2 in the chain"):
+            tls.review_mcp_certificate_import("mcp.example.com", wrong, key)
+        self.public()
+        good = tls.review_mcp_certificate_import("mcp.example.com", full, key)
+        self.assertEqual((good["trust_problem"], good["certificates"]), ("", 2))
+        lines = "\n".join(setup.mcp_import_lines({**good, "trust_problem": "self-signed certificate"}, {
+            "active_cert_path": full, "issuer": "Test Middle", "expires": "later"}))
+        self.assertIn("Claude and ChatGPT refuse the new one", lines)
+        # the one-line command refuses it as well, and keeps what is active
+        tls.configure_intent(self.plane, hostname="mcp.example.com", mode="user-certificate")
+        with self.assertRaisesRegex(tls.McpTlsError, "certificate chain cannot be used"):
+            tls.import_user_certificate(self.plane, self.plane.root, cert_path=wrong, key_path=key, reload=False)
+        self.assertFalse(tls.read_active_material(self.plane.root))
+
+    def test_replacing_a_trusted_certificate_with_a_private_one_is_no_default(self):
+        self.public()
+        self.load(self.full, self.key, "y")
+        before = self.stored()
+        real = tls.public_trust_problem
+        fresh = tls._pem_first_cert(Path(self.newer).read_bytes())
+        with mock.patch.object(tls, "public_trust_problem", lambda chain: "self-signed certificate" if fresh.strip() in (
+                chain if isinstance(chain, bytes) else chain.encode()) else real(chain)):
+            text = self.load(self.newer, self.newer_key, "")
+        self.assertIn("Attention   : browsers trust the certificate in use. With the new one they show a warning.", text)
+        self.assertEqual(self.stored(), before, "Enter alone keeps the trusted one")
+
+
+class ServiceOfADraft(Guided):
+    """The entries of one service in an enrollment: what they are called, what they show and what they leave alone."""
+
+    def edit(self, service, *answers):
+        service = {"local_ip": "127.0.0.1", "local_port": 8080, **service}
+        draft = {"name": "test01", "services": [service]}
+        text = self.go(lambda io: setup._service_change_step(self.plane, io, draft, service, {}) or 0, list(answers))[1]
+        return service, text
+    WEB = {"name": "http", "kind": "http", "application": "http", "public_scheme": "http", "tls_mode": None, "publication": "fqdn"}
+
+    def test_each_entry_shows_its_value_and_only_what_applies(self):
+        _service, text = self.edit(self.WEB, "5", "portal")
+        for line in ("4) Publication method (DNS name or public TCP port)  [now: DNS name]", "5) Public DNS name  [now: automatic]",
+                     "6) Public URL scheme (HTTP or HTTPS)  [now: HTTP]"):
+            self.assertIn(line, text)
+        self.assertNotIn("Origin TLS certificate verification", text)
+        self.assertIn("no application certificate to check", text)
+
+    def test_a_dns_name_is_not_offered_for_a_port_and_never_changes_the_method(self):
+        service, text = self.edit({**self.WEB, "publication": "port"}, "4", "")
+        self.assertEqual(service["publication"], "port", "Enter keeps the method")
+        self.assertNotIn("5)", text)
+        self.assertIn("With a public TCP port the Server passes the connection on as it is", text)
+        service, _text = self.edit(self.WEB, "5", "portal")
+        self.assertEqual((service["asked_hostname"], service["publication"]), ("portal", "fqdn"))
+
+    def test_the_check_of_an_https_application_is_named_for_what_it_is(self):
+        https = {**self.WEB, "name": "https", "kind": "https", "application": "https", "public_scheme": "https", "tls_mode": "passthrough"}
+        _service, text = self.edit(https, "7", "3")
+        self.assertIn("7) Origin TLS certificate verification  [now: TLS passes through", text)
 
 
 class ChooseByList(Guided):

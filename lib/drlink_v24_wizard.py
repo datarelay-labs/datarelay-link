@@ -350,10 +350,11 @@ def _menu_selection_error(io: WizardIO, raw: str, lo: int, hi: int) -> None:
 
 
 def _ask_choice(io: WizardIO, title: str, options: list[str], *, allow_create: list[tuple[str, str]] = None, aliases: Optional[dict[str, str]] = None,
-                default: Optional[str] = None, zero: Optional[str] = None) -> str:
+                default: Optional[str] = None, zero: Optional[str] = None, present: Optional[dict[str, str]] = None) -> str:
     """Return selected option text, or '+create:<kind>' for inline create markers.
 
-    ``default`` is the present value of what is edited; Enter keeps it.
+    ``default`` is the present value of what is edited; Enter keeps it. ``present`` is shown
+    beside an option (its value now) and is no part of the answer.
     """
     if default not in options:
         default = None
@@ -364,7 +365,7 @@ def _ask_choice(io: WizardIO, title: str, options: list[str], *, allow_create: l
         idx = 1
         mapping: dict[str, str] = {}
         for opt in options:
-            _emit(io, "%d) %s" % (idx, opt))
+            _emit(io, "%d) %s%s" % (idx, opt, "  [now: %s]" % present[opt] if present and present.get(opt) else ""))
             mapping[str(idx)] = opt
             idx += 1
         for kind, label in allow_create or []:
@@ -1611,8 +1612,9 @@ def _access_rule_before(plane: ControlPlane, rule, mode) -> dict:
     }
 
 
-def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
-    io = _io()
+def run_access_rule_wizard(plane: ControlPlane, family: str, name: str, *, io=None, target=None) -> int:
+    """``target`` is (destination, service) of a new Rule that is about one Remote Service; both are not asked then."""
+    io = io or _io()
     plane_key = v24._plane_key(family)
     existing = plane._get_rule(plane_key, name)
     reviewed = _reviewed(plane, "policy_rules", (name, plane_key))
@@ -1629,9 +1631,12 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
     try:
         while True:
             if pol["mode"] is None and session.policy_mode is None:
-                if plane_key == "internet":
+                if plane_key == "internet" or target:
                     mode = "whitelist"
                     session.policy_mode = mode
+                    if target and str(pol.get("enforcement") or "enabled").lower() == "enabled":
+                        _emit(io, "No access policy is configured yet. With this first Rule the Server applies access rules in the mode\n"
+                                  "WHITELIST: a connection is allowed only when a Rule allows it, for every Managed Host.")
                 else:
                     _emit(io, "No access policy is configured yet. The mode applies to all Rules:\n"
                               "  whitelist  Deny by default. Rules define what to allow.\n"
@@ -1642,11 +1647,16 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
                 mode = session.policy_mode or pol["mode"]
             present = {**session.before, **session.draft}
             source = _select_network_selector(io, plane, session, "Source", default=present.get("Source"))
-            destination = _select_network_selector(
-                io, plane, session, "Destination", internet_dest=(plane_key == "internet"),
-                default=present.get("Destination"),
-            )
-            service = _select_service(io, plane, session, default=present.get("Service"))
+            if target:
+                destination, service = target
+                _emit(io, "Destination : %s" % destination)
+                _emit(io, "Service     : %s" % service)
+            else:
+                destination = _select_network_selector(
+                    io, plane, session, "Destination", internet_dest=(plane_key == "internet"),
+                    default=present.get("Destination"),
+                )
+                service = _select_service(io, plane, session, default=present.get("Service"))
             enabled = _ask_yes_no(io, "Enabled", default=_enabled_default(session, existing))
             # Expiry is an optional field of the Edit path (UX-06): shown when the Rule already
             # has an expiry or the operator came back through Edit; a plain create is unchanged.
@@ -1664,7 +1674,8 @@ def run_access_rule_wizard(plane: ControlPlane, family: str, name: str) -> int:
             enforcement = pol.get("enforcement", True)
             if str(enforcement).strip().lower() in ("disabled", "bypassed"):
                 effect = "%s; effective access is %s regardless of this Rule." % (
-                    "Access is stopped" if enforcement == "disabled" else "The Rules are bypassed",
+                    "All remote connections are blocked" if enforcement == "disabled" else
+                    "All connections are allowed and the access rules are ignored",
                     v24.effective_policy_result(mode, enforcement, enabled, plane=plane_key))
             elif not enabled:
                 effect = "This Rule is disabled; it has no effect. Current policy applies."
@@ -2320,15 +2331,43 @@ def _web_readiness_lines(plane, name, values, hostname, managed, origin=None):
     """What still keeps the name from answering, beside DNS. ``origin``: what the Server uses for a new service."""
     lines = []
     if managed and hostname != "auto" and values["public_scheme"] == "https" and values["tls_mode"] == "server":
-        from drlink_server_setup import _covering_certificate
-        missing = _covering_certificate(plane, hostname)
-        lines.append("Certificate : %s" % ("ready" if not missing else "NOT READY: %s. To do: sudo drlink system certificate" % missing))
+        from drlink_server_setup import certificate_readiness
+        text, todo = certificate_readiness(plane, hostname)
+        lines.append("Certificate : %s%s" % (text, ". To do: sudo drlink system certificate" if todo else ""))
     if values["application"] == "https" and values["tls_mode"] != "passthrough" and not values.get("origin_trust_ref"):
         if origin and "origin_trust_ref" not in values:
             return lines + ["Application : checked by the Server with its CA for new services, %s%s" % (
                 origin.get("origin_trust_ref"), ", name %s" % origin["origin_tls_name"] if origin.get("origin_tls_name") else "")]
         lines.append("Application : NOT READY: its own certificate cannot be checked. Edit: %s" % (
             "Origin Trust" if managed else "TLS Mode passthrough, or Origin Trust with a CA stored on the Server"))
+    return lines
+
+
+_WEB_CHANGE_LABELS = (("public_hostname", "Public DNS name"), ("public_scheme", "Public URL scheme"), ("tls_mode", "TLS Mode"),
+                      ("destination", "Destination"), ("service", "Service"), ("application", "Application"),
+                      ("desired_enabled", "Enabled"), ("origin_host", "Origin Host"), ("origin_tls_name", "Origin TLS Name"),
+                      ("origin_trust_ref", "Origin Trust"))
+
+
+def _web_change_lines(original, values, shown) -> list[str]:
+    """What Apply changes on a service that exists, and what that means for its visitors."""
+    def text(key, value):
+        return shown if key == "public_hostname" and value != original[key] else ("YES" if value else "NO") if isinstance(
+            value, bool) else value or "-"
+    changed = [(key, label) for key, label in _WEB_CHANGE_LABELS if original.get(key) != values.get(key)]
+    if not changed:
+        return ["", "Changes     : none"]
+    keys = {key for key, _label in changed}
+    lines = ["", "Changes:"] + ["  %-18s: %s -> %s" % (label, text(key, original.get(key)), text(key, values.get(key))) for key, label in changed]
+    if "desired_enabled" in keys:
+        lines.append("  Visitors          : " + ("the address answers again" if values["desired_enabled"] else
+                                                   "the address stops answering and open connections end; it stays reserved"))
+    if "public_hostname" in keys:
+        if original.get("desired_enabled") and values["desired_enabled"]:
+            lines.append("  Visitors          : a name that answers today keeps answering until the new one is verified from outside; then it is\n"
+                         "                      withdrawn. A name from an earlier change that was not verified yet is dropped at once")
+    if values.get("tls_mode") == "passthrough" and "tls_mode" in keys:
+        lines.append("  Visitors          : open connections of this service end, and visitors get the certificate of the application")
     return lines
 
 
@@ -2468,6 +2507,7 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None, new_obje
             *["%s: %s" % (WEB_ORIGIN_CLI_FIELDS[k],values[k]) for k in WEB_ORIGIN_FIELDS if values.get(k)],
             *_web_readiness_lines(plane, name, values, expected.get("hostname") or values["public_hostname"], managed,
                                   None if managed or current else expected.get("origin_default")),
+            *(_web_change_lines(original, values, shown) if current else ()),
             *(also_shown or ()),
         ], offer_move=bool(current))
         if action == "cancel":
@@ -2478,9 +2518,20 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None, new_obje
         if action == "move-port":
             return _move_publication_to_port(plane, io, client, name)
         if action == "edit":
+            origin_https = values["application"] == "https" and values["tls_mode"] != "passthrough"
+            now = {"Enabled": "YES" if values["desired_enabled"] else "NO", "Destination": values["destination"],
+                   "Service Object": values["service"], "Hostname": shown, "Application": values["application"],
+                   "Public Scheme": values["public_scheme"], "TLS Mode": values["tls_mode"],
+                   "Origin Host": values.get("origin_host") or "not set; the public name is used",
+                   "Origin TLS Name": (values.get("origin_tls_name") or "not set; the public name is expected") if origin_https
+                   else "does not apply; only when this Server checks an HTTPS application",
+                   "Origin Trust": (values.get("origin_trust_ref") or "not set") if origin_https
+                   else "does not apply; only when this Server checks an HTTPS application"}
+            if values["public_scheme"] != "https":
+                now["TLS Mode"] = "does not apply; the public scheme is http"
             field = _ask_choice(io,"Change field",["Enabled","Destination","Service Object",
                                 "Hostname","Application","Public Scheme","TLS Mode",
-                                "Origin Host","Origin TLS Name","Origin Trust"])
+                                "Origin Host","Origin TLS Name","Origin Trust"], present=now)
             if field == "Enabled":
                 values["desired_enabled"] = _ask_yes_no(io,"Enabled",default=values["desired_enabled"])
             elif field == "Destination":

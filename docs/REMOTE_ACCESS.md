@@ -153,7 +153,7 @@ No Rules
 Effective access = DENY ALL
 ```
 
-Nobody can connect to a published service before somebody says who may. The first guided publication asks: only the sources of an Access Rule, or everyone who reaches the address. "Everyone" is stored as `enforcement bypass` and shown as such.
+Nobody can connect to a published service before somebody says who may. Publishing a service never changes that: the Review and `set managed-host <HOST>` say who reaches it now. "Who may connect to this host" in that menu makes a Rule for one service of the host; without a policy it starts one in the mode WHITELIST. The state of the whole Server is under `set server`, "Remote Access", in plain words: "Apply access rules" (`enforcement enforce`, or `enabled` after a stop), "Allow all connections (ignore Remote Access rules)" (`enforcement bypass`) and "Block all remote connections" (`disabled`).
 
 BLACKLIST:
 

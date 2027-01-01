@@ -245,6 +245,10 @@ def advise(result, entry, config) -> str:
         return "Open this port on the way to this Server" + (
             "; a visit from outside confirms it" if entry["scheme"] == "http" else "")
     if state == SERVICE_FAILED:
+        if entry.get("origin_trust_ref"):
+            return ("Check on the Managed Host that the application runs, and that its certificate is valid, signed by Origin Trust %s "
+                    "and made out to %s. This Server passes nobody on to an application that it cannot check"
+                    % (entry["origin_trust_ref"], entry.get("origin_tls_name") or name))
         return "Check the service on the Agent"
     return ""
 
@@ -416,7 +420,7 @@ def describe(result, *, now=None) -> str:
     if result.get("state") != VERIFIED and result.get("detail"):
         text += " - " + result["detail"]
     elif result.get("trusted") is False:
-        text += "; the certificate is not from a public authority"
+        text += "; browsers show a warning, because the certificate is not from a public authority"
     return text + (" (no recent check)" if old else "")
 
 
@@ -446,17 +450,23 @@ def outside(root, config, *, lookup=None) -> list:
                       "*.%s: %s" % (domain, verdict["detail"]), "" if good else advice(verdict, config)))
     view = tls.wildcard_status(root)
     level = {"ACTIVE": "ok", "IMPORTED": "ok", "PENDING": "hint", "STAGING": "hint", "NOT_SET": "hint"}.get(view["state"], "problem")
-    todo = ""
+    stored, todo, trust = view.get("certificate") or {}, "", ""
+    serves = stored.get("state") == "STAGED"
     if view["state"] == "NOT_SET":
         todo = "one certificate for all names, renewed automatically: sudo drlink system certificate remote-service wildcard set cloudflare"
-        if (view.get("certificate") or {}).get("state") == "STAGED":
-            level = "ok"
+        level = "ok" if serves else level
     elif level == "problem":
         todo = "system certificate remote-service wildcard check"
-    found.append(("certificate", level, "*.%s: %s" % (domain, view["detail"]), todo))
+    if serves and view["state"] != "STAGING":
+        # Valid, and for the right name: that alone does not make it ready for visitors.
+        warning = tls.remote_service_trust_problem(root, stored["scope_id"])
+        level, trust = "hint" if warning and level == "ok" else level, "; " + tls.trust_text(warning)
+    found.append(("certificate", level, "*.%s: %s%s" % (domain, view["detail"], trust), todo))
     if names:
         first = sorted(bad)[:3]
-        found.append(("names", "problem" if bad else "ok", "%d of %d published names are verified from outside%s" % (
-            len(names) - len(bad), len(names), "".join("; %s: %s" % (h, describe(bad[h])) for h in first)),
+        warned = sum(1 for h, r in names.items() if h not in bad and r.get("trusted") is False)
+        found.append(("names", "problem" if bad else "hint" if warned else "ok", "%d of %d published names are verified from outside%s%s" % (
+            len(names) - len(bad), len(names), "; browsers show a certificate warning for %d of them" % warned if warned else "",
+            "".join("; %s: %s" % (h, describe(bad[h])) for h in first)),
             "show remote-services" if bad else ""))
     return found

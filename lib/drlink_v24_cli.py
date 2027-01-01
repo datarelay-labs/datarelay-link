@@ -429,9 +429,14 @@ def _agent_connection_display(plane, row):
         row["endpoint_port"], protocol, pending=bool(row["pending_allocation"]))
 
 
+_SSH_NOTE = (
+    "SSH: replace <username> with an account of the target machine. That machine checks the login with its own accounts, keys "
+    "and passwords, as in a direct connection; Link neither creates nor changes them. On the first connection compare the host "
+    "key with the one of that machine. \"Permission denied\" is the answer of its SSH server (add your key with -i <KEY FILE>); "
+    "a connection that is closed before any login was refused by Remote Access or did not reach the machine.\n"
+)
 _CONNECTION_DISPLAY_NOTE = (
-    "Replace <username> with your SSH login name. Legacy unclassified TCP "
-    "standard-port hints are not application verification. "
+    "Legacy unclassified TCP standard-port hints are not application verification. "
     "INGRESS_READY means that visitors reach the name, UNVERIFIED that the Server serves it but that this was not "
     "confirmed from outside, PENDING_INGRESS that the Server does not serve it yet. "
     "Status does not verify target application availability.\n"
@@ -1256,7 +1261,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             )
         )
         if endpoint.startswith("ssh "):
-            sys.stdout.write("Replace <username> with your SSH login name.\n")
+            sys.stdout.write(_SSH_NOTE)
         refused = v24.failed_server_request(plane, row["name"])
         if refused:
             sys.stdout.write("Last failed request of the Server: %s\n" % refused)

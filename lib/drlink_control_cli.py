@@ -586,9 +586,6 @@ def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
     io = io or (_io() if wizard_available() else TtyIO())
     emit = io.write
 
-    def existing_file(value):
-        return None if value and Path(value).is_file() else "This file does not exist or is not a file."
-
     def hostname(value):
         try:
             mcp_tls.canonicalize_hostname(value)
@@ -619,14 +616,23 @@ def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
                 values["email"] = _ask_text(io, "ACME contact email (optional)", default=values["email"],
                                             help_text="The certificate authority may use it. Enter alone leaves it out.")
             else:
-                values["cert"] = _ask_text(io, "Certificate file", default=values["cert"], validate=existing_file)
-                values["key"] = _ask_text(io, "Private key file", default=values["key"], validate=existing_file)
-                values["chain"] = _ask_text(io, "Chain file (optional)", default=values["chain"],
-                                            validate=lambda value: existing_file(value) if value else None)
+                from drlink_server_setup import _certificate_files
+                files = _certificate_files(io, issuer_needed=False)
+                values.update(cert=files[0], key=files[1], chain=files[2] if len(files) > 2 else "")
             mode = "auto-acme" if values["mode"] == automatic else "user-certificate"
+            about = []
+            if mode == "user-certificate":
+                from drlink_server_setup import mcp_import_lines
+                try:
+                    about = mcp_import_lines(mcp_tls.review_mcp_certificate_import(
+                        values["host"], values["cert"], values["key"], values["chain"] or None), view)
+                except McpTlsError as exc:
+                    emit("ERROR: %s. Nothing was changed. Choose the name and the files again.\n" % exc)
+                    continue
             action = _review_menu(io, WizardSession("mcp-server", values["host"], "create"), [
                 "Review MCP Server: hostname=%s, certificate=%s" % (values["host"], mode),
                 "AI clients will use: %s" % mcp_tls.mcp_url(values["host"], plane.root),
+                *about,
                 "Activating a different certificate may interrupt MCP/OAuth connections."])
             if action == "cancel":
                 emit("Cancelled. No changes were applied.\n")

@@ -248,7 +248,7 @@ class WizardDraftFidelity(unittest.TestCase):
                 self.assertNotEqual(rc, 0, text)
 
     def test_remote_review_says_when_the_rules_do_not_decide(self):
-        for state, said, effect in (("disabled", "Access is stopped", "DENY"), ("bypassed", "The Rules are bypassed", "ALLOW")):
+        for state, said, effect in (("disabled", "All remote connections are blocked", "DENY"), ("bypassed", "All connections are allowed and the access rules are ignored", "ALLOW")):
             self.plane.conn.execute("UPDATE access_policies SET mode='whitelist', enforcement=? WHERE plane='remote'", (state,))
             self.plane.conn.commit()
             rc, text = self._wizard("rule-" + state, ["ubuntu-prod", "lab", "ssh", "y", "Apply"])

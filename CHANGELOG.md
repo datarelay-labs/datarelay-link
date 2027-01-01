@@ -13,6 +13,14 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   and `set ai-access`. Each has `?`, `0` for one step back, a Review with Edit, and changes nothing before Apply. The
   one-line forms stay.
 - HTTP and HTTPS services chosen in an enrollment get a hostname, and a Port is an explicit choice. Earlier enrollments stay valid.
+- An enrollment and a new service no longer ask who may connect, and never change Remote Access. They say who reaches the new
+  service, and `set managed-host <HOST>`, "Who may connect to this host", makes a Rule for one service. `set server` has the
+  policy of the whole Server and the next step of the setup. Until now choosing "everyone" there let everyone reach the
+  services of all hosts.
+- A certificate that browsers do not trust is no longer shown as ready: the menus, the Review and `system diagnostics` say that
+  visitors get a warning. The import of a certificate asks for a chain only when the file does not hold it, and checks each file
+  when it is named.
+- AI commands on the Server itself that were never turned on are reported by `system diagnostics` as off, not as a warning.
 - Enrolling an Agent and approving an account for AI commands are two steps. A Zero-Touch enrollment ends with the state of the
   Agent and never asks; `sudo drlink system execution` on that host approves an account. Only an installation with an Enrollment
   Code at a terminal still offers it, after the installation has ended. Before, the question could stop an enrollment on

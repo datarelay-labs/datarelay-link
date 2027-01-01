@@ -126,10 +126,14 @@ def parse_proxy_url(text):
     if not host or port is None or not 1 <= port <= 65535:
         raise ProxyConfigError("Proxy URL needs a host and a port from 1 to 65535.")
     if ":" in host:
+        # A zone such as fe80::1%eth0 is any text for the library, and it ends up in a command line.
+        address, zone, name = host.partition("%")
         try:
-            ipaddress.IPv6Address(host)
+            ipaddress.IPv6Address(address)
         except ValueError:
             raise ProxyConfigError("Proxy host is invalid.") from None
+        if zone and not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", name):
+            raise ProxyConfigError("Proxy host is invalid.")
     elif not _PROXY_HOST_RE.match(host):
         raise ProxyConfigError("Proxy host is invalid.")
     return ProxyConfig(host, port, unquote(parts.username or ""), unquote(parts.password or ""))

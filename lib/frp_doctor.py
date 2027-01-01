@@ -2121,6 +2121,11 @@ def check_web_publishing(report, paths, cfg):
     except (OSError, ValueError) as exc:
         report.add('web_manager', WARN, 'changes to published hostnames wait; current ones keep working',
                    'drlink-web-manager does not answer (%s)' % exc, recovery, 'runtime')
+    report_web_outside(report, cfg)
+
+
+def report_web_outside(report, cfg):
+    """DNS, certificate and published names as visitors meet them."""
     import drlink_web_check
     try:
         found = drlink_web_check.outside(None, cfg)
@@ -2129,9 +2134,11 @@ def check_web_publishing(report, paths, cfg):
                    redact(str(exc)), '', 'runtime')
         return
     for topic, level, text, todo in found:
-        report.add('web_' + topic, WARN if level == 'problem' else PASS, {
-            'dns': 'DNS of published names', 'certificate': 'certificate for all published names',
-            'names': 'published names from outside'}[topic], redact(text), todo, 'runtime')
+        title = {'dns': 'DNS of published names', 'certificate': 'certificate for all published names',
+                 'names': 'published names from outside'}[topic]
+        # What is not ready, or ready only for visitors who accept a warning, is said in the line itself.
+        report.add('web_' + topic, {'problem': WARN, 'ok': PASS}.get(level, INFO),
+                   title if level == 'ok' else title + ': ' + redact(text), redact(text), todo, 'runtime')
 
 
 def check_agent_side_services(report, paths, facts, intent):
@@ -2538,9 +2545,11 @@ def check_egress_control(report, paths, facts, cfg, inventory=None):
         if host in ('0.0.0.0', '::', '*'):
             report.add(
                 'EGRESS_LISTEN_BIND', WARN,
-                'Internet Access listener is bound to all interfaces',
-                host,
-                INTERNET_ACCESS_LISTENER_RECOVERY,
+                'Internet Access listener answers on every network of this Server',
+                '%s:%s; only sources that an enabled Internet Access Rule allows are served, all others are refused' % (host, port),
+                'Nothing is open to other sources, but the port can be reached and tried from every network that leads to '
+                'this Server. Let a firewall admit only the networks of your hosts to TCP/%s, or limit the listener to one '
+                'address. ' % port + INTERNET_ACCESS_LISTENER_RECOVERY,
                 'runtime',
             )
         else:
@@ -4101,6 +4110,10 @@ def check_mcp_tls(report, paths):
                     severity = {'Configured': INFO, 'Disabled': WARN, 'Not ready': WARN,
                                 'Unknown': NOT_TESTED}.get(native['readiness'], NOT_TESTED)
                     consistency = native.get("profile_consistency", "UNVERIFIED")
+                    # Off, with no profile that says otherwise, is the default and a choice: not a shortcoming.
+                    off = native['readiness'] == 'Disabled' and consistency == 'NOT_CONFIGURED'
+                    if off:
+                        severity = INFO
                     if consistency in ("MISMATCH", "INVALID") or (
                             consistency == "MATCH" and native["readiness"] != "Configured"):
                         severity = FAIL
@@ -4113,7 +4126,9 @@ def check_mcp_tls(report, paths):
                                native.get("profile_reason", "Execution profile not verified"),
                                "", "Review set mcp-server; do not edit the managed drop-in manually.", "security")
                     report.add('mcp_native_executor', severity,
+                               'Off: AI commands on this Server itself are not enabled. Managed Hosts are not affected' if off else
                                native['readiness'] + ' — ' + native['reason'], '',
+                               'Nothing to do. To let AI run commands on this Server itself: set mcp-server' if off else
                                'Run sudo drlink system diagnostics without a scope to verify installation and Bridge health; review set mcp-server for optional Server execution.', 'security')
                     from drlink_v24 import misleading_permission_names, unusable_path_scopes
                     misleading = misleading_permission_names(plane)

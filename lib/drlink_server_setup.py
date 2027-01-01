@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -66,12 +67,17 @@ def _menu(plane, io, title, entries, *, lines=()) -> int:
                 _emit(io, "Back to the menu. Server settings already changed: %s." % "; ".join(changed))
             else:
                 _emit(io, "Back to the menu. That step changed nothing.")
-        except (ControlPlaneError, ValueError) as exc:
+        except (ControlPlaneError, ValueError, _certificate_error()) as exc:
             text = str(exc).strip()
             _emit(io, text if text.startswith("ERROR") else "ERROR: " + text)
         except SystemExit as exc:
             if isinstance(exc.code, str):
                 _emit(io, exc.code if exc.code.startswith("ERROR") else "ERROR: " + exc.code)
+
+
+def _certificate_error():
+    from drlink_mcp_tls import McpTlsError
+    return McpTlsError
 
 
 def _tool(plane, name, *args, capture=False) -> int:
@@ -93,24 +99,31 @@ def _tool(plane, name, *args, capture=False) -> int:
     return done.returncode
 
 
-def _file_step(io, label, *, default=None, optional=False, check=lambda path: None) -> str:
+def _file_step(io, label, *, check=lambda path: None) -> str:
     def valid(value):
-        if optional and not value:
-            return None
         return check(value) if value and Path(value).is_file() else "There is no such file on this Server."
-    return _ask_text(io, label, default="" if optional and default is None else default, validate=valid,
+    return _ask_text(io, label, validate=valid,
                      help_text="A path on this Server, such as /root/ca.pem.")
 
 
 # -- Server names and web publishing ---------------------------------------
-def _dns_name(value, *, clear=False):
+WILDCARD_MENU = "Certificates, then Wildcard certificate (sudo drlink system certificate)"
+WEB_PORTS = ["Ports that have to reach this Server from outside:",
+             "  HTTPS names                          : TCP/443",
+             "  HTTP names                           : TCP/80, when nothing else on this Server uses it",
+             "  Certificate of a single name         : TCP/80 (the authority checks the name there, HTTP-01)",
+             "  Wildcard certificate by DNS provider : none (checked in DNS, DNS-01)"]
+
+
+def _dns_name(value, *, clear=False, label="Public hostname"):
     from frp_hostname import normalize_public_hostname
     if clear and value.casefold() == "none":
         return None
     try:
         return None if normalize_public_hostname(value) else "Enter a DNS name such as drlink.example.com."
     except ValueError as exc:
-        return str(exc)
+        # The rule is the same for every DNS name of this Server; its text names one of them.
+        return str(exc).replace("public hostname", label, 1)
 
 
 def publishing_state(plane) -> dict:
@@ -133,9 +146,12 @@ def _outside_lines(plane, state) -> list:
     for topic, level, text, todo in found:
         if topic != "names":
             lines.append("%-12s: %s" % ({"dns": "DNS"}.get(topic, topic.capitalize()), text))
+            if topic == "certificate" and todo:
+                todo = ("obtain one that is renewed automatically and that browsers trust: " if level != "ok" else
+                        "one that is renewed automatically: ") + WILDCARD_MENU
             if todo:
                 lines.append("%-12s: %s" % ("To do" if level != "ok" else "Note", todo))
-    return lines
+    return lines + ["DNS says where a name leads; the certificate says whether visitors can trust the answer. Both are needed."]
 
 
 def _set_server(plane, io, key, value, *, quiet=False) -> None:
@@ -146,7 +162,7 @@ def _set_server(plane, io, key, value, *, quiet=False) -> None:
 
 def _ask_domain(io, present):
     return _ask_text(io, "Publication domain%s" % (" (none removes it)" if present else ""), default=present or None,
-                     validate=lambda text: _dns_name(text, clear=bool(present)),
+                     validate=lambda text: _dns_name(text, clear=bool(present), label="Publication domain"),
                      help_text="Automatic names go below it: test01-https.<domain>. One DNS record *.<domain> covers all of them.")
 
 
@@ -163,7 +179,9 @@ def _publishing_switch_step(plane, io):
         if _ask_yes_no(io, "Turn web publishing off? Every published hostname stops answering; the settings stay", default=False):
             _set_server(plane, io, "web-publishing", "disabled")
         return
-    _emit(io, "Published hostnames are served on TCP/443, and on TCP/80 when it is free. Existing addresses stay.")
+    for line in WEB_PORTS:
+        _emit(io, line)
+    _emit(io, "Existing addresses stay.")
     if _ask_yes_no(io, "Turn web publishing on?", default=True):
         _set_server(plane, io, "web-publishing", "enabled")
 
@@ -172,7 +190,7 @@ def _hostname_step(key, label, field, help_text):
     def run(plane, io):
         present = str(_config(plane).get(field) or "")
         value = _ask_text(io, "%s%s" % (label, " (none removes it)" if present else ""), default=present or None,
-                          validate=lambda text: _dns_name(text, clear=bool(present)), help_text=help_text)
+                          validate=lambda text: _dns_name(text, clear=bool(present), label=label), help_text=help_text)
         if value != present:
             _set_server(plane, io, key, "--unset" if value.casefold() == "none" else value)
     return run
@@ -201,7 +219,7 @@ def prepare_publishing(plane, io) -> None:
     if not before["domain"]:
         _emit(io, "  Publication domain : %s" % domain)
     if not before["enabled"]:
-        _emit(io, "  Web publishing     : on; published hostnames are served on TCP/443, and on TCP/80 when it is free")
+        _emit(io, "  Web publishing     : on; HTTPS names are served on TCP/443, HTTP names on TCP/80 when it is free")
     if not _ask_yes_no(io, "Apply them now?", default=True):
         raise WizardCancelled()
     if not before["domain"]:
@@ -218,15 +236,69 @@ def prepare_publishing(plane, io) -> None:
         _emit(io, "Server settings already changed before this Review: %s." % "; ".join(changed))
 
 
+def _next_setting(plane, state) -> str:
+    """The one step that comes next on the way to published web names; they are optional."""
+    import drlink_mcp_tls as tls
+    try:
+        return _next_setting_of(plane, state)
+    except (tls.McpTlsError, OSError, ValueError):
+        return "Certificates: the stored certificates cannot be read (see Web certificate above)"
+
+
+def _next_setting_of(plane, state) -> str:
+    import drlink_mcp_tls as tls
+    if not state["domain"]:
+        return "Publication domain, for web services with a name of their own. Hosts with SSH, RDP or AI only need none"
+    if not state["enabled"]:
+        return "Web publishing on or off"
+    stored = tls.wildcard_status(plane.root).get("certificate") or {}
+    if stored.get("state") != "STAGED" and not any(r["state"] == "STAGED" for r in _records(plane)):
+        return "Check DNS and certificates, then Certificates: HTTPS names need a certificate before they answer"
+    if stored.get("state") == "STAGED" and tls.remote_service_trust_problem(plane.root, stored["scope_id"]):
+        return "Certificates, then Wildcard certificate, when visitors use ordinary browsers: the one in use is not trusted by them"
+    if _nobody_may_connect(plane):
+        return "enroll hosts (sudo drlink set enrollment zero-touch); then say who may connect, for each host or under Remote Access"
+    return "nothing; enroll hosts with sudo drlink set enrollment zero-touch"
+
+
+def _web_certificate_line(plane) -> str:
+    """The certificate that visitors of published names get now, and whether browsers trust it."""
+    import drlink_mcp_tls as tls
+    try:
+        return _web_certificate_text(plane)
+    except (tls.McpTlsError, OSError, ValueError) as exc:
+        return "CANNOT BE READ: %s. Look at: sudo drlink system diagnostics" % exc
+
+
+def _web_certificate_text(plane) -> str:
+    import drlink_mcp_tls as tls
+    view = tls.wildcard_status(plane.root)
+    stored = view.get("certificate") or {}
+    if stored.get("state") == "STAGED":
+        return "%s, %s; %s" % (view["name"], view["detail"], "a test certificate" if view["state"] == "STAGING" else
+                               tls.trust_text(tls.remote_service_trust_problem(plane.root, stored["scope_id"])))
+    records = _records(plane)
+    single, damaged = [r for r in records if r["state"] == "STAGED"], sum(r["state"] == "INVALID" for r in records)
+    broken = "; %d stored certificate(s) DAMAGED, import them again" % damaged if damaged else ""
+    if single:
+        warned = sum(bool(tls.remote_service_trust_problem(plane.root, r["scope_id"])) for r in single)
+        return "%d for single names%s; none for all names%s" % (
+            len(single), ", browsers show a warning for %d of them" % warned if warned else ", browsers trust them", broken)
+    return "none yet%s%s" % ("; %s" % view["detail"] if view.get("provider") else "", broken)
+
+
 def run_server_settings_wizard(plane, io=None) -> int:
     def lines():
         state = publishing_state(plane)
         config = state["config"]
-        return ["Server names and web publishing", "===============================",
+        return ["Server settings", "===============",
                 "Public hostname    : %s" % (config.get("public_hostname") or "not set; addresses show %s" % (config.get("public_ip") or config.get("public_host") or "-")),
-                "Bootstrap hostname : %s" % (config.get("bootstrap_hostname") or "not set; the public hostname or the enrollment address is used"),
                 "Publication domain : %s" % (state["domain"] or "not set; web services cannot get automatic names"),
-                "Web publishing     : %s" % ("on" if state["enabled"] else "off"), "", *CERTIFICATE_ROLES]
+                "Web publishing     : %s" % ("on" if state["enabled"] else "off"),
+                "Web certificate    : %s" % _web_certificate_line(plane),
+                "Remote Access      : %s" % _who_line(plane),
+                *(["Bootstrap hostname : %s" % config["bootstrap_hostname"]] if config.get("bootstrap_hostname") else []),
+                "", "Next: %s" % _next_setting(plane, state)]
 
     def step(function):
         return lambda io: function(plane, io)
@@ -235,10 +307,40 @@ def run_server_settings_wizard(plane, io=None) -> int:
         for line in _outside_lines(plane, publishing_state(plane)) or ["Set the publication domain first."]:
             _emit(io, line)
     return rewindable(io or wizard._io(), lambda io: _menu(plane, io, "Server settings", [
-        ("Public hostname", step(_public_name)), ("Bootstrap hostname", step(_bootstrap_name)),
-        ("Publication domain", step(_domain_step)), ("Web publishing on or off", step(_publishing_switch_step)),
+        ("Public hostname", step(_public_name)), ("Publication domain", step(_domain_step)),
+        ("Web publishing on or off", step(_publishing_switch_step)),
         ("Check DNS and certificates", check),
-        ("Certificates", lambda io: run_certificate_wizard(plane, io))], lines=lines))
+        ("Certificates", lambda io: run_certificate_wizard(plane, io)),
+        ("Remote Access: who may connect, for the whole Server", lambda io: _remote_access_menu(plane, io)),
+        ("Bootstrap hostname (only when enrollment uses another name)", step(_bootstrap_name))], lines=lines))
+
+
+def _remote_access_menu(plane, io) -> int:
+    """The policy of the whole Server, apart from any enrollment."""
+    from drlink_v24_cli import handle_set
+
+    def lines():
+        policy = v24.get_access_policy(plane, "remote")
+        rules = plane.conn.execute("SELECT COUNT(*) FROM policy_rules WHERE plane='remote'").fetchone()[0]
+        return ["Remote Access: who may connect to the Remote Services of all Managed Hosts",
+                "  Now   : %s" % _who_line(plane),
+                "  Rules : %d, mode %s" % (rules, str(policy["mode"] or "not set").upper())]
+
+    def entries():
+        state = str(v24.get_access_policy(plane, "remote")["enforcement"] or "enabled").lower()
+
+        def change(*words):
+            def run(io):
+                settle(io)
+                handle_set(plane, ["remote-access", *words])
+            return run
+        return [(label, run) for label, run, now in (
+            ("Apply access rules", change("enabled") if state == "disabled" else change("enforcement", "enforce"), "enabled"),
+            ("Allow all connections (ignore Remote Access rules)", change("enforcement", "bypass"), "bypassed"),
+            ("Block all remote connections", change("disabled"), "disabled")) if now != state] + [
+            ("Add or change an access rule", lambda io: wizard.run_access_rule_wizard(
+                plane, "remote-access", wizard._name_step(plane, io, "remote-access"), io=io))]
+    return _menu(plane, io, "Remote Access", entries, lines=lines)
 
 
 # -- certificates -----------------------------------------------------------
@@ -266,6 +368,80 @@ def _pick_record(plane, io, title, usable):
     return records[_ask_choice(io, title, list(records))]
 
 
+CHAIN_LABEL = "Intermediate CA chain (optional; press Enter if already included in the certificate file)"
+
+
+def _certificate_files(io, *, issuer_needed) -> list:
+    """Certificate, key and, only when the first file does not hold it, the chain. Each file is checked when it is named."""
+    import drlink_mcp_tls as tls
+    facts = {}
+
+    def certificate(path):
+        facts.clear()
+        try:
+            facts.update(tls.certificate_file_facts(path, strict=issuer_needed))
+        except tls.McpTlsError as exc:
+            return "This file cannot be used: %s." % exc
+        if facts["ca"] and (issuer_needed or not facts["self_signed"] or facts["count"] > 1):
+            return "The first certificate in this file is a CA (%s). The certificate of the server has to come first, then the CAs." % (
+                facts["subject_cn"] or facts["issuer"])
+        if facts["expired"] or facts["not_yet_valid"]:
+            return "This certificate is %s (valid from %s until %s)." % (
+                "expired" if facts["expired"] else "not valid yet", facts["not_before"], facts["not_after"])
+        return "This file cannot be used: %s." % facts["chain_problem"] if facts["chain_problem"] else None
+
+    def private_key(path):
+        try:
+            tls._validate_key_material(tls._pem_first_cert(Path(files[0]).read_bytes()),
+                                       tls._read_remote_service_material(path, secret=True))
+        except tls.McpTlsError as exc:
+            return "This file cannot be used: %s." % exc
+        return None
+    files = [_file_step(io, "Certificate file (PEM or fullchain.pem)", check=certificate)]
+    files.append(_file_step(io, "Private key file (PEM)", check=private_key))
+    if facts["count"] > 1:
+        _emit(io, "The certificate file holds its intermediate CA chain already (%d certificates). No other file is needed." % facts["count"])
+        return files
+    if facts["self_signed"]:
+        return files
+
+    def chain(path):
+        if not path:
+            return ("The certificate file holds only the certificate itself. Enter the file with the CA that signed it: %s" % facts["issuer"]
+                    if issuer_needed else None)
+        if not Path(path).is_file():
+            return "There is no such file on this Server."
+        try:
+            if issuer_needed:
+                tls.review_certificate_import(*files, path)
+                return None
+            found = tls._pem_certificates(tls._read_remote_service_material(path))
+            leaf = tls._pem_first_cert(Path(files[0]).read_bytes())
+            problem = "there is no certificate in it" if not found else tls.served_chain_problem(
+                found if found[0].split() == leaf.split() else [leaf, *found])
+        except tls.McpTlsError as exc:
+            problem = exc
+        return None if not problem else "This file does not fit: %s. It has to start with the CA that signed the certificate (%s)." % (
+            problem, facts["issuer"])
+    found = _ask_text(io, CHAIN_LABEL, default="", validate=chain,
+                      help_text="The CA certificates between yours and the root, as one PEM file. A fullchain.pem holds them already.")
+    return files + ([found] if found else [])
+
+
+def mcp_import_lines(review, present) -> list:
+    """What an MCP certificate from files is, beside the one in use. Claude and ChatGPT trust what browsers trust."""
+    import drlink_mcp_tls as tls
+    lines = ["Names       : %s" % ", ".join(review["names"]),
+             "Issued by   : %s, valid until %s, %d certificate(s) in the chain" % (review["issuer"], review["not_after"], review["certificates"]),
+             "AI clients  : %s" % tls.trust_text(review["trust_problem"])]
+    if present.get("active_cert_path"):
+        problem = tls.public_trust_problem(b"".join(tls._pem_certificates(Path(present["active_cert_path"]).read_bytes())))
+        lines.append("In use now  : issued by %s, until %s; %s" % (present["issuer"], present["expires"], tls.trust_text(problem)))
+        if review["trust_problem"] and not problem:
+            lines.append("Attention   : the certificate in use is trusted publicly. Claude and ChatGPT refuse the new one.")
+    return lines
+
+
 def _mcp_certificate_menu(plane, io):
     import drlink_mcp_tls as tls
     tls.require_public_frontend(plane.root)
@@ -284,10 +460,14 @@ def _mcp_certificate_menu(plane, io):
                 ("Name and settings", lambda io: wizard.run_mcp_server_setup(plane))]
 
     def import_files(io):
-        words = [_file_step(io, "Certificate file"), _file_step(io, "Private key file")]
-        chain = _file_step(io, "Chain file (Enter for none)", optional=True)
+        words = _certificate_files(io, issuer_needed=False)
+        present = tls.status_view(plane, plane.root)
+        review = tls.review_mcp_certificate_import(present["hostname"], *words)
+        _emit(io, "")
+        for line in mcp_import_lines(review, present):
+            _emit(io, line)
         if _ask_yes_no(io, "Use this certificate for AI connections now? They may be interrupted for a moment", default=False):
-            _certificate_command(plane, io, "import", *words, *([chain] if chain else []))
+            _certificate_command(plane, io, "import", *words)
     return _menu(plane, io, "MCP Server certificate", entries, lines=lines)
 
 
@@ -303,7 +483,8 @@ def _wildcard_menu(plane, io):
         _ask_choice(io, "DNS provider of the domain", ["Cloudflare"], default="Cloudflare")
         real, test = "A certificate that browsers trust", "A test certificate (staging; browsers do not trust it)"
         choice = _ask_choice(io, "Kind of certificate", [real, test], default=real)
-        _emit(io, "Next the API token is asked for. It is not shown, and it goes into a protected file of this Server only.")
+        _emit(io, "The Cloudflare API token needs two permissions, for this zone only: Zone > Zone > Read and Zone > DNS > Edit.")
+        _emit(io, "It is not shown while you enter it, and it goes into a protected file of this Server only. TCP/80 is not needed.")
         _certificate_command(plane, io, "remote-service", "wildcard", "set", "cloudflare", *(["staging"] if choice == test else []))
 
     def entries():
@@ -320,16 +501,40 @@ def _wildcard_menu(plane, io):
         view = tls.wildcard_status(plane.root)
         return ["Wildcard certificate: one for all names below the publication domain",
                 "  For    : %s" % (view["name"] or "no publication domain is set"),
+                "  State  : %s" % _web_certificate_line(plane) if (view.get("certificate") or {}).get("state") == "STAGED" else
                 "  State  : %s" % view["detail"]]
     return _menu(plane, io, "Wildcard certificate", entries, lines=lines)
 
 
 def _import_names(plane, io):
-    words = [_file_step(io, "Certificate file"), _file_step(io, "Private key file")]
-    chain = _file_step(io, "Chain file (Enter for none)", optional=True)
-    if not _ask_yes_no(io, "Check this certificate and serve the names in it?", default=True):
+    import drlink_mcp_tls as tls
+    words = _certificate_files(io, issuer_needed=True)
+    try:
+        review = tls.review_certificate_import(*words)
+    except tls.McpTlsError as exc:
+        raise ControlPlaneError("%s. Nothing was stored; the certificates in use stay." % exc) from exc
+    _emit(io, "")
+    _emit(io, "Names       : %s" % ", ".join(review["names"]))
+    _emit(io, "Issued by   : %s, valid until %s, %d certificate(s) in the chain" % (review["issuer"], review["not_after"], review["certificates"]))
+    _emit(io, "Visitors    : %s" % tls.trust_text(review["trust_problem"]))
+    worse, seen = False, set()
+    for name in review["names"]:
+        try:
+            record = tls._select_remote_service_certificate_from_records(
+                "drlink-cert-check" + name[1:] if name.startswith("*.") else name, _records(plane))
+        except tls.McpTlsError as exc:
+            _emit(io, "In use now  : %s: %s" % (name, exc))
+            continue
+        if record and record["scope_id"] not in seen:
+            seen.add(record["scope_id"])
+            problem = tls.remote_service_trust_problem(plane.root, record["scope_id"])
+            _emit(io, "In use now  : %s; %s" % (_certificate_line(record), tls.trust_text(problem)))
+            worse = worse or bool(review["trust_problem"]) and not problem
+    if worse:
+        _emit(io, "Attention   : browsers trust the certificate in use. With the new one they show a warning.")
+    if not _ask_yes_no(io, "Serve these names with this certificate?", default=not worse):
         raise WizardCancelled()
-    _certificate_command(plane, io, "remote-service", "import", *words, *([chain] if chain else []))
+    _certificate_command(plane, io, "remote-service", "import", *words)
 
 
 def _names_menu(plane, io):
@@ -466,7 +671,8 @@ def _trust_menu(plane, io):
     def lines():
         import drlink_mcp_tls as tls
         shown = ["Origin Trust: the CA that this Server checks an HTTPS application of a host with.",
-                 "Store it here once. New HTTPS services use it, from an enrollment as well as from a Managed Host."]
+                 "Store it here once. New HTTPS services use it, from an enrollment as well as from a Managed Host. Services that",
+                 "exist keep their own setting. One service can have another CA or name, or pass TLS through: change that service."]
         try:
             present, names = _new_service_trust(plane), tls.origin_trust_settings(plane.root)["names"]
         except (ControlPlaneError, tls.McpTlsError) as exc:
@@ -478,36 +684,47 @@ def _trust_menu(plane, io):
     return _menu(plane, io, "Origin Trust", entries, lines=lines)
 
 
-CERTIFICATE_ROLES = [
-    "Three certificates with different roles, all managed on this Server:",
-    "  Server certificate : what visitors of published names and AI clients see.",
-    "  Enrollment trust   : how a Managed Host recognizes this Server. The enrollment sets it up; there is nothing to install on a host.",
-    "  Origin Trust       : the CA of your own HTTPS applications behind the Managed Hosts. Stored once, used for every new service."]
+def _certificate_overview(plane) -> list:
+    """Each use of a certificate, and what is in use for it now. They are uses, not files that all have to exist."""
+    import drlink_mcp_tls as tls
+    try:
+        view = tls.status_view(plane, plane.root)
+        mcp = ("%s: %s" % (view["hostname"], str(view["certificate"]).lower()) if view["hostname"] != "Not configured" else
+               "not set up; needed only for AI clients")
+        if view["active_cert_path"]:
+            mcp += "; " + tls.trust_text(tls.public_trust_problem(b"".join(
+                tls._pem_certificates(Path(view["active_cert_path"]).read_bytes()))))
+        elif view["hostname"] != "Not configured" and view["last_failure_class"]:
+            mcp += "; last failure %s" % view["last_failure_class"]
+    except (tls.McpTlsError, OSError, ValueError) as exc:
+        mcp = str(exc)
+    try:
+        trusts = _trusts(plane)
+    except (tls.McpTlsError, OSError) as exc:
+        trusts = ["CANNOT BE READ: %s" % exc]
+    return ["What certificates are used for, and what is in use now:",
+            "  Published web names : %s" % _web_certificate_line(plane),
+            "  AI connections (MCP): %s" % mcp,
+            "  Agent connections   : a CA of this Server, set up by each enrollment; nothing to do here",
+            "  HTTPS applications  : %s" % (
+                "checked with Origin Trust %s" % ", ".join(trusts) if trusts else
+                "no Origin Trust stored; needed only for your own applications that answer with HTTPS"),
+            "An Agent knows this Server by that CA once it is enrolled. The first download of the one-line command (curl -k) is not checked."]
 
 
 def run_certificate_wizard(plane, io=None) -> int:
-    import drlink_mcp_tls as tls
     if v24.detect_cli_role(plane.root) != "server":
         raise ControlPlaneError("Certificates are managed on the DRLink Server.")
 
     def lines():
-        try:
-            mcp = tls.status_view(plane, plane.root)
-            mcp = "%s, %s" % (mcp.get("certificate") or "-", mcp.get("url") or "no name set")
-        except (tls.McpTlsError, OSError, ValueError) as exc:
-            mcp = str(exc)
-        wildcard = tls.wildcard_status(plane.root)
-        return ["Certificates", "============", *CERTIFICATE_ROLES, "", "MCP Server           : %s" % mcp,
-                "Wildcard             : %s: %s" % (wildcard["name"] or "no publication domain", wildcard["detail"]),
-                "Published names      : %d certificate(s)" % len(_records(plane)),
-                "Origin Trust         : %s" % (", ".join(_trusts(plane)) or "none")]
+        return ["Certificates", "============", *_certificate_overview(plane)]
     return rewindable(io or wizard._io(), lambda io: _menu(plane, io, "Which certificates?", [
-        ("MCP Server certificate (AI connections)", lambda io: _mcp_certificate_menu(plane, io)),
         ("Wildcard certificate (all published names)", lambda io: _wildcard_menu(plane, io)),
         ("Certificates of single published names", lambda io: _names_menu(plane, io)),
+        ("MCP Server certificate (AI connections)", lambda io: _mcp_certificate_menu(plane, io)),
         ("Origin Trust (CA of an HTTPS application on a host)", lambda io: _trust_menu(plane, io)),
         ("Check DNS and certificates now", lambda io: [_emit(io, line) for line in _outside_lines(plane, publishing_state(plane))
-                                                        or ["Set the publication domain first: sudo drlink set server"]])], lines=lines))
+                                                        or ["Set the publication domain first, in the menu Server settings (sudo drlink set server)."]])], lines=lines))
 
 
 # -- one service, for an enrollment and for a Managed Host -----------------
@@ -805,19 +1022,41 @@ def _web_readiness(plane, io, web) -> str:
     return "port"
 
 
+BY_NAME, BY_PORT = "DNS name (recommended for web services)", "Public TCP port of this Server"
+
+
 def _publication_step(plane, io, service, chosen) -> None:
-    name, port = "By hostname (recommended for web services)", "On a Port of this Server"
-    service["publication"] = "fqdn" if _ask_choice(io, "Publish %s" % service["name"], [name, port],
-        default=name if service["publication"] == "fqdn" else port) == name else "port"
+    service["publication"] = "fqdn" if _ask_choice(io, "Publication method of %s" % service["name"], [BY_NAME, BY_PORT],
+        default=BY_NAME if service["publication"] == "fqdn" else BY_PORT) == BY_NAME else "port"
     _web_readiness_step(plane, io, [service], chosen)
+
+
+def _origin_text(service) -> str:
+    if service.get("tls_mode") == "passthrough":
+        return "TLS passes through; visitors get the certificate of the application"
+    return "checked with CA %s, name %s" % (service["origin_trust_ref"], service.get("origin_tls_name") or "the public DNS name") if (
+        service.get("origin_trust_ref")) else "not set; the name does not answer until it is"
 
 
 def _service_change_step(plane, io, draft, service, chosen) -> None:
     other = {s["name"] for s in draft["services"] if s is not service}
-    web = "application" in service
-    fields = ["Name", "Port on the host", "Where it runs"] + (["Hostname or Port", "Hostname", "Public address starts with",
-              "Certificate of the application"] if web else [])
-    field = _ask_choice(io, "Change %s" % service["name"], fields)
+    method, name = "Publication method (DNS name or public TCP port)", "Public DNS name"
+    scheme, origin = "Public URL scheme (HTTP or HTTPS)", "Origin TLS certificate verification"
+    present = {"Name": service["name"], "Port on the host": str(service["local_port"]),
+               "Where it runs": "the enrolled host itself" if service["local_ip"] == LOOPBACK else service["local_ip"]}
+    if "application" in service:
+        present[method] = "DNS name" if service["publication"] == "fqdn" else "public TCP port"
+        if service["publication"] == "fqdn":
+            asked = service.get("asked_hostname") or "auto"
+            present.update({name: "automatic" if asked == "auto" else asked, scheme: service["public_scheme"].upper()})
+            if service["application"] == "https":
+                present[origin] = _origin_text(service)
+            else:
+                _emit(io, "%s is an HTTP application, so there is no application certificate to check." % service["name"])
+        else:
+            _emit(io, "With a public TCP port the Server passes the connection on as it is. A DNS name, the URL scheme and certificates "
+                      "can be set after the publication method is changed to a DNS name.")
+    field = _ask_choice(io, "Change %s" % service["name"], list(present), present=present)
     if field == "Name":
         service["name"] = _service_name_step(io, "Service name", service["name"], other)
     elif field == "Port on the host":
@@ -829,17 +1068,17 @@ def _service_change_step(plane, io, draft, service, chosen) -> None:
             service["local_ip"] = LOOPBACK
         else:
             service["local_ip"] = _target_address_step(io)
-    elif field == "Hostname or Port":
+    elif field == method:
         _publication_step(plane, io, service, chosen)
-    elif field == "Hostname":
-        service["asked_hostname"], service["publication"] = _hostname_value_step(plane, io, service), "fqdn"
-    elif field == "Public address starts with":
-        service["public_scheme"] = "https" if _ask_choice(io, "Public address starts with", ["https://", "http://"],
+        if service["publication"] == "fqdn" and not service.get("origin_trust_ref") and service.get("tls_mode") != "passthrough":
+            origin_step(plane, io, service)
+    elif field == name:
+        service["asked_hostname"] = _hostname_value_step(plane, io, service)
+    elif field == scheme:
+        service["public_scheme"] = "https" if _ask_choice(io, "Public URL scheme: visitors open the name with", ["https://", "http://"],
             default=service["public_scheme"] + "://") == "https://" else "http"
         service["tls_mode"] = ("server" if service["tls_mode"] != "passthrough" else "passthrough") if service["public_scheme"] == "https" else None
     else:
-        if service["application"] != "https":
-            _emit(io, "An HTTP application has no certificate. Visitors get the one of this Server.")
         origin_step(plane, io, service, ask=True)
 
 
@@ -861,8 +1100,7 @@ def _enrollment_edit_step(plane, io, draft, enrollment) -> None:
     for hostname in [s.get("asked_hostname") for s in services.values()]:
         for entry in _held_by(plane, enrollment, draft, hostname):
             held["Cancel the unused command that holds %s (%s)" % (entry["hostnames"][0], entry["label"] or entry["shown"])] = entry
-    fields = ["Managed Host name", "Description", "Customer proxy", "How long the command is valid", "Add a service"] + list(held) + (
-        ["Who may connect"] if draft["services"] and _nobody_may_connect(plane) else []) + list(services)
+    fields = ["Managed Host name", "Description", "Customer proxy", "How long the command is valid", "Add a service"] + list(held) + list(services)
     field = _ask_choice(io, "Change which value?", fields)
     if field == "Managed Host name":
         draft["name"] = _host_name_step(io, draft["name"])
@@ -876,8 +1114,6 @@ def _enrollment_edit_step(plane, io, draft, enrollment) -> None:
         draft["proxy"] = _proxy_step(io, draft["proxy"])
     elif field == "How long the command is valid":
         draft["ttl"] = _lifetime_step(io, draft["ttl"])
-    elif field == "Who may connect":
-        draft["everyone"] = _who_step(plane, io, draft.get("everyone"))
     elif field == "Add a service":
         service = _new_service(io, _ask_choice(io, "Kind of service", _kinds(draft)), {s["name"] for s in draft["services"]})
         _web_readiness_step(plane, io, [service], chosen)
@@ -914,6 +1150,17 @@ def _covering_certificate(plane, hostname) -> str:
     return "" if found else "no certificate on this Server covers this name yet"
 
 
+def certificate_readiness(plane, hostname) -> tuple:
+    """(text, something is to do) about the certificate of one name, the same in every Review."""
+    import drlink_mcp_tls as tls
+    missing = _covering_certificate(plane, hostname)
+    if missing:
+        return "NOT READY: %s" % missing, True
+    found = tls._select_remote_service_certificate_from_records(hostname, _records(plane))
+    problem = tls.remote_service_trust_problem(plane.root, found["scope_id"])
+    return ("covers this name, but " if problem else "ready; ") + tls.trust_text(problem), bool(problem)
+
+
 def web_lines(plane, service, answer, state) -> list:
     """Address and readiness of one web service, for a Review."""
     if answer.get("error"):
@@ -925,10 +1172,10 @@ def web_lines(plane, service, answer, state) -> list:
     if dns.get("advice"):
         lines.append("    To do       : %s" % dns["advice"])
     if service["public_scheme"] == "https" and service.get("tls_mode") != "passthrough":
-        missing = _covering_certificate(plane, answer["hostname"])
-        lines.append("    Certificate : %s" % ("ready" if not missing else "NOT READY: %s" % missing))
-        if missing:
-            lines.append("    To do       : sudo drlink system certificate")
+        text, todo = certificate_readiness(plane, answer["hostname"])
+        lines.append("    Certificate : %s" % text)
+        if todo:
+            lines.append("    To do       : obtain a certificate that browsers trust: %s" % WILDCARD_MENU)
     if service["application"] == "https":
         lines.append("    Application : %s" % (
             "TLS is passed through; visitors get its own certificate" if service.get("tls_mode") == "passthrough" else
@@ -937,7 +1184,7 @@ def web_lines(plane, service, answer, state) -> list:
     if not state["enabled"]:
         lines.append("    Not served  : web publishing is off. To do: sudo drlink set server")
     elif service["public_scheme"] == "http" and not _serves_http(plane):
-        lines.append("    Not served  : TCP/80 of this Server is used by something else. Edit: Public address starts with https://")
+        lines.append("    Not served  : TCP/80 of this Server is used by something else. Edit: Public URL scheme, https://")
     return lines
 
 
@@ -970,11 +1217,11 @@ def _enrollment_review(plane, enrollment, draft) -> list:
         else:
             lines += ["    Address     : %s" % _connect_example(plane, service),
                       "                  The Server assigns the port when the host enrolls, and it stays."]
-    return lines + ([""] + _who_lines(plane, draft.get("everyone")) if draft["services"] else [])
+    return lines + ([""] + _who_lines(plane) if draft["services"] else [])
 
 
-NAMED, EVERYONE = "Only sources that an Access Rule allows", "Everyone who reaches the address"
-ACCESS_MENU = "sudo drlink set remote-access"
+ACCESS_MENU = "sudo drlink set server, then Remote Access"
+HOST_ACCESS = "Who may connect to this host"
 
 
 def _nobody_may_connect(plane) -> bool:
@@ -982,50 +1229,104 @@ def _nobody_may_connect(plane) -> bool:
     return policy["mode"] is None and str(policy["enforcement"]).lower() == "enabled"
 
 
-def _who_step(plane, io, everyone=False):
-    """True for everyone. Asked only while Remote Access has no policy, so that no answer can undo an existing one."""
-    if not _nobody_may_connect(plane):
-        return False
-    _emit(io, "")
-    _emit(io, "This decides for all Remote Services of this Server, not only for this host.")
-    _emit(io, "You can change it at any time in the Remote Access menu: %s" % ACCESS_MENU)
-    return _ask_choice(io, "Who may connect to Remote Services?", [NAMED, EVERYONE],
-                       default=EVERYONE if everyone else NAMED) == EVERYONE
-
-
-def _who_line(plane, everyone=False) -> str:
+def _who_line(plane) -> str:
+    """Who reaches Remote Services now, for the whole Server."""
     policy = v24.get_access_policy(plane, "remote")
     state = str(policy["enforcement"]).lower()
     if state == "disabled":
-        return "nobody; Remote Access is stopped. To start it: sudo drlink set remote-access enabled"
+        return "nobody; all remote connections are blocked"
     if state == "bypassed":
-        return "everyone who reaches the address; the Remote Access Rules are bypassed"
-    if policy["mode"] is not None:
-        return "as the Remote Access policy says (%s). This does not change it." % str(policy["mode"]).upper()
-    if everyone:
-        return "everyone who reaches the address, for all Remote Services of this Server"
-    return "nobody until an Access Rule allows it: sudo drlink set remote-access <RULE>"
+        return "EVERYONE who reaches an address; all connections are allowed and the access rules are ignored (bypass)"
+    if policy["mode"] is None:
+        return "nobody yet; there is no access rule"
+    if str(policy["mode"]).lower() == "blacklist":
+        return "everyone who reaches an address, except what an access rule blocks (BLACKLIST)"
+    return "only what an access rule allows; everything else is blocked (WHITELIST)"
 
 
-def _who_lines(plane, everyone=False) -> list:
-    """For a Review: who, for what, what changes with Apply and where to change it later."""
-    count = plane.conn.execute("SELECT COUNT(*) FROM published_services WHERE released=0").fetchone()[0]
-    opens = everyone and _nobody_may_connect(plane)
-    return ["Who may connect  : %s" % _who_line(plane, everyone),
-            "  Applies to     : all Remote Services of this Server (%s), not only these" % ("%d exist now" % count if count else "none exists yet"),
-            "  With Apply     : %s" % (
-                "Remote Access changes from nobody to everyone. Nothing but the login of each service protects it then" if opens else
-                "Remote Access stays as it is"),
-            "  Change it later: %s" % ACCESS_MENU]
+def _who_lines(plane, *, host=None) -> list:
+    """For the Review of something new: who will reach it. Nothing here changes the policy."""
+    policy = v24.get_access_policy(plane, "remote")
+    state, mode = str(policy["enforcement"]).lower(), str(policy["mode"] or "").lower()
+    lines = ["Who may connect  : %s" % _who_line(plane)]
+    if state == "enabled" and mode != "blacklist":
+        lines.append("  This host      : BLOCKED until an access rule allows a source%s" % (
+            "" if not mode else ". Existing rules cover it only if they name it, its group or its address"))
+    lines.append("  Policy         : stays as it is. It is for the whole Server: %s" % ACCESS_MENU)
+    if state == "enabled":
+        lines.append("  Next           : %s: sudo drlink set managed-host %s, then %s" % (
+            "after it has connected" if host is None else "after Apply", shlex.quote(host) if host else "<HOST>", HOST_ACCESS))
+    return lines
 
 
-def _open_to_everyone(plane) -> int:
-    """After the change that the Review showed; the Review was the confirmation."""
-    from drlink_v24_cli import policy_change_result
-    if not _nobody_may_connect(plane):
-        return 0  # somebody configured Remote Access in the meantime; that decides
-    v24.set_policy_enforcement(plane, "remote", "bypassed", confirm=True)
-    return policy_change_result(plane, ["remote-access"], "Remote Access was opened to everyone")
+def _service_access(plane, row) -> tuple:
+    """(what a Rule has to name, text) of one published service: who reaches it now, by the decision that the Server enforces."""
+    from drlink_runtime_policy import _destination_for_service
+    row = dict(row)
+    destination = _destination_for_service(plane, row)
+    return (row.get("destination_name") or "") if row.get("target_mode") == "routed" else destination, _who_reaches(plane, row, destination)
+
+
+def _who_reaches(plane, row, destination) -> str:
+    found = plane.compile_remote_access(destination, "tcp", row["target_port"]) if destination else {"policy": "whitelist", "sources": []}
+    now = time.time()
+    sources = [s["net"] for s in found["sources"] if s.get("until") is None or s["until"] > now]
+    shown = ", ".join(sources[:6]) + (" and %d more" % (len(sources) - 6) if len(sources) > 6 else "")
+    if found["policy"] == "open":
+        return "everyone who reaches the address; the access rules are ignored now (bypass)"
+    if found["policy"] == "blacklist":
+        return "everyone who reaches the address%s" % (", except %s" % shown if sources else "")
+    return "only %s" % shown if sources else "nobody"
+
+
+def _host_access_menu(plane, io, client) -> int:
+    """Who reaches the services of one host, and an access rule for exactly one of them."""
+    name = client["label"] or client["id"]
+
+    def lines():
+        found = ["%s: %s" % (HOST_ACCESS, name)]
+        for item in _services(plane, client):
+            found.append("  %-16s %s" % (item["name"], _service_access(plane, item["row"])[1]))
+        return found + (["  no Remote Service"] if len(found) == 1 else []) + ["Whole Server: %s" % _who_line(plane)]
+
+    def rule(io):
+        item = _pick_service(io, _services(plane, client), "Which service?")
+        row = item["row"]
+        destination = _service_access(plane, row)[0]
+        if not destination or not row["object_name"]:
+            raise ControlPlaneError("%s cannot be named in a rule now. Look at it first: Show details." % item["name"])
+        if row["target_mode"] == "routed":
+            _emit(io, "%s runs on another machine, %s. The rule is about port %s of that machine, whichever Managed Host leads there." % (
+                item["name"], destination, row["target_port"]))
+        else:
+            also = [s["name"] for s in _services(plane, client) if s["row"]["id"] != row["id"] and s["row"]["target_mode"] != "routed"
+                    and s["row"]["target_port"] == row["target_port"]]
+            if also:
+                _emit(io, "The rule is about port %s of this host, so it covers %s as well." % (row["target_port"], " and ".join(also)))
+        base = re.sub(r"[^A-Za-z0-9._-]+", "-", "%s-%s" % (name, item["name"])).strip("-.")[:56] or "rule"
+        taken = {n.casefold() for n in wizard._stored_names(plane, "remote-access")}
+        suggested, number = base, 1
+        while suggested.casefold() in taken or suggested.casefold() in v24.RESERVED_TOKENS:
+            number += 1
+            suggested = "%s-%d" % (base, number)
+
+        def valid(value):
+            try:
+                v24.validate_public_name(value)
+            except ControlPlaneError as exc:
+                return str(exc)
+            if value.casefold() in v24.RESERVED_TOKENS:
+                return "This word stands for the policy itself. Enter another name."
+            return "%s exists already. Enter another name." % value if value.casefold() in taken else None
+        chosen = _ask_text(io, "Name of the new access rule", default=suggested, validate=valid)
+        wizard.run_access_rule_wizard(plane, "remote-access", chosen, io=io, target=(destination, row["object_name"]))
+
+    def entries():
+        blacklist = str(v24.get_access_policy(plane, "remote")["mode"] or "").lower() == "blacklist"
+        return [("Block a source for one service" if blacklist else "Allow a source to connect to one service", rule)] if (
+            _services(plane, client)) else []
+    return _menu(plane, io, HOST_ACCESS, entries, lines=lines)
+
 
 def _same_application(services):
     seen = {}
@@ -1090,8 +1391,6 @@ def run_enrollment_wizard(plane, io=None) -> int:
         for service in draft["services"]:
             if service["publication"] == "fqdn":
                 origin_step(plane, io, service)
-        if draft["services"]:
-            draft["everyone"] = _who_step(plane, io)
         while True:
             lines = _enrollment_review(plane, enrollment, draft)
             action = wizard._review_menu(io, WizardSession("enrollment", draft["name"], "create"), lines)
@@ -1109,8 +1408,6 @@ def run_enrollment_wizard(plane, io=None) -> int:
                     _cancel_enrollments(plane, io, [e for e in draft["replaces"] if e["id"] in {
                         w["id"] for w in enrollment.open(label=e["label"])}])
                     code = _issue(plane, draft, answers)
-                    if code == 0 and draft.get("everyone"):
-                        code = _open_to_everyone(plane)
                     if code == 0 or not wizard.is_terminal(io):
                         return draft, code
                     _emit(io, "Nothing was issued. Edit what the error names, or Cancel.")
@@ -1140,8 +1437,15 @@ def run_enrollment_wizard(plane, io=None) -> int:
         sys.stdout.write("The earlier command for %s does not work any more. No new enrollment was issued.\n" % exc)
         return 0
     if code == 0:
-        sys.stdout.write("Next:\n  1. Run the line above on %s%s.\n  2. After it connects, run show managed-hosts, then sudo drlink show managed-host <HOST ID> remote-services.\n" % (
-            draft["name"], " in an administrator PowerShell" if draft["platform"] == "windows" else ""))
+        again = plane.conn.execute("SELECT 1 FROM clients WHERE label=? COLLATE NOCASE AND lower(status) NOT IN "
+                                   "('retired','removed','deleted')", (draft["name"],)).fetchone()
+        sys.stdout.write("Next:\n  1. Run the line above on %s%s.\n  2. After it connects, on this Server: sudo drlink set managed-host%s\n"
+                         "     It shows the address of each service%s.\n" % (
+            draft["name"], " in an administrator PowerShell" if draft["platform"] == "windows" else "",
+            "   (choose the new host; another one has the same name)" if again else " " + shlex.quote(draft["name"]),
+            ". Choose \"%s\" to allow a source; until then nobody can connect" % HOST_ACCESS if draft["services"] and str(
+                v24.get_access_policy(plane, "remote")["enforcement"]).lower() == "enabled" and str(
+                v24.get_access_policy(plane, "remote")["mode"] or "").lower() != "blacklist" else ""))
     return code
 
 
@@ -1261,21 +1565,19 @@ def _add_service(plane, io, client, chosen) -> None:
     destination = _destination_step(plane, io)
     if service["publication"] == "fqdn":
         _publication_step(plane, io, service, chosen)
-    everyone = _who_step(plane, io)
+    selector = plane.host_selector(client["id"])
     with _objects_for(plane, destination, service) as (target, name, drafts):
         if service["publication"] == "fqdn":
-            stored = wizard._reviewed_web_wizard(plane, io, service["name"], client=client, initial={
+            wizard._reviewed_web_wizard(plane, io, service["name"], client=client, initial={
                 "destination": target, "service": name, "enabled": True}, new_objects=drafts,
-                also_shown=_who_lines(plane, everyone)) == 0
-            if stored and everyone:
-                _open_to_everyone(plane)
-            _emit(io, "Who may connect: %s" % _who_line(plane))
+                also_shown=_who_lines(plane, host=selector))
+            _say_who(plane, io, client, service["name"])
             return
         action = wizard._review_menu(io, WizardSession("remote-service", service["name"], "create"), [
             "Managed Host : %s" % (client["label"] or client["id"]), "Name         : %s" % service["name"],
             "Runs         : %s, port %s" % ("on the host itself" if target == "this-host" else "on %s" % destination, service["local_port"]),
             "Address      : %s" % _connect_example(plane, service), "               The Server assigns the port, and it stays.",
-            *_who_lines(plane, everyone)])
+            *_who_lines(plane, host=selector)])
         if action == "edit":
             wizard.back(io)
         if action != "apply":
@@ -1283,10 +1585,15 @@ def _add_service(plane, io, client, chosen) -> None:
         settle(io)
         result = v24.queue_managed_remote_service(plane, client["id"], service["name"], destination=target,
                                                   service=name, enabled=True, new_objects=drafts)
-    if everyone:
-        _open_to_everyone(plane)
     _await_request(plane, io, client, result)
     _show_one(plane, io, client, service["name"])
+    _say_who(plane, io, client, service["name"])
+
+
+def _say_who(plane, io, client, name) -> None:
+    for item in _services(plane, client):
+        if item["name"].casefold() == name.casefold():
+            _emit(io, "Who may connect to %s: %s. To change it: %s, in this menu" % (name, _service_access(plane, item["row"])[1], HOST_ACCESS))
 
 
 def _pick_service(io, services, title):
@@ -1522,6 +1829,7 @@ def run_managed_host_wizard(plane, host=None, io=None) -> int:
         return _menu(plane, io, "Manage %s" % (client["label"] or client["id"]), [
             ("Add a Remote Service", lambda io: _add_service(plane, io, client, chosen)),
             ("Change a Remote Service", lambda io: _change_service(plane, io, client)),
+            (HOST_ACCESS, lambda io: _host_access_menu(plane, io, client)),
             ("Move a web service from its Port to a hostname, or finish or cancel a move", lambda io: _move_service(plane, io, client)),
             ("Delete a Remote Service", lambda io: _delete_service(plane, io, client)),
             ("Groups", lambda io: _groups_menu(plane, io, client)),

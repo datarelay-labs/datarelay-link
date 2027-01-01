@@ -724,6 +724,139 @@ def validate_remote_service_certificate(
     return meta
 
 
+_PUBLIC_TRUST: dict = {}
+
+
+class TrustUnknown(str):
+    """A reason why the trust of a certificate could not be judged. That is no statement about the certificate."""
+
+
+def public_trust_problem(fullchain_pem) -> str:
+    """Why an ordinary browser would warn about this chain as it is served; empty when it would not.
+
+    Judged by the CA list of this operating system. That a certificate is valid, fits its key and
+    covers a name says nothing about this. ``TrustUnknown`` when the check itself failed.
+    """
+    certs = _strict_remote_service_chain(fullchain_pem)
+    key = hashlib.sha256(b"".join(certs)).hexdigest()
+    now = time.monotonic()
+    known = _PUBLIC_TRUST.get(key)
+    if known and now - known[0] < 300:
+        return known[1]
+    try:
+        with tempfile.TemporaryDirectory(prefix="drlink-trust-check-") as directory:
+            leaf, rest = Path(directory) / "leaf.pem", Path(directory) / "rest.pem"
+            leaf.write_bytes(certs[0])
+            args = ["openssl", "verify", "-purpose", "sslserver"]
+            if certs[1:]:
+                rest.write_bytes(b"".join(certs[1:]))
+                args += ["-untrusted", str(rest)]
+            done = subprocess.run(args + [str(leaf)], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return TrustUnknown(exc.__class__.__name__)
+    problem = ""
+    if done.returncode:
+        found = re.search(r"error \d+ at \d+ depth lookup: *(.+)", done.stderr + done.stdout)
+        if not found:
+            return TrustUnknown("openssl verify gave no reason")
+        problem = found.group(1).strip().lower()
+    if len(_PUBLIC_TRUST) >= 256:
+        _PUBLIC_TRUST.clear()
+    _PUBLIC_TRUST[key] = (now, problem)
+    return problem
+
+
+def trust_text(problem) -> str:
+    if isinstance(problem, TrustUnknown):
+        return "whether browsers trust it could not be checked (%s)" % problem
+    if not problem:
+        return "browsers trust it, by the public CA list of this Server"
+    if "issuer" in problem or "self" in problem or "first certificate" in problem:
+        return "browsers show a warning: it is not from a public authority (%s)" % problem
+    return "browsers show a warning: %s" % problem
+
+
+def remote_service_trust_problem(root, scope) -> str:
+    """``public_trust_problem`` of the stored certificate that serves now."""
+    try:
+        record = _read_remote_service_record(_remote_service_store(root) / (scope + ".json"))
+        return public_trust_problem(record["current"]["fullchain_pem"])
+    except (McpTlsError, OSError, ValueError, KeyError, TypeError) as exc:
+        return TrustUnknown("the stored certificate cannot be read: %s" % exc)
+
+
+def _pem_certificates(blob) -> list[bytes]:
+    """Every certificate of a PEM file, also of one with text between them, as other tools write it."""
+    raw = blob.encode("utf-8") if isinstance(blob, str) else blob
+    return [cert + b"\n" for cert in re.findall(
+        rb"-----BEGIN CERTIFICATE-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----", raw)]
+
+
+def served_chain_problem(certs) -> str:
+    """Why these certificates, in this order, are no chain: each one has to be signed by the next. Empty when they are."""
+    x509, *_rest = _load_cryptography()
+    try:
+        parsed = [x509.load_pem_x509_certificate(cert) for cert in certs]
+    except ValueError:
+        return "one of the certificates cannot be read"
+    for number, (child, parent) in enumerate(zip(parsed, parsed[1:]), 2):
+        if child.issuer != parent.subject:
+            return "certificate %d in the chain is not the CA that signed the one before it" % number
+    with tempfile.TemporaryDirectory(prefix="drlink-chain-check-") as directory:
+        child, parent = Path(directory) / "child.pem", Path(directory) / "parent.pem"
+        for number, (one, signer) in enumerate(zip(certs, certs[1:]), 2):
+            child.write_bytes(one)
+            parent.write_bytes(signer)
+            try:
+                done = subprocess.run(["openssl", "verify", "-partial_chain", "-check_ss_sig", "-trusted", str(parent), str(child)],
+                                      capture_output=True, timeout=10, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return "the chain could not be checked (%s)" % exc.__class__.__name__
+            if done.returncode:
+                return "certificate %d in the chain does not verify the one before it" % number
+    return ""
+
+
+def certificate_file_facts(path, *, strict=True) -> dict:
+    """What a certificate file holds, for the questions of an import. Judges nothing about names or keys."""
+    x509, *_rest = _load_cryptography()
+    raw = _read_remote_service_material(path)
+    certs = _strict_remote_service_chain(raw) if strict else _pem_certificates(raw)
+    if not certs:
+        raise McpTlsError("there is no certificate in PEM form in it", failure_class="INVALID_CERT")
+    leaf = x509.load_pem_x509_certificate(certs[0])
+    try:
+        ca = leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+    except x509.ExtensionNotFound:
+        ca = False
+    return {**parse_cert_meta(certs[0]), "count": len(certs), "self_signed": leaf.issuer == leaf.subject, "ca": ca,
+            "chain_problem": served_chain_problem(certs)}
+
+
+def review_certificate_import(cert_path, key_path, chain_path=None) -> dict:
+    """Everything the import checks, and whether browsers will trust the result. Nothing is stored."""
+    cert, key = _read_remote_service_material(cert_path), _read_remote_service_material(key_path, secret=True)
+    chain = _read_remote_service_material(chain_path) if chain_path else None
+    _scope, names, host = _remote_service_scope(_pem_first_cert(cert))
+    meta = validate_remote_service_certificate(cert, key, hostname=host, chain_pem=chain)
+    return {"names": names, "issuer": meta["issuer"], "not_after": meta["not_after"],
+            "certificates": meta["fullchain_pem"].count(b"BEGIN CERTIFICATE"),
+            "trust_problem": public_trust_problem(meta["fullchain_pem"])}
+
+
+def review_mcp_certificate_import(hostname, cert_path, key_path, chain_path=None) -> dict:
+    """The same for the certificate of the MCP name, by the rules of that import."""
+    cert, key = _read_remote_service_material(cert_path), _read_remote_service_material(key_path, secret=True)
+    meta = validate_cert_key_pair(cert, key, hostname=hostname,
+                                  chain_pem=_read_remote_service_material(chain_path) if chain_path else None)
+    certs = _pem_certificates(meta["fullchain_pem"])
+    problem = served_chain_problem(certs)
+    if problem:
+        raise McpTlsError(problem, failure_class="INVALID_CHAIN")
+    return {"names": meta["sans"] or [meta["subject_cn"]], "issuer": meta["issuer"], "not_after": meta["not_after"],
+            "certificates": len(certs), "trust_problem": public_trust_problem(b"".join(certs))}
+
+
 def _remote_service_store(root) -> Path:
     from frp_state_paths import REMOTE_SERVICE_TLS_TREE
     return _root(root) / REMOTE_SERVICE_TLS_TREE.path
@@ -3929,6 +4062,9 @@ def import_user_certificate(
 
     try:
         meta = validate_cert_key_pair(cert_pem, key_pem, hostname=host, chain_pem=chain_pem)
+        problem = served_chain_problem(_pem_certificates(meta.get("fullchain_pem") or cert_pem))
+        if problem:
+            raise McpTlsError("the certificate chain cannot be used: %s" % problem, failure_class="INVALID_CHAIN")
     except McpTlsError as exc:
         _audit(plane, "certificate_imported", hostname=host, mode=MODE_USER_CERTIFICATE,
                result="failed", failure_class=exc.failure_class)

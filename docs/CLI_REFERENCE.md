@@ -226,8 +226,11 @@ Edit. On the command line: `show enrollments`, `unset enrollment <ID>`.
 An HTTPS service is checked with the CA that this Server keeps for new services (`system certificate`, Origin Trust). The
 Wizard asks for a CA only while none is stored, or while several are stored and none was chosen for new services.
 
-"Who may connect" is asked only while nobody may connect yet. The answer applies to all Remote Services of the Server. The
-Review shows what changes with Apply; `set remote-access` changes it at any time.
+An enrollment never changes Remote Access. The Review says who will reach the new services under the policy of now: nobody
+without a policy, with a WHITELIST only what a Rule names, everyone with a BLACKLIST or while the Rules are bypassed. After
+the host has connected, `set managed-host <HOST>`, "Who may connect to this host", makes an Access Rule for one service of
+this host. The Rule belongs to the host and not to its name. The policy of the whole Server is under `set server`,
+"Remote Access": apply access rules, allow all connections (`enforcement bypass`) or block all remote connections.
 
 **ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, or installer body in the customer command. The first download does not check the certificate of the Server (owner decision 2026-12-31); every later stage checks it. All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
 
@@ -861,13 +864,34 @@ system certificate remote-service wildcard remove
 
 `issue` obtains a certificate for one published name and `renew` replaces it; `auto-renew` keeps it renewed. `import-origin-trust` stores the CA that signs an HTTPS target, so the Server can verify that target.
 
-Three certificates have different roles, and all of them are managed on the Server:
+Certificates are used for four things. They are uses, not files that all have to exist; `system certificate` without more
+words shows what is in use for each now:
 
-| Certificate | Who sees or uses it | Where |
+| Use | Who sees it | When it is needed |
 | --- | --- | --- |
-| Server certificate (wildcard, single names, MCP Server) | visitors of published names and AI clients | `system certificate` |
-| Enrollment trust | a Managed Host, to recognize this Server; the enrollment sets it up, nothing is installed by hand | automatic |
-| Origin Trust | the Server, to check your own HTTPS application behind a Managed Host | `system certificate`, Origin Trust |
+| Published web names (wildcard or single names) | visitors of `https://<name>` | only for HTTPS names |
+| AI connections (MCP endpoint) | AI clients | only when an AI client connects |
+| Agent connections | a Managed Host, to recognize this Server | always; the enrollment sets it up, nothing is installed by hand |
+| Origin Trust | nobody outside; the Server checks your own HTTPS application with it | only for HTTPS applications behind a Managed Host |
+
+The first download of the one-line enrollment command (`curl -k`) is checked with none of them.
+
+A wildcard for `*.web.example.com` does not cover `web.example.com` or the name of the MCP endpoint. Valid and trusted are
+two things: a certificate of a private CA, or a staging certificate, is served, and browsers show a warning. The Server says
+which one it is, in the menu, in the Review of a service and in `system diagnostics`. For a certificate that browsers trust
+without a file to import, set the DNS provider: `system certificate remote-service wildcard set cloudflare`. The Cloudflare
+API token needs Zone > Zone > Read and Zone > DNS > Edit, for this zone only.
+
+| What is published or obtained | Port that has to reach the Server from outside |
+| --- | --- |
+| HTTPS names, AI connections, Agents (single-443) | TCP/443 |
+| HTTP names | TCP/80 |
+| Certificate of a single name (HTTP-01) | TCP/80 |
+| Wildcard certificate by DNS provider (DNS-01) | none |
+
+The guided import takes a certificate alone or a `fullchain.pem`. When the file holds the intermediate CA certificates
+already, no chain is asked for. Otherwise the chain file starts with the CA that signed the certificate. A file that does
+not fit, has expired or belongs to another key is refused at once, and the certificate in use stays.
 
 A CA is stored once. The Wizard keeps with it the name in the certificates that it signed (or that they carry the public
 hostname of each service), and which CA new HTTPS services use; a single stored CA is used without being chosen. This holds
@@ -879,7 +903,7 @@ The complete contract of names, verification and certificates is [CLI Master §3
 
 ### Copy-ready public connection endpoints
 
-`show managed-services`, `show managed-host <HOST> remote-services` and Python Agent Remote Service views display the public connection in its client-ready form: `ssh -p 6000 <username>@remote.isoc.ooo`, `http://remote.isoc.ooo:6001`, `https://remote.isoc.ooo:6002`, `https://xyz.remote.isoc.ooo` or `mstsc /v:remote.isoc.ooo:6004`. Replace the SSH username placeholder before running the command. Unknown or explicitly generic TCP remains host:port; unclassified legacy standard origin ports provide display-only hints, never application detection or publication defaults. A published hostname uses its public scheme, not the origin scheme, and is shown as Endpoint only when it was verified from outside. No configuration, policy, allocation or reachability status changes are made by the view. Windows Agent views use the same formats and the same states.
+`show managed-services`, `show managed-host <HOST> remote-services` and Python Agent Remote Service views display the public connection in its client-ready form: `ssh -p 6000 <username>@remote.isoc.ooo`, `http://remote.isoc.ooo:6001`, `https://remote.isoc.ooo:6002`, `https://xyz.remote.isoc.ooo` or `mstsc /v:remote.isoc.ooo:6004`. Replace the SSH username placeholder before running the command: it is an account of the target machine, which checks the login with its own accounts, keys and passwords as in a direct connection. Link neither creates nor changes them. Unknown or explicitly generic TCP remains host:port; unclassified legacy standard origin ports provide display-only hints, never application detection or publication defaults. A published hostname uses its public scheme, not the origin scheme, and is shown as Endpoint only when it was verified from outside. No configuration, policy, allocation or reachability status changes are made by the view. Windows Agent views use the same formats and the same states.
 
 ### Web services by hostname
 

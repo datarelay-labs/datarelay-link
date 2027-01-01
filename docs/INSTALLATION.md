@@ -216,8 +216,11 @@ Edit. On the command line: `show enrollments`, `unset enrollment <ID>`.
 An HTTPS service is checked with the CA that this Server keeps for new services (`system certificate`, Origin Trust). The
 Wizard asks for a CA only while none is stored, or while several are stored and none was chosen for new services.
 
-"Who may connect" is asked only while nobody may connect yet. The answer applies to all Remote Services of the Server. The
-Review shows what changes with Apply; `set remote-access` changes it at any time.
+An enrollment never changes Remote Access. The Review says who will reach the new services under the policy of now: nobody
+without a policy, with a WHITELIST only what a Rule names, everyone with a BLACKLIST or while the Rules are bypassed. After
+the host has connected, `set managed-host <HOST>`, "Who may connect to this host", makes an Access Rule for one service of
+this host. The Rule belongs to the host and not to its name. The policy of the whole Server is under `set server`,
+"Remote Access": apply access rules, allow all connections (`enforcement bypass`) or block all remote connections.
 
 The guided workflow issues a one-time enrollment/install credential.
 

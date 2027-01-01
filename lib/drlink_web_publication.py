@@ -177,7 +177,8 @@ def start_move_to_port(plane, client_id, name) -> dict:
             "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0 AND p.publication_mode='fqdn'",
             (client_id, name)).fetchone()
         if row is None or not json.loads(row["publication_intent_json"])["desired_enabled"]:
-            raise ControlPlaneError("Only an enabled Remote Service with a hostname can be moved to a Port")
+            raise ControlPlaneError("Only an enabled Remote Service with a hostname can be moved to a Port. After a move was cancelled, "
+                                    "wait until the Agent has removed the Port (show managed-services), then try again")
         if not row["destination_name"] or not row["service_name"]:
             raise ControlPlaneError("Remote Service %s has no valid destination and service" % row["name"])
         if row["id"] in opening(plane) and _pending_request(plane, row) is not None:
