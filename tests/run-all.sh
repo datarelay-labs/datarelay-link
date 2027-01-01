@@ -116,6 +116,7 @@ python3 tests/test-web-move.py
 python3 tests/test-web-names.py
 python3 tests/test-selinux-policy.py
 python3 tests/test-guided-server-setup.py
+python3 tests/test-operator-guidance-uat13.py
 python3 tests/test-guided-ai-access.py
 python3 tests/test-wildcard-certificate.py
 python3 tests/test-web-relay-dataplane.py

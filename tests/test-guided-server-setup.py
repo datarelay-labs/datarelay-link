@@ -460,6 +460,15 @@ class Enrollment(Guided):
         self.assertFalse([c for c in self.calls if c[0] == "frp-create-client" and "--one-line" in c])
 
 
+class EveryoneWhereAsked(wizard.ScriptedIO):
+    """Gives the answers in order, and "everyone" wherever a question about the whole Server appears in between."""
+    read = 0
+
+    def ask(self, prompt=""):
+        shown, self.read = "\n".join(map(str, self.out[self.read:])), len(self.out)
+        return "2" if "Who may connect to Remote Services?" in shown else super().ask(prompt)
+
+
 class WhoMayConnect(Enrollment):
     """An enrollment and a new service say who reaches them, and never change that. The policy has places of its own."""
 
@@ -484,7 +493,24 @@ class WhoMayConnect(Enrollment):
         self.assertIn("Who may connect  : nobody yet; there is no access rule", text)
         self.assertIn("This host      : BLOCKED until an access rule allows a source", text)
         self.assertIn("Policy         : stays as it is", text)
+        self.assertIn("after it has connected: sudo drlink set managed-host test01, then Who may connect to this host", text)
         self.assertIn('Choose "Who may connect to this host" to allow a source; until then nobody can connect', text)
+
+    def test_a_cancelled_review_opens_nothing_whatever_was_answered_before(self):
+        self.host()
+        before = self.state()
+        # Add, HTTPS on 8443, name, on the host itself, by hostname, the origin check; Cancel in the Review; Done
+        io = EveryoneWhereAsked(["1", "3", "8443", "", "", "", "2", "3", "9"])
+        with redirect_stdout(StringIO()):
+            setup.run_managed_host_wizard(self.plane, MACHINE, io)
+        self.assertIsNone(v24.pending_web_managed_record(self.plane, MACHINE, "https"))
+        self.assertEqual(self.state(), before, "cancelled in the Review")
+
+    def test_the_review_of_an_enrollment_says_what_becomes_of_the_policy(self):
+        io = EveryoneWhereAsked(self.START + ["1", "", "3"])
+        with redirect_stdout(StringIO()):
+            setup.run_enrollment_wizard(self.plane, io)
+        self.assertRegex("\n".join(map(str, io.out)), r"Policy +: stays as it is|With Apply +: ")
 
     def test_the_review_tells_the_truth_for_every_policy(self):
         v24.ensure_policy_mode(self.plane, "remote", "whitelist", oneshot=True)
@@ -853,6 +879,27 @@ class Names(Guided):
         self.assertIn("Web publishing on or off", seen[1])
         self.assertIn("HTTPS names need a certificate before they answer", seen[2])
 
+    def test_a_menu_names_its_own_items_and_no_long_command(self):
+        """With the real tool for the domain: what it prints is meant for the command line, where there is no menu."""
+        self.configure()
+
+        def tool(plane, name, *args, capture=False, extra=None):
+            if args[0] != "publication-domain":
+                return self.tool(plane, name, *args)  # the real one starts services of this machine
+            done = subprocess.run([sys.executable, str(ROOT / "tools" / name), *args], env={**os.environ, **(extra or {})},
+                                  capture_output=True, text=True, timeout=120)
+            print(done.stdout + done.stderr)
+            return done.returncode
+        with mock.patch.object(setup, "_tool", tool):
+            code, text = self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), ["2", DOMAIN, "3", "", "8"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("Publication domain set: " + DOMAIN, text)
+        self.assertIn("Web publishing     : on", text)
+        self.assertEqual(text.count("DNS         : *." + DOMAIN), 2, text)
+        self.assertIn("To do       : obtain one that is renewed automatically and that browsers trust: Certificates, then Wildcard certificate", text)
+        for command in ("wildcard set cloudflare", "Next: set server", "remote-service wildcard"):
+            self.assertNotIn(command, text)
+
     def test_each_port_is_named_with_what_needs_it(self):
         self.configure(publication_domain=DOMAIN)
         text = self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), ["3", "n", "8"])[1]
@@ -1099,6 +1146,7 @@ class ServiceOfADraft(Guided):
         for line in ("4) Publication method (DNS name or public TCP port)  [now: DNS name]", "5) Public DNS name  [now: automatic]",
                      "6) Public URL scheme (HTTP or HTTPS)  [now: HTTP]"):
             self.assertIn(line, text)
+        self.assertIn("Public DNS name (auto, a name such as portal", text)  # the question is called what the entry is called
         self.assertNotIn("Origin TLS certificate verification", text)
         self.assertIn("no application certificate to check", text)
 

@@ -732,11 +732,11 @@
    "tests": [
     "tests/test-guided-server-setup.py"
    ],
-   "expect": "FAIL: WhoMayConnect.test_a_new_hostname_service_opens_access_only_when_it_is_applied",
-   "note": "Cancelling the Review of a new service by hostname leaves Remote Access as it was",
+   "expect": "FAIL: WhoMayConnect.test_a_cancelled_review_opens_nothing_whatever_was_answered_before",
+   "note": "Cancelling the Review of a new service by hostname leaves Remote Access as it was, also when everyone was chosen before",
    "selectors": {
     "tests/test-guided-server-setup.py": [
-     "WhoMayConnect.test_a_new_hostname_service_opens_access_only_when_it_is_applied"
+     "WhoMayConnect.test_a_cancelled_review_opens_nothing_whatever_was_answered_before"
     ]
    }
   },
@@ -1003,11 +1003,11 @@
    "tests": [
     "tests/test-guided-server-setup.py"
    ],
-   "expect": "FAIL: WhoMayConnect.test_everyone_is_chosen_shown_and_stored_with_apply",
-   "note": "The Review shows what the answer changes",
+   "expect": "FAIL: WhoMayConnect.test_the_review_of_an_enrollment_says_what_becomes_of_the_policy",
+   "note": "The Review says what Apply does to the policy of the whole Server",
    "selectors": {
     "tests/test-guided-server-setup.py": [
-     "WhoMayConnect.test_everyone_is_chosen_shown_and_stored_with_apply"
+     "WhoMayConnect.test_the_review_of_an_enrollment_says_what_becomes_of_the_policy"
     ]
    }
   },

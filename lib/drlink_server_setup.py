@@ -80,12 +80,12 @@ def _certificate_error():
     return McpTlsError
 
 
-def _tool(plane, name, *args, capture=False) -> int:
+def _tool(plane, name, *args, capture=False, extra=None) -> int:
     """Run an installed Server tool as the one-line command does."""
     from drlink_control_cli import _server_dr_tool_path
     path = os.environ.get("FRP_CTL_BIN_DIR")
     path = Path(path) / name if path and (Path(path) / name).exists() else _server_dr_tool_path(name)
-    environment = dict(os.environ)
+    environment = {**os.environ, **(extra or {})}
     if plane.root and str(plane.root) != "/":
         environment["FRP_DEPLOY_TEST_ROOT"] = str(plane.root)
     sys.stdout.flush()
@@ -156,8 +156,13 @@ def _outside_lines(plane, state) -> list:
 
 def _set_server(plane, io, key, value, *, quiet=False) -> None:
     settle(io)
-    if _tool(plane, "frp-server-set", key, value, capture=quiet):
+    # The tool names commands for the next step; in a menu the next step is an item of that menu.
+    if _tool(plane, "frp-server-set", key, value, capture=quiet, extra={"DRLINK_GUIDED_SETUP": "1"}):
         raise ControlPlaneError("The setting was not changed.")
+    if not quiet and (key, value) != ("publication-domain", "--unset") and (
+            key == "publication-domain" or (key, value) == ("web-publishing", "enabled")):
+        for line in _outside_lines(plane, publishing_state(plane)):
+            _emit(io, line)
 
 
 def _ask_domain(io, present):
@@ -483,8 +488,7 @@ def _wildcard_menu(plane, io):
         _ask_choice(io, "DNS provider of the domain", ["Cloudflare"], default="Cloudflare")
         real, test = "A certificate that browsers trust", "A test certificate (staging; browsers do not trust it)"
         choice = _ask_choice(io, "Kind of certificate", [real, test], default=real)
-        _emit(io, "The Cloudflare API token needs two permissions, for this zone only: Zone > Zone > Read and Zone > DNS > Edit.")
-        _emit(io, "It is not shown while you enter it, and it goes into a protected file of this Server only. TCP/80 is not needed.")
+        _emit(io, "The API token is not shown while you enter it, and it goes into a protected file of this Server only. TCP/80 is not needed.")
         _certificate_command(plane, io, "remote-service", "wildcard", "set", "cloudflare", *(["staging"] if choice == test else []))
 
     def entries():
@@ -846,7 +850,7 @@ def _hostname_value_step(plane, io, service):
         return None
     asked = service.get("asked_hostname") or "auto"
     return normalize_requested_hostname(_ask_text(
-        io, "Hostname (auto, a name such as portal, or a full DNS name)", default=asked, validate=valid,
+        io, "Public DNS name (auto, a name such as portal, or a full DNS name)", default=asked, validate=valid,
         help_text="auto is <Managed Host>-<service>.%s; portal is portal.%s." % ((domain or "<publication domain>",) * 2)))
 
 
@@ -1217,7 +1221,7 @@ def _enrollment_review(plane, enrollment, draft) -> list:
         else:
             lines += ["    Address     : %s" % _connect_example(plane, service),
                       "                  The Server assigns the port when the host enrolls, and it stays."]
-    return lines + ([""] + _who_lines(plane) if draft["services"] else [])
+    return lines + ([""] + _who_lines(plane, planned="" if known else draft["name"]) if draft["services"] else [])
 
 
 ACCESS_MENU = "sudo drlink set server, then Remote Access"
@@ -1244,7 +1248,7 @@ def _who_line(plane) -> str:
     return "only what an access rule allows; everything else is blocked (WHITELIST)"
 
 
-def _who_lines(plane, *, host=None) -> list:
+def _who_lines(plane, *, host=None, planned="") -> list:
     """For the Review of something new: who will reach it. Nothing here changes the policy."""
     policy = v24.get_access_policy(plane, "remote")
     state, mode = str(policy["enforcement"]).lower(), str(policy["mode"] or "").lower()
@@ -1255,7 +1259,7 @@ def _who_lines(plane, *, host=None) -> list:
     lines.append("  Policy         : stays as it is. It is for the whole Server: %s" % ACCESS_MENU)
     if state == "enabled":
         lines.append("  Next           : %s: sudo drlink set managed-host %s, then %s" % (
-            "after it has connected" if host is None else "after Apply", shlex.quote(host) if host else "<HOST>", HOST_ACCESS))
+            "after it has connected" if host is None else "after Apply", shlex.quote(host or planned) if host or planned else "<HOST>", HOST_ACCESS))
     return lines
 
 

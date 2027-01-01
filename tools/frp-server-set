@@ -75,6 +75,10 @@ def usage():
     raise SystemExit(2)
 
 
+# Started by the guided setup, which says what DNS, certificates and the next menu item are itself.
+GUIDED = os.environ.get('DRLINK_GUIDED_SETUP') == '1'
+
+
 def set_web_publishing(argv):
     review = argv[2:] == ['--review']
     if argv[1] not in ('enabled', 'disabled') or argv[2:] and not review:
@@ -97,13 +101,18 @@ def set_web_publishing(argv):
             print('WARNING: server setting audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
     print('Web publishing %s%s.' % (argv[1], '' if result['changed'] else ' already'))
     if enabled:
-        print('HTTPS names: TCP/443 must reach this Server from outside.')
-        print('HTTP names : %s' % ('TCP/80 must reach this Server from outside. A certificate for a single name is checked there as well.'
+        if not GUIDED:
+            print('HTTPS names: TCP/443 must reach this Server from outside.')
+        if not GUIDED or not result['http']:
+            print('HTTP names : %s' % ('TCP/80 must reach this Server from outside. A certificate for a single name is checked there as well.'
                                    if result['http'] else
                                    'not served; something else on this Server uses TCP/80.'))
-        print('A wildcard certificate by DNS provider is checked in DNS and needs neither port.')
+        if not GUIDED:
+            print('A wildcard certificate by DNS provider is checked in DNS and needs neither port.')
         for problem in result['problems']:
             print('Attention: %s' % problem)
+        if GUIDED:
+            return 0
         if not result['publication_domain']:
             print('Next: set server publication-domain <FQDN>')
         else:
@@ -114,6 +123,8 @@ def set_web_publishing(argv):
 
 def _print_outside(cfg):
     """The one DNS record and the certificate that all published names need, as they are now."""
+    if GUIDED:
+        return
     root = os.environ.get('FRP_DEPLOY_TEST_ROOT', '') or None
     try:
         found = _load('drlink_web_check', 'drlink_web_check.py').outside(root, cfg)

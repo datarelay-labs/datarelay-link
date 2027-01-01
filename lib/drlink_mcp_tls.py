@@ -566,7 +566,8 @@ def validate_cert_key_pair(
         names.add(meta["subject_cn"].lower())
     if host not in names:
         raise McpTlsError(
-            "certificate hostname does not match intended MCP hostname %s" % host,
+            "certificate hostname does not match intended MCP hostname %s; it needs a certificate for exactly this name, "
+            "a wildcard is not used for AI connections" % host,
             failure_class="HOSTNAME_MISMATCH",
         )
 
