@@ -1049,10 +1049,55 @@
     "tests/test-zero-touch-customer-proxy.py"
    ],
    "expect": "FAIL: ProxyLogin.test_sudo_starts_only_after_curl_has_asked_for_the_password",
-   "note": "curl has asked for the proxy password before sudo reads the terminal",
+   "note": "the help for a proxy that wants a login prints a line that asks for the password before sudo starts; before the fix there was no such line",
    "selectors": {
     "tests/test-zero-touch-customer-proxy.py": [
      "ProxyLogin.test_sudo_starts_only_after_curl_has_asked_for_the_password"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-enrollment-asks-for-the-whole-server",
+   "class": "C1",
+   "fix": "2c358db0",
+   "tests": [
+    "tests/test-guided-server-setup.py"
+   ],
+   "expect": "FAIL: WhoMayConnect.test_an_enrollment_asks_nothing_about_the_whole_server_and_says_that_nobody_gets_in",
+   "note": "an enrollment offers no answer that opens every host, and says that the new host is blocked",
+   "selectors": {
+    "tests/test-guided-server-setup.py": [
+     "WhoMayConnect.test_an_enrollment_asks_nothing_about_the_whole_server_and_says_that_nobody_gets_in"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-verified-although-browsers-warn",
+   "class": "C1",
+   "fix": "2c358db0",
+   "tests": [
+    "tests/test-operator-guidance-uat13.py"
+   ],
+   "expect": "FAIL: Connecting.test_verified_from_outside_says_when_browsers_warn",
+   "note": "a name with a private certificate is not reported without the warning that visitors get",
+   "selectors": {
+    "tests/test-operator-guidance-uat13.py": [
+     "Connecting.test_verified_from_outside_says_when_browsers_warn"
+    ]
+   }
+  },
+  {
+   "id": "UAT-13-intended-state-as-warning",
+   "class": "C1",
+   "fix": "2c358db0",
+   "tests": [
+    "tests/test-operator-guidance-uat13.py"
+   ],
+   "expect": "FAIL: Diagnostics.test_server_execution_that_is_off_is_a_choice_and_no_warning",
+   "note": "AI execution on the Server that was never turned on is no warning",
+   "selectors": {
+    "tests/test-operator-guidance-uat13.py": [
+     "Diagnostics.test_server_execution_that_is_off_is_a_choice_and_no_warning"
     ]
    }
   }
