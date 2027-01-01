@@ -931,6 +931,20 @@ class Names(Guided):
         for command in ("wildcard set cloudflare", "Next: set server", "remote-service wildcard"):
             self.assertNotIn(command, text)
 
+    def test_a_menu_names_its_own_items_and_says_plainly_what_there_is(self):
+        """Inside a menu no command is given for the next step; outside of it the command comes first."""
+        self.configure(publication_domain=DOMAIN, web_publishing=True)
+        code, text = self.go(lambda io: setup.run_server_settings_wizard(self.plane, io), ["4", "5", "5", "1", "3", "6", "8"])
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("sudo drlink system certificate", text)
+        self.assertIn("browsers trust: Certificates, then Wildcard certificate\n", text)
+        self.assertIn("browsers trust: Wildcard certificate, in this menu\n", text)
+        self.assertIn("Certificate : *.%s: none yet; no DNS provider is set" % DOMAIN, text)
+        self.assertIn("State  : none yet; no DNS provider is set", text)
+        self.assertIn("sudo drlink system certificate, then", setup.WILDCARD_COMMAND)
+        line = setup._certificate_line({"sans": ["*." + DOMAIN], "state": "STAGED", "not_after": "2027-02-24T16:57:53Z"})
+        self.assertEqual(line, "*.%s \u2014 stored, until 2027-02-24T16:57:53Z" % DOMAIN)
+
     def test_a_setting_that_was_stored_is_not_reported_as_an_error(self):
         """The look at DNS and certificates comes after the change; when it fails, the change stands."""
         self.configure()

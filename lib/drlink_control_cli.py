@@ -1107,7 +1107,8 @@ def _print_record(view):
         sys.stdout.write(json.dumps(view, indent=2) + "\n")
         return
     names = ", ".join(view.get("sans") or [view.get("hostname") or view.get("reference") or view.get("scope_id") or "-"])
-    sys.stdout.write("%s: %s%s\n" % (names, str(view.get("state") or "stored").lower(),
+    state = str(view.get("state") or "stored").lower()
+    sys.stdout.write("%s: %s%s\n" % (names, "stored" if state == "staged" else state,
                                      ", valid until %s" % view["not_after"] if view.get("not_after") else ""))
 
 

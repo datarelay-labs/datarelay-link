@@ -22,6 +22,8 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
   when it is named.
 - Link decides who may connect, and the target machine checks the SSH login with its own accounts and keys, as before. The lists
   of the Server and the end of an enrollment now say which of the two refuses a connection.
+- A menu names the next step by its own items and no longer adds the command for it. A certificate from files is "stored", not
+  "staged", and a missing one is "none yet".
 - With many visitors at once, a web service published under a hostname could answer one of them with error 502 (about one in
   30,000 at 100 visitors at once). The end of one connection took the admission of the next one away. Fixed.
 - AI commands on the Server itself that were never turned on are reported by `system diagnostics` as off, not as a warning.

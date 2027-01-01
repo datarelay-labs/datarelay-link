@@ -1843,7 +1843,7 @@ def wildcard_status(root,*,now=None) -> dict:
     valid=bool(current) and current["state"]=="STAGED"
     if settings is None:
         return {**result,"state":"NOT_SET","detail":("the certificate is valid until %s and is not renewed automatically"%
-                current["not_after"]) if valid else "no DNS provider is set"}
+                current["not_after"]) if valid else "none yet; no DNS provider is set"}
     result["provider"]=dns01.public_settings(settings)
     if not domain:
         return {**result,"state":"NO_DOMAIN","detail":"set server publication-domain <DOMAIN> first"}

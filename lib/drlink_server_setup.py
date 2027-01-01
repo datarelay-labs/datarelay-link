@@ -107,7 +107,9 @@ def _file_step(io, label, *, check=lambda path: None) -> str:
 
 
 # -- Server names and web publishing ---------------------------------------
-WILDCARD_MENU = "Certificates, then Wildcard certificate (sudo drlink system certificate)"
+# In a menu the next step is an item of that menu; a command is for the places that are outside of it.
+WILDCARD_MENU = "Certificates, then Wildcard certificate"
+WILDCARD_COMMAND = "sudo drlink system certificate, then Wildcard certificate"
 WEB_PORTS = ["Ports that have to reach this Server from outside:",
              "  HTTPS names                          : TCP/443",
              "  HTTP names                           : TCP/80, when nothing else on this Server uses it",
@@ -134,7 +136,7 @@ def publishing_state(plane) -> dict:
     return {"config": config, "domain": domain, "enabled": enabled, "ready": bool(domain and enabled)}
 
 
-def _outside_lines(plane, state) -> list:
+def _outside_lines(plane, state, step=WILDCARD_MENU) -> list:
     if not state["domain"]:
         return []
     import drlink_web_check
@@ -148,20 +150,20 @@ def _outside_lines(plane, state) -> list:
             lines.append("%-12s: %s" % ({"dns": "DNS"}.get(topic, topic.capitalize()), text))
             if topic == "certificate" and todo:
                 todo = ("obtain one that is renewed automatically and that browsers trust: " if level != "ok" else
-                        "one that is renewed automatically: ") + WILDCARD_MENU
+                        "one that is renewed automatically: ") + step
             if todo:
                 lines.append("%-12s: %s" % ("To do" if level != "ok" else "Note", todo))
     return lines + ["DNS says where a name leads; the certificate says whether visitors can trust the answer. Both are needed."]
 
 
-def _set_server(plane, io, key, value, *, quiet=False) -> None:
+def _set_server(plane, io, key, value, *, quiet=False, step=WILDCARD_MENU) -> None:
     settle(io)
     # The tool names commands for the next step; in a menu the next step is an item of that menu.
     if _tool(plane, "frp-server-set", key, value, capture=quiet, extra={"DRLINK_GUIDED_SETUP": "1"}):
         raise ControlPlaneError("The setting was not changed.")
     if not quiet and (key, value) != ("publication-domain", "--unset") and (
             key == "publication-domain" or (key, value) == ("web-publishing", "enabled")):
-        for line in _outside_lines(plane, publishing_state(plane)):
+        for line in _outside_lines(plane, publishing_state(plane), step):
             _emit(io, line)
 
 
@@ -228,9 +230,9 @@ def prepare_publishing(plane, io) -> None:
     if not _ask_yes_no(io, "Apply them now?", default=True):
         raise WizardCancelled()
     if not before["domain"]:
-        _set_server(plane, io, "publication-domain", domain, quiet=not before["enabled"])
+        _set_server(plane, io, "publication-domain", domain, quiet=not before["enabled"], step=WILDCARD_COMMAND)
     if not before["enabled"]:
-        _set_server(plane, io, "web-publishing", "enabled")
+        _set_server(plane, io, "web-publishing", "enabled", step=WILDCARD_COMMAND)
     after = publishing_state(plane)
     changed = []
     for key, label in (("domain", "publication domain"), ("enabled", "web publishing")):
@@ -350,7 +352,8 @@ def _remote_access_menu(plane, io) -> int:
 
 # -- certificates -----------------------------------------------------------
 def _certificate_line(record) -> str:
-    return "%s \u2014 %s, until %s%s" % (", ".join(record.get("sans") or ["unreadable record"]), str(record["state"]).lower(), record.get("not_after") or "-",
+    return "%s \u2014 %s, until %s%s" % (", ".join(record.get("sans") or ["unreadable record"]), {"STAGED": "stored"}.get(
+        record["state"], str(record["state"]).lower()), record.get("not_after") or "-",
                                       ", renewed automatically" if record.get("renewal_mode") == "AUTO_ACME" else "")
 
 
@@ -505,7 +508,7 @@ def _wildcard_menu(plane, io):
         view = tls.wildcard_status(plane.root)
         return ["Wildcard certificate: one for all names below the publication domain",
                 "  For    : %s" % (view["name"] or "no publication domain is set"),
-                "  State  : %s" % _web_certificate_line(plane) if (view.get("certificate") or {}).get("state") == "STAGED" else
+                "  State  : %s" % _web_certificate_line(plane).replace("%s, " % view["name"], "", 1) if (view.get("certificate") or {}).get("state") == "STAGED" else
                 "  State  : %s" % view["detail"]]
     return _menu(plane, io, "Wildcard certificate", entries, lines=lines)
 
@@ -598,9 +601,9 @@ def _keep_trust(plane, io, name, **settings) -> None:
 
 def _trust_name_step(plane, io, trust) -> str:
     """The name in the certificates that a CA signed: asked once, used for every new service."""
-    _emit(io, "This Server compares the name in the application's certificate. Services that use %s take this name from now on;" % trust)
-    _emit(io, "a single service can have another one.")
-    name = _ask_text(io, "Name in the certificates of these applications (same: the public hostname of each service)",
+    _emit(io, "This Server also checks which name is in the certificate of the application, such as app.internal.")
+    _emit(io, "The name is kept for all services that use %s; a single service can have another one." % trust)
+    name = _ask_text(io, "Name in the application's certificate (same = the public hostname of the service)",
                      default=_trust_settings(plane)["names"].get(trust, "same"), validate=_certificate_name_problem)
     _keep_trust(plane, io, trust, tls_name=name)
     return name
@@ -727,7 +730,8 @@ def run_certificate_wizard(plane, io=None) -> int:
         ("Certificates of single published names", lambda io: _names_menu(plane, io)),
         ("MCP Server certificate (AI connections)", lambda io: _mcp_certificate_menu(plane, io)),
         ("Origin Trust (CA of an HTTPS application on a host)", lambda io: _trust_menu(plane, io)),
-        ("Check DNS and certificates now", lambda io: [_emit(io, line) for line in _outside_lines(plane, publishing_state(plane))
+        ("Check DNS and certificates now", lambda io: [_emit(io, line) for line in _outside_lines(
+            plane, publishing_state(plane), "Wildcard certificate, in this menu")
                                                         or ["Set the publication domain first, in the menu Server settings (sudo drlink set server)."]])], lines=lines))
 
 
@@ -1179,7 +1183,7 @@ def web_lines(plane, service, answer, state) -> list:
         text, todo = certificate_readiness(plane, answer["hostname"])
         lines.append("    Certificate : %s" % text)
         if todo:
-            lines.append("    To do       : obtain a certificate that browsers trust: %s" % WILDCARD_MENU)
+            lines.append("    To do       : obtain a certificate that browsers trust: %s" % WILDCARD_COMMAND)
     if service["application"] == "https":
         lines.append("    Application : %s" % (
             "TLS is passed through; visitors get its own certificate" if service.get("tls_mode") == "passthrough" else
