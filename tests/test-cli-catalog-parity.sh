@@ -236,14 +236,13 @@ server_block = extract_post_install(
 client_block = extract_post_install(
     client_text,
     [
-        ("Useful commands", "========================================="),
-        ("print('Useful commands')", "print('=========================================')"),
+        ("\nprint_complete() {", "\n}\n"),
     ],
 )
 if not server_block:
     raise SystemExit("install-server.sh post-install block not found")
 if not client_block:
-    raise SystemExit("install-client.sh useful-commands block not found")
+    raise SystemExit("install-client.sh completion screen not found")
 for label, block in (("install-server.sh", server_block), ("install-client.sh", client_block)):
     lower = block.lower()
     for needle in banned:
@@ -253,8 +252,10 @@ for label, block in (("install-server.sh", server_block), ("install-client.sh", 
 for needle in ("set enrollment zero-touch", "set enrollment manual", "show managed-hosts"):
     if needle not in server_block:
         raise SystemExit("install-server.sh post-install missing canonical %r" % needle)
-if "system info" not in client_block and "show status" not in client_block:
-    raise SystemExit("install-client.sh useful-commands missing canonical show status/info")
+# An Agent is managed on the Server: its completion screen names how to stop and remove it, and nothing else.
+for needle in ("sudo drlink system pause", "sudo drlink system resume", "sudo drlink system uninstall"):
+    if needle not in client_block:
+        raise SystemExit("install-client.sh completion screen missing canonical %r" % needle)
 print("POST_INSTALL_TEACHING_PARITY=PASS")
 PY
 pass "POST_INSTALL_TEACHING_PARITY"
