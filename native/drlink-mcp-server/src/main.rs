@@ -49,10 +49,32 @@ type Rates = HashMap<String, HashMap<String, (u64, u32, u64)>>;
 #[derive(Clone)]
 struct AppState {
     control: ControlTransport,
-    public_base: String,
     rates: Arc<Mutex<Rates>>,
     metadata: PublicReply,
     health: PublicReply,
+}
+
+/// The public address as the control plane reports it now. An operator can change it while this
+/// service runs, so it is never kept from the start, and it never comes from the request.
+fn reported_base(reply: &Value) -> Option<String> {
+    reply
+        .get("base")
+        .and_then(Value::as_str)
+        .filter(|base| !base.is_empty())
+        .map(str::to_string)
+}
+
+/// The challenge of a request without a valid token. RFC 9728 places the metadata of the resource
+/// `<base>/mcp` at `<base>/.well-known/oauth-protected-resource/mcp`.
+async fn bearer_challenge(state: &AppState) -> Option<String> {
+    let reply = state.metadata.get(&state.control, "oauth_metadata").await.ok()?;
+    if reply.get("ok") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let base = reported_base(&reply)?;
+    Some(format!(
+        "Bearer realm=\"drlink-mcp\", resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\""
+    ))
 }
 
 /// One answer for everybody who asks without a token. At most one question at a time, and one a
@@ -773,6 +795,9 @@ async fn oauth_authorize(
     }
     match reply.get("kind").and_then(Value::as_str) {
         Some("approved") => {
+            let Some(issuer) = reported_base(&reply) else {
+                return oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", None);
+            };
             let approved = reply.get("approved").cloned().unwrap_or(json!({}));
             let redirect = approved
                 .get("redirect_uri")
@@ -787,7 +812,7 @@ async fn oauth_authorize(
                         .unwrap_or("")
                         .to_string(),
                 ),
-                ("iss".to_string(), state.public_base.clone()),
+                ("iss".to_string(), issuer),
             ];
             if let Some(value) = approved.get("state").and_then(Value::as_str) {
                 if !value.is_empty() {
@@ -891,7 +916,10 @@ async fn oauth_continue(
         .get("redirect_uri")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let mut params = vec![("iss".to_string(), state.public_base.clone())];
+    let Some(issuer) = reported_base(&result) else {
+        return oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable", None);
+    };
+    let mut params = vec![("iss".to_string(), issuer)];
     match result.get("status").and_then(Value::as_str) {
         Some("approved") => params.push((
             "code".into(),
@@ -1077,7 +1105,9 @@ async fn oauth_token(
         response
     } else if reply.get("kind").and_then(Value::as_str) == Some("invalid_client") {
         let mut response = oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", None);
-        if let Ok(value) = HeaderValue::from_str(&format!("Bearer realm=\"drlink-mcp\", resource_metadata=\"{}/.well-known/oauth-protected-resource\"", state.public_base)) { response.headers_mut().insert(header::WWW_AUTHENTICATE, value); }
+        if let Some(Ok(value)) = bearer_challenge(&state).await.map(|text| HeaderValue::from_str(&text)) {
+            response.headers_mut().insert(header::WWW_AUTHENTICATE, value);
+        }
         response
     } else {
         oauth_error(
@@ -1290,7 +1320,7 @@ async fn mcp_answer(state: AppState, headers: HeaderMap, peer: SocketAddr, body:
         }
         Ok(_) => {
             count_failure(&state, &source, key.as_deref());
-            return unauthorized_response(&state, &request_id());
+            return unauthorized_response(&state, &request_id()).await;
         }
     };
     let token = bearer.unwrap_or_default();
@@ -1409,7 +1439,7 @@ async fn mcp_answer(state: AppState, headers: HeaderMap, peer: SocketAddr, body:
                     reply.get_mut("result").map(Value::take).unwrap_or(json!({})),
                 )),
                 Ok(reply) if reply.get("kind").and_then(Value::as_str) == Some("unauthorized") => {
-                    return unauthorized_response(&state, &id)
+                    return unauthorized_response(&state, &id).await
                 }
                 Err(error) if error == control_transport::BUSY => return busy_response(&id),
                 Ok(reply) if reply.get("kind").and_then(Value::as_str) == Some("busy") => {
@@ -1462,15 +1492,14 @@ async fn mcp_answer(state: AppState, headers: HeaderMap, peer: SocketAddr, body:
     }
 }
 
-fn unauthorized_response(state: &AppState, id: &Value) -> Response {
-    let metadata = format!(
-        "{}{}",
-        state.public_base, "/.well-known/oauth-protected-resource"
-    );
-    let challenge = format!(
-        "Bearer realm=\"drlink-mcp\", resource_metadata=\"{}\"",
-        metadata
-    );
+async fn unauthorized_response(state: &AppState, id: &Value) -> Response {
+    let Some(challenge) = bearer_challenge(state).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(rpc_error(id, -32603, "control plane unavailable", None)),
+        )
+            .into_response();
+    };
     let mut response = (
         StatusCode::UNAUTHORIZED,
         Json(rpc_error(
@@ -1592,17 +1621,12 @@ async fn run_server() {
     let socket_identity = control_socket_identity(&socket);
     let bootstrap = AppState {
         control: ControlTransport::new(socket.clone()),
-        public_base: String::new(),
         rates: Arc::new(Mutex::new(HashMap::new())),
         metadata: PublicReply::default(),
         health: PublicReply::default(),
     };
-    let public_base = match control_call(&bootstrap, json!({"op":"oauth_metadata"})).await {
-        Ok(reply) if reply.get("ok") == Some(&Value::Bool(true)) => reply
-            .get("base")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+    let has_address = match control_call(&bootstrap, json!({"op":"oauth_metadata"})).await {
+        Ok(reply) if reply.get("ok") == Some(&Value::Bool(true)) => reported_base(&reply).is_some(),
         _ => {
             eprintln!("DRLink MCP startup failed: control authority metadata unavailable");
             terminate_child(child).await;
@@ -1610,7 +1634,7 @@ async fn run_server() {
             std::process::exit(1);
         }
     };
-    if public_base.is_empty() {
+    if !has_address {
         eprintln!("DRLink MCP startup failed: public OAuth issuer is empty");
         terminate_child(child).await;
         remove_owned_control_socket(&socket, socket_identity);
@@ -1645,7 +1669,7 @@ async fn run_server() {
         }
     }
     let server_result = tokio::select! {
-        result = serve(listener, socket.clone(), public_base) => result,
+        result = serve(listener, socket.clone()) => result,
         result = owner_watchdog::maintain(owner, &bootstrap.control, child_pid) => result,
         status = child.wait() => Err(match status {
             Ok(status) => format!("local control adapter exited unexpectedly ({status})"),
@@ -1701,10 +1725,9 @@ async fn bind_listener(listen: &str, port: u16) -> Result<TcpListener, String> {
     TcpListener::bind(address).await.map_err(|_| "cannot bind MCP listener".to_string())
 }
 
-async fn serve(listener: TcpListener, socket: PathBuf, public_base: String) -> Result<(), String> {
+async fn serve(listener: TcpListener, socket: PathBuf) -> Result<(), String> {
     let state = AppState {
         control: ControlTransport::new(socket),
-        public_base,
         rates: Arc::new(Mutex::new(HashMap::new())),
         metadata: PublicReply::default(),
         health: PublicReply::default(),
@@ -1949,7 +1972,6 @@ mod tests {
     fn limiter_state() -> AppState {
         AppState {
             control: ControlTransport::new(PathBuf::from("/nonexistent")),
-            public_base: String::new(),
             rates: Arc::new(Mutex::new(HashMap::new())),
             metadata: PublicReply::default(),
             health: PublicReply::default(),

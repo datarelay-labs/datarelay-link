@@ -301,6 +301,99 @@ class RustNativeMcpE2E(unittest.TestCase):
                 process.terminate()
                 process.wait(10)
 
+    def test_a_changed_public_address_reaches_every_oauth_answer(self):
+        """The service kept the address of its start. After "MCP public address" was set to another
+        name, the metadata named the new one and the 401 challenge the old one, so no client could sign in."""
+        binary = Path(os.environ.get(
+            "DRLINK_MCP_SERVER_BINARY",
+            str(ROOT / "native/drlink-mcp-server/target/release/drlink-mcp-server"),
+        ))
+        self.assertTrue(binary.is_file(), "build the pinned Rust server before this test")
+        with tempfile.TemporaryDirectory(prefix="drlink-umcp-address-") as directory:
+            address = Path(directory) / "address"
+            address.write_text("https://before.example.invalid", encoding="utf-8")
+            program = Path(directory) / "control.py"
+            program.write_text(
+                "import json, pathlib, socketserver, sys\n"
+                "class Answer(socketserver.StreamRequestHandler):\n"
+                "    def handle(self):\n"
+                "        op = json.loads(self.rfile.readline())['op']\n"
+                "        base = pathlib.Path(%r).read_text()\n"
+                "        approved = {'status': 'approved', 'redirect_uri': 'https://client.example/cb', 'code': 'c'}\n"
+                "        reply = {\n"
+                "            'oauth_metadata': {'ok': bool(base), 'base': base, 'resource': {'resource': base + '/mcp'},\n"
+                "                               'authorization_server': {'issuer': base}},\n"
+                "            'authenticate': {'ok': False},\n"
+                "            'oauth_token': {'ok': False, 'kind': 'invalid_client'},\n"
+                "            'oauth_authorize': {'ok': True, 'kind': 'approved', 'approved': approved, 'base': base},\n"
+                "            'oauth_complete': {'ok': True, 'result': dict(approved, base=base)},\n"
+                "        }.get(op, {'ok': True, 'status': {}})\n"
+                "        self.wfile.write(json.dumps(reply).encode() + b'\\n')\n"
+                "class Server(socketserver.ThreadingUnixStreamServer):\n"
+                "    daemon_threads = True\n"
+                "Server(sys.argv[sys.argv.index('--socket') + 1], Answer).serve_forever()\n" % str(address), encoding="utf-8")
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            process = subprocess.Popen([str(binary)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env={
+                "PATH": os.environ["PATH"], "DRLINK_MCP_LISTEN": "127.0.0.1", "DRLINK_MCP_PORT": str(port),
+                "DRLINK_PYTHON": sys.executable, "DRLINK_MCP_CONTROL_PROGRAM": str(program),
+                "DRLINK_MCP_CONTROL_SOCKET": str(Path(directory) / "control.sock")})
+
+            def ask(path, body=None, kind="application/json"):
+                request = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=body, headers={
+                    "Content-Type": kind, "Host": "attacker.example", "X-Forwarded-Host": "attacker.example"})
+                try:
+                    with urllib.request.build_opener(NoRedirect).open(request, timeout=10) as answer:
+                        return answer.status, answer.headers, answer.read()
+                except urllib.error.HTTPError as exc:
+                    return exc.code, exc.headers, exc.read()
+
+            initialize = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
+
+            def check(base):
+                metadata = base + "/.well-known/oauth-protected-resource/mcp"
+                status, headers, body = ask("/mcp", initialize)
+                self.assertEqual(status, 401, body)
+                named = re.findall(r'resource_metadata="([^"]*)"', headers["WWW-Authenticate"])
+                self.assertEqual([url.split("/.well-known/")[0] for url in named], [base])
+                self.assertIn(named[0], json.loads(body)["error"]["data"]["_meta"]["mcp/www_authenticate"][0])
+                # The address that the challenge names answers on this service, for the same resource.
+                status, _headers, body = ask(urllib.parse.urlsplit(metadata).path)
+                self.assertEqual((status, json.loads(body)["resource"]), (200, base + "/mcp"))
+                status, headers, _body = ask("/oauth/token", b"grant_type=client_credentials", "application/x-www-form-urlencoded")
+                self.assertEqual(status, 401)
+                self.assertIn('resource_metadata="%s"' % named[0], headers["WWW-Authenticate"])
+                for path in ("/oauth/authorize?client_id=x&response_type=code", "/oauth/continue?t=x"):
+                    status, headers, body = ask(path)
+                    self.assertEqual(status, 302, body)
+                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(headers["Location"]).query)
+                    self.assertEqual(query["iss"], [base], path)
+                return named, metadata
+
+            try:
+                for _ in range(100):
+                    try:
+                        self.assertEqual(ask("/healthz")[0], 200)
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                check("https://before.example.invalid")
+                address.write_text("https://after.example.invalid", encoding="utf-8")
+                time.sleep(1.2)
+                named, metadata = check("https://after.example.invalid")
+                # RFC 9728 section 3.1: the metadata of .../mcp is found below the path of that resource.
+                self.assertEqual(named, [metadata])
+                # Without a known address there is no challenge that leads somewhere else.
+                address.write_text("", encoding="utf-8")
+                time.sleep(1.2)
+                status, headers, body = ask("/mcp", initialize)
+                self.assertEqual((status, headers["WWW-Authenticate"]), (503, None), body)
+            finally:
+                process.terminate()
+                process.wait(10)
+
     def test_streamable_http_oauth_and_current_ai_access(self):
         binary = Path(os.environ.get(
             "DRLINK_MCP_SERVER_BINARY",
