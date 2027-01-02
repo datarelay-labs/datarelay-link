@@ -465,7 +465,7 @@
    ],
    "selectors": {
     "tests/test-v24-ux06-wizard-expiry.py": [
-     "WizardExpiryReview.test_edit_asks_the_optional_expires_field_only_for_a_rule_that_has_an_expiry"
+     "WizardExpiryReview.test_every_rule_is_asked_for_its_expiry_once"
     ],
     "tests/test-v24-wizard-group-and-noop.py": [
      "NetworkGroupWizardOffersObjectsOnly.test_network_group_wizard_does_not_offer_network_group_creation",
