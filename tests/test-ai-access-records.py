@@ -60,7 +60,10 @@ class Records(unittest.TestCase):
     def test_an_identity_that_was_used_can_be_deleted_and_its_record_stays(self):
         self.record(operand="id")
         with mock.patch.dict(os.environ, {"DRLINK_CONFIRM": "yes"}):
-            self.plane.unset_ai_principal("Claude")
+            try:
+                self.plane.unset_ai_principal("Claude")
+            except Exception as exc:
+                self.fail("it cannot be deleted: %s" % exc)
         self.assertIsNone(self.plane.get_principal("Claude"))
         row = self.plane.list_ai_activity(principal="Claude")[0]
         self.assertEqual((row["principal_name"], row["endpoint_name"], row["result"]), ("Claude", "Web01", "ALLOW"))
