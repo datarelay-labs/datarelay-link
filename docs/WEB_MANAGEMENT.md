@@ -848,6 +848,14 @@ The graph answers:
 Graph edges are derived from current Core identity/object/policy/Remote Service state.
 The graph is not a general network-discovery or packet-topology system.
 
+The [2027-01-03 Effective Access Analysis refinement](V30_EFFECTIVE_ACCESS_ANALYSIS.md)
+requires the AI Access Core/CLI/JSON increment first. The Web graph consumes that same
+scope-filtered result; distinguish configured, effective, ready and observed access,
+selected complete grant, freshness/unknown state and historical evidence versus current
+simulation. Preview before/after effective access rather than simply deleting a rule's
+edges, and distinguish new admissions from active session/Job effects. This does not
+extend the permitted Plugin/MCP surface.
+
 A Draft overlay visibly separates current access from proposed additions/removals.
 Selecting a path opens the underlying resource/rule and its Decision Trace.
 
