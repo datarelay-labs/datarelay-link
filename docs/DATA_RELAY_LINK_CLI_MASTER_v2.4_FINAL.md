@@ -3084,7 +3084,7 @@ Data Relay Link — Agent Host
 │   ├── Proxy
 │   ├── Set proxy
 │   ├── Remove proxy
-│   ├── Local execution approval
+│   ├── AI execution on this host
 │   ├── Support Bundle
 │   ├── Version Information
 │   ├── Updates

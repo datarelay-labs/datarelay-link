@@ -1242,6 +1242,21 @@
      "RealManagedHostExecutorTests.test_uei_refusal_names_the_owner_steps_only_to_an_identity_of_this_host"
     ]
    }
+  },
+  {
+   "id": "UAT-13-oauth-names-an-earlier-address",
+   "class": "C1",
+   "fix": "f881a3bf",
+   "tests": [
+    "tests/test-umcp-rust-server.py"
+   ],
+   "expect": "FAIL: RustNativeMcpE2E.test_a_changed_public_address_reaches_every_oauth_answer",
+   "note": "The MCP service kept the public address it was started with, so the 401 challenge sent a new client to an address with a private certificate. The fix is the commit of the binaries; source 49d98697",
+   "selectors": {
+    "tests/test-umcp-rust-server.py": [
+     "RustNativeMcpE2E.test_a_changed_public_address_reaches_every_oauth_answer"
+    ]
+   }
   }
  ]
 }

@@ -117,7 +117,7 @@ class AiPathScopePublicParity(unittest.TestCase):
         v24.set_permission_object(self.plane, "ops", permissions=["host-info","command-exec","file-read"], oneshot=True)
         # Two approved accounts: the wizard asks for the account and the second one; Edit chooses the directories.
         script = ScriptedIO(["bot", "server:self", "custom", "ops",
-                             "aella", "y", "2", "File access", "2", self.vendor_glob, "1"])
+                             "aella", "y", "Permanent", "2", "File access", "2", self.vendor_glob, "1"])
         set_wizard_io(script)
         with patch.object(self.plane, "native_mcp_local_accounts", return_value=["aella","root"]):
             rc, out, err = self._run("set","ai-access","native-wizard")
@@ -223,7 +223,7 @@ class AiPathScopePublicParity(unittest.TestCase):
     def test_native_command_only_wizard_includes_cwd_scope(self):
         from unittest.mock import patch
         v24.set_permission_object(self.plane,"command-only",permissions=["host-info","command-exec"],oneshot=True)
-        script=ScriptedIO(["bot","server:self","custom","command-only","1"])
+        script=ScriptedIO(["bot","server:self","custom","command-only","Permanent","1"])
         set_wizard_io(script)
         with patch.object(self.plane,"native_mcp_local_accounts",return_value=["aella"]):
             rc,out,err=self._run("set","ai-access","native-command")
@@ -245,7 +245,7 @@ class AiPathScopePublicParity(unittest.TestCase):
     def test_native_rule_can_enter_same_server_setup_inline(self):
         from unittest.mock import patch
         v24.set_permission_object(self.plane,"command-only",permissions=["command-exec"],oneshot=True)
-        script=ScriptedIO(["bot","server:self","custom","command-only","y","1"])
+        script=ScriptedIO(["bot","server:self","custom","command-only","y","Permanent","1"])
         set_wizard_io(script)
         approved=[]
         with patch.object(self.plane,"native_mcp_local_accounts",side_effect=lambda:list(approved)), \
@@ -275,7 +275,7 @@ class AiPathScopePublicParity(unittest.TestCase):
         self.assertEqual(v24.ai_rule_execution(row),{"default":"aella","accounts":["aella"]})
 
     def test_full_management_default_paths_and_managed_no_account_prompt(self):
-        script=ScriptedIO(["bot","Individual Managed Host","ubuntu-prod","Run Commands & Manage Files","/**","1"])
+        script=ScriptedIO(["bot","Individual Managed Host","ubuntu-prod","Run Commands & Manage Files","/**","Permanent","1"])
         set_wizard_io(script)
         rc,out,err=self._run("set","ai-access","managed-full")
         self.assertEqual(rc,0,err)
@@ -416,7 +416,7 @@ class AiPathScopePublicParity(unittest.TestCase):
         set_wizard_io(None)
         self.assertEqual(rc,0,err)
         self.assertEqual(stored("uei-public"),{"mode":"host-default"})
-        self.assertIn("The default approved on the host (now developer; recommended)","".join(script.out))
+        self.assertIn("The default approved for the host (now developer; recommended)","".join(script.out))
         rc,out,err=self._run("set","ai-access","uei-public","accounts","developer,other","default-account","developer")
         self.assertEqual(rc,0,err)
         self.assertEqual(resolve(run_as="other")["account"],"other")
@@ -801,7 +801,7 @@ configurationBundle:
     def test_named_free_profile_review_cancel_then_apply(self):
         before = self.plane.current_revision()
         answers = ["bot", "Individual Managed Host", "ubuntu-prod", "Read Only",
-                   self.vendor_glob, "2", "Rule name", "profile-rule"]
+                   self.vendor_glob, "Permanent", "2", "Rule name", "profile-rule"]
         set_wizard_io(ScriptedIO(answers + ["3"]))
         rc, _, err = self._run("set", "ai-access")
         self.assertEqual(rc, 0, err)
@@ -820,7 +820,7 @@ configurationBundle:
     def test_builtin_profile_collision_does_not_rewrite_existing_permission(self):
         v24.set_permission_object(self.plane, "profile-read-only", permissions=["host-info"], oneshot=True)
         before = self.plane.current_revision()
-        answers = ["bot", "Individual Managed Host", "ubuntu-prod", "Read Only", self.vendor_glob]
+        answers = ["bot", "Individual Managed Host", "ubuntu-prod", "Read Only", self.vendor_glob, "Permanent"]
         set_wizard_io(ScriptedIO(answers + ["3"]))
         self._run("set", "ai-access", "collision")
         self.assertEqual(self.plane.current_revision(), before)
@@ -832,7 +832,7 @@ configurationBundle:
         self.assertEqual(v24.expand_permissions(self.plane, "profile-read-only-2"), {"host-info", "process-read", "file-read"})
 
     def test_wizard_examples_and_identity_rule_view(self):
-        scripted = ScriptedIO(["1", "3", "1", "custom", "read-only", "*", "?", "/**", "1"])
+        scripted = ScriptedIO(["1", "3", "1", "custom", "read-only", "*", "?", "/**", "Permanent", "1"])
         set_wizard_io(scripted)
         rc, _, err = self._run("set", "ai-access", "wizard-all")
         self.assertEqual(rc, 0, err)
@@ -941,6 +941,7 @@ configurationBundle:
                     "custom",
                     "read-only",
                     self.vendor_glob,
+                    "Permanent",
                     "1",
                 ]
             )
