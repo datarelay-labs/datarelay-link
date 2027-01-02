@@ -4660,6 +4660,8 @@ class ControlPlane:
                 "ai_oauth_clients",
             ):
                 self.conn.execute("DELETE FROM %s WHERE principal_id = ?" % table, (existing["id"],))
+            # The AI Access Log stays. It names the identity; only the link to the deleted row goes.
+            self.conn.execute("UPDATE ai_activity SET principal_id = NULL WHERE principal_id = ?", (existing["id"],))
             self.conn.execute("DELETE FROM ai_principals WHERE id = ?", (existing["id"],))
             return {"entity": {"type": "ai-principal", "id": existing["id"], "name": name}, "operation": "delete"}
 

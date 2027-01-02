@@ -57,6 +57,14 @@ class Records(unittest.TestCase):
         self.assertTrue(row["operand_summary"].endswith("[exit 1]"))
         self.assertIn("Execution : finished, exit 1", self.plane.format_ai_activity([row]))
 
+    def test_an_identity_that_was_used_can_be_deleted_and_its_record_stays(self):
+        self.record(operand="id")
+        with mock.patch.dict(os.environ, {"DRLINK_CONFIRM": "yes"}):
+            self.plane.unset_ai_principal("Claude")
+        self.assertIsNone(self.plane.get_principal("Claude"))
+        row = self.plane.list_ai_activity(principal="Claude")[0]
+        self.assertEqual((row["principal_name"], row["endpoint_name"], row["result"]), ("Claude", "Web01", "ALLOW"))
+
     def test_nothing_is_claimed_where_nothing_is_known(self):
         self.record(result="DENY", operand="id")
         row = self.plane.list_ai_activity()[0]
